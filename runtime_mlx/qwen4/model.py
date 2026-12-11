@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import struct
 import sys
 import time
 import weakref
@@ -2264,7 +2265,7 @@ def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budg
     if use_fast_qsa:
         cap = int(k_parts[0].shape[2])
         n_groups_max = max(1, end // gs)
-        score_tile = max(16, min(64, (16 << 20) // max(1, iq.shape[2] * n_groups_max * 4)))
+        score_tile = max(4, min(64, (16 << 20) // max(1, iq.shape[2] * n_groups_max * 4)))
         kv_in = [*k_parts, *v_parts]
         for t in range(0, length, score_tile):
             n = min(score_tile, length - t)
@@ -2279,7 +2280,10 @@ def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budg
                 iq_tile = iq[:, t:t + n].reshape(1, n * iq.shape[2], -1).astype(mx.float32)
                 scores = mx.maximum(iq_tile @ keys[:, :, :n_groups], 0).reshape(1, n, iq.shape[2], n_groups).sum(axis=2)
                 scores = mx.where(candidates < complete, scores, -mx.inf)
-                selected = mx.argsort(-scores, axis=-1)[..., :keep].astype(mx.int32)
+                if n_groups > 2048:
+                    selected = mx.argpartition(-scores, keep, axis=-1)[..., :keep].astype(mx.int32)
+                else:
+                    selected = mx.argsort(-scores, axis=-1)[..., :keep].astype(mx.int32)
             tokens = (selected[..., None] * gs + offsets).reshape(1, n, keep * gs)
             tails = mx.broadcast_to(complete * gs + offsets, (1, n, gs))
             indices = mx.contiguous(mx.minimum(mx.concatenate([tokens, tails], axis=-1), end - 1).astype(mx.int32))
@@ -3881,6 +3885,268 @@ def _restore_qwen4_chain(chain: list[tuple[dict[str, Any], Path]]) -> dict[str, 
     return snap
 
 
+_ST_DTYPE_MAP = {
+    mx.bfloat16: ("BF16", 2),
+    mx.float16: ("F16", 2),
+    mx.float32: ("F32", 4),
+    mx.uint32: ("U32", 4),
+    mx.int32: ("I32", 4),
+    mx.uint8: ("U8", 1),
+    mx.int64: ("I64", 8),
+}
+_ST_STR_TO_MX = {v[0]: k for k, v in _ST_DTYPE_MAP.items()}
+MAX_QWEN4_DELTA_CHAIN = 8
+
+
+def _atomic_save_mlx_streaming(path: Path, specs: list[tuple[str, tuple[int, ...], Any, Any]]) -> int:
+    """Write standard `.safetensors` streaming 1 tensor at a time (bounded peak RAM even at 256K context)."""
+    tmp = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp.safetensors")
+    hdr: dict[str, Any] = {}
+    off = 0
+    for name, shape, dtype, _ in specs:
+        st_dt, itemsize = _ST_DTYPE_MAP[dtype]
+        nel = 1
+        for d in shape:
+            nel *= int(d)
+        nb = nel * itemsize
+        hdr[name] = {"dtype": st_dt, "shape": [int(d) for d in shape], "data_offsets": [off, off + nb]}
+        off += nb
+    hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(struct.pack("<Q", len(hb)))
+            f.write(hb)
+            for _name, _shape, _dtype, producer in specs:
+                arr = mx.contiguous(producer())
+                mx.eval(arr)
+                raw = memoryview(np.asarray(arr.view(mx.uint8)))
+                f.write(raw)
+                del raw, arr
+        size = tmp.stat().st_size
+        os.replace(tmp, path)
+        return size
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _open_safetensors_header(path: Path) -> tuple[Any, dict[str, Any], int]:
+    f = open(path, "rb")
+    try:
+        hlen = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hlen).decode("utf-8"))
+        return f, hdr, 8 + hlen
+    except Exception:
+        f.close()
+        raise
+
+
+def _read_safetensors_tensor(f: Any, hdr: dict[str, Any], data_base: int, name: str) -> mx.array:
+    info = hdr[name]
+    lo, hi = info["data_offsets"]
+    f.seek(data_base + lo)
+    raw = f.read(hi - lo)
+    dt = _ST_STR_TO_MX[info["dtype"]]
+    return mx.array(np.frombuffer(raw, dtype=np.uint8)).view(dt).reshape(info["shape"])
+
+
+def _plan_qwen4_cache_stream(
+    prefix: str,
+    cache_obj: Any,
+    parent_meta: dict[str, Any] | None = None,
+) -> tuple[list[tuple[str, tuple[int, ...], Any, Any]], dict[str, Any]]:
+    """Build lazy 1-tensor-at-a-time streaming specs directly from live `Qwen4CacheMLX` / `Qwen4NativeMTPCacheMLX`."""
+    specs: list[tuple[str, tuple[int, ...], Any, Any]] = []
+    seen = int(cache_obj.seen_tokens)
+    p_seen = int(parent_meta["seen_tokens"]) if parent_meta is not None else 0
+    delta_kv = p_seen if (0 < p_seen <= seen) else 0
+
+    kv_layers: dict[str, list[int]] = {}
+    empty_kv: dict[str, list[Any]] = {}
+    for name in Qwen4CacheMLX._kv_names:
+        d = getattr(cache_obj, name) or {}
+        layers = sorted(int(k) for k in d.keys())
+        kv_layers[name] = layers
+        for li in layers:
+            arr = d[li]
+            if seen > delta_kv:
+                shp = (int(arr.shape[0]), int(arr.shape[1]), seen - delta_kv, int(arr.shape[3]))
+                specs.append((f"{prefix}.{name}.{li}", shp, arr.dtype, lambda a=arr, s=delta_kv, e=seen: a[:, :, s:e]))
+            elif seen == 0:
+                empty_kv[f"{name}.{li}"] = [[int(arr.shape[0]), int(arr.shape[1]), 0, int(arr.shape[3])], str(arr.dtype)]
+
+    cmp_d = cache_obj.qsa_k_cmp or {}
+    cmp_layers = sorted(int(k) for k in cmp_d.keys())
+    gs = int(cache_obj.cfg.indexer_compress_ratio)
+    cur_groups = seen // gs if cmp_layers else 0
+    p_groups = int(parent_meta.get("cmp_groups", 0)) if parent_meta is not None else 0
+    delta_cmp = p_groups if (0 < p_groups <= cur_groups) else 0
+    empty_cmp: dict[str, list[Any]] = {}
+    for li in cmp_layers:
+        arr = cmp_d[li]
+        if cur_groups > delta_cmp:
+            shp = (int(arr.shape[0]), cur_groups - delta_cmp, int(arr.shape[2]))
+            specs.append((f"{prefix}.qsa_k_cmp.{li}", shp, arr.dtype, lambda a=arr, s=delta_cmp, e=cur_groups: a[:, s:e]))
+        elif cur_groups == 0:
+            empty_cmp[str(li)] = [[int(arr.shape[0]), 0, int(arr.shape[2])], str(arr.dtype)]
+
+    fixed_layers: dict[str, list[int]] = {}
+    fixed_nones: dict[str, list[int]] = {}
+    for name in ("qsa_k_raw", "gdn_conv", "gdn_rec", "ple_conv"):
+        d = getattr(cache_obj, name) or {}
+        present, nones = [], []
+        for li in sorted(int(k) for k in d.keys()):
+            arr = d[li]
+            if arr is None:
+                nones.append(li)
+            else:
+                present.append(li)
+                specs.append((f"{prefix}.{name}.{li}", tuple(int(x) for x in arr.shape), arr.dtype, lambda a=arr: a))
+        fixed_layers[name] = present
+        if nones:
+            fixed_nones[name] = nones
+
+    ple_ctx_meta = {
+        str(int(li)): (None if v is None else np.asarray(v, dtype=np.int64).tolist())
+        for li, v in (cache_obj.ple_ctx or {}).items()
+    }
+
+    meta: dict[str, Any] = {
+        "seen": seen,
+        "seen_tokens": seen,
+        "rope_delta": int(cache_obj.rope_delta),
+        "kv_mode": str(cache_obj.kv_mode),
+        "delta_kv": delta_kv,
+        "cmp_groups": cur_groups,
+        "delta_cmp": delta_cmp,
+        "kv_layers": kv_layers,
+        "cmp_layers": cmp_layers,
+        "fixed_layers": fixed_layers,
+        "ple_ctx": ple_ctx_meta,
+    }
+    if empty_kv:
+        meta["empty_kv"] = empty_kv
+    if empty_cmp:
+        meta["empty_cmp"] = empty_cmp
+    if fixed_nones:
+        meta["fixed_nones"] = fixed_nones
+
+    if hasattr(cache_obj, "raw_history"):
+        rh = cache_obj.raw_history
+        meta["has_raw_history"] = rh is not None
+        if rh is not None:
+            rh_len = seen
+            p_rh = int(parent_meta.get("raw_history_len", 0)) if (parent_meta and parent_meta.get("has_raw_history")) else 0
+            delta_rh = p_rh if (0 < p_rh <= rh_len) else 0
+            meta["raw_history_len"] = rh_len
+            meta["delta_rh"] = delta_rh
+            if rh_len > delta_rh:
+                shp = (int(rh.shape[0]), rh_len - delta_rh, int(rh.shape[2]))
+                specs.append((f"{prefix}.raw_history", shp, rh.dtype, lambda a=rh, s=delta_rh, e=rh_len: a[:, s:e]))
+            elif rh_len == 0:
+                meta["empty_rh"] = [[int(rh.shape[0]), 0, int(rh.shape[2])], str(rh.dtype)]
+    if hasattr(cache_obj, "last_hidden"):
+        lh = cache_obj.last_hidden
+        meta["has_last_hidden"] = lh is not None
+        if lh is not None:
+            specs.append((f"{prefix}.last_hidden", tuple(int(x) for x in lh.shape), lh.dtype, lambda a=lh: a))
+
+    return specs, meta
+
+
+def _stream_restore_qwen4_cache_into(
+    prefix: str,
+    target_cache: Any,
+    chain_part_metas: list[dict[str, Any]],
+    opened_files: list[tuple[Any, dict[str, Any], int]],
+) -> None:
+    """Restore a `[base, delta1, ...]` chain directly into `target_cache` 1 tensor at a time (1.0x peak KV RAM!)."""
+    leaf_meta = chain_part_metas[-1]
+    if str(leaf_meta["kv_mode"]) != str(target_cache.kv_mode):
+        raise ValueError("Qwen4 snapshot KV mode differs from the active cache")
+    seen = int(leaf_meta["seen_tokens"])
+    gs = int(target_cache.cfg.indexer_compress_ratio)
+    target_cache.cap = max(target_cache.cap, ((seen + gs - 1) // gs) * gs)
+    cap = target_cache.cap
+
+    def _restore_grow_tensor(tk: str, delta_field: str, axis: int, total_cap: int, empty_spec: list[Any] | None) -> mx.array:
+        base_idx = 0
+        for idx, pm in enumerate(chain_part_metas):
+            if int(pm.get(delta_field, 0)) == 0:
+                base_idx = idx
+        buf = None
+        for pm, (fh, hdr, dbase) in zip(chain_part_metas[base_idx:], opened_files[base_idx:]):
+            if tk not in hdr:
+                continue
+            part = _read_safetensors_tensor(fh, hdr, dbase, tk)
+            if buf is None:
+                shp = list(part.shape)
+                shp[axis] = total_cap
+                buf = mx.zeros(tuple(shp), dtype=part.dtype)
+            st = int(pm.get(delta_field, 0))
+            slen = int(part.shape[axis])
+            if axis == 2:
+                buf[:, :, st : st + slen] = part
+            else:
+                buf[:, st : st + slen] = part
+            mx.eval(buf)
+            del part
+        if buf is None and empty_spec is not None:
+            shp, dt = list(empty_spec[0]), _mx_dtype_from_str(empty_spec[1])
+            shp[axis] = total_cap
+            buf = mx.zeros(tuple(shp), dtype=dt)
+            mx.eval(buf)
+        if buf is None:
+            raise KeyError(f"Missing tensor {tk} in disk prompt cache chain")
+        return buf
+
+    empty_kv = leaf_meta.get("empty_kv") or {}
+    for name in Qwen4CacheMLX._kv_names:
+        d: dict[int, mx.array] = {}
+        for li in leaf_meta["kv_layers"].get(name, ()):
+            d[int(li)] = _restore_grow_tensor(f"{prefix}.{name}.{li}", "delta_kv", 2, cap, empty_kv.get(f"{name}.{li}"))
+        setattr(target_cache, name, d)
+
+    empty_cmp = leaf_meta.get("empty_cmp") or {}
+    cmp_d: dict[int, mx.array] = {}
+    for li in leaf_meta.get("cmp_layers", ()):
+        cmp_d[int(li)] = _restore_grow_tensor(f"{prefix}.qsa_k_cmp.{li}", "delta_cmp", 1, cap // gs, empty_cmp.get(str(li)))
+    target_cache.qsa_k_cmp = cmp_d
+
+    leaf_fh, leaf_hdr, leaf_dbase = opened_files[-1]
+    fixed_nones = leaf_meta.get("fixed_nones") or {}
+    for name in ("qsa_k_raw", "gdn_conv", "gdn_rec", "ple_conv"):
+        d_f: dict[int, mx.array | None] = {}
+        for li in leaf_meta["fixed_layers"].get(name, ()):
+            arr = _read_safetensors_tensor(leaf_fh, leaf_hdr, leaf_dbase, f"{prefix}.{name}.{li}")
+            mx.eval(arr)
+            d_f[int(li)] = arr
+        for li in fixed_nones.get(name, ()):
+            d_f[int(li)] = None
+        setattr(target_cache, name, d_f)
+
+    target_cache.ple_ctx = {
+        int(k): (None if v is None else np.asarray(v, dtype=np.int64))
+        for k, v in (leaf_meta.get("ple_ctx") or {}).items()
+    }
+    target_cache.seen_tokens = seen
+    target_cache.rope_delta = int(leaf_meta.get("rope_delta", 0))
+    target_cache.clear_verify_history()
+
+    if "has_raw_history" in leaf_meta:
+        if leaf_meta["has_raw_history"]:
+            target_cache.raw_history = _restore_grow_tensor(f"{prefix}.raw_history", "delta_rh", 1, cap, leaf_meta.get("empty_rh"))
+        else:
+            target_cache.raw_history = None
+    if "has_last_hidden" in leaf_meta:
+        if leaf_meta["has_last_hidden"]:
+            lh = _read_safetensors_tensor(leaf_fh, leaf_hdr, leaf_dbase, f"{prefix}.last_hidden")
+            mx.eval(lh)
+            target_cache.last_hidden = lh
+        else:
+            target_cache.last_hidden = None
+
+
 class Qwen4PromptCache(CudaPromptCache):
     """In-memory (+ optional atomic delta-saved NVMe/disk) exact-prefix snapshots for Qwen4 MLX."""
 
@@ -4057,7 +4323,7 @@ class Qwen4PromptCache(CudaPromptCache):
         chain_depth = 0
         if existing is not None:
             chain = self._resolve_chain(existing["id"])
-            if chain is not None and len(chain) < MAX_DELTA_CHAIN:
+            if chain is not None and len(chain) < MAX_QWEN4_DELTA_CHAIN:
                 parent_meta = existing
                 chain_depth = len(chain)
         try:
@@ -4080,6 +4346,180 @@ class Qwen4PromptCache(CudaPromptCache):
             self._evict_disk()
         except Exception as e:
             print(f"[Qwen4PromptCache] save skipped: {e}", file=sys.stderr, flush=True)
+
+    def match_into_caches(
+        self,
+        ids: Sequence[int],
+        cache: Qwen4CacheMLX,
+        d_kv: Any | None,
+        *,
+        model_key: str = "",
+        disk_key: str | None = None,
+    ) -> int:
+        """Stream-restore best matching disk prefix directly into `cache` & `d_kv` (zero intermediate KV copy!)."""
+        if self.cache_dir is None:
+            hit = self.match(ids, model_key=model_key, disk_key=disk_key)
+            if hit is None:
+                return 0
+            tokens, snap = hit
+            cache.restore_from_snapshot(snap["target"])
+            if d_kv is not None:
+                d_kv.restore_from_snapshot(snap["drafter"])
+            return len(tokens)
+        ids_l = list(ids)
+        dkey = disk_key if disk_key is not None else model_key
+        disk_meta = self._best_disk_prefix(ids_l, dkey, strict=True)
+        if disk_meta is None:
+            return 0
+        chain = self._resolve_chain(disk_meta["id"])
+        if chain is None:
+            return 0
+        opened: list[tuple[Any, dict[str, Any], int]] = []
+        try:
+            for _, tp in chain:
+                opened.append(_open_safetensors_header(tp))
+            _stream_restore_qwen4_cache_into("t", cache, [m["target"] for m, _ in chain], opened)
+            leaf_d = chain[-1][0].get("drafter")
+            if d_kv is not None and leaf_d is not None:
+                if leaf_d.get("kind") == "native_mtp":
+                    _stream_restore_qwen4_cache_into("d", d_kv, [m["drafter"] for m, _ in chain], opened)
+                elif leaf_d.get("kind") == "eagle3":
+                    d_seen = int(leaf_d["seen"])
+                    d_kv.cap = max(d_kv.cap, d_seen)
+                    n_layers = int(leaf_d["n_layers"])
+                    base_idx = 0
+                    for idx, (m, _) in enumerate(chain):
+                        if int((m.get("drafter") or {}).get("delta_kv", 0)) == 0:
+                            base_idx = idx
+                    ks, vs = [], []
+                    for i in range(n_layers):
+                        kb = vb = None
+                        for (m, _), (fh, hdr, dbase) in zip(chain[base_idx:], opened[base_idx:]):
+                            if f"d.k.{i}" not in hdr:
+                                continue
+                            kp = _read_safetensors_tensor(fh, hdr, dbase, f"d.k.{i}")
+                            vp = _read_safetensors_tensor(fh, hdr, dbase, f"d.v.{i}")
+                            if kb is None:
+                                kb = mx.zeros((kp.shape[0], kp.shape[1], d_kv.cap, kp.shape[3]), dtype=kp.dtype)
+                                vb = mx.zeros((vp.shape[0], vp.shape[1], d_kv.cap, vp.shape[3]), dtype=vp.dtype)
+                            st = int((m.get("drafter") or {}).get("delta_kv", 0))
+                            kb[:, :, st : st + kp.shape[2]] = kp
+                            vb[:, :, st : st + vp.shape[2]] = vp
+                            mx.eval(kb, vb)
+                            del kp, vp
+                        ks.append(kb)
+                        vs.append(vb)
+                    d_kv.k = ks
+                    d_kv.v = vs
+                    d_kv.seen = d_seen
+                    lfh, lhdr, ldbase = opened[-1]
+                    if leaf_d.get("has_last_hidden"):
+                        lh = _read_safetensors_tensor(lfh, lhdr, ldbase, "d.last_hidden")
+                        mx.eval(lh)
+                        d_kv.last_hidden = lh
+                    else:
+                        d_kv.last_hidden = None
+        except Exception as e:
+            print(f"[Qwen4PromptCache] streaming restore failed for {disk_meta['id']}: {e}", file=sys.stderr, flush=True)
+            cache.clear()
+            if d_kv is not None:
+                d_kv.clear()
+            return 0
+        finally:
+            for fh, _, _ in opened:
+                fh.close()
+        disk_meta["used_at"] = time.time()
+        try:
+            _atomic_write_json(self._meta_path(disk_meta["id"]), disk_meta)
+        except OSError:
+            pass
+        return len(disk_meta["tokens"])
+
+    def store_from_caches(
+        self,
+        tokens: Sequence[int],
+        cache: Qwen4CacheMLX,
+        d_kv: Any | None,
+        *,
+        model_key: str = "",
+        disk_key: str | None = None,
+    ) -> None:
+        """Stream-save directly from live `cache` & `d_kv` 1 tensor at a time (zero full-KV RAM copy!)."""
+        toks = [int(t) for t in tokens]
+        if self.cache_dir is None or len(toks) < self.min_tokens:
+            return
+        dkey = disk_key if disk_key is not None else model_key
+        existing = self._best_disk_prefix(toks, dkey, strict=False)
+        if existing is not None and len(existing["tokens"]) == len(toks):
+            return
+        if existing is not None and (len(toks) - len(existing["tokens"])) < self.min_disk_grow:
+            return
+        parent_meta = None
+        chain_depth = 0
+        if existing is not None:
+            chain = self._resolve_chain(existing["id"])
+            if chain is not None and len(chain) < MAX_QWEN4_DELTA_CHAIN:
+                parent_meta = existing
+                chain_depth = len(chain)
+        try:
+            p_target = parent_meta.get("target") if parent_meta is not None else None
+            specs, t_meta = _plan_qwen4_cache_stream("t", cache, parent_meta=p_target)
+            d_meta: dict[str, Any] | None = None
+            if d_kv is not None:
+                if hasattr(d_kv, "kv_mode"):
+                    p_drafter = (
+                        parent_meta.get("drafter")
+                        if (parent_meta is not None and (parent_meta.get("drafter") or {}).get("kind") == "native_mtp")
+                        else None
+                    )
+                    d_specs, dm = _plan_qwen4_cache_stream("d", d_kv, parent_meta=p_drafter)
+                    specs.extend(d_specs)
+                    dm["kind"] = "native_mtp"
+                    d_meta = dm
+                else:
+                    d_seen = int(d_kv.seen)
+                    p_drafter = (
+                        parent_meta.get("drafter")
+                        if (parent_meta is not None and (parent_meta.get("drafter") or {}).get("kind") == "eagle3")
+                        else None
+                    )
+                    p_d_seen = int(p_drafter["seen"]) if p_drafter is not None else 0
+                    delta_d = p_d_seen if (0 < p_d_seen <= d_seen) else 0
+                    n_layers = len(d_kv.k)
+                    for i in range(n_layers):
+                        if d_seen > delta_d:
+                            ka, va = d_kv.k[i], d_kv.v[i]
+                            specs.append((f"d.k.{i}", (int(ka.shape[0]), int(ka.shape[1]), d_seen - delta_d, int(ka.shape[3])), ka.dtype, lambda a=ka, s=delta_d, e=d_seen: a[:, :, s:e]))
+                            specs.append((f"d.v.{i}", (int(va.shape[0]), int(va.shape[1]), d_seen - delta_d, int(va.shape[3])), va.dtype, lambda a=va, s=delta_d, e=d_seen: a[:, :, s:e]))
+                    lh = d_kv.last_hidden
+                    if lh is not None:
+                        specs.append(("d.last_hidden", tuple(int(x) for x in lh.shape), lh.dtype, lambda a=lh: a))
+                    d_meta = {
+                        "kind": "eagle3",
+                        "seen": d_seen,
+                        "n_layers": n_layers,
+                        "delta_kv": delta_d,
+                        "has_last_hidden": lh is not None,
+                    }
+            eid = f"qwen4_{int(time.time())}_{uuid4().hex[:8]}"
+            n_bytes = _atomic_save_mlx_streaming(self._tensor_path(eid), specs)
+            meta = {
+                "version": CACHE_FORMAT_VERSION,
+                "id": eid,
+                "disk_key": dkey,
+                "parent_id": parent_meta["id"] if parent_meta is not None else None,
+                "chain_depth": chain_depth,
+                "tokens": toks,
+                "bytes": int(n_bytes),
+                "used_at": time.time(),
+                "target": t_meta,
+                "drafter": d_meta,
+            }
+            _atomic_write_json(self._meta_path(eid), meta)
+            self._disk_index[eid] = meta
+            self._evict_disk()
+        except Exception as e:
+            print(f"[Qwen4PromptCache] streaming save skipped: {e}", file=sys.stderr, flush=True)
 
 
 def stream_qwen4(
@@ -4131,20 +4571,31 @@ def stream_qwen4(
         key = json.dumps((str(model.packed_dir), model._prefix_identity, model.active_router_mode,
                           model.kv_mode, drafter._prefix_identity if drafter is not None else None))
         dkey = _qwen4_disk_fingerprint(model, drafter) if prompt_cache.cache_dir is not None else None
-        hit = prompt_cache.match(prompt_ids, model_key=key, disk_key=dkey)
-        if hit is not None:
-            tokens, snap = hit
-            cache.restore_from_snapshot(snap["target"])
-            if d_kv is not None:
-                d_kv.restore_from_snapshot(snap["drafter"])
-            del snap
-            reused = len(tokens)
-        if reused < n - 1:
-            model.prefill(prompt_ids[reused:-1], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv,
-                          output_head=False)
-            snap = {"target": cache.snapshot_cpu(), "drafter": d_kv.snapshot_cpu() if d_kv is not None else None}
-            prompt_cache.store(prompt_ids[:-1], snap, model_key=key, disk_key=dkey)
-            del snap
+        if prompt_cache.max_entries == 0 and prompt_cache.cache_dir is not None:
+            # Pure-disk streaming path: 1.0x peak KV RAM (enables 256K context on 24 GB unified memory!).
+            reused = prompt_cache.match_into_caches(prompt_ids, cache, d_kv, model_key=key, disk_key=dkey)
+            if reused < n - 1:
+                model.prefill(prompt_ids[reused:-1], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv,
+                              output_head=False)
+                cache.materialize()
+                if d_kv is not None:
+                    mx.eval(*d_kv.pending_arrays())
+                prompt_cache.store_from_caches(prompt_ids[:-1], cache, d_kv, model_key=key, disk_key=dkey)
+        else:
+            hit = prompt_cache.match(prompt_ids, model_key=key, disk_key=dkey)
+            if hit is not None:
+                tokens, snap = hit
+                cache.restore_from_snapshot(snap["target"])
+                if d_kv is not None:
+                    d_kv.restore_from_snapshot(snap["drafter"])
+                del snap
+                reused = len(tokens)
+            if reused < n - 1:
+                model.prefill(prompt_ids[reused:-1], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv,
+                              output_head=False)
+                snap = {"target": cache.snapshot_cpu(), "drafter": d_kv.snapshot_cpu() if d_kv is not None else None}
+                prompt_cache.store(prompt_ids[:-1], snap, model_key=key, disk_key=dkey)
+                del snap
     logits, h_cur = model.prefill(prompt_ids[cache.seen_tokens:], cache, chunk=prefill_chunk,
                                   drafter=drafter, d_kv=d_kv, image_embeds=image_embeds,
                                   image_token_id=image_token_id, position_ids_3d=position_ids_3d, rope_delta=rope_delta)

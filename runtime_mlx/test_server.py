@@ -955,6 +955,38 @@ def test_qwen4_disk_prompt_cache_delta_and_restart() -> None:
             assert bool(mx.array_equal(d_rest.raw_history[:, :24], s3["drafter"]["raw_history"]).item())
             assert bool(mx.array_equal(d_rest.last_hidden, s3["drafter"]["last_hidden"]).item())
 
+            # Cross-compat streaming restore (match_into_caches on existing files) + streaming save (store_from_caches)
+            c_stream = Qwen4CacheMLX(cfg, max_seq=64, kv_mode=kv_mode)
+            d_stream = Qwen4NativeMTPCacheMLX(mtp_cfg, max_seq=64)
+            reused = pc2.match_into_caches(list(range(30)), c_stream, d_stream, model_key="run3", disk_key=dkey)
+            assert reused == 24
+            assert c_stream.seen_tokens == 24 and d_stream.seen == 24
+            for name in Qwen4CacheMLX._kv_names:
+                for li, arr in s3["target"][name].items():
+                    assert bool(mx.array_equal(getattr(c_stream, name)[li][:, :, :24], arr).item())
+            assert bool(mx.array_equal(d_stream.raw_history[:, :24], s3["drafter"]["raw_history"]).item())
+
+            # Extend in-place to 32 tokens and stream-save directly from live caches (no snapshot_cpu!)
+            c_stream.append_kv(1, 24, k_full[:, :, 24:32], v_full[:, :, 24:32])
+            c_stream.qsa_k_cmp[1][:, 6:8] = cmp_full[:, 6:8]
+            c_stream.seen_tokens = 32
+            d_stream.append_kv(0, 24, k_full[:, :, 24:32], v_full[:, :, 24:32])
+            d_stream.qsa_k_cmp[0][:, 6:8] = cmp_full[:, 6:8]
+            d_stream.raw_history[:, 24:32] = rh_full[:, 24:32]
+            d_stream.seen_tokens = 32
+            pc2.store_from_caches(list(range(32)), c_stream, d_stream, model_key="run3", disk_key=dkey)
+
+            # Reload in brand-new cache via match_into_caches and check bit-exact 32-tok parity!
+            pc3 = Qwen4PromptCache(max_entries=0, min_tokens=4, cache_dir=td, max_disk_gb=1.0)
+            c_final = Qwen4CacheMLX(cfg, max_seq=64, kv_mode=kv_mode)
+            d_final = Qwen4NativeMTPCacheMLX(mtp_cfg, max_seq=64)
+            assert pc3.match_into_caches(list(range(36)), c_final, d_final, model_key="run4", disk_key=dkey) == 32
+            for name in Qwen4CacheMLX._kv_names:
+                for li, arr in getattr(c_stream, name).items():
+                    assert bool(mx.array_equal(getattr(c_final, name)[li][:, :, :32], arr[:, :, :32]).item())
+            assert bool(mx.array_equal(c_final.qsa_k_cmp[1][:, :8], cmp_full[:, :8]).item())
+            assert bool(mx.array_equal(d_final.raw_history[:, :32], rh_full[:, :32]).item())
+
 
 def main() -> None:
     test_output_parser()
