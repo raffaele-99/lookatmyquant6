@@ -940,6 +940,7 @@ def _emit_decode_ch16(
     dequant_out_expr: str = "",
     stage_rtr: bool = False,
     item_lut: str | None = None,
+    acc_f32: bool = False,
 ):
     """Decode 16 columns into a dot product or scaled half weights.
 
@@ -1067,7 +1068,7 @@ def _emit_decode_ch16(
         else:
             a(f"            uint w0v = p[0], w1v = (w0 + 1u < {wpr_c}u) ? p[1] : 0u, w2v = (w0 + 2u < {wpr_c}u) ? p[2] : 0u;")
             a("            if (o != 0u) { w0v = (w0v >> 16u) | (w1v << 16u); w1v = (w1v >> 16u) | (w2v << 16u); w2v >>= 16u; }")
-        if mode == "dot":
+        if mode == "dot" and not acc_f32:
             for b in range(t_or_c):
                 a(f"            half hs{b} = 0.0h;")
         for i in range(0, 16, 2):
@@ -1081,9 +1082,12 @@ def _emit_decode_ch16(
                 q = i // 4
                 sub = "xy" if (i % 4 == 0) else "zw"
                 for b in range(t_or_c):
-                    a(f"              hs{b} += dot(v, {x_expr_fn(b, q)}.{sub});")
+                    if acc_f32:
+                        a(f"              {acc_expr_fn(b)} += dot(float2(v), float2({x_expr_fn(b, q)}.{sub}));")
+                    else:
+                        a(f"              hs{b} += dot(v, {x_expr_fn(b, q)}.{sub});")
                 a("            }")
-        if mode == "dot":
+        if mode == "dot" and not acc_f32:
             for b in range(t_or_c):
                 a(f"            {acc_expr_fn(b)} += (float)hs{b};")
 
@@ -1881,7 +1885,8 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
                     ptr_expr=f"ecodes + (ulong)row * {wpr_c}u",
                     wpr_expr=f"{wpr_c}u",
                     stage_rtr=stage_rtr,
-                    item_lut=_moe_scalar_lut(fids, fid),
+                    item_lut=None if (n >= 1024 and fid in (4, 5)) else _moe_scalar_lut(fids, fid),
+                    acc_f32=bool(_moe_scalar_fids(fids)) and n >= 1024 and fid in (4, 5),
                     mode="dot",
                     t_or_c=c_val,
                     x_expr_fn=lambda b, q: f"x{b}[{q}]",
@@ -2048,7 +2053,8 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
             ptr_expr=f"ecodes + (ulong)row * {wpr_c}u",
             wpr_expr=f"{wpr_c}u",
             stage_rtr=stage_rtr,
-            item_lut=_moe_scalar_lut(fids, fid),
+            item_lut=None if (n >= 1024 and fid in (4, 5)) else _moe_scalar_lut(fids, fid),
+            acc_f32=bool(_moe_scalar_fids(fids)) and n >= 1024 and fid in (4, 5),
             mode="dot",
             t_or_c=1,
             x_expr_fn=lambda b, q: f"x0[{q}]",
