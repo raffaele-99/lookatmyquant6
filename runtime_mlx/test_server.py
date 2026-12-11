@@ -987,6 +987,26 @@ def test_qwen4_disk_prompt_cache_delta_and_restart() -> None:
             assert bool(mx.array_equal(c_final.qsa_k_cmp[1][:, :8], cmp_full[:, :8]).item())
             assert bool(mx.array_equal(d_final.raw_history[:, :32], rh_full[:, :32]).item())
 
+            # Verify startup sweeps stale .tmp and orphan .safetensors files
+            stale_tmp = Path(td) / ".qwen4_deadbeef.tmp.safetensors"
+            orphan_st = Path(td) / "qwen4_orphan_1234.safetensors"
+            stale_tmp.write_bytes(b"junk")
+            orphan_st.write_bytes(b"junk")
+            pc_clean = Qwen4PromptCache(max_entries=0, min_tokens=4, cache_dir=td, max_disk_gb=1.0)
+            assert not stale_tmp.exists() and not orphan_st.exists()
+
+            # Verify superseded-chain pruning when compacting to a new base while keeping distinct chats intact
+            other_toks = [100 + i for i in range(12)]
+            pc_clean.store(other_toks, s1, model_key="other", disk_key=dkey)
+            # Push first conversation past MAX_QWEN4_DELTA_CHAIN (currently depth 3 at 32 tok -> extend up to 40)
+            for n_t in (33, 34, 35, 36, 37, 38):
+                pc_clean.store(list(range(n_t)), make_snap(kv_mode, n_t, k_full, v_full, cmp_full, rh_full), model_key="c", disk_key=dkey)
+            # After compacting at depth 8 (n_t=37), older superseded chain (12..36) is pruned, while `other_toks` survives!
+            remaining = [m["tokens"] for m in pc_clean._disk_index.values()]
+            assert other_toks in remaining, "Unrelated conversation should never be pruned"
+            assert list(range(12)) not in remaining, "Superseded old chain should be pruned on base compaction"
+            assert list(range(38)) in remaining
+
 
 def main() -> None:
     test_output_parser()

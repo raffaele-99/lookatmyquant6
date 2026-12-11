@@ -4180,6 +4180,12 @@ class Qwen4PromptCache(CudaPromptCache):
     def _load_disk_index(self) -> None:
         self._disk_index.clear()
         assert self.cache_dir is not None
+        # Sweep stale temp files left by an abrupt SIGKILL / power loss.
+        for tmp in self.cache_dir.glob(".qwen4_*.tmp*"):
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         for mp in sorted(self.cache_dir.glob("qwen4_*.meta.json")):
             try:
                 meta = json.loads(mp.read_text())
@@ -4187,10 +4193,19 @@ class Qwen4PromptCache(CudaPromptCache):
                 if meta.get("version") != CACHE_FORMAT_VERSION:
                     continue
                 if not self._tensor_path(eid).exists():
+                    mp.unlink(missing_ok=True)
                     continue
                 self._disk_index[eid] = meta
             except Exception:
                 continue
+        # Remove orphaned .safetensors files that have no matching indexed meta.
+        for tp in self.cache_dir.glob("qwen4_*.safetensors"):
+            eid = tp.name[: -len(".safetensors")]
+            if eid not in self._disk_index:
+                try:
+                    tp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _resolve_chain(self, eid: str) -> list[tuple[dict[str, Any], Path]] | None:
         chain: list[tuple[dict[str, Any], Path]] = []
@@ -4222,6 +4237,36 @@ class Qwen4PromptCache(CudaPromptCache):
                 if ids[:n] == toks and self._resolve_chain(meta["id"]) is not None:
                     best = meta
         return best
+
+    def _prune_superseded(self, new_eid: str) -> None:
+        """When a fresh base snapshot is written, prune older unreferenced strict-prefix chains of the same conversation."""
+        if self.cache_dir is None or new_eid not in self._disk_index:
+            return
+        new_meta = self._disk_index[new_eid]
+        if new_meta.get("parent_id") is not None:
+            return
+        dkey = new_meta.get("disk_key")
+        toks = new_meta["tokens"]
+        n_new = len(toks)
+        while True:
+            referenced = {m.get("parent_id") for m in self._disk_index.values() if m.get("parent_id")}
+            doomed = [
+                eid for eid, m in self._disk_index.items()
+                if eid != new_eid
+                and eid not in referenced
+                and m.get("disk_key") == dkey
+                and len(m["tokens"]) < n_new
+                and toks[: len(m["tokens"])] == m["tokens"]
+            ]
+            if not doomed:
+                break
+            for eid in doomed:
+                self._disk_index.pop(eid, None)
+                for p in (self._meta_path(eid), self._tensor_path(eid)):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def _evict_disk(self) -> None:
         if self.max_disk_bytes <= 0 or self.cache_dir is None:
@@ -4343,6 +4388,8 @@ class Qwen4PromptCache(CudaPromptCache):
             }
             _atomic_write_json(self._meta_path(eid), meta)
             self._disk_index[eid] = meta
+            if parent_meta is None:
+                self._prune_superseded(eid)
             self._evict_disk()
         except Exception as e:
             print(f"[Qwen4PromptCache] save skipped: {e}", file=sys.stderr, flush=True)
@@ -4517,6 +4564,8 @@ class Qwen4PromptCache(CudaPromptCache):
             }
             _atomic_write_json(self._meta_path(eid), meta)
             self._disk_index[eid] = meta
+            if parent_meta is None:
+                self._prune_superseded(eid)
             self._evict_disk()
         except Exception as e:
             print(f"[Qwen4PromptCache] streaming save skipped: {e}", file=sys.stderr, flush=True)

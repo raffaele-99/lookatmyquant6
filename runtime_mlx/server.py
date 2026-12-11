@@ -1104,6 +1104,11 @@ class Engine:
             else:
                 self.prompt_cache = None
             self.max_concurrent = 1
+            # Cap MLX's idle Metal buffer pool so long-running sessions don't hoard fragmented KV buffers.
+            try:
+                mx.set_cache_limit(512 << 20)
+            except Exception:
+                pass
             mode_note = f", router={self.m.active_router_mode}" if getattr(self.m, "is_split", False) else ""
             disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
             log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{mode_note}{disk_note}, single-stream) in "
@@ -1393,6 +1398,9 @@ class Engine:
             log(f"prompt {len(ids)} tok (cached {reused}, prefill {prompt_s:.1f}s) | gen {n_gen} tok "
                 f"({n_gen / max(elapsed - prompt_s, 1e-9):.1f} tok/s) | effort {job['effort']} temp {job['temp']} | "
                 f"{finish or 'aborted'} | peak {mx.get_peak_memory() / 1e9:.2f} GB")
+            if len(ids) >= 8192:
+                import gc
+                gc.collect()
             mx.clear_cache()
         usage = {"prompt_tokens": len(ids), "completion_tokens": n_gen, "total_tokens": len(ids) + n_gen,
                  "prompt_tokens_details": {"cached_tokens": reused}}
