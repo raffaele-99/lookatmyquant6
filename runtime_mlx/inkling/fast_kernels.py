@@ -1752,6 +1752,23 @@ class DenseStage:
         parts = [x3[idx] @ W[lo:hi].T for idx, (lo, hi) in enumerate(self.slices)]
         return mx.concatenate(parts, axis=-1).astype(mx.float32)
 
+    def matmul_rotated_f16_prefix(self, x_rot_f16: mx.array, n_mats_sub: int, total_out_sub: int) -> mx.array:
+        """T=1 prefix matmul over the first `n_mats_sub` matrices (`total_out_sub` rows), zero extra weight RAM."""
+        if _is_m4():
+            rps, sg, ntg = (2, 4, 60) if total_out_sub > 10000 else ((2, 4, 160) if total_out_sub <= 3072 else (1, 4, 160))
+        else:
+            rps, sg, ntg = (2, 4, 160) if total_out_sub <= 3072 else (2, 8, 160)
+        kern = _make_dense_stage_kernel(self.n, self.fids, 1, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts)
+        mt = _u32(total_out_sub, n_mats_sub, ntg)
+        return kern(
+            template=[("N_MATS", n_mats_sub)],
+            inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
+            grid=(ntg * sg * 32, 1, 1),
+            threadgroup=(sg * 32, 1, 1),
+            output_shapes=[(1, total_out_sub)],
+            output_dtypes=[mx.float32],
+        )[0]
+
     def matmul_rotated_f16_parts(
         self,
         x_rot_f16: mx.array,
@@ -2386,7 +2403,14 @@ def _make_unified_moe_prefill_mpp_kernel(
             ha("      const uint r_loc = g_ch / C_PER_ROW, c_loc = g_ch - r_loc * C_PER_ROW;")
             ha("      const uint row = min(rbase + r_loc, m_rows - 1u);")
             ha("      const uint c = s_step * C_PER_ROW + c_loc;")
-            _emit_decode_ch16_tg(ha, fid, n, ptr_expr=f"ecodes + (ulong)row * {wpr_c}u", out_expr="tg_w + r_loc * KTILE + c_loc * 16u", scalar_lut=_moe_scalar_lut(fids, fid))
+            _emit_decode_ch16_tg(
+                ha,
+                fid,
+                n,
+                ptr_expr=f"ecodes + (ulong)row * {wpr_c}u",
+                out_expr="tg_w + r_loc * KTILE + c_loc * 16u",
+                scalar_lut=None if fid in (4, 5) else _moe_scalar_lut(fids, fid),
+            )
             ha("    }")
         ha("}")
 

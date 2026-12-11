@@ -72,6 +72,7 @@ from ..inkling.fast_kernels import (
     _moe_scalar_fids,
     _u32,
     build_fast_luts,
+    compute_moe_sorted_offsets,
 )
 from ..inkling.kernels import trellis_dense_matmul
 from ..inkling.model import logits_to_probs
@@ -312,6 +313,70 @@ _q4_rht2048_k = mx.fast.metal_kernel(
     input_names=["x", "signs"],
     output_names=["y"],
     source=_QWEN4_RHT2048_SRC,
+)
+
+# Multi-sign WHT-2048 directly into [nm, T, 2048] float16 for bucketed lm_head (zero broadcast/transpose copy!)
+_QWEN4_RHT2048_MULTI_SRC = """
+    const uint blk = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x; // 0..255
+    const uint lane = thread_index_in_simdgroup; // 0..31
+    const uint T = meta[0];
+    const uint mi = blk / T;
+    const uint t = blk - mi * T;
+    const device bfloat16_t* xp = x + (ulong)t * 2048u;
+    const device float* sp = signs + (ulong)mi * 2048u;
+    const uint base = tid * 8u;
+    float v[8];
+    #pragma unroll
+    for (uint k = 0; k < 8u; k++) v[k] = (float)xp[base + k] * sp[base + k];
+    { float a, b;
+      #pragma unroll
+      for (uint k = 0; k < 8u; k += 2u) { a = v[k]; b = v[k+1]; v[k] = a+b; v[k+1] = a-b; }
+      #pragma unroll
+      for (uint k = 0; k < 8u; k += 4u) {
+        a=v[k]; b=v[k+2]; v[k]=a+b; v[k+2]=a-b;
+        a=v[k+1]; b=v[k+3]; v[k+1]=a+b; v[k+3]=a-b;
+      }
+      #pragma unroll
+      for (uint k = 0; k < 4u; k++) { a = v[k]; b = v[k+4]; v[k] = a+b; v[k+4] = a-b; }
+    }
+    #pragma unroll
+    for (uint s = 0; s < 5u; s++) {
+        const uint d = 1u << s;
+        const bool hi = (lane & d) != 0u;
+        #pragma unroll
+        for (uint k = 0; k < 8u; k++) {
+            float o = simd_shuffle_xor(v[k], (ushort)d);
+            v[k] = hi ? (o - v[k]) : (v[k] + o);
+        }
+    }
+    threadgroup float tg[2048];
+    #pragma unroll
+    for (uint k = 0; k < 8u; k++) tg[base + k] = v[k];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint s = 0; s < 8u; s++) v[s] = tg[s * 256u + tid];
+    { float a, b;
+      #pragma unroll
+      for (uint k = 0; k < 8u; k += 2u) { a = v[k]; b = v[k+1]; v[k] = a+b; v[k+1] = a-b; }
+      #pragma unroll
+      for (uint k = 0; k < 8u; k += 4u) {
+        a=v[k]; b=v[k+2]; v[k]=a+b; v[k+2]=a-b;
+        a=v[k+1]; b=v[k+3]; v[k+1]=a+b; v[k+3]=a-b;
+      }
+      #pragma unroll
+      for (uint k = 0; k < 4u; k++) { a = v[k]; b = v[k+4]; v[k] = a+b; v[k+4] = a-b; }
+    }
+    constexpr float INV_S = 1.0f / 45.254833995939045f;
+    device half* yp = y + (ulong)blk * 2048u;
+    #pragma unroll
+    for (uint s = 0; s < 8u; s++) yp[s * 256u + tid] = (half)(v[s] * INV_S);
+"""
+_q4_rht2048_multi_k = mx.fast.metal_kernel(
+    name="qwen4_rht2048_multi_f16",
+    input_names=["x", "signs", "meta"],
+    output_names=["y"],
+    source=_QWEN4_RHT2048_MULTI_SRC,
 )
 
 # Fused SwiGLU(1024->512) + gather(s_dn[eid]) + WHT-512 -> float16 directly from float32 gu_y!
@@ -590,6 +655,89 @@ _QWEN4_GDN_STEP_MULTI_SRC = """
     }
 """
 
+_QWEN4_GDN_PRE_DYN_SRC = """
+    // Fused dynamic-T conv1d(k=4) + SiLU + Q/K L2-norm for prefill chunks (no hist buffer, 1 launch).
+    // Grid: (CD, 1, 1), Threadgroup: (DK, 1, 1).
+    const uint c = thread_position_in_grid.x;
+    const uint head = c / DK;
+    const uint T_steps = t_meta[0];
+    float s0 = cs[c], s1 = cs[CD + c], s2 = cs[2 * CD + c];
+    const float w0 = w[c], w1 = w[CD + c], w2 = w[2 * CD + c], w3 = w[3 * CD + c];
+    threadgroup float red[DK / 32];
+    for (uint t = 0; t < T_steps; ++t) {
+        const float s3 = (float)qkv[(ulong)t * CD + c];
+        float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+        v = float(ACT(v / (1.0f + metal::precise::exp(-v))));
+        s0 = s1; s1 = s2; s2 = s3;
+        float ss = simd_sum(v * v);
+        if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ss = 0.0f;
+        for (uint i = 0; i < DK / 32; i++) ss += red[i];
+        if (head < 2 * HK) {
+            v *= metal::precise::rsqrt(ss + 1e-6f) * (head < HK ? metal::precise::rsqrt((float)DK) : 1.0f);
+        }
+        out[(ulong)t * CD + c] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    cs_out[c] = s0;
+    cs_out[CD + c] = s1;
+    cs_out[2 * CD + c] = s2;
+"""
+
+_QWEN4_GDN_STEP_DYN_SRC = """
+    // Fused dynamic-T GDN recurrence for prefill chunks keeping state S in registers (1 DRAM read + 1 write!).
+    // Grid: (32, DV, HV), Threadgroup: (32, 1, 1). state layout: [HV, DV, DK].
+    const uint hv = thread_position_in_grid.z;
+    const uint hk = hv / (HV / HK);
+    constexpr int n_per_t = DK / 32;
+    const uint dk_idx = thread_position_in_threadgroup.x;
+    const uint dv_idx = thread_position_in_grid.y;
+    const uint T_steps = t_meta[0];
+    const device float* i_state = state_in + ((ulong)hv * DV + dv_idx) * DK;
+    device float* o_state = state_out + ((ulong)hv * DV + dv_idx) * DK;
+    const float a_en = A_exp_neg[hv];
+    const float dtb = dt_bias[hv];
+    const ulong x_stride = 2u * HK * DK + HV * DV;
+    const ulong y_stride = (ulong)HV * DV;
+    float st[n_per_t];
+    #pragma unroll
+    for (int i = 0; i < n_per_t; ++i) {
+        st[i] = i_state[n_per_t * dk_idx + i];
+    }
+    for (uint t = 0; t < T_steps; ++t) {
+        const device float* xt = x + (ulong)t * x_stride;
+        const device float* q_ = xt + hk * DK;
+        const device float* k_ = xt + HK * DK + hk * DK;
+        const float sp = a_p[(ulong)t * HV + hv] + dtb;
+        const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
+        const float g = metal::precise::exp(a_en * softp);
+        const float beta = 1.0f / (1.0f + metal::precise::exp(-b_p[(ulong)t * HV + hv]));
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {
+            const uint s_idx = n_per_t * dk_idx + i;
+            st[i] = st[i] * g;
+            kv_mem += st[i] * k_[s_idx];
+        }
+        kv_mem = simd_sum(kv_mem);
+        const float delta = (xt[2u * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
+        float o = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {
+            const uint s_idx = n_per_t * dk_idx + i;
+            st[i] = st[i] + k_[s_idx] * delta;
+            o += st[i] * q_[s_idx];
+        }
+        o = simd_sum(o);
+        if (thread_index_in_simdgroup == 0) y[(ulong)t * y_stride + hv * DV + dv_idx] = o;
+    }
+    #pragma unroll
+    for (int i = 0; i < n_per_t; ++i) {
+        o_state[n_per_t * dk_idx + i] = st[i];
+    }
+"""
+
 _q4_gdn_pre_multi_k = mx.fast.metal_kernel(
     name="qwen4_gdn_pre_multi",
     input_names=["qkv", "cs", "w"],
@@ -601,6 +749,18 @@ _q4_gdn_step_multi_k = mx.fast.metal_kernel(
     input_names=["x", "a_p", "b_p", "A_exp_neg", "dt_bias", "state_in"],
     output_names=["y", "state_out"],
     source=_QWEN4_GDN_STEP_MULTI_SRC,
+)
+_q4_gdn_pre_dyn_k = mx.fast.metal_kernel(
+    name="qwen4_gdn_pre_dyn",
+    input_names=["qkv", "cs", "w", "t_meta"],
+    output_names=["out", "cs_out"],
+    source=_QWEN4_GDN_PRE_DYN_SRC,
+)
+_q4_gdn_step_dyn_k = mx.fast.metal_kernel(
+    name="qwen4_gdn_step_dyn",
+    input_names=["x", "a_p", "b_p", "A_exp_neg", "dt_bias", "state_in", "t_meta"],
+    output_names=["y", "state_out"],
+    source=_QWEN4_GDN_STEP_DYN_SRC,
 )
 _q4_gdn_post_ks: dict[tuple[float, bool], Any] = {}
 
@@ -1001,7 +1161,13 @@ class PackedQwen4LMHeadMLX:
             st_g = _Qwen4DenseStage(items, self.D, fast_luts)
             s_in_g = mx.stack([b["s_in"].astype(mx.float32) for b in cur_q], axis=0)
             mx.eval(s_in_g)
-            self._fast_groups.append({"kind": "stage", "stage": st_g, "s_in": s_in_g, "n_mats": len(cur_q)})
+            self._fast_groups.append({
+                "kind": "stage",
+                "stage": st_g,
+                "s_in": s_in_g,
+                "n_mats": len(cur_q),
+                "bucket_rows": [int(b["m"]) for b in cur_q],
+            })
             for bucket in cur_q:
                 # The stage owns these buckets for decode and prefill alike.
                 for key in ("codes", "scales", "s_in", "lut"):
@@ -1017,6 +1183,58 @@ class PackedQwen4LMHeadMLX:
         _flush()
         mx.eval(self.inv_perm)
 
+        # Lossless draft-only frequency-bucket pruning (0 extra weight RAM!):
+        # Buckets 0..9 hold the 65,812 hottest tokens (~98-100% coverage) in ~90 MB vs 385 MB full head!
+        n_draft_bk = int(os.environ.get("LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS", "10"))
+        self._draft_cfg: tuple[int, int, mx.array] | None = None
+        if (
+            n_draft_bk >= 2
+            and len(self._fast_groups) == 2
+            and self._fast_groups[0]["kind"] == "single"
+            and self._fast_groups[1]["kind"] == "stage"
+            and n_draft_bk < len(self.buckets)
+        ):
+            stage_mats = n_draft_bk - 1
+            stage_rows = sum(self._fast_groups[1]["bucket_rows"][:stage_mats])
+            total_draft = int(self._fast_groups[0]["bucket"]["m"]) + stage_rows
+            d_ids = mx.array(full_order[:total_draft], dtype=mx.int32)
+            mx.eval(d_ids)
+            self._draft_cfg = (stage_mats, stage_rows, d_ids)
+
+    @property
+    def can_draft_vocab(self) -> bool:
+        return self._draft_cfg is not None and self._repacked_q is None
+
+    def draft_logits(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        """Fast T=1 draft-only logits over the top frequency buckets (zero inv_perm, zero extra weight RAM)."""
+        assert self._draft_cfg is not None
+        stage_mats, stage_rows, d_ids = self._draft_cfg
+        orig = x.shape[:-1]
+        x2 = x.reshape(-1, self.D)
+        assert x2.shape[0] == 1
+        bk0 = self._fast_groups[0]["bucket"]
+        y0 = _packed_matvec_mx(
+            x2, bk0["fmt"], bk0["dense"] if bk0["fmt"] == "fp16" else bk0["codes"],
+            bk0.get("scales"), bk0.get("lut", self.luts.get(bk0["fmt"])),
+            bk0["m"], self.D, s_in=bk0.get("s_in"),
+        )
+        g1 = self._fast_groups[1]
+        s_sub = g1["s_in"][:stage_mats]
+        if self.D == 2048 and x2.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
+            xr = _q4_rht2048_multi_k(
+                inputs=[x2, s_sub, _u32(1)],
+                grid=(stage_mats * 256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(stage_mats, 1, 2048)],
+                output_dtypes=[mx.float16],
+            )[0]
+        else:
+            x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (1, stage_mats, self.D))
+            xr = _rot_apply_vec(x_tnm, s_sub, transpose=False).transpose(1, 0, 2).astype(mx.float16)
+        y1 = g1["stage"].matmul_rotated_f16_prefix(xr, stage_mats, stage_rows)
+        y = mx.concatenate([y0.astype(mx.float32), y1], axis=-1)
+        return y.reshape(*orig, y.shape[-1]), d_ids
+
     def __call__(self, x: mx.array) -> mx.array:
         if self._repacked_q is not None:
             wq, sc, bi, bits = self._repacked_q
@@ -1031,8 +1249,17 @@ class PackedQwen4LMHeadMLX:
         for g in self._fast_groups:
             if g["kind"] == "stage":
                 nm = g["n_mats"]
-                x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (T, nm, self.D))
-                xr = _rot_apply_vec(x_tnm, g["s_in"], transpose=False).transpose(1, 0, 2).astype(mx.float16)
+                if self.D == 2048 and x2.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
+                    xr = _q4_rht2048_multi_k(
+                        inputs=[x2, g["s_in"], _u32(T)],
+                        grid=(nm * T * 256, 1, 1),
+                        threadgroup=(256, 1, 1),
+                        output_shapes=[(nm, T, 2048)],
+                        output_dtypes=[mx.float16],
+                    )[0]
+                else:
+                    x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (T, nm, self.D))
+                    xr = _rot_apply_vec(x_tnm, g["s_in"], transpose=False).transpose(1, 0, 2).astype(mx.float16)
                 parts.append(g["stage"].matmul_rotated_f16(xr, T))
             else:
                 bk = g["bucket"]
@@ -1340,9 +1567,11 @@ class PackedQwen4MoEMLX:
         return project("dn", df, dn, mid, None, self.H, self.I, self.dn_luts)
 
     def _fast_experts(self, x, part, top_w, sh):
-        """Apply the routed experts to at most 256 token/expert pairs."""
+        """Apply the routed experts (decode grouped <=256 slots, or MPP Neural Accelerator prefill >256)."""
         k = part.shape[1]
         eids = part.reshape(-1).astype(mx.uint32)
+        n_slots = eids.shape[0]
+        sorted_cache = compute_moe_sorted_offsets(eids, self.E) if n_slots > _MAX_ROUTED_SLOTS else None
         if self.H == 2048 and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
             xr_gu = _q4_rht2048_k(
                 inputs=[x, self.gu_s_in],
@@ -1358,9 +1587,9 @@ class PackedQwen4MoEMLX:
             x_rep = mx.repeat(x, k, axis=0)
             xr_rep = mx.repeat(xr_gu, k, axis=0)
             x_nv = _block16_rht_in_mx(x_rep, self._gu_s_blk_all[eids]).astype(mx.float16)
-            gu_y = self._gu_side(xr_rep, eids, x_div=1, x_raw_f16=x_nv)
+            gu_y = self._gu_side(xr_rep, eids, x_div=1, sorted_cache=sorted_cache, x_raw_f16=x_nv)
         else:
-            gu_y = self._gu_side(xr_gu, eids, x_div=k)
+            gu_y = self._gu_side(xr_gu, eids, x_div=k, sorted_cache=sorted_cache)
 
         if (
             self.I == 512
@@ -1369,7 +1598,6 @@ class PackedQwen4MoEMLX:
             and x.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
         ):
-            n_slots = eids.shape[0]
             xr_dn = _q4_swiglu_rht512_k(
                 inputs=[gu_y, self._dn_s_in_all, eids],
                 grid=(n_slots * 256, 1, 1),
@@ -1377,16 +1605,16 @@ class PackedQwen4MoEMLX:
                 output_shapes=[(n_slots, 512)],
                 output_dtypes=[mx.float16],
             )[0]
-            dn_y = self._dn_side(xr_dn, eids, x_div=1)
+            dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache)
         else:
             gu_out = _rotate_expert_output(gu_y, eids, self._gu_s_out_all, self._gu_out_mask).astype(x.dtype)
             mid = _pc_swiglu_c(gu_out, self.I)
             xr_dn = _rot_apply_vec(mid, self._dn_s_in_all[eids], transpose=False).astype(mx.float16)
             if self._dn_s_blk_all is not None:
                 mid_nv = _block16_rht_in_mx(mid, self._dn_s_blk_all[eids]).astype(mx.float16)
-                dn_y = self._dn_side(xr_dn, eids, x_div=1, x_raw_f16=mid_nv)
+                dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache, x_raw_f16=mid_nv)
             else:
-                dn_y = self._dn_side(xr_dn, eids, x_div=1)
+                dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache)
         dn_out = _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
 
         return _moe_reduce_c(dn_out, top_w, sh, x.shape[0], k, self.H)
@@ -1405,7 +1633,13 @@ class PackedQwen4MoEMLX:
         part, top_w = _moe_route_c(x, self.router_w, k, kth, self.cfg.norm_topk_prob)
 
         run = self._fast_experts if self._fast_moe else self._stream_experts
-        chunk_n = max(1, _MAX_ROUTED_SLOTS // k) if self._fast_moe or self._streamed_sides else N
+        if self._fast_moe:
+            # Whole-RAM UnifiedMoESide supports >256 slots via M5/M6 Neural Accelerator MPP prefill (up to 4096 slots).
+            chunk_n = max(1, 4096 // k) if mx.default_device() == mx.gpu else max(1, _MAX_ROUTED_SLOTS // k)
+        elif self._streamed_sides:
+            chunk_n = max(1, _MAX_ROUTED_SLOTS // k)
+        else:
+            chunk_n = N
         if N <= chunk_n:
             return run(x, part, top_w, sh).reshape(B, T, H)
         chunks = []
@@ -1835,6 +2069,169 @@ def _gather_kv(parts, indices: mx.array, bits: int) -> mx.array:
     return _unpack_kv(rows, bits)
 
 
+@lru_cache(maxsize=8)
+def _make_qsa_sdpa_kernel(bits: int, split_k: bool):
+    """Fused sparse-gather online-softmax Metal QSA SDPA for GQA 16:2 dim=256 (zero gathered KV copy!)."""
+    if bits == 0:
+        in_names = ["q", "k_cache", "v_cache", "indices", "valid", "meta"]
+        load_kv = """
+            const ulong row_off = ((ulong)h_kv * cap + (ulong)pos) * 256u + (ulong)d0;
+            #pragma unroll
+            for (uint k = 0; k < 8u; k++) {
+                tg_k[sg * 256u + d0 + k] = k_cache[row_off + k];
+                tg_v[sg * 256u + d0 + k] = v_cache[row_off + k];
+            }
+        """
+    elif bits == 8:
+        in_names = ["q", "k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias", "indices", "valid", "meta"]
+        load_kv = """
+            const ulong w_off = ((ulong)h_kv * cap + (ulong)pos) * 64u + (ulong)(lane * 2u);
+            const ulong s_off = ((ulong)h_kv * cap + (ulong)pos) * 8u + (ulong)(lane >> 2u);
+            const uint kw0 = k_cache[w_off], kw1 = k_cache[w_off + 1u];
+            const float ks = (float)k_scale[s_off], kb = (float)k_bias[s_off];
+            const uint vw0 = v_cache[w_off], vw1 = v_cache[w_off + 1u];
+            const float vs = (float)v_scale[s_off], vb = (float)v_bias[s_off];
+            tg_k[sg * 256u + d0 + 0u] = (bfloat16_t)((float)(kw0 & 255u) * ks + kb);
+            tg_k[sg * 256u + d0 + 1u] = (bfloat16_t)((float)((kw0 >> 8u) & 255u) * ks + kb);
+            tg_k[sg * 256u + d0 + 2u] = (bfloat16_t)((float)((kw0 >> 16u) & 255u) * ks + kb);
+            tg_k[sg * 256u + d0 + 3u] = (bfloat16_t)((float)(kw0 >> 24u) * ks + kb);
+            tg_k[sg * 256u + d0 + 4u] = (bfloat16_t)((float)(kw1 & 255u) * ks + kb);
+            tg_k[sg * 256u + d0 + 5u] = (bfloat16_t)((float)((kw1 >> 8u) & 255u) * ks + kb);
+            tg_k[sg * 256u + d0 + 6u] = (bfloat16_t)((float)((kw1 >> 16u) & 255u) * ks + kb);
+            tg_k[sg * 256u + d0 + 7u] = (bfloat16_t)((float)(kw1 >> 24u) * ks + kb);
+            tg_v[sg * 256u + d0 + 0u] = (bfloat16_t)((float)(vw0 & 255u) * vs + vb);
+            tg_v[sg * 256u + d0 + 1u] = (bfloat16_t)((float)((vw0 >> 8u) & 255u) * vs + vb);
+            tg_v[sg * 256u + d0 + 2u] = (bfloat16_t)((float)((vw0 >> 16u) & 255u) * vs + vb);
+            tg_v[sg * 256u + d0 + 3u] = (bfloat16_t)((float)(vw0 >> 24u) * vs + vb);
+            tg_v[sg * 256u + d0 + 4u] = (bfloat16_t)((float)(vw1 & 255u) * vs + vb);
+            tg_v[sg * 256u + d0 + 5u] = (bfloat16_t)((float)((vw1 >> 8u) & 255u) * vs + vb);
+            tg_v[sg * 256u + d0 + 6u] = (bfloat16_t)((float)((vw1 >> 16u) & 255u) * vs + vb);
+            tg_v[sg * 256u + d0 + 7u] = (bfloat16_t)((float)(vw1 >> 24u) * vs + vb);
+        """
+    else:  # bits == 4
+        in_names = ["q", "k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias", "indices", "valid", "meta"]
+        load_kv = """
+            const ulong w_off = ((ulong)h_kv * cap + (ulong)pos) * 32u + (ulong)lane;
+            const ulong s_off = ((ulong)h_kv * cap + (ulong)pos) * 8u + (ulong)(lane >> 2u);
+            const uint kw = k_cache[w_off], vw = v_cache[w_off];
+            const float ks = (float)k_scale[s_off], kb = (float)k_bias[s_off];
+            const float vs = (float)v_scale[s_off], vb = (float)v_bias[s_off];
+            #pragma unroll
+            for (uint k = 0; k < 8u; k++) {
+                tg_k[sg * 256u + d0 + k] = (bfloat16_t)((float)((kw >> (k * 4u)) & 15u) * ks + kb);
+                tg_v[sg * 256u + d0 + k] = (bfloat16_t)((float)((vw >> (k * 4u)) & 15u) * vs + vb);
+            }
+        """
+
+    if split_k:
+        range_code = """
+            const uint sp = threadgroup_position_in_grid.z;
+            const uint n_splits = meta[3];
+            const uint h_kv = threadgroup_position_in_grid.y % kv_heads;
+            const uint t = threadgroup_position_in_grid.y / kv_heads;
+            const uint chunk = (count + n_splits - 1u) / n_splits;
+            const uint j_start = sp * chunk;
+            const uint j_end = min(count, j_start + chunk);
+        """
+        out_names = ["o_part", "lse_part"]
+        out_code = """
+            const ulong o_off = ((((ulong)sp * n_heads + h_q) * length + t) * 256u) + d0;
+            const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            #pragma unroll
+            for (uint k = 0; k < 8u; k++) o_part[o_off + k] = o_reg[k] * inv_l;
+            if (lane == 0u) {
+                lse_part[((ulong)sp * n_heads + h_q) * length + t] = (l_i > 0.0f) ? (m_i + metal::log(l_i)) : -1e38f;
+            }
+        """
+    else:
+        range_code = """
+            const uint t = threadgroup_position_in_grid.y;
+            const uint h_kv = threadgroup_position_in_grid.z;
+            const uint j_start = 0u;
+            const uint j_end = count;
+        """
+        out_names = ["out"]
+        out_code = """
+            const ulong o_off = (((ulong)h_q * length + t) * 256u) + d0;
+            const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            #pragma unroll
+            for (uint k = 0; k < 8u; k++) out[o_off + k] = (bfloat16_t)(o_reg[k] * inv_l);
+        """
+
+    src = f"""
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint length = meta[0];
+        const uint count = meta[1];
+        const uint cap = meta[2];
+        const uint kv_heads = 2u;
+        const uint n_heads = 16u;
+        {range_code}
+        const uint h_q = h_kv * 8u + sg;
+        const uint d0 = lane * 8u;
+
+        constexpr float SCALE = 0.0625f; // 1 / sqrt(256)
+        const ulong q_off = (((ulong)h_q * length + t) * 256u) + d0;
+        float q_reg[8];
+        #pragma unroll
+        for (uint k = 0; k < 8u; k++) q_reg[k] = (float)q[q_off + k] * SCALE;
+
+        float o_reg[8];
+        #pragma unroll
+        for (uint k = 0; k < 8u; k++) o_reg[k] = 0.0f;
+        float m_i = -1e38f;
+        float l_i = 0.0f;
+
+        threadgroup bfloat16_t tg_k[8u * 256u];
+        threadgroup bfloat16_t tg_v[8u * 256u];
+        threadgroup uint tg_val[8];
+
+        const ulong idx_base = (ulong)t * count;
+        for (uint j0 = j_start; j0 < j_end; j0 += 8u) {{
+            const uint j = j0 + sg;
+            const bool ok = (j < j_end) && (valid[idx_base + j] != 0);
+            if (lane == 0u) tg_val[sg] = ok ? 1u : 0u;
+            if (ok) {{
+                const int pos = indices[idx_base + j];
+                {load_kv}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint r = 0; r < 8u; r++) {{
+                if (tg_val[r] == 0u) continue;
+                const uint ro = r * 256u + d0;
+                float acc = 0.0f;
+                #pragma unroll
+                for (uint k = 0; k < 8u; k++) acc = fma(q_reg[k], (float)tg_k[ro + k], acc);
+                const float s = simd_sum(acc);
+                const float m_new = max(m_i, s);
+                const float alpha = (l_i > 0.0f) ? metal::exp(m_i - m_new) : 0.0f;
+                const float p = metal::exp(s - m_new);
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+                #pragma unroll
+                for (uint k = 0; k < 8u; k++) o_reg[k] = fma(p, (float)tg_v[ro + k], o_reg[k] * alpha);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        {out_code}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_qsa_sdpa_b{bits}_sk{int(split_k)}",
+        input_names=in_names,
+        output_names=out_names,
+        source=src,
+    )
+
+
+@mx.compile
+def _qsa_split_merge_c(o_part: mx.array, lse_part: mx.array) -> mx.array:
+    m_max = mx.max(lse_part, axis=0, keepdims=True)
+    w = mx.exp(lse_part - m_max)
+    w = w / mx.maximum(mx.sum(w, axis=0, keepdims=True), 1e-30)
+    return mx.sum(o_part * mx.expand_dims(w, axis=-1), axis=0, keepdims=True).astype(mx.bfloat16)
+
+
 def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budget: int, bits: int):
     b, heads, length, dim = q.shape
     end = start + length
@@ -1851,20 +2248,74 @@ def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budg
                                                               mask="causal" if hi - t > 1 else None))
         return tiles[0] if len(tiles) == 1 else mx.concatenate(tiles, axis=2)
 
+    use_fast_qsa = (
+        b == 1
+        and heads == 16
+        and k_parts[0].shape[1] == 2
+        and dim == 256
+        and bits in (0, 4, 8)
+        and q.dtype == mx.bfloat16
+        and mx.default_device() == mx.gpu
+    )
     offsets = mx.arange(gs)
     outputs = []
-    # At production head dimensions, gathering 16 queries' K and V together
-    # would use 64 MiB. Rank 16 at once, then materialize only what fits.
+    keys = (groups[:, :end // gs].astype(mx.float32).transpose(0, 2, 1)
+            if end // gs > budget // gs else None)
+    if use_fast_qsa:
+        cap = int(k_parts[0].shape[2])
+        n_groups_max = max(1, end // gs)
+        score_tile = max(16, min(64, (16 << 20) // max(1, iq.shape[2] * n_groups_max * 4)))
+        kv_in = [*k_parts, *v_parts]
+        for t in range(0, length, score_tile):
+            n = min(score_tile, length - t)
+            counts = mx.arange(start + t + 1, start + t + n + 1)[None, :, None]
+            complete = counts // gs
+            n_groups = (start + t + n) // gs
+            keep = min(budget // gs, n_groups)
+            candidates = mx.arange(n_groups)
+            if keep == n_groups:
+                selected = mx.broadcast_to(candidates, (1, n, keep)).astype(mx.int32)
+            else:
+                iq_tile = iq[:, t:t + n].reshape(1, n * iq.shape[2], -1).astype(mx.float32)
+                scores = mx.maximum(iq_tile @ keys[:, :, :n_groups], 0).reshape(1, n, iq.shape[2], n_groups).sum(axis=2)
+                scores = mx.where(candidates < complete, scores, -mx.inf)
+                selected = mx.argsort(-scores, axis=-1)[..., :keep].astype(mx.int32)
+            tokens = (selected[..., None] * gs + offsets).reshape(1, n, keep * gs)
+            tails = mx.broadcast_to(complete * gs + offsets, (1, n, gs))
+            indices = mx.contiguous(mx.minimum(mx.concatenate([tokens, tails], axis=-1), end - 1).astype(mx.int32))
+            valid_u8 = mx.contiguous(mx.concatenate([tokens < complete * gs, tails < counts], axis=-1).astype(mx.uint8))
+            count = int(indices.shape[-1])
+            qt = mx.contiguous(q[:, :, t:t + n])
+            if n <= 8:
+                n_sp = 8
+                kern = _make_qsa_sdpa_kernel(bits, split_k=True)
+                o_p, lse_p = kern(
+                    inputs=[qt, *kv_in, indices, valid_u8, _u32(n, count, cap, n_sp)],
+                    grid=(256, n * 2, n_sp),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(n_sp, 16, n, 256), (n_sp, 16, n)],
+                    output_dtypes=[mx.float32, mx.float32],
+                )
+                outputs.append(_qsa_split_merge_c(o_p, lse_p))
+            else:
+                kern = _make_qsa_sdpa_kernel(bits, split_k=False)
+                out = kern(
+                    inputs=[qt, *kv_in, indices, valid_u8, _u32(n, count, cap)],
+                    grid=(256, n, 2),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(1, 16, n, 256)],
+                    output_dtypes=[mx.bfloat16],
+                )[0]
+                outputs.append(out)
+        return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=2)
+
+    # Fallback path (non-256 dim, B>1, or CPU)
     row_bytes = sum(a.shape[-1] * a.itemsize for parts in (k_parts, v_parts) for a in parts)
     if bits:
         row_bytes += 2 * dim * q.itemsize
     gather_bytes = b * k_parts[0].shape[1] * (budget + gs) * row_bytes
-    # Keep large prefill chunks within 16 MiB, but never split/sync small verify blocks (T<=8).
     tile_cap = (48 << 20) if length <= 8 else (16 << 20)
     gather_tile = max(1, min(16, tile_cap // gather_bytes))
-    keys = (groups[:, :end // gs].astype(mx.float32).transpose(0, 2, 1)
-            if end // gs > budget // gs else None)
-    # Each query has a different gather. Fold the query tile into the SDPA batch.
     for t in range(0, length, 16):
         n = min(16, length - t)
         counts = mx.arange(start + t + 1, start + t + n + 1)[None, :, None]
@@ -1875,11 +2326,9 @@ def _qsa_attention(q, iq, groups, k_parts, v_parts, *, start: int, gs: int, budg
         if keep == n_groups:
             selected = mx.broadcast_to(candidates, (b, n, keep))
         else:
-            # [B, tile * indexer heads, D] avoids broadcasting all keys across queries.
             iq_tile = iq[:, t:t + n].reshape(b, n * iq.shape[2], -1).astype(mx.float32)
             scores = mx.maximum(iq_tile @ keys[:, :, :n_groups], 0).reshape(b, n, iq.shape[2], n_groups).sum(axis=2)
             scores = mx.where(candidates < complete, scores, -mx.inf)
-            # Stable ties select the same groups regardless of prefill chunk boundaries.
             selected = mx.argsort(-scores, axis=-1)[..., :keep].astype(mx.int32)
         tokens = (selected[..., None] * gs + offsets).reshape(b, n, keep * gs)
         tails = mx.broadcast_to(complete * gs + offsets, (b, n, gs))
@@ -2072,10 +2521,10 @@ class Qwen4DecoderLayerMLX:
         DK = self.cfg.linear_key_head_dim
         DV = self.cfg.linear_value_head_dim
 
-        # Keep verification through five proposals on the same recurrence as one-token decode.
+        # Keep decode, verify (T<=6), and prefill (not record_hist) on the fused register-resident Metal GDN kernels!
         if (
             B == 1
-            and 1 <= T <= 6
+            and (1 <= T <= 6 or not record_hist)
             and mx.default_device() == mx.gpu
             and cache is not None
             and self.cfg.linear_conv_kernel_dim == 4
@@ -2090,6 +2539,39 @@ class Qwen4DecoderLayerMLX:
             S_in = mx.zeros((HV, DV, DK), dtype=mx.float32) if S is None else S[0]
             post_k = _get_q4_gdn_post_k(self.cfg.rms_norm_eps, self.cfg.output_gate_type == "sigmoid")
             nw_f = self.gdn_norm_w.astype(mx.float32)
+
+            if T > 6:
+                a_f = a_p[0].astype(mx.float32)
+                b_f = b_p[0].astype(mx.float32)
+                t_m = _u32(T)
+                x_gdn, c_st_out = _q4_gdn_pre_dyn_k(
+                    inputs=[mixed_qkv[0], c_st_f, self.conv_w, t_m],
+                    template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
+                    grid=(CD, 1, 1),
+                    threadgroup=(DK, 1, 1),
+                    output_shapes=[(T, CD), (3, CD)],
+                    output_dtypes=[mx.float32, mx.float32],
+                )
+                y_gdn, S_out = _q4_gdn_step_dyn_k(
+                    inputs=[x_gdn, a_f, b_f, self.A_exp_neg, self.dt_bias, S_in, t_m],
+                    template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+                    grid=(32, DV, HV),
+                    threadgroup=(32, 1, 1),
+                    output_shapes=[(T, HV * DV), (HV, DV, DK)],
+                    output_dtypes=[mx.float32, mx.float32],
+                )
+                (core_f,) = post_k(
+                    inputs=[y_gdn.reshape(-1), z_raw[0].astype(mx.float32).reshape(-1), nw_f],
+                    template=[("DV", DV), ("ACT", x.dtype)],
+                    grid=(T * HV * DV, 1, 1),
+                    threadgroup=(DV, 1, 1),
+                    output_shapes=[(T * HV * DV,)],
+                    output_dtypes=[mx.float32],
+                )
+                cache.gdn_conv[self.layer_idx] = mx.expand_dims(c_st_out, axis=0).astype(mixed_qkv.dtype)
+                cache.gdn_rec[self.layer_idx] = mx.expand_dims(S_out, axis=0)
+                core_all = core_f.astype(x.dtype).reshape(1, T, HV * DV)
+                return self.out_proj(core_all)
 
             if T > 1:
                 # Fused multi-step GDN (3 launches instead of 3*T, and 1x state DRAM read/write instead of T*x!)
@@ -3703,6 +4185,7 @@ def stream_qwen4(
             draft_probs: list[mx.array] = []
             draft_q_idxs: list[mx.array] = []
             use_sparse_samp = sampling and 0 < top_k < model.config.vocab_size and (2.0**-126 <= temp <= 2.0**126)
+            use_draft_vocab = model.lm_head.can_draft_vocab and (not sampling or use_sparse_samp)
             h_d = h_cur
             if model.embed._gpu_dense is not None:
                 # Pipelined GPU draft loop: zero CPU-GPU syncs across all k_d draft steps!
@@ -3710,22 +4193,38 @@ def stream_qwen4(
                 draft_tok_mxs: list[mx.array] = []
                 for _ in range(k_d):
                     emb_d = model.embed.lookup_gpu(t_d_mx)
-                    if wide:
-                        lg_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                    if use_draft_vocab:
+                        if wide:
+                            mixed_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv, logits=None)
+                        else:
+                            h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                            mixed_d = h_d
+                        lg_d, d_vids = model.lm_head.draft_logits(mixed_d)
+                        if use_sparse_samp:
+                            lqi, qp = _sparse_topk_probs(lg_d[0, 0], temp, top_p, top_k)
+                            qi = d_vids[lqi]
+                            draft_q_idxs.append(qi)
+                            draft_probs.append(qp)
+                            tok_d = qi[_draw_token(qp, next_key())]
+                        else:
+                            tok_d = d_vids[mx.argmax(lg_d[0, 0])]
                     else:
-                        h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
-                        lg_d = model.lm_head(h_d)
-                    if use_sparse_samp:
-                        qi, qp = _sparse_topk_probs(lg_d[0, 0], temp, top_p, top_k)
-                        draft_q_idxs.append(qi)
-                        draft_probs.append(qp)
-                        tok_d = qi[_draw_token(qp, next_key())]
-                    elif sampling:
-                        q = _sampling_probs(lg_d[0, 0], temp, top_p, top_k)
-                        draft_probs.append(q)
-                        tok_d = _draw_token(q, next_key())
-                    else:
-                        tok_d = mx.argmax(lg_d[0, 0])
+                        if wide:
+                            lg_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                        else:
+                            h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                            lg_d = model.lm_head(h_d)
+                        if use_sparse_samp:
+                            qi, qp = _sparse_topk_probs(lg_d[0, 0], temp, top_p, top_k)
+                            draft_q_idxs.append(qi)
+                            draft_probs.append(qp)
+                            tok_d = qi[_draw_token(qp, next_key())]
+                        elif sampling:
+                            q = _sampling_probs(lg_d[0, 0], temp, top_p, top_k)
+                            draft_probs.append(q)
+                            tok_d = _draw_token(q, next_key())
+                        else:
+                            tok_d = mx.argmax(lg_d[0, 0])
                     draft_tok_mxs.append(tok_d)
                     t_d_mx = tok_d.reshape(1, 1).astype(mx.int32)
                 draft_stack = mx.stack(draft_tok_mxs)
@@ -3735,22 +4234,38 @@ def stream_qwen4(
                 t_d = next_id
                 for _ in range(k_d):
                     emb_d = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
-                    if wide:
-                        lg_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                    if use_draft_vocab:
+                        if wide:
+                            mixed_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv, logits=None)
+                        else:
+                            h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                            mixed_d = h_d
+                        lg_d, d_vids = model.lm_head.draft_logits(mixed_d)
+                        if use_sparse_samp:
+                            lqi, qp = _sparse_topk_probs(lg_d[0, 0], temp, top_p, top_k)
+                            qi = d_vids[lqi]
+                            draft_q_idxs.append(qi)
+                            draft_probs.append(qp)
+                            tok_d = qi[_draw_token(qp, next_key())]
+                        else:
+                            tok_d = d_vids[mx.argmax(lg_d[0, 0])]
                     else:
-                        h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
-                        lg_d = model.lm_head(h_d)
-                    if use_sparse_samp:
-                        qi, qp = _sparse_topk_probs(lg_d[0, 0], temp, top_p, top_k)
-                        draft_q_idxs.append(qi)
-                        draft_probs.append(qp)
-                        tok_d = qi[_draw_token(qp, next_key())]
-                    elif sampling:
-                        q = _sampling_probs(lg_d[0, 0], temp, top_p, top_k)
-                        draft_probs.append(q)
-                        tok_d = _draw_token(q, next_key())
-                    else:
-                        tok_d = mx.argmax(lg_d[0, 0])
+                        if wide:
+                            lg_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                        else:
+                            h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
+                            lg_d = model.lm_head(h_d)
+                        if use_sparse_samp:
+                            qi, qp = _sparse_topk_probs(lg_d[0, 0], temp, top_p, top_k)
+                            draft_q_idxs.append(qi)
+                            draft_probs.append(qp)
+                            tok_d = qi[_draw_token(qp, next_key())]
+                        elif sampling:
+                            q = _sampling_probs(lg_d[0, 0], temp, top_p, top_k)
+                            draft_probs.append(q)
+                            tok_d = _draw_token(q, next_key())
+                        else:
+                            tok_d = mx.argmax(lg_d[0, 0])
                     # The packed embeddings live on the host and need this token ID.
                     mx.eval(tok_d, h_d)
                     t_d = int(tok_d.item())
