@@ -845,6 +845,117 @@ def test_qwen4_serve_args_and_engine_wiring() -> None:
                 eng.close()
 
 
+def test_qwen4_disk_prompt_cache_delta_and_restart() -> None:
+    import tempfile
+    import numpy as np
+    import mlx.core as mx
+    from runtime_cuda.qwen4.codec import Qwen4Config
+    from runtime_mlx.qwen4.model import Qwen4CacheMLX, Qwen4PromptCache
+    from runtime_mlx.qwen4.mtp import Qwen4NativeMTPCacheMLX
+
+    cfg = Qwen4Config(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=2,
+        layer_types=("linear_attention", "full_attention"),
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        indexer_compress_ratio=4,
+        indexer_head_dim=16,
+        ngram_size=3,
+    )
+    mtp_cfg = Qwen4Config(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=1,
+        layer_types=("full_attention",),
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        indexer_compress_ratio=4,
+        indexer_head_dim=16,
+    )
+
+    rng = np.random.default_rng(123)
+
+    def make_snap(kv_mode: str, n_tok: int, k_full, v_full, cmp_full, rh_full):
+        c = Qwen4CacheMLX(cfg, max_seq=max(64, n_tok), kv_mode=kv_mode)
+        c.ensure_capacity(n_tok)
+        c.append_kv(1, 0, k_full[:, :, :n_tok], v_full[:, :, :n_tok])
+        g = n_tok // 4
+        c.qsa_k_cmp[1] = cmp_full[:, :g]
+        c.qsa_k_raw[1] = mx.array(rng.standard_normal((1, 8, 16)).astype(np.float32), dtype=mx.bfloat16)
+        c.gdn_conv[0] = mx.array(rng.standard_normal((1, 3, 32)).astype(np.float32), dtype=mx.bfloat16)
+        c.gdn_rec[0] = mx.array(rng.standard_normal((1, 4, 16, 16)).astype(np.float32), dtype=mx.float32)
+        c.ple_conv[0] = mx.array(rng.standard_normal((1, 2, 16)).astype(np.float32), dtype=mx.bfloat16)
+        c.ple_ctx[0] = np.array([[n_tok - 2, n_tok - 1]], dtype=np.int64)
+        c.seen_tokens = n_tok
+
+        d = Qwen4NativeMTPCacheMLX(mtp_cfg, max_seq=max(64, n_tok))
+        d.ensure_capacity(n_tok)
+        d.append_kv(0, 0, k_full[:, :, :n_tok], v_full[:, :, :n_tok])
+        d.qsa_k_cmp[0] = cmp_full[:, :g]
+        d.qsa_k_raw[0] = mx.array(rng.standard_normal((1, 8, 16)).astype(np.float32), dtype=mx.bfloat16)
+        d.raw_history = rh_full[:, :n_tok]
+        d.last_hidden = mx.array(rng.standard_normal((1, 1, 256)).astype(np.float32), dtype=mx.bfloat16)
+        d.seen_tokens = n_tok
+        return {"target": c.snapshot_cpu(), "drafter": d.snapshot_cpu()}
+
+    for kv_mode in ("bf16", "q8_0"):
+        k_full = mx.array(rng.standard_normal((1, 1, 40, 64)).astype(np.float32), dtype=mx.bfloat16)
+        v_full = mx.array(rng.standard_normal((1, 1, 40, 64)).astype(np.float32), dtype=mx.bfloat16)
+        cmp_full = mx.array(rng.standard_normal((1, 10, 16)).astype(np.float32), dtype=mx.bfloat16)
+        rh_full = mx.array(rng.standard_normal((1, 40, 16)).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(k_full, v_full, cmp_full, rh_full)
+
+        with tempfile.TemporaryDirectory() as td:
+            pc = Qwen4PromptCache(max_entries=1, min_tokens=4, cache_dir=td, max_disk_gb=1.0)
+            dkey = f"stable_{kv_mode}"
+
+            # Base save (12 tok), delta +2 tok (same qsa_k_cmp groups=3!), delta +10 tok (groups=6)
+            s1 = make_snap(kv_mode, 12, k_full, v_full, cmp_full, rh_full)
+            pc.store(list(range(12)), s1, model_key="run1", disk_key=dkey)
+            s2 = make_snap(kv_mode, 14, k_full, v_full, cmp_full, rh_full)
+            pc.store(list(range(14)), s2, model_key="run1", disk_key=dkey)
+            s3 = make_snap(kv_mode, 24, k_full, v_full, cmp_full, rh_full)
+            pc.store(list(range(24)), s3, model_key="run1", disk_key=dkey)
+
+            # Verify delta chain actually formed on disk
+            metas = sorted((Path(td)).glob("qwen4_*.meta.json"))
+            assert len(metas) == 3
+            chain_depths = sorted(json.loads(m.read_text())["chain_depth"] for m in metas)
+            assert chain_depths == [0, 1, 2], chain_depths
+
+            # Simulate server restart with pure-disk mode (max_entries=0) and new model_key uuid
+            pc2 = Qwen4PromptCache(max_entries=0, min_tokens=4, cache_dir=td, max_disk_gb=1.0)
+            hit = pc2.match(list(range(30)), model_key="run2_different_uuid", disk_key=dkey)
+            assert hit is not None
+            toks, restored = hit
+            assert toks == list(range(24))
+            assert len(pc2) == 0  # pure-disk mode holds 0 entries in RAM
+
+            # Bit-exact parity across target & native MTP drafter caches
+            c_rest = Qwen4CacheMLX(cfg, max_seq=64, kv_mode=kv_mode)
+            c_rest.restore_from_snapshot(restored["target"])
+            assert c_rest.seen_tokens == 24
+            for name in Qwen4CacheMLX._kv_names:
+                for li, arr in s3["target"][name].items():
+                    got = getattr(c_rest, name)[li][:, :, :24]
+                    assert bool(mx.array_equal(got, arr).item()), f"{kv_mode} mismatch on {name}[{li}]"
+            assert bool(mx.array_equal(c_rest.qsa_k_cmp[1][:, :6], s3["target"]["qsa_k_cmp"][1]).item())
+            assert bool(mx.array_equal(c_rest.gdn_rec[0], s3["target"]["gdn_rec"][0]).item())
+            assert bool(mx.array_equal(c_rest.gdn_conv[0], s3["target"]["gdn_conv"][0]).item())
+            assert np.array_equal(c_rest.ple_ctx[0], s3["target"]["ple_ctx"][0])
+
+            d_rest = Qwen4NativeMTPCacheMLX(mtp_cfg, max_seq=64)
+            d_rest.restore_from_snapshot(restored["drafter"])
+            assert d_rest.seen == 24
+            assert bool(mx.array_equal(d_rest.k_cache[0][:, :, :24], s3["drafter"]["k_cache"][0]).item())
+            assert bool(mx.array_equal(d_rest.raw_history[:, :24], s3["drafter"]["raw_history"]).item())
+            assert bool(mx.array_equal(d_rest.last_hidden, s3["drafter"]["last_hidden"]).item())
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()
@@ -861,6 +972,7 @@ def main() -> None:
     test_continuous_batch_server_wiring()
     test_qwen4_output_parser_and_effort()
     test_qwen4_serve_args_and_engine_wiring()
+    test_qwen4_disk_prompt_cache_delta_and_restart()
     print("ALL LAMQ SERVE TESTS PASSED!", flush=True)
 
 

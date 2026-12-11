@@ -92,6 +92,7 @@ class Qwen4NativeMTPMLX:
 
     def __init__(self, directory, target):
         directory = Path(directory)
+        self.packed_dir = directory
         meta = read_qwen4_mtp_meta(directory, target.config)
         self.config = replace(target.config, num_hidden_layers=1, layer_types=("full_attention",), ple_layer_ids=())
         self._prefix_identity = uuid4().hex

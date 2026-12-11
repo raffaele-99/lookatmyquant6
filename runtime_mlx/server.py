@@ -1092,10 +1092,21 @@ class Engine:
                         eos.add(tid)
             self.eos_ids = eos
             self.scheduler = None
-            self.prompt_cache = Qwen4PromptCache(max_entries=args.prompt_cache) if args.prompt_cache else None
+            cache_dir = getattr(args, "prompt_cache_dir", None)
+            if cache_dir:
+                self.prompt_cache = Qwen4PromptCache(
+                    max_entries=int(args.prompt_cache or 0),
+                    cache_dir=cache_dir,
+                    max_disk_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
+                )
+            elif args.prompt_cache:
+                self.prompt_cache = Qwen4PromptCache(max_entries=args.prompt_cache)
+            else:
+                self.prompt_cache = None
             self.max_concurrent = 1
             mode_note = f", router={self.m.active_router_mode}" if getattr(self.m, "is_split", False) else ""
-            log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{mode_note}, single-stream) in "
+            disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
+            log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{mode_note}{disk_note}, single-stream) in "
                 f"{time.perf_counter() - t:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB")
             return
         self.rt = Runtime.load(
