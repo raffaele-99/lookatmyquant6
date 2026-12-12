@@ -130,6 +130,7 @@ Each layer retains frequently used records and reduces older access scores after
 `qwen4/split_moe.py` batches trellis experts without output rotations.
 The runtime packs resident weights once and keeps signs only for resident experts.
 Metal can process resident experts while the host prepares the next disk batch.
+Above 256 resident slots, the runtime groups rows by expert before it divides them into batches.
 Each disk batch contains at most 32 experts and 256 routed slots.
 The reader places standard expert records in one buffer.
 Both projections share its codes and scales through separate offsets.

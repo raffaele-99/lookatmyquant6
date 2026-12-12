@@ -181,6 +181,9 @@ class SplitExpertsMLX:
     def _batches(self, ids):
         cold = self.cold[ids]
         hot = np.flatnonzero(~cold)
+        # Let each four-row projection reuse its expert even across slot batches.
+        if len(hot) > _MAX_SLOTS:
+            hot = hot[np.argsort(ids[hot], kind="stable")]
         for start in range(0, len(hot), _MAX_SLOTS):
             pos = hot[start:start + _MAX_SLOTS]
             yield pos, mx.array(self.hot_ids[ids[pos]]), self.hot_gu, self.hot_dn, self.hot_signs

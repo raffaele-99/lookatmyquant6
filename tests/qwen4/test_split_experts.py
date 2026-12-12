@@ -196,7 +196,7 @@ def test_split_batches_match_individual_expert_reductions(tmp_path):
         assert SplitExpertsMLX.supports(layer, meta)
         batch = SplitExpertsMLX(layer, meta)
         assert batch.layout is not None
-        for t, count in [(1, 0), (1, 3), (4, 1), (5, 8), (32, 0), (36, 2)]:
+        for t, count in [(1, 0), (1, 3), (4, 1), (5, 8), (32, 0), (36, 2), (64, 0), (64, 2)]:
             ids = np.tile(np.arange(0, 16, 2, dtype=np.uint32), (t, 1))
             ids[:, :count] = rng.integers(16, 64, (t, count))
             rng.permuted(ids, axis=1, out=ids)
