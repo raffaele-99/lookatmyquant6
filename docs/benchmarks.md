@@ -11,13 +11,13 @@ This document records throughput, accuracy, and numerical parity measurements fo
 | Machine | Apple M6 Mac mini, 24 GB unified memory |
 | GPU / Bandwidth | 19.07 GB Metal working set, 170 GB/s |
 | OS | macOS 27.2.1 |
-| Upstream baseline | [`42cd33945fe88e9908b16f2dfe5f41d025f16cb0`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/42cd33945fe88e9908b16f2dfe5f41d025f16cb0) (`v0.7.0`) |
+| Upstream | [`42cd33945fe88e9908b16f2dfe5f41d025f16cb0`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/42cd33945fe88e9908b16f2dfe5f41d025f16cb0) (`v0.7.0`) |
 | Checkpoint | `shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB` |
 | Settings | Native MTP (`--draft-steps 3`), `--global-kv q8_0` |
 
 ## Apple M6 24 GB Throughput
 
-| Test Case | Upstream `main` (`42cd339`) | `lamq6` | Ratio |
+| Test Case | Upstream | `lamq6` | Ratio |
 |---|---:|---:|---:|
 | Short math, MTP-3 (`temp=1.0`) | 36.86 tok/s | 67.39 tok/s | 1.83x |
 | Short math, MTP-3 (greedy) | 37.65 tok/s | 66.93 tok/s | 1.78x |
@@ -30,7 +30,7 @@ This document records throughput, accuracy, and numerical parity measurements fo
 | 10.9K decode (MTP-3) | 13.21 tok/s | 50.57 tok/s | 3.83x |
 | 71K–94K multi-turn session (`256K` cap) | — | 45.9–59.8 tok/s | Peak: 16.87 GB |
 
-## Numerical Parity vs. Upstream (`42cd339`)
+## Numerical Parity vs. Upstream
 
 | Check | Result |
 |---|---|
