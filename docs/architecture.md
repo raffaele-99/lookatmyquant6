@@ -174,6 +174,8 @@ A single Metal kernel computes sparse-gather online-softmax attention on `bf16`,
 
 `score_tile` decreases to four queries to limit temporary score buffers.
 For wide GPU rows, `common/topk.py` ranks blocks by their maximum scores.
+The Metal scorer pads long rows to multiples of 1,024 groups.
+This lets consecutive decode steps reuse the same compiled graph.
 Only the best K blocks can contain the best K scores.
 The final sort uses the original index order to resolve ties.
 Smaller rows use direct selection.

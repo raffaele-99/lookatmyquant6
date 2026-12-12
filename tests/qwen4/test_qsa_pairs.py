@@ -9,7 +9,7 @@ from runtime_mlx.qwen4.kernels import _select_qsa_indices
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("groups", [1, 63, 64, 65, 513, 8191, 8192, 65535, 65536])
+@pytest.mark.parametrize("groups", [1, 63, 64, 65, 513, 8191, 8192, 8193, 65535, 65536])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 def test_paired_qsa_scores_match_individual_queries(groups, dtype):
     rng = np.random.default_rng(43)
@@ -43,3 +43,7 @@ def test_paired_qsa_scores_match_individual_queries(groups, dtype):
         assert mx.array_equal(indices[..., :2048:4] // 4, selected).item()
         assert mx.all(valid[..., :2048]).item()
         assert mx.array_equal(mx.sum(valid[0, :, 2048:], axis=-1), counts % 4).item()
+        if groups > 8192:
+            single, mask = _select_qsa_indices(query, keys, None, mx.arange(4), t=n - 1, n=1, **args)
+            assert mx.array_equal(single, indices[:, -1:]).item()
+            assert mx.array_equal(mask, valid[:, -1:]).item()

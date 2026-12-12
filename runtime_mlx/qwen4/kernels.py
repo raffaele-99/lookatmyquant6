@@ -116,12 +116,15 @@ def _select_qsa_indices(
             comp_i32 = mx.contiguous(complete.reshape(n).astype(mx.int32))
             paired = h_idx == 4 and d_idx == 128 and n % 2 == 0
             kernel = qsa_score_pair_kernel if paired else _q4_qsa_score_k
+            # Share compiled ranks over 4096 consecutive token positions. Both
+            # scorers mask groups beyond the causal boundary before reading keys.
+            width = (n_groups + 1023) // 1024 * 1024 if allow_argpartition and n_groups >= 8192 else n_groups
             scores = kernel(
-                inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(n_groups)],
+                inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width)],
                 template=[] if paired else [("H", h_idx), ("D", d_idx)],
-                grid=(((n_groups + 63) // 64) * 128, n // 2, 1) if paired else (((n_groups + 31) // 32) * 256, n, 1),
+                grid=(((width + 63) // 64) * 128, n // 2, 1) if paired else (((width + 31) // 32) * 256, n, 1),
                 threadgroup=(128 if paired else 256, 1, 1),
-                output_shapes=[(1, n, n_groups)],
+                output_shapes=[(1, n, width)],
                 output_dtypes=[mx.float32],
             )[0]
         else:

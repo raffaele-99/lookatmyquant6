@@ -278,8 +278,8 @@ def _build_gdn_step_src(*, mode: str, fused_ab: bool, rows: int = 1, state_only:
 """
     t_decl = "    const uint T_steps = t_meta[0];\n" if mode == "dyn" else ""
     t_bound = "T_steps" if mode == "dyn" else "T_STEPS"
-    a_expr = "(float)ab_p[(ulong)t * (2u * HV) + hv]" if fused_ab else "(float)a_p[(ulong)t * HV + hv]"
-    b_expr = "(float)ab_p[(ulong)t * (2u * HV) + HV + hv]" if fused_ab else "(float)b_p[(ulong)t * HV + hv]"
+    a_expr = "(float)ab_p[(ulong)gate_t * (2u * HV) + hv]" if fused_ab else "(float)a_p[(ulong)gate_t * HV + hv]"
+    b_expr = "(float)ab_p[(ulong)gate_t * (2u * HV) + HV + hv]" if fused_ab else "(float)b_p[(ulong)gate_t * HV + hv]"
     # Each SIMD group owns independent value rows for the same key head.
     # In longer chunks, each lane computes the gates for one of 32 time steps.
     share_gates = mode == "dyn" and rows > 1 and not state_only
@@ -316,7 +316,7 @@ def _build_gdn_step_src(*, mode: str, fused_ab: bool, rows: int = 1, state_only:
         }}
     }}
     for (uint base = 0; base < {t_bound}; base += {gate_batch}u) {{
-        const uint t = {gate_index};
+        const uint gate_t = {gate_index};
         const float sp = {a_expr} + dtb;
         const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
         const float decay = metal::precise::exp(a_en * softp);
@@ -552,7 +552,8 @@ def get_gdn_post_kernel(eps: float, gate_sigmoid: bool):
 # ---------------------------------------------------------------------------
 
 # Fused QSA indexer scorer: grid=(ceil(n_groups / 32) * 256, n, 1), threadgroup=(256, 1, 1).
-# Inputs: iq[n, H, D] (bf16/f32), groups[n_groups, D] (bf16/f32), complete[n] (i32/u32), meta=[n_groups] (u32).
+# Inputs: iq[n, H, D] (bf16/f32), groups[key_count, D] (bf16/f32), complete[n] (i32/u32), meta=[n_groups] (u32).
+# n_groups is the padded width of the output. complete never exceeds key_count.
 # Output: scores[n, n_groups] (f32) with exact FP32 accumulation and causal -INFINITY masking.
 _QSA_SCORE_SRC = """
     // Fused ReLU(iq @ groups.T).sum(head) + causal mask in FP32 without casting/transposing groups.
@@ -618,6 +619,7 @@ qsa_score_pair_kernel = mx.fast.metal_kernel(
         const uint base = threadgroup_position_in_grid.x * 64u + simdgroup_index_in_threadgroup;
         const uint row = threadgroup_position_in_grid.y * 2u;
         const uint n_groups = meta[0];
+        const int limit = max(int(complete[row]), int(complete[row + 1]));
         float query[32];
         #pragma unroll
         for (uint i = 0; i < 32u; ++i)
@@ -627,6 +629,13 @@ qsa_score_pair_kernel = mx.fast.metal_kernel(
         for (uint it = 0; it < 16u; ++it) {
             const uint g = base + it * 4u;
             if (g >= n_groups) break;
+            if (int(g) >= limit) {
+                if (lane == 0u) {
+                    scores[row * n_groups + g] = -INFINITY;
+                    scores[(row + 1u) * n_groups + g] = -INFINITY;
+                }
+                continue;
+            }
             float key[4];
             #pragma unroll
             for (uint i = 0; i < 4u; ++i)
