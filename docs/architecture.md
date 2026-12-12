@@ -89,6 +89,14 @@ Sampling and QSA share the [block selection algorithm](#group-selection-scaling)
 
 On Macs with 24 GB RAM or less, streamed BF16 embeddings reuse draft lookups across verification and teacher forcing. This cuts `os.pread` calls per MTP cycle from 9 to 4.
 
+#### Native MTP Cache
+
+Teacher forcing computes only the KV and indexer updates for accepted target states.
+The prompt cache retains the raw indexer history for arbitrary rewinds.
+After the last prompt snapshot, generation keeps one indexer ring at the first draft position.
+This removes the per-token raw history allocation during uncached generation.
+The last verification block skips cache repairs when generation ends.
+
 ### Prefill and Long-Context Path
 
 #### Streamed Inputs

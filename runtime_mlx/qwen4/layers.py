@@ -746,11 +746,12 @@ class Qwen4DecoderLayerMLX:
         start_pos: int,
         record_hist: bool = False,
         custom_rope: bool = False,
-    ) -> mx.array:
+        cache_only: bool = False,
+    ) -> mx.array | None:
         """Full QSA sparse/dense attention block on `x[B, T, H]` -> `[B, T, H]`."""
         B, T, _ = x.shape
         if self._kv_idx_w is not None:
-            q_raw = self.q_proj(x)
+            q_raw = None if cache_only else self.q_proj(x)
             kv_idx = _steering_linear(x, self._kv_idx_w)
             s0, s1 = self._kv_idx_splits
             k_raw, v_raw, iqk = kv_idx[..., :s0], kv_idx[..., s0:s1], kv_idx[..., s1:]
@@ -758,22 +759,19 @@ class Qwen4DecoderLayerMLX:
             q_raw, k_raw, v_raw = self.qkv_fused(x)
             iqk = _steering_linear(x, self.idx_qk_w)
 
-        q_raw = q_raw.reshape(B, T, self.cfg.num_attention_heads, self.cfg.head_dim * 2)
-        q, gate = q_raw[..., : self.cfg.head_dim], q_raw[..., self.cfg.head_dim :].reshape(B, T, -1)
-        q = qwen4_rms_norm_mx(q, self.q_norm, self.cfg.rms_norm_eps).transpose(0, 2, 1, 3)
         k_new = qwen4_rms_norm_mx(
             k_raw.reshape(B, T, self.cfg.num_key_value_heads, self.cfg.head_dim), self.k_norm, self.cfg.rms_norm_eps,
         ).transpose(0, 2, 1, 3)
         v_new = v_raw.reshape(B, T, self.cfg.num_key_value_heads, self.cfg.head_dim).transpose(0, 2, 1, 3)
-        q, k_new = _apply_partial_rope_mx(q, k_new, cos, sin, axis=1)
+        if cache_only:
+            k_new = _apply_partial_rope_mx(k_new, None, cos, sin, axis=1)
+        else:
+            q_raw = q_raw.reshape(B, T, self.cfg.num_attention_heads, self.cfg.head_dim * 2)
+            q, gate = q_raw[..., : self.cfg.head_dim], q_raw[..., self.cfg.head_dim :].reshape(B, T, -1)
+            q = qwen4_rms_norm_mx(q, self.q_norm, self.cfg.rms_norm_eps).transpose(0, 2, 1, 3)
+            q, k_new = _apply_partial_rope_mx(q, k_new, cos, sin, axis=1)
 
         iq_dim = self.cfg.indexer_n_heads * self.cfg.indexer_head_dim
-        iq = qwen4_rms_norm_mx(
-            iqk[..., :iq_dim].reshape(B, T, self.cfg.indexer_n_heads, self.cfg.indexer_head_dim),
-            self.idx_q_norm,
-            self.cfg.rms_norm_eps,
-        )
-        iq = _apply_partial_rope_mx(iq, None, cos, sin, axis=2)
         ik = iqk[..., iq_dim:].reshape(B, T, self.cfg.indexer_head_dim)
 
         k_parts, v_parts = cache.append_kv(self.layer_idx, start_pos, k_new, v_new) if cache is not None else ((k_new,), (v_new,))
@@ -781,7 +779,15 @@ class Qwen4DecoderLayerMLX:
             ik, cos, sin, cos_table, sin_table, cache,
             start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope,
         )
+        if cache_only:
+            return None
 
+        iq = qwen4_rms_norm_mx(
+            iqk[..., :iq_dim].reshape(B, T, self.cfg.indexer_n_heads, self.cfg.indexer_head_dim),
+            self.idx_q_norm,
+            self.cfg.rms_norm_eps,
+        )
+        iq = _apply_partial_rope_mx(iq, None, cos, sin, axis=2)
         attn_out = _qsa_attention(
             q, iq, groups, k_parts, v_parts,
             start=start_pos, gs=self.cfg.indexer_compress_ratio,

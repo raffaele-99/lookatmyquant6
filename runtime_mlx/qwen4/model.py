@@ -93,8 +93,8 @@ def _prefill_drafter(drafter, d_kv, embeddings, h, block, positions):
             previous = mx.concatenate([d_kv.last_hidden, h[:, : hi - 1]], axis=1)
         tok_emb = embeddings[:, offset:hi]
         if drafter.needs_wide_hidden:
-            drafter.step(
-                tok_emb, previous, kv_cache=d_kv, logits=False,
+            drafter.update_cache(
+                tok_emb, previous, kv_cache=d_kv,
                 position_ids_3d=None if positions is None else positions[:, offset:hi],
             )
         else:

@@ -472,6 +472,7 @@ def test_qwen4_native_mtp_greedy_and_sampled_speculation(
         assert isinstance(drafter, Qwen4NativeMTPMLX)
 
         prompt = list(range(3, 27))
+        assert list(stream_qwen4(model, prompt, max_tokens=0, drafter=drafter)) == []
         plain_tokens = [
             tok
             for chunk in stream_qwen4(
@@ -609,3 +610,71 @@ def test_runtime_detection_and_lazy_inkling_import(synthetic_qwen4_dirs: tuple[P
     out = subprocess.check_output([sys.executable, "-c", code], text=True)
     assert out.strip() == "OK"
     assert hasattr(Runtime, "load")
+
+
+def test_mtp_cache_only_updates_and_streaming_rewind(synthetic_qwen4_dirs):
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    model = Qwen4MLXModel(target_dir, kv_mode="bf16")
+    try:
+        mtp = Qwen4NativeMTPMLX(mtp_dir, model)
+        full = mtp.make_cache(64)
+        stream = mtp.make_cache(64)
+        stream.start_streaming()
+        cfg = mtp.config
+        h = mx.random.normal((1, 32, cfg.hidden_size * cfg.hc_count), dtype=mx.bfloat16)
+        x = model.embed.lookup_np(np.arange(1, 33)[None])
+        positions = np.arange(32)[None] + np.arange(3)[:, None]
+
+        def compare_at(pos):
+            assert stream.seen == full.seen == pos
+            assert stream.raw_history is None
+            assert full.raw_history is not None
+            for name in ("k_cache", "v_cache"):
+                a, b = getattr(full, name)[0], getattr(stream, name)[0]
+                assert mx.array_equal(a[:, :, :pos], b[:, :, :pos]).item()
+            groups = pos // cfg.indexer_compress_ratio
+            assert mx.array_equal(full.qsa_k_cmp[0][:, :groups], stream.qsa_k_cmp[0][:, :groups]).item()
+            assert mx.array_equal(full.qsa_k_raw[0], stream.qsa_k_raw[0]).item()
+
+        for lo, hi in [(0, 11), (11, 12), (12, 27)]:
+            kwargs = {"position_ids_3d": positions[:, lo:hi]}
+            mtp.step(x[:, lo:hi], h[:, lo:hi], full, logits=False, **kwargs)
+            mtp.update_cache(x[:, lo:hi], h[:, lo:hi], stream, **kwargs)
+            compare_at(hi)
+            if hi == 12:
+                stream.mark_anchor()
+        # The draft crossed the end of the raw ring. A saved reference must still rewind exactly.
+        full.truncate(12)
+        stream.truncate(12)
+        compare_at(12)
+        with pytest.raises(ValueError, match="anchor"):
+            stream.truncate(11)
+        out = [mtp.step(x[:, 27:29], h[:, 27:29], cache) for cache in (full, stream)]
+        compare_at(14)
+        for a, b in zip(*out):
+            assert mx.array_equal(a, b).item()
+        stream.restore_from_snapshot(full.snapshot_cpu())
+        stream.truncate(11)
+        assert stream.seen == 11
+    finally:
+        model.close()
+
+
+def test_mtp_resident_and_streamed_embeddings_match(synthetic_qwen4_dirs, monkeypatch):
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    tokens = []
+    for resident in ("0", "1"):
+        monkeypatch.setenv("LAMQ_QWEN4_GPU_EMBED", resident)
+        model = Qwen4MLXModel(target_dir, kv_mode="q8_0")
+        try:
+            assert (model.embed._gpu_dense is not None) == (resident == "1")
+            mtp = Qwen4NativeMTPMLX(mtp_dir, model)
+            blocks = stream_qwen4(
+                model, list(range(1, 25)), drafter=mtp, max_tokens=17, draft_steps=3,
+                temp=0.8, top_p=0.95, top_k=20, seed=31, eos_ids={-1},
+            )
+            tokens.append([token for block in blocks for token in block])
+        finally:
+            model.close()
+    assert len(tokens[0]) == 17
+    assert tokens[0] == tokens[1]

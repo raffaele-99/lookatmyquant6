@@ -100,7 +100,7 @@ def stream_qwen4(
     rope_delta: int = 0,
 ) -> Iterator[list[int]]:
     sampling = temp > 0.0
-    if sampling and max_tokens <= 0:
+    if max_tokens <= 0:
         return
     rng_key = mx.random.key(int(seed) & ((1 << 64) - 1)) if sampling and seed is not None else None
 
@@ -164,6 +164,8 @@ def stream_qwen4(
                 snap = {"target": cache.snapshot_cpu(), "drafter": d_kv.snapshot_cpu() if d_kv is not None else None}
                 prompt_cache.store(prompt_ids[:-1], snap, model_key=key, disk_key=dkey)
                 del snap
+    if wide:
+        d_kv.start_streaming()
     logits, h_cur = model.prefill(
         prompt_ids[cache.seen_tokens :],
         cache,
@@ -216,42 +218,41 @@ def stream_qwen4(
             use_draft_vocab = model.lm_head.can_draft_vocab and (not sampling or use_sparse_samp)
             h_d = h_cur
             gpu_embed = model.embed._gpu_dense is not None
+            t_d = next_id
             if gpu_embed:
-                # Pipelined GPU draft loop: zero CPU-GPU syncs across all k_d draft steps!
                 t_d_mx = mx.array([[next_id]], dtype=mx.int32)
                 draft_tok_mxs: list[mx.array] = []
-                for _ in range(k_d):
+            for j in range(k_d):
+                if gpu_embed:
                     emb_d = model.embed.lookup_gpu(t_d_mx)
-                    draft_embs.append(emb_d)
-                    tok_d, h_d = _draft_one_step(
-                        model, drafter, d_kv, emb_d, h_d,
-                        wide=wide, use_draft_vocab=use_draft_vocab, use_sparse_samp=use_sparse_samp,
-                        sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
-                        next_key=next_key, draft_q_idxs=draft_q_idxs, draft_probs=draft_probs,
-                    )
+                else:
+                    emb_d = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
+                draft_embs.append(emb_d)
+                tok_d, h_d = _draft_one_step(
+                    model, drafter, d_kv, emb_d, h_d,
+                    wide=wide, use_draft_vocab=use_draft_vocab, use_sparse_samp=use_sparse_samp,
+                    sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
+                    next_key=next_key, draft_q_idxs=draft_q_idxs, draft_probs=draft_probs,
+                )
+                if wide and j == 0 and k_d > 1:
+                    d_kv.mark_anchor()
+                if gpu_embed:
                     draft_tok_mxs.append(tok_d)
                     t_d_mx = tok_d.reshape(1, 1).astype(mx.int32)
-                draft_stack = mx.stack(draft_tok_mxs)
-                mx.eval(draft_stack, h_d)
-                draft_ids = [int(x) for x in draft_stack.tolist()]
-                emb_last = model.embed.lookup_gpu(draft_tok_mxs[-1].reshape(1, 1).astype(mx.int32))
-            else:
-                t_d = next_id
-                for _ in range(k_d):
-                    emb_d = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
-                    draft_embs.append(emb_d)
-                    tok_d, h_d = _draft_one_step(
-                        model, drafter, d_kv, emb_d, h_d,
-                        wide=wide, use_draft_vocab=use_draft_vocab, use_sparse_samp=use_sparse_samp,
-                        sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
-                        next_key=next_key, draft_q_idxs=draft_q_idxs, draft_probs=draft_probs,
-                    )
-                    # The packed embeddings live on the host and need this token ID.
+                else:
+                    # Host-backed embeddings need each proposed token ID.
                     mx.eval(tok_d, h_d)
                     t_d = int(tok_d.item())
                     draft_ids.append(t_d)
-                # Only the final proposed token needs one new SSD lookup; reuse draft_embs for the first k_d tokens!
-                emb_last = model.embed.lookup_np(np.array([[draft_ids[-1]]], dtype=np.int64))
+
+            # Reuse the proposal embeddings, then fetch only the last new token.
+            if gpu_embed:
+                draft_stack = mx.stack(draft_tok_mxs)
+                mx.eval(draft_stack, h_d)
+                draft_ids = draft_stack.tolist()
+                emb_last = model.embed.lookup_gpu(t_d_mx)
+            else:
+                emb_last = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
 
             verify_embs = mx.concatenate([*draft_embs, emb_last], axis=1)
             start_pos = cache.seen_tokens
@@ -304,11 +305,11 @@ def stream_qwen4(
                 if tid in eos or generated >= max_tokens:
                     hit_eos = True
                     break
+            if hit_eos:
+                # These caches belong to this request. There is no next anchor.
+                yield emit
+                break
             n_keep = n_match + 1
-            if sampling:
-                # The anchor and all emitted tokens before the next anchor
-                # belong in both caches, even if EOS fell inside the block.
-                n_keep = min(n_keep, len(emit))
             if n_keep < len(verify_ids):
                 cache.rollback_verify(n_keep, start_pos)
             else:
@@ -319,18 +320,15 @@ def stream_qwen4(
             if n_keep > 1:
                 acc_emb = verify_embs[:, 1:n_keep]
                 if wide:
-                    drafter.step(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv, logits=False)
+                    drafter.update_cache(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv)
                 else:
                     drafter.step(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv)
             d_kv.last_hidden = h_cur
             if wide:
-                # The raw indexer history is only read on a rewind. Submit
-                # accepted writes now so a long decode has bounded lazy state.
+                # Submit accepted writes before the host consumes the next block.
                 mx.async_eval(*d_kv.pending_arrays())
 
             yield emit
-            if hit_eos:
-                break
 
     rounds_s = time.perf_counter() - t_dec
     if stats_out is not None:
