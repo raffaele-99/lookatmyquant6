@@ -38,7 +38,7 @@ UI_HEADERS = {
         "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     ),
     "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "Cache-Control": "no-cache",
 }
 _HTTP_AUTHORITY = re.compile(r"(?:[A-Za-z0-9._-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]+)?")
@@ -170,8 +170,16 @@ class RequestHandler(BaseHTTPRequestHandler):
         host = f"[{hostname}]" if ":" in (hostname or "") else (hostname or "")
         if port is not None and port != default_port:
             host += f":{port}"
-        sites = self.headers.get_all("Sec-Fetch-Site", [])
-        if len(origins) != 1 or origins[0].lower() != f"{scheme}://{host}" or (sites and sites != ["same-origin"]):
+        sites = [s.strip().lower() for s in self.headers.get_all("Sec-Fetch-Site", [])]
+        if sites and sites != ["same-origin"]:
+            self._error(403, "chat requests require the page's own origin")
+            return False
+        expected_origin = f"{scheme}://{host}"
+        origin_val = origins[0].lower() if len(origins) == 1 else ""
+        # WebKit/Safari may send `Origin: null` on same-origin POSTs when a tab or extension applies `no-referrer`;
+        # Fetch Metadata `Sec-Fetch-Site: same-origin` is browser-enforced and never sent by cross-site/sandboxed origins.
+        safari_same_origin_null = origin_val == "null" and sites == ["same-origin"]
+        if len(origins) != 1 or (origin_val != expected_origin and not safari_same_origin_null):
             self._error(403, "chat requests require the page's own origin")
             return False
         return True

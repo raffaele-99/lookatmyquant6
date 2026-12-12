@@ -23,9 +23,9 @@ def write_json(path, data):
 COMMANDS = [
     (lamq.main, ["generate", "-p", "hi"]),
     (lamq.main, ["chat"]),
-    (lamq.main, ["serve"]),
+    (lamq.main, ["serve", "--port", "0"]),
     (lamq.main, ["benchmark", "--prompt", "hi"]),
-    (mlx_server.main, []),
+    (mlx_server.main, ["--port", "0"]),
 ]
 
 

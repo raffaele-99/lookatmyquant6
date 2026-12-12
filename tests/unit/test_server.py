@@ -301,10 +301,22 @@ def test_ui_page_and_same_origin_requests():
     try:
         st, ctype, page = _call(port, "GET", "/")
         assert st == 200 and ctype == "text/html; charset=utf-8" and b"/v1/chat/completions" in page
+        # Verify UI page uses Referrer-Policy: same-origin (so Safari/WebKit preserves Origin on same-origin POSTs).
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.getheader("Referrer-Policy") == "same-origin"
+        finally:
+            conn.close()
         assert _call(port, "GET", "/", headers={"Host": "example.invalid"})[0] == 403
 
         st, _, data = _call(port, "POST", "/v1/chat/completions", job, own)
         assert st == 200 and json.loads(data)["choices"][0]["message"]["content"] == "Hello world"
+        # Safari/WebKit same-origin POST fallback when Origin is stripped to "null" alongside unforgeable Sec-Fetch-Site: same-origin
+        assert _call(port, "POST", "/v1/chat/completions", job, {"Origin": "null", "Sec-Fetch-Site": "same-origin"})[0] == 200
+        assert _call(port, "POST", "/v1/chat/completions", job, {"Origin": "null", "Sec-Fetch-Site": "Same-Origin"})[0] == 200
         assert _call(port, "POST", "/v1/chat/completions", {**job, "model": "test"}, own)[0] == 200
         old_chat = {**job, "model": "previous-model"}
         st, _, data = _call(port, "POST", "/v1/chat/completions", old_chat, own)
@@ -317,6 +329,9 @@ def test_ui_page_and_same_origin_requests():
         refused = [
             {"Origin": "https://example.invalid"},
             {"Origin": "null"},
+            {"Origin": "null", "Sec-Fetch-Site": "cross-site"},
+            {"Origin": "null", "Sec-Fetch-Site": "same-site"},
+            {"Origin": "null", "Sec-Fetch-Site": "none"},
             {"Origin": f"https://127.0.0.1:{port}"},
             {"Origin": f"http://localhost:{port}"},  # does not name the Host the request was sent to
             {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "cross-site"},
