@@ -179,4 +179,6 @@ The LaunchAgent runs with `KeepAlive` set to `SuccessfulExit: false`. Crashes re
 - `GET /v1/status`: Returns JSON with lifecycle phase, download byte progress, and model settings. Also reports active MLX memory, generation speed, and prompt cache usage.
 - `POST /v1/cache/clear`: Deletes saved disk prompt cache snapshots and resets the cache index. Loopback only. Returns HTTP 409 when a generation request is active.
 
+`GET /v1/status` reports the last request's [prefill chunk size](cli.md#prefill-chunk-size) in `prefill_chunk`.
+
 See [HTTP Server](server.md#resource-limits-and-security) for authentication and loopback security rules.

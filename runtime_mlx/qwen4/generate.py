@@ -224,7 +224,8 @@ def stream_qwen4(
     logits, h_cur = model.prefill(
         prompt_ids[cache.seen_tokens :],
         cache,
-        chunk=prefill_chunk,
+        # Keep the prefix chunk size when processing the last token after a cache write.
+        chunk=cache.prefill_chunk or prefill_chunk,
         drafter=drafter,
         d_kv=d_kv,
         image_embeds=image_embeds,

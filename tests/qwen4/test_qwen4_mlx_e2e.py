@@ -523,6 +523,32 @@ def test_qwen4_native_mtp_greedy_and_sampled_speculation(
         model.close()
 
 
+@pytest.mark.parametrize("disk", [False, True])
+def test_prefill_chunk_is_chosen_once_per_cached_request(synthetic_qwen4_dirs, tmp_path, monkeypatch, disk):
+    target_dir, _ = synthetic_qwen4_dirs
+    model = Qwen4MLXModel(target_dir, kv_mode="bf16")
+    sizes = []
+
+    def choose(cache, d_kv, length, batch_size):
+        sizes.append(length)
+        return 512 if length > 1 else 256
+
+    monkeypatch.setattr(model, "prefill_chunk_size", choose)
+    prompt = list(range(1, 25))
+    cache = Qwen4PromptCache(max_entries=0 if disk else 1, min_tokens=8, cache_dir=tmp_path if disk else None)
+    try:
+        outputs = []
+        for cached, step in ((0, 512), (len(prompt) - 1, 256)):
+            stats = {}
+            outputs.append(list(stream_qwen4(model, prompt, prompt_cache=cache, max_tokens=1, stats_out=stats)))
+            assert stats["prompt_cached_tokens"] == cached
+            assert stats["prefill_chunk"] == step
+        assert outputs[0] == outputs[1]
+        assert sizes == [len(prompt) - 1, 1]
+    finally:
+        model.close()
+
+
 @pytest.mark.parametrize("kv_mode", ["bf16", "q8_0"])
 def test_qwen4_streaming_disk_prompt_cache_roundtrip(
     synthetic_qwen4_dirs: tuple[Path, Path],
