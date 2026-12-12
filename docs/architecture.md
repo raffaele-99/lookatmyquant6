@@ -225,6 +225,19 @@ The measured runs generate 65 tokens per case and ignore stop tokens.
 Compare the prompt and output hashes before you compare timing results.
 Decode timing excludes the first token.
 
+To compare code generation at the context limit, select a directory on an external SSD.
+
+```sh
+PYTHONPATH=. .venv/bin/python tests/qwen4/benchmark_decode.py "$CHECKPOINT" "$MTP" \
+  --length 262079 --long-cache-dir "$EXTERNAL_DIR"
+```
+
+This test uses Q4 KV and the same code request after a catalogue excerpt.
+The first run stores the prefix in the `qwen4-benchmark` subdirectory.
+Use the same directory for both revisions.
+Each measured run must restore 262,078 tokens.
+The script reports the prompt duration separately from decode throughput.
+
 Run native Swift unit tests and verify the signed macOS app bundle:
 
 ```sh
