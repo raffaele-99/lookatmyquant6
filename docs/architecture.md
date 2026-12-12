@@ -111,7 +111,12 @@ Large requests process each bucket separately to limit temporary memory.
 
 #### Dynamic-T Metal GDN Prefill
 
-Each GDN layer processes an entire prefill chunk in one BF16-native Metal kernel launch.
+The convolution, recurrence and output gate each use one Metal launch per chunk.
+At 32 or more tokens, each SIMD group updates four state rows for the 128-channel heads.
+Each lane computes one token's gates for a group of 32 tokens.
+The recurrence consumes these gates in token order.
+Verification retains the convolution inputs and the previous recurrent state.
+After rejection, a separate kernel restores only the retained state.
 
 #### Neural Accelerator (MPP) MoE Prefill
 

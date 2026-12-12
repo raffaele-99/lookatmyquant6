@@ -6,9 +6,9 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from ..common.dense_stage import _u32
 from .codec import Qwen4Config, normalize_qwen4_kv
-
-from .kernels import _q4_gdn_step_multi_ab_k, _q4_gdn_step_multi_k
+from .kernels import _q4_gdn_rollback_ab_k, _q4_gdn_step_multi_k
 
 
 def _grown_capacity(cap: int, needed: int, alignment: int = 1) -> int:
@@ -133,7 +133,7 @@ class Qwen4CacheMLX:
         self.ple_conv: dict[int, mx.array | None] = {}
 
         # Per-step state for speculative verification.
-        self.gdn_conv_hist: dict[int, list[mx.array] | mx.array] = {}
+        self.gdn_conv_hist: dict[int, list[mx.array] | mx.array | tuple[mx.array, mx.array]] = {}
         self.gdn_rec_hist: dict[int, list[mx.array]] = {}
         self.gdn_rec_rollback: dict[int, tuple] = {}
         self.ple_conv_hist: dict[int, list[mx.array]] = {}
@@ -158,7 +158,13 @@ class Qwen4CacheMLX:
         """Restore recurrent states and the raw indexer ring at the accepted boundary."""
         idx = n_keep - 1
         for li, hl in self.gdn_conv_hist.items():
-            if isinstance(hl, mx.array):
+            if isinstance(hl, tuple):
+                prev, inputs = hl
+                kept = inputs[max(0, n_keep - 3) : n_keep]
+                if n_keep < 3:
+                    kept = mx.concatenate([prev[n_keep:], kept], axis=0)
+                self.gdn_conv[li] = kept[None]
+            elif isinstance(hl, mx.array):
                 self.gdn_conv[li] = hl[idx : idx + 1]
             else:
                 self.gdn_conv[li] = hl[idx]
@@ -167,13 +173,13 @@ class Qwen4CacheMLX:
         for li, rb in self.gdn_rec_rollback.items():
             if len(rb) == 9:
                 S_prev, x_gdn, ab_f, A_exp_neg, dt_bias, HK, HV, DK, DV = rb
-                _, S_kept = _q4_gdn_step_multi_ab_k(
-                    inputs=[x_gdn[:n_keep], ab_f[:n_keep], A_exp_neg, dt_bias, S_prev],
-                    template=[("T_STEPS", n_keep), ("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+                (S_kept,) = _q4_gdn_rollback_ab_k(
+                    inputs=[x_gdn, ab_f, A_exp_neg, dt_bias, S_prev, _u32(n_keep)],
+                    template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
                     grid=(32, DV, HV),
-                    threadgroup=(32, 1, 1),
-                    output_shapes=[(n_keep, HV * DV), (HV, DV, DK)],
-                    output_dtypes=[mx.float32, mx.float32],
+                    threadgroup=(32, 8, 1),
+                    output_shapes=[(HV, DV, DK)],
+                    output_dtypes=[mx.float32],
                 )
             else:
                 S_prev, x_gdn, a_f, b_f, A_exp_neg, dt_bias, HK, HV, DK, DV = rb

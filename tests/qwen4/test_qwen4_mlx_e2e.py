@@ -482,8 +482,8 @@ def test_qwen4_native_mtp_greedy_and_sampled_speculation(
         ]
         assert len(plain_tokens) == 12
 
-        # Greedy speculative decoding (k=2 and k=4) must reproduce the exact same token sequence!
-        for draft_steps in (2, 4):
+        # Include a verification block beyond the old six-token Metal limit.
+        for draft_steps in (2, 4, 8):
             stats: dict[str, Any] = {}
             mtp_tokens = [
                 tok

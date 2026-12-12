@@ -29,10 +29,9 @@ from .kernels import (
     _get_q4_gdn_post_k,
     _q4_gdn_pre_dyn_k,
     _q4_gdn_pre_k,
-    _q4_gdn_pre_multi_k,
     _q4_gdn_step_ab_k,
     _q4_gdn_step_dyn_ab_k,
-    _q4_gdn_step_multi_ab_k,
+    _q4_gdn_step_tiled_ab_k,
     _q4_hc_combine_norm_k,
     _qsa_attention,
 )
@@ -463,7 +462,7 @@ class Qwen4DecoderLayerMLX:
         out_dtype: mx.Dtype,
         record_hist: bool,
     ) -> mx.array:
-        """Fast BF16-native 3-launch Metal GDN path for B=1 decode, verify (T<=6), and prefill."""
+        """BF16-native three-launch Metal GDN for single-batch decode, verification and prefill."""
         T = mixed_qkv.shape[1]
         CD = mixed_qkv.shape[-1]
         HK = self.cfg.linear_num_key_heads
@@ -477,7 +476,7 @@ class Qwen4DecoderLayerMLX:
         S_in = mx.zeros((HV, DV, DK), dtype=mx.float32) if S is None else S[0]
         post_k = _get_q4_gdn_post_k(self.cfg.rms_norm_eps, self.cfg.output_gate_type == "sigmoid")
 
-        if T > 6 or (T > 1 and not record_hist):
+        if T > 1:
             t_m = _u32(T)
             x_gdn, c_st_out = _q4_gdn_pre_dyn_k(
                 inputs=[mixed_qkv[0], c_st_in, self.conv_w, t_m],
@@ -485,75 +484,48 @@ class Qwen4DecoderLayerMLX:
                 grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
                 output_shapes=[(T, CD), (3, CD)], output_dtypes=[mx.float32, mixed_qkv.dtype],
             )
-            y_gdn, S_out = _q4_gdn_step_dyn_ab_k(
+            tiled = T >= 32 and DK == DV == 128
+            step = _q4_gdn_step_tiled_ab_k if tiled else _q4_gdn_step_dyn_ab_k
+            y_gdn, S_out = step(
                 inputs=[x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, S_in, t_m],
                 template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
-                grid=(32, DV, HV), threadgroup=(32, 1, 1),
+                grid=(32, DV // 4 if tiled else DV, HV),
+                threadgroup=(32, 8, 1),
                 output_shapes=[(T, HV * DV), (HV, DV, DK)], output_dtypes=[mx.float32, mx.float32],
             )
-            (core_out,) = post_k(
-                inputs=[y_gdn.reshape(-1), z_raw[0].reshape(-1), self.gdn_norm_w_f32],
-                template=[("DV", DV), ("ACT", out_dtype)],
-                grid=(T * HV * DV, 1, 1), threadgroup=(DV, 1, 1),
-                output_shapes=[(T * HV * DV,)], output_dtypes=[out_dtype],
-            )
-            cache.gdn_conv[self.layer_idx] = mx.expand_dims(c_st_out, axis=0)
-            cache.gdn_rec[self.layer_idx] = mx.expand_dims(S_out, axis=0)
-            return self.out_proj(core_out.reshape(1, T, HV * DV))
-
-        if T > 1:
-            x_gdn, c_st_out, c_hist_arr = _q4_gdn_pre_multi_k(
-                inputs=[mixed_qkv[0], c_st_in, self.conv_w],
-                template=[("T_STEPS", T), ("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
-                grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
-                output_shapes=[(T, CD), (3, CD), (T, 3, CD)],
-                output_dtypes=[mx.float32, mixed_qkv.dtype, mixed_qkv.dtype],
-            )
-            y_gdn, S_out = _q4_gdn_step_multi_ab_k(
-                inputs=[x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, S_in],
-                template=[("T_STEPS", T), ("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
-                grid=(32, DV, HV), threadgroup=(32, 1, 1),
-                output_shapes=[(T, HV * DV), (HV, DV, DK)], output_dtypes=[mx.float32, mx.float32],
-            )
-            (core_out,) = post_k(
-                inputs=[y_gdn.reshape(-1), z_raw[0].reshape(-1), self.gdn_norm_w_f32],
-                template=[("DV", DV), ("ACT", out_dtype)],
-                grid=(T * HV * DV, 1, 1), threadgroup=(DV, 1, 1),
-                output_shapes=[(T * HV * DV,)], output_dtypes=[out_dtype],
-            )
-            cache.gdn_conv[self.layer_idx] = mx.expand_dims(c_st_out, axis=0)
-            cache.gdn_rec[self.layer_idx] = mx.expand_dims(S_out, axis=0)
             if record_hist:
-                cache.gdn_conv_hist[self.layer_idx] = c_hist_arr
+                # The convolution state is just a three-row window into the input.
+                # Keep the two sources and reconstruct it only after a rejection.
+                cache.gdn_conv_hist[self.layer_idx] = (c_st_in, mixed_qkv[0])
                 cache.gdn_rec_rollback[self.layer_idx] = (
                     S_in, x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, HK, HV, DK, DV,
                 )
-            return self.out_proj(core_out.reshape(1, T, HV * DV))
+        else:
+            x_gdn, c_st_out = _q4_gdn_pre_k(
+                inputs=[mixed_qkv[0, 0], c_st_in, self.conv_w],
+                template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
+                grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
+                output_shapes=[(CD,), (3, CD)], output_dtypes=[mx.float32, mixed_qkv.dtype],
+            )
+            y_gdn, S_out = _q4_gdn_step_ab_k(
+                inputs=[x_gdn, ab_p[0, 0], self.A_exp_neg, self.dt_bias, S_in],
+                template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+                grid=(32, DV, HV), threadgroup=(32, 8, 1),
+                output_shapes=[(HV * DV,), (HV, DV, DK)], output_dtypes=[mx.float32, mx.float32],
+            )
 
-        x_gdn, c_st_out = _q4_gdn_pre_k(
-            inputs=[mixed_qkv[0, 0], c_st_in, self.conv_w],
-            template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
-            grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
-            output_shapes=[(CD,), (3, CD)], output_dtypes=[mx.float32, mixed_qkv.dtype],
-        )
-        y_gdn, S_out = _q4_gdn_step_ab_k(
-            inputs=[x_gdn, ab_p[0, 0], self.A_exp_neg, self.dt_bias, S_in],
-            template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
-            grid=(32, DV, HV), threadgroup=(32, 1, 1),
-            output_shapes=[(HV * DV,), (HV, DV, DK)], output_dtypes=[mx.float32, mx.float32],
-        )
         (core_out,) = post_k(
-            inputs=[y_gdn, z_raw[0, 0], self.gdn_norm_w_f32],
+            inputs=[y_gdn.reshape(-1), z_raw[0].reshape(-1), self.gdn_norm_w_f32],
             template=[("DV", DV), ("ACT", out_dtype)],
-            grid=(HV * DV, 1, 1), threadgroup=(DV, 1, 1),
-            output_shapes=[(HV * DV,)], output_dtypes=[out_dtype],
+            grid=(T * HV * DV, 1, 1), threadgroup=(DV, 1, 1),
+            output_shapes=[(T * HV * DV,)], output_dtypes=[out_dtype],
         )
         cache.gdn_conv[self.layer_idx] = mx.expand_dims(c_st_out, axis=0)
         cache.gdn_rec[self.layer_idx] = mx.expand_dims(S_out, axis=0)
-        if record_hist:
+        if T == 1 and record_hist:
             cache.gdn_conv_hist[self.layer_idx] = [cache.gdn_conv[self.layer_idx]]
             cache.gdn_rec_hist[self.layer_idx] = [cache.gdn_rec[self.layer_idx]]
-        return self.out_proj(core_out.reshape(1, 1, HV * DV))
+        return self.out_proj(core_out.reshape(1, T, HV * DV))
 
     def _run_gdn_fallback(
         self,
@@ -651,7 +623,7 @@ class Qwen4DecoderLayerMLX:
         DV = self.cfg.linear_value_head_dim
         can_metal = (
             B == 1
-            and (1 <= T <= 6 or not record_hist)
+            and T > 0
             and is_gpu
             and cache is not None
             and self.cfg.linear_conv_kernel_dim == 4

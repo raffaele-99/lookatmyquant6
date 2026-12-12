@@ -219,7 +219,7 @@ _GDN_PRE_SRC = """
     out[c] = v;
 """
 
-def _build_gdn_step_src(*, mode: str, fused_ab: bool) -> str:
+def _build_gdn_step_src(*, mode: str, fused_ab: bool, rows: int = 1, state_only: bool = False) -> str:
     """Build fused Metal GDN recurrence source (`mode` in {'single', 'multi', 'dyn'})."""
     if mode == "single":
         a_expr = "(float)ab_p[hv]" if fused_ab else "(float)a_p[hv]"
@@ -265,55 +265,83 @@ def _build_gdn_step_src(*, mode: str, fused_ab: bool) -> str:
     t_bound = "T_steps" if mode == "dyn" else "T_STEPS"
     a_expr = "(float)ab_p[(ulong)t * (2u * HV) + hv]" if fused_ab else "(float)a_p[(ulong)t * HV + hv]"
     b_expr = "(float)ab_p[(ulong)t * (2u * HV) + HV + hv]" if fused_ab else "(float)b_p[(ulong)t * HV + hv]"
+    # Each SIMD group owns independent value rows for the same key head.
+    # In longer chunks, each lane computes the gates for one of 32 time steps.
+    share_gates = mode == "dyn" and rows > 1 and not state_only
+    gate_index = f"min(base + dk_idx, {t_bound} - 1u)" if share_gates else "base"
+    gate_batch = 32 if share_gates else 1
+    gate_count = "min(32u, T_steps - base)" if share_gates else "1u"
+    decay = "simd_shuffle(decay, ushort(j))" if share_gates else "decay"
+    rate = "simd_shuffle(rate, ushort(j))" if share_gates else "rate"
+    unroll = "#pragma unroll 4" if share_gates else "#pragma unroll"
+    write_y = "" if state_only else """
+                o = simd_sum(o);
+                if (dk_idx == 0) y[(ulong)t * y_stride + hv * DV + dv_idx + r] = o;
+    """
     return f"""
-    // Fused multi-token GDN recurrence keeping state S in registers.
-    // Grid: (32, DV, HV), Threadgroup: (32, 1, 1). state layout: [HV, DV, DK].
+    // Grid: (32, DV / R, HV). One SIMD group per R rows of state [HV, DV, DK].
+    constexpr uint R = {rows}u;
     const uint hv = thread_position_in_grid.z;
     const uint hk = hv / (HV / HK);
     constexpr int n_per_t = DK / 32;
     const uint dk_idx = thread_position_in_threadgroup.x;
-    const uint dv_idx = thread_position_in_grid.y;
+    const uint dv_idx = thread_position_in_grid.y * R;
 {t_decl}    const device float* i_state = state_in + ((ulong)hv * DV + dv_idx) * DK;
     device float* o_state = state_out + ((ulong)hv * DV + dv_idx) * DK;
     const float a_en = A_exp_neg[hv];
     const float dtb = dt_bias[hv];
     const ulong x_stride = 2u * HK * DK + HV * DV;
     const ulong y_stride = (ulong)HV * DV;
-    float st[n_per_t];
+    float st[R][n_per_t];
     #pragma unroll
-    for (int i = 0; i < n_per_t; ++i) {{
-        st[i] = i_state[n_per_t * dk_idx + i];
+    for (uint r = 0; r < R; ++r) {{
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {{
+            st[r][i] = i_state[r * DK + n_per_t * dk_idx + i];
+        }}
     }}
-    for (uint t = 0; t < {t_bound}; ++t) {{
-        const device float* xt = x + (ulong)t * x_stride;
-        const device float* q_ = xt + hk * DK;
-        const device float* k_ = xt + HK * DK + hk * DK;
+    for (uint base = 0; base < {t_bound}; base += {gate_batch}u) {{
+        const uint t = {gate_index};
         const float sp = {a_expr} + dtb;
         const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
-        const float g = metal::precise::exp(a_en * softp);
-        const float beta = 1.0f / (1.0f + metal::precise::exp(-{b_expr}));
-        float kv_mem = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < n_per_t; ++i) {{
-            const uint s_idx = n_per_t * dk_idx + i;
-            st[i] = st[i] * g;
-            kv_mem += st[i] * k_[s_idx];
+        const float decay = metal::precise::exp(a_en * softp);
+        const float rate = 1.0f / (1.0f + metal::precise::exp(-{b_expr}));
+        {unroll}
+        for (uint j = 0; j < {gate_count}; ++j) {{
+            const uint t = base + j;
+            const float g = {decay};
+            const float beta = {rate};
+            const device float* xt = x + (ulong)t * x_stride;
+            const device float* q_ = xt + hk * DK;
+            const device float* k_ = xt + HK * DK + hk * DK;
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {{
+                float kv_mem = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < n_per_t; ++i) {{
+                    const uint s_idx = n_per_t * dk_idx + i;
+                    st[r][i] *= g;
+                    kv_mem += st[r][i] * k_[s_idx];
+                }}
+                kv_mem = simd_sum(kv_mem);
+                const float delta = (xt[2u * HK * DK + hv * DV + dv_idx + r] - kv_mem) * beta;
+                float o = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < n_per_t; ++i) {{
+                    const uint s_idx = n_per_t * dk_idx + i;
+                    st[r][i] += k_[s_idx] * delta;
+                    o += st[r][i] * q_[s_idx];
+                }}
+                {write_y}
+            }}
         }}
-        kv_mem = simd_sum(kv_mem);
-        const float delta = (xt[2u * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
-        float o = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < n_per_t; ++i) {{
-            const uint s_idx = n_per_t * dk_idx + i;
-            st[i] = st[i] + k_[s_idx] * delta;
-            o += st[i] * q_[s_idx];
-        }}
-        o = simd_sum(o);
-        if (thread_index_in_simdgroup == 0) y[(ulong)t * y_stride + hv * DV + dv_idx] = o;
     }}
     #pragma unroll
-    for (int i = 0; i < n_per_t; ++i) {{
-        o_state[n_per_t * dk_idx + i] = st[i];
+    for (uint r = 0; r < R; ++r) {{
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {{
+            o_state[r * DK + n_per_t * dk_idx + i] = st[r][i];
+        }}
     }}
 """
 
@@ -467,6 +495,19 @@ gdn_step_dyn_ab_kernel = mx.fast.metal_kernel(
     input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in", "t_meta"],
     output_names=["y", "state_out"],
     source=_GDN_STEP_DYN_AB_SRC,
+)
+
+gdn_step_tiled_ab_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_step_tiled_ab",
+    input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in", "t_meta"],
+    output_names=["y", "state_out"],
+    source=_build_gdn_step_src(mode="dyn", fused_ab=True, rows=4),
+)
+gdn_rollback_ab_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_rollback_ab",
+    input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in", "t_meta"],
+    output_names=["state_out"],
+    source=_build_gdn_step_src(mode="dyn", fused_ab=True, state_only=True),
 )
 
 _gdn_post_ks: dict[tuple[float, bool], Any] = {}
