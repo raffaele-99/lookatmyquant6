@@ -129,4 +129,64 @@ final class VolumeAndCacheTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: tmp.path))
         XCTAssertTrue(fm.fileExists(atPath: userFile.path), "Unrelated user files must never be deleted")
     }
+
+    func testExistingHuggingFaceHomeReusesSymlinkedCacheOnSelectedVolume() throws {
+        let fm = FileManager.default
+        let rootDir = fm.temporaryDirectory
+            .appendingPathComponent("lamq6-hf-reuse-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: rootDir) }
+
+        let fakeHome = rootDir.appendingPathComponent("home", isDirectory: true)
+        let fakeCacheParent = fakeHome.appendingPathComponent(".cache", isDirectory: true)
+        let fakeVolume = rootDir.appendingPathComponent("ExternalVolume", isDirectory: true)
+        let otherVolume = rootDir.appendingPathComponent("OtherVolume", isDirectory: true)
+        let existingHF = fakeVolume.appendingPathComponent("models/huggingface", isDirectory: true)
+
+        try fm.createDirectory(at: fakeCacheParent, withIntermediateDirectories: true)
+        try fm.createDirectory(at: existingHF, withIntermediateDirectories: true)
+        try fm.createDirectory(at: otherVolume, withIntermediateDirectories: true)
+
+        let defaultHFSymlink = fakeCacheParent.appendingPathComponent("huggingface")
+        try fm.createSymbolicLink(at: defaultHFSymlink, withDestinationURL: existingHF)
+
+        let expectedPath = existingHF.resolvingSymlinksInPath().standardizedFileURL.path
+        let detected = VolumeInspector.existingHuggingFaceHome(
+            onVolume: fakeVolume,
+            environment: [:],
+            home: fakeHome
+        )
+        XCTAssertEqual(detected, expectedPath)
+
+        // Unrelated volume should not falsely reuse the symlinked cache.
+        let otherDetected = VolumeInspector.existingHuggingFaceHome(
+            onVolume: otherVolume,
+            environment: [:],
+            home: fakeHome
+        )
+        XCTAssertNil(otherDetected)
+
+        // StorageVolume.resolvedHuggingFacePath() should return the existing path instead of suggestedHuggingFacePath.
+        let volume = StorageVolume(
+            name: "ExternalVolume",
+            mountPath: fakeVolume.path,
+            availableBytes: 500_000_000_000,
+            totalBytes: 1_000_000_000_000,
+            isExternal: true
+        )
+        XCTAssertEqual(
+            volume.resolvedHuggingFacePath(environment: [:], home: fakeHome),
+            expectedPath
+        )
+
+        // Explicit HF_HOME env pointing to another existing cache on the same volume takes precedence.
+        let envHF = fakeVolume.appendingPathComponent("custom-hf", isDirectory: true)
+        try fm.createDirectory(at: envHF, withIntermediateDirectories: true)
+        let expectedEnvPath = envHF.resolvingSymlinksInPath().standardizedFileURL.path
+        let envDetected = VolumeInspector.existingHuggingFaceHome(
+            onVolume: fakeVolume,
+            environment: ["HF_HOME": envHF.path],
+            home: fakeHome
+        )
+        XCTAssertEqual(envDetected, expectedEnvPath)
+    }
 }

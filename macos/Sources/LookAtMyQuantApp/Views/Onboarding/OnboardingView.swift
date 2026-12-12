@@ -36,6 +36,7 @@ struct OnboardingView: View {
     @State private var step: OnboardingStep = .model
     @State private var selectedTier: ModelTier
     @State private var storageChoice: OnboardingStorageChoice = .internalSSD
+    @State private var externalHFHomePath: String?
     @State private var confirmedInternalSSD = false
     @State private var enablePromptCache = false
     @State private var promptCacheGB: Double = 20.0
@@ -85,6 +86,7 @@ struct OnboardingView: View {
                         serverManager: serverManager,
                         selectedTier: selectedTier,
                         storageChoice: $storageChoice,
+                        externalHFHomePath: $externalHFHomePath,
                         confirmedInternalSSD: $confirmedInternalSSD,
                         enablePromptCache: $enablePromptCache,
                         promptCacheGB: $promptCacheGB,
@@ -172,14 +174,17 @@ struct OnboardingView: View {
            let matchingVol = serverManager.externalVolumes.first(where: { $0.mountPath == extRoot.mountRoot })
         {
             storageChoice = .external(matchingVol)
+            externalHFHomePath = existingHF
             requireExternalVolume = cfg.requireExternalVolume
         } else if let preferredExternal = serverManager.externalVolumes.first(where: {
             !$0.isReadOnly && !$0.isLikelyBackupVolume && $0.availableGB >= selectedTier.compactDiskGB + 5.0
         }) {
             storageChoice = .external(preferredExternal)
+            externalHFHomePath = preferredExternal.resolvedHuggingFacePath()
             requireExternalVolume = true
         } else {
             storageChoice = .internalSSD
+            externalHFHomePath = nil
             requireExternalVolume = false
         }
 
@@ -207,11 +212,19 @@ struct OnboardingView: View {
                     .path
                 : nil
         case .external(let vol):
-            serverManager.config.hfHome = vol.suggestedHuggingFacePath
+            serverManager.config.hfHome = externalHFHomePath ?? vol.resolvedHuggingFacePath()
             serverManager.config.requireExternalVolume = requireExternalVolume
-            serverManager.config.promptCacheDir = enablePromptCache
-                ? vol.suggestedPromptCachePath
-                : nil
+            if enablePromptCache {
+                if let existingCache = serverManager.config.promptCacheDir,
+                   VolumeInspector.externalVolumeRoot(for: existingCache)?.mountRoot == vol.mountPath
+                {
+                    serverManager.config.promptCacheDir = existingCache
+                } else {
+                    serverManager.config.promptCacheDir = vol.suggestedPromptCachePath
+                }
+            } else {
+                serverManager.config.promptCacheDir = nil
+            }
         }
 
         serverManager.config.promptCacheGb = promptCacheGB

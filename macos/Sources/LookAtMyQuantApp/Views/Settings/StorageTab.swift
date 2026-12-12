@@ -9,6 +9,18 @@ struct StorageTab: View {
         serverManager.config.promptCacheDir != nil
     }
 
+    private var isReusingExistingExternalCache: Bool {
+        guard let hfHome = serverManager.config.hfHome,
+              let extRoot = VolumeInspector.externalVolumeRoot(for: hfHome)
+        else {
+            return false
+        }
+        let existing = VolumeInspector.existingHuggingFaceHome(
+            onVolume: URL(fileURLWithPath: extRoot.mountRoot, isDirectory: true)
+        )
+        return existing == URL(fileURLWithPath: hfHome).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     var body: some View {
         Form {
             Section {
@@ -28,7 +40,7 @@ struct StorageTab: View {
                             }
                             Spacer()
                             Button("Models") {
-                                serverManager.config.hfHome = volume.suggestedHuggingFacePath
+                                serverManager.config.hfHome = volume.resolvedHuggingFacePath()
                                 serverManager.saveConfig()
                             }
                             .controlSize(.small)
@@ -54,11 +66,18 @@ struct StorageTab: View {
             Section("Model Weights") {
                 LabeledContent("Folder") {
                     HStack(spacing: 8) {
-                        Text(serverManager.config.hfHome ?? "~/.cache/huggingface")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(serverManager.config.hfHome ?? "~/.cache/huggingface")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if isReusingExistingExternalCache {
+                                Text("Using existing cache")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            }
+                        }
                         Button("Choose…") {
                             chooseDirectory(title: "Choose Model Cache Folder") { path in
                                 serverManager.config.hfHome = path

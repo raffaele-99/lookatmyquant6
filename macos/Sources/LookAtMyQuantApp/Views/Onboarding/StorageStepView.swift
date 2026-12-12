@@ -1,3 +1,4 @@
+import AppKit
 import LookAtMyQuantCore
 import SwiftUI
 
@@ -5,6 +6,7 @@ struct StorageStepView: View {
     @ObservedObject var serverManager: ServerManager
     let selectedTier: ModelTier
     @Binding var storageChoice: OnboardingStorageChoice
+    @Binding var externalHFHomePath: String?
     @Binding var confirmedInternalSSD: Bool
     @Binding var enablePromptCache: Bool
     @Binding var promptCacheGB: Double
@@ -12,6 +14,12 @@ struct StorageStepView: View {
 
     private var requiredDiskGB: Double {
         selectedTier.compactDiskGB
+    }
+
+    private func existingCachePath(for volume: StorageVolume) -> String? {
+        VolumeInspector.existingHuggingFaceHome(
+            onVolume: URL(fileURLWithPath: volume.mountPath, isDirectory: true)
+        )
     }
 
     var body: some View {
@@ -55,7 +63,37 @@ struct StorageStepView: View {
                     )
                 }
 
-                if case .external = storageChoice {
+                if case .external(let volume) = storageChoice {
+                    let activePath = externalHFHomePath ?? volume.resolvedHuggingFacePath()
+                    let reusingExisting = existingCachePath(for: volume) == activePath
+                        || FileManager.default.fileExists(atPath: URL(fileURLWithPath: activePath).appendingPathComponent("hub").path)
+
+                    LabeledContent("Model Cache") {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(activePath)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if reusingExisting {
+                                    Text("Using existing cache")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            Button("Choose…") {
+                                chooseDirectory(
+                                    title: "Choose Model Cache Folder",
+                                    initialDirectory: URL(fileURLWithPath: volume.mountPath, isDirectory: true)
+                                ) { path in
+                                    externalHFHomePath = path
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
                     Toggle("Require external drive on launch", isOn: $requireExternalVolume)
                 }
             } header: {
@@ -98,9 +136,11 @@ struct StorageStepView: View {
         .formStyle(.grouped)
         .onChange(of: storageChoice) { _, newChoice in
             switch newChoice {
-            case .external:
+            case .external(let vol):
+                externalHFHomePath = vol.resolvedHuggingFacePath()
                 requireExternalVolume = true
             case .internalSSD:
+                externalHFHomePath = nil
                 requireExternalVolume = false
             }
         }
@@ -163,5 +203,22 @@ struct StorageStepView: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+    }
+
+    private func chooseDirectory(
+        title: String,
+        initialDirectory: URL?,
+        onSelect: (String) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.directoryURL = initialDirectory
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            onSelect(url.path)
+        }
     }
 }

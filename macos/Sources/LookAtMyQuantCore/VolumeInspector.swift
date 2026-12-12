@@ -46,6 +46,19 @@ public struct StorageVolume: Identifiable, Equatable, Sendable {
             .path
     }
 
+    /// Reuses an existing Hugging Face cache on this volume if `HF_HOME` or `~/.cache/huggingface`
+    /// already points here; otherwise falls back to `suggestedHuggingFacePath`.
+    public func resolvedHuggingFacePath(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = AppPaths.homeDirectory()
+    ) -> String {
+        VolumeInspector.existingHuggingFaceHome(
+            onVolume: URL(fileURLWithPath: mountPath, isDirectory: true),
+            environment: environment,
+            home: home
+        ) ?? suggestedHuggingFacePath
+    }
+
     /// Suggested subdirectory under this volume for the streaming disk prompt cache.
     public var suggestedPromptCachePath: String {
         URL(fileURLWithPath: mountPath, isDirectory: true)
@@ -115,6 +128,47 @@ public enum VolumeInspector {
             return false
         }
         return !rootId.isEqual(targetId)
+    }
+
+    /// Checks whether an existing Hugging Face cache (`HF_HOME` or `~/.cache/huggingface`, following symlinks)
+    /// already resides on `volumeURL`. Returns the resolved existing directory path so callers can reuse
+    /// downloaded weights instead of creating a duplicate cache directory.
+    public static func existingHuggingFaceHome(
+        onVolume volumeURL: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = AppPaths.homeDirectory()
+    ) -> String? {
+        let fm = FileManager.default
+        let resolvedVolume = volumeURL.resolvingSymlinksInPath().standardizedFileURL
+        guard let targetVolumeId = try? resolvedVolume.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier else {
+            return nil
+        }
+
+        var candidates: [URL] = []
+        if let envHF = environment["HF_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envHF.isEmpty {
+            candidates.append(URL(fileURLWithPath: AppPaths.expandPath(envHF, home: home), isDirectory: true))
+        }
+        candidates.append(AppPaths.defaultHuggingFaceHome(home: home))
+
+        let volumePrefix = resolvedVolume.path.hasSuffix("/") ? resolvedVolume.path : resolvedVolume.path + "/"
+
+        for candidate in candidates {
+            let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: resolved.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            guard let candidateVolumeId = try? resolved.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier else {
+                continue
+            }
+            guard candidateVolumeId.isEqual(targetVolumeId) else {
+                continue
+            }
+            if resolvedVolume.path == "/" || resolved.path == resolvedVolume.path || resolved.path.hasPrefix(volumePrefix) {
+                return resolved.path
+            }
+        }
+        return nil
     }
 
     /// Lists writable external volumes mounted under `/Volumes/`, plus the internal boot volume.
