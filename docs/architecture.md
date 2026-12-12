@@ -246,6 +246,18 @@ Use the same directory for both revisions.
 Each measured run must restore 262,078 tokens.
 The script reports the prompt duration separately from decode throughput.
 
+Use a single resident layer to compare attention when the complete checkpoint exceeds the available memory.
+Set `BASELINE` to a trusted source directory for the previous revision.
+
+```sh
+PYTHONPATH=. .venv/bin/python tests/qwen4/benchmark_attention.py "$CHECKPOINT" "$BASELINE"
+```
+
+The script loads layer 3 from the resident checkpoint and generates identical synthetic Q8 caches.
+It checks exact output equality before and after 20 alternating timing pairs.
+Each sample averages four evaluations.
+The script reports median latency in microseconds for attention and the complete layer.
+
 Run native Swift unit tests and verify the signed macOS app bundle:
 
 ```sh
