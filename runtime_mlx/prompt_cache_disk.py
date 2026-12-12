@@ -1,4 +1,4 @@
-"""Disk-backed prompt-prefix KV cache with incremental delta saves for `lamq serve`.
+"""Disk-backed prompt-prefix KV cache with incremental delta saves for `lamq6 serve`.
 
 Extends `runtime_mlx.inkling.generate.PromptCache` so long chats and coding-agent sessions resume
 after a server restart (or when alternating between multiple conversations) without re-prefilling
@@ -26,14 +26,19 @@ import uuid
 from pathlib import Path
 from typing import Any, Sequence
 
-try:
-    from .inkling.generate import PromptCache
-except ImportError:  # Linux CUDA host without Apple MLX installed
-    class PromptCache:  # type: ignore[no-redef]
-        def __init__(self, max_entries: int = 2, min_tokens: int = 256):
-            self.max_entries = max_entries
-            self.min_tokens = min_tokens
-            self._entries: list = []
+def _load_prompt_cache_base():
+    try:
+        from .inkling.generate import PromptCache
+
+        return PromptCache
+    except ImportError:  # Linux CUDA host without Apple MLX installed
+        class PromptCache:  # type: ignore[no-redef]
+            def __init__(self, max_entries: int = 2, min_tokens: int = 256):
+                self.max_entries = max_entries
+                self.min_tokens = min_tokens
+                self._entries: list = []
+
+        return PromptCache
 
 CACHE_FORMAT_VERSION = 1
 MAX_DELTA_CHAIN = 4
@@ -354,7 +359,7 @@ def _restore_mlx_chain(model: Any, chain: list[tuple[dict, Path]]) -> tuple[Any,
     return cache, drafter_state
 
 
-class DiskPromptCache(PromptCache):
+class _DiskPromptCacheMixin:
     """In-memory `PromptCache` backed by atomic delta-saved safetensors on disk."""
 
     def __init__(
@@ -643,3 +648,19 @@ class CudaPromptCache:
             total -= int(m.get("bytes", 0))
             mp.unlink(missing_ok=True)
             (self.cache_dir / f"{m['id']}.safetensors").unlink(missing_ok=True)
+
+
+def __getattr__(name: str):
+    if name == "DiskPromptCache":
+        base = _load_prompt_cache_base()
+
+        class DiskPromptCache(_DiskPromptCacheMixin, base):  # type: ignore[valid-type, misc]
+            __module__ = __name__
+
+        globals()["DiskPromptCache"] = DiskPromptCache
+        return DiskPromptCache
+    if name == "PromptCache":
+        base = _load_prompt_cache_base()
+        globals()["PromptCache"] = base
+        return base
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

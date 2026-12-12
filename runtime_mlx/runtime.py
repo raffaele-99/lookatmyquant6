@@ -358,6 +358,83 @@ class _IncrementalDecoder:
         return ""
 
 
+def _consume_token_stream(
+    gen: Iterator[Sequence[int]],
+    tokenizer,
+    ids: list[int],
+    eos: set[int],
+    stats: dict[str, Any],
+    *,
+    t_start: float,
+    extra_prompt_s: float = 0.0,
+    use_decode_tokens_stat: bool = True,
+) -> Iterator[Chunk]:
+    """Incrementally decode chunked token-ID generators and emit a final timing summary chunk."""
+    decoder = _IncrementalDecoder(tokenizer)
+    emitted_total = 0
+    stopped = False
+    try:
+        for raw_chunk in gen:
+            kept: list[int] = []
+            for tid in raw_chunk:
+                tid = int(tid)
+                if tid in eos:
+                    stopped = True
+                    break
+                kept.append(tid)
+            emitted_total += len(kept)
+            text = decoder.push(kept)
+            if kept or text:
+                yield Chunk(
+                    text=text,
+                    token_ids=kept,
+                    prompt_tokens=len(ids),
+                    generation_tokens=emitted_total,
+                )
+            if stopped:
+                break
+    finally:
+        gen.close()
+    tail = decoder.finalize()
+    prompt_s = float(stats.get("prompt_s", 0.0)) + float(stats.get("drafter_prompt_s", 0.0))
+    rounds_s = float(stats.get("rounds_s", 0.0))
+    if rounds_s <= 0.0:
+        rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
+    total_prompt_s = prompt_s + extra_prompt_s
+    if use_decode_tokens_stat:
+        dec_toks = int(stats.get("decode_tokens", max(0, emitted_total - 1)))
+        gen_tps = (dec_toks / rounds_s) if (dec_toks > 0 and rounds_s > 0) else 0.0
+    else:
+        gen_tps = stats.get("tokens", emitted_total) / rounds_s if rounds_s > 0 else 0.0
+    yield Chunk(
+        text=tail,
+        token_ids=[],
+        finish_reason="stop" if stopped else "length",
+        prompt_tokens=len(ids),
+        generation_tokens=emitted_total,
+        prompt_tps=len(ids) / total_prompt_s if total_prompt_s > 0 else 0.0,
+        generation_tps=gen_tps,
+        tokens_per_check=stats.get("tokens_per_check"),
+        stats=stats,
+    )
+
+
+def _merge_config_eos(eos: set[int], model_path: Path | None, filenames: tuple[str, ...]) -> set[int]:
+    if model_path is None:
+        return eos
+    merged = set(eos)
+    for fname in filenames:
+        fpath = model_path / fname
+        if fpath.exists():
+            cfg_json = json.loads(fpath.read_text())
+            cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
+            if isinstance(cfg_eos, int):
+                merged.add(cfg_eos)
+            elif isinstance(cfg_eos, list):
+                merged.update(int(x) for x in cfg_eos)
+    return merged
+
+
 class Runtime:
     """Stateful LookAtMyQuant inference runtime for plain or speculative generation."""
 
@@ -600,19 +677,8 @@ class Runtime:
         if self.format == "turbo4-packed-1":
             from .turbo4 import stream_turbo4
 
-            cfg_eos = None
-            if self.model_path is not None and (self.model_path / "config.json").exists():
-                cfg_json = json.loads((self.model_path / "config.json").read_text())
-                cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
-            if isinstance(cfg_eos, int):
-                eos = set(eos) | {cfg_eos}
-            elif isinstance(cfg_eos, list):
-                eos = set(eos) | {int(x) for x in cfg_eos}
-
-            decoder = _IncrementalDecoder(self.tokenizer)
+            eos = _merge_config_eos(eos, self.model_path, ("config.json",))
             stats: dict[str, Any] = {}
-            emitted_total = 0
-            stopped = False
             t_start = time.perf_counter()
             gen_t4 = stream_turbo4(
                 self.model,
@@ -625,44 +691,8 @@ class Runtime:
                 top_p=top_p,
                 stats_out=stats,
             )
-            try:
-                for raw_chunk in gen_t4:
-                    kept: list[int] = []
-                    for tid in raw_chunk:
-                        tid = int(tid)
-                        if tid in eos:
-                            stopped = True
-                            break
-                        kept.append(tid)
-                    emitted_total += len(kept)
-                    text = decoder.push(kept)
-                    if kept or text:
-                        yield Chunk(
-                            text=text,
-                            token_ids=kept,
-                            prompt_tokens=len(ids),
-                            generation_tokens=emitted_total,
-                        )
-                    if stopped:
-                        break
-            finally:
-                gen_t4.close()
-            tail = decoder.finalize()
-            prompt_s = float(stats.get("prompt_s", 0.0))
-            rounds_s = float(stats.get("rounds_s", 0.0))
-            if rounds_s <= 0.0:
-                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
-            dec_toks = int(stats.get("decode_tokens", max(0, emitted_total - 1)))
-            yield Chunk(
-                text=tail,
-                token_ids=[],
-                finish_reason="stop" if stopped else "length",
-                prompt_tokens=len(ids),
-                generation_tokens=emitted_total,
-                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
-                generation_tps=(dec_toks / rounds_s) if (dec_toks > 0 and rounds_s > 0) else 0.0,
-                tokens_per_check=stats.get("tokens_per_check"),
-                stats=stats,
+            yield from _consume_token_stream(
+                gen_t4, self.tokenizer, ids, eos, stats, t_start=t_start, use_decode_tokens_stat=True,
             )
             return
 
@@ -679,21 +709,9 @@ class Runtime:
                 visual = self.vision.encode(prepared)
                 del prepared
                 vision_s = time.perf_counter() - before_vision
-            if self.model_path is not None:
-                for fname in ("config.json", "generation_config.json"):
-                    fpath = self.model_path / fname
-                    if fpath.exists():
-                        cfg_json = json.loads(fpath.read_text())
-                        cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
-                        if isinstance(cfg_eos, int):
-                            eos = set(eos) | {cfg_eos}
-                        elif isinstance(cfg_eos, list):
-                            eos = set(eos) | {int(x) for x in cfg_eos}
+            eos = _merge_config_eos(eos, self.model_path, ("config.json", "generation_config.json"))
 
-            decoder = _IncrementalDecoder(self.tokenizer)
             stats: dict[str, Any] = {}
-            emitted_total = 0
-            stopped = False
             t_start = time.perf_counter()
             gen_q4 = stream_qwen4(
                 self.model,
@@ -703,7 +721,8 @@ class Runtime:
                 top_p=top_p,
                 eos_ids=eos,
                 drafter=self.drafter if use_drafter else None,
-                top_k=top_k, seed=seed,
+                top_k=top_k,
+                seed=seed,
                 draft_steps=draft_steps,
                 stats_out=stats,
                 prefill_chunk=prefill_chunk,
@@ -712,55 +731,16 @@ class Runtime:
             del visual
             if images:
                 stats["vision_stats"] = self.vision_stats
-            try:
-                for raw_chunk in gen_q4:
-                    kept: list[int] = []
-                    for tid in raw_chunk:
-                        tid = int(tid)
-                        if tid in eos:
-                            stopped = True
-                            break
-                        kept.append(tid)
-                    emitted_total += len(kept)
-                    text = decoder.push(kept)
-                    if kept or text:
-                        yield Chunk(
-                            text=text,
-                            token_ids=kept,
-                            prompt_tokens=len(ids),
-                            generation_tokens=emitted_total,
-                        )
-                    if stopped:
-                        break
-            finally:
-                gen_q4.close()
-            tail = decoder.finalize()
-            prompt_s = float(stats.get("prompt_s", 0.0))
-            rounds_s = float(stats.get("rounds_s", 0.0))
-            if rounds_s <= 0.0:
-                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
-            prompt_s += vision_s
-            dec_toks = int(stats.get("decode_tokens", max(0, emitted_total - 1)))
-            yield Chunk(
-                text=tail,
-                token_ids=[],
-                finish_reason="stop" if stopped else "length",
-                prompt_tokens=len(ids),
-                generation_tokens=emitted_total,
-                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
-                generation_tps=(dec_toks / rounds_s) if (dec_toks > 0 and rounds_s > 0) else 0.0,
-                tokens_per_check=stats.get("tokens_per_check"),
-                stats=stats,
+            yield from _consume_token_stream(
+                gen_q4, self.tokenizer, ids, eos, stats,
+                t_start=t_start, extra_prompt_s=vision_s, use_decode_tokens_stat=True,
             )
             return
 
         if self.format == "inkling2-packed":
             from .inkling import stream_dspark, stream_serial
 
-            decoder = _IncrementalDecoder(self.tokenizer)
             stats: dict[str, Any] = {}
-            emitted_total = 0
-            stopped = False
             t_start = time.perf_counter()
             if use_drafter and self.drafter is not None and temp >= 0.0:
                 gen = stream_dspark(
@@ -788,57 +768,15 @@ class Runtime:
                     stats_out=stats,
                     prefill_chunk=prefill_chunk,
                 )
-            try:
-                for raw_chunk in gen:
-                    kept: list[int] = []
-                    for tid in raw_chunk:
-                        tid = int(tid)
-                        if tid in eos:
-                            stopped = True
-                            break
-                        kept.append(tid)
-                    emitted_total += len(kept)
-                    text = decoder.push(kept)
-                    if kept or text:
-                        yield Chunk(
-                            text=text,
-                            token_ids=kept,
-                            prompt_tokens=len(ids),
-                            generation_tokens=emitted_total,
-                        )
-                    if stopped:
-                        break
-            finally:
-                gen.close()
-            tail = decoder.finalize()
-            prompt_s = float(stats.get("prompt_s", 0.0)) + float(
-                stats.get("drafter_prompt_s", 0.0)
-            )
-            rounds_s = float(stats.get("rounds_s", 0.0))
-            if rounds_s <= 0.0:
-                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
-            yield Chunk(
-                text=tail,
-                token_ids=[],
-                finish_reason="stop" if stopped else "length",
-                prompt_tokens=len(ids),
-                generation_tokens=emitted_total,
-                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
-                generation_tps=stats.get("tokens", emitted_total) / rounds_s
-                if rounds_s > 0
-                else 0.0,
-                tokens_per_check=stats.get("tokens_per_check"),
-                stats=stats,
+            yield from _consume_token_stream(
+                gen, self.tokenizer, ids, eos, stats, t_start=t_start, use_decode_tokens_stat=False,
             )
             return
 
         if use_drafter and self.drafter is not None and temp == 0.0:
             from . import drafter_q35
 
-            decoder = _IncrementalDecoder(self.tokenizer)
             stats: dict[str, Any] = {}
-            emitted_total = 0
-            stopped = False
             t_start = time.perf_counter()
             gen_q35 = drafter_q35.stream(
                 self.model,
@@ -852,47 +790,8 @@ class Runtime:
                 adaptive=adaptive,
                 stats_out=stats,
             )
-            try:
-                for raw_chunk in gen_q35:
-                    kept: list[int] = []
-                    for tid in raw_chunk:
-                        tid = int(tid)
-                        if tid in eos:
-                            stopped = True
-                            break
-                        kept.append(tid)
-                    emitted_total += len(kept)
-                    text = decoder.push(kept)
-                    if kept or text:
-                        yield Chunk(
-                            text=text,
-                            token_ids=kept,
-                            prompt_tokens=len(ids),
-                            generation_tokens=emitted_total,
-                        )
-                    if stopped:
-                        break
-            finally:
-                gen_q35.close()
-            tail = decoder.finalize()
-            prompt_s = float(stats.get("prompt_s", 0.0)) + float(
-                stats.get("drafter_prompt_s", 0.0)
-            )
-            rounds_s = float(stats.get("rounds_s", 0.0))
-            if rounds_s <= 0.0:
-                rounds_s = max(time.perf_counter() - t_start - prompt_s, 1e-9)
-            yield Chunk(
-                text=tail,
-                token_ids=[],
-                finish_reason="stop" if stopped else "length",
-                prompt_tokens=len(ids),
-                generation_tokens=emitted_total,
-                prompt_tps=len(ids) / prompt_s if prompt_s > 0 else 0.0,
-                generation_tps=stats.get("tokens", emitted_total) / rounds_s
-                if rounds_s > 0
-                else 0.0,
-                tokens_per_check=stats.get("tokens_per_check"),
-                stats=stats,
+            yield from _consume_token_stream(
+                gen_q35, self.tokenizer, ids, eos, stats, t_start=t_start, use_decode_tokens_stat=False,
             )
             return
 

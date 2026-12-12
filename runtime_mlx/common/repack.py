@@ -10,7 +10,7 @@ from runtime_cuda.format_metadata import e4m3_table_np
 from runtime_cuda.qwen4.codec import E2M1_NP, h16_matrix_np, is_rtr_fmt
 
 from .. import lamq as L
-from ..inkling.kernels import trellis_dense_matmul
+from .trellis_dense import trellis_dense_matmul
 
 _E2M1_MX: mx.array | None = None
 _E4M3_MX: mx.array | None = None
@@ -74,6 +74,12 @@ def decode_packed_linear_bf16(lin: Any) -> mx.array:
         W = L.lm_dequant(
             cw, lin.lut, lin.scales.astype(mx.float16), lin.m, lin.n, int(lin.fmt[2:]), dtype=mx.float16,
         ).astype(mx.float32)
+    elif is_rtr_fmt(lin.fmt) and getattr(lin, "_stage_item", None) is not None and getattr(lin, "_fast_luts", None) is not None:
+        from .dense_stage import DenseStage
+
+        st_tmp = DenseStage([lin._stage_item], lin.n, lin._fast_luts)
+        W = st_tmp.dequant_f16().astype(mx.float32)
+        del st_tmp
     elif is_rtr_fmt(lin.fmt):
         W = trellis_dense_matmul(
             mx.eye(lin.n, dtype=mx.float32), u32_view(lin.codes, lin.m), lin.scales.astype(mx.float16),

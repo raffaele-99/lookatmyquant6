@@ -1,0 +1,880 @@
+"""Qwen4 MLX gated hyper-connection residual and decoder layer (PLE, GDN linear attn, QSA full attn, MoE)."""
+from __future__ import annotations
+
+import math
+import os
+from typing import Any
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+
+from runtime_cuda.qwen4.codec import (
+    ColdExpertBlobStore,
+    PLETableReader,
+    Qwen4Config,
+    compute_qwen4_ngram_ids_np,
+)
+
+from ..common.dense_stage import _u32
+from ..common.repack import (
+    RepackedQLinearMLX as _RepackedQLinearMLX,
+    can_repack_linear_mlx as _can_repack_linear_mlx,
+    maybe_repack_fused_mlx as _maybe_repack_fused_mlx,
+    maybe_repack_linear_mlx as _maybe_repack_linear_mlx,
+    repack_packed_linear_to_mlx_q8 as _repack_packed_linear_to_mlx_q8,
+)
+from .cache import Qwen4CacheMLX, _write_ring
+from .kernels import (
+    _get_q4_gdn_post_k,
+    _q4_gdn_pre_dyn_k,
+    _q4_gdn_pre_k,
+    _q4_gdn_pre_multi_k,
+    _q4_gdn_step_ab_k,
+    _q4_gdn_step_dyn_ab_k,
+    _q4_gdn_step_multi_ab_k,
+    _q4_hc_combine_norm_k,
+    _qsa_attention,
+)
+from .linear import (
+    FusedDenseStageMLX,
+    PackedQwen4EmbedMLX,
+    PackedQwen4LinearMLX,
+    PackedQwen4LMHeadMLX,
+    _Qwen4DenseStage,
+    _default_qwen4_gpu_embed,
+    _dense_stage_item,
+    _make_packed_linear,
+    _packed_matvec_mx,
+    default_qwen4_prefill_chunk,
+)
+from .moe import PackedQwen4MoEMLX, _StreamedMoESide
+from .ops import (
+    _apply_partial_rope_mx,
+    _fa_gate_c,
+    _hc_combine_c,
+    _hc_inj_c,
+    _hc_mix_c,
+    _hc_q_body_c,
+    _hc_silu_div_c,
+    _ple_gate_val_c,
+    _steering_linear,
+    qwen4_rms_norm_gated_mx,
+    qwen4_rms_norm_mx,
+)
+
+
+class Qwen4GatedResidualMLX:
+    """Multi-stream hyper-connection mixer + block residual injection gate."""
+
+    def __init__(
+        self,
+        prefix: str,
+        layer_idx: int | None,
+        layer_tensors: dict[str, mx.array] | None,
+        layer_meta: dict[str, Any] | None,
+        steering: dict[str, mx.array],
+        luts: dict[str, mx.array],
+        fast_luts: dict[str, mx.array],
+        cfg: Qwen4Config,
+        use_combine: bool = True,
+    ):
+        self.hc_count = cfg.hc_count
+        self.inv_hc = 1.0 / float(cfg.hc_count)
+        self.hidden_size = cfg.hidden_size
+        self.eps = cfg.rms_norm_eps
+        native = prefix.startswith("mtp.")
+
+        def weight(role: str) -> mx.array:
+            w = steering[f"{prefix}.{role}.weight"]
+            return w if native else w.astype(mx.bfloat16)
+
+        self.hc_norm = weight("hc_norm")
+        self.use_combine = use_combine
+        self.block_inject = weight("block_inject_weight") if use_combine else None
+        self._fast_q8 = False
+        self._down_m = 0
+        self._dn_q8: tuple[mx.array, mx.array, mx.array] | None = None
+        self._up_q8: tuple[mx.array, mx.array, mx.array] | None = None
+
+        if layer_idx is None:
+            self._down_w = weight("input_mix_weight_down")
+            self._up_w = weight("input_mix_weight_up")
+            self.down = lambda x: _steering_linear(x, self._down_w)
+            self.up = lambda x: _steering_linear(x, self._up_w)
+            return
+
+        sub_base = prefix.split(f"layers.{layer_idx}.")[-1]
+        hc_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "8"))
+        self._hc_bits = hc_bits if hc_bits in (6, 8) else 8
+        build_stage = hc_bits not in (6, 8)
+        dn = _make_packed_linear(
+            layer_idx, f"{sub_base}.input_mix_weight_down", layer_tensors, layer_meta, steering, luts, fast_luts,
+            build_stage=build_stage,
+        )
+        up = _make_packed_linear(
+            layer_idx, f"{sub_base}.input_mix_weight_up", layer_tensors, layer_meta, steering, luts, fast_luts,
+            build_stage=build_stage,
+        )
+        # Repack real-size (>=256) HC down+inject & up (including rtr5 and native MTP) into native Metal 4 quantized_matmul
+        if hc_bits in (6, 8) and _can_repack_linear_mlx(dn) and _can_repack_linear_mlx(up):
+            self._down_m = dn.m
+            self._dn_q8 = _repack_packed_linear_to_mlx_q8(dn, extra_rows_bf16=self.block_inject, bits=self._hc_bits)
+            self._up_q8 = _repack_packed_linear_to_mlx_q8(up, bits=self._hc_bits)
+            self._fast_q8 = True
+            self.down = None
+            self.up = None
+        else:
+            dn._ensure_stage()
+            up._ensure_stage()
+            self.down = dn
+            self.up = up
+
+    def __call__(self, hyper_input: mx.array, *, h_norm: mx.array | None = None):
+        """Mix `hyper_input[B, T, HC*H]` -> `(mixed[B, T, H], hyper_input, inj[B, T, HC])` or `mixed`."""
+        if h_norm is None:
+            h_norm = qwen4_rms_norm_mx(hyper_input, self.hc_norm, self.eps, group_size=self.hidden_size)
+        if self._fast_q8:
+            wq_d, sc_d, bi_d = self._dn_q8
+            wq_u, sc_u, bi_u = self._up_q8
+            b = self._hc_bits
+            if self.use_combine:
+                mixed, inj = _hc_q_body_c(
+                    h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u,
+                    self._down_m, self.inv_hc, self.hc_count, self.hidden_size, b,
+                )
+                return mixed, hyper_input, inj
+            dn_all = mx.quantized_matmul(h_norm, wq_d, sc_d, bi_d, transpose=True, group_size=64, bits=b)
+            mix_w = _hc_silu_div_c(dn_all[..., : self._down_m], self.inv_hc)
+            up_out = mx.quantized_matmul(mix_w, wq_u, sc_u, bi_u, transpose=True, group_size=64, bits=b)
+            return _hc_mix_c(up_out, h_norm, self.hc_count, self.hidden_size)
+        mix_w = _hc_silu_div_c(self.down(h_norm), self.inv_hc)
+        mixed = _hc_mix_c(self.up(mix_w), h_norm, self.hc_count, self.hidden_size)
+        if not self.use_combine:
+            return mixed
+        inj = _hc_inj_c(_steering_linear(h_norm, self.block_inject), self.inv_hc)
+        return mixed, hyper_input, inj
+
+
+class Qwen4DecoderLayerMLX:
+    """Single Qwen4 decoder layer combining optional PLE, GDN linear or QSA full attention, and 256-expert MoE."""
+
+    def __init__(
+        self,
+        layer_idx: int,
+        layer_tensors: dict[str, mx.array],
+        layer_meta: dict[str, Any],
+        steering: dict[str, mx.array],
+        luts: dict[str, mx.array],
+        fast_luts: dict[str, mx.array],
+        cfg: Qwen4Config,
+        ple_reader: PLETableReader | None = None,
+        cold_store: ColdExpertBlobStore | None = None,
+        *,
+        prefix: str | None = None,
+    ):
+        self.layer_idx = layer_idx
+        self.cfg = cfg
+        self.layer_type = cfg.layer_types[layer_idx]
+        pref = prefix or f"model.language_model.layers.{layer_idx}"
+        dense_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "8"))
+
+        self.attn_hc = Qwen4GatedResidualMLX(
+            f"{pref}.attn_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, fast_luts, cfg, use_combine=True,
+        )
+        self.mlp_hc = Qwen4GatedResidualMLX(
+            f"{pref}.mlp_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, fast_luts, cfg, use_combine=True,
+        )
+        self.mlp = PackedQwen4MoEMLX(
+            layer_idx, layer_tensors, layer_meta, steering, luts, fast_luts, cfg, cold_store=cold_store, prefix=pref,
+        )
+
+        self.has_ple = (layer_idx + 1) in cfg.ple_layer_ids
+        if self.has_ple:
+            self._init_ple(layer_idx, pref, layer_tensors, layer_meta, steering, luts, fast_luts, ple_reader, dense_bits)
+
+        if self.layer_type == "linear_attention":
+            self._init_gdn(layer_idx, pref, layer_tensors, layer_meta, steering, luts, fast_luts, dense_bits)
+        else:
+            self._init_full_attn(layer_idx, pref, layer_tensors, layer_meta, steering, luts, fast_luts, dense_bits)
+
+    def _init_ple(
+        self,
+        layer_idx: int,
+        pref: str,
+        layer_tensors: dict[str, mx.array],
+        layer_meta: dict[str, Any],
+        steering: dict[str, mx.array],
+        luts: dict[str, mx.array],
+        fast_luts: dict[str, mx.array],
+        ple_reader: PLETableReader | None,
+        dense_bits: int,
+    ) -> None:
+        assert ple_reader is not None
+        self.ple_reader = ple_reader
+        self.ple_key_proj = _make_packed_linear(
+            layer_idx, "ple.key_proj", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
+        )
+        self.ple_value_proj = _make_packed_linear(
+            layer_idx, "ple.value_proj", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
+        )
+        rep_ple_k = _maybe_repack_linear_mlx(self.ple_key_proj, bits=dense_bits) if dense_bits in (6, 8) else None
+        if rep_ple_k is not None:
+            self.ple_key_proj = rep_ple_k
+            self.ple_value_proj._ensure_stage()
+            kp, vp = self.ple_key_proj, self.ple_value_proj
+            self.ple_kv_fused = lambda e, _kp=kp, _vp=vp: (_kp(e), _vp(e))
+        else:
+            self.ple_kv_fused = FusedDenseStageMLX([self.ple_key_proj, self.ple_value_proj], fast_luts)
+        self.ple_norm_key = steering[f"{pref}.ple.norm_key.weight"].astype(mx.bfloat16)
+        self.ple_norm_query = steering[f"{pref}.ple.norm_query.weight"].astype(mx.bfloat16)
+        self.ple_norm_conv = steering[f"{pref}.ple.norm_conv.weight"].astype(mx.bfloat16)
+        self.ple_conv_w = steering[f"{pref}.ple.conv1d.weight"].squeeze(1).T.astype(mx.float32)  # [K, HC*H]
+        self.ple_mult = np.array(steering[f"{pref}.ple.ple_embedding.layer_multipliers"], dtype=np.int64)
+        self.ple_vsizes = np.array(steering[f"{pref}.ple.ple_embedding.ngram_heads_vocab_sizes"], dtype=np.int64)
+        self.ple_offsets = np.array(steering[f"{pref}.ple.ple_embedding.ngram_heads_offsets"], dtype=np.int64)
+        self.ple_dilation = self.cfg.ngram_size
+        self.ple_state_len = (self.cfg.ple_conv_kernel_size - 1) * self.ple_dilation
+        self._ple_inv_sqrt_h = 1.0 / math.sqrt(self.cfg.hidden_size)
+
+    def _init_gdn(
+        self,
+        layer_idx: int,
+        pref: str,
+        layer_tensors: dict[str, mx.array],
+        layer_meta: dict[str, Any],
+        steering: dict[str, mx.array],
+        luts: dict[str, mx.array],
+        fast_luts: dict[str, mx.array],
+        dense_bits: int,
+    ) -> None:
+        self.in_proj_qkv = _make_packed_linear(
+            layer_idx, "linear_attn.in_proj_qkv", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
+        )
+        self.in_proj_z = _make_packed_linear(
+            layer_idx, "linear_attn.in_proj_z", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
+        )
+        self.out_proj = _make_packed_linear(
+            layer_idx, "linear_attn.out_proj", layer_tensors, layer_meta, steering, luts, fast_luts,
+            build_stage=(dense_bits not in (6, 8)),
+        )
+        if dense_bits in (6, 8):
+            rep_qkvz = _maybe_repack_fused_mlx([self.in_proj_qkv, self.in_proj_z], bits=dense_bits)
+            if rep_qkvz is not None:
+                self.qkvz_fused = rep_qkvz
+                self.in_proj_qkv = None
+                self.in_proj_z = None
+            else:
+                self.qkvz_fused = FusedDenseStageMLX([self.in_proj_qkv, self.in_proj_z], fast_luts)
+            rep_out = _maybe_repack_linear_mlx(self.out_proj, bits=dense_bits)
+            if rep_out is not None:
+                self.out_proj = rep_out
+            else:
+                self.out_proj._ensure_stage()
+        else:
+            self.qkvz_fused = FusedDenseStageMLX([self.in_proj_qkv, self.in_proj_z], fast_luts)
+
+        in_proj_a = steering[f"{pref}.linear_attn.in_proj_a.weight"].astype(mx.bfloat16)
+        in_proj_b = steering[f"{pref}.linear_attn.in_proj_b.weight"].astype(mx.bfloat16)
+        self.in_proj_ab = mx.concatenate([in_proj_a, in_proj_b], axis=0)
+        self.conv_w = steering[f"{pref}.linear_attn.conv1d.weight"].squeeze(1).T.astype(mx.float32)
+        self.A_log = steering[f"{pref}.linear_attn.A_log"].astype(mx.float32)
+        self.A_exp_neg = -mx.exp(self.A_log)
+        self.dt_bias = steering[f"{pref}.linear_attn.dt_bias"].astype(mx.float32)
+        self.gdn_norm_w = steering[f"{pref}.linear_attn.norm.weight"].astype(mx.bfloat16)
+        self.gdn_norm_w_f32 = self.gdn_norm_w.astype(mx.float32)
+        self.key_dim = self.cfg.linear_num_key_heads * self.cfg.linear_key_head_dim
+        self.val_dim = self.cfg.linear_num_value_heads * self.cfg.linear_value_head_dim
+        self._kv_idx_w = None
+        self._kv_idx_splits = (0, 0)
+        self._idx_qk_w = None
+
+    def _init_full_attn(
+        self,
+        layer_idx: int,
+        pref: str,
+        layer_tensors: dict[str, mx.array],
+        layer_meta: dict[str, Any],
+        steering: dict[str, mx.array],
+        luts: dict[str, mx.array],
+        fast_luts: dict[str, mx.array],
+        dense_bits: int,
+    ) -> None:
+        self.q_proj = _make_packed_linear(
+            layer_idx, "self_attn.q_proj", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
+        )
+        self.o_proj = _make_packed_linear(
+            layer_idx, "self_attn.o_proj", layer_tensors, layer_meta, steering, luts, fast_luts,
+            build_stage=(dense_bits not in (6, 8)),
+        )
+        if dense_bits in (6, 8):
+            rep_q = _maybe_repack_linear_mlx(self.q_proj, bits=dense_bits)
+            if rep_q is not None:
+                self.q_proj = rep_q
+            rep_o = _maybe_repack_linear_mlx(self.o_proj, bits=dense_bits)
+            if rep_o is not None:
+                self.o_proj = rep_o
+            else:
+                self.o_proj._ensure_stage()
+
+        native = pref.startswith("mtp.")
+
+        def attn_weight(role: str) -> mx.array:
+            w = steering[f"{pref}.self_attn.{role}.weight"]
+            return w if native else w.astype(mx.bfloat16)
+
+        self.q_norm = attn_weight("q_norm")
+        self.k_norm = attn_weight("k_norm")
+        idx_qk_w = attn_weight("indexer.index_qk_proj")
+        self.idx_q_norm = attn_weight("indexer.q_layernorm")
+        self.idx_k_norm = attn_weight("indexer.k_layernorm")
+        self._kv_idx_w: mx.array | None = None
+        self._kv_idx_splits: tuple[int, int] = (0, 0)
+        self._idx_qk_w: mx.array | None = idx_qk_w
+
+        if native:
+            # The native MTP packer leaves both K and V in steering at source precision.
+            k_weight, v_weight = attn_weight("k_proj"), attn_weight("v_proj")
+            if isinstance(self.q_proj, PackedQwen4LinearMLX):
+                self.q_proj._ensure_stage()
+            if k_weight.dtype == v_weight.dtype == idx_qk_w.dtype:
+                self._kv_idx_w = mx.concatenate([k_weight, v_weight, idx_qk_w], axis=0)
+                self._kv_idx_splits = (int(k_weight.shape[0]), int(k_weight.shape[0] + v_weight.shape[0]))
+                self._idx_qk_w = None
+                self.qkv_fused = None
+            else:
+                q_proj = self.q_proj
+                self.qkv_fused = lambda x: (q_proj(x), _steering_linear(x, k_weight), _steering_linear(x, v_weight))
+            return
+
+        self.k_proj = _make_packed_linear(
+            layer_idx, "self_attn.k_proj", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
+        )
+        self.v_proj = _make_packed_linear(
+            layer_idx, "self_attn.v_proj", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
+        )
+        can_fuse_kv_idx = (
+            self.k_proj.fmt == "fp16"
+            and self.v_proj.fmt == "fp16"
+            and self.k_proj.lora_A is None
+            and self.v_proj.lora_A is None
+            and self.k_proj.row_scale is None
+            and self.v_proj.row_scale is None
+            and self.k_proj.codes.dtype == idx_qk_w.dtype
+            and self.v_proj.codes.dtype == idx_qk_w.dtype
+        )
+        if can_fuse_kv_idx:
+            if isinstance(self.q_proj, PackedQwen4LinearMLX):
+                self.q_proj._ensure_stage()
+            self._kv_idx_w = mx.concatenate([self.k_proj.codes, self.v_proj.codes, idx_qk_w], axis=0)
+            self._kv_idx_splits = (self.k_proj.m, self.k_proj.m + self.v_proj.m)
+            self._idx_qk_w = None
+            self.k_proj = None
+            self.v_proj = None
+            self.qkv_fused = None
+        elif isinstance(self.q_proj, _RepackedQLinearMLX):
+            self.k_proj._ensure_stage()
+            self.v_proj._ensure_stage()
+            q_proj, k_proj, v_proj = self.q_proj, self.k_proj, self.v_proj
+            self.qkv_fused = lambda x: (q_proj(x), k_proj(x), v_proj(x))
+        else:
+            self.qkv_fused = FusedDenseStageMLX([self.q_proj, self.k_proj, self.v_proj], fast_luts)
+
+    @property
+    def in_proj_a(self) -> mx.array:
+        return self.in_proj_ab[: self.cfg.linear_num_value_heads]
+
+    @property
+    def in_proj_b(self) -> mx.array:
+        return self.in_proj_ab[self.cfg.linear_num_value_heads :]
+
+    @property
+    def idx_qk_w(self) -> mx.array:
+        if self._kv_idx_w is not None:
+            return self._kv_idx_w[self._kv_idx_splits[1] :]
+        assert self._idx_qk_w is not None
+        return self._idx_qk_w
+
+    @staticmethod
+    def _depthwise_causal_conv1d(
+        x_btc: mx.array, w_kc: mx.array, state: mx.array | None, dilation: int
+    ) -> tuple[mx.array, mx.array]:
+        """Causal depthwise 1D conv + SiLU on `x_btc[B, T, C]` with kernel `w_kc[K, C]`."""
+        B, T, C = x_btc.shape
+        K = w_kc.shape[0]
+        st_len = (K - 1) * dilation
+        if state is None:
+            state = mx.zeros((B, st_len, C), dtype=x_btc.dtype)
+        cat = mx.concatenate([state, x_btc], axis=1)
+        new_state = mx.array(cat[:, -st_len:, :])
+        cat_f = cat.astype(mx.float32)
+        out = mx.zeros((B, T, C), dtype=mx.float32)
+        for ki in range(K):
+            off = ki * dilation
+            out = out + cat_f[:, off : off + T, :] * w_kc[ki][None, None, :]
+        return nn.silu(out).astype(x_btc.dtype), new_state
+
+    def _run_ple(
+        self, hidden_states: mx.array, input_ids_np: np.ndarray, cache: Qwen4CacheMLX | None, *, record_hist: bool = False
+    ) -> mx.array:
+        """Compute per-layer n-gram embedding residual `[B, T, HC*H]` and update PLE conv/context state."""
+        B, T, _ = hidden_states.shape
+        ctx_len = self.cfg.ngram_size - 1
+        prev_ctx = cache.ple_ctx.get(self.layer_idx) if cache is not None else None
+        if prev_ctx is None:
+            prev_ctx = np.full((B, ctx_len), self.cfg.eos_token_id, dtype=np.int64)
+        ng_ids, new_ctx = compute_qwen4_ngram_ids_np(
+            input_ids_np, prev_ctx, self.ple_mult, self.ple_vsizes, self.ple_offsets,
+            eos_token_id=self.cfg.eos_token_id, ngram_size=self.cfg.ngram_size, heads_per_ngram=self.cfg.heads_per_ngram,
+        )
+        if cache is not None:
+            cache.ple_ctx[self.layer_idx] = new_ctx
+            if record_hist:
+                cache.ple_ctx_hist[self.layer_idx] = np.concatenate([prev_ctx, input_ids_np], axis=1)
+
+        emb_np = self.ple_reader.lookup_rows(ng_ids).reshape(B, T, self.cfg.ple_embed_dim)
+        emb = mx.array(emb_np, dtype=hidden_states.dtype)
+
+        k_raw, val = self.ple_kv_fused(emb)
+        gv, gv_norm = _ple_gate_val_c(
+            k_raw, hidden_states, val,
+            self.ple_norm_key, self.ple_norm_query, self.ple_norm_conv,
+            self.cfg.rms_norm_eps, self.cfg.hc_count, self.cfg.hidden_size, self._ple_inv_sqrt_h,
+        )
+
+        st = cache.ple_conv.get(self.layer_idx) if cache is not None else None
+        if record_hist and cache is not None and B == 1:
+            st_len = self.ple_state_len
+            st_init = st if st is not None else mx.zeros((B, st_len, gv_norm.shape[-1]), dtype=gv_norm.dtype)
+            cat_full = mx.concatenate([st_init, gv_norm], axis=1)
+            cache.ple_conv_hist[self.layer_idx] = [cat_full[:, t + 1 : t + 1 + st_len, :] for t in range(T)]
+        conv_out, new_st = self._depthwise_causal_conv1d(gv_norm, self.ple_conv_w, st, dilation=self.ple_dilation)
+        if cache is not None:
+            cache.ple_conv[self.layer_idx] = new_st
+        return gv + conv_out
+
+    def _run_gdn_metal(
+        self,
+        mixed_qkv: mx.array,
+        z_raw: mx.array,
+        ab_p: mx.array,
+        cache: Qwen4CacheMLX,
+        *,
+        out_dtype: mx.Dtype,
+        record_hist: bool,
+    ) -> mx.array:
+        """Fast BF16-native 3-launch Metal GDN path for B=1 decode, verify (T<=6), and prefill."""
+        T = mixed_qkv.shape[1]
+        CD = mixed_qkv.shape[-1]
+        HK = self.cfg.linear_num_key_heads
+        HV = self.cfg.linear_num_value_heads
+        DK = self.cfg.linear_key_head_dim
+        DV = self.cfg.linear_value_head_dim
+
+        c_st = cache.gdn_conv.get(self.layer_idx)
+        c_st_in = mx.zeros((3, CD), dtype=mixed_qkv.dtype) if c_st is None else c_st[0]
+        S = cache.gdn_rec.get(self.layer_idx)
+        S_in = mx.zeros((HV, DV, DK), dtype=mx.float32) if S is None else S[0]
+        post_k = _get_q4_gdn_post_k(self.cfg.rms_norm_eps, self.cfg.output_gate_type == "sigmoid")
+
+        if T > 6 or (T > 1 and not record_hist):
+            t_m = _u32(T)
+            x_gdn, c_st_out = _q4_gdn_pre_dyn_k(
+                inputs=[mixed_qkv[0], c_st_in, self.conv_w, t_m],
+                template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
+                grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
+                output_shapes=[(T, CD), (3, CD)], output_dtypes=[mx.float32, mixed_qkv.dtype],
+            )
+            y_gdn, S_out = _q4_gdn_step_dyn_ab_k(
+                inputs=[x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, S_in, t_m],
+                template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+                grid=(32, DV, HV), threadgroup=(32, 1, 1),
+                output_shapes=[(T, HV * DV), (HV, DV, DK)], output_dtypes=[mx.float32, mx.float32],
+            )
+            (core_out,) = post_k(
+                inputs=[y_gdn.reshape(-1), z_raw[0].reshape(-1), self.gdn_norm_w_f32],
+                template=[("DV", DV), ("ACT", out_dtype)],
+                grid=(T * HV * DV, 1, 1), threadgroup=(DV, 1, 1),
+                output_shapes=[(T * HV * DV,)], output_dtypes=[out_dtype],
+            )
+            cache.gdn_conv[self.layer_idx] = mx.expand_dims(c_st_out, axis=0)
+            cache.gdn_rec[self.layer_idx] = mx.expand_dims(S_out, axis=0)
+            return self.out_proj(core_out.reshape(1, T, HV * DV))
+
+        if T > 1:
+            x_gdn, c_st_out, c_hist_arr = _q4_gdn_pre_multi_k(
+                inputs=[mixed_qkv[0], c_st_in, self.conv_w],
+                template=[("T_STEPS", T), ("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
+                grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
+                output_shapes=[(T, CD), (3, CD), (T, 3, CD)],
+                output_dtypes=[mx.float32, mixed_qkv.dtype, mixed_qkv.dtype],
+            )
+            y_gdn, S_out = _q4_gdn_step_multi_ab_k(
+                inputs=[x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, S_in],
+                template=[("T_STEPS", T), ("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+                grid=(32, DV, HV), threadgroup=(32, 1, 1),
+                output_shapes=[(T, HV * DV), (HV, DV, DK)], output_dtypes=[mx.float32, mx.float32],
+            )
+            (core_out,) = post_k(
+                inputs=[y_gdn.reshape(-1), z_raw[0].reshape(-1), self.gdn_norm_w_f32],
+                template=[("DV", DV), ("ACT", out_dtype)],
+                grid=(T * HV * DV, 1, 1), threadgroup=(DV, 1, 1),
+                output_shapes=[(T * HV * DV,)], output_dtypes=[out_dtype],
+            )
+            cache.gdn_conv[self.layer_idx] = mx.expand_dims(c_st_out, axis=0)
+            cache.gdn_rec[self.layer_idx] = mx.expand_dims(S_out, axis=0)
+            if record_hist:
+                cache.gdn_conv_hist[self.layer_idx] = c_hist_arr
+                cache.gdn_rec_rollback[self.layer_idx] = (
+                    S_in, x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, HK, HV, DK, DV,
+                )
+            return self.out_proj(core_out.reshape(1, T, HV * DV))
+
+        x_gdn, c_st_out = _q4_gdn_pre_k(
+            inputs=[mixed_qkv[0, 0], c_st_in, self.conv_w],
+            template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
+            grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
+            output_shapes=[(CD,), (3, CD)], output_dtypes=[mx.float32, mixed_qkv.dtype],
+        )
+        y_gdn, S_out = _q4_gdn_step_ab_k(
+            inputs=[x_gdn, ab_p[0, 0], self.A_exp_neg, self.dt_bias, S_in],
+            template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+            grid=(32, DV, HV), threadgroup=(32, 1, 1),
+            output_shapes=[(HV * DV,), (HV, DV, DK)], output_dtypes=[mx.float32, mx.float32],
+        )
+        (core_out,) = post_k(
+            inputs=[y_gdn, z_raw[0, 0], self.gdn_norm_w_f32],
+            template=[("DV", DV), ("ACT", out_dtype)],
+            grid=(HV * DV, 1, 1), threadgroup=(DV, 1, 1),
+            output_shapes=[(HV * DV,)], output_dtypes=[out_dtype],
+        )
+        cache.gdn_conv[self.layer_idx] = mx.expand_dims(c_st_out, axis=0)
+        cache.gdn_rec[self.layer_idx] = mx.expand_dims(S_out, axis=0)
+        if record_hist:
+            cache.gdn_conv_hist[self.layer_idx] = [cache.gdn_conv[self.layer_idx]]
+            cache.gdn_rec_hist[self.layer_idx] = [cache.gdn_rec[self.layer_idx]]
+        return self.out_proj(core_out.reshape(1, 1, HV * DV))
+
+    def _run_gdn_fallback(
+        self,
+        mixed_qkv: mx.array,
+        z_raw: mx.array,
+        ab_p: mx.array,
+        cache: Qwen4CacheMLX | None,
+        *,
+        out_dtype: mx.Dtype,
+        record_hist: bool,
+    ) -> mx.array:
+        """Generic MLX GDN path for batched inputs, CPU execution, or non-standard head shapes."""
+        B, T, _ = mixed_qkv.shape
+        HK = self.cfg.linear_num_key_heads
+        HV = self.cfg.linear_num_value_heads
+        DK = self.cfg.linear_key_head_dim
+        DV = self.cfg.linear_value_head_dim
+
+        a_p, b_p = ab_p[..., :HV], ab_p[..., HV:]
+        z = z_raw.reshape(B, T, HV, DV)
+        c_st = cache.gdn_conv.get(self.layer_idx) if cache is not None else None
+        if record_hist and cache is not None and B == 1:
+            st_len = self.cfg.linear_conv_kernel_dim - 1
+            st_init = c_st if c_st is not None else mx.zeros((B, st_len, mixed_qkv.shape[-1]), dtype=mixed_qkv.dtype)
+            cat_c = mx.concatenate([st_init, mixed_qkv], axis=1)
+            cache.gdn_conv_hist[self.layer_idx] = [cat_c[:, t + 1 : t + 1 + st_len, :] for t in range(T)]
+        conv_y, new_c_st = self._depthwise_causal_conv1d(mixed_qkv, self.conv_w, c_st, dilation=1)
+        if cache is not None:
+            cache.gdn_conv[self.layer_idx] = new_c_st
+
+        q = conv_y[..., : self.key_dim].reshape(B, T, HK, DK)
+        k = conv_y[..., self.key_dim : 2 * self.key_dim].reshape(B, T, HK, DK)
+        v = conv_y[..., 2 * self.key_dim :].reshape(B, T, HV, DV)
+
+        rep = HV // HK
+        if rep > 1:
+            q = mx.repeat(q, rep, axis=2)
+            k = mx.repeat(k, rep, axis=2)
+
+        qf = q.astype(mx.float32)
+        kf = k.astype(mx.float32)
+        vf = v.astype(mx.float32)
+        qf = qf * mx.rsqrt(mx.sum(qf * qf, axis=-1, keepdims=True) + 1e-6) * (DK**-0.5)
+        kf = kf * mx.rsqrt(mx.sum(kf * kf, axis=-1, keepdims=True) + 1e-6)
+
+        beta = mx.sigmoid(b_p.astype(mx.float32))
+        g = self.A_exp_neg * nn.softplus(a_p.astype(mx.float32) + self.dt_bias)
+
+        # Shared [B, HV, DV, DK] layout matches Metal _q4_gdn_step_k with zero transpose.
+        S = cache.gdn_rec.get(self.layer_idx) if cache is not None else None
+        if S is None:
+            S = mx.zeros((B, HV, DV, DK), dtype=mx.float32)
+
+        outs = []
+        s_hist_fb = []
+        for t in range(T):
+            qt, kt, vt = qf[:, t], kf[:, t], vf[:, t]
+            bt, gt = beta[:, t], mx.exp(g[:, t])
+            S = S * gt[:, :, None, None]
+            v_pred = mx.matmul(S, mx.expand_dims(kt, axis=-1)).squeeze(-1)  # [B, HV, DV]
+            delta = (vt - v_pred) * bt[:, :, None]
+            S = S + delta[:, :, :, None] * kt[:, :, None, :]
+            if record_hist and cache is not None and B == 1:
+                s_hist_fb.append(S)
+            outs.append(mx.matmul(S, mx.expand_dims(qt, axis=-1)).squeeze(-1))
+
+        core = (mx.expand_dims(outs[0], axis=1) if T == 1 else mx.stack(outs, axis=1)).astype(out_dtype)
+        if record_hist and cache is not None and B == 1:
+            cache.gdn_rec_hist[self.layer_idx] = s_hist_fb
+        if cache is not None:
+            cache.gdn_rec[self.layer_idx] = S
+
+        core = qwen4_rms_norm_gated_mx(
+            core.reshape(-1, DV),
+            z.reshape(-1, DV),
+            self.gdn_norm_w,
+            eps=self.cfg.rms_norm_eps,
+            activation=self.cfg.output_gate_type,
+        ).reshape(B, T, -1)
+        return self.out_proj(core)
+
+    def _run_gdn(
+        self, x: mx.array, cache: Qwen4CacheMLX | None, *, record_hist: bool = False, is_gpu: bool | None = None
+    ) -> mx.array:
+        """Gated DeltaNet linear attention block on `x[B, T, H]` -> `[B, T, H]`."""
+        if is_gpu is None:
+            is_gpu = mx.default_device() == mx.gpu
+        B, T, _ = x.shape
+        mixed_qkv, z_raw = self.qkvz_fused(x)
+        ab_p = x @ self.in_proj_ab.T
+
+        HK = self.cfg.linear_num_key_heads
+        HV = self.cfg.linear_num_value_heads
+        DK = self.cfg.linear_key_head_dim
+        DV = self.cfg.linear_value_head_dim
+        can_metal = (
+            B == 1
+            and (1 <= T <= 6 or not record_hist)
+            and is_gpu
+            and cache is not None
+            and self.cfg.linear_conv_kernel_dim == 4
+            and DK == DV
+            and (DK % 32) == 0
+            and (HV % HK) == 0
+        )
+        if can_metal:
+            return self._run_gdn_metal(mixed_qkv, z_raw, ab_p, cache, out_dtype=x.dtype, record_hist=record_hist)
+        return self._run_gdn_fallback(mixed_qkv, z_raw, ab_p, cache, out_dtype=x.dtype, record_hist=record_hist)
+
+    def _update_qsa_indexer(
+        self,
+        ik: mx.array,
+        cos: mx.array,
+        sin: mx.array,
+        cos_table: mx.array,
+        sin_table: mx.array,
+        cache: Qwen4CacheMLX | None,
+        *,
+        start_pos: int,
+        record_hist: bool,
+        custom_rope: bool,
+    ) -> mx.array | None:
+        """Update the raw indexer ring and pooled group keys `[B, G, D_idx]` for QSA sparse attention."""
+        B, T, key_dim = ik.shape
+        gs = self.cfg.indexer_compress_ratio
+        end_pos = start_pos + T
+        li = self.layer_idx
+        g_lo, g_hi = start_pos // gs, end_pos // gs
+        rope_dim = cos.shape[-1]
+
+        ring = cache.qsa_k_raw.get(li) if cache is not None else None
+        # A partial group may start in an image and finish in a later text chunk.
+        # Keep its original rotation with the raw keys, including through verify rollback.
+        with_rope = custom_rope or (ring is not None and ring.shape[-1] != key_dim)
+        raw = ik
+        if with_rope:
+            shape = (B, T, rope_dim)
+            raw = mx.concatenate([ik, mx.broadcast_to(cos, shape), mx.broadcast_to(sin, shape)], axis=-1)
+
+        ik_ext = raw
+        if cache is not None:
+            if ring is None:
+                ring = mx.zeros((B, cache.raw_ring, raw.shape[-1]), dtype=raw.dtype)
+                cache.qsa_k_cmp[li] = mx.zeros((B, cache.cap // gs, key_dim), dtype=ik.dtype)
+            elif with_rope and ring.shape[-1] == key_dim:
+                # The caller appended an image to a previously text-only cache.
+                extra = mx.zeros((B, cache.raw_ring, 2 * rope_dim), dtype=raw.dtype)
+                prior = start_pos % gs
+                if prior:
+                    first = start_pos - prior
+                    p = first + cache.rope_delta
+                    rotations = mx.concatenate([cos_table[p : p + prior], sin_table[p : p + prior]], axis=-1)
+                    extra = _write_ring(extra, rotations[None], first)
+                ring = mx.concatenate([ring, extra], axis=-1)
+            if start_pos % gs:
+                prev = mx.arange(g_lo * gs, start_pos) % cache.raw_ring
+                ik_ext = mx.concatenate([mx.take(ring, prev, axis=1), raw], axis=1)
+            if record_hist:
+                cache.qsa_raw_hist[li] = (ring, raw)
+            cache.write_raw_ring(li, ring, raw, start_pos)
+
+        groups = None
+        if g_hi > g_lo:
+            n = g_hi - g_lo
+            grouped = ik_ext[:, : n * gs].reshape(B, n, gs, raw.shape[-1])
+            if with_rope:
+                gk = grouped[..., :key_dim]
+                group_cos = grouped[:, :, 0, key_dim : key_dim + rope_dim]
+                group_sin = grouped[:, :, 0, key_dim + rope_dim :]
+            else:
+                gk = grouped
+                starts = mx.arange(g_lo * gs, g_hi * gs, gs)
+                group_cos, group_sin = cos_table[starts][None], sin_table[starts][None]
+            pooled = mx.mean(gk.astype(mx.float32), axis=2).astype(ik.dtype)
+            pooled = qwen4_rms_norm_mx(pooled, self.idx_k_norm, self.cfg.rms_norm_eps)
+            groups = _apply_partial_rope_mx(pooled[:, :, None], None, group_cos, group_sin, axis=2).squeeze(2)
+            if cache is not None:
+                cache.qsa_k_cmp[li][:, g_lo:g_hi] = groups
+        return cache.qsa_k_cmp[li] if cache is not None else groups
+
+    def _run_full_attn_common(
+        self,
+        x: mx.array,
+        cos: mx.array,
+        sin: mx.array,
+        cos_table: mx.array,
+        sin_table: mx.array,
+        *,
+        cache: Qwen4CacheMLX | None,
+        start_pos: int,
+        record_hist: bool = False,
+        custom_rope: bool = False,
+    ) -> mx.array:
+        """Full QSA sparse/dense attention block on `x[B, T, H]` -> `[B, T, H]`."""
+        B, T, _ = x.shape
+        if self._kv_idx_w is not None:
+            q_raw = self.q_proj(x)
+            kv_idx = _steering_linear(x, self._kv_idx_w)
+            s0, s1 = self._kv_idx_splits
+            k_raw, v_raw, iqk = kv_idx[..., :s0], kv_idx[..., s0:s1], kv_idx[..., s1:]
+        else:
+            q_raw, k_raw, v_raw = self.qkv_fused(x)
+            iqk = _steering_linear(x, self.idx_qk_w)
+
+        q_raw = q_raw.reshape(B, T, self.cfg.num_attention_heads, self.cfg.head_dim * 2)
+        q, gate = q_raw[..., : self.cfg.head_dim], q_raw[..., self.cfg.head_dim :].reshape(B, T, -1)
+        q = qwen4_rms_norm_mx(q, self.q_norm, self.cfg.rms_norm_eps).transpose(0, 2, 1, 3)
+        k_new = qwen4_rms_norm_mx(
+            k_raw.reshape(B, T, self.cfg.num_key_value_heads, self.cfg.head_dim), self.k_norm, self.cfg.rms_norm_eps,
+        ).transpose(0, 2, 1, 3)
+        v_new = v_raw.reshape(B, T, self.cfg.num_key_value_heads, self.cfg.head_dim).transpose(0, 2, 1, 3)
+        q, k_new = _apply_partial_rope_mx(q, k_new, cos, sin, axis=1)
+
+        iq_dim = self.cfg.indexer_n_heads * self.cfg.indexer_head_dim
+        iq = qwen4_rms_norm_mx(
+            iqk[..., :iq_dim].reshape(B, T, self.cfg.indexer_n_heads, self.cfg.indexer_head_dim),
+            self.idx_q_norm,
+            self.cfg.rms_norm_eps,
+        )
+        iq = _apply_partial_rope_mx(iq, None, cos, sin, axis=2)
+        ik = iqk[..., iq_dim:].reshape(B, T, self.cfg.indexer_head_dim)
+
+        k_parts, v_parts = cache.append_kv(self.layer_idx, start_pos, k_new, v_new) if cache is not None else ((k_new,), (v_new,))
+        groups = self._update_qsa_indexer(
+            ik, cos, sin, cos_table, sin_table, cache,
+            start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope,
+        )
+
+        attn_out = _qsa_attention(
+            q, iq, groups, k_parts, v_parts,
+            start=start_pos, gs=self.cfg.indexer_compress_ratio,
+            budget=self.cfg.indexer_budget, bits=cache.bits if cache is not None else 0,
+        )
+        attn_out = _fa_gate_c(attn_out.transpose(0, 2, 1, 3).reshape(B, T, -1), gate)
+        return self.o_proj(attn_out)
+
+    def forward_pass1(
+        self,
+        hidden_states: mx.array,
+        input_ids_np: np.ndarray,
+        cos: mx.array,
+        sin: mx.array,
+        cos_table: mx.array,
+        sin_table: mx.array,
+        cache: Qwen4CacheMLX | None,
+        *,
+        start_pos: int,
+        record_hist: bool = False,
+        custom_rope: bool = False,
+        h_norm_in: mx.array | None = None,
+        next_norm_w: mx.array | None = None,
+        is_gpu: bool | None = None,
+    ):
+        """Run one decoder layer on wide hyper-connection state `[B, T, HC*H]` with optional fused next-layer norm."""
+        if is_gpu is None:
+            is_gpu = mx.default_device() == mx.gpu
+        if self.has_ple:
+            hidden_states = hidden_states + self._run_ple(hidden_states, input_ids_np, cache, record_hist=record_hist)
+            h_norm_in = None
+
+        can_fuse_cn = (
+            hidden_states.dtype == mx.bfloat16
+            and self.cfg.hidden_size == 2048
+            and self.cfg.hc_count == 4
+            and abs(self.cfg.rms_norm_eps - 1e-6) < 1e-12
+            and is_gpu
+        )
+        h_in, hyper_in, inj = self.attn_hc(hidden_states, h_norm=h_norm_in)
+        if self.layer_type == "linear_attention":
+            a_out = self._run_gdn(h_in, cache, record_hist=record_hist, is_gpu=is_gpu)
+        else:
+            a_out = self._run_full_attn_common(
+                h_in, cos, sin, cos_table, sin_table, cache=cache, start_pos=start_pos, record_hist=record_hist,
+                custom_rope=custom_rope,
+            )
+        if can_fuse_cn and self.mlp_hc.hc_norm.dtype == mx.bfloat16:
+            bt = hyper_in.shape[0] * hyper_in.shape[1]
+            hidden_states, mlp_h_norm = _q4_hc_combine_norm_k(
+                inputs=[hyper_in, a_out, inj, self.mlp_hc.hc_norm],
+                grid=(bt * 4 * 256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[hyper_in.shape, hyper_in.shape],
+                output_dtypes=[mx.bfloat16, mx.bfloat16],
+            )
+        else:
+            hidden_states = _hc_combine_c(hyper_in, a_out, inj)
+            mlp_h_norm = None
+
+        h_in, hyper_in, inj = self.mlp_hc(hidden_states, h_norm=mlp_h_norm)
+        m_out = self.mlp(h_in, is_gpu=is_gpu)
+        if next_norm_w is not None:
+            if can_fuse_cn and next_norm_w.dtype == mx.bfloat16:
+                bt = hyper_in.shape[0] * hyper_in.shape[1]
+                return _q4_hc_combine_norm_k(
+                    inputs=[hyper_in, m_out, inj, next_norm_w],
+                    grid=(bt * 4 * 256, 1, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[hyper_in.shape, hyper_in.shape],
+                    output_dtypes=[mx.bfloat16, mx.bfloat16],
+                )
+            return _hc_combine_c(hyper_in, m_out, inj), None
+        return _hc_combine_c(hyper_in, m_out, inj)
+
+
+__all__ = [
+    "FusedDenseStageMLX",
+    "PackedQwen4EmbedMLX",
+    "PackedQwen4LMHeadMLX",
+    "PackedQwen4LinearMLX",
+    "PackedQwen4MoEMLX",
+    "Qwen4DecoderLayerMLX",
+    "Qwen4GatedResidualMLX",
+    "_Qwen4DenseStage",
+    "_StreamedMoESide",
+    "_apply_partial_rope_mx",
+    "_default_qwen4_gpu_embed",
+    "_dense_stage_item",
+    "_make_packed_linear",
+    "_packed_matvec_mx",
+    "_steering_linear",
+    "default_qwen4_prefill_chunk",
+    "qwen4_rms_norm_gated_mx",
+    "qwen4_rms_norm_mx",
+]

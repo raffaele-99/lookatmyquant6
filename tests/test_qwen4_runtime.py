@@ -1445,6 +1445,7 @@ class Qwen4RuntimeParityTest(unittest.TestCase):
             import mlx.core as mx
         except ImportError:
             self.skipTest("MLX is unavailable")
+        import runtime_mlx.qwen4.kernels as mlx_kernels
         import runtime_mlx.qwen4.model as mlx_model
 
         mx.random.seed(431)
@@ -1462,7 +1463,7 @@ class Qwen4RuntimeParityTest(unittest.TestCase):
                 self.assertLessEqual(batch * kv_heads * tokens * 256 * 2 * 2, 16 << 20)
                 widths.append(tokens)
                 return mx.dequantize(*parts, group_size=32, bits=width)
-            with patch.object(mlx_model, "_unpack_kv", side_effect=unpack):
+            with patch.object(mlx_kernels, "_unpack_kv", side_effect=unpack):
                 out = mlx_model._qsa_attention(q, iq, groups, kq, vq, start=length - 17,
                                                gs=gs, budget=budget, bits=bits)
                 self.assertTrue(mx.all(mx.isfinite(out)).item())

@@ -9,18 +9,11 @@ import mlx.core as mx
 
 from runtime_cuda.qwen4.codec import is_rtr_fmt, qwen4_drafter_format, read_qwen4_mtp_meta
 
-from ..inkling.fast_kernels import build_fast_luts
-from .model import (
-    Qwen4CacheMLX,
-    Qwen4DecoderLayerMLX,
-    Qwen4DrafterMLX,
-    Qwen4GatedResidualMLX,
-    _Qwen4RotaryMLX,
-    _pad_capacity,
-    _steering_linear,
-    _write_ring,
-    qwen4_rms_norm_mx,
-)
+from ..common.dense_stage import build_fast_luts
+from .cache import Qwen4CacheMLX, _Qwen4RotaryMLX, _pad_capacity, _write_ring
+from .drafter import Qwen4DrafterMLX
+from .layers import Qwen4DecoderLayerMLX, Qwen4GatedResidualMLX
+from .ops import _steering_linear, qwen4_rms_norm_mx
 
 
 class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
@@ -144,12 +137,22 @@ class Qwen4NativeMTPMLX:
         hn = qwen4_rms_norm_mx(hidden, self.norm_hidden, cfg.rms_norm_eps)
         en = qwen4_rms_norm_mx(tok_emb, self.norm_embedding, cfg.rms_norm_eps)
         h = (_steering_linear(en, self.fc_embedding)[:, :, None] + _steering_linear(hn, self.fc_hidden))
-        h = self.layer.forward_pass1(h.reshape(h_wide.shape), None, cos, sin, self.rotary.cos_table,
-                                     self.rotary.sin_table, kv_cache, start_pos=start, custom_rope=True)
+        if logits is not False:
+            h, h_norm_carry = self.layer.forward_pass1(
+                h.reshape(h_wide.shape), None, cos, sin, self.rotary.cos_table,
+                self.rotary.sin_table, kv_cache, start_pos=start, custom_rope=True,
+                next_norm_w=self.final_mixer.hc_norm,
+            )
+            mixed = self.final_mixer(h, h_norm=h_norm_carry)
+        else:
+            h = self.layer.forward_pass1(
+                h.reshape(h_wide.shape), None, cos, sin, self.rotary.cos_table,
+                self.rotary.sin_table, kv_cache, start_pos=start, custom_rope=True,
+            )
+            mixed = None
         kv_cache.seen_tokens = start + length
         kv_cache.rope_delta = delta
         kv_cache.last_hidden = None  # Only the target can supply the next teacher-forced residual.
-        mixed = self.final_mixer(h) if logits is not False else None
         return (self.lm_head(mixed) if logits is True else mixed), h
 
 

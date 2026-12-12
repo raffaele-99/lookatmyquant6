@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import struct
 from pathlib import Path
@@ -28,6 +29,38 @@ def mx_dtype_from_str(name: str):
     return getattr(mx, name.split(".")[-1])
 
 
+class _MappedSafetensorsHandle:
+    """File-like wrapper holding an optional read-only `mmap` for zero-copy tensor slicing."""
+
+    def __init__(self, fh: Any, mm: mmap.mmap | None):
+        self._fh = fh
+        self.mm = mm
+
+    def read(self, n: int = -1) -> bytes:
+        return self._fh.read(n)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._fh.seek(offset, whence)
+
+    def close(self) -> None:
+        if self.mm is not None:
+            try:
+                self.mm.close()
+            finally:
+                self.mm = None
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            finally:
+                self._fh = None
+
+    def __enter__(self) -> "_MappedSafetensorsHandle":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+
 def atomic_save_mlx_streaming(
     path: Path,
     specs: Sequence[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]],
@@ -49,8 +82,17 @@ def atomic_save_mlx_streaming(
         with open(tmp, "wb") as f:
             f.write(struct.pack("<Q", len(hb)))
             f.write(hb)
-            for _name, _shape, _dtype, producer in specs:
+            for name, shape, dtype, producer in specs:
+                expected_shape = tuple(int(d) for d in shape)
                 arr = mx.contiguous(producer())
+                if tuple(int(d) for d in arr.shape) != expected_shape or arr.dtype != dtype:
+                    raise ValueError(
+                        f"Streaming producer mismatch for {name!r}: expected shape={expected_shape}, dtype={dtype}; "
+                        f"got shape={tuple(arr.shape)}, dtype={arr.dtype}"
+                    )
+                if arr.size == 0:
+                    del arr
+                    continue
                 mx.eval(arr)
                 raw = memoryview(np.asarray(arr.view(mx.uint8)))
                 f.write(raw)
@@ -64,13 +106,22 @@ def atomic_save_mlx_streaming(
 
 
 def open_safetensors_header(path: Path) -> tuple[Any, dict[str, Any], int]:
-    """Open a `.safetensors` file and return `(file_handle, header_dict, data_base_offset)`."""
+    """Open a `.safetensors` file and return `(handle, header_dict, data_base_offset)`."""
     f = open(path, "rb")
+    mm: mmap.mmap | None = None
     try:
         hlen = struct.unpack("<Q", f.read(8))[0]
         hdr = json.loads(f.read(hlen).decode("utf-8"))
-        return f, hdr, 8 + hlen
+        fsize = os.fstat(f.fileno()).st_size
+        if fsize > 0:
+            try:
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            except (OSError, ValueError):
+                mm = None
+        return _MappedSafetensorsHandle(f, mm), hdr, 8 + hlen
     except Exception:
+        if mm is not None:
+            mm.close()
         f.close()
         raise
 
@@ -79,10 +130,23 @@ def read_safetensors_tensor(fh: Any, hdr: dict[str, Any], data_base: int, name: 
     """Read a single tensor by name from an open `.safetensors` handle."""
     info = hdr[name]
     lo, hi = info["data_offsets"]
+    dt = ST_STR_TO_MX[info["dtype"]]
+    shape = info["shape"]
+    if hi == lo:
+        return mx.zeros(tuple(shape), dtype=dt)
+    mm = getattr(fh, "mm", None)
+    if mm is not None:
+        mv = memoryview(mm)
+        sl = mv[data_base + lo : data_base + hi]
+        try:
+            arr = mx.array(np.frombuffer(sl, dtype=np.uint8)).view(dt).reshape(shape)
+        finally:
+            sl.release()
+            mv.release()
+        return arr
     fh.seek(data_base + lo)
     raw = fh.read(hi - lo)
-    dt = ST_STR_TO_MX[info["dtype"]]
-    return mx.array(np.frombuffer(raw, dtype=np.uint8)).view(dt).reshape(info["shape"])
+    return mx.array(np.frombuffer(raw, dtype=np.uint8)).view(dt).reshape(shape)
 
 
 def sweep_disk_cache_index(
@@ -91,7 +155,7 @@ def sweep_disk_cache_index(
     prefix: str,
     format_version: int,
 ) -> dict[str, dict[str, Any]]:
-    """Sweep stale temp/orphan files in `cache_dir` and return valid `{id: meta}` index."""
+    """Sweep stale temp, corrupt, version-mismatched, and orphan files in `cache_dir`."""
     index: dict[str, dict[str, Any]] = {}
     for tmp in cache_dir.glob(f".{prefix}*.tmp*"):
         try:
@@ -101,14 +165,23 @@ def sweep_disk_cache_index(
     for mp in sorted(cache_dir.glob(f"{prefix}*.meta.json")):
         try:
             meta = json.loads(mp.read_text())
+            if not isinstance(meta, dict):
+                raise ValueError("meta must be a dict")
             eid = meta["id"]
+            if not isinstance(eid, str) or not eid:
+                raise ValueError("missing id")
             if meta.get("version") != format_version:
+                mp.unlink(missing_ok=True)
                 continue
             if not (cache_dir / f"{eid}.safetensors").exists():
                 mp.unlink(missing_ok=True)
                 continue
             index[eid] = meta
         except Exception:
+            try:
+                mp.unlink(missing_ok=True)
+            except OSError:
+                pass
             continue
     for tp in cache_dir.glob(f"{prefix}*.safetensors"):
         eid = tp.name[: -len(".safetensors")]

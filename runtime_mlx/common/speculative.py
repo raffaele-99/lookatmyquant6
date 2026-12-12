@@ -7,7 +7,10 @@ from contextlib import nullcontext
 import mlx.core as mx
 import numpy as np
 
-from ..inkling.model import logits_to_probs
+
+def _temp_softmax(logits: mx.array, temp: float) -> mx.array:
+    """Convert shifted logits to float32 probabilities at temperature `temp`."""
+    return mx.softmax(logits.astype(mx.float32) * (1.0 / float(temp)), axis=-1)
 
 
 def sampling_probs(logits: mx.array, temp: float, top_p: float, top_k: int) -> mx.array:
@@ -17,17 +20,7 @@ def sampling_probs(logits: mx.array, temp: float, top_p: float, top_k: int) -> m
         return (mx.arange(logits.shape[-1]) == mx.argmax(logits, axis=-1, keepdims=True)).astype(mx.float32)
     wide_temp = not 2.0**-126 <= temp <= 2.0**126
     if 0 < top_k < logits.shape[-1] and not wide_temp:
-        top_idx = mx.argpartition(-logits, top_k, axis=-1)[..., :top_k]
-        top_vals = mx.take_along_axis(logits, top_idx, axis=-1)
-        if 0.0 < top_p < 1.0:
-            sub_ord = mx.argsort(-top_vals, axis=-1)
-            top_idx = mx.take_along_axis(top_idx, sub_ord, axis=-1)
-            top_vals = mx.take_along_axis(top_vals, sub_ord, axis=-1)
-        top_vals = top_vals - mx.max(top_vals, axis=-1, keepdims=True)
-        top_probs = logits_to_probs(top_vals, temp=temp)
-        if 0.0 < top_p < 1.0:
-            kept = mx.where(mx.cumsum(top_probs, axis=-1, inclusive=False) <= top_p, top_probs, 0.0)
-            top_probs = kept / mx.sum(kept, axis=-1, keepdims=True)
+        top_idx, top_probs = sparse_topk_probs(logits, temp, top_p, top_k)
         return mx.put_along_axis(mx.zeros_like(logits), top_idx, top_probs, axis=-1)
     with mx.stream(mx.cpu) if wide_temp else nullcontext():
         if wide_temp:
@@ -47,7 +40,7 @@ def sampling_probs(logits: mx.array, temp: float, top_p: float, top_k: int) -> m
         if wide_temp:
             logits = mx.where(logits == -math.inf, -math.inf, logits / mx.array(temp, mx.float64)).astype(mx.float32)
             temp = 1.0
-    probs = logits_to_probs(logits, temp=temp)
+    probs = _temp_softmax(logits, temp)
     if order is not None:
         kept = mx.where(mx.cumsum(probs, axis=-1, inclusive=False) <= top_p, probs, 0.0)
         kept = kept / mx.sum(kept, axis=-1, keepdims=True)
@@ -100,14 +93,19 @@ def verify_sampled(
 def sparse_topk_probs(logits: mx.array, temp: float, top_p: float, top_k: int) -> tuple[mx.array, mx.array]:
     """Return sparse `(top_idx[..., K], top_probs[..., K])` without allocating a full-vocab array."""
     logits = logits.astype(mx.float32)
-    top_idx = mx.argpartition(-logits, top_k, axis=-1)[..., :top_k]
-    top_vals = mx.take_along_axis(logits, top_idx, axis=-1)
+    vocab = int(logits.shape[-1])
+    if 0 < top_k < vocab:
+        top_idx = mx.argpartition(-logits, top_k, axis=-1)[..., :top_k]
+        top_vals = mx.take_along_axis(logits, top_idx, axis=-1)
+    else:
+        top_idx = mx.broadcast_to(mx.arange(vocab, dtype=mx.uint32), logits.shape)
+        top_vals = logits
     if 0.0 < top_p < 1.0:
         sub_ord = mx.argsort(-top_vals, axis=-1)
         top_idx = mx.take_along_axis(top_idx, sub_ord, axis=-1)
         top_vals = mx.take_along_axis(top_vals, sub_ord, axis=-1)
     top_vals = top_vals - mx.max(top_vals, axis=-1, keepdims=True)
-    top_probs = logits_to_probs(top_vals, temp=temp)
+    top_probs = _temp_softmax(top_vals, temp)
     if 0.0 < top_p < 1.0:
         kept = mx.where(mx.cumsum(top_probs, axis=-1, inclusive=False) <= top_p, top_probs, 0.0)
         top_probs = kept / mx.sum(kept, axis=-1, keepdims=True)

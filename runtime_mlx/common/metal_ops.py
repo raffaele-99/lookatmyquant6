@@ -28,68 +28,17 @@ def is_high_ram_mac(threshold_bytes: int = HIGH_RAM_BYTES) -> bool:
 # Randomized Hadamard Transform (WHT-2048, multi-sign WHT-2048) & SwiGLU+WHT-512
 # ---------------------------------------------------------------------------
 
-_RHT2048_SRC = """
-    const uint row = threadgroup_position_in_grid.x;
-    const uint tid = thread_position_in_threadgroup.x; // 0..255
-    const uint lane = thread_index_in_simdgroup; // 0..31
-    const device bfloat16_t* xp = x + (ulong)row * 2048u;
-    const uint base = tid * 8u;
-    float v[8];
-    #pragma unroll
-    for (uint k = 0; k < 8u; k++) v[k] = (float)xp[base + k] * signs[base + k];
-    { float a, b;
-      #pragma unroll
-      for (uint k = 0; k < 8u; k += 2u) { a = v[k]; b = v[k+1]; v[k] = a+b; v[k+1] = a-b; }
-      #pragma unroll
-      for (uint k = 0; k < 8u; k += 4u) {
-        a=v[k]; b=v[k+2]; v[k]=a+b; v[k+2]=a-b;
-        a=v[k+1]; b=v[k+3]; v[k+1]=a+b; v[k+3]=a-b;
-      }
-      #pragma unroll
-      for (uint k = 0; k < 4u; k++) { a = v[k]; b = v[k+4]; v[k] = a+b; v[k+4] = a-b; }
-    }
-    #pragma unroll
-    for (uint s = 0; s < 5u; s++) {
-        const uint d = 1u << s;
-        const bool hi = (lane & d) != 0u;
-        #pragma unroll
-        for (uint k = 0; k < 8u; k++) {
-            float o = simd_shuffle_xor(v[k], (ushort)d);
-            v[k] = hi ? (o - v[k]) : (v[k] + o);
-        }
-    }
-    threadgroup float tg[2048];
-    #pragma unroll
-    for (uint k = 0; k < 8u; k++) tg[base + k] = v[k];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (uint s = 0; s < 8u; s++) v[s] = tg[s * 256u + tid];
-    { float a, b;
-      #pragma unroll
-      for (uint k = 0; k < 8u; k += 2u) { a = v[k]; b = v[k+1]; v[k] = a+b; v[k+1] = a-b; }
-      #pragma unroll
-      for (uint k = 0; k < 8u; k += 4u) {
-        a=v[k]; b=v[k+2]; v[k]=a+b; v[k+2]=a-b;
-        a=v[k+1]; b=v[k+3]; v[k+1]=a+b; v[k+3]=a-b;
-      }
-      #pragma unroll
-      for (uint k = 0; k < 4u; k++) { a = v[k]; b = v[k+4]; v[k] = a+b; v[k+4] = a-b; }
-    }
-    constexpr float INV_S = 1.0f / 45.254833995939045f;
-    device half* yp = y + (ulong)row * 2048u;
-    #pragma unroll
-    for (uint s = 0; s < 8u; s++) yp[s * 256u + tid] = (half)(v[s] * INV_S);
+_LAMQ_STORE_HEADER = """
+template <typename T>
+inline void lamq_store(device T* dst, ulong idx, float v) {
+    dst[idx] = (T)v;
+}
 """
 
-_RHT2048_MULTI_SRC = """
-    const uint blk = threadgroup_position_in_grid.x;
-    const uint tid = thread_position_in_threadgroup.x; // 0..255
-    const uint lane = thread_index_in_simdgroup; // 0..31
-    const uint T = meta[0];
-    const uint mi = blk / T;
-    const uint t = blk - mi * T;
-    const device bfloat16_t* xp = x + (ulong)t * 2048u;
-    const device float* sp = signs + (ulong)mi * 2048u;
+# WHT-2048 core: 1 threadgroup (256 threads = 8 simdgroups x 32 lanes) per output row.
+# Each thread loads 8 elements -> register H_8 -> 5 simd_shuffle_xor stages (H_32) ->
+# 1 threadgroup barrier (8 KB float tg[2048]) -> register H_8 across simdgroups -> fp16 write.
+_RHT2048_BODY = """
     const uint base = tid * 8u;
     float v[8];
     #pragma unroll
@@ -133,45 +82,92 @@ _RHT2048_MULTI_SRC = """
       for (uint k = 0; k < 4u; k++) { a = v[k]; b = v[k+4]; v[k] = a+b; v[k+4] = a-b; }
     }
     constexpr float INV_S = 1.0f / 45.254833995939045f;
-    device half* yp = y + (ulong)blk * 2048u;
     #pragma unroll
     for (uint s = 0; s < 8u; s++) yp[s * 256u + tid] = (half)(v[s] * INV_S);
 """
 
+# Single-sign RHT-2048: grid=(N_rows * 256, 1, 1), threadgroup=(256, 1, 1).
+# Inputs: x[N_rows, 2048] (bf16), signs[2048] (f32) -> y[N_rows, 2048] (f16).
+_RHT2048_SRC = (
+    """
+    const uint row = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x; // 0..255
+    const uint lane = thread_index_in_simdgroup; // 0..31
+    const device bfloat16_t* xp = x + (ulong)row * 2048u;
+    const device float* sp = signs;
+    device half* yp = y + (ulong)row * 2048u;
+"""
+    + _RHT2048_BODY
+)
+
+# Multi-sign RHT-2048: grid=(M * T * 256, 1, 1), threadgroup=(256, 1, 1).
+# Inputs: x[T, 2048] (bf16), signs[M, 2048] (f32), meta=[T] (u32) -> y[M, T, 2048] (f16).
+_RHT2048_MULTI_SRC = (
+    """
+    const uint blk = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x; // 0..255
+    const uint lane = thread_index_in_simdgroup; // 0..31
+    const uint T = meta[0];
+    const uint mi = blk / T;
+    const uint t = blk - mi * T;
+    const device bfloat16_t* xp = x + (ulong)t * 2048u;
+    const device float* sp = signs + (ulong)mi * 2048u;
+    device half* yp = y + (ulong)blk * 2048u;
+"""
+    + _RHT2048_BODY
+)
+
+# Fused SwiGLU + 512-point RHT: grid=(N_slots * 256, 1, 1), threadgroup=(256, 1, 1).
+# Inputs: gu[N_slots, 1024] (f32), s_dn[E, 512] (f32), eids[N_slots] (u32) -> y[N_slots, 512] (f16).
 _SWIGLU_RHT512_SRC = """
+    // 1-barrier SwiGLU + 512-point WHT (H_8 (x) H_64 via register pair + simd_shuffle_xor + 1 TG barrier).
     const uint slot = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x; // 0..255
+    const uint lane = thread_index_in_simdgroup; // 0..31
     const uint eid = eids[slot];
     const device float* gp = gu + (ulong)slot * 1024u;
     const device float* up = gp + 512u;
     const device float* sp = s_dn + (ulong)eid * 512u;
-    threadgroup float buf[512];
+    const uint base = tid * 2u;
+    const float g0 = (float)(bfloat16_t)gp[base];
+    const float u0 = (float)(bfloat16_t)up[base];
+    float v0 = (float)(bfloat16_t)((g0 / (1.0f + metal::precise::exp(-g0))) * u0) * sp[base];
+    const float g1 = (float)(bfloat16_t)gp[base + 1u];
+    const float u1 = (float)(bfloat16_t)up[base + 1u];
+    float v1 = (float)(bfloat16_t)((g1 / (1.0f + metal::precise::exp(-g1))) * u1) * sp[base + 1u];
+    { float a = v0; v0 = a + v1; v1 = a - v1; }
     #pragma unroll
-    for (uint k = 0; k < 2u; k++) {
-        const uint idx = tid + k * 256u;
-        const float g = (float)(bfloat16_t)gp[idx];
-        const float u = (float)(bfloat16_t)up[idx];
-        const float act = (float)(bfloat16_t)((g / (1.0f + metal::precise::exp(-g))) * u);
-        buf[idx] = act * sp[idx];
+    for (uint s = 0; s < 5u; s++) {
+        const uint d = 1u << s;
+        const bool hi = (lane & d) != 0u;
+        float o0 = simd_shuffle_xor(v0, (ushort)d);
+        float o1 = simd_shuffle_xor(v1, (ushort)d);
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
     }
+    threadgroup float tg[512];
+    tg[base] = v0;
+    tg[base + 1u] = v1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (uint s = 0; s < 9u; s++) {
-        const uint half_len = 1u << s;
-        const uint block = tid >> s;
-        const uint pos = tid & (half_len - 1u);
-        const uint i0 = (block << (s + 1u)) + pos;
-        const uint i1 = i0 + half_len;
-        const float a = buf[i0], b = buf[i1];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        buf[i0] = a + b;
-        buf[i1] = a - b;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64u) {
+        float w[8];
+        #pragma unroll
+        for (uint b = 0; b < 8u; b++) w[b] = tg[b * 64u + tid];
+        float a, b;
+        #pragma unroll
+        for (uint k = 0; k < 8u; k += 2u) { a = w[k]; b = w[k + 1u]; w[k] = a + b; w[k + 1u] = a - b; }
+        #pragma unroll
+        for (uint k = 0; k < 8u; k += 4u) {
+            a = w[k]; b = w[k + 2u]; w[k] = a + b; w[k + 2u] = a - b;
+            a = w[k + 1u]; b = w[k + 3u]; w[k + 1u] = a + b; w[k + 3u] = a - b;
+        }
+        #pragma unroll
+        for (uint k = 0; k < 4u; k++) { a = w[k]; b = w[k + 4u]; w[k] = a + b; w[k + 4u] = a - b; }
+        constexpr float INV_S = 1.0f / 22.627416997969522f;
+        device half* yp = y + (ulong)slot * 512u;
+        #pragma unroll
+        for (uint s = 0; s < 8u; s++) yp[s * 64u + tid] = (half)(w[s] * INV_S);
     }
-    constexpr float INV_S = 1.0f / 22.627416997969522f;
-    device half* yp = y + (ulong)slot * 512u;
-    yp[tid] = (half)(buf[tid] * INV_S);
-    yp[tid + 256u] = (half)(buf[tid + 256u] * INV_S);
 """
 
 rht2048_kernel = mx.fast.metal_kernel(
@@ -198,30 +194,37 @@ swiglu_rht512_kernel = mx.fast.metal_kernel(
 # Fused Metal Gated DeltaNet kernels (T=1 decode, multi-step verify, dynamic-T prefill)
 # ---------------------------------------------------------------------------
 
+# Single-step GDN pre-conv + Q/K L2 norm: grid=(CD, 1, 1), threadgroup=(DK, 1, 1).
+# Inputs: qkv[CD] (bf16/f32), cs[3, CD] (bf16/f32), w[4, CD] (f32) -> out[CD] (f32), cs_out[3, CD].
 _GDN_PRE_SRC = """
-    // Fused conv1d(k=4) + SiLU + Q/K L2-norm + conv-state shift for 1 token.
+    // Fused conv1d(k=4) + SiLU + Q/K L2-norm + conv-state shift for 1 token (BF16/FP32 native).
     // Threadgroup = one head (DK channels). Layout: [Q (HK*DK) | K (HK*DK) | V (HV*DV)].
     const uint c = thread_position_in_grid.x;
     const uint head = c / DK;
-    float s0 = cs[c], s1 = cs[CD + c], s2 = cs[2 * CD + c], s3 = qkv[c];
+    float s0 = (float)cs[c], s1 = (float)cs[CD + c], s2 = (float)cs[2 * CD + c], s3 = (float)qkv[c];
     float v = s0 * w[c] + s1 * w[CD + c] + s2 * w[2 * CD + c] + s3 * w[3 * CD + c];
     v = float(ACT(v / (1.0f + metal::precise::exp(-v))));
-    cs_out[c] = s1;
-    cs_out[CD + c] = s2;
-    cs_out[2 * CD + c] = s3;
-    threadgroup float red[DK / 32];
-    float ss = simd_sum(v * v);
-    if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    ss = 0.0f;
-    for (uint i = 0; i < DK / 32; i++) ss += red[i];
-    if (head < 2 * HK) {
+    lamq_store(cs_out, c, s1);
+    lamq_store(cs_out, (ulong)CD + c, s2);
+    lamq_store(cs_out, (ulong)(2 * CD) + c, s3);
+    if (head < 2u * HK) {
+        threadgroup float red[DK / 32];
+        float ss = simd_sum(v * v);
+        if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ss = 0.0f;
+        for (uint i = 0; i < DK / 32; i++) ss += red[i];
         v *= metal::precise::rsqrt(ss + 1e-6f) * (head < HK ? metal::precise::rsqrt((float)DK) : 1.0f);
     }
     out[c] = v;
 """
 
-_GDN_STEP_SRC = """
+def _build_gdn_step_src(*, mode: str, fused_ab: bool) -> str:
+    """Build fused Metal GDN recurrence source (`mode` in {'single', 'multi', 'dyn'})."""
+    if mode == "single":
+        a_expr = "(float)ab_p[hv]" if fused_ab else "(float)a_p[hv]"
+        b_expr = "(float)ab_p[HV + hv]" if fused_ab else "(float)b_p[hv]"
+        return f"""
     // Fused GDN recurrence for 1 token in registers (zero intermediate state writes).
     // Grid: (32, DV, HV), Threadgroup: (32, 1, 1). state layout: [HV, DV, DK].
     const uint hv = thread_position_in_grid.z;
@@ -231,34 +234,101 @@ _GDN_STEP_SRC = """
     const device float* k_ = x + HK * DK + hk * DK;
     const uint dk_idx = thread_position_in_threadgroup.x;
     const uint dv_idx = thread_position_in_grid.y;
-    const device float* i_state = state_in + (hv * DV + dv_idx) * DK;
-    device float* o_state = state_out + (hv * DV + dv_idx) * DK;
-    const float sp = a_p[hv] + dt_bias[hv];
+    const device float* i_state = state_in + ((ulong)hv * DV + dv_idx) * DK;
+    device float* o_state = state_out + ((ulong)hv * DV + dv_idx) * DK;
+    const float sp = {a_expr} + dt_bias[hv];
     const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
     const float g = metal::precise::exp(A_exp_neg[hv] * softp);
-    const float beta = 1.0f / (1.0f + metal::precise::exp(-b_p[hv]));
+    const float beta = 1.0f / (1.0f + metal::precise::exp(-{b_expr}));
     float st[n_per_t];
     float kv_mem = 0.0f;
-    for (int i = 0; i < n_per_t; ++i) {
+    #pragma unroll
+    for (int i = 0; i < n_per_t; ++i) {{
         const uint s_idx = n_per_t * dk_idx + i;
         st[i] = i_state[s_idx] * g;
         kv_mem += st[i] * k_[s_idx];
-    }
+    }}
     kv_mem = simd_sum(kv_mem);
-    const float delta = (x[2 * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
+    const float delta = (x[2u * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
     float o = 0.0f;
-    for (int i = 0; i < n_per_t; ++i) {
+    #pragma unroll
+    for (int i = 0; i < n_per_t; ++i) {{
         const uint s_idx = n_per_t * dk_idx + i;
         st[i] = st[i] + k_[s_idx] * delta;
         o += st[i] * q_[s_idx];
         o_state[s_idx] = st[i];
-    }
+    }}
     o = simd_sum(o);
     if (thread_index_in_simdgroup == 0) y[hv * DV + dv_idx] = o;
 """
+    t_decl = "    const uint T_steps = t_meta[0];\n" if mode == "dyn" else ""
+    t_bound = "T_steps" if mode == "dyn" else "T_STEPS"
+    a_expr = "(float)ab_p[(ulong)t * (2u * HV) + hv]" if fused_ab else "(float)a_p[(ulong)t * HV + hv]"
+    b_expr = "(float)ab_p[(ulong)t * (2u * HV) + HV + hv]" if fused_ab else "(float)b_p[(ulong)t * HV + hv]"
+    return f"""
+    // Fused multi-token GDN recurrence keeping state S in registers.
+    // Grid: (32, DV, HV), Threadgroup: (32, 1, 1). state layout: [HV, DV, DK].
+    const uint hv = thread_position_in_grid.z;
+    const uint hk = hv / (HV / HK);
+    constexpr int n_per_t = DK / 32;
+    const uint dk_idx = thread_position_in_threadgroup.x;
+    const uint dv_idx = thread_position_in_grid.y;
+{t_decl}    const device float* i_state = state_in + ((ulong)hv * DV + dv_idx) * DK;
+    device float* o_state = state_out + ((ulong)hv * DV + dv_idx) * DK;
+    const float a_en = A_exp_neg[hv];
+    const float dtb = dt_bias[hv];
+    const ulong x_stride = 2u * HK * DK + HV * DV;
+    const ulong y_stride = (ulong)HV * DV;
+    float st[n_per_t];
+    #pragma unroll
+    for (int i = 0; i < n_per_t; ++i) {{
+        st[i] = i_state[n_per_t * dk_idx + i];
+    }}
+    for (uint t = 0; t < {t_bound}; ++t) {{
+        const device float* xt = x + (ulong)t * x_stride;
+        const device float* q_ = xt + hk * DK;
+        const device float* k_ = xt + HK * DK + hk * DK;
+        const float sp = {a_expr} + dtb;
+        const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
+        const float g = metal::precise::exp(a_en * softp);
+        const float beta = 1.0f / (1.0f + metal::precise::exp(-{b_expr}));
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {{
+            const uint s_idx = n_per_t * dk_idx + i;
+            st[i] = st[i] * g;
+            kv_mem += st[i] * k_[s_idx];
+        }}
+        kv_mem = simd_sum(kv_mem);
+        const float delta = (xt[2u * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
+        float o = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {{
+            const uint s_idx = n_per_t * dk_idx + i;
+            st[i] = st[i] + k_[s_idx] * delta;
+            o += st[i] * q_[s_idx];
+        }}
+        o = simd_sum(o);
+        if (thread_index_in_simdgroup == 0) y[(ulong)t * y_stride + hv * DV + dv_idx] = o;
+    }}
+    #pragma unroll
+    for (int i = 0; i < n_per_t; ++i) {{
+        o_state[n_per_t * dk_idx + i] = st[i];
+    }}
+"""
 
+
+_GDN_STEP_SRC = _build_gdn_step_src(mode="single", fused_ab=False)
+_GDN_STEP_AB_SRC = _build_gdn_step_src(mode="single", fused_ab=True)
+_GDN_STEP_MULTI_SRC = _build_gdn_step_src(mode="multi", fused_ab=False)
+_GDN_STEP_MULTI_AB_SRC = _build_gdn_step_src(mode="multi", fused_ab=True)
+_GDN_STEP_DYN_SRC = _build_gdn_step_src(mode="dyn", fused_ab=False)
+_GDN_STEP_DYN_AB_SRC = _build_gdn_step_src(mode="dyn", fused_ab=True)
+
+# Fused per-head GDN RMSNorm + gate: grid=(T * HV * DV, 1, 1), threadgroup=(DV, 1, 1).
+# Inputs: y[T*HV*DV] (f32), z[T*HV*DV] (bf16/f32), w[DV] (f32) -> out[T*HV*DV] (bf16/f32).
 _GDN_POST_SRC = """
-    // Fused per-head RMSNorm + sigmoid/silu(z) gate for 1 token. Threadgroup = one head (DV).
+    // Fused per-head RMSNorm + sigmoid/silu(z) gate (BF16/FP32 z, w, and output). Threadgroup = one head (DV).
     const uint i = thread_position_in_grid.x;
     const float v = float(ACT(y[i]));
     threadgroup float red[DV / 32];
@@ -267,98 +337,57 @@ _GDN_POST_SRC = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
     ss = 0.0f;
     for (uint j = 0; j < DV / 32; j++) ss += red[j];
-    const float zz = z[i];
+    const float zz = (float)z[i];
     const float g = GATE_SIGMOID ? (1.0f / (1.0f + metal::precise::exp(-zz))) : (zz / (1.0f + metal::precise::exp(-zz)));
     const ACT norm = ACT(v * metal::precise::rsqrt(ss / (float)DV + EPS));
-    out[i] = float(ACT(float(norm) * w[i % DV])) * g;
+    lamq_store(out, i, float(ACT(float(norm) * (float)w[i % DV])) * g);
 """
 
+# Multi-step GDN pre-conv + rollback history (T_STEPS in 2..6): grid=(CD, 1, 1), threadgroup=(DK, 1, 1).
+# Inputs: qkv[T, CD], cs[3, CD], w[4, CD] -> out[T, CD] (f32), cs_out[3, CD], cs_hist[T, 3, CD].
 _GDN_PRE_MULTI_SRC = """
-    // Fused multi-step conv1d(k=4) + SiLU + Q/K L2-norm for T_STEPS tokens in 1 launch.
+    // Fused multi-step conv1d(k=4) + SiLU + Q/K L2-norm for T_STEPS tokens in 1 launch (BF16/FP32 native).
     // Grid: (CD, 1, 1), Threadgroup: (DK, 1, 1).
     const uint c = thread_position_in_grid.x;
     const uint head = c / DK;
-    float s0 = cs[c], s1 = cs[CD + c], s2 = cs[2 * CD + c];
+    const bool norm_qk = head < 2u * HK;
+    float s0 = (float)cs[c], s1 = (float)cs[CD + c], s2 = (float)cs[2 * CD + c];
     const float w0 = w[c], w1 = w[CD + c], w2 = w[2 * CD + c], w3 = w[3 * CD + c];
     threadgroup float red[DK / 32];
     for (uint t = 0; t < T_STEPS; ++t) {
-        const float s3 = qkv[t * CD + c];
+        const float s3 = (float)qkv[(ulong)t * CD + c];
         float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
         v = float(ACT(v / (1.0f + metal::precise::exp(-v))));
         s0 = s1; s1 = s2; s2 = s3;
-        cs_hist[(t * 3 + 0) * CD + c] = s0;
-        cs_hist[(t * 3 + 1) * CD + c] = s1;
-        cs_hist[(t * 3 + 2) * CD + c] = s2;
-        float ss = simd_sum(v * v);
-        if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        ss = 0.0f;
-        for (uint i = 0; i < DK / 32; i++) ss += red[i];
-        if (head < 2 * HK) {
+        lamq_store(cs_hist, ((ulong)t * 3u + 0u) * CD + c, s0);
+        lamq_store(cs_hist, ((ulong)t * 3u + 1u) * CD + c, s1);
+        lamq_store(cs_hist, ((ulong)t * 3u + 2u) * CD + c, s2);
+        if (norm_qk) {
+            float ss = simd_sum(v * v);
+            if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ss = 0.0f;
+            for (uint i = 0; i < DK / 32; i++) ss += red[i];
             v *= metal::precise::rsqrt(ss + 1e-6f) * (head < HK ? metal::precise::rsqrt((float)DK) : 1.0f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        out[t * CD + c] = v;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        out[(ulong)t * CD + c] = v;
     }
-    cs_out[c] = s0;
-    cs_out[CD + c] = s1;
-    cs_out[2 * CD + c] = s2;
+    lamq_store(cs_out, c, s0);
+    lamq_store(cs_out, (ulong)CD + c, s1);
+    lamq_store(cs_out, (ulong)(2 * CD) + c, s2);
 """
 
-_GDN_STEP_MULTI_SRC = """
-    // Fused multi-step GDN recurrence for T_STEPS tokens keeping state S in registers.
-    // Grid: (32, DV, HV), Threadgroup: (32, 1, 1). state layout: [HV, DV, DK].
-    const uint hv = thread_position_in_grid.z;
-    const uint hk = hv / (HV / HK);
-    constexpr int n_per_t = DK / 32;
-    const uint dk_idx = thread_position_in_threadgroup.x;
-    const uint dv_idx = thread_position_in_grid.y;
-    const device float* i_state = state_in + (hv * DV + dv_idx) * DK;
-    device float* o_state = state_out + (hv * DV + dv_idx) * DK;
-    const float a_en = A_exp_neg[hv];
-    const float dtb = dt_bias[hv];
-    const uint x_stride = 2 * HK * DK + HV * DV;
-    float st[n_per_t];
-    for (int i = 0; i < n_per_t; ++i) {
-        st[i] = i_state[n_per_t * dk_idx + i];
-    }
-    for (uint t = 0; t < T_STEPS; ++t) {
-        const device float* xt = x + t * x_stride;
-        const device float* q_ = xt + hk * DK;
-        const device float* k_ = xt + HK * DK + hk * DK;
-        const float sp = a_p[t * HV + hv] + dtb;
-        const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
-        const float g = metal::precise::exp(a_en * softp);
-        const float beta = 1.0f / (1.0f + metal::precise::exp(-b_p[t * HV + hv]));
-        float kv_mem = 0.0f;
-        for (int i = 0; i < n_per_t; ++i) {
-            const uint s_idx = n_per_t * dk_idx + i;
-            st[i] = st[i] * g;
-            kv_mem += st[i] * k_[s_idx];
-        }
-        kv_mem = simd_sum(kv_mem);
-        const float delta = (xt[2 * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
-        float o = 0.0f;
-        for (int i = 0; i < n_per_t; ++i) {
-            const uint s_idx = n_per_t * dk_idx + i;
-            st[i] = st[i] + k_[s_idx] * delta;
-            o += st[i] * q_[s_idx];
-        }
-        o = simd_sum(o);
-        if (thread_index_in_simdgroup == 0) y[t * HV * DV + hv * DV + dv_idx] = o;
-    }
-    for (int i = 0; i < n_per_t; ++i) {
-        o_state[n_per_t * dk_idx + i] = st[i];
-    }
-"""
-
+# Dynamic-T GDN pre-conv (prefill, no history): grid=(CD, 1, 1), threadgroup=(DK, 1, 1).
+# Inputs: qkv[T, CD], cs[3, CD], w[4, CD], t_meta=[T] (u32) -> out[T, CD] (f32), cs_out[3, CD].
 _GDN_PRE_DYN_SRC = """
-    // Fused dynamic-T conv1d(k=4) + SiLU + Q/K L2-norm for prefill chunks (no hist buffer, 1 launch).
+    // Fused dynamic-T conv1d(k=4) + SiLU + Q/K L2-norm for prefill chunks (no hist buffer, BF16/FP32 native).
     // Grid: (CD, 1, 1), Threadgroup: (DK, 1, 1).
     const uint c = thread_position_in_grid.x;
     const uint head = c / DK;
+    const bool norm_qk = head < 2u * HK;
     const uint T_steps = t_meta[0];
-    float s0 = cs[c], s1 = cs[CD + c], s2 = cs[2 * CD + c];
+    float s0 = (float)cs[c], s1 = (float)cs[CD + c], s2 = (float)cs[2 * CD + c];
     const float w0 = w[c], w1 = w[CD + c], w2 = w[2 * CD + c], w3 = w[3 * CD + c];
     threadgroup float red[DK / 32];
     for (uint t = 0; t < T_steps; ++t) {
@@ -366,79 +395,27 @@ _GDN_PRE_DYN_SRC = """
         float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
         v = float(ACT(v / (1.0f + metal::precise::exp(-v))));
         s0 = s1; s1 = s2; s2 = s3;
-        float ss = simd_sum(v * v);
-        if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        ss = 0.0f;
-        for (uint i = 0; i < DK / 32; i++) ss += red[i];
-        if (head < 2 * HK) {
+        if (norm_qk) {
+            float ss = simd_sum(v * v);
+            if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ss = 0.0f;
+            for (uint i = 0; i < DK / 32; i++) ss += red[i];
             v *= metal::precise::rsqrt(ss + 1e-6f) * (head < HK ? metal::precise::rsqrt((float)DK) : 1.0f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         out[(ulong)t * CD + c] = v;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    cs_out[c] = s0;
-    cs_out[CD + c] = s1;
-    cs_out[2 * CD + c] = s2;
-"""
-
-_GDN_STEP_DYN_SRC = """
-    // Fused dynamic-T GDN recurrence for prefill chunks keeping state S in registers.
-    // Grid: (32, DV, HV), Threadgroup: (32, 1, 1). state layout: [HV, DV, DK].
-    const uint hv = thread_position_in_grid.z;
-    const uint hk = hv / (HV / HK);
-    constexpr int n_per_t = DK / 32;
-    const uint dk_idx = thread_position_in_threadgroup.x;
-    const uint dv_idx = thread_position_in_grid.y;
-    const uint T_steps = t_meta[0];
-    const device float* i_state = state_in + ((ulong)hv * DV + dv_idx) * DK;
-    device float* o_state = state_out + ((ulong)hv * DV + dv_idx) * DK;
-    const float a_en = A_exp_neg[hv];
-    const float dtb = dt_bias[hv];
-    const ulong x_stride = 2u * HK * DK + HV * DV;
-    const ulong y_stride = (ulong)HV * DV;
-    float st[n_per_t];
-    #pragma unroll
-    for (int i = 0; i < n_per_t; ++i) {
-        st[i] = i_state[n_per_t * dk_idx + i];
-    }
-    for (uint t = 0; t < T_steps; ++t) {
-        const device float* xt = x + (ulong)t * x_stride;
-        const device float* q_ = xt + hk * DK;
-        const device float* k_ = xt + HK * DK + hk * DK;
-        const float sp = a_p[(ulong)t * HV + hv] + dtb;
-        const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
-        const float g = metal::precise::exp(a_en * softp);
-        const float beta = 1.0f / (1.0f + metal::precise::exp(-b_p[(ulong)t * HV + hv]));
-        float kv_mem = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < n_per_t; ++i) {
-            const uint s_idx = n_per_t * dk_idx + i;
-            st[i] = st[i] * g;
-            kv_mem += st[i] * k_[s_idx];
-        }
-        kv_mem = simd_sum(kv_mem);
-        const float delta = (xt[2u * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
-        float o = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < n_per_t; ++i) {
-            const uint s_idx = n_per_t * dk_idx + i;
-            st[i] = st[i] + k_[s_idx] * delta;
-            o += st[i] * q_[s_idx];
-        }
-        o = simd_sum(o);
-        if (thread_index_in_simdgroup == 0) y[(ulong)t * y_stride + hv * DV + dv_idx] = o;
-    }
-    #pragma unroll
-    for (int i = 0; i < n_per_t; ++i) {
-        o_state[n_per_t * dk_idx + i] = st[i];
-    }
+    lamq_store(cs_out, c, s0);
+    lamq_store(cs_out, (ulong)CD + c, s1);
+    lamq_store(cs_out, (ulong)(2 * CD) + c, s2);
 """
 
 gdn_pre_kernel = mx.fast.metal_kernel(
     name="lamq_gdn_pre",
     input_names=["qkv", "cs", "w"],
     output_names=["out", "cs_out"],
+    header=_LAMQ_STORE_HEADER,
     source=_GDN_PRE_SRC,
 )
 gdn_step_kernel = mx.fast.metal_kernel(
@@ -447,10 +424,17 @@ gdn_step_kernel = mx.fast.metal_kernel(
     output_names=["y", "state_out"],
     source=_GDN_STEP_SRC,
 )
+gdn_step_ab_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_step_ab",
+    input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in"],
+    output_names=["y", "state_out"],
+    source=_GDN_STEP_AB_SRC,
+)
 gdn_pre_multi_kernel = mx.fast.metal_kernel(
     name="lamq_gdn_pre_multi",
     input_names=["qkv", "cs", "w"],
     output_names=["out", "cs_out", "cs_hist"],
+    header=_LAMQ_STORE_HEADER,
     source=_GDN_PRE_MULTI_SRC,
 )
 gdn_step_multi_kernel = mx.fast.metal_kernel(
@@ -459,10 +443,17 @@ gdn_step_multi_kernel = mx.fast.metal_kernel(
     output_names=["y", "state_out"],
     source=_GDN_STEP_MULTI_SRC,
 )
+gdn_step_multi_ab_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_step_multi_ab",
+    input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in"],
+    output_names=["y", "state_out"],
+    source=_GDN_STEP_MULTI_AB_SRC,
+)
 gdn_pre_dyn_kernel = mx.fast.metal_kernel(
     name="lamq_gdn_pre_dyn",
     input_names=["qkv", "cs", "w", "t_meta"],
     output_names=["out", "cs_out"],
+    header=_LAMQ_STORE_HEADER,
     source=_GDN_PRE_DYN_SRC,
 )
 gdn_step_dyn_kernel = mx.fast.metal_kernel(
@@ -471,12 +462,20 @@ gdn_step_dyn_kernel = mx.fast.metal_kernel(
     output_names=["y", "state_out"],
     source=_GDN_STEP_DYN_SRC,
 )
+gdn_step_dyn_ab_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_step_dyn_ab",
+    input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in", "t_meta"],
+    output_names=["y", "state_out"],
+    source=_GDN_STEP_DYN_AB_SRC,
+)
 
 _gdn_post_ks: dict[tuple[float, bool], Any] = {}
 
 
 def get_gdn_post_kernel(eps: float, gate_sigmoid: bool):
     """Return cached fused Metal GDN post-norm + gate kernel for `(eps, gate_sigmoid)`."""
+    eps = float(eps)
+    gate_sigmoid = bool(gate_sigmoid)
     key = (eps, gate_sigmoid)
     k = _gdn_post_ks.get(key)
     if k is None:
@@ -485,10 +484,72 @@ def get_gdn_post_kernel(eps: float, gate_sigmoid: bool):
             name=f"lamq_gdn_post_{int(gate_sigmoid)}_{len(_gdn_post_ks)}",
             input_names=["y", "z", "w"],
             output_names=["out"],
+            header=_LAMQ_STORE_HEADER,
             source=src,
         )
         _gdn_post_ks[key] = k
     return k
+
+
+# ---------------------------------------------------------------------------
+# Fused Metal QSA Indexer Scorer (reads BF16/FP32 compressed keys directly -> FP32 scores)
+# ---------------------------------------------------------------------------
+
+# Fused QSA indexer scorer: grid=(ceil(n_groups / 32) * 256, n, 1), threadgroup=(256, 1, 1).
+# Inputs: iq[n, H, D] (bf16/f32), groups[n_groups, D] (bf16/f32), complete[n] (i32/u32), meta=[n_groups] (u32).
+# Output: scores[n, n_groups] (f32) with exact FP32 accumulation and causal -INFINITY masking.
+_QSA_SCORE_SRC = """
+    // Fused ReLU(iq @ groups.T).sum(head) + causal mask in FP32 without casting/transposing groups.
+    // Grid: (ceil(n_groups / 32) * 256, n, 1), Threadgroup: (256, 1, 1).
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint r = threadgroup_position_in_grid.y;
+    const uint n_groups = meta[0];
+    const int comp_i = (int)complete[r];
+    const uint comp = (comp_i > 0) ? (uint)comp_i : 0u;
+    const ulong iq_base = (ulong)r * (H * D);
+    threadgroup float tg_iq[H * D];
+    for (uint i = tid; i < (uint)(H * D); i += 256u) {
+        tg_iq[i] = (float)iq[iq_base + i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint g_base = threadgroup_position_in_grid.x * 32u;
+    constexpr uint n_per_t = D / 32u;
+    for (uint iter = 0; iter < 4u; iter++) {
+        const uint g = g_base + iter * 8u + sg;
+        if (g >= n_groups) break;
+        if (g >= comp) {
+            if (lane == 0u) scores[(ulong)r * n_groups + g] = -INFINITY;
+            continue;
+        }
+        const ulong g_off = (ulong)g * D;
+        float kv[n_per_t];
+        #pragma unroll
+        for (uint i = 0; i < n_per_t; i++) {
+            kv[i] = (float)groups[g_off + i * 32u + lane];
+        }
+        float total = 0.0f;
+        #pragma unroll
+        for (uint h = 0; h < H; h++) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < n_per_t; i++) {
+                acc = fma(tg_iq[h * D + i * 32u + lane], kv[i], acc);
+            }
+            float dot = simd_sum(acc);
+            if (lane == 0u && dot > 0.0f) total += dot;
+        }
+        if (lane == 0u) scores[(ulong)r * n_groups + g] = total;
+    }
+"""
+
+qsa_score_kernel = mx.fast.metal_kernel(
+    name="lamq_qsa_score_f32",
+    input_names=["iq", "groups", "complete", "meta"],
+    output_names=["scores"],
+    source=_QSA_SCORE_SRC,
+)
 
 
 # ---------------------------------------------------------------------------

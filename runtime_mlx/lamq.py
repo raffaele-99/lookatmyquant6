@@ -408,30 +408,44 @@ def lanes_per_row(n):
 
 
 def lm_gemv(x, codes, levels, scales, m, n, bits, dtype=mx.float16, lpr=None):
-    """y' = S ⊙ (L[Q] x) for one input vector x (already rotated)."""
+    """Compute `y[m] = scales[m] * (L[Q] @ x[n])` for one pre-rotated input vector `x[n]`."""
     dims = mx.array([m, n, codes.shape[1]], dtype=mx.uint32)
     lpr = lpr or lanes_per_row(n)
     rows_per_tg = ROWS * (32 // lpr)
-    return _gemv(inputs=[x, codes, levels, scales, dims], template=[("T", dtype), ("BITS", bits), ("ROWS", ROWS), ("LPR", lpr)],
-                 grid=((m + rows_per_tg - 1) // rows_per_tg * ROWS * 32, 1, 1), threadgroup=(ROWS * 32, 1, 1),
-                 output_shapes=[(m,)], output_dtypes=[dtype])[0]
+    return _gemv(
+        inputs=[x, codes, levels, scales, dims],
+        template=[("T", dtype), ("BITS", bits), ("ROWS", ROWS), ("LPR", lpr)],
+        grid=((m + rows_per_tg - 1) // rows_per_tg * ROWS * 32, 1, 1),
+        threadgroup=(ROWS * 32, 1, 1),
+        output_shapes=[(m,)],
+        output_dtypes=[dtype],
+    )[0]
 
 
 def tr_gemv(x, codes, values, scales, m, n, k, dtype=mx.float16):
-    """y' = S ⊙ (V[state] x) for one input vector x (already rotated)."""
+    """Compute `y[m] = scales[m] * (V[state] @ x[n])` for one pre-rotated input vector `x[n]`."""
     lpr = lanes_per_row(n)
     rows_per_tg = ROWS * (32 // lpr)
-    return _tr_gemv(inputs=[x, codes, values, scales, mx.array([m, n, codes.shape[1]], dtype=mx.uint32)],
-                    template=[("T", dtype), ("BITS", k), ("ROWS", ROWS), ("LPR", lpr)],
-                    grid=((m + rows_per_tg - 1) // rows_per_tg * ROWS * 32, 1, 1), threadgroup=(ROWS * 32, 1, 1),
-                    output_shapes=[(m,)], output_dtypes=[dtype])[0]
+    return _tr_gemv(
+        inputs=[x, codes, values, scales, mx.array([m, n, codes.shape[1]], dtype=mx.uint32)],
+        template=[("T", dtype), ("BITS", k), ("ROWS", ROWS), ("LPR", lpr)],
+        grid=((m + rows_per_tg - 1) // rows_per_tg * ROWS * 32, 1, 1),
+        threadgroup=(ROWS * 32, 1, 1),
+        output_shapes=[(m,)],
+        output_dtypes=[dtype],
+    )[0]
 
 
 def tr_dequant(codes, values, scales, m, n, k, dtype=mx.float16):
-    """S ⊙ V[state] as a dense (m, n) matrix (for inputs of more than one token)."""
-    return _tr_deq(inputs=[codes, values, scales, mx.array([m, n, codes.shape[1]], dtype=mx.uint32)],
-                   template=[("T", dtype), ("BITS", k)],
-                   grid=(n, m, 1), threadgroup=(min(n, 256), 1, 1), output_shapes=[(m, n)], output_dtypes=[dtype])[0]
+    """Dequantize trellis `codes[m, wpr]` with `values[4096]` and `scales[m]` -> dense `[m, n]`."""
+    return _tr_deq(
+        inputs=[codes, values, scales, mx.array([m, n, codes.shape[1]], dtype=mx.uint32)],
+        template=[("T", dtype), ("BITS", k)],
+        grid=(n, m, 1),
+        threadgroup=(min(n, 256), 1, 1),
+        output_shapes=[(m, n)],
+        output_dtypes=[dtype],
+    )[0]
 
 
 class RotGemv:
@@ -454,18 +468,37 @@ class RotGemv:
                          output_shapes=[(self.m,)], output_dtypes=[self.dtype])[0]
 
 
-_GEMM_SRC = """
-    // Y (TP × m) = X (TP × n) · (S ⊙ L[Q])ᵀ for a few tokens (TP = 8·TT ≤ 32), read from the codes once.
-    // Each simdgroup takes 8 rows. Per run of 32 columns: the threadgroup stages X's 32 columns; each lane decodes 8 of
-    // its simdgroup's 8 × 32 weights (scaled) into threadgroup memory; then 8 × 8 matrix multiply-accumulates.
+def _build_few_gemm_src(*, trellis: bool) -> str:
+    """Build the few-token (`TP = 8*TT <= 32`) Metal GEMM source for Lloyd–Max or trellis codes.
+
+    Grid: `(tgs * SG * 32, ks, 1)`, threadgroup: `(SG * 32, 1, 1)`.
+    Each simdgroup computes 8 output rows across `n / 32` column groups split over `ks` partials.
+    """
+    code_label = "V[state]" if trellis else "L[Q]"
+    lut_decl = "" if trellis else "    threadgroup float lv[256];\n"
+    lut_load = "" if trellis else "    for (uint i = tid; i < (1u << BITS); i += NT) lv[i] = levels[i];\n"
+    gw_expr = "rc + (ng - 1 - g) * BITS" if trellis else "rc + g * BITS"
+    if trellis:
+        decode_body = "            w_[r * 32 + j0 + q] = values[lamq_tr_state(gw, BITS, g, j0 + q)] * sc;"
+    else:
+        decode_body = (
+            "            const uint bit = (j0 + q) * BITS, wi = bit >> 5, off = bit & 31u;\n"
+            "            uint c = gw[wi] >> off;\n"
+            "            if (off + BITS > 32) c |= gw[wi + 1] << (32 - off);\n"
+            "            w_[r * 32 + j0 + q] = lv[c & ((1u << BITS) - 1u)] * sc;"
+        )
+    return f"""
+    // Y (TP x m) = X (TP x n) * (S (x) {code_label})^T for a few tokens (TP = 8*TT <= 32), read once.
+    // Each simdgroup takes 8 rows. Per 32-column group: stage X's 32 columns; each lane decodes 8 scaled
+    // weights into threadgroup memory; then accumulate via simdgroup_float8x8 MMA.
     const uint m = dims[0], n = dims[1], wpr = dims[2];
-    const uint tid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
     constexpr uint NT = SG * 32, TP = 8 * TT;
-    threadgroup float lv[256];
-    threadgroup float xs[TP * 32];
+{lut_decl}    threadgroup float xs[TP * 32];
     threadgroup float wt[SG * 8 * 32];
-    for (uint i = tid; i < (1u << BITS); i += NT) lv[i] = levels[i];
-    const uint row0 = (threadgroup_position_in_grid.x * SG + sg) * 8;
+{lut_load}    const uint row0 = (threadgroup_position_in_grid.x * SG + sg) * 8;
     const uint r = lane >> 2, j0 = (lane & 3u) * 8;
     const uint row = row0 + r;
     const bool live = row < m;
@@ -474,79 +507,99 @@ _GEMM_SRC = """
     threadgroup float* w_ = wt + sg * 256;
     simdgroup_float8x8 acc[TT];
     for (uint tt = 0; tt < TT; tt++) acc[tt] = simdgroup_float8x8(0.0f);
-    const uint ks = threadgroup_position_in_grid.y, nks = threadgroups_per_grid.y, ng = n / 32;  // split over the columns: part ks of nks
-    for (uint g = ks * ng / nks; g < (ks + 1) * ng / nks; g++) {
+    const uint ks = threadgroup_position_in_grid.y;
+    const uint nks = threadgroups_per_grid.y;
+    const uint ng = n / 32;
+    for (uint g = ks * ng / nks; g < (ks + 1) * ng / nks; g++) {{
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < TP * 32; i += NT) xs[i] = (float)x[(ulong)(i >> 5) * n + g * 32 + (i & 31u)];
-        const device uint* gw = rc + g * BITS;
+        for (uint i = tid; i < TP * 32; i += NT) {{
+            xs[i] = (float)x[(ulong)(i >> 5) * n + g * 32 + (i & 31u)];
+        }}
+        const device uint* gw = {gw_expr};
         #pragma unroll
-        for (uint q = 0; q < 8; q++) {
-            const uint bit = (j0 + q) * BITS, wi = bit >> 5, off = bit & 31u;
-            uint c = gw[wi] >> off;
-            if (off + BITS > 32) c |= gw[wi + 1] << (32 - off);
-            w_[r * 32 + j0 + q] = lv[c & ((1u << BITS) - 1u)] * sc;
-        }
+        for (uint q = 0; q < 8; q++) {{
+{decode_body}
+        }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
-        for (uint k8 = 0; k8 < 4; k8++) {
+        for (uint k8 = 0; k8 < 4; k8++) {{
             simdgroup_float8x8 b;
             simdgroup_load(b, w_ + k8 * 8, 32, ulong2(0, 0), true);
-            for (uint tt = 0; tt < TT; tt++) {
+            for (uint tt = 0; tt < TT; tt++) {{
                 simdgroup_float8x8 a;
                 simdgroup_load(a, xs + tt * 8 * 32 + k8 * 8, 32);
                 simdgroup_multiply_accumulate(acc[tt], a, b, acc[tt]);
-            }
-        }
-    }
-    if (row0 < m)
-        for (uint tt = 0; tt < TT; tt++) simdgroup_store(acc[tt], y + ((ulong)ks * TP + tt * 8) * m + row0, m);
+            }}
+        }}
+    }}
+    if (row0 < m) {{
+        for (uint tt = 0; tt < TT; tt++) {{
+            simdgroup_store(acc[tt], y + ((ulong)ks * TP + tt * 8) * m + row0, m);
+        }}
+    }}
 """
-_gemm = mx.fast.metal_kernel(name="lamq_gemm_few", input_names=["x", "codes", "levels", "scales", "dims"], output_names=["y"], source=_GEMM_SRC)
-_TR_GEMM_SRC = _GEMM_SRC.replace("""    threadgroup float lv[256];
-""", "").replace("""    for (uint i = tid; i < (1u << BITS); i += NT) lv[i] = levels[i];
-""", "").replace("const device uint* gw = rc + g * BITS;", "const device uint* gw = rc + (ng - 1 - g) * BITS;").replace("""            const uint bit = (j0 + q) * BITS, wi = bit >> 5, off = bit & 31u;
-            uint c = gw[wi] >> off;
-            if (off + BITS > 32) c |= gw[wi + 1] << (32 - off);
-            w_[r * 32 + j0 + q] = lv[c & ((1u << BITS) - 1u)] * sc;
-""", """            w_[r * 32 + j0 + q] = values[lamq_tr_state(gw, BITS, g, j0 + q)] * sc;
-""").replace("L[Q]", "V[state]")
-_tr_gemm = mx.fast.metal_kernel(name="lamq_tr_gemm_few", input_names=["x", "codes", "values", "scales", "dims"], output_names=["y"], source=_TR_GEMM_SRC, header=TRELLIS_HEADER)
+
+
+_GEMM_SRC = _build_few_gemm_src(trellis=False)
+_TR_GEMM_SRC = _build_few_gemm_src(trellis=True)
+_gemm = mx.fast.metal_kernel(
+    name="lamq_gemm_few",
+    input_names=["x", "codes", "levels", "scales", "dims"],
+    output_names=["y"],
+    source=_GEMM_SRC,
+)
+_tr_gemm = mx.fast.metal_kernel(
+    name="lamq_tr_gemm_few",
+    input_names=["x", "codes", "values", "scales", "dims"],
+    output_names=["y"],
+    source=_TR_GEMM_SRC,
+    header=TRELLIS_HEADER,
+)
 GEMM_TG = 160  # threadgroups the few-token product aims for (by splitting the columns)
-GEMM_MAX_T = 32  # prompts up to this many tokens multiply from the codes; longer ones expand the codes to 16 bits first
+GEMM_MAX_T = 32  # prompts up to this many tokens multiply from the codes; longer ones expand to 16-bit first
+
+
+def _few_gemm(kernel, x, codes, table, scales, m: int, n: int, bits: int, sg: int = 4) -> mx.array:
+    """Shared launcher for `lm_gemm_few` and `tr_gemm_few`: `x[T, n]` -> float32 `[T, m]` (`T <= GEMM_MAX_T`)."""
+    T = x.shape[0]
+    tt = -(-T // 8)
+    if tt * 8 != T:
+        x = mx.concatenate([x, mx.zeros((tt * 8 - T, n), x.dtype)])
+    dims = mx.array([m, n, codes.shape[1]], dtype=mx.uint32)
+    tgs = -(-m // (8 * sg))
+    ks = max(1, min(n // 32 // 8, -(-GEMM_TG // tgs)))
+    y = kernel(
+        inputs=[x, codes, table, scales, dims],
+        template=[("BITS", bits), ("TT", tt), ("SG", sg)],
+        grid=(tgs * sg * 32, ks, 1),
+        threadgroup=(sg * 32, 1, 1),
+        output_shapes=[(ks, tt * 8, m)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return (y.sum(0) if ks > 1 else y[0])[:T]
 
 
 def lm_gemm_few(x, codes, levels, scales, m, n, bits, sg=4):
-    """y = x · (S ⊙ L[Q])ᵀ for x of at most GEMM_MAX_T rows (already rotated), as float32."""
-    T = x.shape[0]
-    tt = -(-T // 8)
-    if tt * 8 != T:
-        x = mx.concatenate([x, mx.zeros((tt * 8 - T, n), x.dtype)])
-    dims = mx.array([m, n, codes.shape[1]], dtype=mx.uint32)
-    tgs = -(-m // (8 * sg))
-    ks = max(1, min(n // 32 // 8, -(-GEMM_TG // tgs)))  # enough threadgroups to fill the GPU, at least 8 runs of 32 columns each
-    y = _gemm(inputs=[x, codes, levels, scales, dims], template=[("BITS", bits), ("TT", tt), ("SG", sg)],
-              grid=(tgs * sg * 32, ks, 1), threadgroup=(sg * 32, 1, 1), output_shapes=[(ks, tt * 8, m)], output_dtypes=[mx.float32])[0]
-    return (y.sum(0) if ks > 1 else y[0])[:T]
+    """Compute float32 `y[T, m] = x[T, n] @ (S * L[Q]).T` for `T <= GEMM_MAX_T` pre-rotated rows."""
+    return _few_gemm(_gemm, x, codes, levels, scales, m, n, bits, sg=sg)
 
 
 def tr_gemm_few(x, codes, values, scales, m, n, k, sg=4):
-    """y = x · (S ⊙ V[state])ᵀ for x of at most GEMM_MAX_T rows (already rotated), as float32."""
-    T = x.shape[0]
-    tt = -(-T // 8)
-    if tt * 8 != T:
-        x = mx.concatenate([x, mx.zeros((tt * 8 - T, n), x.dtype)])
-    tgs = -(-m // (8 * sg))
-    ks = max(1, min(n // 32 // 8, -(-GEMM_TG // tgs)))
-    y = _tr_gemm(inputs=[x, codes, values, scales, mx.array([m, n, codes.shape[1]], dtype=mx.uint32)], template=[("BITS", k), ("TT", tt), ("SG", sg)],
-                 grid=(tgs * sg * 32, ks, 1), threadgroup=(sg * 32, 1, 1), output_shapes=[(ks, tt * 8, m)], output_dtypes=[mx.float32])[0]
-    return (y.sum(0) if ks > 1 else y[0])[:T]
+    """Compute float32 `y[T, m] = x[T, n] @ (S * V[state]).T` for `T <= GEMM_MAX_T` pre-rotated rows."""
+    return _few_gemm(_tr_gemm, x, codes, values, scales, m, n, k, sg=sg)
 
 
 def lm_dequant(codes, levels, scales, m, n, bits, dtype=mx.float16):
-    """S ⊙ L[Q] as a dense (m, n) matrix (for inputs of more than one token)."""
+    """Dequantize Lloyd–Max `codes[m, wpr]` with `levels[2^bits]` and `scales[m]` -> dense `[m, n]`."""
     dims = mx.array([m, n, codes.shape[1]], dtype=mx.uint32)
-    return _deq(inputs=[codes, levels, scales, dims], template=[("T", dtype), ("BITS", bits)],
-                grid=(n, m, 1), threadgroup=(min(n, 256), 1, 1), output_shapes=[(m, n)], output_dtypes=[dtype])[0]
+    return _deq(
+        inputs=[codes, levels, scales, dims],
+        template=[("T", dtype), ("BITS", bits)],
+        grid=(n, m, 1),
+        threadgroup=(min(n, 256), 1, 1),
+        output_shapes=[(m, n)],
+        output_dtypes=[dtype],
+    )[0]
 
 
 class LMLinear:

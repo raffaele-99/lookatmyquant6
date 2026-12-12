@@ -1,31 +1,41 @@
 """Apple Silicon MLX runtime for packed Inkling-2-Mini models and 4-bit DSpark speculative decoding."""
+from __future__ import annotations
 
-from .batch import BatchSequence, ContinuousBatchScheduler, PagedInklingPool, forward_batched, generate_batch
-from .drafter import DSparkDrafterMLX, quantize_mtp_to_4bit, resolve_drafter_files
-from .generate import PromptCache, generate_dspark, generate_serial, stream_dspark, stream_serial
-from .model import Inkling2Cache, Inkling2Config, Inkling2LoopPackedMLX, Inkling2MLXModel, load_inkling
-from .split import L18FlashMemory, L18State, SplitStore
+import importlib
 
-__all__ = [
-    "BatchSequence",
-    "ContinuousBatchScheduler",
-    "DSparkDrafterMLX",
-    "Inkling2Cache",
-    "Inkling2Config",
-    "Inkling2LoopPackedMLX",
-    "Inkling2MLXModel",
-    "L18FlashMemory",
-    "L18State",
-    "PagedInklingPool",
-    "PromptCache",
-    "SplitStore",
-    "forward_batched",
-    "generate_batch",
-    "generate_dspark",
-    "generate_serial",
-    "load_inkling",
-    "quantize_mtp_to_4bit",
-    "resolve_drafter_files",
-    "stream_dspark",
-    "stream_serial",
-]
+_EXPORTS: dict[str, str] = {
+    "BatchSequence": ".batch",
+    "ContinuousBatchScheduler": ".batch",
+    "PagedInklingPool": ".batch",
+    "forward_batched": ".batch",
+    "generate_batch": ".batch",
+    "DSparkDrafterMLX": ".drafter",
+    "quantize_mtp_to_4bit": ".drafter",
+    "resolve_drafter_files": ".drafter",
+    "PromptCache": ".generate",
+    "generate_dspark": ".generate",
+    "generate_serial": ".generate",
+    "stream_dspark": ".generate",
+    "stream_serial": ".generate",
+    "Inkling2Cache": ".model",
+    "Inkling2Config": ".model",
+    "Inkling2LoopPackedMLX": ".model",
+    "Inkling2MLXModel": ".model",
+    "load_inkling": ".model",
+    "L18FlashMemory": ".split",
+    "L18State": ".split",
+    "SplitStore": ".split",
+}
+
+
+def __getattr__(name: str):
+    mod_name = _EXPORTS.get(name)
+    if mod_name is not None:
+        mod = importlib.import_module(mod_name, __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = sorted(_EXPORTS)

@@ -1,0 +1,361 @@
+"""Pre-allocated inference caches and rotary tables for Qwen4 MLX."""
+from __future__ import annotations
+
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+
+from runtime_cuda.qwen4.codec import Qwen4Config, normalize_qwen4_kv
+
+from .kernels import _q4_gdn_step_multi_ab_k, _q4_gdn_step_multi_k
+
+
+def _grown_capacity(cap: int, needed: int, alignment: int = 1) -> int:
+    n = max(needed, cap + min(cap, 4096))
+    return ((n + alignment - 1) // alignment) * alignment
+
+
+def _pad_capacity(a: mx.array, axis: int, capacity: int) -> mx.array:
+    pad = [(0, 0)] * a.ndim
+    pad[axis] = (0, capacity - a.shape[axis])
+    grown = mx.pad(a, pad)
+    # Release the previous allocation before growing the next buffer.
+    mx.eval(grown)
+    return grown
+
+
+def _write_ring(ring: mx.array, raw: mx.array, start: int) -> mx.array:
+    size = ring.shape[1]
+    count = min(size, raw.shape[1])
+    offset = (start + raw.shape[1] - count) % size
+    first = min(count, size - offset)
+    ring = mx.array(ring)
+    tail = raw[:, -count:]
+    ring[:, offset : offset + first] = tail[:, :first]
+    if first < count:
+        ring[:, : count - first] = tail[:, first:]
+    return ring
+
+
+class _Qwen4RotaryMLX:
+    """Precomputed partial-RoPE / interleaved MRoPE cos/sin lookup table."""
+
+    def __init__(self, cfg: Qwen4Config, theta: float):
+        self.config = cfg
+        rot_dim = int(self.config.head_dim * self.config.partial_rotary_factor)
+        axes = np.zeros(rot_dim // 2, dtype=np.intp)
+        for axis in (1, 2):
+            axes[axis : 3 * self.config.mrope_section[axis] : 3] = axis
+        self._mrope_axes = np.tile(axes, 2)
+        self.inv_freq = 1.0 / (theta ** (mx.arange(0, rot_dim, 2, dtype=mx.float32) / rot_dim))
+        self._rope_len = 0
+        self.cos_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
+        self.sin_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
+
+    def _ensure_rope(self, needed: int) -> None:
+        if needed <= self._rope_len:
+            return
+        new_len = max(needed, self._rope_len * 2, 8192)
+        pos = mx.arange(0, new_len, dtype=mx.float32)
+        freqs = pos[:, None] * self.inv_freq[None, :]
+        emb = mx.concatenate([freqs, freqs], axis=-1)
+        self.cos_table = mx.cos(emb).astype(mx.bfloat16)
+        self.sin_table = mx.sin(emb).astype(mx.bfloat16)
+        mx.eval(self.cos_table, self.sin_table)
+        self._rope_len = new_len
+
+    @staticmethod
+    def _positions_3d(position_ids_3d: Any, length: int) -> np.ndarray:
+        positions = np.asarray(position_ids_3d)
+        if (
+            positions.shape != (3, length)
+            or not np.issubdtype(positions.dtype, np.integer)
+            or positions.min() < 0
+        ):
+            raise ValueError(f"position_ids_3d must contain nonnegative integers of shape (3, {length})")
+        return positions
+
+    def angles(
+        self, start_pos: int, T: int, delta: int, position_ids_3d: Any
+    ) -> tuple[mx.array, mx.array]:
+        end_pos = start_pos + T
+        if position_ids_3d is None:
+            if start_pos + delta < 0:
+                raise ValueError("rope_delta produces a negative rotary position")
+            self._ensure_rope(end_pos + delta + self.config.indexer_compress_ratio + 16)
+            cos = mx.expand_dims(self.cos_table[start_pos + delta : end_pos + delta], axis=0)
+            sin = mx.expand_dims(self.sin_table[start_pos + delta : end_pos + delta], axis=0)
+        else:
+            positions = self._positions_3d(position_ids_3d, T)
+            self._ensure_rope(int(positions.max()) + 1)
+            # Select T/H/W independently for each rotary frequency, in both halves.
+            rows = mx.array(positions[self._mrope_axes].T, dtype=mx.int32)
+            columns = mx.arange(len(self._mrope_axes))
+            cos, sin = self.cos_table[rows, columns][None], self.sin_table[rows, columns][None]
+        return cos, sin
+
+
+class Qwen4CacheMLX:
+    """Mutable pre-allocated inference cache for Qwen4-35B-A3B on MLX."""
+
+    _kv_names = ("k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias")
+
+    def __init__(
+        self,
+        cfg: Qwen4Config,
+        max_seq: int = 2048,
+        kv_mode: str | None = None,
+    ):
+        self.cfg = cfg
+        self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
+        self.bits = {"bf16": 0, "q8_0": 8, "q4_0": 4}[self.kv_mode]
+        self.raw_ring = max(8, 2 * cfg.indexer_compress_ratio)
+        gs = cfg.indexer_compress_ratio
+        self.cap = ((max(64, int(max_seq)) + gs - 1) // gs) * gs
+        self.clear()
+
+    def clear(self) -> None:
+        self.seen_tokens = 0
+        self.rope_delta = 0
+        self.gdn_conv: dict[int, mx.array | None] = {}
+        self.gdn_rec: dict[int, mx.array | None] = {}
+        self.k_cache: dict[int, mx.array] = {}
+        self.v_cache: dict[int, mx.array] = {}
+        self.k_scale: dict[int, mx.array] = {}
+        self.v_scale: dict[int, mx.array] = {}
+        self.k_bias: dict[int, mx.array] = {}
+        self.v_bias: dict[int, mx.array] = {}
+        self.qsa_k_raw: dict[int, mx.array | None] = {}
+        self.qsa_k_cmp: dict[int, mx.array | None] = {}
+        self.ple_ctx: dict[int, np.ndarray | None] = {}
+        self.ple_conv: dict[int, mx.array | None] = {}
+
+        # Per-step state for speculative verification.
+        self.gdn_conv_hist: dict[int, list[mx.array] | mx.array] = {}
+        self.gdn_rec_hist: dict[int, list[mx.array]] = {}
+        self.gdn_rec_rollback: dict[int, tuple] = {}
+        self.ple_conv_hist: dict[int, list[mx.array]] = {}
+        self.qsa_raw_hist: dict[int, tuple[mx.array, mx.array]] = {}
+        self.ple_ctx_hist: dict[int, np.ndarray] = {}
+
+    def clear_verify_history(self) -> None:
+        self.gdn_conv_hist.clear()
+        self.gdn_rec_hist.clear()
+        self.gdn_rec_rollback.clear()
+        self.ple_conv_hist.clear()
+        self.qsa_raw_hist.clear()
+        self.ple_ctx_hist.clear()
+
+    def rollback_verify(
+        self,
+        n_keep: int,
+        start_pos: int,
+        prev_ple_ctx: dict[int, np.ndarray] | None = None,
+        kept_ids: list[int] | None = None,
+    ) -> None:
+        """Restore recurrent states and the raw indexer ring at the accepted boundary."""
+        idx = n_keep - 1
+        for li, hl in self.gdn_conv_hist.items():
+            if isinstance(hl, mx.array):
+                self.gdn_conv[li] = hl[idx : idx + 1]
+            else:
+                self.gdn_conv[li] = hl[idx]
+        for li, hl in self.gdn_rec_hist.items():
+            self.gdn_rec[li] = hl[idx]
+        for li, rb in self.gdn_rec_rollback.items():
+            if len(rb) == 9:
+                S_prev, x_gdn, ab_f, A_exp_neg, dt_bias, HK, HV, DK, DV = rb
+                _, S_kept = _q4_gdn_step_multi_ab_k(
+                    inputs=[x_gdn[:n_keep], ab_f[:n_keep], A_exp_neg, dt_bias, S_prev],
+                    template=[("T_STEPS", n_keep), ("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+                    grid=(32, DV, HV),
+                    threadgroup=(32, 1, 1),
+                    output_shapes=[(n_keep, HV * DV), (HV, DV, DK)],
+                    output_dtypes=[mx.float32, mx.float32],
+                )
+            else:
+                S_prev, x_gdn, a_f, b_f, A_exp_neg, dt_bias, HK, HV, DK, DV = rb
+                _, S_kept = _q4_gdn_step_multi_k(
+                    inputs=[x_gdn[:n_keep], a_f[:n_keep], b_f[:n_keep], A_exp_neg, dt_bias, S_prev],
+                    template=[("T_STEPS", n_keep), ("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+                    grid=(32, DV, HV),
+                    threadgroup=(32, 1, 1),
+                    output_shapes=[(n_keep, HV * DV), (HV, DV, DK)],
+                    output_dtypes=[mx.float32, mx.float32],
+                )
+            self.gdn_rec[li] = mx.expand_dims(S_kept, axis=0)
+        for li, hl in self.ple_conv_hist.items():
+            self.ple_conv[li] = hl[idx]
+        for li, (old_ring, incoming) in self.qsa_raw_hist.items():
+            self.qsa_k_raw[li] = _write_ring(old_ring, incoming[:, :n_keep], start_pos)
+        if self.ple_ctx_hist:
+            for li, hist in self.ple_ctx_hist.items():
+                self.ple_ctx[li] = hist[:, n_keep : n_keep + self.cfg.ngram_size - 1].copy()
+        elif prev_ple_ctx is not None and kept_ids is not None:
+            ctx_len = self.cfg.ngram_size - 1
+            for li, prev in prev_ple_ctx.items():
+                seq = np.concatenate([prev[0], np.asarray(kept_ids, dtype=np.int64)])
+                self.ple_ctx[li] = seq[-ctx_len:].reshape(1, ctx_len).copy()
+        self.seen_tokens = start_pos + n_keep
+        self.clear_verify_history()
+
+    def ensure_capacity(self, needed: int, batch_size: int = 1) -> None:
+        if needed <= self.cap:
+            return
+        gs = self.cfg.indexer_compress_ratio
+        new_cap = _grown_capacity(self.cap, needed, gs)
+        for name in self._kv_names:
+            buffers = getattr(self, name)
+            for li in buffers:
+                buffers[li] = _pad_capacity(buffers[li], 2, new_cap)
+        for li in self.qsa_k_cmp:
+            self.qsa_k_cmp[li] = _pad_capacity(self.qsa_k_cmp[li], 1, new_cap // gs)
+        self.cap = new_cap
+
+    def append_kv(self, li: int, start: int, k: mx.array, v: mx.array):
+        """Append a chunk and return packed K/V components, still at cache capacity."""
+        stored = []
+        for x, names in ((k, self._kv_names[:3]), (v, self._kv_names[3:])):
+            parts = mx.quantize(x, group_size=32, bits=self.bits) if self.bits else (x,)
+            group = []
+            for part, name in zip(parts, names):
+                buffers = getattr(self, name)
+                if li not in buffers:
+                    b, h, _, d = part.shape
+                    buffers[li] = mx.zeros((b, h, self.cap, d), dtype=part.dtype)
+                buffers[li][:, :, start : start + x.shape[2]] = part
+                group.append(buffers[li])
+            stored.append(group)
+        return stored
+
+    def write_raw_ring(self, li: int, ring: mx.array, raw: mx.array, start: int) -> None:
+        self.qsa_k_raw[li] = _write_ring(ring, raw, start)
+
+    def materialize(self, *outputs) -> None:
+        mx.eval(
+            *outputs,
+            self.gdn_rec,
+            self.gdn_conv,
+            self.ple_conv,
+            self.qsa_k_raw,
+            self.qsa_k_cmp,
+            *(getattr(self, name) for name in self._kv_names),
+        )
+
+    def clone_state(self) -> dict[str, Any]:
+        return {
+            "seen": self.seen_tokens,
+            "rope_delta": self.rope_delta,
+            "qsa_k_raw": {li: mx.array(r) for li, r in self.qsa_k_raw.items()},
+            "gdn_conv": dict(self.gdn_conv),
+            "gdn_rec": dict(self.gdn_rec),
+            "ple_ctx": {k: None if v is None else v.copy() for k, v in self.ple_ctx.items()},
+            "ple_conv": dict(self.ple_conv),
+        }
+
+    def restore_state(self, snap: dict[str, Any]) -> None:
+        self.seen_tokens = snap["seen"]
+        self.rope_delta = snap.get("rope_delta", 0)
+        self.qsa_k_raw = {li: mx.array(r) for li, r in snap["qsa_k_raw"].items()}
+        self.gdn_conv = dict(snap["gdn_conv"])
+        self.gdn_rec = dict(snap["gdn_rec"])
+        self.ple_ctx = {k: None if v is None else v.copy() for k, v in snap["ple_ctx"].items()}
+        self.ple_conv = dict(snap["ple_conv"])
+        self.clear_verify_history()
+
+    def snapshot_cpu(self, n_tokens: int | None = None) -> dict[str, Any]:
+        """Compact snapshot in unified memory. Recurrent state is exact at the current boundary."""
+        seen = self.seen_tokens
+        if n_tokens is not None and n_tokens != seen:
+            raise ValueError("Qwen4 snapshots must be taken at the current token boundary")
+        snap = self.clone_state()
+        snap.update(seen_tokens=seen, kv_mode=self.kv_mode)
+        for name in self._kv_names:
+            snap[name] = {li: mx.array(a[:, :, :seen]) for li, a in getattr(self, name).items()}
+        groups = seen // self.cfg.indexer_compress_ratio
+        snap["qsa_k_cmp"] = {li: mx.array(a[:, :groups]) for li, a in self.qsa_k_cmp.items()}
+        # Convolution tails may be small views of whole prefill chunks.
+        for name in ("gdn_conv", "ple_conv"):
+            snap[name] = {li: mx.array(a) for li, a in snap[name].items()}
+        mx.eval(snap)
+        return snap
+
+    def restore_from_snapshot(self, snap: dict[str, Any]) -> None:
+        if snap["kv_mode"] != self.kv_mode:
+            raise ValueError("Qwen4 snapshot KV mode differs from the active cache")
+        gs = self.cfg.indexer_compress_ratio
+        self.cap = max(self.cap, ((snap["seen_tokens"] + gs - 1) // gs) * gs)
+        for name in self._kv_names:
+            setattr(self, name, {li: _pad_capacity(a, 2, self.cap) for li, a in snap[name].items()})
+        self.qsa_k_cmp = {li: _pad_capacity(a, 1, self.cap // gs) for li, a in snap["qsa_k_cmp"].items()}
+        self.restore_state(snap)
+        self.clear_verify_history()
+
+
+class Qwen4DrafterCacheMLX:
+    """Tiny pre-allocated 2-layer causal KV cache for `Qwen4DrafterMLX` (~4 KB/token)."""
+
+    def __init__(self, n_layers: int, n_kv_heads: int, head_dim: int, max_seq: int = 2048):
+        self.n_layers = n_layers
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = head_dim
+        self.cap = max(1, int(max_seq))
+        self.clear()
+
+    def clear(self) -> None:
+        self.seen = 0
+        self.last_hidden: mx.array | None = None
+        self.k = [mx.zeros((1, self.n_kv_heads, self.cap, self.head_dim), dtype=mx.bfloat16) for _ in range(self.n_layers)]
+        self.v = [mx.zeros((1, self.n_kv_heads, self.cap, self.head_dim), dtype=mx.bfloat16) for _ in range(self.n_layers)]
+
+    def ensure_capacity(self, needed: int, batch_size: int | None = None) -> None:
+        if batch_size is not None and self.k[0].shape[0] != batch_size:
+            if self.seen:
+                raise ValueError("Qwen4 drafter cache batch size changed during inference")
+            self.cap = max(self.cap, needed)
+            shape = (batch_size, self.n_kv_heads, self.cap, self.head_dim)
+            self.k = [mx.zeros(shape, mx.bfloat16) for _ in range(self.n_layers)]
+            self.v = [mx.zeros(shape, mx.bfloat16) for _ in range(self.n_layers)]
+        if needed <= self.cap:
+            return
+        new_cap = _grown_capacity(self.cap, needed)
+        for buffers in (self.k, self.v):
+            for li in range(self.n_layers):
+                buffers[li] = _pad_capacity(buffers[li], 2, new_cap)
+        self.cap = new_cap
+
+    def snapshot_cpu(self) -> dict[str, Any]:
+        snap = {
+            "seen": self.seen,
+            "last_hidden": self.last_hidden,
+            "k": [mx.array(a[:, :, : self.seen]) for a in self.k],
+            "v": [mx.array(a[:, :, : self.seen]) for a in self.v],
+        }
+        mx.eval(snap)
+        return snap
+
+    def pending_arrays(self):
+        return self.k, self.v
+
+    def truncate(self, pos: int) -> None:
+        if not 0 <= pos <= self.seen:
+            raise ValueError(f"Cannot truncate drafter cache from {self.seen} to {pos}")
+        self.seen = pos
+
+    def restore_from_snapshot(self, snap: dict[str, Any]) -> None:
+        self.seen = snap["seen"]
+        self.cap = max(self.cap, self.seen)
+        self.k = [_pad_capacity(a, 2, self.cap) for a in snap["k"]]
+        self.v = [_pad_capacity(a, 2, self.cap) for a in snap["v"]]
+        self.last_hidden = snap["last_hidden"]
+
+
+__all__ = [
+    "Qwen4CacheMLX",
+    "Qwen4DrafterCacheMLX",
+    "_Qwen4RotaryMLX",
+    "_grown_capacity",
+    "_pad_capacity",
+    "_write_ring",
+]

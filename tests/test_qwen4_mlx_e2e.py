@@ -1,0 +1,611 @@
+"""End-to-end pure-MLX tests for the Qwen4 inference stack (zero PyTorch, zero downloaded weights).
+
+Builds a tiny synthetic `qwen4-packed-1` checkpoint (linear-attention GDN layer + full-attention QSA
+layer with PLE n-gram table) and a matching synthetic `qwen4-mtp-1` native MTP drafter in `tmp_path`,
+then verifies:
+  1. Model load, chunked vs single-chunk prefill parity, and autoregressive decode.
+  2. Native MTP drafting & speculative decoding (`stream_qwen4`) matching non-drafted greedy tokens
+     bit-for-bit, plus seeded sampled speculative decoding and SSD-embed reuse.
+  3. Pure-disk streaming `Qwen4PromptCache` save (`store_from_caches`), incremental delta save, and
+     restore (`match_into_caches`) parity with and without native MTP drafter (across `bf16` and `q8_0` KV).
+  4. `Runtime.detect_format` / `inspect_model` / `Runtime.load` integration and lazy import hygiene
+     (importing `runtime_mlx.qwen4` must not eagerly load Inkling model/generate/drafter modules).
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from runtime_cuda.qwen4.codec import FMT_TO_ID
+from runtime_mlx.qwen4 import (
+    Qwen4MLXModel,
+    Qwen4NativeMTPMLX,
+    Qwen4PromptCache,
+    load_qwen4_drafter_mlx,
+    stream_qwen4,
+)
+from runtime_mlx.runtime import Runtime, detect_format, inspect_model
+
+
+def _pack_signs_bits(signs_pm1: np.ndarray) -> np.ndarray:
+    """Pack +/-1 int8 sign array `[..., n]` into little-endian uint8 bits `[..., n // 8]`."""
+    bits = (signs_pm1 > 0).astype(np.uint8)
+    return np.packbits(bits, axis=-1, bitorder="little")
+
+
+def _make_packed_linear_tensors(
+    rng: np.random.Generator,
+    sub: str,
+    m: int,
+    n: int,
+    fmt: str,
+    tensors: dict[str, mx.array],
+    linears_meta: dict[str, Any],
+) -> None:
+    linears_meta[sub] = {"fmt": fmt, "shape": [m, n]}
+    pref = f"lin.{sub}."
+    if fmt == "fp16":
+        tensors[pref + "dense"] = mx.array(
+            rng.standard_normal((m, n)).astype(np.float32) * 0.04, dtype=mx.bfloat16,
+        )
+        return
+    if fmt == "lm8":
+        codes = rng.integers(0, 256, size=(m, n), dtype=np.uint8)
+    elif fmt == "rtr4":
+        codes = rng.integers(0, 256, size=(m, n // 2), dtype=np.uint8)
+    else:
+        raise ValueError(f"Unsupported synthetic fmt={fmt}")
+    tensors[pref + "codes"] = mx.array(codes)
+    tensors[pref + "scales"] = mx.array(rng.uniform(0.01, 0.05, size=(m,)).astype(np.float32), dtype=mx.float16)
+    tensors[pref + "s_in"] = mx.array(rng.choice([-1.0, 1.0], size=(n,)).astype(np.float32))
+
+
+def _make_layer_files(
+    rng: np.random.Generator,
+    layer_idx: int,
+    layer_type: str,
+    cfg_dict: dict[str, Any],
+    steering: dict[str, mx.array],
+    *,
+    prefix: str,
+    has_ple: bool = False,
+    native_mtp: bool = False,
+) -> tuple[dict[str, mx.array], dict[str, Any]]:
+    H = cfg_dict["hidden_size"]
+    HC = cfg_dict["hc_count"]
+    HC_W = HC * H
+    HC_LR = cfg_dict["hc_lowrank"]
+    I = cfg_dict["moe_intermediate_size"]
+    SI = cfg_dict["shared_expert_intermediate_size"]
+    E = cfg_dict["num_experts"]
+    tensors: dict[str, mx.array] = {}
+    linears_meta: dict[str, Any] = {}
+
+    # Hyper-connection weights (attn + mlp)
+    for hc_name in ("attn_hyper_connection", "mlp_hyper_connection"):
+        steering[f"{prefix}.{hc_name}.hc_norm.weight"] = mx.array(
+            rng.standard_normal((HC_W,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        )
+        steering[f"{prefix}.{hc_name}.block_inject_weight.weight"] = mx.array(
+            rng.standard_normal((HC, HC_W)).astype(np.float32) * 0.03, dtype=mx.bfloat16,
+        )
+        _make_packed_linear_tensors(rng, f"{hc_name}.input_mix_weight_down", HC_LR, HC_W, "lm8", tensors, linears_meta)
+        _make_packed_linear_tensors(rng, f"{hc_name}.input_mix_weight_up", HC_W, HC_LR, "lm8", tensors, linears_meta)
+
+    # PLE weights (layer_idx + 1 in ple_layer_ids)
+    if has_ple:
+        ple_dim = cfg_dict["ple_embed_dim"]
+        _make_packed_linear_tensors(rng, "ple.key_proj", HC_W, ple_dim, "rtr4", tensors, linears_meta)
+        _make_packed_linear_tensors(rng, "ple.value_proj", H, ple_dim, "fp16", tensors, linears_meta)
+        steering[f"{prefix}.ple.norm_key.weight"] = mx.array(
+            rng.standard_normal((HC_W,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        )
+        steering[f"{prefix}.ple.norm_query.weight"] = mx.array(
+            rng.standard_normal((HC_W,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        )
+        steering[f"{prefix}.ple.norm_conv.weight"] = mx.array(
+            rng.standard_normal((HC_W,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        )
+        steering[f"{prefix}.ple.conv1d.weight"] = mx.array(
+            rng.standard_normal((HC_W, 1, cfg_dict["ple_conv_kernel_size"])).astype(np.float32) * 0.05,
+            dtype=mx.float32,
+        )
+        n_ng = cfg_dict["ngram_size"] - 1
+        heads_per_ng = cfg_dict["heads_per_ngram"]
+        n_heads_total = n_ng * heads_per_ng
+        # 1D multipliers of length ngram_size
+        steering[f"{prefix}.ple.ple_embedding.layer_multipliers"] = mx.array(
+            np.array([31, 17, 13][: cfg_dict["ngram_size"]], dtype=np.int64),
+        )
+        steering[f"{prefix}.ple.ple_embedding.ngram_heads_vocab_sizes"] = mx.array(
+            np.full((n_heads_total,), 32, dtype=np.int64),
+        )
+        steering[f"{prefix}.ple.ple_embedding.ngram_heads_offsets"] = mx.array(
+            np.arange(n_heads_total, dtype=np.int64) * 32,
+        )
+
+    # Attention block
+    if layer_type == "linear_attention":
+        HK = cfg_dict["linear_num_key_heads"]
+        HV = cfg_dict["linear_num_value_heads"]
+        DK = cfg_dict["linear_key_head_dim"]
+        DV = cfg_dict["linear_value_head_dim"]
+        kd = HK * DK
+        vd = HV * DV
+        cd = 2 * kd + vd
+        _make_packed_linear_tensors(rng, "linear_attn.in_proj_qkv", cd, H, "lm8", tensors, linears_meta)
+        _make_packed_linear_tensors(rng, "linear_attn.in_proj_z", vd, H, "lm8", tensors, linears_meta)
+        _make_packed_linear_tensors(rng, "linear_attn.out_proj", H, vd, "lm8", tensors, linears_meta)
+        steering[f"{prefix}.linear_attn.in_proj_a.weight"] = mx.array(
+            rng.standard_normal((HV, H)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        )
+        steering[f"{prefix}.linear_attn.in_proj_b.weight"] = mx.array(
+            rng.standard_normal((HV, H)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        )
+        steering[f"{prefix}.linear_attn.conv1d.weight"] = mx.array(
+            rng.standard_normal((cd, 1, cfg_dict["linear_conv_kernel_dim"])).astype(np.float32) * 0.05,
+            dtype=mx.float32,
+        )
+        steering[f"{prefix}.linear_attn.A_log"] = mx.array(
+            rng.uniform(-2.0, 0.0, size=(HV,)).astype(np.float32), dtype=mx.float32,
+        )
+        steering[f"{prefix}.linear_attn.dt_bias"] = mx.array(
+            rng.standard_normal((HV,)).astype(np.float32) * 0.1, dtype=mx.float32,
+        )
+        steering[f"{prefix}.linear_attn.norm.weight"] = mx.array(
+            rng.standard_normal((DV,)).astype(np.float32) * 0.05 + 1.0, dtype=mx.bfloat16,
+        )
+    else:
+        nh = cfg_dict["num_attention_heads"]
+        nkv = cfg_dict["num_key_value_heads"]
+        hd = cfg_dict["head_dim"]
+        ih = cfg_dict["indexer_n_heads"]
+        idim = cfg_dict["indexer_head_dim"]
+        _make_packed_linear_tensors(rng, "self_attn.q_proj", nh * hd * 2, H, "lm8", tensors, linears_meta)
+        _make_packed_linear_tensors(rng, "self_attn.o_proj", H, nh * hd, "lm8", tensors, linears_meta)
+        if native_mtp:
+            steering[f"{prefix}.self_attn.k_proj.weight"] = mx.array(
+                rng.standard_normal((nkv * hd, H)).astype(np.float32) * 0.04, dtype=mx.bfloat16,
+            )
+            steering[f"{prefix}.self_attn.v_proj.weight"] = mx.array(
+                rng.standard_normal((nkv * hd, H)).astype(np.float32) * 0.04, dtype=mx.bfloat16,
+            )
+        else:
+            _make_packed_linear_tensors(rng, "self_attn.k_proj", nkv * hd, H, "fp16", tensors, linears_meta)
+            _make_packed_linear_tensors(rng, "self_attn.v_proj", nkv * hd, H, "fp16", tensors, linears_meta)
+        steering[f"{prefix}.self_attn.q_norm.weight"] = mx.array(
+            rng.standard_normal((hd,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        )
+        steering[f"{prefix}.self_attn.k_norm.weight"] = mx.array(
+            rng.standard_normal((hd,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        )
+        steering[f"{prefix}.self_attn.indexer.index_qk_proj.weight"] = mx.array(
+            rng.standard_normal(((ih + 1) * idim, H)).astype(np.float32) * 0.04, dtype=mx.bfloat16,
+        )
+        steering[f"{prefix}.self_attn.indexer.q_layernorm.weight"] = mx.array(
+            rng.standard_normal((idim,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        )
+        steering[f"{prefix}.self_attn.indexer.k_layernorm.weight"] = mx.array(
+            rng.standard_normal((idim,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        )
+
+    # MoE + shared expert
+    steering[f"{prefix}.mlp.gate.weight"] = mx.array(
+        rng.standard_normal((E, H)).astype(np.float32) * 0.1, dtype=mx.float32,
+    )
+    steering[f"{prefix}.mlp.shared_expert_gate.weight"] = mx.array(
+        rng.standard_normal((1, H)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+    )
+    _make_packed_linear_tensors(rng, "mlp.shared_expert.gate_proj", SI, H, "lm8", tensors, linears_meta)
+    _make_packed_linear_tensors(rng, "mlp.shared_expert.up_proj", SI, H, "lm8", tensors, linears_meta)
+    _make_packed_linear_tensors(rng, "mlp.shared_expert.down_proj", H, SI, "lm8", tensors, linears_meta)
+
+    fid_rtr4 = FMT_TO_ID["rtr4"]
+    tensors["exp.gu.s_in"] = mx.array(rng.choice([-1.0, 1.0], size=(H,)).astype(np.float32))
+    tensors["exp.gu.fmt"] = mx.array(np.full((E,), fid_rtr4, dtype=np.uint8))
+    tensors["exp.dn.fmt"] = mx.array(np.full((E,), fid_rtr4, dtype=np.uint8))
+    tensors["exp.gu.slot"] = mx.array(np.arange(E, dtype=np.int32))
+    tensors["exp.dn.slot"] = mx.array(np.arange(E, dtype=np.int32))
+
+    tensors["exp.gu.rtr4.codes"] = mx.array(rng.integers(0, 256, size=(E, 2 * I, H // 2), dtype=np.uint8))
+    tensors["exp.gu.rtr4.scales"] = mx.array(rng.uniform(0.01, 0.04, size=(E, 2 * I)).astype(np.float32), dtype=mx.float16)
+    tensors["exp.dn.rtr4.codes"] = mx.array(rng.integers(0, 256, size=(E, H, I // 2), dtype=np.uint8))
+    tensors["exp.dn.rtr4.scales"] = mx.array(rng.uniform(0.01, 0.04, size=(E, H)).astype(np.float32), dtype=mx.float16)
+    dn_s_in = rng.choice([-1, 1], size=(E, I)).astype(np.int8)
+    tensors["exp.dn.rtr4.s_in_bits"] = mx.array(_pack_signs_bits(dn_s_in))
+
+    layer_meta = {
+        "layer_idx": layer_idx,
+        "layer_type": layer_type,
+        "linears": linears_meta,
+        "experts": {
+            "hidden_size": H,
+            "intermediate_size": I,
+            "num_experts": E,
+            "gu_formats": {"rtr4": {"count": E, "out_rot": False}},
+            "dn_formats": {"rtr4": {"count": E, "out_rot": False}},
+        },
+    }
+    return tensors, layer_meta
+
+
+def _build_synthetic_qwen4_and_mtp(root: Path, seed: int = 123) -> tuple[Path, Path]:
+    """Create a tiny self-contained `qwen4-packed-1` target + `qwen4-mtp-1` native drafter."""
+    rng = np.random.default_rng(seed)
+    target_dir = root / "qwen4_tiny"
+    mtp_dir = root / "qwen4_tiny_mtp"
+    target_dir.mkdir(parents=True)
+    mtp_dir.mkdir(parents=True)
+
+    V, H, HC = 256, 256, 4
+    cfg_dict: dict[str, Any] = {
+        "model_type": "qwen4",
+        "vocab_size": V,
+        "hidden_size": H,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "hc_count": HC,
+        "hc_lowrank": 256,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "output_gate_type": "sigmoid",
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 256,
+        "shared_expert_intermediate_size": 256,
+        "norm_topk_prob": True,
+        "rms_norm_eps": 1e-6,
+        "partial_rotary_factor": 0.25,
+        "rope_theta": 10000.0,
+        "indexer_budget": 16,
+        "indexer_compress_ratio": 4,
+        "indexer_head_dim": 64,
+        "indexer_kv_heads": 1,
+        "indexer_n_heads": 4,
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 256,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 2,
+        "eos_token_id": 255,
+        "max_position_embeddings": 1024,
+    }
+    (target_dir / "config.json").write_text(json.dumps(cfg_dict))
+    (target_dir / "manifest.json").write_text(json.dumps({
+        "format": "qwen4-packed-1",
+        "num_hidden_layers": 2,
+        "vocab_size": V,
+        "hidden_size": H,
+    }))
+
+    # Shared LUTs (lm8 + rtr4)
+    luts = {
+        "lm8": mx.array(np.linspace(-1.0, 1.0, 256, dtype=np.float32)),
+        "rtr4": mx.array(rng.standard_normal((4096,)).astype(np.float32) * 0.2, dtype=mx.float32),
+    }
+    mx.save_safetensors(str(target_dir / "luts.safetensors"), luts)
+
+    # Dense BF16 embedding table (exercises StreamingEmbedding SSD pread AND optional GPU-resident lookup)
+    embed_meta = {"shape": [V, H], "buckets": [{"bucket": 0, "fmt": "fp16", "rows": V}]}
+    (target_dir / "embed_meta.json").write_text(json.dumps(embed_meta))
+    mx.save_safetensors(
+        str(target_dir / "embed_packed.safetensors"),
+        {
+            "b0.rows": mx.array(np.arange(V, dtype=np.int32)),
+            "b0.dense": mx.array(rng.standard_normal((V, H)).astype(np.float32) * 0.2, dtype=mx.bfloat16),
+        },
+    )
+
+    # 3-bucket LM head (fp16 + lm8 + rtr4) exercising DenseStage AND draft_logits prefix matmul
+    perm = rng.permutation(V).astype(np.int32)
+    b0_n, b1_n = 32, 112
+    b2_n = V - b0_n - b1_n
+    head_meta = {
+        "shape": [V, H],
+        "buckets": [
+            {"bucket": 0, "fmt": "fp16", "rows": b0_n},
+            {"bucket": 1, "fmt": "lm8", "rows": b1_n},
+            {"bucket": 2, "fmt": "rtr4", "rows": b2_n},
+        ],
+    }
+    (target_dir / "head_meta.json").write_text(json.dumps(head_meta))
+    mx.save_safetensors(
+        str(target_dir / "head_packed.safetensors"),
+        {
+            "b0.rows": mx.array(perm[:b0_n], dtype=mx.int32),
+            "b0.dense": mx.array(rng.standard_normal((b0_n, H)).astype(np.float32) * 0.1, dtype=mx.float16),
+            "b1.rows": mx.array(perm[b0_n : b0_n + b1_n], dtype=mx.int32),
+            "b1.codes": mx.array(rng.integers(0, 256, size=(b1_n, H), dtype=np.uint8)),
+            "b1.scales": mx.array(rng.uniform(0.02, 0.08, size=(b1_n,)).astype(np.float32), dtype=mx.float16),
+            "b1.s_in": mx.array(rng.choice([-1.0, 1.0], size=(H,)).astype(np.float32)),
+            "b2.rows": mx.array(perm[b0_n + b1_n :], dtype=mx.int32),
+            "b2.codes": mx.array(rng.integers(0, 256, size=(b2_n, H // 2), dtype=np.uint8)),
+            "b2.scales": mx.array(rng.uniform(0.02, 0.08, size=(b2_n,)).astype(np.float32), dtype=mx.float16),
+            "b2.s_in": mx.array(rng.choice([-1.0, 1.0], size=(H,)).astype(np.float32)),
+        },
+    )
+
+    # Sharded BF16 PLE n-gram table (4 heads * 32 rows = 128 rows; per-head dim = ple_embed_dim // 4 = 64)
+    ple_rows = 128
+    n_ple_heads = (cfg_dict["ngram_size"] - 1) * cfg_dict["heads_per_ngram"]
+    ple_dim = cfg_dict["ple_embed_dim"] // n_ple_heads
+    ple_arr = mx.array(rng.standard_normal((ple_rows, ple_dim)).astype(np.float32) * 0.1, dtype=mx.bfloat16)
+    mx.eval(ple_arr)
+    (target_dir / "ple_shard_00.bin").write_bytes(memoryview(ple_arr.view(mx.uint16)).tobytes())
+    (target_dir / "ple_ngram_meta.json").write_text(json.dumps({
+        "format": "bf16_sharded",
+        "dtype": "bfloat16",
+        "num_rows": ple_rows,
+        "dim": ple_dim,
+        "rows_per_shard": ple_rows,
+        "total_bytes": ple_rows * ple_dim * 2,
+        "shards": ["ple_shard_00.bin"],
+    }))
+
+    # Target steering + 2 decoder layers
+    steering: dict[str, mx.array] = {}
+    for li, lt_name in enumerate(cfg_dict["layer_types"]):
+        lt_tensors, lt_meta = _make_layer_files(
+            rng, li, lt_name, cfg_dict, steering,
+            prefix=f"model.language_model.layers.{li}",
+            has_ple=(li + 1) in cfg_dict["ple_layer_ids"],
+            native_mtp=False,
+        )
+        mx.save_safetensors(str(target_dir / f"layer_{li:02d}_packed.safetensors"), lt_tensors)
+        (target_dir / f"layer_{li:02d}_meta.json").write_text(json.dumps(lt_meta))
+
+    # Final hyper-connection mixer
+    HC_W = HC * H
+    HC_LR = cfg_dict["hc_lowrank"]
+    steering["model.language_model.hyper_connection_mixer.hc_norm.weight"] = mx.array(
+        rng.standard_normal((HC_W,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+    )
+    steering["model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"] = mx.array(
+        rng.standard_normal((HC_LR, HC_W)).astype(np.float32) * 0.04, dtype=mx.bfloat16,
+    )
+    steering["model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"] = mx.array(
+        rng.standard_normal((HC_W, HC_LR)).astype(np.float32) * 0.04, dtype=mx.bfloat16,
+    )
+    mx.save_safetensors(str(target_dir / "steering.safetensors"), steering)
+
+    # Native MTP drafter (`qwen4-mtp-1`)
+    mtp_steering: dict[str, mx.array] = {
+        "mtp.pre_fc_norm_embedding.weight": mx.array(
+            rng.standard_normal((H,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        ),
+        "mtp.pre_fc_norm_hidden.weight": mx.array(
+            rng.standard_normal((HC_W,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        ),
+        "mtp.fc_embedding.weight": mx.array(
+            rng.standard_normal((H, H)).astype(np.float32) * 0.04, dtype=mx.bfloat16,
+        ),
+        "mtp.fc_hidden.weight": mx.array(
+            rng.standard_normal((H, H)).astype(np.float32) * 0.04, dtype=mx.bfloat16,
+        ),
+        "mtp.hyper_connection_mixer.hc_norm.weight": mx.array(
+            rng.standard_normal((HC_W,)).astype(np.float32) * 0.05, dtype=mx.bfloat16,
+        ),
+        "mtp.hyper_connection_mixer.input_mix_weight_down.weight": mx.array(
+            rng.standard_normal((HC_LR, HC_W)).astype(np.float32) * 0.04, dtype=mx.bfloat16,
+        ),
+        "mtp.hyper_connection_mixer.input_mix_weight_up.weight": mx.array(
+            rng.standard_normal((HC_W, HC_LR)).astype(np.float32) * 0.04, dtype=mx.bfloat16,
+        ),
+    }
+    mtp_tensors, mtp_meta = _make_layer_files(
+        rng, 0, "full_attention", cfg_dict, mtp_steering,
+        prefix="mtp.layers.0", has_ple=False, native_mtp=True,
+    )
+    mx.save_safetensors(str(mtp_dir / "luts.safetensors"), luts)
+    mx.save_safetensors(str(mtp_dir / "layer_00_packed.safetensors"), mtp_tensors)
+    mx.save_safetensors(str(mtp_dir / "steering.safetensors"), mtp_steering)
+    (mtp_dir / "layer_00_meta.json").write_text(json.dumps(mtp_meta))
+    (mtp_dir / "manifest.json").write_text(json.dumps({
+        "format": "qwen4-mtp-1",
+        "files": ["luts.safetensors", "layer_00_packed.safetensors", "layer_00_meta.json", "steering.safetensors"],
+    }))
+
+    return target_dir, mtp_dir
+
+
+@pytest.fixture(scope="module")
+def synthetic_qwen4_dirs(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    return _build_synthetic_qwen4_and_mtp(tmp_path_factory.mktemp("qwen4_mlx_e2e"))
+
+
+def test_qwen4_prefill_chunk_parity_and_decode(synthetic_qwen4_dirs: tuple[Path, Path]) -> None:
+    target_dir, _ = synthetic_qwen4_dirs
+    model = Qwen4MLXModel(target_dir, kv_mode="bf16")
+    try:
+        # Prompt length 24 > indexer_budget=16 exercises BOTH dense and sparse QSA paths, plus PLE + GDN.
+        prompt = list(range(1, 25))
+        c_full = model.make_cache(max_seq=64)
+        logits_full, _ = model.prefill(prompt, c_full, chunk=24)
+
+        c_chunked = model.make_cache(max_seq=64)
+        logits_chunked, _ = model.prefill(prompt, c_chunked, chunk=7)
+
+        mx.eval(logits_full, logits_chunked)
+        diff = float(mx.max(mx.abs(logits_full - logits_chunked)).item())
+        assert logits_full.shape == (1, 1, 256)
+        assert diff < 0.15, f"Chunked vs single-chunk prefill logit drift too large: {diff}"
+        assert int(mx.argmax(logits_full[0, -1]).item()) == int(mx.argmax(logits_chunked[0, -1]).item())
+
+        # Autoregressive decode continuation from both caches stays consistent
+        tok = int(mx.argmax(logits_full[0, -1]).item())
+        l1 = model(mx.array([[tok]], dtype=mx.int32), c_full, logits_mode="last")
+        l2 = model(mx.array([[tok]], dtype=mx.int32), c_chunked, logits_mode="last")
+        mx.eval(l1, l2)
+        assert float(mx.max(mx.abs(l1 - l2)).item()) < 0.15
+    finally:
+        model.close()
+
+
+def test_qwen4_native_mtp_greedy_and_sampled_speculation(
+    synthetic_qwen4_dirs: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    # Enable draft-only frequency-bucket prefix matmul on the 3-bucket synthetic head
+    monkeypatch.setenv("LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS", "2")
+    # Force SSD-streamed embeddings so verify-embedding reuse is exercised directly
+    monkeypatch.setenv("LAMQ_QWEN4_GPU_EMBED", "0")
+
+    model = Qwen4MLXModel(target_dir, kv_mode="bf16")
+    try:
+        assert model.embed._gpu_dense is None
+        assert model.lm_head.can_draft_vocab is True
+        drafter = load_qwen4_drafter_mlx(mtp_dir, model)
+        assert isinstance(drafter, Qwen4NativeMTPMLX)
+
+        prompt = list(range(3, 27))
+        plain_tokens = [
+            tok
+            for chunk in stream_qwen4(
+                model, prompt, max_tokens=12, temp=0.0, eos_ids={255},
+            )
+            for tok in chunk
+        ]
+        assert len(plain_tokens) == 12
+
+        # Greedy speculative decoding (k=2 and k=4) must reproduce the exact same token sequence!
+        for draft_steps in (2, 4):
+            stats: dict[str, Any] = {}
+            mtp_tokens = [
+                tok
+                for chunk in stream_qwen4(
+                    model, prompt, max_tokens=12, temp=0.0, eos_ids={255},
+                    drafter=drafter, draft_steps=draft_steps, stats_out=stats,
+                )
+                for tok in chunk
+            ]
+            assert mtp_tokens == plain_tokens, (
+                f"Native MTP (k={draft_steps}) diverged from plain greedy: {mtp_tokens} != {plain_tokens}"
+            )
+            assert stats.get("decode_tokens", 0) == 11
+            assert stats.get("tokens_per_check", 0.0) >= 1.0
+
+        # Sampled speculative decoding (temp > 0, top_p < 1, top_k > 0, seeded) must be deterministic & valid
+        sampled_a = [
+            tok
+            for chunk in stream_qwen4(
+                model, prompt, max_tokens=10, temp=0.8, top_p=0.95, top_k=20, seed=42, eos_ids={255},
+                drafter=drafter, draft_steps=3,
+            )
+            for tok in chunk
+        ]
+        sampled_b = [
+            tok
+            for chunk in stream_qwen4(
+                model, prompt, max_tokens=10, temp=0.8, top_p=0.95, top_k=20, seed=42, eos_ids={255},
+                drafter=drafter, draft_steps=3,
+            )
+            for tok in chunk
+        ]
+        assert 1 <= len(sampled_a) <= 10
+        assert sampled_a == sampled_b
+        assert all(0 <= t < 256 for t in sampled_a)
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("kv_mode", ["bf16", "q8_0"])
+def test_qwen4_streaming_disk_prompt_cache_roundtrip(
+    synthetic_qwen4_dirs: tuple[Path, Path],
+    tmp_path: Path,
+    kv_mode: str,
+) -> None:
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    model = Qwen4MLXModel(target_dir, kv_mode=kv_mode)
+    try:
+        drafter = load_qwen4_drafter_mlx(mtp_dir, model)
+        cache_dir = tmp_path / f"pc_{kv_mode}"
+        pc = Qwen4PromptCache(max_entries=0, min_tokens=8, cache_dir=cache_dir, min_disk_grow=4)
+
+        prefix1 = list(range(5, 25))   # 20 tokens (> indexer_budget=16)
+        prefix2 = prefix1 + [40, 41, 42, 43, 44, 45]  # 26 tokens -> delta save on top of prefix1
+        full_prompt = prefix2 + [50, 51, 52]
+
+        # 1. Fresh reference prefill of full_prompt (target + native MTP drafter)
+        c_ref = model.make_cache(max_seq=64)
+        d_ref = drafter.make_cache(max_seq=64)
+        logits_ref, _ = model.prefill(full_prompt, c_ref, chunk=64, drafter=drafter, d_kv=d_ref)
+        ref_next = int(mx.argmax(logits_ref[0, -1]).item())
+        ref_draft_logits, _ = drafter.step(
+            model.embed.lookup_np(np.array([[ref_next]], dtype=np.int64)),
+            d_ref.last_hidden,
+            kv_cache=d_ref,
+            logits=True,
+        )
+        mx.eval(logits_ref, ref_draft_logits)
+
+        # 2. Save base entry (prefix1), then delta entry (prefix2) via pure-disk streaming
+        c_save = model.make_cache(max_seq=64)
+        d_save = drafter.make_cache(max_seq=64)
+        model.prefill(prefix1, c_save, chunk=64, drafter=drafter, d_kv=d_save)
+        pc.store_from_caches(prefix1, c_save, d_save, model_key="m", disk_key="dk")
+
+        model.prefill(prefix2[len(prefix1) :], c_save, chunk=64, drafter=drafter, d_kv=d_save)
+        pc.store_from_caches(prefix2, c_save, d_save, model_key="m", disk_key="dk")
+
+        # Confirm delta chain on disk has depth 1 (parent -> child)
+        metas = list(pc._disk_index.values())
+        assert len(metas) == 2
+        assert any(m["parent_id"] is not None for m in metas)
+
+        # 3. Reload a fresh cache manager pointing at the same disk directory and stream-restore into fresh caches
+        pc_reload = Qwen4PromptCache(max_entries=0, min_tokens=8, cache_dir=cache_dir, min_disk_grow=4)
+        c_hit = model.make_cache(max_seq=64)
+        d_hit = drafter.make_cache(max_seq=64)
+        matched = pc_reload.match_into_caches(full_prompt, c_hit, d_hit, model_key="m", disk_key="dk")
+        assert matched == len(prefix2)
+        assert c_hit.seen_tokens == len(prefix2)
+        assert d_hit.seen == len(prefix2) - 1
+
+        logits_hit, _ = model.prefill(full_prompt[matched:], c_hit, chunk=64, drafter=drafter, d_kv=d_hit)
+        hit_next = int(mx.argmax(logits_hit[0, -1]).item())
+        hit_draft_logits, _ = drafter.step(
+            model.embed.lookup_np(np.array([[hit_next]], dtype=np.int64)),
+            d_hit.last_hidden,
+            kv_cache=d_hit,
+            logits=True,
+        )
+        mx.eval(logits_hit, hit_draft_logits)
+
+        assert hit_next == ref_next
+        assert float(mx.max(mx.abs(logits_hit - logits_ref)).item()) < 0.05
+        assert float(mx.max(mx.abs(hit_draft_logits - ref_draft_logits)).item()) < 0.05
+    finally:
+        model.close()
+
+
+def test_runtime_detection_and_lazy_inkling_import(synthetic_qwen4_dirs: tuple[Path, Path]) -> None:
+    target_dir, _ = synthetic_qwen4_dirs
+    assert detect_format(target_dir) == "qwen4-packed-1"
+    info = inspect_model(target_dir)
+    assert info["format"] == "qwen4-packed-1"
+
+    # Verify clean decoupling in a fresh subprocess: importing runtime_mlx.qwen4, runtime_mlx.common,
+    # and runtime_mlx.prompt_cache_disk must load ZERO runtime_mlx.inkling.* modules.
+    code = (
+        "import sys, runtime_mlx.common, runtime_mlx.qwen4, runtime_mlx.prompt_cache_disk; "
+        "bad = [m for m in sys.modules if m == 'runtime_mlx.inkling' or m.startswith('runtime_mlx.inkling.')]; "
+        "assert not bad, f'Unexpected Inkling imports: {bad}'; "
+        "print('OK')"
+    )
+    out = subprocess.check_output([sys.executable, "-c", code], text=True)
+    assert out.strip() == "OK"
+    assert hasattr(Runtime, "load")

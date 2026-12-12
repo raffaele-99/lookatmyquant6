@@ -22,12 +22,16 @@ from runtime_mlx.common.metal_ops import (
     gdn_pre_dyn_kernel,
     gdn_pre_kernel,
     gdn_pre_multi_kernel,
+    gdn_step_ab_kernel,
+    gdn_step_dyn_ab_kernel,
     gdn_step_dyn_kernel,
     gdn_step_kernel,
+    gdn_step_multi_ab_kernel,
     gdn_step_multi_kernel,
     get_gdn_post_kernel,
     is_high_ram_mac,
     make_sparse_gather_sdpa_kernel,
+    qsa_score_kernel,
     rht2048_kernel,
     rht2048_multi_kernel,
     swiglu_rht512_kernel,
@@ -63,12 +67,16 @@ from runtime_mlx.common.speculative import (
     verify_sampled,
     verify_sampled_sparse,
 )
-from runtime_mlx.inkling.fast_kernels import _u32
+from runtime_mlx.common.dense_stage import DenseStage, _u32, build_fast_luts
+from runtime_mlx.qwen4.cache import Qwen4CacheMLX, Qwen4DrafterCacheMLX
 from runtime_mlx.qwen4.kernels import (
     _q4_hc_combine_norm_k,
     _qsa_attention,
 )
+from runtime_mlx.qwen4.layers import PackedQwen4LMHeadMLX, _dense_stage_item
 from runtime_mlx.qwen4.model import qwen4_rms_norm_gated_mx, qwen4_rms_norm_mx
+from runtime_mlx.qwen4.prompt_cache import Qwen4PromptCache
+from runtime_cuda.qwen4.codec import Qwen4Config
 
 
 def test_apple_silicon_memory_helpers() -> None:
@@ -158,29 +166,29 @@ def test_rht2048_multi_and_swiglu_rht512() -> None:
     d_multi = float(np.max(np.abs(np.asarray(y_m.astype(mx.float32)) - ref_m.astype(np.float32))))
     assert d_multi <= 2e-3, f"RHT-2048 multi mismatch: {d_multi}"
 
-    # 3. Fused SwiGLU + RHT-512
-    n_slots = 32
-    gu = mx.array(rng.standard_normal((n_slots, 1024)).astype(np.float32))
+    # 3. Fused 1-barrier SwiGLU + RHT-512 across multiple batch/slot sizes
     s_dn = mx.array(rng.choice([-1.0, 1.0], size=(256, 512)).astype(np.float32))
-    eids = mx.array(rng.integers(0, 256, size=(n_slots,), dtype=np.uint32))
-    y_sw = swiglu_rht512_kernel(
-        inputs=[gu, s_dn, eids],
-        grid=(n_slots * 256, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(n_slots, 512)],
-        output_dtypes=[mx.float16],
-    )[0]
-    gu_bf = gu.astype(mx.bfloat16)
-    gate = gu_bf[:, :512].astype(mx.float32)
-    up = gu_bf[:, 512:].astype(mx.float32)
-    act = (nn.silu(gate) * up).astype(mx.bfloat16).astype(mx.float32)
-    ref_sw = mx.array(
-        fwht_pow2_np(np.asarray(act, dtype=np.float32) * np.asarray(s_dn[eids], dtype=np.float32)),
-        dtype=mx.float16,
-    )
-    mx.eval(y_sw, ref_sw)
-    d512 = float(mx.max(mx.abs(y_sw.astype(mx.float32) - ref_sw.astype(mx.float32))).item())
-    assert d512 <= 5e-3, f"SwiGLU+RHT-512 mismatch: {d512}"
+    for n_slots in (1, 8, 32, 64):
+        gu = mx.array(rng.standard_normal((n_slots, 1024)).astype(np.float32))
+        eids = mx.array(rng.integers(0, 256, size=(n_slots,), dtype=np.uint32))
+        y_sw = swiglu_rht512_kernel(
+            inputs=[gu, s_dn, eids],
+            grid=(n_slots * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n_slots, 512)],
+            output_dtypes=[mx.float16],
+        )[0]
+        gu_bf = gu.astype(mx.bfloat16)
+        gate = gu_bf[:, :512].astype(mx.float32)
+        up = gu_bf[:, 512:].astype(mx.float32)
+        act = (nn.silu(gate) * up).astype(mx.bfloat16).astype(mx.float32)
+        ref_sw = mx.array(
+            fwht_pow2_np(np.asarray(act, dtype=np.float32) * np.asarray(s_dn[eids], dtype=np.float32)),
+            dtype=mx.float16,
+        )
+        mx.eval(y_sw, ref_sw)
+        d512 = float(mx.max(mx.abs(y_sw.astype(mx.float32) - ref_sw.astype(mx.float32))).item())
+        assert d512 <= 5e-3, f"SwiGLU+RHT-512 mismatch (n_slots={n_slots}): {d512}"
 
 
 def test_gdn_multi_dyn_rollback_and_post() -> None:
@@ -302,28 +310,129 @@ def test_gdn_multi_dyn_rollback_and_post() -> None:
         assert float(mx.max(mx.abs(y_dyn - y_ref)).item()) < 1e-5
         assert float(mx.max(mx.abs(S_dyn - S_ref)).item()) < 1e-5
 
-    # 3. Fused GDN post-norm + gate (sigmoid & silu)
+    # 3. BF16-native gdn_pre* + interleaved fused-AB gdn_step*_ab kernels (T=1, multi + rollback, dyn)
+    qkv1 = mx.array(rng.standard_normal((1, 1, CD)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    c_st0 = mx.array(rng.standard_normal((3, CD)).astype(np.float32) * 0.2)
+    conv_w = mx.array(rng.standard_normal((4, CD)).astype(np.float32) * 0.2)
+    ab1 = mx.array(rng.standard_normal((1, 2 * HV)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    A_exp_neg = mx.array(-np.exp(rng.uniform(-2.0, 0.5, size=(HV,))).astype(np.float32))
+    dt_bias = mx.array(rng.standard_normal((HV,)).astype(np.float32) * 0.2)
+    S0 = mx.array(rng.standard_normal((HV, DV, DK)).astype(np.float32) * 0.1)
+    x1_bf, cs1_bf = gdn_pre_kernel(
+        inputs=[qkv1[0, 0], c_st0, conv_w],
+        template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", qkv1.dtype)],
+        grid=(CD, 1, 1),
+        threadgroup=(DK, 1, 1),
+        output_shapes=[(CD,), (3, CD)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    y1_ab, S1_ab = gdn_step_ab_kernel(
+        inputs=[x1_bf, ab1[0], A_exp_neg, dt_bias, S0],
+        template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+        grid=(32, DV, HV),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(HV * DV,), (HV, DV, DK)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    x1_ref, cs1_ref, _, y1_ref, S1_ref, _ = _run_ref_loop(
+        qkv1, c_st0, conv_w, ab1[:, :HV].astype(mx.float32), ab1[:, HV:].astype(mx.float32), A_exp_neg, dt_bias, S0,
+    )
+    mx.eval(x1_bf, cs1_bf, y1_ab, S1_ab, x1_ref, cs1_ref, y1_ref, S1_ref)
+    assert float(mx.max(mx.abs(x1_bf - x1_ref[0])).item()) < 1e-5
+    # Explicitly verify V-head channels (c >= 2*HK*DK) match with the uniform head guard
+    v_off = 2 * HK * DK
+    assert float(mx.max(mx.abs(x1_bf[v_off:] - x1_ref[0, v_off:])).item()) < 1e-5
+    assert float(mx.max(mx.abs(cs1_bf - cs1_ref)).item()) < 1e-6
+    assert float(mx.max(mx.abs(y1_ab - y1_ref[0])).item()) < 1e-5
+    assert float(mx.max(mx.abs(S1_ab - S1_ref)).item()) < 1e-5
+
+    T_ab = 4
+    qkv_ab = mx.array(rng.standard_normal((1, T_ab, CD)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    ab_m = mx.array(rng.standard_normal((T_ab, 2 * HV)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    xm_bf, csm_bf, csm_hist = gdn_pre_multi_kernel(
+        inputs=[qkv_ab[0], c_st0, conv_w],
+        template=[("T_STEPS", T_ab), ("CD", CD), ("HK", HK), ("DK", DK), ("ACT", qkv_ab.dtype)],
+        grid=(CD, 1, 1),
+        threadgroup=(DK, 1, 1),
+        output_shapes=[(T_ab, CD), (3, CD), (T_ab, 3, CD)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    ym_ab, Sm_ab = gdn_step_multi_ab_kernel(
+        inputs=[xm_bf, ab_m, A_exp_neg, dt_bias, S0],
+        template=[("T_STEPS", T_ab), ("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+        grid=(32, DV, HV),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(T_ab, HV * DV), (HV, DV, DK)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    yd_ab, Sd_ab = gdn_step_dyn_ab_kernel(
+        inputs=[xm_bf, ab_m, A_exp_neg, dt_bias, S0, _u32(T_ab)],
+        template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+        grid=(32, DV, HV),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(T_ab, HV * DV), (HV, DV, DK)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    xm_ref, csm_ref, csm_href, ym_ref, Sm_ref, Sm_hists_ref = _run_ref_loop(
+        qkv_ab, c_st0, conv_w, ab_m[:, :HV].astype(mx.float32), ab_m[:, HV:].astype(mx.float32), A_exp_neg, dt_bias, S0,
+    )
+    mx.eval(xm_bf, csm_bf, csm_hist, ym_ab, Sm_ab, yd_ab, Sd_ab, xm_ref, csm_ref, csm_href, ym_ref, Sm_ref)
+    assert float(mx.max(mx.abs(xm_bf - xm_ref)).item()) < 1e-5
+    assert float(mx.max(mx.abs(csm_hist - csm_href)).item()) < 1e-6
+    assert float(mx.max(mx.abs(ym_ab - ym_ref)).item()) < 1e-5
+    assert float(mx.max(mx.abs(Sm_ab - Sm_ref)).item()) < 1e-5
+    assert float(mx.max(mx.abs(yd_ab - ym_ref)).item()) < 1e-5
+    assert float(mx.max(mx.abs(Sd_ab - Sm_ref)).item()) < 1e-5
+    # Verify rollback with fused-AB multi kernel
+    _, S_rb_ab = gdn_step_multi_ab_kernel(
+        inputs=[xm_bf[:2], ab_m[:2], A_exp_neg, dt_bias, S0],
+        template=[("T_STEPS", 2), ("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+        grid=(32, DV, HV),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(2, HV * DV), (HV, DV, DK)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    mx.eval(S_rb_ab)
+    assert float(mx.max(mx.abs(S_rb_ab - Sm_hists_ref[1])).item()) < 1e-5
+
+    # 4. Fused GDN post-norm + gate (sigmoid & silu, BF16-native in/out + integer eps=0)
     T_post = 5
     y_in = mx.array(rng.standard_normal((T_post, HV, DV)).astype(np.float32) * 0.5)
     z_in = mx.array(rng.standard_normal((T_post, HV, DV)).astype(np.float32) * 0.5, dtype=mx.bfloat16)
     nw = mx.array(rng.standard_normal((DV,)).astype(np.float32) * 0.3 + 1.0, dtype=mx.bfloat16)
+    nw_f32 = nw.astype(mx.float32)
     for gate_sigmoid, act_name in ((True, "sigmoid"), (False, "silu")):
         post_k = get_gdn_post_kernel(1e-6, gate_sigmoid)
-        (out_f,) = post_k(
-            inputs=[y_in.reshape(-1), z_in.astype(mx.float32).reshape(-1), nw.astype(mx.float32)],
+        # BF16 z_in directly and BF16 output directly
+        (out_bf,) = post_k(
+            inputs=[y_in.reshape(-1), z_in.reshape(-1), nw_f32],
             template=[("DV", DV), ("ACT", mx.bfloat16)],
             grid=(T_post * HV * DV, 1, 1),
             threadgroup=(DV, 1, 1),
             output_shapes=[(T_post * HV * DV,)],
-            output_dtypes=[mx.float32],
+            output_dtypes=[mx.bfloat16],
         )
-        out_fast = out_f.astype(mx.bfloat16).reshape(T_post, HV, DV)
+        out_fast = out_bf.reshape(T_post, HV, DV)
         out_ref = qwen4_rms_norm_gated_mx(
             y_in.astype(mx.bfloat16), z_in, nw, eps=1e-6, activation=act_name,
         )
         mx.eval(out_fast, out_ref)
+        assert out_fast.dtype == mx.bfloat16
         diff = float(mx.max(mx.abs(out_fast.astype(mx.float32) - out_ref.astype(mx.float32))).item())
-        assert diff <= 0.032, f"GDN post mismatch ({act_name}): {diff}"
+        assert diff <= 0.032, f"GDN post BF16 mismatch ({act_name}): {diff}"
+
+    # Integer eps=0 must emit valid float literal (0.0f) in MSL rather than invalid 0f
+    post_zero = get_gdn_post_kernel(0, True)
+    (out_zero,) = post_zero(
+        inputs=[y_in.reshape(-1), z_in.reshape(-1), nw_f32],
+        template=[("DV", DV), ("ACT", mx.bfloat16)],
+        grid=(T_post * HV * DV, 1, 1),
+        threadgroup=(DV, 1, 1),
+        output_shapes=[(T_post * HV * DV,)],
+        output_dtypes=[mx.bfloat16],
+    )
+    mx.eval(out_zero)
+    assert not bool(mx.any(mx.isnan(out_zero.astype(mx.float32))).item())
 
 
 def test_sparse_gather_sdpa_and_qsa_attention() -> None:
@@ -372,6 +481,77 @@ def test_sparse_gather_sdpa_and_qsa_attention() -> None:
             assert out_fast.dtype == mx.bfloat16
             assert diff <= 2e-2, f"QSA SDPA mismatch bits={bits} length={length}: {diff}"
 
+    # Dense fallback branch (end <= budget)
+    q_short = mx.array(rng.standard_normal((1, 16, 4, 256)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    iq_short = mx.array(rng.standard_normal((1, 4, idx_heads, idx_dim)).astype(np.float32) * 0.5)
+    out_dense_fast = _qsa_attention(
+        q_short, iq_short, groups, [k_raw], [v_raw], start=16, gs=gs, budget=budget, bits=0,
+    )
+    out_dense_ref = _qsa_attention(
+        q_short.astype(mx.float32), iq_short, groups, [k_raw], [v_raw], start=16, gs=gs, budget=budget, bits=0,
+    )
+    mx.eval(out_dense_fast, out_dense_ref)
+    assert float(mx.max(mx.abs(out_dense_fast.astype(mx.float32) - out_dense_ref)).item()) <= 2e-2
+
+    # n_groups > 2048 branch (argpartition selection path)
+    gs_lg, cap_lg, start_lg, budget_lg = 4, 8240, 8200, 64
+    k_lg = mx.array(rng.standard_normal((1, 2, cap_lg, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    v_lg = mx.array(rng.standard_normal((1, 2, cap_lg, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    groups_lg = mx.array(rng.standard_normal((1, cap_lg // gs_lg, idx_dim)).astype(np.float32) * 0.5, dtype=mx.bfloat16)
+    k_lg_q = list(mx.quantize(k_lg, group_size=32, bits=8))
+    v_lg_q = list(mx.quantize(v_lg, group_size=32, bits=8))
+    q_lg = mx.array(rng.standard_normal((1, 16, 1, 256)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    iq_lg = mx.array(rng.standard_normal((1, 1, idx_heads, idx_dim)).astype(np.float32) * 0.5, dtype=mx.bfloat16)
+    out_lg_fast = _qsa_attention(
+        q_lg, iq_lg, groups_lg, k_lg_q, v_lg_q, start=start_lg, gs=gs_lg, budget=budget_lg, bits=8,
+    )
+    out_lg_ref = _qsa_attention(
+        q_lg.astype(mx.float32), iq_lg, groups_lg, k_lg_q, v_lg_q, start=start_lg, gs=gs_lg, budget=budget_lg, bits=8,
+    )
+    mx.eval(out_lg_fast, out_lg_ref)
+    assert float(mx.max(mx.abs(out_lg_fast.astype(mx.float32) - out_lg_ref)).item()) <= 2e-2
+
+
+def test_qsa_score_kernel_parity() -> None:
+    rng = np.random.default_rng(15)
+    H = 4
+    gs = 4
+    for dtype in (mx.bfloat16, mx.float32):
+        for D in (32, 128):
+            for n_groups in (1, 31, 32, 33, 65, 2050):
+                n = 4 if n_groups <= 65 else 1
+                start = max(0, (n_groups - 2) * gs)
+                iq = mx.array(rng.standard_normal((n, H, D)).astype(np.float32) * 0.5, dtype=dtype)
+                groups = mx.array(rng.standard_normal((n_groups, D)).astype(np.float32) * 0.5, dtype=dtype)
+                n_blocks = (n_groups + 31) // 32
+                complete = (mx.arange(start, start + n, dtype=mx.int32) // gs).astype(
+                    mx.uint32 if dtype == mx.float32 else mx.int32
+                )
+                (scores,) = qsa_score_kernel(
+                    inputs=[iq, groups, complete, _u32(n_groups)],
+                    template=[("H", H), ("D", D)],
+                    grid=(n_blocks * 256, n, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(n, n_groups)],
+                    output_dtypes=[mx.float32],
+                )
+                # Compare against exact NumPy FP32 dot product (avoiding M6 NAX reduced-mantissa GEMM rounding)
+                iq_np = np.asarray(iq.astype(mx.float32), dtype=np.float32)
+                g_np = np.asarray(groups.astype(mx.float32), dtype=np.float32)
+                comp_np = np.asarray(complete, dtype=np.int64)
+                r_np = np.maximum(np.matmul(iq_np, g_np.T), 0.0).sum(axis=-2)
+                g_idx = np.arange(n_groups)[None, :]
+                r_np = np.where(g_idx < comp_np[:, None], r_np, -np.inf).astype(np.float32)
+                mx.eval(scores)
+                s_np = np.asarray(scores, dtype=np.float32)
+                assert np.array_equal(np.isneginf(s_np), np.isneginf(r_np)), (
+                    f"Causal mask mismatch dtype={dtype} D={D} n_groups={n_groups}"
+                )
+                finite = np.isfinite(r_np)
+                if np.any(finite):
+                    diff = float(np.max(np.abs(s_np[finite] - r_np[finite])))
+                    assert diff < 1e-5, f"qsa_score_kernel diff={diff} dtype={dtype} D={D} n_groups={n_groups}"
+
 
 def test_safetensors_streaming_io_and_cache_hygiene(tmp_path: Path) -> None:
     rng = np.random.default_rng(6)
@@ -385,6 +565,8 @@ def test_safetensors_streaming_io_and_cache_hygiene(tmp_path: Path) -> None:
         "t_i32": mx.array(rng.integers(-5_000, 5_000, size=(3, 2), dtype=np.int32)),
         "t_u8": mx.array(rng.integers(0, 255, size=(7,), dtype=np.uint8)),
         "t_i64": mx.array(rng.integers(-10**9, 10**9, size=(2, 2), dtype=np.int64)),
+        "t_empty_f32": mx.zeros((0, 4), dtype=mx.float32),
+        "t_empty_bf16": mx.zeros((1, 0, 8), dtype=mx.bfloat16),
     }
     assert {arr.dtype for arr in tensors.values()} == set(ST_DTYPE_MAP.keys())
     for dt in ST_DTYPE_MAP:
@@ -399,16 +581,35 @@ def test_safetensors_streaming_io_and_cache_hygiene(tmp_path: Path) -> None:
     loaded_all = mx.load(str(st_path))
     assert set(loaded_all.keys()) == set(tensors.keys())
 
+    # Verify read tensors survive closing the mmap-backed handle BEFORE mx.eval
     fh, hdr, dbase = open_safetensors_header(st_path)
+    deferred: dict[str, mx.array] = {}
     try:
-        for name, orig in tensors.items():
-            got = read_safetensors_tensor(fh, hdr, dbase, name)
-            mx.eval(orig, got, loaded_all[name])
-            assert got.dtype == orig.dtype and got.shape == orig.shape
-            assert mx.array_equal(got, orig).item()
-            assert mx.array_equal(loaded_all[name], orig).item()
+        for name in tensors:
+            deferred[name] = read_safetensors_tensor(fh, hdr, dbase, name)
     finally:
         fh.close()
+    for name, orig in tensors.items():
+        got = deferred[name]
+        mx.eval(orig, got, loaded_all[name])
+        assert got.dtype == orig.dtype and got.shape == orig.shape
+        assert mx.array_equal(got, orig).item()
+        assert mx.array_equal(loaded_all[name], orig).item()
+
+    # Producer shape / dtype validation must fail cleanly and leave no .tmp files
+    bad_dir = tmp_path / "bad_stream"
+    bad_dir.mkdir()
+    with pytest.raises(ValueError, match="Streaming producer mismatch"):
+        atomic_save_mlx_streaming(
+            bad_dir / "bad_shape.safetensors",
+            [("x", (2, 3), mx.float32, lambda: mx.zeros((3, 2), dtype=mx.float32))],
+        )
+    with pytest.raises(ValueError, match="Streaming producer mismatch"):
+        atomic_save_mlx_streaming(
+            bad_dir / "bad_dtype.safetensors",
+            [("x", (2, 3), mx.float32, lambda: mx.zeros((2, 3), dtype=mx.float16))],
+        )
+    assert list(bad_dir.iterdir()) == []
 
     # 2. Disk cache hygiene: sweep, resolve_delta_chain, best_disk_prefix, prune, LRU
     cache_dir = tmp_path / "disk_cache"
@@ -435,16 +636,22 @@ def test_safetensors_streaming_io_and_cache_hygiene(tmp_path: Path) -> None:
     _write_entry("qwen4_other", tokens=[9, 8, 7], parent_id=None, disk_key="k1", used_at=5.0, size=100)
     _write_entry("qwen4_oldver", tokens=[1, 2], parent_id=None, disk_key="k1", used_at=1.0, size=50, version=1)
 
-    # Plant stale temp, orphan meta, and orphan safetensors
+    # Plant stale temp, orphan meta, orphan safetensors, and corrupt meta + companion safetensors
     (cache_dir / ".qwen4_stale.tmp.safetensors").write_bytes(b"junk")
     (cache_dir / "qwen4_orphan_meta.meta.json").write_text(json.dumps({"version": 2, "id": "qwen4_orphan_meta"}))
     (cache_dir / "qwen4_orphan_st.safetensors").write_bytes(b"junk")
+    (cache_dir / "qwen4_corrupt.meta.json").write_text("{not valid json")
+    (cache_dir / "qwen4_corrupt.safetensors").write_bytes(b"junk")
 
     idx = sweep_disk_cache_index(cache_dir, prefix="qwen4_", format_version=2)
     assert set(idx.keys()) == {"qwen4_base", "qwen4_d1", "qwen4_d2", "qwen4_other"}
     assert not (cache_dir / ".qwen4_stale.tmp.safetensors").exists()
     assert not (cache_dir / "qwen4_orphan_meta.meta.json").exists()
     assert not (cache_dir / "qwen4_orphan_st.safetensors").exists()
+    assert not (cache_dir / "qwen4_oldver.meta.json").exists()
+    assert not (cache_dir / "qwen4_oldver.safetensors").exists()
+    assert not (cache_dir / "qwen4_corrupt.meta.json").exists()
+    assert not (cache_dir / "qwen4_corrupt.safetensors").exists()
 
     chain = resolve_delta_chain(idx, cache_dir, "qwen4_d2")
     assert chain is not None
@@ -558,7 +765,70 @@ def test_repack_linear_fused_and_nvfp4r() -> None:
     assert float(mx.max(mx.abs(fy1.astype(mx.float32) - y1_ref.astype(mx.float32))).item()) < 0.08
     assert float(mx.max(mx.abs(fy2.astype(mx.float32) - y2_ref.astype(mx.float32))).item()) < 0.08
 
-    # 4. repack_nvfp4r_to_mlx_q4 parity against explicit nvfp4r decode
+    # 4. Non-_stage decode_packed_linear_bf16 paths: lm8, lm6, rtr4 (on-demand DenseStage), fp16, s_out
+    m_d, n_d = 64, 256
+    s_in_d = mx.array(rng.choice([-1.0, 1.0], size=(n_d,)).astype(np.float32))
+    s_out_d = mx.array(rng.choice([-1.0, 1.0], size=(m_d,)).astype(np.float32))
+    rscale_d = mx.array(rng.uniform(0.5, 1.5, size=(m_d,)).astype(np.float32))
+    # 4a. fp16 with s_in + s_out + row_scale
+    w_fp16 = mx.array(rng.standard_normal((m_d, n_d)).astype(np.float32) * 0.2, dtype=mx.float16)
+    lin_fp16 = SimpleNamespace(
+        fmt="fp16", m=m_d, n=n_d, _stage=None, codes=w_fp16,
+        s_in=s_in_d, s_out=s_out_d, row_scale=rscale_d,
+    )
+    dec_fp16 = decode_packed_linear_bf16(lin_fp16)
+    ref_fp16 = rot_apply_vec(
+        rot_apply_vec(w_fp16.astype(mx.float32).T, s_out_d, transpose=True).T,
+        s_in_d, transpose=True,
+    ) * rscale_d[:, None]
+    mx.eval(dec_fp16, ref_fp16)
+    assert float(mx.max(mx.abs(dec_fp16.astype(mx.float32) - ref_fp16)).item()) < 0.05
+
+    # 4b. lm8 & lm6 direct L.lm_dequant path (no _stage)
+    for bits_lm, fmt_lm in ((8, "lm8"), (6, "lm6")):
+        n_levels = 1 << bits_lm
+        lut_lm = mx.array(np.linspace(-1.0, 1.0, n_levels, dtype=np.float32))
+        idx_lm = rng.integers(0, n_levels, size=(m_d, n_d), dtype=np.uint32)
+        if bits_lm == 8:
+            codes_lm = mx.array(idx_lm.astype(np.uint8))
+        else:
+            # Pack 4 6-bit codes into 3 bytes
+            flat = idx_lm.reshape(m_d, -1, 4)
+            v24 = flat[..., 0] | (flat[..., 1] << 6) | (flat[..., 2] << 12) | (flat[..., 3] << 18)
+            packed = np.stack([v24 & 0xFF, (v24 >> 8) & 0xFF, (v24 >> 16) & 0xFF], axis=-1).astype(np.uint8)
+            codes_lm = mx.array(packed.reshape(m_d, -1))
+        scales_lm = mx.array(rng.uniform(0.1, 0.5, size=(m_d,)).astype(np.float32), dtype=mx.float16)
+        lin_lm = SimpleNamespace(
+            fmt=fmt_lm, m=m_d, n=n_d, _stage=None, codes=codes_lm, scales=scales_lm,
+            lut=lut_lm, s_in=s_in_d, s_out=s_out_d, row_scale=rscale_d,
+        )
+        dec_lm = decode_packed_linear_bf16(lin_lm)
+        w_lm_raw = lut_lm[mx.array(idx_lm)] * scales_lm.astype(mx.float32)[:, None]
+        ref_lm = rot_apply_vec(
+            rot_apply_vec(w_lm_raw.T, s_out_d, transpose=True).T,
+            s_in_d, transpose=True,
+        ) * rscale_d[:, None]
+        mx.eval(dec_lm, ref_lm)
+        assert float(mx.max(mx.abs(dec_lm.astype(mx.float32) - ref_lm)).item()) < 0.03
+
+    # 4c. rtr4 on-demand temporary DenseStage path (_stage=None, _stage_item + _fast_luts)
+    rtr4_lut = mx.array(rng.standard_normal((4096,)).astype(np.float32) * 0.25, dtype=mx.float16)
+    fast_luts_rtr = build_fast_luts({"rtr4": rtr4_lut})
+    rtr4_codes = mx.array(rng.integers(0, 256, size=(m_d, n_d // 2), dtype=np.uint8))
+    rtr4_scales = mx.array(rng.uniform(0.1, 0.4, size=(m_d,)).astype(np.float32), dtype=mx.float16)
+    rtr4_item = _dense_stage_item("rtr4", m_d, {"codes": rtr4_codes, "scales": rtr4_scales}, {"rtr4": rtr4_lut})
+    lin_rtr = SimpleNamespace(
+        fmt="rtr4", m=m_d, n=n_d, _stage=None, _stage_item=rtr4_item, _fast_luts=fast_luts_rtr,
+        codes=rtr4_codes, scales=rtr4_scales, lut=None, luts={"rtr4": rtr4_lut},
+        s_in=s_in_d, s_out=None, row_scale=rscale_d,
+    )
+    dec_rtr = decode_packed_linear_bf16(lin_rtr)
+    ref_rtr_raw = DenseStage([rtr4_item], n_d, fast_luts_rtr).dequant_f16().astype(mx.float32)
+    ref_rtr = (rot_apply_vec(ref_rtr_raw, s_in_d, transpose=True) * rscale_d[:, None]).astype(mx.bfloat16)
+    mx.eval(dec_rtr, ref_rtr)
+    assert mx.array_equal(dec_rtr, ref_rtr).item()
+
+    # 5. repack_nvfp4r_to_mlx_q4 parity against explicit nvfp4r decode
     m_nv, n_nv = 256, 256
     codes = mx.array(rng.integers(0, 256, size=(m_nv, n_nv // 2), dtype=np.uint8))
     # Avoid NaN E4M3 code 0x7f / 0xff by picking finite positive scale indices
@@ -621,6 +891,39 @@ def test_speculative_sampling_and_sparse_verification() -> None:
     )
     assert nm0 == 0 and len(acc0) == 1
 
+    # Edge cases: top_k >= V and top_k == 0 must match sampling_probs without crashing
+    V_edge = 32
+    logits_edge = mx.array(rng.standard_normal((3, V_edge)).astype(np.float32) * 2.0)
+    for top_k in (0, V_edge, V_edge + 17):
+        dense_e = sampling_probs(logits_edge, 0.9, 0.85, top_k)
+        ti_e, tp_e = sparse_topk_probs(logits_edge, 0.9, 0.85, top_k)
+        assert ti_e.shape == (3, V_edge)
+        recon_e = mx.put_along_axis(mx.zeros_like(logits_edge), ti_e, tp_e, axis=-1)
+        mx.eval(dense_e, recon_e)
+        assert float(mx.max(mx.abs(dense_e - recon_e)).item()) < 1e-6
+
+    # Disjoint supports between q and p in verify_sampled_sparse:
+    # must always reject at position 0 (p(draft) == 0) and resample strictly inside p's support [8..11].
+    q_disj = mx.full((2, V_edge), -30.0, dtype=mx.float32)
+    p_disj = mx.full((3, V_edge), -30.0, dtype=mx.float32)
+    q_disj[:, :4] = mx.array([[3.0, 2.0, 1.0, 0.5], [2.5, 1.5, 0.5, 0.2]])
+    p_disj[:, 8:12] = mx.array([[3.0, 2.0, 1.0, 0.5], [2.0, 1.0, 0.5, 0.1], [1.5, 1.0, 0.5, 0.2]])
+    qi_d, qp_d = sparse_topk_probs(q_disj, 1.0, 1.0, 4)
+    pi_d, pp_d = sparse_topk_probs(p_disj, 1.0, 1.0, 4)
+    q_disj_dense = sampling_probs(q_disj, 1.0, 1.0, 4)
+    p_disj_dense = sampling_probs(p_disj, 1.0, 1.0, 4)
+    props_disj = mx.array([0, 1], dtype=mx.int32)
+    drawn_tokens = set()
+    for seed in range(25):
+        k_key = mx.random.key(100 + seed)
+        acc_dd, nm_dd = verify_sampled(props_disj, q_disj_dense, p_disj_dense, key=k_key)
+        acc_ds, nm_ds = verify_sampled_sparse(props_disj, qi_d, qp_d, pi_d, pp_d, key=k_key)
+        assert nm_ds == 0 and nm_dd == 0
+        assert len(acc_ds) == 1 and 8 <= acc_ds[0] < 12
+        assert len(acc_dd) == 1 and 8 <= acc_dd[0] < 12
+        drawn_tokens.add(acc_ds[0])
+    assert drawn_tokens.issubset({8, 9, 10, 11}) and 8 in drawn_tokens
+
     # sample_next_mx greedy, sparse top-k, and full-vocab paths
     row_logits = mx.array(rng.standard_normal((V_sm,)).astype(np.float32) * 2.0)
     expected_argmax = int(mx.argmax(row_logits).item())
@@ -628,3 +931,109 @@ def test_speculative_sampling_and_sparse_verification() -> None:
     t_sparse = sample_next_mx(row_logits, temp=0.8, top_p=0.95, top_k=20, key=mx.random.key(1))
     t_dense = sample_next_mx(row_logits, temp=0.8, top_p=0.95, top_k=0, key=mx.random.key(1))
     assert 0 <= t_sparse < V_sm and 0 <= t_dense < V_sm
+
+
+def test_lm_head_repack_draft_cfg_and_drafter_cache_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(19)
+    # 1. PackedQwen4LMHeadMLX with LAMQ_QWEN4_REPACK_HEAD=8 must initialise _draft_cfg cleanly
+    V, D = 128, 256
+    head_dir = tmp_path / "head_pack"
+    head_dir.mkdir()
+    lut_lm8 = mx.array(np.linspace(-1.0, 1.0, 256, dtype=np.float32))
+    luts = {"lm8": lut_lm8}
+    fast_luts = build_fast_luts({})
+    perm = rng.permutation(V).astype(np.int32)
+    b0_rows = perm[:16]
+    b1_rows = perm[16:]
+    head_meta = {
+        "shape": [V, D],
+        "buckets": [
+            {"bucket": 0, "fmt": "fp16", "rows": 16},
+            {"bucket": 1, "fmt": "lm8", "rows": V - 16},
+        ],
+    }
+    (head_dir / "head_meta.json").write_text(json.dumps(head_meta))
+    mx.save_safetensors(
+        str(head_dir / "head_packed.safetensors"),
+        {
+            "b0.rows": mx.array(b0_rows, dtype=mx.int32),
+            "b0.dense": mx.array(rng.standard_normal((16, D)).astype(np.float32) * 0.2, dtype=mx.float16),
+            "b1.rows": mx.array(b1_rows, dtype=mx.int32),
+            "b1.codes": mx.array(rng.integers(0, 256, size=(V - 16, D), dtype=np.uint8)),
+            "b1.scales": mx.array(rng.uniform(0.1, 0.3, size=(V - 16,)).astype(np.float32), dtype=mx.float16),
+            "b1.s_in": mx.array(rng.choice([-1.0, 1.0], size=(D,)).astype(np.float32)),
+        },
+    )
+    monkeypatch.setenv("LAMQ_QWEN4_REPACK_HEAD", "0")
+    head_orig = PackedQwen4LMHeadMLX(head_dir, luts, fast_luts)
+    monkeypatch.setenv("LAMQ_QWEN4_REPACK_HEAD", "8")
+    head_repack = PackedQwen4LMHeadMLX(head_dir, luts, fast_luts)
+    assert head_repack._draft_cfg is None
+    assert head_repack.can_draft_vocab is False
+    x_h = mx.array(rng.standard_normal((1, 2, D)).astype(np.float32) * 0.5, dtype=mx.bfloat16)
+    y_orig = head_orig(x_h)
+    y_rep = head_repack(x_h)
+    mx.eval(y_orig, y_rep)
+    assert y_rep.shape == (1, 2, V)
+    rel = float(mx.sqrt(mx.mean((y_orig - y_rep) ** 2)).item() / mx.sqrt(mx.mean(y_orig**2)).item())
+    assert rel < 0.02, f"Repacked lm_head relative RMSE too high: {rel}"
+
+    # 2. Qwen4DrafterCacheMLX.clear() + Eagle-3 d_seen==0 disk round-trip + corrupt restore fallback
+    cfg = Qwen4Config(
+        num_hidden_layers=2,
+        layer_types=("linear_attention", "full_attention"),
+        hidden_size=256,
+        hc_count=4,
+        head_dim=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        indexer_n_heads=2,
+        indexer_head_dim=32,
+        indexer_compress_ratio=4,
+        indexer_budget=64,
+        vocab_size=256,
+        ple_layer_ids=(),
+    )
+    cache = Qwen4CacheMLX(cfg, max_seq=32, kv_mode="bf16")
+    cache.seen_tokens = 4
+    k_t = mx.array(rng.standard_normal((1, 2, 4, 64)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    v_t = mx.array(rng.standard_normal((1, 2, 4, 64)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    cache.append_kv(1, 0, k_t, v_t)
+    cache.qsa_k_cmp[1] = mx.zeros((1, cache.cap // 4, 32), dtype=mx.bfloat16)
+    cache.qsa_k_raw[1] = mx.zeros((1, cache.raw_ring, 32), dtype=mx.bfloat16)
+    cache.gdn_conv[0] = mx.zeros((1, 3, 256), dtype=mx.float32)
+    cache.gdn_rec[0] = mx.zeros((1, 4, 32, 32), dtype=mx.float32)
+    cache.materialize()
+
+    d_kv = Qwen4DrafterCacheMLX(n_layers=2, n_kv_heads=2, head_dim=32, max_seq=32)
+    d_kv.seen = 3
+    d_kv.last_hidden = mx.ones((1, 1, 256), dtype=mx.bfloat16)
+    d_kv.clear()
+    assert d_kv.seen == 0 and d_kv.last_hidden is None
+    assert len(d_kv.k) == 2 and d_kv.k[0].shape == (1, 2, 32, 32)
+
+    # Save with Eagle-3 d_seen == 0 and restore into fresh caches
+    pc_dir = tmp_path / "pc_eagle0"
+    pc = Qwen4PromptCache(max_entries=0, min_tokens=2, cache_dir=pc_dir)
+    pc.store_from_caches([10, 11, 12, 13], cache, d_kv, model_key="m", disk_key="dk")
+    cache2 = Qwen4CacheMLX(cfg, max_seq=32, kv_mode="bf16")
+    d_kv2 = Qwen4DrafterCacheMLX(n_layers=2, n_kv_heads=2, head_dim=32, max_seq=32)
+    matched = pc.match_into_caches([10, 11, 12, 13, 14], cache2, d_kv2, model_key="m", disk_key="dk")
+    assert matched == 4
+    assert cache2.seen_tokens == 4
+    assert d_kv2.seen == 0 and len(d_kv2.k) == 2 and d_kv2.k[0].shape == (1, 2, 32, 32)
+
+    # Corrupt safetensors on disk -> streaming restore must fall back cleanly & call d_kv.clear()
+    for st_file in pc_dir.glob("*.safetensors"):
+        st_file.write_bytes(b"corrupted")
+    d_kv2.seen = 5
+    d_kv2.last_hidden = mx.ones((1, 1, 256), dtype=mx.bfloat16)
+    matched_bad = pc.match_into_caches([10, 11, 12, 13, 14], cache2, d_kv2, model_key="m", disk_key="dk")
+    assert matched_bad == 0
+    assert cache2.seen_tokens == 0
+    assert d_kv2.seen == 0 and d_kv2.last_hidden is None

@@ -10,6 +10,7 @@ pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Me
 
 from runtime_cuda.format_metadata import CUSTOM_RTR_FORMATS, _CANONICAL_PERIODIC_SLABS, rtr_wpr
 from runtime_cuda.qwen4.codec import decode_trellis_np
+from runtime_mlx.common import dense_stage as ds, moe_stage as ms
 from runtime_mlx.inkling import fast_kernels as fk
 
 
@@ -58,8 +59,8 @@ def _run(side, inputs, **kwargs):
 
 def _legacy_side(args):
     # The original generators received just the layer's formats in sorted ID order.
-    with patch.object(fk, "_moe_kernel_fids", lambda present, cols: tuple(sorted(present))):
-        side = fk.UnifiedMoESide(*args)
+    with patch.object(ms, "_moe_kernel_fids", lambda present, cols: tuple(sorted(present))):
+        side = ms.UnifiedMoESide(*args)
     assert side.fids == tuple(sorted(set(args[1].tolist())))
     return side
 
@@ -73,8 +74,8 @@ def test_40_periodic_layers_share_metal_kernels_and_match_legacy(monkeypatch):
     cases = [_side_args(tuple(rng.permutation(layout)), i) for i, layout in enumerate(layouts)]
     assert len({tuple(sorted(set(args[1].tolist()))) for args in cases}) == 40
 
-    compute = fk._make_unified_moe_kernel
-    planner = fk._make_moe_plan_only_kernel
+    compute = ms._make_unified_moe_kernel
+    planner = ms._make_moe_plan_only_kernel
     compute.cache_clear()
     planner.cache_clear()
     objects = {"t1": [], "grouped": [], "planner": []}
@@ -92,10 +93,10 @@ def test_40_periodic_layers_share_metal_kernels_and_match_legacy(monkeypatch):
     inputs = [_inputs(8, 128, 8), _inputs(32, 128, 1), _inputs(96, 128, 1)]
     canonical = []
     with monkeypatch.context() as trace:
-        trace.setattr(fk, "_make_unified_moe_kernel", trace_compute)
-        trace.setattr(fk, "_make_moe_plan_only_kernel", trace_planner)
+        trace.setattr(ms, "_make_unified_moe_kernel", trace_compute)
+        trace.setattr(ms, "_make_moe_plan_only_kernel", trace_planner)
         for args in cases:
-            side = fk.UnifiedMoESide(*args)
+            side = ms.UnifiedMoESide(*args)
             canonical.append([_run(side, batch) for batch in inputs])
 
     for mode, kernels in objects.items():
@@ -136,12 +137,13 @@ def test_special_layouts_and_large_grouped_plan(formats, cols, expanded):
 
 @pytest.mark.parametrize("mpp", [False, True], ids=["simdgroup", "metal-performance-primitives"])
 def test_sorted_large_prefill_uses_matching_table_offsets(mpp, monkeypatch):
-    if mpp and not fk._has_mpp():
+    if mpp and not ds._has_mpp():
         pytest.skip("requires Metal Performance Primitives")
-    monkeypatch.setattr(fk, "_has_mpp", lambda: mpp)
+    monkeypatch.setattr(ds, "_has_mpp", lambda: mpp)
+    monkeypatch.setattr(ms, "_has_mpp", lambda: mpp)
     args = _side_args(("rtr3p5", "rtr5", "rtr4", "nvfp4"), 271)
     inputs = _inputs(264, 128, 8)
-    side, legacy = fk.UnifiedMoESide(*args), _legacy_side(args)
+    side, legacy = ms.UnifiedMoESide(*args), _legacy_side(args)
     np.testing.assert_array_equal(_run(side, inputs, sorted_out=True),
                                   _run(legacy, inputs, sorted_out=True))
 
