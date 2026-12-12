@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import weakref
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -33,7 +33,7 @@ from ..common.speculative import (
     verify_sampled as _verify_sampled,
 )
 from ..common.dense_stage import build_fast_luts
-from ..common.metal_ops import apple_silicon_memory_bytes
+from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from ..vision_common import IMAGE_TOKEN_ID
 from .cache import (
     Qwen4CacheMLX,
@@ -67,6 +67,23 @@ from .prompt_cache import Qwen4PromptCache
 
 if TYPE_CHECKING:
     from .mtp import Qwen4NativeMTPCacheMLX, Qwen4NativeMTPMLX
+
+
+@contextmanager
+def _prefill_buffers(length: int):
+    """Bound free MLX buffers on smaller Macs and restore the caller's allocator policy."""
+    if length < 256 or not 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES:
+        yield
+        return
+    limit = 512 << 20
+    previous = mx.set_cache_limit(limit)
+    if previous < limit:
+        mx.set_cache_limit(previous)
+    try:
+        yield
+    finally:
+        if previous > limit:
+            mx.set_cache_limit(previous)
 
 
 def _prefill_ranges(length: int, step: int, block: int, dense_left: int):
@@ -370,48 +387,49 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             step = self.prefill_chunk_size(cache, d_kv, ids.shape[1], ids.shape[0])
             block = min(step, _projection_rows(apple_silicon_memory_bytes()))
         cache.prefill_chunk = step
-        # Grow a resumed cache once for the whole suffix, before processing its first chunk.
-        end = cache.seen_tokens + ids.shape[1]
-        cache.ensure_capacity(end, batch_size=ids.shape[0])
-        if d_kv is not None:
-            d_kv.ensure_capacity(end - 1, batch_size=ids.shape[0])
-        wide = drafter is not None and drafter.needs_wide_hidden
-        logits = h_cur = None
-        dense_left = self.config.indexer_budget - cache.seen_tokens
-        for i, stop in _prefill_ranges(ids.shape[1], step, block, dense_left):
-            part = ids[:, i:stop]
-            embeddings = None
-            if image_embeds is not None:
-                embeddings = self._embed_image_rows(part, images, rows[:, i:stop])
-            elif inputs_embeds is not None:
-                embeddings = inputs_embeds[:, i:stop]
-            elif drafter is not None:
-                embeddings = self.embed.lookup_np(part)
-            positions = None if position_ids_3d is None else position_ids_3d[:, i:stop]
-            last = stop == ids.shape[1]
-            need_hidden = drafter is not None or (last and output_head)
-            result = self(
-                mx.array(part, dtype=mx.int32),
-                cache,
-                return_hidden=need_hidden,
-                ids_np=part,
-                logits_mode="last" if last and output_head else "none",
-                final_norm_rows=block,
-                inputs_embeds=embeddings,
-                position_ids_3d=positions,
-                rope_delta=rope_delta,
-                return_wide_hidden=wide,
-            )
-            if need_hidden:
-                logits, h = result
-                h_cur = mx.array(h[:, -1:])
-                if d_kv is not None:
-                    if wide:
-                        d_kv.rope_delta = cache.rope_delta
-                    _prefill_drafter(drafter, d_kv, embeddings, h, block, positions)
-                    d_kv.last_hidden = h_cur
-            pending = d_kv.pending_arrays() if d_kv is not None else ()
-            cache.materialize(logits, h_cur, *pending)
+        with _prefill_buffers(ids.shape[1]):
+            # Grow a resumed cache once for the whole suffix, before processing its first chunk.
+            end = cache.seen_tokens + ids.shape[1]
+            cache.ensure_capacity(end, batch_size=ids.shape[0])
+            if d_kv is not None:
+                d_kv.ensure_capacity(end - 1, batch_size=ids.shape[0])
+            wide = drafter is not None and drafter.needs_wide_hidden
+            logits = h_cur = None
+            dense_left = self.config.indexer_budget - cache.seen_tokens
+            for i, stop in _prefill_ranges(ids.shape[1], step, block, dense_left):
+                part = ids[:, i:stop]
+                embeddings = None
+                if image_embeds is not None:
+                    embeddings = self._embed_image_rows(part, images, rows[:, i:stop])
+                elif inputs_embeds is not None:
+                    embeddings = inputs_embeds[:, i:stop]
+                elif drafter is not None:
+                    embeddings = self.embed.lookup_np(part)
+                positions = None if position_ids_3d is None else position_ids_3d[:, i:stop]
+                last = stop == ids.shape[1]
+                need_hidden = drafter is not None or (last and output_head)
+                result = self(
+                    mx.array(part, dtype=mx.int32),
+                    cache,
+                    return_hidden=need_hidden,
+                    ids_np=part,
+                    logits_mode="last" if last and output_head else "none",
+                    final_norm_rows=block,
+                    inputs_embeds=embeddings,
+                    position_ids_3d=positions,
+                    rope_delta=rope_delta,
+                    return_wide_hidden=wide,
+                )
+                if need_hidden:
+                    logits, h = result
+                    h_cur = mx.array(h[:, -1:])
+                    if d_kv is not None:
+                        if wide:
+                            d_kv.rope_delta = cache.rope_delta
+                        _prefill_drafter(drafter, d_kv, embeddings, h, block, positions)
+                        d_kv.last_hidden = h_cur
+                pending = d_kv.pending_arrays() if d_kv is not None else ()
+                cache.materialize(logits, h_cur, *pending)
         return logits, h_cur
 
 

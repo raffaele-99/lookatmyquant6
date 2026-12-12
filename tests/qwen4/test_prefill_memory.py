@@ -79,3 +79,28 @@ def test_mpp_chunk_reserves_future_cache(monkeypatch):
     assert linear.default_qwen4_prefill_chunk() == 256
     info["memory_size"] = 32 << 30
     assert linear.default_qwen4_prefill_chunk() == 512
+
+
+@pytest.mark.parametrize(("memory", "length", "previous", "expected"), [
+    (24, 256, 2048, 512),
+    (24, 1024, 128, 128),
+    (24, 255, 2048, 2048),
+    (32, 1024, 2048, 2048),
+])
+def test_prefill_buffer_limit_restored_on_error(monkeypatch, memory, length, previous, expected):
+    from runtime_mlx.qwen4 import model
+
+    limit = previous << 20
+
+    def set_limit(value):
+        nonlocal limit
+        old, limit = limit, value
+        return old
+
+    monkeypatch.setattr(model, "apple_silicon_memory_bytes", lambda: memory << 30)
+    monkeypatch.setattr(mx, "set_cache_limit", set_limit)
+    with pytest.raises(RuntimeError, match="cancel"):
+        with model._prefill_buffers(length):
+            assert limit == expected << 20
+            raise RuntimeError("cancel")
+    assert limit == previous << 20

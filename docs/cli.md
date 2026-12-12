@@ -42,6 +42,9 @@ The automatic scheduler processes the final partial block separately.
 Different chunk sizes can change floating-point rounding.
 Set a fixed size for repeatable comparisons.
 
+Below 28 GiB, prefill limits unused MLX buffers to 512 MiB for inputs of at least 256 tokens.
+The runtime respects lower allocator limits and restores the previous limit after prefill.
+
 ## CLI Examples
 
 ```sh
