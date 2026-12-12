@@ -170,7 +170,9 @@ class Engine:
             if embed_obj is not None
             else ""
         )
-        chunk_eff = args.prefill_chunk if args.prefill_chunk and args.prefill_chunk > 0 else default_qwen4_prefill_chunk()
+        chunk_eff = args.prefill_chunk if args.prefill_chunk and args.prefill_chunk > 0 else default_qwen4_prefill_chunk(
+            split=getattr(self.m, "is_split", False)
+        )
         self.effective_prefill_chunk = int(chunk_eff)
         disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
         server_log(
@@ -493,6 +495,8 @@ class Engine:
         finally:
             gen.close()
             elapsed = time.perf_counter() - t0
+            if "prefill_chunk" in stats:
+                self.effective_prefill_chunk = int(stats["prefill_chunk"])
             reused = int(stats.get("prompt_cached_tokens", 0) or 0)
             prompt_s = float(stats.get("prompt_s", 0.0) or 0.0)
             gen_tps = n_gen / max(elapsed - prompt_s, 1e-9)

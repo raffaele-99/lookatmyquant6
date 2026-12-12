@@ -47,6 +47,12 @@ class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
         if self.cap != old_cap and self.raw_history is not None:
             self.raw_history = _pad_capacity(self.raw_history, 1, self.cap)
 
+    def pending_kv_bytes(self, needed, batch_size=1):
+        size = super().pending_kv_bytes(needed, batch_size)
+        raw_width = self.cfg.indexer_head_dim + 2 * int(self.cfg.head_dim * self.cfg.partial_rotary_factor)
+        existing = 0 if self.raw_history is None else self.cap
+        return size + batch_size * (self._capacity_for(needed) - existing) * raw_width * 2
+
     def truncate(self, pos: int):
         if not isinstance(pos, int) or not 0 <= pos <= self.seen:
             raise ValueError(f"Cannot truncate native MTP cache from {self.seen} to {pos}")

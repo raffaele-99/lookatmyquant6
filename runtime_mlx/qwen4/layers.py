@@ -805,6 +805,7 @@ class Qwen4DecoderLayerMLX:
         custom_rope: bool = False,
         h_norm_in: mx.array | None = None,
         next_norm_w: mx.array | None = None,
+        norm_tail: int = 0,
         is_gpu: bool | None = None,
     ):
         """Run one decoder layer on wide hyper-connection state `[B, T, HC*H]` with optional fused next-layer norm."""
@@ -846,14 +847,25 @@ class Qwen4DecoderLayerMLX:
         m_out = self.mlp(h_in, is_gpu=is_gpu)
         if next_norm_w is not None:
             if can_fuse_cn and next_norm_w.dtype == mx.bfloat16:
+                # MTP reads every residual, but only the final prompt block used the
+                # fused FP32 multiply-add. Keep BF16 rounding on earlier blocks.
+                prefix = None
+                if 0 < norm_tail < hyper_in.shape[1]:
+                    prefix = _hc_combine_c(hyper_in[:, :-norm_tail], m_out[:, :-norm_tail], inj[:, :-norm_tail])
+                    hyper_in = hyper_in[:, -norm_tail:]
+                    m_out = m_out[:, -norm_tail:]
+                    inj = inj[:, -norm_tail:]
                 bt = hyper_in.shape[0] * hyper_in.shape[1]
-                return _q4_hc_combine_norm_k(
+                h, hn = _q4_hc_combine_norm_k(
                     inputs=[hyper_in, m_out, inj, next_norm_w],
                     grid=(bt * 4 * 256, 1, 1),
                     threadgroup=(256, 1, 1),
                     output_shapes=[hyper_in.shape, hyper_in.shape],
                     output_dtypes=[mx.bfloat16, mx.bfloat16],
                 )
+                if prefix is not None:
+                    h = mx.concatenate([prefix, h], axis=1)
+                return h, hn
             return _hc_combine_c(hyper_in, m_out, inj), None
         return _hc_combine_c(hyper_in, m_out, inj)
 

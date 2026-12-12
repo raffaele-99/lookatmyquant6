@@ -117,6 +117,7 @@ class Qwen4CacheMLX:
 
     def clear(self) -> None:
         self.seen_tokens = 0
+        self.prefill_chunk: int | None = None
         self.rope_delta = 0
         self.gdn_conv: dict[int, mx.array | None] = {}
         self.gdn_rec: dict[int, mx.array | None] = {}
@@ -200,11 +201,16 @@ class Qwen4CacheMLX:
         self.seen_tokens = start_pos + n_keep
         self.clear_verify_history()
 
+    def _capacity_for(self, needed: int) -> int:
+        if needed <= self.cap:
+            return self.cap
+        return _grown_capacity(self.cap, needed, self.cfg.indexer_compress_ratio)
+
     def ensure_capacity(self, needed: int, batch_size: int = 1) -> None:
         if needed <= self.cap:
             return
         gs = self.cfg.indexer_compress_ratio
-        new_cap = _grown_capacity(self.cap, needed, gs)
+        new_cap = self._capacity_for(needed)
         for name in self._kv_names:
             buffers = getattr(self, name)
             for li in buffers:
@@ -212,6 +218,19 @@ class Qwen4CacheMLX:
         for li in self.qsa_k_cmp:
             self.qsa_k_cmp[li] = _pad_capacity(self.qsa_k_cmp[li], 1, new_cap // gs)
         self.cap = new_cap
+
+    def pending_kv_bytes(self, needed: int, batch_size: int = 1) -> int:
+        """Estimate additional KV and pooled indexer storage before the first chunk."""
+        cfg = self.cfg
+        gs = cfg.indexer_compress_ratio
+        capacity = self._capacity_for(needed)
+        width = cfg.num_key_value_heads * cfg.head_dim
+        # Quantised rows store a 16-bit scale and bias per group of 32.
+        row = width * self.bits // 8 + width // 32 * 4 if self.bits else width * 2
+        layers = cfg.layer_types.count("full_attention")
+        kv_rows = capacity * layers - self.cap * len(self.k_cache)
+        groups = (capacity * layers - self.cap * len(self.qsa_k_cmp)) // gs
+        return batch_size * (kv_rows * 2 * row + groups * cfg.indexer_head_dim * 2)
 
     def append_kv(self, li: int, start: int, k: mx.array, v: mx.array):
         """Append a chunk and return packed K/V components, still at cache capacity."""
@@ -308,6 +327,11 @@ class Qwen4DrafterCacheMLX:
         self.last_hidden: mx.array | None = None
         self.k = [mx.zeros((1, self.n_kv_heads, self.cap, self.head_dim), dtype=mx.bfloat16) for _ in range(self.n_layers)]
         self.v = [mx.zeros((1, self.n_kv_heads, self.cap, self.head_dim), dtype=mx.bfloat16) for _ in range(self.n_layers)]
+
+    def pending_kv_bytes(self, needed: int, batch_size: int = 1) -> int:
+        capacity = self.cap if needed <= self.cap else _grown_capacity(self.cap, needed)
+        rows = max(0, batch_size * capacity - self.k[0].shape[0] * self.cap)
+        return rows * self.n_layers * self.n_kv_heads * self.head_dim * 4
 
     def ensure_capacity(self, needed: int, batch_size: int | None = None) -> None:
         if batch_size is not None and self.k[0].shape[0] != batch_size:

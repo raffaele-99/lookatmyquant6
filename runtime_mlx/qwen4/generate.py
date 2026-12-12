@@ -179,7 +179,7 @@ def stream_qwen4(
     prompt_s = time.perf_counter() - t0
     if stats_out is not None:
         # A streaming caller can close the generator as soon as it sees EOS.
-        stats_out.update(prompt_s=prompt_s, prompt_cached_tokens=reused)
+        stats_out.update(prompt_s=prompt_s, prompt_cached_tokens=reused, prefill_chunk=cache.prefill_chunk)
     next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
 
     generated = 1

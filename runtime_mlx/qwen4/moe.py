@@ -21,6 +21,7 @@ from .codec import (
 
 from ..common.dense_stage import (
     FMT_ID as FK_FMT_ID,
+    _has_mpp,
     _is_m4,
     _lut_inputs,
     _u32,
@@ -470,8 +471,12 @@ class PackedQwen4MoEMLX:
         part, top_w = _moe_route_c(x, self.router_w, k, kth, self.cfg.norm_topk_prob)
 
         if self._fast_moe:
-            # Whole-RAM UnifiedMoESide supports >256 slots via M5/M6 Neural Accelerator MPP prefill (up to 4096 slots).
-            chunk_n = max(1, 4096 // k) if is_gpu else max(1, _MAX_ROUTED_SLOTS // k)
+            # The sorted MPP planner uses 32-bit slot indices. Limit the intermediate
+            # activations to one 1024-token Qwen4 chunk even for larger user overrides.
+            slots = 4096 if is_gpu else _MAX_ROUTED_SLOTS
+            if is_gpu and N * k > slots and _has_mpp():
+                slots = 8192
+            chunk_n = max(1, slots // k)
             if N <= chunk_n:
                 return self._fast_experts(x, part, top_w, sh, is_gpu=is_gpu).reshape(B, T, H)
             chunks = [

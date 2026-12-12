@@ -148,6 +148,22 @@ def test_sorted_large_prefill_uses_matching_table_offsets(mpp, monkeypatch):
                                   _run(legacy, inputs, sorted_out=True))
 
 
+@pytest.mark.parametrize("x_div", [1, 8])
+def test_wide_mpp_prefill_matches_smaller_tiles(x_div):
+    if not ds._has_mpp():
+        pytest.skip("requires Metal Performance Primitives")
+    side = ms.UnifiedMoESide(*_side_args(_CANONICAL_PERIODIC_SLABS, 42))
+    x, eids, _, raw = _inputs(8192, side.n_cols, x_div)
+    # Exercise repeated hot experts, partial tiles and the highest slot index.
+    eids[:256] = mx.arange(256, dtype=mx.uint32)
+    full = _run(side, (x, eids, x_div, raw))
+    parts = []
+    for offset in range(0, 8192, 2048):
+        rows = slice(offset // x_div, (offset + 2048) // x_div)
+        parts.append(_run(side, (x[rows], eids[offset : offset + 2048], x_div, raw[rows])))
+    np.testing.assert_array_equal(full, np.concatenate(parts))
+
+
 @pytest.mark.parametrize("tokens", [4, 16])
 def test_fused_router_plan_matches_internal_plan(tokens):
     side = fk.UnifiedMoESide(*_side_args((*_CANONICAL_PERIODIC_SLABS, "rtr5", "nvfp4"), 17))

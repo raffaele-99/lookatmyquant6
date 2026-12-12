@@ -33,6 +33,7 @@ from ..common.speculative import (
     verify_sampled as _verify_sampled,
 )
 from ..common.dense_stage import build_fast_luts
+from ..common.metal_ops import apple_silicon_memory_bytes
 from ..vision_common import IMAGE_TOKEN_ID
 from .cache import (
     Qwen4CacheMLX,
@@ -57,6 +58,7 @@ from .linear import (
 from .moe import PackedQwen4MoEMLX
 from .ops import (
     _apply_partial_rope_mx,
+    _projection_rows,
     _steering_linear,
     qwen4_rms_norm_gated_mx,
     qwen4_rms_norm_mx,
@@ -65,6 +67,38 @@ from .prompt_cache import Qwen4PromptCache
 
 if TYPE_CHECKING:
     from .mtp import Qwen4NativeMTPCacheMLX, Qwen4NativeMTPMLX
+
+
+def _prefill_ranges(length: int, step: int, block: int, dense_left: int):
+    """Group complete blocks without crossing the dense-to-sparse attention transition."""
+    full = length - length % block
+    dense = min(full, max(0, dense_left // block * block))
+    for start, stop in ((0, dense), (dense, full)):
+        for i in range(start, stop, step):
+            yield i, min(i + step, stop)
+    if full < length:
+        yield full, length
+
+
+def _prefill_drafter(drafter, d_kv, embeddings, h, block, positions):
+    """Keep the shifted first projection at the original block length minus one."""
+    for lo in range(0, h.shape[1], block):
+        hi = min(lo + block, h.shape[1])
+        offset = lo + int(lo == 0 and d_kv.last_hidden is None)
+        if offset == hi:
+            continue
+        if offset:
+            previous = h[:, offset - 1 : hi - 1]
+        else:
+            previous = mx.concatenate([d_kv.last_hidden, h[:, : hi - 1]], axis=1)
+        tok_emb = embeddings[:, offset:hi]
+        if drafter.needs_wide_hidden:
+            drafter.step(
+                tok_emb, previous, kv_cache=d_kv, logits=False,
+                position_ids_3d=None if positions is None else positions[:, offset:hi],
+            )
+        else:
+            drafter.step(tok_emb, previous, kv_cache=d_kv)
 
 
 class Qwen4MLXModel(_Qwen4RotaryMLX):
@@ -201,6 +235,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         record_hist: bool = False,
         return_wide_hidden: bool = False,
         logits_mode: str = "all",
+        final_norm_rows: int = 0,
         inputs_embeds: mx.array | None = None,
         image_embeds: mx.array | None = None,
         image_token_id: int = IMAGE_TOKEN_ID,
@@ -236,6 +271,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         h_norm_carry: mx.array | None = None
         n_layers = len(self.layers)
         need_final_norm = (logits_mode != "none") or (return_hidden and not return_wide_hidden)
+        pipeline = is_gpu and not self.is_split and n_layers > 4
         for li, layer in enumerate(self.layers):
             if li + 1 < n_layers:
                 nxt = self.layers[li + 1]
@@ -247,6 +283,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     h, ids_np, cos, sin, self.cos_table, self.sin_table, cache,
                     start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope,
                     h_norm_in=h_norm_carry, next_norm_w=nxt_w, is_gpu=is_gpu,
+                    norm_tail=final_norm_rows if li + 1 == n_layers and return_wide_hidden and logits_mode == "last" else 0,
                 )
             else:
                 h = layer.forward_pass1(
@@ -255,6 +292,10 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     h_norm_in=h_norm_carry, is_gpu=is_gpu,
                 )
                 h_norm_carry = None
+            # Start the GPU before the n-gram reads, then submit each group of
+            # four layers while the host builds the next part of the graph.
+            if pipeline and li + 1 < n_layers and (li == 0 or (li + 1) % 4 == 0):
+                mx.async_eval(h, h_norm_carry)
         if cache is not None:
             cache.seen_tokens += T
             cache.rope_delta = delta
@@ -275,6 +316,19 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         h_final = self.final_mixer(h, h_norm=h_norm_carry)
         logits = None if logits_mode == "none" else self.lm_head(h_final[:, -1:] if logits_mode == "last" else h_final)
         return (logits, h_final) if return_hidden else logits
+
+    def prefill_chunk_size(
+        self,
+        cache: Qwen4CacheMLX,
+        d_kv: Qwen4DrafterCacheMLX | Qwen4NativeMTPCacheMLX | None,
+        length: int,
+        batch_size: int = 1,
+    ) -> int:
+        end = cache.seen_tokens + length
+        reserve = cache.pending_kv_bytes(end, batch_size)
+        if d_kv is not None:
+            reserve += d_kv.pending_kv_bytes(end - 1, batch_size)
+        return default_qwen4_prefill_chunk(pending_bytes=reserve, split=self.is_split)
 
     def prefill(
         self,
@@ -310,20 +364,31 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             images, rows = self._image_rows(ids, image_embeds, image_token_id)
         if position_ids_3d is not None:
             position_ids_3d = self._positions_3d(position_ids_3d, ids.shape[1])
-        step = chunk if chunk and chunk > 0 else default_qwen4_prefill_chunk()
+        if chunk and chunk > 0:
+            step = block = chunk
+        else:
+            step = self.prefill_chunk_size(cache, d_kv, ids.shape[1], ids.shape[0])
+            block = min(step, _projection_rows(apple_silicon_memory_bytes()))
+        cache.prefill_chunk = step
+        # Grow a resumed cache once for the whole suffix, before processing its first chunk.
+        end = cache.seen_tokens + ids.shape[1]
+        cache.ensure_capacity(end, batch_size=ids.shape[0])
+        if d_kv is not None:
+            d_kv.ensure_capacity(end - 1, batch_size=ids.shape[0])
         wide = drafter is not None and drafter.needs_wide_hidden
         logits = h_cur = None
-        for i in range(0, ids.shape[1], step):
-            part = ids[:, i : i + step]
+        dense_left = self.config.indexer_budget - cache.seen_tokens
+        for i, stop in _prefill_ranges(ids.shape[1], step, block, dense_left):
+            part = ids[:, i:stop]
             embeddings = None
             if image_embeds is not None:
-                embeddings = self._embed_image_rows(part, images, rows[:, i : i + step])
+                embeddings = self._embed_image_rows(part, images, rows[:, i:stop])
             elif inputs_embeds is not None:
-                embeddings = inputs_embeds[:, i : i + step]
+                embeddings = inputs_embeds[:, i:stop]
             elif drafter is not None:
                 embeddings = self.embed.lookup_np(part)
-            positions = None if position_ids_3d is None else position_ids_3d[:, i : i + step]
-            last = i + part.shape[1] == ids.shape[1]
+            positions = None if position_ids_3d is None else position_ids_3d[:, i:stop]
+            last = stop == ids.shape[1]
             need_hidden = drafter is not None or (last and output_head)
             result = self(
                 mx.array(part, dtype=mx.int32),
@@ -331,6 +396,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                 return_hidden=need_hidden,
                 ids_np=part,
                 logits_mode="last" if last and output_head else "none",
+                final_norm_rows=block,
                 inputs_embeds=embeddings,
                 position_ids_3d=positions,
                 rope_delta=rope_delta,
@@ -340,19 +406,9 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                 logits, h = result
                 h_cur = mx.array(h[:, -1:])
                 if d_kv is not None:
-                    offset = int(d_kv.last_hidden is None)
                     if wide:
                         d_kv.rope_delta = cache.rope_delta
-                    if offset < part.shape[1]:
-                        previous = h[:, :-1] if offset else mx.concatenate([d_kv.last_hidden, h[:, :-1]], axis=1)
-                        tok_emb = embeddings[:, offset:]
-                        if wide:
-                            drafter.step(
-                                tok_emb, previous, kv_cache=d_kv, logits=False,
-                                position_ids_3d=None if positions is None else positions[:, offset:],
-                            )
-                        else:
-                            drafter.step(tok_emb, previous, kv_cache=d_kv)
+                    _prefill_drafter(drafter, d_kv, embeddings, h, block, positions)
                     d_kv.last_hidden = h_cur
             pending = d_kv.pending_arrays() if d_kv is not None else ()
             cache.materialize(logits, h_cur, *pending)

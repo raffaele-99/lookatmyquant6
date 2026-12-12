@@ -20,7 +20,7 @@ from .codec import (
 from .embedding import StreamingEmbedding
 
 from .. import lamq as L
-from ..common.dense_stage import DenseStage, _u32
+from ..common.dense_stage import DenseStage, _has_mpp, _u32
 from ..common.metal_ops import (
     HIGH_RAM_BYTES as _QWEN4_HIGH_RAM_BYTES,
     apple_silicon_memory_bytes,
@@ -33,7 +33,7 @@ from ..common.repack import (
 )
 from ..common.trellis_dense import trellis_dense_matmul
 from .kernels import _q4_rht2048_multi_k
-from .ops import _block16_rht_in_mx, _dense_linear
+from .ops import _block16_rht_in_mx, _dense_linear, _projection_rows
 
 _FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, "lm6", "lm8"}
 
@@ -284,10 +284,19 @@ class FusedDenseStageMLX:
         return outs
 
 
-def default_qwen4_prefill_chunk() -> int:
-    """Hardware-aware Qwen4 MLX prefill chunk: 256 on <=24 GB Macs, 512 on >=32 GB Macs."""
+def default_qwen4_prefill_chunk(*, pending_bytes: int = 0, split: bool = False) -> int:
+    """Choose a prompt chunk after reserving space for the requested context."""
     mem = apple_silicon_memory_bytes()
-    return 256 if (0 < mem < _QWEN4_HIGH_RAM_BYTES) else 512
+    if not split and mem >= 24 << 30:
+        working_set = int(mx.device_info().get("max_recommended_working_set_size", 0))
+        if working_set and _has_mpp():
+            available = working_set - mx.get_active_memory() - pending_bytes
+            if available >= 2 << 30:
+                return 1024
+            if available >= 1280 << 20:
+                return 512
+            return 256
+    return _projection_rows(mem)
 
 
 def _default_qwen4_gpu_embed(gpu_resident: bool | None = None) -> bool:

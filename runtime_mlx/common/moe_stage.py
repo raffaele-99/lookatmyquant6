@@ -1429,11 +1429,13 @@ class UnifiedMoESide:
                 output_shapes=[(n_slots, self.m_rows)],
                 output_dtypes=[mx.float32],
             )[0]
-        # Prefill (n_slots > 256, or explicit sorted_in/sorted_out): format-homogeneous 32-token work units!
+        # Larger MPP tiles amortise weight decoding for frequently selected experts.
+        # The SIMD fallback has a fixed 32-token layout.
         offsets, order = sorted_cache if sorted_cache is not None else compute_moe_sorted_offsets(eids_flat, self.n_experts)
-        tile_t = 32
+        mpp = _has_mpp()
+        tile_t = 64 if mpp and self.n_experts == 256 and n_slots >= 4096 else 32
         units, ucnt, max_u = plan_moe_prefill_units(offsets, self.exp_fid, self.fids, n_slots, tile_t=tile_t)
-        if _has_mpp():
+        if mpp:
             m_tile, sg_p = 64, 4
             rblocks = (self.m_rows + m_tile - 1) // m_tile
             kern = _make_unified_moe_prefill_mpp_kernel(

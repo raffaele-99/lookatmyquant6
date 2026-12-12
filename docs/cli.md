@@ -21,10 +21,26 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 | Parameter | < 28 GiB RAM (24 GB Mac) | >= 28 GiB RAM (32 GB+ Mac) | Override |
 |---|---|---|---|
 | BF16 embeddings (1.02 GB) | Streamed (`os.pread`) | GPU-resident | `LAMQ_QWEN4_GPU_EMBED` |
-| Prefill chunk size | `256` tokens | `512` tokens | `--prefill-chunk N` |
+| Prefill chunk size | `256` to `1024` tokens | `256` to `1024` tokens | `--prefill-chunk N` |
 | KV cache format | `q8_0` | `q8_0` | `--global-kv` |
 | Native MTP drafter | Enabled (`3` steps) | Enabled (`3` steps) | `--no-mtp`, `--draft-steps` |
 | Server context limit | `262144` tokens | `262144` tokens | `--context N` |
+
+### Prefill Chunk Size
+
+Whole checkpoints use adaptive chunks on Macs with MPP and at least 24 GiB of unified memory.
+The runtime subtracts active MLX memory and pending KV allocations from the recommended Metal working set.
+
+| Remaining space | Tokens per chunk |
+|---|---:|
+| At least 2 GiB | 1024 |
+| At least 1280 MiB and below 2 GiB | 512 |
+| Below 1280 MiB | 256 |
+
+Other configurations use 256 tokens below 28 GiB and 512 tokens otherwise.
+The automatic scheduler processes the final partial block separately.
+Different chunk sizes can change floating-point rounding.
+Set a fixed size for repeatable comparisons.
 
 ## CLI Examples
 
@@ -57,7 +73,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 ### Model and Memory
 
 - `--global-kv MODE` (default: `q8_0`): Set the KV cache format to `q8_0`, `bf16`, or `q4_0`.
-- `--prefill-chunk N` (default: auto): Set prompt tokens processed per chunk (`256` under 28 GiB RAM, `512` otherwise).
+- `--prefill-chunk N` overrides the [automatic prefill chunk size](#prefill-chunk-size).
 - `--router-mode MODE`: Select `stock`, `balanced`, or `fast` routing for disk-streaming splits.
 - `--full-table`: Use the 40.96 GB BF16 n-gram table instead of the 6.88 GB compact table.
 - `--ple-table PATH_OR_REPO`: Override the n-gram table directory or Hugging Face repository.

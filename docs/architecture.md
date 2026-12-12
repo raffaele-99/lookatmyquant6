@@ -106,9 +106,20 @@ Each GDN layer processes an entire prefill chunk in one BF16-native Metal kernel
 #### Neural Accelerator (MPP) MoE Prefill
 
 Whole-RAM MoE prefill uses these optimisations:
-- Prefill chunking up to `4096 // k` tokens (`512` tokens for `k = 8`)
+- Up to 8192 routed slots per MPP dispatch
+- 64-token expert tiles for 4096 or more routed slots
+- 32-token expert tiles for smaller dispatches
 - Shared sorted expert offsets between `GU` and `DN`
 - `rtr2` and `rtr3` pair lookup tables inside `dec_mpp`
+
+The [prefill chunk size](cli.md#prefill-chunk-size) depends on the available unified memory.
+Automatic batching groups complete blocks within each attention mode.
+The router, HC down projections and MTP retain their original row blocks to preserve rounding.
+
+#### GPU Scheduling
+
+Whole checkpoints submit the first layer before the host reads the n-gram table.
+The host then submits work every four layers during prefill and decode.
 
 #### Fused Sparse-Gather QSA SDPA and Indexer Scoring
 

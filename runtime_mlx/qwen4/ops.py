@@ -6,6 +6,7 @@ import os
 import mlx.core as mx
 import mlx.nn as nn
 
+from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from ..common.repack import nvfp4_luts_mx as _nvfp4_luts_mx
 
 _PAD_SHORT_T_DEFAULT = os.environ.get("LAMQ_QWEN4_FAST_T4", "1") == "0"
@@ -89,6 +90,23 @@ def _hc_inj_c(raw: mx.array, inv_c: float) -> mx.array:
     return 2.0 * mx.sigmoid(raw * inv_c)
 
 
+def _projection_rows(memory: int) -> int:
+    """Keep the original matrix tile sizes for rounding-sensitive prefill projections."""
+    return 256 if 0 < memory < HIGH_RAM_BYTES else 512
+
+
+def _project_blocks(x, project):
+    # MLX changes accumulation order for tall inputs to the HC down and FP32 router
+    # projections. Only tile these two products. The routed expert batch stays wide.
+    length = x.shape[-2]
+    if length <= 256:
+        return project(x)
+    rows = _projection_rows(apple_silicon_memory_bytes())
+    if length <= rows:
+        return project(x)
+    return mx.concatenate([project(x[..., i : i + rows, :]) for i in range(0, length, rows)], axis=-2)
+
+
 @mx.compile
 def _hc_q_body_c(
     h_norm: mx.array,
@@ -105,7 +123,9 @@ def _hc_q_body_c(
     bits: int,
 ) -> tuple[mx.array, mx.array]:
     """Fused Q8/Q6 hyper-connection down+inject and up projections -> `(mixed[B,T,H], inj[B,T,HC])`."""
-    dn_all = mx.quantized_matmul(h_norm, wq_d, sc_d, bi_d, transpose=True, group_size=64, bits=bits)
+    dn_all = _project_blocks(
+        h_norm, lambda x: mx.quantized_matmul(x, wq_d, sc_d, bi_d, transpose=True, group_size=64, bits=bits)
+    )
     mix_w = nn.silu(dn_all[..., :down_m] * inv_hc)
     up_out = mx.quantized_matmul(mix_w, wq_u, sc_u, bi_u, transpose=True, group_size=64, bits=bits)
     w = mx.sigmoid(up_out).reshape(*h_norm.shape[:-1], hc_count, hidden_size)
@@ -168,7 +188,7 @@ def _ple_gate_val_c(
 @mx.compile
 def _moe_route_c(x: mx.array, router_w: mx.array, k: int, kth: int, norm_topk: bool) -> tuple[mx.array, mx.array]:
     """Top-k softmax router returning `(expert_indices[N, k], top_weights[N, k])`."""
-    logits = x.astype(mx.float32) @ router_w.T
+    logits = _project_blocks(x, lambda block: block.astype(mx.float32) @ router_w.T)
     probs = mx.softmax(logits, axis=-1)
     part = mx.argpartition(-probs, kth, axis=-1)[:, :k]
     top_w = mx.take_along_axis(probs, part, axis=-1)
