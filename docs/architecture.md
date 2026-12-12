@@ -165,6 +165,7 @@ A single Metal kernel computes sparse-gather online-softmax attention on `bf16`,
 - Prefill executes in one pass.
 - Decode and verification use an 8-way split-K reduction in 8 KB threadgroup memory.
 - The fused QSA indexer kernel removes 80 to 335 MB per token of FP32 copies at 64K to 256K context.
+- Even-sized query tiles share each key load between two queries with four 128-channel heads.
 
 #### Group Selection Scaling
 

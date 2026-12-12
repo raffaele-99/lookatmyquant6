@@ -18,6 +18,7 @@ from ..common.metal_ops import (
     get_gdn_post_kernel as _get_q4_gdn_post_k,
     make_sparse_gather_sdpa_kernel as _make_qsa_sdpa_kernel,
     qsa_score_kernel as _q4_qsa_score_k,
+    qsa_score_pair_kernel,
     rht2048_kernel as _q4_rht2048_k,
     rht2048_multi_kernel as _q4_rht2048_multi_k,
     split_k_sdpa_merge as _qsa_split_merge_c,
@@ -113,11 +114,13 @@ def _select_qsa_indices(
             h_idx = int(iq.shape[2])
             d_idx = int(iq.shape[3])
             comp_i32 = mx.contiguous(complete.reshape(n).astype(mx.int32))
-            scores = _q4_qsa_score_k(
+            paired = h_idx == 4 and d_idx == 128 and n % 2 == 0
+            kernel = qsa_score_pair_kernel if paired else _q4_qsa_score_k
+            scores = kernel(
                 inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(n_groups)],
-                template=[("H", h_idx), ("D", d_idx)],
-                grid=(((n_groups + 31) // 32) * 256, n, 1),
-                threadgroup=(256, 1, 1),
+                template=[] if paired else [("H", h_idx), ("D", d_idx)],
+                grid=(((n_groups + 63) // 64) * 128, n // 2, 1) if paired else (((n_groups + 31) // 32) * 256, n, 1),
+                threadgroup=(128 if paired else 256, 1, 1),
                 output_shapes=[(1, n, n_groups)],
                 output_dtypes=[mx.float32],
             )[0]

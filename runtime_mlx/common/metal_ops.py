@@ -607,6 +607,49 @@ qsa_score_kernel = mx.fast.metal_kernel(
     source=_QSA_SCORE_SRC,
 )
 
+# Four 128-channel heads per query. Each lane keeps two queries in registers
+# while the SIMD group streams 16 keys. Preserve the FP32 reduction order above.
+qsa_score_pair_kernel = mx.fast.metal_kernel(
+    name="lamq_qsa_score_pair_f32",
+    input_names=["iq", "groups", "complete", "meta"],
+    output_names=["scores"],
+    source="""
+        const uint lane = thread_index_in_simdgroup;
+        const uint base = threadgroup_position_in_grid.x * 64u + simdgroup_index_in_threadgroup;
+        const uint row = threadgroup_position_in_grid.y * 2u;
+        const uint n_groups = meta[0];
+        float query[32];
+        #pragma unroll
+        for (uint i = 0; i < 32u; ++i)
+            query[i] = (float)iq[row * 512u + i * 32u + lane];
+
+        #pragma unroll 2
+        for (uint it = 0; it < 16u; ++it) {
+            const uint g = base + it * 4u;
+            if (g >= n_groups) break;
+            float key[4];
+            #pragma unroll
+            for (uint i = 0; i < 4u; ++i)
+                key[i] = (float)groups[g * 128u + i * 32u + lane];
+            #pragma unroll
+            for (uint r = 0; r < 2u; ++r) {
+                float total = 0.0f;
+                #pragma unroll
+                for (uint h = 0; h < 4u; ++h) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (uint i = 0; i < 4u; ++i)
+                        acc = fma(query[r * 16u + h * 4u + i], key[i], acc);
+                    float dot = simd_sum(acc);
+                    if (lane == 0u && dot > 0.0f) total += dot;
+                }
+                if (lane == 0u)
+                    scores[(row + r) * n_groups + g] = int(g) < int(complete[row + r]) ? total : -INFINITY;
+            }
+        }
+    """,
+)
+
 
 # ---------------------------------------------------------------------------
 # Fused sparse-gather online-softmax Metal SDPA (bf16 / q8_0 / q4_0, GQA 8:1, D=256)

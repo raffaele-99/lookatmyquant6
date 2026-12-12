@@ -1,0 +1,45 @@
+"""Exact QSA group selection at decode and full-context lengths."""
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from runtime_mlx.common.dense_stage import _u32
+from runtime_mlx.common.metal_ops import qsa_score_kernel, qsa_score_pair_kernel
+from runtime_mlx.qwen4.kernels import _select_qsa_indices
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("groups", [1, 63, 64, 65, 513, 8191, 8192, 65535, 65536])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+def test_paired_qsa_scores_match_individual_queries(groups, dtype):
+    rng = np.random.default_rng(43)
+    n = 4
+    query = mx.array(rng.standard_normal((1, n, 4, 128), dtype=np.float32), dtype)
+    keys = mx.array(rng.standard_normal((1, groups, 128), dtype=np.float32), dtype)
+    complete = mx.array([0, groups // 2, groups - 1, groups], mx.int32)
+    common = dict(inputs=[query, keys, complete, _u32(groups)], output_shapes=[(1, n, groups)], output_dtypes=[mx.float32])
+    original = qsa_score_kernel(
+        **common, template=[("H", 4), ("D", 128)],
+        grid=(((groups + 31) // 32) * 256, n, 1), threadgroup=(256, 1, 1),
+    )[0]
+    paired = qsa_score_pair_kernel(
+        **common, grid=(((groups + 63) // 64) * 128, n // 2, 1), threadgroup=(128, 1, 1),
+    )[0]
+    assert mx.array_equal(original, paired).item()
+
+    if groups > 512:
+        start = groups * 4 - n
+        args = dict(b=1, length=n, start=start, end=start + n, gs=4, budget=2048,
+                    use_fused_score=True, allow_argpartition=True)
+        indices, valid = _select_qsa_indices(query, keys, None, mx.arange(4), t=0, n=n, **args)
+        # Use the same causal tile. At 513 groups, a single row can take the dense shortcut.
+        counts = mx.arange(start + 1, start + n + 1, dtype=mx.int32)
+        reference = qsa_score_kernel(
+            inputs=[query, keys, counts // 4, _u32(groups)], template=[("H", 4), ("D", 128)],
+            grid=(((groups + 31) // 32) * 256, n, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(1, n, groups)], output_dtypes=[mx.float32],
+        )[0]
+        selected = mx.argsort(-reference, axis=-1)[..., :512]
+        assert mx.array_equal(indices[..., :2048:4] // 4, selected).item()
+        assert mx.all(valid[..., :2048]).item()
+        assert mx.array_equal(mx.sum(valid[0, :, 2048:], axis=-1), counts % 4).item()
