@@ -172,6 +172,8 @@ Whole-RAM MoE prefill uses these optimisations:
 The [prefill chunk size](cli.md#prefill-chunk-size) depends on the available unified memory.
 Automatic batching groups complete blocks within each attention mode.
 The router, HC down projections and MTP retain their original row blocks to preserve rounding.
+The rotary tables grow only when a requested position exceeds their capacity.
+The runtime computes new angles once and reuses them for both halves of each rotation.
 
 #### GPU Scheduling
 

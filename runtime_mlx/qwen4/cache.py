@@ -57,11 +57,17 @@ class _Qwen4RotaryMLX:
         if needed <= self._rope_len:
             return
         new_len = max(needed, self._rope_len * 2, 8192)
-        pos = mx.arange(0, new_len, dtype=mx.float32)
+        pos = mx.arange(self._rope_len, new_len, dtype=mx.float32)
         freqs = pos[:, None] * self.inv_freq[None, :]
-        emb = mx.concatenate([freqs, freqs], axis=-1)
-        self.cos_table = mx.cos(emb).astype(mx.bfloat16)
-        self.sin_table = mx.sin(emb).astype(mx.bfloat16)
+
+        def extend(table, fn):
+            # Both halves of a rotation use the same frequencies.
+            half = fn(freqs).astype(mx.bfloat16)
+            tail = mx.concatenate([half, half], axis=-1)
+            return mx.concatenate([table, tail], axis=0) if self._rope_len else tail
+
+        self.cos_table = extend(self.cos_table, mx.cos)
+        self.sin_table = extend(self.sin_table, mx.sin)
         mx.eval(self.cos_table, self.sin_table)
         self._rope_len = new_len
 
@@ -83,7 +89,9 @@ class _Qwen4RotaryMLX:
         if position_ids_3d is None:
             if start_pos + delta < 0:
                 raise ValueError("rope_delta produces a negative rotary position")
-            self._ensure_rope(end_pos + delta + self.config.indexer_compress_ratio + 16)
+            # A QSA group uses the first row in that group. No future position
+            # is read, including when a verification block ends at capacity.
+            self._ensure_rope(end_pos + delta)
             cos = mx.expand_dims(self.cos_table[start_pos + delta : end_pos + delta], axis=0)
             sin = mx.expand_dims(self.sin_table[start_pos + delta : end_pos + delta], axis=0)
         else:

@@ -5,10 +5,26 @@ import mlx.core as mx
 import pytest
 
 from runtime_mlx.qwen4 import linear, ops
-from runtime_mlx.qwen4.cache import Qwen4CacheMLX, Qwen4DrafterCacheMLX
+from runtime_mlx.qwen4.cache import Qwen4CacheMLX, Qwen4DrafterCacheMLX, _Qwen4RotaryMLX
 from runtime_mlx.qwen4.codec import Qwen4Config
 from runtime_mlx.qwen4.model import _prefill_ranges
 from runtime_mlx.qwen4.mtp import Qwen4NativeMTPCacheMLX
+
+
+def test_rotary_growth_preserves_values_and_stops_at_the_last_occupied_position():
+    cfg = Qwen4Config()
+    rope = _Qwen4RotaryMLX(cfg, cfg.rope_theta)
+    for start, length, delta, capacity in (
+        (0, 1, 0, 8192), (8188, 4, 0, 8192), (8190, 8, 0, 16384),
+        (16372, 4, 8, 16384), (16382, 8, 1, 32768), (0, 7, 4, 32768),
+    ):
+        cos, sin = rope.angles(start, length, delta, None)
+        pos = mx.arange(start + delta, start + delta + length, dtype=mx.float32)
+        freqs = pos[:, None] * rope.inv_freq[None]
+        ref = mx.concatenate([freqs, freqs], axis=-1)[None]
+        assert mx.array_equal(cos, mx.cos(ref).astype(mx.bfloat16)).item()
+        assert mx.array_equal(sin, mx.sin(ref).astype(mx.bfloat16)).item()
+        assert rope._rope_len == capacity
 
 
 @pytest.mark.parametrize(("mode", "row_bytes"), [("bf16", 2048), ("q8_0", 1152), ("q4_0", 640)])

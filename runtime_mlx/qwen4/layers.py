@@ -707,7 +707,7 @@ class Qwen4DecoderLayerMLX:
                 group_sin = grouped[:, :, 0, key_dim + rope_dim :]
             else:
                 gk = grouped
-                starts = mx.arange(g_lo * gs, g_hi * gs, gs)
+                starts = slice(g_lo * gs, g_hi * gs, gs)
                 group_cos, group_sin = cos_table[starts][None], sin_table[starts][None]
             pooled = mx.mean(gk.astype(mx.float32), axis=2).astype(ik.dtype)
             pooled = qwen4_rms_norm_mx(pooled, self.idx_k_norm, self.cfg.rms_norm_eps)
