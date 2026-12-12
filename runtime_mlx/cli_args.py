@@ -9,6 +9,9 @@ import time
 
 from .qwen4.codec import QWEN4_FULL_TABLE_REPO
 
+QWEN4_PREFILL_HELP = "prompt tokens per chunk. Qwen4 selects 256, 512 or 1024 from the hardware and available memory."
+PREFILL_CHUNK_HELP = QWEN4_PREFILL_HELP + " Inkling uses -1 for automatic selection and 0 for one pass."
+
 CUDA_UPSTREAM_MSG = (
     "LookAtMyQuant-6 (lamq6) targets Apple Silicon MLX only; "
     "for NVIDIA CUDA support use upstream https://github.com/ShinMegamiBoson/lookatmyquant"
@@ -263,7 +266,7 @@ def add_benchmark_command(sub: argparse._SubParsersAction) -> None:
     add_drafter_args(bench)
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
     bench.add_argument("--global-kv", default=None, help="Qwen4 KV cache dtype (bf16, q8_0, q4_0)")
-    bench.add_argument("--prefill-chunk", type=int, default=None, help="prompt tokens per prefill chunk")
+    bench.add_argument("--prefill-chunk", type=int, default=None, help=QWEN4_PREFILL_HELP)
     add_qwen4_args(bench)
     bench.add_argument("--json", type=Path, help="optional path to write benchmark JSON")
     bench.set_defaults(func=benchmark)

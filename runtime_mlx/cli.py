@@ -16,6 +16,7 @@ import json
 import sys
 
 from .cli_args import (
+    PREFILL_CHUNK_HELP,
     add_benchmark_command,
     add_drafter_args,
     add_qwen4_args,
@@ -57,14 +58,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         help="nucleus sampling probability when --temp > 0",
     )
     parser.add_argument("--top-k", type=int, default=0, help="Qwen4 sampling vocabulary limit (0 uses all tokens)")
-    parser.add_argument(
-        "--prefill-chunk",
-        type=int,
-        help=(
-            "prompt tokens per chunk (Qwen4 MLX defaults to 256 on <=24GB Macs / 512 on >=32GB; "
-            "Inkling MLX uses -1 for automatic and 0 for one pass)"
-        ),
-    )
+    parser.add_argument("--prefill-chunk", type=int, help=PREFILL_CHUNK_HELP)
     parser.add_argument(
         "--global-kv",
         default=None,

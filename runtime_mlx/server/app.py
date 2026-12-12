@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..cli_args import (
+    PREFILL_CHUNK_HELP,
     add_drafter_args,
     add_qwen4_args,
     add_vision_args,
@@ -425,12 +426,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
-    p.add_argument(
-        "--prefill-chunk",
-        type=int,
-        default=-1,
-        help="prompt tokens per chunk (Qwen4 MLX defaults to 256 on <=24GB Macs / 512 on >=32GB; Inkling MLX uses -1 for automatic and 0 for one pass)",
-    )
+    p.add_argument("--prefill-chunk", type=int, default=-1, help=PREFILL_CHUNK_HELP)
     p.add_argument(
         "--global-kv",
         default=None,
