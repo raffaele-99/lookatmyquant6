@@ -24,6 +24,27 @@ See the [test procedure](architecture.md#tests) for the benchmark commands.
 The `fast` router trades accuracy for speed.
 See the [accuracy results](#upstream-accuracy-and-baseline-speeds-v062-c705297) before selecting it.
 
+Each measured response contains 65 tokens.
+The decode timer excludes the first token.
+Each test order starts with a separate nine-token warm-up per case.
+The tests enable MTP with a fixed draft depth unless the table specifies plain decode.
+
+### Short Prompts
+
+The optimised runtime used `5862cf99bca48f1c4f01f34ba76acf7e922c836f`.
+Both revisions used `q8_0` KV and ran in both orders.
+Each revision ran two trials per case with `stock` and four with `fast`.
+The output token hashes matched across revisions for every case within each router mode.
+
+| Median rate (tok/s) | Prompt tokens | Stock baseline | Stock optimised | Fast baseline | Fast optimised |
+|---|---:|---:|---:|---:|---:|
+| Code, plain greedy decode | 46 | 5.61 | 11.42 | 7.67 | 11.20 |
+| Code, greedy decode | 46 | 7.48 | 22.61 | 9.46 | 23.83 |
+| Code, sampled decode | 46 | 7.30 | 20.56 | 10.96 | 24.05 |
+| Maths, greedy decode | 48 | 8.32 | 24.86 | 13.64 | 29.42 |
+| Catalogue, greedy decode | 256 | 10.45 | 26.49 | 12.95 | 33.23 |
+| Catalogue, prefill | 256 | 34.08 | 226.25 | 57.89 | 321.50 |
+
 ### Decode at 262,144 Tokens
 
 The optimised runtime used commit `b7e5a139bd989a1096478254ddc59424fa5f5964`.
@@ -33,7 +54,6 @@ The initial 262,079-token prompt took 996.59 seconds, including the disk prompt 
 Peak MLX memory reached 7.02 GB during that run.
 
 Each test restored the same 262,078-token prefix and processed the final prompt token.
-The model generated 65 tokens, including the first token outside the decode timer.
 Each revision ran three trials per case in each test order.
 All six trials per revision produced identical token hashes for each case.
 
