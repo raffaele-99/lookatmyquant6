@@ -4,10 +4,11 @@
 
 - `AGENTS.md`: Repository scope, ASD-STE100 documentation rules, and engineering conventions for agents.
 - `docs/`: Technical documentation ([CLI](cli.md), [Server](server.md), [Qwen4-35B-A3B](qwen4-35b-a3b.md), [Benchmarks](benchmarks.md)).
-- `pyproject.toml`: Package metadata and `lamq6` / `lamq` CLI entry points.
+- `pyproject.toml`: Package metadata and the `lamq6` CLI entry point.
 - `runtime_mlx/cli.py`, `runtime_mlx/runtime.py`: CLI dispatcher and unified `load` / `Runtime` Python API.
 - `runtime_mlx/server.py`, `runtime_mlx/chat.html`: HTTP server (`lamq6 serve`) and browser chat page.
-- `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` engine, MTP drafter, vision encoder, Metal kernels, and streaming disk cache.
+- `runtime_mlx/common/`: Shared MLX Metal kernels, streaming `.safetensors` I/O, Q8/Q4 repacking, and speculative verification.
+- `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model engine, Qwen4-specific Metal kernels, prompt cache, MTP drafter, and vision encoder.
 - `runtime_mlx/inkling/fast_kernels.py`: Shared Metal 4 and MPP periodic trellis and MoE kernels used by `runtime_mlx/qwen4/`.
 - `runtime_cuda/`: Pure-Python codec metadata imported by `runtime_mlx` (plus upstream CUDA code).
 - `tests/`: Unit tests for Qwen4 CLI, MTP, and vision components.
@@ -15,7 +16,7 @@
 
 ## Engine Internals
 
-The `Qwen4-35B-A3B` engine lives in `runtime_mlx/qwen4/` and shares periodic MoE kernels from `runtime_mlx/inkling/fast_kernels.py`. Environment variable toggles for these paths are listed in [CLI Reference](cli.md#environment-variables).
+The `Qwen4-35B-A3B` engine lives in `runtime_mlx/qwen4/`. It builds on shared primitives in `runtime_mlx/common/` and periodic MoE kernels in `runtime_mlx/inkling/fast_kernels.py`. Environment variable toggles for these paths are listed in [CLI Reference](cli.md#environment-variables).
 
 ### Decode Path
 
@@ -84,10 +85,10 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` writes and reads stan
 
 ## Tests
 
-Run server, disk cache, hardware default, periodic MoE cache, and CLI tests:
+Run shared primitive, kernel, server, disk cache, periodic MoE cache, and CLI tests:
 
 ```sh
-pytest runtime_mlx/test_server.py runtime_mlx/test_periodic_moe_cache.py runtime_mlx/test_cli_cuda.py
+pytest runtime_mlx/test_common_mlx.py runtime_mlx/test_server.py runtime_mlx/test_periodic_moe_cache.py runtime_mlx/test_cli_cuda.py
 ```
 
 Run non-PyTorch Qwen4 CLI, MTP, and vision-variant tests:

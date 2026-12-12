@@ -1,0 +1,232 @@
+"""Zero-copy 1-tensor-at-a-time streaming `.safetensors` I/O and disk prompt-cache hygiene."""
+from __future__ import annotations
+
+import json
+import os
+import struct
+from pathlib import Path
+from typing import Any, Callable, Sequence
+from uuid import uuid4
+
+import mlx.core as mx
+import numpy as np
+
+ST_DTYPE_MAP: dict[Any, tuple[str, int]] = {
+    mx.bfloat16: ("BF16", 2),
+    mx.float16: ("F16", 2),
+    mx.float32: ("F32", 4),
+    mx.uint32: ("U32", 4),
+    mx.int32: ("I32", 4),
+    mx.uint8: ("U8", 1),
+    mx.int64: ("I64", 8),
+}
+ST_STR_TO_MX: dict[str, Any] = {v[0]: k for k, v in ST_DTYPE_MAP.items()}
+
+
+def mx_dtype_from_str(name: str):
+    """Parse an MLX dtype from `str(dtype)` (for example `'mlx.core.bfloat16'` or `'bfloat16'`)."""
+    return getattr(mx, name.split(".")[-1])
+
+
+def atomic_save_mlx_streaming(
+    path: Path,
+    specs: Sequence[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]],
+) -> int:
+    """Write a standard `.safetensors` file streaming one tensor at a time with bounded peak memory."""
+    tmp = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp.safetensors")
+    hdr: dict[str, Any] = {}
+    off = 0
+    for name, shape, dtype, _ in specs:
+        st_dt, itemsize = ST_DTYPE_MAP[dtype]
+        nel = 1
+        for d in shape:
+            nel *= int(d)
+        nb = nel * itemsize
+        hdr[name] = {"dtype": st_dt, "shape": [int(d) for d in shape], "data_offsets": [off, off + nb]}
+        off += nb
+    hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(struct.pack("<Q", len(hb)))
+            f.write(hb)
+            for _name, _shape, _dtype, producer in specs:
+                arr = mx.contiguous(producer())
+                mx.eval(arr)
+                raw = memoryview(np.asarray(arr.view(mx.uint8)))
+                f.write(raw)
+                del raw, arr
+        size = tmp.stat().st_size
+        os.replace(tmp, path)
+        return size
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def open_safetensors_header(path: Path) -> tuple[Any, dict[str, Any], int]:
+    """Open a `.safetensors` file and return `(file_handle, header_dict, data_base_offset)`."""
+    f = open(path, "rb")
+    try:
+        hlen = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hlen).decode("utf-8"))
+        return f, hdr, 8 + hlen
+    except Exception:
+        f.close()
+        raise
+
+
+def read_safetensors_tensor(fh: Any, hdr: dict[str, Any], data_base: int, name: str) -> mx.array:
+    """Read a single tensor by name from an open `.safetensors` handle."""
+    info = hdr[name]
+    lo, hi = info["data_offsets"]
+    fh.seek(data_base + lo)
+    raw = fh.read(hi - lo)
+    dt = ST_STR_TO_MX[info["dtype"]]
+    return mx.array(np.frombuffer(raw, dtype=np.uint8)).view(dt).reshape(info["shape"])
+
+
+def sweep_disk_cache_index(
+    cache_dir: Path,
+    *,
+    prefix: str,
+    format_version: int,
+) -> dict[str, dict[str, Any]]:
+    """Sweep stale temp/orphan files in `cache_dir` and return valid `{id: meta}` index."""
+    index: dict[str, dict[str, Any]] = {}
+    for tmp in cache_dir.glob(f".{prefix}*.tmp*"):
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for mp in sorted(cache_dir.glob(f"{prefix}*.meta.json")):
+        try:
+            meta = json.loads(mp.read_text())
+            eid = meta["id"]
+            if meta.get("version") != format_version:
+                continue
+            if not (cache_dir / f"{eid}.safetensors").exists():
+                mp.unlink(missing_ok=True)
+                continue
+            index[eid] = meta
+        except Exception:
+            continue
+    for tp in cache_dir.glob(f"{prefix}*.safetensors"):
+        eid = tp.name[: -len(".safetensors")]
+        if eid not in index:
+            try:
+                tp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return index
+
+
+def resolve_delta_chain(
+    disk_index: dict[str, dict[str, Any]],
+    cache_dir: Path,
+    eid: str,
+) -> list[tuple[dict[str, Any], Path]] | None:
+    """Resolve `eid` back to its base snapshot as `[(base_meta, path), ..., (leaf_meta, path)]`."""
+    chain: list[tuple[dict[str, Any], Path]] = []
+    seen: set[str] = set()
+    cur: str | None = eid
+    while cur is not None:
+        if cur in seen or cur not in disk_index:
+            return None
+        seen.add(cur)
+        meta = disk_index[cur]
+        tp = cache_dir / f"{cur}.safetensors"
+        if not tp.exists():
+            return None
+        chain.append((meta, tp))
+        cur = meta.get("parent_id")
+    chain.reverse()
+    return chain
+
+
+def best_disk_prefix(
+    disk_index: dict[str, dict[str, Any]],
+    cache_dir: Path,
+    ids: list[int],
+    disk_key: str,
+    *,
+    strict: bool = True,
+) -> dict[str, Any] | None:
+    """Find the longest indexed entry matching a prefix of `ids` with an intact delta chain."""
+    best = None
+    for meta in disk_index.values():
+        if meta.get("disk_key") != disk_key:
+            continue
+        toks = meta["tokens"]
+        n = len(toks)
+        if (n < len(ids) if strict else n <= len(ids)) and (best is None or n > len(best["tokens"])):
+            if ids[:n] == toks and resolve_delta_chain(disk_index, cache_dir, meta["id"]) is not None:
+                best = meta
+    return best
+
+
+def _unlink_entry(cache_dir: Path, eid: str) -> None:
+    for p in (cache_dir / f"{eid}.meta.json", cache_dir / f"{eid}.safetensors"):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def prune_superseded_chains(
+    disk_index: dict[str, dict[str, Any]],
+    cache_dir: Path,
+    new_eid: str,
+) -> int:
+    """Prune unreferenced strict-prefix chains superseded by a fresh base snapshot `new_eid`."""
+    if new_eid not in disk_index:
+        return 0
+    new_meta = disk_index[new_eid]
+    if new_meta.get("parent_id") is not None:
+        return 0
+    dkey = new_meta.get("disk_key")
+    toks = new_meta["tokens"]
+    n_new = len(toks)
+    removed = 0
+    while True:
+        referenced = {m.get("parent_id") for m in disk_index.values() if m.get("parent_id")}
+        doomed = [
+            eid for eid, m in disk_index.items()
+            if eid != new_eid
+            and eid not in referenced
+            and m.get("disk_key") == dkey
+            and len(m["tokens"]) < n_new
+            and toks[: len(m["tokens"])] == m["tokens"]
+        ]
+        if not doomed:
+            break
+        for eid in doomed:
+            disk_index.pop(eid, None)
+            _unlink_entry(cache_dir, eid)
+            removed += 1
+    return removed
+
+
+def evict_disk_lru(
+    disk_index: dict[str, dict[str, Any]],
+    cache_dir: Path,
+    max_disk_bytes: int,
+) -> int:
+    """Enforce `max_disk_bytes` using parent-safe leaf-first LRU eviction."""
+    if max_disk_bytes <= 0:
+        return 0
+    total = sum(int(m.get("bytes", 0)) for m in disk_index.values())
+    if total <= max_disk_bytes:
+        return 0
+    evicted = 0
+    while total > max_disk_bytes and disk_index:
+        referenced = {m.get("parent_id") for m in disk_index.values() if m.get("parent_id")}
+        leaves = [m for eid, m in disk_index.items() if eid not in referenced]
+        if not leaves:
+            break
+        victim = min(leaves, key=lambda m: float(m.get("used_at", 0.0)))
+        eid = victim["id"]
+        total -= int(victim.get("bytes", 0))
+        disk_index.pop(eid, None)
+        _unlink_entry(cache_dir, eid)
+        evicted += 1
+    return evicted

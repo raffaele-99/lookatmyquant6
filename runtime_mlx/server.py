@@ -1,9 +1,8 @@
-"""OpenAI-compatible HTTP server for packed Inkling-2-Mini and Qwen4 models (`lamq serve`).
+"""OpenAI-compatible HTTP server for packed Inkling-2-Mini and Qwen4 models (`lamq6 serve`).
 
-    lamq serve shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB \\
-        --drafter shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter
+    lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --port 8080
 
-    lamq serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB \\
+    lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB \\
         --router-mode stock
 
 Endpoints: `POST /v1/chat/completions` (streaming and not), `GET /v1/models`, `GET /health`.
@@ -1047,7 +1046,7 @@ class Engine:
         fmt = detect_format(path)
         if fmt not in ("inkling2-packed", "qwen4-packed-1"):
             raise SystemExit(
-                f"lamq serve supports packed Inkling-2-Mini (inkling2-packed) and Qwen4 (qwen4-packed-1 / qwen4-packed-1-split) models; {args.model} is {fmt}"
+                f"lamq6 serve supports packed Inkling-2-Mini (inkling2-packed) and Qwen4 (qwen4-packed-1 / qwen4-packed-1-split) models; {args.model} is {fmt}"
             )
         self.fmt = fmt
         if getattr(args, "context", None) is None:

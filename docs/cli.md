@@ -2,7 +2,7 @@
 
 ## Overview
 
-`lamq6` is the command-line interface for local generation, interactive chat, and HTTP serving. `lamq` is installed as a compatibility alias.
+`lamq6` is the command-line interface for local generation, interactive chat, and HTTP serving.
 
 ## Subcommands
 

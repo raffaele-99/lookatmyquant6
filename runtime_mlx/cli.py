@@ -1,10 +1,9 @@
-"""Command-line interface for running LookAtMyQuant models on Apple silicon and NVIDIA CUDA.
+"""Command-line interface for LookAtMyQuant-6 (`lamq6`) on Apple Silicon MLX.
 
-lamq generate shinmegamiboson/Qwen3.8-27B-LookAtMyQuant-7.2GB -p "What is 17 * 23?"
-lamq generate shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-5.4GB --drafter shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter -p "Write merge_intervals in Python."
-lamq chat q38-27b --drafter q38-27b-drafter
-lamq info shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-4.7GB
-lamq serve inkling-5.4gb --port 8080
+lamq6 generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB -p "What is 17 * 23?"
+lamq6 chat shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB
+lamq6 info shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB
+lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --port 8080
 """
 
 from __future__ import annotations

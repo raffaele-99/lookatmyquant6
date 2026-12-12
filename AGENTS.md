@@ -5,7 +5,7 @@
 This repository is `LookAtMyQuant-6` (`lamq6`), a fork of `ShinMegamiBoson/lookatmyquant`.
 
 - Focus on Apple Silicon MLX performance and memory efficiency for `Qwen4-35B-A3B`.
-- Keep `lamq6` as the primary CLI entry point (`lamq` remains a compatibility alias in `pyproject.toml`).
+- Keep `lamq6` as the sole CLI entry point in `pyproject.toml`.
 - Do not delete `runtime_cuda/`. `runtime_mlx/` imports shared pure-Python codec and CLI metadata from it.
 - Keep `main` tracking upstream. Place fork work on the active fork branch.
 
@@ -65,9 +65,9 @@ Write all technical documentation in ASD-STE100 style.
 
 ### Modularity and Reusability
 
-- Avoid growing monolithic files such as `runtime_mlx/qwen4/model.py`.
-- Extract general-purpose Apple Silicon MLX primitives into shared modules so future models inherit them cleanly.
-- Examples include streaming `.safetensors` I/O, load-time native MLX Q8 repacking, sparse top-K speculative verification, and shared Metal kernels.
+- Keep `runtime_mlx/qwen4/model.py` focused on Qwen4 orchestration rather than generic primitives.
+- Place general-purpose Apple Silicon MLX primitives in `runtime_mlx/common/` so future models inherit them cleanly.
+- Shared modules cover Metal kernels, streaming `.safetensors` I/O, native MLX repacking, and speculative verification.
 
 ### Keep Docs in Sync
 
@@ -81,7 +81,7 @@ Write all technical documentation in ASD-STE100 style.
 Run these suites after code changes:
 
 ```sh
-.venv/bin/pytest runtime_mlx/test_server.py runtime_mlx/test_periodic_moe_cache.py runtime_mlx/test_cli_cuda.py
+.venv/bin/pytest runtime_mlx/test_common_mlx.py runtime_mlx/test_server.py runtime_mlx/test_periodic_moe_cache.py runtime_mlx/test_cli_cuda.py
 .venv/bin/pytest -k "not vision_projector" \
     tests/test_qwen4_chat_benchmark_cli.py \
     tests/test_qwen4_mtp_cli.py \
