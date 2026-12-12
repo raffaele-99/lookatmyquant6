@@ -4,6 +4,53 @@
 
 This document records throughput, accuracy, and numerical parity measurements for `Qwen4-35B-A3B`. Checkpoint links and memory budgets live in [qwen4-35b-a3b.md](qwen4-35b-a3b.md).
 
+## Split Checkpoint on Apple M6
+
+These measurements use a shared Mac mini and an external NVMe drive.
+The split checkpoint loads some experts from storage during generation.
+Its throughput does not predict the speed of the resident 14 GB checkpoint.
+
+| Item | Value |
+|---|---|
+| Unified memory | 24 GB |
+| Software | macOS 27.2.1, Python 3.12.12, MLX 0.32.5 |
+| Baseline | `873d39cefd66bf34741d16d71d20eb9bf4e2a9c7` |
+| 3.5+17.1 GB split | `74eb1fbbc840858eb35ba496d12994561431c2fc` |
+| Native MTP | `7cf7f0d15112f5cad4490372b5d62bc2093420af` |
+| Draft depth | 3 |
+| Sampling | Temperature 1, top-p 0.95, top-k 20, seed 17 |
+
+See the [test procedure](architecture.md#tests) for the benchmark commands.
+The `fast` router trades accuracy for speed.
+See the [accuracy results](#upstream-accuracy-and-baseline-speeds-v062-c705297) before selecting it.
+
+### Decode at 262,144 Tokens
+
+The optimised runtime used commit `b7e5a139bd989a1096478254ddc59424fa5f5964`.
+Commit `ade85fb2c54b0ca58fde2d7374a02610fd6d0b2d` applies the same 512 MiB buffer limit inside the benchmark script.
+Both revisions used the `fast` router and `q4_0` KV.
+The initial 262,079-token prompt took 996.59 seconds, including the disk prompt cache write.
+Peak MLX memory reached 7.02 GB during that run.
+
+Each test restored the same 262,078-token prefix and processed the final prompt token.
+The model generated 65 tokens, including the first token outside the decode timer.
+Each revision ran three trials per case in each test order.
+All six trials per revision produced identical token hashes for each case.
+
+| Measurement | Baseline | Optimised | Speed ratio |
+|---|---:|---:|---:|
+| Greedy median (tok/s) | 6.65 | 10.60 | 1.59× |
+| Greedy range (tok/s) | 3.75–7.64 | 8.71–11.29 | — |
+| Sampled median (tok/s) | 8.59 | 13.45 | 1.57× |
+| Sampled range (tok/s) | 4.43–9.26 | 11.40–15.52 | — |
+| Greedy expert reads (GB) | 16.01 | 11.65 | — |
+| Sampled expert reads (GB) | 12.30 | 9.41 | — |
+| Peak MLX memory (GB) | 6.97 | 6.71 | — |
+
+Expert reads show median bytes requested per trial, including the final prompt token.
+The operating system can serve some reads from memory.
+Both revisions averaged 2.46 greedy tokens and 3.05 sampled tokens per verification.
+
 ## Test Environment (`lamq6` vs. Upstream [`42cd339`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/42cd33945fe88e9908b16f2dfe5f41d025f16cb0))
 
 | Item | Value |
