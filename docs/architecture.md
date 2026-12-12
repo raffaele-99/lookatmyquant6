@@ -218,6 +218,7 @@ This command runs all tests in `tests/unit/`, `tests/qwen4/`, and `tests/legacy/
 
 Compare Qwen4 revisions with the same local checkpoint and MTP directories.
 Use the same benchmark script for both revisions.
+The script limits unused MLX buffers to 512 MiB, as the server does.
 
 ```sh
 PYTHONPATH=. .venv/bin/python tests/qwen4/benchmark_decode.py "$CHECKPOINT" "$MTP"

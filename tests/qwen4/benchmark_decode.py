@@ -85,6 +85,8 @@ def main():
             parser.error("--long-cache-dir requires --length between 257 and 262079")
         cache = Qwen4PromptCache(max_entries=0, cache_dir=args.long_cache_dir / "qwen4-benchmark")
 
+    # Match the server's free-buffer budget across repeated cache restores.
+    mx.set_cache_limit(512 << 20)
     start = time.perf_counter()
     kv_mode = "q4_0" if cache is not None else "q8_0"
     runtime = Runtime.load(args.checkpoint, drafter=str(args.mtp), router_mode=args.router_mode, global_kv=kv_mode)
