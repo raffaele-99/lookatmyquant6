@@ -1,7 +1,7 @@
 """Unified single-launch multi-format Metal 4 MoE (`UnifiedMoESide`) kernels.
 
 Shared by Qwen4-35B-A3B (256 periodic/scalar experts) and Inkling-2-Mini (128 experts)
-with zero top-level imports from `runtime_mlx.inkling.*`.
+without importing either model package.
 """
 from __future__ import annotations
 
@@ -34,56 +34,6 @@ from .dense_stage import (
     _u32,
 )
 from .trellis_dense import HASH_MULT_HEX, _TrellisWindow
-
-
-def _try_inkling_evolved_moe(
-    x_rot_f16: mx.array,
-    x_raw_f16: mx.array | None,
-    eids_flat: mx.array,
-    codes: mx.array,
-    scales: mx.array,
-    kern_fid: mx.array,
-    exp_code_off: mx.array,
-    exp_scale_off: mx.array,
-    nv_tuple: tuple,
-    m_rows: int,
-    n_cols: int,
-    x_div: int,
-    n_rg: int,
-    fids: tuple[int, ...],
-    fast_luts: dict[str, mx.array],
-    *,
-    n_slots: int,
-    evolved_plan: tuple[mx.array, mx.array, int, int] | None,
-) -> mx.array | None:
-    """Optional Inkling-2-Mini (128 non-periodic experts) Metal 4 MPP dispatch hook."""
-    try:
-        from ..legacy.inkling.specevolve_kernels import (
-            unified_moe_can_use_evolved,
-            unified_moe_forward_evolved,
-        )
-    except ImportError:
-        return None
-    if not unified_moe_can_use_evolved(m_rows, n_cols, n_rg, x_div, n_slots):
-        return None
-    return unified_moe_forward_evolved(
-        x_rot_f16,
-        x_raw_f16,
-        eids_flat,
-        codes,
-        scales,
-        kern_fid,
-        exp_code_off,
-        exp_scale_off,
-        nv_tuple,
-        m_rows,
-        n_cols,
-        x_div,
-        n_rg,
-        fids,
-        fast_luts,
-        evolved_plan=evolved_plan,
-    )
 
 
 def _moe_kernel_fids(present: Iterable[int], n_cols: int) -> tuple[int, ...]:
@@ -1370,38 +1320,8 @@ class UnifiedMoESide:
         sorted_in: bool = False,
         sorted_out: bool = False,
         x_raw_f16: mx.array | None = None,
-        evolved_plan: tuple[mx.array, mx.array, int, int] | None = None,
     ) -> mx.array:
         n_slots = int(eids_flat.shape[0])
-        if (
-            not self._periodic
-            and _has_mpp()
-            and self.n_experts == 128
-            and not sorted_in
-            and not sorted_out
-            and (n_slots <= 8 or n_slots > 256)
-        ):
-            out_ev = _try_inkling_evolved_moe(
-                x_rot_f16,
-                x_raw_f16,
-                eids_flat,
-                self.codes,
-                self.scales,
-                self._kern_fid,
-                self.exp_code_off,
-                self.exp_scale_off,
-                self._nv_tuple,
-                self.m_rows,
-                self.n_cols,
-                x_div,
-                self.n_rg,
-                self.fids,
-                self.fast_luts,
-                n_slots=n_slots,
-                evolved_plan=evolved_plan,
-            )
-            if out_ev is not None:
-                return out_ev
         nv_tail = [(x_raw_f16 if x_raw_f16 is not None else x_rot_f16).reshape(-1), *self._nv_args] if self.has_nvfp4 else []
         small_mpp = self._periodic and self.n_experts == 256 and 0 < n_slots <= 256 and _has_mpp()
         if n_slots <= 8 and not sorted_in and not sorted_out:

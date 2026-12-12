@@ -4,8 +4,10 @@ All tests run without downloaded model weights or PyTorch.
 """
 from __future__ import annotations
 
+import ast
 import json
 import struct
+from importlib.util import resolve_name
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -77,6 +79,23 @@ from runtime_mlx.qwen4.layers import PackedQwen4LMHeadMLX, _dense_stage_item
 from runtime_mlx.qwen4.model import qwen4_rms_norm_gated_mx, qwen4_rms_norm_mx
 from runtime_mlx.qwen4.prompt_cache import Qwen4PromptCache
 from runtime_mlx.qwen4.codec import Qwen4Config
+
+
+def test_shared_kernels_do_not_import_model_packages_even_on_lazy_paths():
+    root = Path(__file__).resolve().parents[2] / "runtime_mlx" / "common"
+    forbidden = ("runtime_mlx.qwen4.", "runtime_mlx.server.", "runtime_mlx.legacy.")
+    for path in root.rglob("*.py"):
+        parent = ".".join(path.parent.relative_to(root.parents[1]).parts)
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                package = resolve_name("." * node.level + (node.module or ""), parent)
+                modules = [f"{package}.{alias.name}" for alias in node.names]
+            else:
+                continue
+            for module in modules:
+                assert not (module + ".").startswith(forbidden), (path.name, node.lineno)
 
 
 def test_apple_silicon_memory_helpers() -> None:

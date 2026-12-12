@@ -82,6 +82,7 @@ Periodic MoE `GU` projections with `n >= 1024` use 2-weight L1 pair tables (`rtr
 
 For 9 to 256 routed slots, both expert projections share one routing plan.
 Each projection reads its own weight formats.
+The shared MoE dispatcher has no model imports.
 On MPP hardware, each periodic decode threadgroup contains four SIMD groups.
 
 #### Draft Vocabulary Pruning, Sparse Verification, and SSD-Embed Reuse
