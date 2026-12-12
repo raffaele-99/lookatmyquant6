@@ -413,25 +413,35 @@ class Qwen4DecoderLayerMLX:
             out = out + cat_f[:, off : off + T, :] * w_kc[ki][None, None, :]
         return nn.silu(out).astype(x_btc.dtype), new_state
 
-    def _run_ple(
-        self, hidden_states: mx.array, input_ids_np: np.ndarray, cache: Qwen4CacheMLX | None, *, record_hist: bool = False
-    ) -> mx.array:
-        """Compute per-layer n-gram embedding residual `[B, T, HC*H]` and update PLE conv/context state."""
-        B, T, _ = hidden_states.shape
+    def read_ple(self, input_ids_np: np.ndarray, prev_ctx: np.ndarray | None):
+        """Read and decode n-gram rows on the CPU without mutating the inference cache."""
+        B, T = input_ids_np.shape
         ctx_len = self.cfg.ngram_size - 1
-        prev_ctx = cache.ple_ctx.get(self.layer_idx) if cache is not None else None
         if prev_ctx is None:
             prev_ctx = np.full((B, ctx_len), self.cfg.eos_token_id, dtype=np.int64)
         ng_ids, new_ctx = compute_qwen4_ngram_ids_np(
             input_ids_np, prev_ctx, self.ple_mult, self.ple_vsizes, self.ple_offsets,
             eos_token_id=self.cfg.eos_token_id, ngram_size=self.cfg.ngram_size, heads_per_ngram=self.cfg.heads_per_ngram,
         )
+        rows = self.ple_reader.lookup_rows(ng_ids).reshape(B, T, self.cfg.ple_embed_dim)
+        return rows, prev_ctx, new_ctx
+
+    def _run_ple(
+        self, hidden_states: mx.array, input_ids_np: np.ndarray, cache: Qwen4CacheMLX | None, *,
+        record_hist: bool = False, pending=None,
+    ) -> mx.array:
+        """Compute the n-gram residual and update the convolution and token history."""
+        B, T, _ = hidden_states.shape
+        if pending is None:
+            prev = cache.ple_ctx.get(self.layer_idx) if cache is not None else None
+            emb_np, prev_ctx, new_ctx = self.read_ple(input_ids_np, prev)
+        else:
+            emb_np, prev_ctx, new_ctx = pending.result()
         if cache is not None:
             cache.ple_ctx[self.layer_idx] = new_ctx
             if record_hist:
                 cache.ple_ctx_hist[self.layer_idx] = np.concatenate([prev_ctx, input_ids_np], axis=1)
 
-        emb_np = self.ple_reader.lookup_rows(ng_ids).reshape(B, T, self.cfg.ple_embed_dim)
         emb = mx.array(emb_np, dtype=hidden_states.dtype)
 
         k_raw, val = self.ple_kv_fused(emb)
@@ -784,13 +794,17 @@ class Qwen4DecoderLayerMLX:
         h_norm_in: mx.array | None = None,
         next_norm_w: mx.array | None = None,
         norm_tail: int = 0,
+        pending_ple=None,
         is_gpu: bool | None = None,
     ):
         """Run one decoder layer on wide hyper-connection state `[B, T, HC*H]` with optional fused next-layer norm."""
         if is_gpu is None:
             is_gpu = mx.default_device() == mx.gpu
         if self.has_ple:
-            hidden_states = hidden_states + self._run_ple(hidden_states, input_ids_np, cache, record_hist=record_hist)
+            pending = pending_ple.get(self.layer_idx) if pending_ple else None
+            hidden_states = hidden_states + self._run_ple(
+                hidden_states, input_ids_np, cache, record_hist=record_hist, pending=pending,
+            )
             h_norm_in = None
 
         can_fuse_cn = (

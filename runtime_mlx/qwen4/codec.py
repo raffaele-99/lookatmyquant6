@@ -723,42 +723,26 @@ def compute_qwen4_ngram_ids_np(
     """
     ids = np.asarray(input_ids, dtype=np.int64)
     ctx_len = ngram_size - 1
-    B, T = ids.shape
-    hist = np.concatenate([np.asarray(prev_ctx, dtype=np.int64), ids], axis=1)  # [B, ctx_len + T]
+    hist = np.concatenate([np.asarray(prev_ctx, dtype=np.int64), ids], axis=1)
     new_ctx = hist[:, -ctx_len:].copy()
-    S = hist.shape[1]
-    pos = np.arange(S, dtype=np.int64)
-    eos_pos = np.where(hist == eos_token_id, pos[None, :], -1)
-    prev_eos_inc = np.maximum.accumulate(eos_pos, axis=1)
-    prev_eos = np.concatenate([np.full((B, 1), -1, dtype=np.int64), prev_eos_inc[:, :-1]], axis=1)
-    seg_start = prev_eos + 1
-    pos_in_seg = pos[None, :] - seg_start
-
-    shifted = [hist]
-    for sh in range(1, ngram_size):
-        src_pos = np.maximum(pos - sh, 0)
-        gathered = hist[:, src_pos]
-        valid = (pos_in_seg >= sh) & ((pos - sh)[None, :] >= 0)
-        shifted.append(np.where(valid, gathered, eos_token_id))
-
     mult = np.asarray(layer_multipliers, dtype=np.int64)
     vsizes = np.asarray(head_vocab_sizes, dtype=np.int64)
     offsets = np.asarray(head_offsets, dtype=np.int64)
 
-    blocks = []
-    for ng in range(2, ngram_size + 1):
-        s_idx = (ng - 2) * heads_per_ngram
-        e_idx = s_idx + heads_per_ngram
-        # Note: exact 64-bit signed arithmetic matching PyTorch int64!
-        mixed = np.int64(shifted[0]) * mult[0]
-        for p_i in range(1, ng):
-            mixed = np.bitwise_xor(mixed, np.int64(shifted[p_i]) * mult[p_i])
-        # PyTorch torch.remainder on signed int64 with positive divisor returns [0, d-1] (same as Python/NumPy %!)
-        ng_ids = (mixed[:, :, None] % vsizes[None, None, s_idx:e_idx]) + offsets[None, None, s_idx:e_idx]
-        blocks.append(ng_ids)
-
-    full = np.concatenate(blocks, axis=-1)[:, -T:, :]
-    return full, new_ctx
+    # Each longer n-gram adds one XOR term. Once a shift encounters EOS,
+    # its older positions must also be EOS, including across chunk boundaries.
+    result = np.empty((*ids.shape, ctx_len * heads_per_ngram), dtype=np.int64)
+    mixed = ids * mult[0]
+    previous = None
+    for shift in range(1, ngram_size):
+        earlier = hist[:, ctx_len - shift : -shift]
+        previous = earlier if previous is None else np.where(previous == eos_token_id, eos_token_id, earlier)
+        mixed ^= previous * mult[shift]
+        heads = slice((shift - 1) * heads_per_ngram, shift * heads_per_ngram)
+        out = result[..., heads]
+        np.remainder(mixed[..., None], vsizes[heads], out=out)
+        out += offsets[heads]
+    return result, new_ctx
 
 
 class ColdExpertBlobStore:

@@ -678,3 +678,34 @@ def test_mtp_resident_and_streamed_embeddings_match(synthetic_qwen4_dirs, monkey
             model.close()
     assert len(tokens[0]) == 17
     assert tokens[0] == tokens[1]
+
+
+def test_ngram_read_ahead_restores_prefix_and_tail(synthetic_qwen4_dirs, monkeypatch):
+    from runtime_mlx.qwen4 import model as model_module
+
+    model = Qwen4MLXModel(synthetic_qwen4_dirs[0], kv_mode="bf16")
+    try:
+        def resume():
+            cache = model.make_cache(max_seq=512)
+            model.prefill([10, 11, 12], cache, output_head=False)
+            prompt = [i % 250 for i in range(259)]
+            prompt[127] = model.config.eos_token_id
+            logits, hidden = model.prefill(prompt, cache, chunk=128)
+            return logits, hidden, cache
+
+        actual, h, cache = resume()
+        batches = model_module._prefill_batches
+        monkeypatch.setattr(
+            model_module, "_prefill_batches",
+            lambda ids, ranges, layers, cache, pool: batches(ids, ranges, layers, cache, None),
+        )
+        reference, h_ref, serial = resume()
+        assert mx.array_equal(actual, reference).item()
+        assert mx.array_equal(h, h_ref).item()
+        assert cache.seen_tokens == serial.seen_tokens == 262
+        assert cache.ple_ctx
+        for layer in cache.ple_ctx:
+            np.testing.assert_array_equal(cache.ple_ctx[layer], serial.ple_ctx[layer])
+            assert mx.array_equal(cache.ple_conv[layer], serial.ple_conv[layer]).item()
+    finally:
+        model.close()

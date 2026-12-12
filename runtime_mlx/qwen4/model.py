@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -95,6 +96,18 @@ def _prefill_ranges(length: int, step: int, block: int, dense_left: int):
             yield i, min(i + step, stop)
     if full < length:
         yield full, length
+
+
+def _prefill_batches(ids, ranges, layers, cache, pool):
+    """Schedule a single chunk of table reads using the previous chunk's committed context."""
+    for i, stop in ranges:
+        pending = None
+        if pool is not None:
+            pending = {
+                layer.layer_idx: pool.submit(layer.read_ple, ids[:, i:stop], cache.ple_ctx.get(layer.layer_idx))
+                for layer in layers
+            }
+        yield i, stop, pending
 
 
 def _prefill_drafter(drafter, d_kv, embeddings, h, block, positions):
@@ -253,6 +266,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         return_wide_hidden: bool = False,
         logits_mode: str = "all",
         final_norm_rows: int = 0,
+        pending_ple=None,
         inputs_embeds: mx.array | None = None,
         image_embeds: mx.array | None = None,
         image_token_id: int = IMAGE_TOKEN_ID,
@@ -299,14 +313,14 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                 h, h_norm_carry = layer.forward_pass1(
                     h, ids_np, cos, sin, self.cos_table, self.sin_table, cache,
                     start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope,
-                    h_norm_in=h_norm_carry, next_norm_w=nxt_w, is_gpu=is_gpu,
+                    h_norm_in=h_norm_carry, next_norm_w=nxt_w, is_gpu=is_gpu, pending_ple=pending_ple,
                     norm_tail=final_norm_rows if li + 1 == n_layers and return_wide_hidden and logits_mode == "last" else 0,
                 )
             else:
                 h = layer.forward_pass1(
                     h, ids_np, cos, sin, self.cos_table, self.sin_table, cache,
                     start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope,
-                    h_norm_in=h_norm_carry, is_gpu=is_gpu,
+                    h_norm_in=h_norm_carry, is_gpu=is_gpu, pending_ple=pending_ple,
                 )
                 h_norm_carry = None
             # Start the GPU before the n-gram reads, then submit each group of
@@ -387,7 +401,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             step = self.prefill_chunk_size(cache, d_kv, ids.shape[1], ids.shape[0])
             block = min(step, _projection_rows(apple_silicon_memory_bytes()))
         cache.prefill_chunk = step
-        with _prefill_buffers(ids.shape[1]):
+        with _prefill_buffers(ids.shape[1]), ExitStack() as stack:
             # Grow a resumed cache once for the whole suffix, before processing its first chunk.
             end = cache.seen_tokens + ids.shape[1]
             cache.ensure_capacity(end, batch_size=ids.shape[0])
@@ -396,7 +410,15 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             wide = drafter is not None and drafter.needs_wide_hidden
             logits = h_cur = None
             dense_left = self.config.indexer_budget - cache.seen_tokens
-            for i, stop in _prefill_ranges(ids.shape[1], step, block, dense_left):
+            ranges = _prefill_ranges(ids.shape[1], step, block, dense_left)
+            ple_layers = [layer for layer in self.layers if layer.has_ple] if min(step, ids.shape[1]) >= 128 else []
+            pool = None
+            if ple_layers:
+                pool = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-prefill"))
+            batches = _prefill_batches(ids, ranges, ple_layers, cache, pool)
+            batch = next(batches)
+            while batch is not None:
+                i, stop, pending_ple = batch
                 part = ids[:, i:stop]
                 embeddings = None
                 if image_embeds is not None:
@@ -415,11 +437,14 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     ids_np=part,
                     logits_mode="last" if last and output_head else "none",
                     final_norm_rows=block,
+                    pending_ple=pending_ple,
                     inputs_embeds=embeddings,
                     position_ids_3d=positions,
                     rope_delta=rope_delta,
                     return_wide_hidden=wide,
                 )
+                # The CPU context is ready. Read ahead while Metal finishes this chunk.
+                batch = next(batches, None)
                 if need_hidden:
                     logits, h = result
                     h_cur = mx.array(h[:, -1:])

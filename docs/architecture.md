@@ -129,6 +129,9 @@ Single-token reads skip sorting and deduplication.
 Both storage modes honour the checkpoint row map.
 
 The n-gram table reader groups disk reads into batches for each worker.
+Each longer n-gram reuses the shorter hash and adds one XOR term.
+For chunks of at least 128 tokens, one CPU worker reads ahead while Metal finishes the current chunk.
+Only the model thread updates the prompt history.
 Small requests share one inverse Hadamard transform across quantised buckets.
 Large requests process each bucket separately to limit temporary memory.
 

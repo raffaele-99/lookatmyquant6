@@ -88,3 +88,35 @@ def test_compact_table_mixed_buckets_and_ordered_reads(tmp_path):
                 reader.lookup_rows(np.array([-1]))
         finally:
             reader.close()
+
+
+@pytest.mark.parametrize("order", [2, 3, 5])
+def test_ngram_hashes_respect_eos_and_signed_wraparound(order):
+    from runtime_mlx.qwen4.codec import compute_qwen4_ngram_ids_np
+
+    rng = np.random.default_rng(83)
+    ids = np.array([[11, 4, 2, 180, 6, 3], [2, 2, 171, 182, 2, 4]], dtype=np.int64)
+    ctx = rng.integers(1, 5, size=(2, order - 1))
+    mult = rng.integers(2**60, 2**62, size=order)
+    sizes = rng.integers(7, 127, size=(order - 1) * 4)
+    offsets = np.arange(len(sizes)) * 127
+    args = mult, sizes, offsets, 2, order, 4
+    values, new = compute_qwen4_ngram_ids_np(ids, ctx, *args)
+    expected = np.empty_like(values)
+    for b, sequence in enumerate(np.concatenate([ctx, ids], axis=1).tolist()):
+        for t in range(ids.shape[1]):
+            end = t + order - 1
+            mixed = sequence[end] * int(mult[0])
+            stopped = False
+            for distance in range(1, order):
+                earlier = sequence[end - distance]
+                stopped |= earlier == 2
+                mixed ^= (2 if stopped else earlier) * int(mult[distance])
+                signed = (mixed + 2**63) % (2**64) - 2**63
+                heads = slice((distance - 1) * 4, distance * 4)
+                expected[b, t, heads] = signed % sizes[heads] + offsets[heads]
+    np.testing.assert_array_equal(values, expected)
+    first, prefix = compute_qwen4_ngram_ids_np(ids[:, :3], ctx, *args)
+    tail, resumed = compute_qwen4_ngram_ids_np(ids[:, 3:], prefix, *args)
+    np.testing.assert_array_equal(np.concatenate([first, tail], axis=1), expected)
+    np.testing.assert_array_equal(resumed, new)
