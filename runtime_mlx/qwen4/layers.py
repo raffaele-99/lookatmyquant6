@@ -22,7 +22,9 @@ from ..common.repack import (
     can_repack_linear_mlx as _can_repack_linear_mlx,
     maybe_repack_fused_mlx as _maybe_repack_fused_mlx,
     maybe_repack_linear_mlx as _maybe_repack_linear_mlx,
+    qmm_tile_rows,
     repack_packed_linear_to_mlx_q8 as _repack_packed_linear_to_mlx_q8,
+    repacked_matmul,
 )
 from .cache import Qwen4CacheMLX, _write_ring
 from .kernels import (
@@ -140,12 +142,12 @@ class Qwen4GatedResidualMLX:
             if self.use_combine:
                 mixed, inj = _hc_q_body_c(
                     h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u,
-                    self._down_m, self.inv_hc, self.hc_count, self.hidden_size, b,
+                    self._down_m, self.inv_hc, self.hc_count, self.hidden_size, b, qmm_tile_rows.get(),
                 )
                 return mixed, hyper_input, inj
-            dn_all = mx.quantized_matmul(h_norm, wq_d, sc_d, bi_d, transpose=True, group_size=64, bits=b)
+            dn_all = repacked_matmul(h_norm, wq_d, sc_d, bi_d, b)
             mix_w = _hc_silu_div_c(dn_all[..., : self._down_m], self.inv_hc)
-            up_out = mx.quantized_matmul(mix_w, wq_u, sc_u, bi_u, transpose=True, group_size=64, bits=b)
+            up_out = repacked_matmul(mix_w, wq_u, sc_u, bi_u, b)
             return _hc_mix_c(up_out, h_norm, self.hc_count, self.hidden_size)
         mix_w = _hc_silu_div_c(self.down(h_norm), self.inv_hc)
         mixed = _hc_mix_c(self.up(mix_w), h_norm, self.hc_count, self.hidden_size)

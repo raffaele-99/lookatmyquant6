@@ -713,6 +713,18 @@ def test_lookup_verification_replays_the_anchor_after_full_and_partial_matches(
         assert calls[:4] == [(1, 3), (5, 7), (13, 7), (16, 3)]
         assert (stats["lookup_checks"], stats["lookup_matches"]) == (4, 12)
 
+        def exact(lookup, limit):
+            pos = len(lookup._ids) - len(prompt)
+            calls.append((pos, limit))
+            return greedy[pos:pos + limit]
+
+        monkeypatch.setattr(PromptLookup, "propose", exact)
+        for budget in (10, 11):
+            calls.clear()
+            blocks = stream_qwen4(model, prompt, drafter=draft, max_tokens=budget, eos_ids={-1})
+            assert [i for block in blocks for i in block] == greedy[:budget]
+            assert calls == [(1, 3), (5, 3), (9, budget - 9)]
+
         def unexpected(*args):
             pytest.fail("Sampling and fixed draft lengths must bypass prompt lookup")
 

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 import mlx.core as mx
 import numpy as np
 
 from ..common.prompt_lookup import PromptLookup
+from ..common.repack import tile_quantized_projections
 from ..common.speculative import (
     draw_token as _draw_token,
     sample_next_mx as _sample_next_mx,
@@ -269,7 +271,9 @@ def stream_qwen4(
         else:
             assert drafter is not None and d_kv is not None
             d_base = d_kv.seen
-            draft_ids = lookup.propose(min(lookup_steps, max_tokens - generated)) if lookup else []
+            # Widen only for a complete pair of four-row verification tiles.
+            limit = lookup_steps if max_tokens - generated >= lookup_steps else k_d
+            draft_ids = lookup.propose(limit) if lookup else []
             from_history = bool(draft_ids)
             if from_history:
                 k_d = len(draft_ids)
@@ -287,15 +291,16 @@ def stream_qwen4(
             v_in = mx.array(v_np, dtype=mx.int32)
             if from_history:
                 verify_embs = model.embed.lookup_np(v_np)
-            v_logits, v_h = model(
-                v_in,
-                cache=cache,
-                return_hidden=True,
-                ids_np=v_np,
-                record_hist=True,
-                return_wide_hidden=wide,
-                inputs_embeds=verify_embs,
-            )
+            with tile_quantized_projections(draft_steps + 1) if k_d > draft_steps else nullcontext():
+                v_logits, v_h = model(
+                    v_in,
+                    cache=cache,
+                    return_hidden=True,
+                    ids_np=v_np,
+                    record_hist=True,
+                    return_wide_hidden=wide,
+                    inputs_embeds=verify_embs,
+                )
             verify_calls += 1
             if use_sparse_samp:
                 pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)

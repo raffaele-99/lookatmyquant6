@@ -1,6 +1,8 @@
 """Load-time native MLX Q8/Q4 repacking and Hadamard rotation helpers for packed dense linears."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import mlx.core as mx
@@ -15,6 +17,7 @@ _E2M1_MX: mx.array | None = None
 _E4M3_MX: mx.array | None = None
 _H16_MX: mx.array | None = None
 _ROT_P_CACHE: dict[tuple[int, bool], tuple[int, int, mx.array]] = {}
+qmm_tile_rows = ContextVar("qmm_tile_rows", default=0)
 
 
 def nvfp4_luts_mx() -> tuple[mx.array, mx.array, mx.array]:
@@ -110,6 +113,28 @@ def repack_packed_linear_to_mlx_q8(
     return wq, sc, bi
 
 
+@contextmanager
+def tile_quantized_projections(rows: int):
+    """Keep the reference reduction order while building a wider verification graph."""
+    token = qmm_tile_rows.set(rows)
+    try:
+        yield
+    finally:
+        qmm_tile_rows.reset(token)
+
+
+def repacked_matmul(x, wq, sc, bi, bits, rows=None):
+    """Use a single batched product when the tile width controls MLX rounding."""
+    if rows is None:
+        rows = qmm_tile_rows.get()
+    if rows and x.ndim >= 2 and x.shape[-2] > rows and x.shape[-2] % rows == 0:
+        # A singleton weight batch prevents MLX from flattening the row tiles.
+        tiles = x.reshape(-1, rows, x.shape[-1])
+        y = mx.quantized_matmul(tiles, wq[None], sc[None], bi[None], transpose=True, group_size=64, bits=bits)
+        return y.reshape(*x.shape[:-1], wq.shape[-2])
+    return mx.quantized_matmul(x, wq, sc, bi, transpose=True, group_size=64, bits=bits)
+
+
 class RepackedQLinearMLX:
     """Single dense linear repacked to native MLX `quantized_matmul` (zero runtime RHT overhead)."""
 
@@ -119,7 +144,7 @@ class RepackedQLinearMLX:
         self.m, self.n = m, n
 
     def __call__(self, x: mx.array) -> mx.array:
-        return mx.quantized_matmul(x, self.wq, self.sc, self.bi, transpose=True, group_size=64, bits=self.bits)
+        return repacked_matmul(x, self.wq, self.sc, self.bi, self.bits)
 
 
 class RepackedQFusedMLX:
@@ -133,7 +158,7 @@ class RepackedQFusedMLX:
         self.can_fuse = True
 
     def __call__(self, x: mx.array) -> list[mx.array]:
-        y = mx.quantized_matmul(x, self.wq, self.sc, self.bi, transpose=True, group_size=64, bits=self.bits)
+        y = repacked_matmul(x, self.wq, self.sc, self.bi, self.bits)
         outs = []
         off = 0
         for m in self.splits:

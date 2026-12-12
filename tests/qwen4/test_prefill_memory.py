@@ -81,6 +81,22 @@ def test_wide_prefill_keeps_router_and_hc_projection_rounding():
         assert mx.array_equal(full, mx.concatenate(split, axis=-2)).item()
 
 
+def test_compiled_hc_separates_wide_lookup_from_regular_eight_row_batches():
+    h = mx.random.normal((1, 8, 2048), dtype=mx.bfloat16)
+    down = mx.quantize(mx.random.normal((260, 2048), dtype=mx.bfloat16), group_size=64, bits=8)
+    up = mx.quantize(mx.random.normal((2048, 256), dtype=mx.bfloat16), group_size=64, bits=8)
+
+    def project(x, rows=0):
+        return ops._hc_q_body_c(x, *down, *up, 256, 0.5, 4, 512, 8, rows)
+
+    regular = project(h)
+    parts = [project(h[:, :4]), project(h[:, 4:])]
+    for full, split in zip(project(h, 4), zip(*parts, strict=True), strict=True):
+        assert mx.array_equal(full, mx.concatenate(split, axis=1)).item()
+    for first, last in zip(regular, project(h), strict=True):
+        assert mx.array_equal(first, last).item()
+
+
 def test_mpp_chunk_reserves_future_cache(monkeypatch):
     info = {"memory_size": 24 << 30, "max_recommended_working_set_size": 18 << 30}
     monkeypatch.setattr(mx, "device_info", lambda: info)

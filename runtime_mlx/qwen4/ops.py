@@ -8,6 +8,7 @@ import mlx.nn as nn
 
 from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from ..common.repack import nvfp4_luts_mx as _nvfp4_luts_mx
+from ..common.repack import repacked_matmul
 
 _PAD_SHORT_T_DEFAULT = os.environ.get("LAMQ_QWEN4_FAST_T4", "1") == "0"
 
@@ -121,13 +122,13 @@ def _hc_q_body_c(
     hc_count: int,
     hidden_size: int,
     bits: int,
+    tile_rows: int = 0,
 ) -> tuple[mx.array, mx.array]:
     """Fused Q8/Q6 hyper-connection down+inject and up projections -> `(mixed[B,T,H], inj[B,T,HC])`."""
-    dn_all = _project_blocks(
-        h_norm, lambda x: mx.quantized_matmul(x, wq_d, sc_d, bi_d, transpose=True, group_size=64, bits=bits)
-    )
+    # Pass tile_rows explicitly so the compiled graph key includes the reduction width.
+    dn_all = _project_blocks(h_norm, lambda x: repacked_matmul(x, wq_d, sc_d, bi_d, bits, tile_rows))
     mix_w = nn.silu(dn_all[..., :down_m] * inv_hc)
-    up_out = mx.quantized_matmul(mix_w, wq_u, sc_u, bi_u, transpose=True, group_size=64, bits=bits)
+    up_out = repacked_matmul(mix_w, wq_u, sc_u, bi_u, bits, tile_rows)
     w = mx.sigmoid(up_out).reshape(*h_norm.shape[:-1], hc_count, hidden_size)
     mixed = mx.mean(w * h_norm.reshape(*h_norm.shape[:-1], hc_count, hidden_size), axis=-2)
     inj = 2.0 * mx.sigmoid(dn_all[..., down_m:] * inv_hc)

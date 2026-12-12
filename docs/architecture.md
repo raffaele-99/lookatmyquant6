@@ -103,6 +103,9 @@ The position table uses at most 2 MiB per request.
 The runtime checks the complete suffix before it proposes a continuation.
 The target verifies each candidate and supplies the first correction.
 A complete match permits up to seven proposals in the next block.
+The target batches eight rows as two four-row tiles for quantised projections.
+This preserves the rounding order of the default verification block.
+Shorter final blocks use the default draft depth or fewer proposals.
 After a poor match, the learned drafter handles four blocks.
 The MTP cache receives only verified target states.
 

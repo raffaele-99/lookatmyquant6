@@ -46,9 +46,11 @@ from runtime_mlx.common.repack import (
     maybe_repack_fused_mlx,
     maybe_repack_linear_mlx,
     nvfp4_luts_mx,
+    qmm_tile_rows,
     repack_nvfp4r_to_mlx_q4,
     repack_packed_linear_to_mlx_q8,
     rot_apply_vec,
+    tile_quantized_projections,
 )
 from runtime_mlx.common.safetensors_stream import (
     ST_DTYPE_MAP,
@@ -708,6 +710,25 @@ def test_safetensors_streaming_io_and_cache_hygiene(tmp_path: Path) -> None:
     assert evicted == 1
     assert "qwen4_other_child" not in idx
     assert "qwen4_other" in idx and "qwen4_newbase" in idx
+
+
+@pytest.mark.parametrize("bits", [6, 8])
+def test_batched_projection_preserves_four_row_rounding(bits):
+    n, m = 2048, 1024
+    x = mx.random.normal((1, 8, n), dtype=mx.bfloat16)
+    w = mx.random.normal((m, n), dtype=mx.bfloat16)
+    packed = mx.quantize(w, group_size=64, bits=bits)
+    linear = RepackedQLinearMLX(*packed, bits, m, n)
+    fused = RepackedQFusedMLX(*packed, bits, [256, m - 256], n)
+    expected = mx.concatenate([linear(x[:, :4]), linear(x[:, 4:])], axis=1)
+    untiled = linear(x)
+    with pytest.raises(RuntimeError, match="cancel"):
+        with tile_quantized_projections(4):
+            assert mx.array_equal(linear(x), expected).item()
+            assert mx.array_equal(mx.concatenate(fused(x[0]), axis=-1), expected[0]).item()
+            raise RuntimeError("cancel")
+    assert qmm_tile_rows.get() == 0
+    assert mx.array_equal(linear(x), untiled).item()
 
 
 def test_repack_linear_fused_and_nvfp4r() -> None:

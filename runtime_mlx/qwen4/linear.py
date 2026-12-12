@@ -28,6 +28,7 @@ from ..common.metal_ops import (
 )
 from ..common.repack import (
     nvfp4_luts_mx as _nvfp4_luts_mx,
+    repacked_matmul,
     rot_apply_vec as _rot_apply_vec,
     u32_view as _u32_view,
 )
@@ -562,7 +563,7 @@ class PackedQwen4LMHeadMLX:
             wq, sc, bi, bits = self._repacked_q
             orig = x.shape[:-1]
             x2 = x.reshape(-1, self.D)
-            y = mx.quantized_matmul(x2, wq, sc, bi, transpose=True, group_size=64, bits=bits)
+            y = repacked_matmul(x2, wq, sc, bi, bits)
             return y.astype(mx.float32).reshape(*orig, self.V)
         orig = x.shape[:-1]
         x2 = x.reshape(-1, self.D)
