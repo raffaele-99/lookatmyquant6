@@ -1,0 +1,126 @@
+# HTTP Server (`lamq6 serve`)
+
+## Overview
+
+`lamq6 serve` runs an OpenAI- and Anthropic-compatible HTTP server.
+
+> [!NOTE]
+> While upstream `lamq` models are functional, `lamq6`'s optimisations are coupled to `Qwen4-35B-A3B` models on MLX.
+>
+> It's unlikely you'll get the same performance boost for other model families.
+
+## Starting the Server
+
+### Default Startup
+
+Start the server with automatic hardware defaults:
+
+```sh
+lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB
+```
+
+See [Hardware-Aware Defaults](cli.md#hardware-aware-defaults) for automatic memory, chunking, and context settings.
+
+### External SSD Procedure (Recommended on 24 GB Macs)
+
+Store model downloads and prompt caches on an external NVMe SSD to avoid internal drive wear:
+
+1. Point Hugging Face storage to the external drive:
+   ```sh
+   export HF_HOME="/Volumes/ExternalNVMe/ai/huggingface"
+   ```
+2. Start the server with `--prompt-cache-dir` on the external drive:
+   ```sh
+   lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB \
+       --prompt-cache-dir "/Volumes/ExternalNVMe/ai/prompt-cache"
+   ```
+3. Optional: add `--model-id`, `--prompt-cache-gb`, `--ui`, or fallback sampling flags (`--reasoning-effort`, `--temp`, `--top-p`, `--top-k`).
+
+### Example Request
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{
+      "model": "Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
+      "messages": [{"role": "user", "content": "What is 17 times 23?"}],
+      "reasoning_effort": "low"
+    }'
+```
+
+## Endpoints
+
+### Inference APIs
+
+- `POST /v1/chat/completions`: OpenAI Chat Completions API. Supports SSE streaming, `reasoning_content`, `tools`, `max_completion_tokens`, and the `developer` role.
+- `POST /v1/responses`: OpenAI Responses API (Codex CLI).
+- `POST /v1/messages`: Anthropic Messages API (Claude Code). Maps `developer` messages to `system`.
+
+Tool calling supports `"tool_choice": "auto"` and `"none"`. Forced tool selection returns HTTP 400.
+
+### Utility and UI Endpoints
+
+- `GET /v1/models`: Return the served model ID and `context_length`.
+- `GET /health`: Return HTTP 200 when the model is ready.
+- `POST /apply-template`: Render chat messages with the model chat template.
+- `POST /tokenize`: Convert input text to token IDs.
+- `GET /`: Serve the built-in browser chat page when `--ui` is set.
+
+When `--ui` is enabled, the browser page stores conversation history in session storage. Cross-origin API requests are rejected by default. Behind an HTTPS reverse proxy, preserve the `Host` header and disable response buffering.
+
+## Prompt Caching
+
+### In-Memory Cache
+
+Set `--prompt-cache N` to keep up to `N` exact-prefix snapshots in unified memory. The default is `0`.
+
+### Disk Prompt Cache
+
+Set `--prompt-cache-dir PATH` to save incremental delta `.safetensors` snapshots across restarts.
+
+Each snapshot stores target KV state, GDN and PLE recurrent state, and native MTP cache state. Cache keys track model weights, router mode, KV format, n-gram table, and drafter metadata. Changing `--context` or `LAMQ_QWEN4_GPU_EMBED` does not invalidate saved entries.
+
+With the default `--prompt-cache 0`, disk caching uses streaming I/O directly to and from active buffers. Peak save and restore overhead stays near `1.04x` the KV size (~0.15 GB at 256K).
+
+### Compaction and Cleanup
+
+- Delta chains compact to a new base snapshot after 8 hops.
+- Compaction deletes superseded prefix chains from the same conversation. Other sessions and forks remain intact.
+- Startup removes stale `.qwen4_*.tmp*` files and orphaned `.safetensors` or `.meta.json` files.
+- Leaf-first LRU eviction enforces `--prompt-cache-gb`.
+
+Prompt caching disables automatically when `LAMQ_API_KEY` is set or when `--host` is non-loopback.
+
+## Server Options
+
+### Networking and Identity
+
+- `--host ADDR` (default: `127.0.0.1`): Set the bind address. Non-loopback binding requires `LAMQ_API_KEY`.
+- `--port PORT` (default: `8080`): Set the TCP listen port.
+- `--model-id ID` (default: model directory name): Set the model ID returned by `/v1/models`.
+
+### Context and Prompt Cache
+
+- `--context N` (default: `262144`): Set maximum prompt plus completion tokens. Overflow returns HTTP 400.
+- `--max-tokens N` (default: `8192`): Set the completion limit when a request omits `max_tokens`.
+- `--prompt-cache N` (default: `0`): Set in-memory prompt snapshots to retain (`0` to `8`).
+- `--prompt-cache-dir PATH` (default: disabled): Set the disk prompt cache directory (loopback only).
+- `--prompt-cache-gb N` (default: `20.0`): Set the maximum disk budget in GiB for `--prompt-cache-dir`.
+
+### Generation and UI
+
+- `--reasoning-effort LEVEL` (default: `medium`): Set the default reasoning effort (`off`, `low`, `medium`, `high`).
+- `--no-repeat-guard`: Disable the tool-loop repetition guard (also controlled by `LAMQ_REPEAT_GUARD=0`).
+- `--no-warmup`: Skip startup kernel warmup.
+- `--ui`: Enable the browser chat page at `/`.
+
+Shared model and sampling options (`--global-kv`, `--prefill-chunk`, `--draft-steps`, `--no-mtp`, `--temp`, `--top-p`, `--top-k`) are documented in [CLI Reference](cli.md#common-cli-options).
+
+## Resource Limits and Security
+
+- Maximum JSON request body size is 1 MiB.
+- When the server is busy, new requests receive HTTP 503.
+- At model load, the server sets `mx.set_cache_limit(512 MiB)`.
+- After requests of 8,192 tokens or more, the server runs `gc.collect()` and `mx.clear_cache()`.
+- Set `LAMQ_API_KEY` to require `Authorization: Bearer <key>` or `x-api-key: <key>` auth.
+- Terminate TLS with a reverse proxy when exposing the server on a network.
