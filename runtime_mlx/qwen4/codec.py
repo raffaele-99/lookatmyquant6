@@ -745,10 +745,42 @@ def compute_qwen4_ngram_ids_np(
     return result, new_ctx
 
 
-class ColdExpertBlobStore:
-    """Thread-safe 4096B-aligned `pread` + bounded LRU cache for Stage 5 / Stage 6 cold flash experts."""
+class _LayerAdmission:
+    """Keep frequently routed experts through a full scan of the other layers."""
 
-    def __init__(self, packed_dir: Path, layer_metas: list[dict[str, Any]], max_cache_bytes: int = 256 * 1024 * 1024):
+    def __init__(self, layer, entries, limit):
+        self.sizes = {(layer, i): entry["nbytes"] for i, entry in entries.items()}
+        self.limit = limit
+        self.scores = np.zeros(len(entries), dtype=np.float32)
+        self.slots = {key: i for i, key in enumerate(self.sizes)}
+        self.resident = {}
+        self.used = 0
+
+    def update(self, records):
+        # Count a routed expert once per batch. Decay keeps the cache responsive
+        # when the topic changes, without discarding uncached experts' scores.
+        self.scores *= 0.625
+        self.scores[[self.slots[key] for key in records]] += 1
+        candidates = self.resident | records
+        keep = {}
+        used = 0
+        for key in sorted(candidates, key=lambda k: self.scores[self.slots[k]], reverse=True):
+            size = self.sizes[key]
+            if used + size <= self.limit:
+                keep[key] = candidates[key]
+                used += size
+        delta = used - self.used
+        self.used, self.resident = used, keep
+        return delta
+
+
+class ColdExpertBlobStore:
+    """Read aligned expert records concurrently with a bounded host cache."""
+
+    def __init__(
+        self, packed_dir: Path, layer_metas: list[dict[str, Any]], max_cache_bytes: int = 256 * 1024 * 1024,
+        *, cache_by_layer: bool = False,
+    ):
         self.dir = Path(packed_dir)
         self.max_cache_bytes = int(max_cache_bytes)
         self._lock = Lock()
@@ -757,6 +789,7 @@ class ColdExpertBlobStore:
         self._cache: OrderedDict[tuple[int, int], dict[str, Any]] = OrderedDict()
         self._fds: dict[int, int] = {}
         self._index: dict[int, dict[int, dict[str, Any]]] = {}
+        self._admission: dict[int, _LayerAdmission] = {}
         self.hits = 0
         self.misses = 0
         self.bytes_read = 0
@@ -768,6 +801,9 @@ class ColdExpertBlobStore:
                 if cfile:
                     self._fds[li] = os.open(str(self.dir / cfile), os.O_RDONLY)
                     self._index[li] = {int(k): v for k, v in exp.get("cold_index", {}).items()}
+            if cache_by_layer and self.max_cache_bytes > 0 and self._index:
+                share = self.max_cache_bytes // len(self._index)
+                self._admission = {li: _LayerAdmission(li, index, share) for li, index in self._index.items()}
         except Exception:
             self.close()
             raise
@@ -779,17 +815,20 @@ class ColdExpertBlobStore:
                 os.close(fd)
             self._fds.clear()
             self._cache.clear()
+            self._admission.clear()
             self.cur_bytes = 0
 
     def get_expert_raw(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
-        """Return parsed numpy dict `{gu_fmt, dn_fmt, gu: {...}, dn: {...}}` for a cold expert (LRU cached)."""
+        """Return a parsed NumPy record for one cold expert."""
         return self.get_experts_raw(layer_idx, [expert_id])[0]
 
     def get_experts_raw(self, layer_idx: int, expert_ids) -> list[dict[str, Any]]:
         """Read independent misses concurrently and return records in router order."""
         keys = [(layer_idx, int(e)) for e in expert_ids]
         with self._lock:
-            records = {key: self._cache.get(key) for key in keys}
+            admission = self._admission.get(layer_idx)
+            cached = admission.resident if admission is not None else self._cache
+            records = {key: cached.get(key) for key in keys}
             missing = [key for key, record in records.items() if record is None]
             if missing:
                 def read(key):
@@ -799,11 +838,14 @@ class ColdExpertBlobStore:
 
                 # A single miss needs no worker hand-off. Workers touch no cache or MLX state.
                 buffers = map(read, missing) if len(missing) == 1 else self._readers.map(read, missing)
-                for key, raw in zip(missing, buffers):
+                for key, raw in zip(missing, buffers, strict=True):
                     self.bytes_read += len(raw)
                     records[key] = self._parse(self._index[layer_idx][key[1]], raw)
             self.misses += len(missing)
             self.hits += len(keys) - len(missing)
+            if records and admission is not None:
+                self.cur_bytes += admission.update(records)
+                return [records[key] for key in keys]
             for key in keys:
                 if key in self._cache:
                     self._cache.move_to_end(key)

@@ -112,6 +112,8 @@ The decoder holds incomplete UTF-8 sequences until the next chunk or the end of 
 The cold expert cache reads independent misses with up to six workers.
 NumPy views share the original disk record.
 The cache counts the complete record against its memory limit.
+Split models divide this budget among layers with cold experts.
+Each layer retains frequently used records and reduces older access scores after each batch.
 
 `qwen4/split_moe.py` batches trellis experts without output rotations.
 The runtime packs resident weights once and keeps signs only for resident experts.

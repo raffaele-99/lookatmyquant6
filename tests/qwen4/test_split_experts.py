@@ -11,7 +11,7 @@ from runtime_mlx.qwen4 import codec
 from runtime_mlx.qwen4.codec import ColdExpertBlobStore
 
 
-def _store(tmp_path, capacity):
+def _store(tmp_path, capacity, **options):
     data = np.arange(128, dtype=np.int32).reshape(8, 16)
     size = data[0].nbytes
     (tmp_path / "experts.bin").write_bytes(data.tobytes())
@@ -26,7 +26,28 @@ def _store(tmp_path, capacity):
         for i in range(len(data))
     }
     layer = {"experts": {"cold_file": "experts.bin", "cold_index": index}}
-    return ColdExpertBlobStore(tmp_path, [layer, layer], max_cache_bytes=capacity * size)
+    return ColdExpertBlobStore(tmp_path, [layer, layer], max_cache_bytes=capacity * size, **options)
+
+
+def test_layer_admission_resists_scans_and_changes_with_the_workload(tmp_path):
+    store = _store(tmp_path, 4, cache_by_layer=True)
+    try:
+        first = store.get_experts_raw(0, [7, 6])
+        for i in range(6):
+            store.get_experts_raw(1, list(range(8)))
+            batch = store.get_experts_raw(0, [i, 7, 6, 7])
+            assert batch[1] is batch[3] is first[0]
+            assert batch[2] is first[1]
+            assert store.cur_bytes == store.max_cache_bytes
+        recent = store.get_experts_raw(0, [0, 1])
+        for _ in range(4):
+            recent = store.get_experts_raw(0, [0, 1])
+        assert store.get_expert_raw(0, 1) is recent[1]
+        assert store.get_expert_raw(0, 7) is not first[0]
+        assert store.cur_bytes <= store.max_cache_bytes
+    finally:
+        store.close()
+    assert not store._cache and not store._admission and store.cur_bytes == 0
 
 
 def test_cold_batch_order_parallel_reads_and_lru(tmp_path, monkeypatch):

@@ -185,7 +185,9 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                 for i in range(self.config.num_hidden_layers)
             ]
             self.cold_store = (
-                ColdExpertBlobStore(self.packed_dir, layer_metas, max_cache_bytes=cold_cache_mb * 1024 * 1024)
+                ColdExpertBlobStore(
+                    self.packed_dir, layer_metas, max_cache_bytes=cold_cache_mb * 1024 * 1024, cache_by_layer=True,
+                )
                 if self.is_split
                 else None
             )
