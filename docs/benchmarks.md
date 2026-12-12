@@ -47,29 +47,36 @@ The output token hashes matched across revisions for every case within each rout
 
 ### Decode at 262,144 Tokens
 
-The optimised runtime used commit `b7e5a139bd989a1096478254ddc59424fa5f5964`.
-Commit `ade85fb2c54b0ca58fde2d7374a02610fd6d0b2d` applies the same 512 MiB buffer limit inside the benchmark script.
-Both revisions used the `fast` router and `q4_0` KV.
-The initial 262,079-token prompt took 996.59 seconds, including the disk prompt cache write.
-Peak MLX memory reached 7.02 GB during that run.
+The test used `q4_0` KV to leave memory for other workloads.
+The prompt contained a library catalogue and a Python coding task.
+Each router used a separate disk prompt cache.
+Each test restored 262,078 prompt tokens and processed the final prompt token.
+The response filled the remaining 65 positions.
+The decode timer excludes the cache restore and prefill.
+Expert reads show median bytes requested per trial, including the final prompt token.
+The operating system can serve some reads from memory.
 
-Each test restored the same 262,078-token prefix and processed the final prompt token.
-Each revision ran three trials per case in each test order.
+#### Fast Router
+
+Commit `b7e5a139bd989a1096478254ddc59424fa5f5964` built the prefix.
+The initial prompt took 996.59 seconds, including the disk prompt cache write.
+Peak MLX memory reached 7.02 GB during that run.
+The optimised decode tests used `5862cf99bca48f1c4f01f34ba76acf7e922c836f`.
+Both revisions used the 512 MiB buffer limit from `ade85fb2c54b0ca58fde2d7374a02610fd6d0b2d`.
+Each revision completed two sets of three trials per case.
+The comparison excludes runs interrupted by memory pressure.
 All six trials per revision produced identical token hashes for each case.
+Both revisions averaged 2.46 greedy tokens and 3.05 sampled tokens per verification.
 
 | Measurement | Baseline | Optimised | Speed ratio |
 |---|---:|---:|---:|
-| Greedy median (tok/s) | 6.65 | 10.60 | 1.59× |
-| Greedy range (tok/s) | 3.75–7.64 | 8.71–11.29 | — |
-| Sampled median (tok/s) | 8.59 | 13.45 | 1.57× |
-| Sampled range (tok/s) | 4.43–9.26 | 11.40–15.52 | — |
+| Greedy median (tok/s) | 6.44 | 12.30 | 1.91× |
+| Greedy range (tok/s) | 5.42–6.92 | 10.82–20.17 | — |
+| Sampled median (tok/s) | 8.17 | 15.25 | 1.87× |
+| Sampled range (tok/s) | 7.51–9.16 | 13.16–25.44 | — |
 | Greedy expert reads (GB) | 16.01 | 11.65 | — |
 | Sampled expert reads (GB) | 12.30 | 9.41 | — |
 | Peak MLX memory (GB) | 6.97 | 6.71 | — |
-
-Expert reads show median bytes requested per trial, including the final prompt token.
-The operating system can serve some reads from memory.
-Both revisions averaged 2.46 greedy tokens and 3.05 sampled tokens per verification.
 
 ## Resident Checkpoint Layer Timing
 
