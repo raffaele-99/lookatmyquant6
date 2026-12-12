@@ -12,9 +12,10 @@ import sys
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from ..vision_common import MROPE_SECTION
@@ -319,16 +320,19 @@ class SplitRouters:
 
 def fwht_pow2_np(x: np.ndarray) -> np.ndarray:
     """Normalized Sylvester Walsh-Hadamard transform along last axis (power-of-2 n)."""
-    y = np.asarray(x, dtype=np.float32).copy()
+    y = np.array(x, dtype=np.float32, order="C", copy=True)
     n = y.shape[-1]
+    dst = np.empty_like(y)
     h = 1
     while h < n:
-        y = y.reshape(*y.shape[:-1], -1, 2, h)
-        a = y[..., 0, :]
-        b = y[..., 1, :]
-        y = np.stack([a + b, a - b], axis=-2).reshape(*x.shape)
+        src = y.reshape(-1, 2, h)
+        out = dst.reshape(-1, 2, h)
+        np.add(src[:, 0], src[:, 1], out=out[:, 0])
+        np.subtract(src[:, 0], src[:, 1], out=out[:, 1])
+        y, dst = dst, y
         h <<= 1
-    return y * np.float32(1.0 / math.sqrt(n))
+    y *= np.float32(1.0 / math.sqrt(n))
+    return y
 
 
 def unpack_lm_codes_np(packed: np.ndarray, n: int, bits: int) -> np.ndarray:
@@ -357,6 +361,13 @@ def unpack_lm_codes_np(packed: np.ndarray, n: int, bits: int) -> np.ndarray:
     raise ValueError(f"Unsupported lm bits={bits}")
 
 
+@lru_cache(maxsize=64)
+def _trellis_indices(n: int, steps: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
+    """Reuse the word indices and shift amounts across rows with the same packing."""
+    bits = rtr_bit_offsets(n, steps)
+    return bits >> 5, (bits & 31).astype(np.uint64)
+
+
 def decode_trellis_np(
     packed_i32: np.ndarray, scales_f16: np.ndarray, lut_f32: np.ndarray, n: int,
     k_or_fmt: int | str | None = None, *, k: int | None = None,
@@ -378,10 +389,9 @@ def decode_trellis_np(
     if u.shape[-1] != wpr:
         raise ValueError(f"Trellis row of {n} columns needs {wpr} words, got {u.shape[-1]}")
     u = np.concatenate([u, np.zeros((*u.shape[:-1], 1), dtype=np.uint64)], axis=-1)
-    bp = rtr_bit_offsets(n, steps)
-    wi, off = bp >> 5, bp & 31
+    wi, off = _trellis_indices(n, steps)
     pair = u[..., wi] | (u[..., wi + 1] << np.uint64(32))
-    states = ((pair >> off.astype(np.uint64)) & np.uint64(4095)).astype(np.int64)
+    states = ((pair >> off) & np.uint64(4095)).astype(np.int64)
     W = np.asarray(lut_f32, dtype=np.float32).reshape(4096)[states]
     return W * np.asarray(scales_f16, dtype=np.float32)[..., None]
 
@@ -569,17 +579,32 @@ class PLETableReader:
 
     def _pread_one(self, req: tuple[int, int]) -> bytes:
         row_bytes, off = req
-        return os.pread(self._bin_fd, row_bytes, off)
+        return _pread_exact(self._bin_fd, row_bytes, off)
 
     def _pread_shard_row(self, row: int) -> bytes:
         shard, local_row = divmod(row, self.rows_per_shard)
         return _pread_exact(self._shard_fds[shard], self.row_bytes, local_row * self.row_bytes)
 
+    def _read_rows(self, read: Callable, requests: list) -> list[bytes]:
+        """Keep parallel reads in order without scheduling a Python task for every prompt row."""
+        pool = self._io_pool
+        if pool is None or len(requests) < 2:
+            return list(map(read, requests))
+        batch = min(128, math.ceil(len(requests) / (2 * self.io_workers)))
+        if batch == 1:
+            return list(pool.map(read, requests))
+
+        def read_batch(start: int) -> list[bytes]:
+            return list(map(read, requests[start : start + batch]))
+
+        batches = pool.map(read_batch, range(0, len(requests), batch))
+        return [row for rows in batches for row in rows]
+
     def lookup_rows(self, row_ids: np.ndarray) -> np.ndarray:
         """Look up arbitrary row_ids [...] -> float32 [..., dim]."""
         ids = np.asarray(row_ids)
         sharded = self.meta.get("format") == "bf16_sharded"
-        if sharded and ids.size and ids.dtype.kind not in "iu":
+        if ids.size and ids.dtype.kind not in "iu":
             raise TypeError("PLE row IDs must be integers")
         ids = ids.astype(np.int64, copy=False)
         flat = ids.reshape(-1)
@@ -588,12 +613,11 @@ class PLETableReader:
 
         # Deduplicate row_ids within batch (common across bigrams/trigrams!)
         uniq, inv = np.unique(flat, return_inverse=True)
+        if uniq[0] < 0 or uniq[-1] >= self.num_rows:
+            raise IndexError(f"PLE row IDs must be in [0, {self.num_rows})")
         if sharded:
-            if uniq[0] < 0 or uniq[-1] >= self.num_rows:
-                raise IndexError(f"PLE row IDs must be in [0, {self.num_rows})")
             rows = uniq.tolist()
-            read = self._io_pool.map if self._io_pool is not None and len(rows) > 1 else map
-            raw = b"".join(read(self._pread_shard_row, rows))
+            raw = b"".join(self._read_rows(self._pread_shard_row, rows))
             self.disk_reads += len(rows)
             self.disk_bytes += len(raw)
             decoded = decode_bf16_bytes_np(raw).reshape(-1, self.dim)
@@ -603,9 +627,9 @@ class PLETableReader:
         # Group by bucket for batched RHT/dequant
         by_bucket: dict[int, list[tuple[int, int]]] = {}
         for ui, r_id in enumerate(uniq.tolist()):
-            bi = r_id >> 12
+            bi = r_id // self.block_rows
             kb = int(self.bucket_ids[r_id])
-            start = bi << 12
+            start = bi * self.block_rows
             prev = int(np.count_nonzero(self.bucket_ids[start:r_id] == kb))
             loc = int(self.block_prefix[bi, kb]) + prev
             by_bucket.setdefault(kb, []).append((ui, loc))
@@ -638,14 +662,14 @@ class PLETableReader:
                 self.disk_bytes += len(pairs) * row_bytes
 
         if cold_reqs:
-            if len(cold_reqs) > 1 and self._io_pool is not None:
-                fetched = list(self._io_pool.map(self._pread_one, cold_reqs))
-            else:
-                fetched = [os.pread(self._bin_fd, rb, off) for rb, off in cold_reqs]
+            fetched = self._read_rows(self._pread_one, cold_reqs)
             for kb, s0, cnt in cold_slices:
                 bucket_raw[kb] = fetched[s0 : s0 + cnt]
 
-        # Pass 2: batched per-bucket decode + inverse FWHT
+        # Small decode batches often touch many buckets. Transform their rows together.
+        # Keep large prompt transforms bucket-local to bound scratch space.
+        combine = len(uniq) <= 256 and len(bucket_raw) > 1
+        rotated = []
         for kb, raw_list in bucket_raw.items():
             em = self.buckets[kb]
             fmt = em["fmt"]
@@ -664,7 +688,17 @@ class PLETableReader:
                     k = int(fmt[2:])
                     idx = unpack_lm_codes_np(c_bytes, self.dim, k)
                     Q = self.luts[fmt][idx] * scales.astype(np.float32)[:, None]
-                uniq_out[uis] = fwht_pow2_np(Q) * self.bucket_s_in[kb][None, :]
+                if combine:
+                    rotated.append((uis, Q, self.bucket_s_in[kb]))
+                else:
+                    uniq_out[uis] = fwht_pow2_np(Q) * self.bucket_s_in[kb]
+        if rotated:
+            decoded = fwht_pow2_np(np.concatenate([q for _, q, _ in rotated]))
+            start = 0
+            for uis, _, signs in rotated:
+                end = start + len(uis)
+                uniq_out[uis] = decoded[start:end] * signs
+                start = end
 
         return uniq_out[inv].reshape(*ids.shape, self.dim)
 

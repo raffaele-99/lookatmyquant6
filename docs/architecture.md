@@ -89,6 +89,16 @@ On Macs with 24 GB RAM or less, streamed BF16 embeddings reuse draft lookups acr
 
 ### Prefill and Long-Context Path
 
+#### Streamed Inputs
+
+The embedding reader transfers the original 16-bit rows to MLX.
+Single-token reads skip sorting and deduplication.
+Both storage modes honour the checkpoint row map.
+
+The n-gram table reader groups disk reads into batches for each worker.
+Small requests share one inverse Hadamard transform across quantised buckets.
+Large requests process each bucket separately to limit temporary memory.
+
 #### Dynamic-T Metal GDN Prefill
 
 Each GDN layer processes an entire prefill chunk in one BF16-native Metal kernel launch.

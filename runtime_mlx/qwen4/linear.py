@@ -308,11 +308,15 @@ class PackedQwen4EmbedMLX:
         self.V, self.D = int(self.meta["shape"][0]), int(self.meta["shape"][1])
         path = packed_dir / "embed_packed.safetensors"
         self._gpu_dense: mx.array | None = None
+        self._gpu_rows: mx.array | None = None
         self._stream = StreamingEmbedding.open_if_dense(path, self.meta)
         if self._stream is not None:
             if _default_qwen4_gpu_embed(gpu_resident):
                 st = mx.load(str(path))
-                self._gpu_dense = st["b0.dense"].astype(mx.bfloat16)
+                bucket = int(self.meta["buckets"][0].get("bucket", 0))
+                self._gpu_dense = st[f"b{bucket}.dense"].astype(mx.bfloat16)
+                if self._stream.local_rows is not None:
+                    self._gpu_rows = mx.array(self._stream.local_rows, dtype=mx.int32)
                 mx.eval(self._gpu_dense)
                 self._stream.close()
                 self._stream = None
@@ -342,13 +346,15 @@ class PackedQwen4EmbedMLX:
     def lookup_gpu(self, ids_mx: mx.array) -> mx.array:
         """Pure-GPU gather when dense 16-bit embeddings are resident in unified memory."""
         assert self._gpu_dense is not None
+        if self._gpu_rows is not None:
+            ids_mx = self._gpu_rows[ids_mx]
         return self._gpu_dense[ids_mx]
 
     def lookup(self, ids_np: np.ndarray | mx.array) -> mx.array:
         """Decode rows, preserving the stored precision of dense 16-bit embeddings."""
         if self._gpu_dense is not None:
             ids_mx = ids_np if isinstance(ids_np, mx.array) else mx.array(np.asarray(ids_np, dtype=np.int32), dtype=mx.int32)
-            return self._gpu_dense[ids_mx]
+            return self.lookup_gpu(ids_mx)
         ids_np = np.asarray(ids_np)
         if self._stream is not None:
             return mx.array(self._stream.lookup(ids_np))
@@ -378,6 +384,11 @@ class PackedQwen4EmbedMLX:
 
     def lookup_np(self, ids_np: np.ndarray) -> mx.array:
         """Return BF16 model activations `[..., D]`."""
+        if self._stream is not None:
+            bits = mx.array(self._stream.lookup_bits(np.asarray(ids_np)))
+            if self._stream.dtype == "BF16":
+                return bits.view(mx.bfloat16)
+            return bits.view(mx.float16).astype(mx.bfloat16)
         return self.lookup(ids_np).astype(mx.bfloat16)
 
     def __call__(self, input_ids: mx.array) -> mx.array:

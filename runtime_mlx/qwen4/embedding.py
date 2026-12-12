@@ -9,7 +9,7 @@ from typing import Any, BinaryIO
 
 import numpy as np
 
-from .codec import _pread_exact, decode_bf16_bytes_np
+from .codec import _pread_exact
 
 
 _INDEX_DTYPES = {
@@ -93,19 +93,34 @@ class StreamingEmbedding:
             file.close()
             raise
 
-    def lookup(self, ids: np.ndarray) -> np.ndarray:
-        """Return the requested rows in float32, exactly representing either 16-bit format."""
+    def lookup_bits(self, ids: np.ndarray) -> np.ndarray:
+        """Read the original 16-bit values, retaining token order and repeated rows."""
         fd = self.file.fileno()
+        if ids.dtype.kind not in "iu":
+            raise IndexError("Embedding token ID outside vocabulary")
+        row_bytes = self.dim * 2
+        if ids.size == 1:
+            token = int(ids.item())
+            if not 0 <= token < self.vocab_size:
+                raise IndexError("Embedding token ID outside vocabulary")
+            row = token if self.local_rows is None else int(self.local_rows[token])
+            raw = _pread_exact(fd, row_bytes, self.base_offset + row * row_bytes)
+            return np.frombuffer(raw, dtype="<u2").reshape(*ids.shape, self.dim)
+
         tokens, inverse = np.unique(ids.reshape(-1), return_inverse=True)
-        if tokens.dtype.kind not in "iu" or (tokens.size and (tokens[0] < 0 or tokens[-1] >= self.vocab_size)):
+        if tokens.size and (tokens[0] < 0 or tokens[-1] >= self.vocab_size):
             raise IndexError("Embedding token ID outside vocabulary")
         rows = tokens if self.local_rows is None else self.local_rows[tokens]
-        decoded = np.empty((len(rows), self.dim), dtype=np.float32)
-        row_bytes = self.dim * 2
-        for i, row in enumerate(rows):
-            raw = _pread_exact(fd, row_bytes, self.base_offset + int(row) * row_bytes)
-            decoded[i] = decode_bf16_bytes_np(raw) if self.dtype == "BF16" else np.frombuffer(raw, dtype="<f2")
-        return decoded[inverse].reshape(*ids.shape, self.dim)
+        raw = b"".join(_pread_exact(fd, row_bytes, self.base_offset + row * row_bytes) for row in rows.tolist())
+        bits = np.frombuffer(raw, dtype="<u2").reshape(len(rows), self.dim)
+        return bits[inverse].reshape(*ids.shape, self.dim)
+
+    def lookup(self, ids: np.ndarray) -> np.ndarray:
+        """Return the requested rows in float32, exactly representing either 16-bit format."""
+        bits = self.lookup_bits(ids)
+        if self.dtype == "BF16":
+            return (bits.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        return bits.view("<f2").astype(np.float32)
 
     def close(self) -> None:
         self.file.close()
