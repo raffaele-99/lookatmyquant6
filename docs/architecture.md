@@ -121,6 +121,8 @@ The last verification block skips cache repairs when generation ends.
 
 The CLI and Python API decode new byte-level tokens incrementally.
 The decoder holds incomplete UTF-8 sequences until the next chunk or the end of the stream.
+The server checks the final `<` in each text fragment for a partial tag.
+It buffers tool arguments without copying the entire call for each token.
 
 #### Split Checkpoints
 

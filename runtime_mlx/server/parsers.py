@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from io import StringIO
 from typing import Any
 
 SPECIAL = {
@@ -63,15 +64,12 @@ def _make_tool_call_event(
 
 
 def _trailing_partial_tag_len(buf: str, tags: tuple[str, ...]) -> int:
-    """Return length of the longest suffix of `buf` that starts any tag in `tags`."""
-    hold = 0
-    for tag in tags:
-        limit = min(len(tag) - 1, len(buf))
-        for k in range(limit, hold, -1):
-            if tag.startswith(buf[-k:]):
-                hold = k
-                break
-    return hold
+    """Only the last '<' can open an incomplete Qwen4 tag."""
+    start = buf.rfind("<")
+    if start < 0:
+        return 0
+    suffix = buf[start:]
+    return len(suffix) if any(len(suffix) < len(t) and t.startswith(suffix) for t in tags) else 0
 
 
 class OutputParser:
@@ -247,7 +245,7 @@ class Qwen4OutputParser:
         self.state = "thinking" if starts_in_think else "text"
         self.pending: list[int] = []
         self.buf = ""
-        self.tool_buf = ""
+        self.tool_buf = StringIO()
         self.done = False
         self.finish = "stop"
         self.think_start_id = self._special_id("<think>")
@@ -270,7 +268,7 @@ class Qwen4OutputParser:
 
     def _append_decoded(self, text: str) -> None:
         if self.state == "tool":
-            self.tool_buf += text
+            self.tool_buf.write(text)
         else:
             self.buf += text
 
@@ -358,7 +356,6 @@ class Qwen4OutputParser:
                 self.state = "thinking"
             else:
                 self.state = "tool"
-                self.tool_buf = ""
             return True
         hold = 0 if final else _trailing_partial_tag_len(self.buf, _TEXT_OPEN_TAGS)
         emit_s = self.buf[: len(self.buf) - hold]
@@ -367,22 +364,19 @@ class Qwen4OutputParser:
         self.buf = self.buf[len(self.buf) - hold :]
         return False
 
+    def _finish_tool(self, body: str, out: list) -> None:
+        self._parse_tool_body(body, out)
+        self.tool_buf = StringIO()
+        self.state = "text"
+
     def _drain_tool(self, out: list, *, final: bool) -> bool:
         if self.buf:
-            self.tool_buf += self.buf
+            self.tool_buf.write(self.buf)
             self.buf = ""
-        end_idx = self.tool_buf.find("</tool_call>")
-        if end_idx != -1:
-            self._parse_tool_body(self.tool_buf[:end_idx], out)
-            self.buf = self.tool_buf[end_idx + 12 :]
-            self.tool_buf = ""
-            self.state = "text"
-            return True
-        if final:
-            self._parse_tool_body(self.tool_buf, out)
-            self.tool_buf = ""
-            self.state = "text"
-        return False
+        body, end, self.buf = self.tool_buf.getvalue().partition("</tool_call>")
+        if end or final:
+            self._finish_tool(body, out)
+        return bool(end)
 
     def _drain(self, out: list, *, final: bool = False) -> None:
         while self.buf or (self.state == "tool" and final):
@@ -416,14 +410,11 @@ class Qwen4OutputParser:
             self._flush_pending_to_buf()
             self._drain(out, final=True)
             self.state = "tool"
-            self.tool_buf = ""
             return True
         if self.tool_end_id is not None and t == self.tool_end_id:
             self._flush_pending_to_buf()
             if self.state == "tool":
-                self._parse_tool_body(self.tool_buf, out)
-                self.tool_buf = ""
-                self.state = "text"
+                self._finish_tool(self.tool_buf.getvalue(), out)
             return True
         return False
 

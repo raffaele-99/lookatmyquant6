@@ -756,6 +756,28 @@ def test_qwen4_output_parser_and_effort() -> None:
     assert "".join(v for k, v in evs3 if k == "content") == "hi", evs3
 
 
+def test_qwen4_streams_partial_tags_and_large_tool_arguments() -> None:
+    from runtime_mlx.server import Qwen4OutputParser
+
+    class Tokens:
+        pieces = ('1 < 2 <<thi', 'nk>plan</th', 'ink><tool_', 'call>', '{"name":"count","arguments":{"text":"',
+                  '🍏', '"}}', '</tool_call>', 'done<', '<tool_call>')
+
+        def convert_tokens_to_ids(self, token):
+            return self.pieces.index(token) if token in self.pieces else -1
+
+        def decode(self, ids, **kwargs):
+            return "".join(self.pieces[i] for i in ids)
+
+    parser = Qwen4OutputParser(Tokens(), {100}, {"count"}, starts_in_think=False)
+    ids = [0, 1, 2, 3, 4] + [5] * 8192 + [6, 7, 9, 4, 5, 6, 7, 8, 100]
+    events = [event for i in ids for event in parser.feed(i)] + parser.close()
+    assert "".join(v for k, v in events if k == "content") == "1 < 2 <done<"
+    assert "".join(v for k, v in events if k == "reasoning") == "plan"
+    args = [json.loads(v["function"]["arguments"]) for k, v in events if k == "tool"]
+    assert args == [{"text": "🍏" * 8192}, {"text": "🍏"}]
+
+
 def test_qwen4_serve_args_and_engine_wiring() -> None:
     import argparse
     from unittest.mock import patch
