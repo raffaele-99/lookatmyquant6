@@ -1344,6 +1344,21 @@ class UnifiedMoESide:
             self._nv_tuple = ()
             mx.eval(self.codes, self.scales, self.exp_fid, self._kern_fid, self.exp_code_off, self.exp_scale_off)
 
+    def plan_grouped(self, eids_flat: mx.array) -> mx.array:
+        """Group up to four slots per expert. Either projection can consume the plan."""
+        n_slots = eids_flat.size
+        if n_slots > 256:
+            raise ValueError("Grouped expert plans use 8-bit slot indices")
+        plan_cap = 256 if self._periodic or n_slots > 64 else 64
+        n_threads = 128 if self.n_experts <= 128 else 256
+        return _make_moe_plan_only_kernel(self.fids, plan_cap=plan_cap, n_experts=self.n_experts)(
+            inputs=[eids_flat.astype(mx.uint32), self.exp_fid, _u32(n_slots)],
+            grid=(n_threads, 1, 1),
+            threadgroup=(n_threads, 1, 1),
+            output_shapes=[(1 + 2 * plan_cap,)],
+            output_dtypes=[mx.uint32],
+        )[0]
+
     def __call__(
         self,
         x_rot_f16: mx.array,
@@ -1388,8 +1403,12 @@ class UnifiedMoESide:
             if out_ev is not None:
                 return out_ev
         nv_tail = [(x_raw_f16 if x_raw_f16 is not None else x_rot_f16).reshape(-1), *self._nv_args] if self.has_nvfp4 else []
+        small_mpp = self._periodic and self.n_experts == 256 and 0 < n_slots <= 256 and _has_mpp()
         if n_slots <= 8 and not sorted_in and not sorted_out:
             sg, ntg = (4, 60) if _is_m4() else (8, 160)
+            if small_mpp:
+                # Four SIMD groups, two row blocks per group, four rows per block.
+                sg, ntg = 4, (n_slots * self.m_rows + 31) // 32
             kern = _make_unified_moe_kernel(self.n_cols, self.fids, "t1", rps=4, sg=sg, n_rg=self.n_rg, stage_rtr=self._stage_rtr)
             mt = _u32(self.m_rows, n_slots, x_div, ntg)
             return kern(
@@ -1402,20 +1421,15 @@ class UnifiedMoESide:
         if n_slots <= 256 and not sorted_in and not sorted_out:
             # T=2..32 pre-planned lean half-warp mc=4 + low-reg c3/c4 + lpr=8 (avoids 32-token MPP tile padding!)
             if plan is None:
-                # Use one planner for periodic chunks of up to 256 routed rows.
-                plan_cap = 256 if self._periodic or n_slots > 64 else 64
-                n_tg_p = 128 if self.n_experts <= 128 else 256
-                plan = _make_moe_plan_only_kernel(self.fids, plan_cap=plan_cap, n_experts=self.n_experts)(
-                    inputs=[eids_flat.astype(mx.uint32), self.exp_fid, _u32(n_slots)],
-                    grid=(n_tg_p, 1, 1),
-                    threadgroup=(n_tg_p, 1, 1),
-                    output_shapes=[(1 + 2 * plan_cap,)],
-                    output_dtypes=[mx.uint32],
-                )[0]
+                plan = self.plan_grouped(eids_flat)
             if _is_m4():
                 sg_g, rps_g = 8, 2
                 lpr_g = 16 if (self.n_cols == 2304 and n_slots > 32) else 8
                 ntg_g = 120 if (self.n_cols == 2304 and 40 < n_slots <= 56) else 160
+            elif small_mpp:
+                # Eight lanes per row double the coverage of the single-token grid.
+                sg_g, rps_g, lpr_g = 4, 4, 8
+                ntg_g = min(1024, (n_slots * self.m_rows + 63) // 64)
             else:
                 sg_g, rps_g, ntg_g, lpr_g = 8, 4, 160, 8
             kern = _make_unified_moe_kernel(self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g, n_rg=self.n_rg, stage_rtr=self._stage_rtr)

@@ -1386,38 +1386,8 @@ class DenseStage:
                 T,
                 self.fast_luts,
             )
-        if T == 1:
-            if _is_m4():
-                if self.total_out > 10000:
-                    rps, sg, ntg = 2, 4, 60
-                elif self.total_out <= 3072:
-                    rps, sg, ntg = 2, 4, 160
-                else:
-                    rps, sg, ntg = 1, 4, 160
-            else:
-                rps, sg, ntg = (2, 4, 160) if self.total_out <= 3072 else (2, 8, 160)
-            kern = _make_dense_stage_kernel(self.n, self.fids, 1, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts)
-            mt = _u32(self.total_out, self.n_mats, ntg)
-            return kern(
-                template=[("N_MATS", self.n_mats)],
-                inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
-                grid=(ntg * sg * 32, 1, 1),
-                threadgroup=(sg * 32, 1, 1),
-                output_shapes=[(1, self.total_out)],
-                output_dtypes=[mx.float32],
-            )[0]
         if T <= 8:
-            rps, sg, ntg = (2, 4, 40) if (_is_m4() and self.total_out <= 3072) else (1, 8, 160)
-            kern = _make_dense_stage_kernel(self.n, self.fids, T, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts)
-            mt = _u32(self.total_out, self.n_mats, ntg)
-            return kern(
-                template=[("N_MATS", self.n_mats)],
-                inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
-                grid=(ntg * sg * 32, 1, 1),
-                threadgroup=(sg * 32, 1, 1),
-                output_shapes=[(T, self.total_out)],
-                output_dtypes=[mx.float32],
-            )[0]
+            return self._matmul_small(x_rot_f16, T, self.n_mats, self.total_out)
         if W_cached is None and (self._matrix_luts or T <= 32):
             nt = min(4, (T + 7) // 8)
             return self.matmul_rotated_sg8_f16(self._pack_x_for_sg8(x_rot_f16, T, nt), T=T, nt=nt)
@@ -1431,18 +1401,27 @@ class DenseStage:
 
     def matmul_rotated_f16_prefix(self, x_rot_f16: mx.array, n_mats_sub: int, total_out_sub: int) -> mx.array:
         """T=1 prefix matmul over the first `n_mats_sub` matrices (`total_out_sub` rows), zero extra weight RAM."""
-        if _is_m4():
-            rps, sg, ntg = (2, 4, 60) if total_out_sub > 10000 else ((2, 4, 160) if total_out_sub <= 3072 else (1, 4, 160))
+        return self._matmul_small(x_rot_f16, 1, n_mats_sub, total_out_sub)
+
+    def _matmul_small(self, x: mx.array, tokens: int, n_mats: int, rows: int) -> mx.array:
+        if self._matrix_luts and rows >= 32768 and _has_mpp():
+            # Spread vocabulary buckets over more groups. Each pair of rows shares the input loads.
+            rps, sg, ntg = 2, 8, 640
+        elif tokens > 1:
+            rps, sg, ntg = (2, 4, 40) if _is_m4() and rows <= 3072 else (1, 8, 160)
+        elif _is_m4():
+            rps, sg, ntg = (2, 4, 60) if rows > 10000 else ((2, 4, 160) if rows <= 3072 else (1, 4, 160))
         else:
-            rps, sg, ntg = (2, 4, 160) if total_out_sub <= 3072 else (2, 8, 160)
-        kern = _make_dense_stage_kernel(self.n, self.fids, 1, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts)
-        mt = _u32(total_out_sub, n_mats_sub, ntg)
+            rps, sg, ntg = (2, 4, 160) if rows <= 3072 else (2, 8, 160)
+        kern = _make_dense_stage_kernel(
+            self.n, self.fids, tokens, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts,
+        )
         return kern(
-            template=[("N_MATS", n_mats_sub)],
-            inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
+            template=[("N_MATS", n_mats)],
+            inputs=[x.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, _u32(rows, n_mats, ntg)],
             grid=(ntg * sg * 32, 1, 1),
             threadgroup=(sg * 32, 1, 1),
-            output_shapes=[(1, total_out_sub)],
+            output_shapes=[(tokens, rows)],
             output_dtypes=[mx.float32],
         )[0]
 

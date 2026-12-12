@@ -387,6 +387,8 @@ class PackedQwen4MoEMLX:
         eids = part.reshape(-1).astype(mx.uint32)
         n_slots = eids.shape[0]
         sorted_cache = compute_moe_sorted_offsets(eids, self.E) if n_slots > _MAX_ROUTED_SLOTS else None
+        # Both projections address the same slots, even when their weight formats differ.
+        plan = self._gu_side.plan_grouped(eids) if 8 < n_slots <= _MAX_ROUTED_SLOTS else None
         if self.H == 2048 and x.dtype == mx.bfloat16 and is_gpu:
             xr_gu = _q4_rht2048_k(
                 inputs=[x, self.gu_s_in],
@@ -398,14 +400,15 @@ class PackedQwen4MoEMLX:
         else:
             xr_gu = _rot_apply_vec(x, self.gu_s_in, transpose=False).astype(mx.float16)
 
+        x_nv = None
         if self._gu_s_blk_all is not None:
-            x_rep = mx.repeat(x, k, axis=0)
-            xr_rep = mx.repeat(xr_gu, k, axis=0)
-            x_nv = _block16_rht_in_mx(x_rep, self._gu_s_blk_all[eids]).astype(mx.float16)
-            gu_y = self._gu_side(xr_rep, eids, x_div=1, sorted_cache=sorted_cache, x_raw_f16=x_nv)
-        else:
-            gu_y = self._gu_side(xr_gu, eids, x_div=k, sorted_cache=sorted_cache)
+            xr_gu = mx.repeat(xr_gu, k, axis=0)
+            x_nv = _block16_rht_in_mx(mx.repeat(x, k, axis=0), self._gu_s_blk_all[eids]).astype(mx.float16)
+        gu_y = self._gu_side(
+            xr_gu, eids, x_div=k if x_nv is None else 1, sorted_cache=sorted_cache, plan=plan, x_raw_f16=x_nv,
+        )
 
+        mid_nv = None
         if (
             self.I == 512
             and self._gu_s_out_all is None
@@ -420,16 +423,13 @@ class PackedQwen4MoEMLX:
                 output_shapes=[(n_slots, 512)],
                 output_dtypes=[mx.float16],
             )[0]
-            dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache)
         else:
             gu_out = _rotate_expert_output(gu_y, eids, self._gu_s_out_all, self._gu_out_mask).astype(x.dtype)
             mid = _pc_swiglu_c(gu_out, self.I)
             xr_dn = _rot_apply_vec(mid, self._dn_s_in_all[eids], transpose=False).astype(mx.float16)
             if self._dn_s_blk_all is not None:
                 mid_nv = _block16_rht_in_mx(mid, self._dn_s_blk_all[eids]).astype(mx.float16)
-                dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache, x_raw_f16=mid_nv)
-            else:
-                dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache)
+        dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache, plan=plan, x_raw_f16=mid_nv)
         dn_out = _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
 
         return _moe_reduce_c(dn_out, top_w, sh, x.shape[0], k, self.H)

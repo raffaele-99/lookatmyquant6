@@ -65,6 +65,7 @@ Exact BF16 fusions:
 #### Unpadded Small-Batch Matmuls
 
 Dense linear stages skip `T=2..8` to `16` padding during MTP verification.
+On MPP hardware, large vocabulary projections process two output rows per input load.
 
 #### Fused Metal Decode Kernels
 
@@ -78,6 +79,10 @@ Dedicated Metal kernels implement these decode operations:
 #### Periodic MoE Pair Lookup Tables
 
 Periodic MoE `GU` projections with `n >= 1024` use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`). Accumulation uses FP32.
+
+For 9 to 256 routed slots, both expert projections share one routing plan.
+Each projection reads its own weight formats.
+On MPP hardware, each periodic decode threadgroup contains four SIMD groups.
 
 #### Draft Vocabulary Pruning, Sparse Verification, and SSD-Embed Reuse
 

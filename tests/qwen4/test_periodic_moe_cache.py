@@ -65,6 +65,15 @@ def _legacy_side(args):
     return side
 
 
+@pytest.mark.parametrize("slots", [16, 32, 96, 256])
+def test_grouped_plan_is_independent_of_projection_formats(slots):
+    gu = ms.UnifiedMoESide(*_side_args(("rtr2", "rtr2p5"), 121))
+    dn = ms.UnifiedMoESide(*_side_args(("rtr3p5", "rtr3", "rtr2"), 122))
+    inputs = _inputs(slots, 128, 1)
+    plan = gu.plan_grouped(inputs[1])
+    np.testing.assert_array_equal(_run(dn, inputs, plan=plan), _run(dn, inputs))
+
+
 def test_40_periodic_layers_share_metal_kernels_and_match_legacy(monkeypatch):
     rng = np.random.default_rng(61)
     formats = _CANONICAL_PERIODIC_SLABS
