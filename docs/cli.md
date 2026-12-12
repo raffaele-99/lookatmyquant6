@@ -23,7 +23,8 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 | BF16 embeddings (1.02 GB) | Streamed (`os.pread`) | GPU-resident | `LAMQ_QWEN4_GPU_EMBED` |
 | Prefill chunk size | `256` to `1024` tokens | `256` to `1024` tokens | `--prefill-chunk N` |
 | KV cache format | `q8_0` | `q8_0` | `--global-kv` |
-| Native MTP drafter | Enabled (`3` steps) | Enabled (`3` steps) | `--no-mtp`, `--draft-steps` |
+| Native MTP on whole checkpoints | Enabled | Enabled | `--no-mtp`, `--draft-steps` |
+| Native MTP on split checkpoints | Disabled | Disabled | `--mtp` |
 | Server context limit | `262144` tokens | `262144` tokens | `--context N` |
 
 ### Prefill Chunk Size
@@ -61,7 +62,7 @@ lamq6 generate "$MODEL" --image chart.png --vision-mode auto \
 # Full 40.96 GB BF16 n-gram table (0 MB extra RAM)
 lamq6 generate "$MODEL" --full-table -p "What is 17 times 23? Show the steps." --stats
 
-# Disk-streaming split (3.5 GB peak RAM)
+# Disk-streaming split with the 3.5 GB checkpoint
 lamq6 generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB \
     --router-mode fast -p "What is 17 times 23? Show the steps." --stats
 

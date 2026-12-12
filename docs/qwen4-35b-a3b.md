@@ -36,7 +36,9 @@ Each tier ships in two storage editions with the same runtime memory usage:
 
 ### Disk-Streaming Splits (`qwen4-packed-1-split`)
 
-Split checkpoints keep dense layers, the output head, and hot routed experts in memory. Cold experts stream from storage through a 256 MB LRU cache.
+Split checkpoints keep dense layers, the output head, and hot routed experts in memory.
+The [cold expert cache](architecture.md#split-checkpoints) uses up to 256 MiB by default.
+The KV cache and temporary buffers need additional unified memory.
 
 - `5.3 GB` split: 1,956 hot experts in 4.59 GB memory.
 - `3.5 GB` split: 644 hot experts in 2.79 GB memory.
@@ -50,7 +52,7 @@ Repository: [`Qwen4-35B-A3B-LookAtMyQuant-mtp`](https://huggingface.co/shinmegam
 - Loads automatically on whole checkpoints.
 - Pass `--no-mtp` to disable.
 - Pass `--mtp` to enable on disk-streaming splits.
-- Default draft depth is `--draft-steps 3`.
+- See [speculative decoding](cli.md#speculative-decoding) for automatic and fixed draft lengths.
 
 ### Vision Encoder
 
