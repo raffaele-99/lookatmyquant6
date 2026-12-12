@@ -185,6 +185,30 @@ def _qsa_dense_causal(
     return tiles[0] if len(tiles) == 1 else mx.concatenate(tiles, axis=2)
 
 
+def _qsa_score_tiles(length: int, tile: int, vector: bool):
+    """Align uneven prefill tiles without changing which queries use split-K."""
+    if length <= tile:
+        yield 0, length
+        return
+    if not vector or tile < 16 or tile % 2 == 0 or tile % 3 == 0:
+        for start in range(0, length, tile):
+            yield start, min(tile, length - start)
+        return
+
+    # Only the last tile can contain eight or fewer queries here. It uses split-K.
+    # Preserve that tail and fold any new short remainder into the previous tile.
+    tail = length % tile
+    stop = length - tail if tail <= 8 else length
+    step = tile // 8 * 8
+    start = 0
+    while stop - start > step + 8:
+        yield start, step
+        start += step
+    yield start, stop - start
+    if stop < length:
+        yield stop, tail
+
+
 def _qsa_sparse_sdpa_fast(
     q: mx.array,
     iq: mx.array,
@@ -208,8 +232,8 @@ def _qsa_sparse_sdpa_fast(
     score_tile = max(4, min(64, (16 << 20) // max(1, h_idx * n_groups_max * 4)))
     kv_in = [*k_parts, *v_parts]
     outputs = []
-    for t in range(0, length, score_tile):
-        n = min(score_tile, length - t)
+    vector = use_fused_score and h_idx == 4 and iq.shape[-1] == 128
+    for t, n in _qsa_score_tiles(length, score_tile, vector):
         group_ids, counts = _select_qsa_indices(
             iq, groups_c, keys_f32_t, None,
             b=1, t=t, n=n, length=length, start=start, end=end, gs=gs, budget=budget,

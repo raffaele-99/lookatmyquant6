@@ -188,11 +188,13 @@ The host then submits work every four layers during prefill and decode.
 #### Fused Sparse-Gather QSA SDPA and Indexer Scoring
 
 A single Metal kernel computes sparse-gather online-softmax attention on `bf16`, `q8_0`, and `q4_0` KV caches.
-- Prefill executes in one pass.
-- Decode and verification use an 8-way split-K reduction in 8 KB threadgroup memory.
+- Prefill tiles with more than eight queries execute in one pass.
+- Smaller tiles use an eight-way split-K reduction in 8 KB of threadgroup memory.
 - The fused QSA indexer kernel removes 80 to 335 MB per token of FP32 copies at 64K to 256K context.
 - Tiles with four 128-channel heads can share each key load across two, three or four queries.
 - Vector sums preserve the FP32 reduction order for each query.
+- Prefill aligns uneven tiles to multiples of eight when this avoids partial vectors.
+- The final split-K tile keeps its original boundaries.
 - Metal reads compressed group indices and one causal length per query.
 - Each thread computes token positions and checks the partial group during the gather.
 

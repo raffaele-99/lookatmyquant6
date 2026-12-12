@@ -5,7 +5,52 @@ import pytest
 
 from runtime_mlx.common.dense_stage import _u32
 from runtime_mlx.common.metal_ops import make_sparse_gather_sdpa_kernel, qsa_score_kernel, qsa_score_multi_kernel
-from runtime_mlx.qwen4.kernels import _select_qsa_indices
+from runtime_mlx.qwen4.kernels import _qsa_score_tiles, _qsa_sparse_sdpa_fast, _select_qsa_indices
+
+
+def test_vector_score_tiles_preserve_split_k_boundaries():
+    for tile in range(4, 65):
+        for length in (1, 8, 9, 32, 256, 512, 1024, 2 * tile + 3, 3 * tile + 8, 4 * tile + 9):
+            regular = [(i, min(tile, length - i)) for i in range(0, length, tile)]
+            assert list(_qsa_score_tiles(length, tile, False)) == regular
+            plan = list(_qsa_score_tiles(length, tile, True))
+            assert [(i, n) for i, n in regular if n <= 8] == [(i, n) for i, n in plan if n <= 8]
+            end = 0
+            for i, n in plan:
+                assert i == end and 0 < n <= 64
+                end = i + n
+            assert end == length
+            if tile < 16 or tile % 2 == 0 or tile % 3 == 0:
+                assert plan == regular
+    assert list(_qsa_score_tiles(55, 17, True)) == [(0, 16), (16, 16), (32, 19), (51, 4)]
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_aligned_prefill_matches_original_qsa_tiles(monkeypatch):
+    from runtime_mlx.qwen4 import kernels
+
+    # Exercise the full-window tile shape with a small cache.
+    end, n = 8192, 55
+
+    def tensor(*shape):
+        return mx.random.normal(shape, dtype=mx.bfloat16)
+
+    q, iq = tensor(1, 16, n, 256), tensor(1, n, 4, 128)
+    groups = tensor(1, end // 4, 128)
+    kv = [mx.quantize(tensor(1, 2, end, 256), group_size=32, bits=4) for _ in range(2)]
+    mx.eval(*kv)
+
+    def attend(align):
+        def tiles(length, tile, vector):
+            assert vector
+            return _qsa_score_tiles(length, 17, align)
+
+        monkeypatch.setattr(kernels, "_qsa_score_tiles", tiles)
+        return _qsa_sparse_sdpa_fast(
+            q, iq, groups, None, *kv, start=end - n, end=end, gs=4, budget=2048, bits=4, use_fused_score=True,
+        )
+
+    assert mx.array_equal(attend(True), attend(False)).item()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
