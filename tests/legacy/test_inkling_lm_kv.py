@@ -537,8 +537,10 @@ class TestInklingLMKV(unittest.TestCase):
         layer.has_qkv_out_rot = False
         layer.o_out_rot = None
 
-        w_qkv = mx.array(rng.normal(0.0, 0.05, size=(8576, 2304)).astype(np.float32))
-        w_o = mx.array(rng.normal(0.0, 0.05, size=(2304, 3072)).astype(np.float32))
+        # Use fan-in scaling, with two residual branches per decoder layer.
+        w_qkv = mx.array(rng.normal(0.0, 1 / math.sqrt(2304), size=(8576, 2304)).astype(np.float32))
+        out_std = 1 / math.sqrt(3072 * 2 * cfg_lm.num_hidden_layers)
+        w_o = mx.array(rng.normal(0.0, out_std, size=(2304, 3072)).astype(np.float32))
         def _qkv_parts(x_rot: mx.array, T: int, W_cached=None):
             x3 = x_rot.reshape(5, T, 2304).astype(mx.float32)
             return (
@@ -550,7 +552,8 @@ class TestInklingLMKV(unittest.TestCase):
             )
 
         layer.qkv_stage = SimpleNamespace(
-            signs_in=mx.ones((2304,), dtype=mx.float32),
+            # The fused transform reads one sign row per projection.
+            signs_in=mx.ones((5, 2304), dtype=mx.float32),
             matmul_rotated_f16=lambda x_rot, T, W_cached=None: mx.concatenate(_qkv_parts(x_rot, T, W_cached), axis=-1),
             matmul_rotated_sg8_f16=lambda x_rot, T, **kw: mx.concatenate(_qkv_parts(x_rot, T), axis=-1),
             matmul_rotated_f16_parts=_qkv_parts,
@@ -587,6 +590,10 @@ class TestInklingLMKV(unittest.TestCase):
         self.assertLess(c_lm.kv_bytes(), c_fp.kv_bytes())
         rel_dec = float(mx.linalg.norm(y_dec_lm.astype(mx.float32) - y_dec_fp.astype(mx.float32)) / mx.linalg.norm(y_dec_fp.astype(mx.float32)))
         self.assertLess(rel_dec, 0.05)
+        # Check the attention contribution independently so the residual cannot hide a bypassed KV path.
+        attention_error = float(mx.linalg.norm(y_dec_lm - y_dec_fp))
+        self.assertGreater(attention_error, 0.0)
+        self.assertLess(attention_error, 0.5 * float(mx.linalg.norm(y_dec_fp - h_dec)))
 
         # 2. Miniature Inkling2LoopPackedMLX end-to-end with LAMQ_GLOBAL_KV + LAMQ_GLOBAL_KV_PLAN + LAMQ_SHARED_LOOP_KV
         with tempfile.TemporaryDirectory() as td:
