@@ -28,8 +28,9 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 
 ### Prefill Chunk Size
 
-Whole checkpoints use adaptive chunks on Macs with MPP and at least 24 GiB of unified memory.
+The runtime uses adaptive chunks on Macs with MPP and at least 24 GiB of unified memory.
 The runtime subtracts active MLX memory and pending KV allocations from the recommended Metal working set.
+For split checkpoints, it reserves another 512 MiB for the cold expert cache and disk reads.
 
 | Remaining space | Tokens per chunk |
 |---|---:|

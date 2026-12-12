@@ -287,10 +287,13 @@ class FusedDenseStageMLX:
 def default_qwen4_prefill_chunk(*, pending_bytes: int = 0, split: bool = False) -> int:
     """Choose a prompt chunk after reserving space for the requested context."""
     mem = apple_silicon_memory_bytes()
-    if not split and mem >= 24 << 30:
+    if mem >= 24 << 30:
         working_set = int(mx.device_info().get("max_recommended_working_set_size", 0))
         if working_set and _has_mpp():
             available = working_set - mx.get_active_memory() - pending_bytes
+            if split:
+                # The host cache and in-flight cold batches are outside MLX.
+                available -= 512 << 20
             if available >= 2 << 30:
                 return 1024
             if available >= 1280 << 20:

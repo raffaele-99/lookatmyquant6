@@ -74,9 +74,12 @@ def test_mpp_chunk_reserves_future_cache(monkeypatch):
     assert linear.default_qwen4_prefill_chunk(pending_bytes=2 << 30) == 1024
     assert linear.default_qwen4_prefill_chunk(pending_bytes=(2 << 30) + 1) == 512
     assert linear.default_qwen4_prefill_chunk(pending_bytes=3 << 30) == 256
-    assert linear.default_qwen4_prefill_chunk(split=True) == 256
+    assert linear.default_qwen4_prefill_chunk(split=True, pending_bytes=1536 << 20) == 1024
+    assert linear.default_qwen4_prefill_chunk(split=True, pending_bytes=(1536 << 20) + 1) == 512
+    assert linear.default_qwen4_prefill_chunk(split=True, pending_bytes=2305 << 20) == 256
     monkeypatch.setattr(linear, "_has_mpp", lambda: False)
     assert linear.default_qwen4_prefill_chunk() == 256
+    assert linear.default_qwen4_prefill_chunk(split=True) == 256
     info["memory_size"] = 32 << 30
     assert linear.default_qwen4_prefill_chunk() == 512
 
