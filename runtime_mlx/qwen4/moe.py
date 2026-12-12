@@ -43,6 +43,7 @@ from ..common.repack import (
 )
 from .kernels import _q4_rht2048_k, _q4_swiglu_rht512_k
 from .linear import FusedDenseStageMLX, _make_packed_linear, _packed_matvec_mx
+from .split_moe import SplitExpertsMLX
 from .ops import (
     _block16_rht_in_mx,
     _fa_gate_c,
@@ -254,10 +255,15 @@ class PackedQwen4MoEMLX:
 
         # Build zero-sync single-launch Metal 4 UnifiedMoESide for whole-RAM models (H%256==0, I%256==0)
         self._fast_moe = False
+        self._split_experts = None
         if will_build_fast:
             self._init_fast_mlx_moe(em, fast_luts, raw_signs_np)
         elif self.is_split:
             mx.eval(self.gu_slabs, self.dn_slabs, self.gu_s_in, self.router_w)
+            if self._streamed_sides and SplitExpertsMLX.supports(self, em):
+                self._split_experts = SplitExpertsMLX(self)
+                self.gu_slabs.clear()
+                self.dn_slabs.clear()
 
     def _unpack_output_signs(self, side: str, fmt: str, bits, width: int) -> mx.array | None:
         if bits is None or fmt in self._disabled_out_rot[side]:
@@ -469,6 +475,16 @@ class PackedQwen4MoEMLX:
         sh = _fa_gate_c(sh, _steering_linear(x, self.shared_gate_w))
 
         part, top_w = _moe_route_c(x, self.router_w, k, kth, self.cfg.norm_topk_prob)
+
+        if self._split_experts is not None:
+            # A final single-token chunk uses the original T=1 reduction order.
+            block = max(1, _MAX_ROUTED_SLOTS // k)
+            tail = N % block
+            if N > block and 0 < tail * k <= 8:
+                main = self._split_experts(x[:-tail], part[:-tail], top_w[:-tail], sh[:-tail])
+                last = self._split_experts(x[-tail:], part[-tail:], top_w[-tail:], sh[-tail:])
+                return mx.concatenate([main, last]).reshape(B, T, H)
+            return self._split_experts(x, part, top_w, sh).reshape(B, T, H)
 
         if self._fast_moe:
             # The sorted MPP planner uses 32-bit slot indices. Limit the intermediate

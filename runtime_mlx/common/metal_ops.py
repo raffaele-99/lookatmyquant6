@@ -119,22 +119,31 @@ _RHT2048_MULTI_SRC = (
 
 # Fused SwiGLU + 512-point RHT: grid=(N_slots * 256, 1, 1), threadgroup=(256, 1, 1).
 # Inputs: gu[N_slots, 1024] (f32), s_dn[E, 512] (f32), eids[N_slots] (u32) -> y[N_slots, 512] (f16).
-_SWIGLU_RHT512_SRC = """
+_RHT512_HEADER = """
     // 1-barrier SwiGLU + 512-point WHT (H_8 (x) H_64 via register pair + simd_shuffle_xor + 1 TG barrier).
     const uint slot = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x; // 0..255
     const uint lane = thread_index_in_simdgroup; // 0..31
     const uint eid = eids[slot];
-    const device float* gp = gu + (ulong)slot * 1024u;
-    const device float* up = gp + 512u;
     const device float* sp = s_dn + (ulong)eid * 512u;
     const uint base = tid * 2u;
+"""
+_SWIGLU_RHT512_INPUT = """
+    const device float* gp = gu + (ulong)slot * 1024u;
+    const device float* up = gp + 512u;
     const float g0 = (float)(bfloat16_t)gp[base];
     const float u0 = (float)(bfloat16_t)up[base];
     float v0 = (float)(bfloat16_t)((g0 / (1.0f + metal::precise::exp(-g0))) * u0) * sp[base];
     const float g1 = (float)(bfloat16_t)gp[base + 1u];
     const float u1 = (float)(bfloat16_t)up[base + 1u];
     float v1 = (float)(bfloat16_t)((g1 / (1.0f + metal::precise::exp(-g1))) * u1) * sp[base + 1u];
+"""
+_RHT512_INPUT = """
+    const device bfloat16_t* mp = mid + (ulong)slot * 512u;
+    float v0 = (float)mp[base] * sp[base];
+    float v1 = (float)mp[base + 1u] * sp[base + 1u];
+"""
+_RHT512_BODY = """
     { float a = v0; v0 = a + v1; v1 = a - v1; }
     #pragma unroll
     for (uint s = 0; s < 5u; s++) {
@@ -186,7 +195,13 @@ swiglu_rht512_kernel = mx.fast.metal_kernel(
     name="lamq_swiglu_rht512_f16",
     input_names=["gu", "s_dn", "eids"],
     output_names=["y"],
-    source=_SWIGLU_RHT512_SRC,
+    source=_RHT512_HEADER + _SWIGLU_RHT512_INPUT + _RHT512_BODY,
+)
+rht512_kernel = mx.fast.metal_kernel(
+    name="lamq_rht512_f16",
+    input_names=["mid", "s_dn", "eids"],
+    output_names=["y"],
+    source=_RHT512_HEADER + _RHT512_INPUT + _RHT512_BODY,
 )
 
 

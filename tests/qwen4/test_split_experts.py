@@ -70,3 +70,91 @@ def test_cold_reads_with_disabled_cache_and_short_file(tmp_path):
     finally:
         store.close()
     store.close()
+
+
+def test_cold_batches_cover_every_slot_once():
+    from runtime_mlx.qwen4.split_moe import _cold_batches
+
+    rng = np.random.default_rng(612)
+    ids = rng.integers(0, 256, 8192)
+    ids[::2] = 237
+    cold = np.flatnonzero(ids > 10)
+    covered = []
+    for pos, experts, local in _cold_batches(ids, cold):
+        assert 0 < len(experts) <= 32
+        assert 0 < len(pos) <= 256
+        np.testing.assert_array_equal(experts[local], ids[pos])
+        covered.extend(pos)
+    np.testing.assert_array_equal(np.sort(covered), cold)
+
+
+def test_split_batches_match_individual_expert_reductions(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+
+    from runtime_mlx.common.dense_stage import build_fast_luts
+    from runtime_mlx.qwen4.moe import PackedQwen4MoEMLX, _StreamedMoESide
+    from runtime_mlx.qwen4.split_moe import SplitExpertsMLX
+
+    rng = np.random.default_rng(909)
+    layer = PackedQwen4MoEMLX.__new__(PackedQwen4MoEMLX)
+    layer.layer_idx, layer.H, layer.I, layer.E = 0, 2048, 512, 256
+    layer.gu_s_in = mx.array(rng.choice([-1, 1], layer.H), mx.float32)
+    layer._disabled_out_rot = {"gu": set(), "dn": set()}
+    layer.gu_slabs, layer.dn_slabs = {}, {}
+    layer._streamed_sides = {}
+    tables = {f: mx.array(rng.normal(size=4096), mx.float16) for f in ("rtr2", "rtr3")}
+    layer.gu_luts = layer.dn_luts = tables
+    fast = build_fast_luts(tables)
+    data = bytearray()
+    parts = []
+    for side, m, n, slabs in (("gu", 1024, 2048, layer.gu_slabs), ("dn", 2048, 512, layer.dn_slabs)):
+        # Alternate resident and cold IDs. Reverse the down projection's resident slot order.
+        slots = np.full(256, -1, np.int32)
+        slots[:16:2] = np.arange(8) if side == "gu" else np.arange(7, -1, -1)
+        setattr(layer, side + "_slot", slots)
+        fmt = "rtr2" if side == "gu" else "rtr3"
+        setattr(layer, side + "_fmt", np.full(256, codec.FMT_TO_ID[fmt], np.uint8))
+        layer._streamed_sides[side] = _StreamedMoESide([fmt], tables, fast, m, n)
+        items = {
+            "codes": rng.integers(2**32, size=(9, m, n * int(fmt[-1]) // 32), dtype=np.uint32),
+            "scales": rng.uniform(0.005, 0.02, (9, m)).astype(np.float16),
+        }
+        if side == "dn":
+            items["s_in_bits"] = rng.integers(256, size=(9, n // 8), dtype=np.uint8)
+        slabs[fmt] = {}
+        for name, values in items.items():
+            if name == "s_in_bits":
+                slabs[fmt]["s_in"] = mx.array(codec.unpack_signs_np(values[:-1]), mx.float32)
+            else:
+                slabs[fmt][name] = mx.array(values[:-1])
+            one = values[-1]
+            parts.append({"side": side, "name": name, "nbytes": one.nbytes, "shape": one.shape, "dtype": str(one.dtype)})
+            data.extend(one.tobytes())
+    # Multiple IDs share a disk record so this test only needs one temporary expert.
+    (tmp_path / "cold.bin").write_bytes(data)
+    record = {"gu_fmt": "rtr2", "dn_fmt": "rtr3", "offset": 0, "nbytes": len(data), "parts": parts}
+    meta = {"cold_file": "cold.bin", "cold_index": {int(i): record for i in np.flatnonzero(layer.gu_slot < 0)}}
+    layer.cold_store = ColdExpertBlobStore(tmp_path, [{"experts": meta}])
+    try:
+        assert SplitExpertsMLX.supports(layer, meta)
+        batch = SplitExpertsMLX(layer)
+        for t, count in [(1, 0), (1, 3), (4, 1), (5, 8), (32, 0), (36, 2)]:
+            ids = np.tile(np.arange(0, 16, 2, dtype=np.uint32), (t, 1))
+            ids[:, :count] = rng.integers(16, 64, (t, count))
+            rng.permuted(ids, axis=1, out=ids)
+            args = (
+                mx.array(rng.normal(size=(t, 2048)), mx.bfloat16),
+                mx.array(ids),
+                mx.array(rng.uniform(size=(t, 8)), mx.float32),
+                mx.array(rng.normal(size=(t, 2048)), mx.bfloat16),
+            )
+            reference = mx.concatenate([
+                layer._stream_experts(*(a[i:i + 32] for a in args)) for i in range(0, t, 32)
+            ])
+            assert mx.array_equal(batch(*args), reference).item()
+        layer.dn_slabs["rtr3"]["s_out"] = mx.ones((8, 2048))
+        assert not SplitExpertsMLX.supports(layer, meta)
+    finally:
+        layer.cold_store.close()

@@ -113,6 +113,13 @@ The cold expert cache reads independent misses with up to six workers.
 NumPy views share the original disk record.
 The cache counts the complete record against its memory limit.
 
+`qwen4/split_moe.py` batches trellis experts without output rotations.
+The runtime packs resident weights once and keeps signs only for resident experts.
+Metal can process resident experts while the host prepares the next disk batch.
+Each disk batch contains at most 32 experts and 256 routed slots.
+The split path applies the 512-point Hadamard transform after MLX rounds the activation.
+The final reduction restores the original router order.
+
 ### Prefill and Long-Context Path
 
 #### Streamed Inputs
