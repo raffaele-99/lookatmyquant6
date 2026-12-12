@@ -85,6 +85,8 @@ During MTP drafting, `DenseStage.matmul_rotated_f16_prefix` scores only the firs
 
 Target verification scores the full 248,320-token vocabulary. Sampling verification uses sparse top-K rejection sampling.
 
+Sampling and QSA share the [block selection algorithm](#group-selection-scaling).
+
 On Macs with 24 GB RAM or less, streamed BF16 embeddings reuse draft lookups across verification and teacher forcing. This cuts `os.pread` calls per MTP cycle from 9 to 4.
 
 ### Prefill and Long-Context Path
@@ -130,7 +132,11 @@ A single Metal kernel computes sparse-gather online-softmax attention on `bf16`,
 
 #### Group Selection Scaling
 
-`score_tile` scales down to `4` so temporary buffers stay at or below 16 MiB up to 1M context. When group count exceeds 2,048, top-K selection uses `mx.argpartition`.
+`score_tile` decreases to four queries to limit temporary score buffers.
+For wide GPU rows, `common/topk.py` ranks blocks by their maximum scores.
+Only the best K blocks can contain the best K scores.
+The final sort uses the original index order to resolve ties.
+Smaller rows use direct selection.
 
 ### Streaming Disk Cache Implementation
 

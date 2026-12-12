@@ -22,6 +22,7 @@ from ..common.metal_ops import (
     swiglu_rht512_kernel as _q4_swiglu_rht512_k,
 )
 from ..common.dense_stage import _u32
+from ..common.topk import block_topk_indices
 
 # Fused Qwen4 HC residual combine + next group-2048 RMSNorm in 1 Metal launch (exact bfloat16 parity)
 _QWEN4_HC_COMBINE_NORM_SRC = """
@@ -124,7 +125,10 @@ def _select_qsa_indices(
             iq_tile = iq_sub.reshape(b, n * iq.shape[2], -1).astype(mx.float32)
             scores = mx.maximum(iq_tile @ keys_f32_t[:, :, :n_groups], 0).reshape(b, n, iq.shape[2], n_groups).sum(axis=2)
             scores = mx.where(candidates < complete, scores, -mx.inf)
-        if allow_argpartition and n_groups > 2048:
+        ranked = block_topk_indices(scores, keep) if allow_argpartition else None
+        if ranked is not None:
+            selected = ranked.astype(mx.int32)
+        elif allow_argpartition and n_groups > 2048:
             selected = mx.argpartition(-scores, keep, axis=-1)[..., :keep].astype(mx.int32)
         else:
             selected = mx.argsort(-scores, axis=-1)[..., :keep].astype(mx.int32)

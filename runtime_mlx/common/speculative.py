@@ -7,6 +7,8 @@ from contextlib import nullcontext
 import mlx.core as mx
 import numpy as np
 
+from .topk import block_topk_indices
+
 
 def _temp_softmax(logits: mx.array, temp: float) -> mx.array:
     """Convert shifted logits to float32 probabilities at temperature `temp`."""
@@ -94,13 +96,18 @@ def sparse_topk_probs(logits: mx.array, temp: float, top_p: float, top_k: int) -
     """Return sparse `(top_idx[..., K], top_probs[..., K])` without allocating a full-vocab array."""
     logits = logits.astype(mx.float32)
     vocab = int(logits.shape[-1])
+    ordered = False
     if 0 < top_k < vocab:
-        top_idx = mx.argpartition(-logits, top_k, axis=-1)[..., :top_k]
+        top_idx = block_topk_indices(logits, top_k)
+        if top_idx is None:
+            top_idx = mx.argpartition(-logits, top_k, axis=-1)[..., :top_k]
+        else:
+            ordered = True
         top_vals = mx.take_along_axis(logits, top_idx, axis=-1)
     else:
         top_idx = mx.broadcast_to(mx.arange(vocab, dtype=mx.uint32), logits.shape)
         top_vals = logits
-    if 0.0 < top_p < 1.0:
+    if not ordered and 0.0 < top_p < 1.0:
         sub_ord = mx.argsort(-top_vals, axis=-1)
         top_idx = mx.take_along_axis(top_idx, sub_ord, axis=-1)
         top_vals = mx.take_along_axis(top_vals, sub_ord, axis=-1)
