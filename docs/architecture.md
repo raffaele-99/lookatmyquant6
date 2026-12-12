@@ -194,6 +194,18 @@ Run the full pure-MLX Python test suite with zero PyTorch dependency:
 
 This command runs all tests in `tests/unit/`, `tests/qwen4/`, and `tests/legacy/`. `tests/unit/test_chat_browser.py` skips automatically unless Playwright is installed.
 
+Compare Qwen4 revisions with the same local checkpoint and MTP directories.
+Use the same benchmark script for both revisions.
+
+```sh
+PYTHONPATH=. .venv/bin/python tests/qwen4/benchmark_decode.py "$CHECKPOINT" "$MTP"
+```
+
+Run zero warms each case with nine tokens.
+The measured runs generate 65 tokens per case and ignore stop tokens.
+Compare the prompt and output hashes before you compare timing results.
+Decode timing excludes the first token.
+
 Run native Swift unit tests and verify the signed macOS app bundle:
 
 ```sh
