@@ -323,12 +323,25 @@ def encode_prompt(
     return _unwrap_ids(tokenizer.encode(prompt))
 
 
+def _byte_level_backend(tokenizer):
+    """Use the fast tokenizer directly only when decoded chunks concatenate unchanged."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or getattr(tokenizer, "clean_up_tokenization_spaces", False):
+        return None
+    try:
+        from tokenizers.decoders import ByteLevel
+    except ImportError:
+        return None
+    return backend if isinstance(getattr(backend, "decoder", None), ByteLevel) else None
+
+
 class _IncrementalDecoder:
     """Decode emitted token IDs incrementally using mlx_lm's detokenizer when available."""
 
     def __init__(self, tokenizer):
         self._tokenizer = tokenizer
         self._detok = getattr(tokenizer, "detokenizer", None)
+        self._byte_level = _byte_level_backend(tokenizer) if self._detok is None else None
         self._tokens: list[int] = []
         self._printed = ""
         if self._detok is not None:
@@ -346,6 +359,14 @@ class _IncrementalDecoder:
                     parts.append(seg)
             return "".join(parts)
         self._tokens.extend(int(t) for t in token_ids)
+        if self._byte_level is not None:
+            text = self._byte_level.decode(self._tokens, skip_special_tokens=True)
+            # A token can end in the middle of a UTF-8 character. Delay the
+            # chunk until the remaining bytes arrive or the stream ends.
+            if text.endswith("\ufffd"):
+                return ""
+            self._tokens.clear()
+            return text
         full = self._tokenizer.decode(self._tokens, skip_special_tokens=True)
         delta = full[len(self._printed) :]
         self._printed = full
@@ -355,6 +376,10 @@ class _IncrementalDecoder:
         if self._detok is not None:
             self._detok.finalize()
             return self._detok.last_segment or ""
+        if self._byte_level is not None and self._tokens:
+            text = self._byte_level.decode(self._tokens, skip_special_tokens=True)
+            self._tokens.clear()
+            return text
         return ""
 
 

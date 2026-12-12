@@ -97,6 +97,11 @@ After the last prompt snapshot, generation keeps one indexer ring at the first d
 This removes the per-token raw history allocation during uncached generation.
 The last verification block skips cache repairs when generation ends.
 
+#### Text Streaming
+
+The CLI and Python API decode new byte-level tokens incrementally.
+The decoder holds incomplete UTF-8 sequences until the next chunk or the end of the stream.
+
 ### Prefill and Long-Context Path
 
 #### Streamed Inputs
