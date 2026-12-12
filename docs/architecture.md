@@ -80,10 +80,7 @@ Dedicated Metal kernels implement these decode operations:
 
 Periodic MoE `GU` projections with `n >= 1024` use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`). Accumulation uses FP32.
 
-For 9 to 256 routed slots, both expert projections share one routing plan.
-Each projection reads its own weight formats.
-The shared MoE dispatcher has no model imports.
-On MPP hardware, each periodic decode threadgroup contains four SIMD groups.
+Both expert projections share one routing plan for 9 to 256 routed slots.
 
 #### Draft Vocabulary Pruning, Sparse Verification, and SSD-Embed Reuse
 
@@ -91,101 +88,47 @@ During MTP drafting, `DenseStage.matmul_rotated_f16_prefix` scores only the firs
 
 Target verification scores the full 248,320-token vocabulary. Sampling verification uses sparse top-K rejection sampling.
 
-Sampling and QSA share the [block selection algorithm](#group-selection-scaling).
-
 On Macs with 24 GB RAM or less, streamed BF16 embeddings reuse draft lookups across verification and teacher forcing. This cuts `os.pread` calls per MTP cycle from 9 to 4.
 
 #### Prompt Lookup
 
-Automatic greedy text generation with native MTP checks for repeated passages.
-`common/prompt_lookup.py` indexes the preceding 12 tokens in the prompt and generated text.
-The position table uses at most 2 MiB per request.
-The runtime checks the complete suffix before it proposes a continuation.
-The target verifies each candidate and supplies the first correction.
-A complete match permits up to seven proposals in the next block.
-The target batches eight rows as two four-row tiles for quantised projections.
-This preserves the rounding order of the default verification block.
-Shorter final blocks use the default draft depth or fewer proposals.
-After a poor match, the learned drafter handles four blocks.
-The MTP cache receives only verified target states.
-
-#### Native MTP Cache
-
-Teacher forcing computes only the KV and indexer updates for accepted target states.
-The prompt cache retains the raw indexer history for arbitrary rewinds.
-After the last prompt snapshot, generation keeps one indexer ring at the first draft position.
-This removes the per-token raw history allocation during uncached generation.
-The last verification block skips cache repairs when generation ends.
-
-#### Text Streaming
-
-The CLI and Python API decode new byte-level tokens incrementally.
-The decoder holds incomplete UTF-8 sequences until the next chunk or the end of the stream.
-The server checks the final `<` in each text fragment for a partial tag.
-It buffers tool arguments without copying the entire call for each token.
+During greedy text generation, native MTP can reuse passages that match the last 12 tokens.
+`common/prompt_lookup.py` proposes up to seven tokens after a full match.
+The target splits eight-row quantised projections into four-row tiles to preserve rounding.
+During generation, MTP keeps one rewind point for rejected drafts.
 
 #### Split Checkpoints
 
-The cold expert cache reads independent misses with up to six workers.
-NumPy views share the original disk record.
-The cache counts the complete record against its memory limit.
-Split models divide this budget among layers with cold experts.
-Each layer retains frequently used records and reduces older access scores after each batch.
+`qwen4/split_moe.py` runs resident experts while up to six workers read cold experts.
+Each disk batch holds up to 32 experts and 256 routed slots.
+Both projections share the same read buffer.
+Each layer caches frequently used experts within its share of the [memory budget](qwen4-35b-a3b.md#disk-streaming-splits-qwen4-packed-1-split).
 
-`qwen4/split_moe.py` batches trellis experts without output rotations.
-The runtime packs resident weights once and keeps signs only for resident experts.
-Metal can process resident experts while the host prepares the next disk batch.
-Above 256 resident slots, the runtime groups rows by expert before it divides them into batches.
-Each disk batch contains at most 32 experts and 256 routed slots.
-The reader places standard expert records in one buffer.
-Both projections share its codes and scales through separate offsets.
-The cache copies only the records it retains from this buffer.
-The split path applies the 512-point Hadamard transform after MLX rounds the activation.
-The final reduction restores the original router order.
+#### Text Streaming
+
+The CLI and Python API retain incomplete UTF-8 sequences between chunks.
+The server buffers tool arguments without copying the entire call for each token.
 
 ### Prefill and Long-Context Path
 
-#### Streamed Inputs
-
-The embedding reader transfers the original 16-bit rows to MLX.
-Single-token reads skip sorting and deduplication.
-Both storage modes honour the checkpoint row map.
-
-The n-gram table reader groups disk reads into batches for each worker.
-Each longer n-gram reuses the shorter hash and adds one XOR term.
-For chunks of at least 128 tokens, one CPU worker reads ahead while Metal finishes the current chunk.
-Only the model thread updates the prompt history.
-Small requests share one inverse Hadamard transform across quantised buckets.
-Large requests process each bucket separately to limit temporary memory.
+For chunks of at least 128 tokens, a worker reads the next n-gram table batch during GPU execution.
+On Macs below 28 GiB, prefill caps unused MLX buffers at 512 MiB for inputs of at least 256 tokens.
 
 #### Dynamic-T Metal GDN Prefill
 
-The convolution, recurrence and output gate each use one Metal launch per chunk.
-At 32 or more tokens, each SIMD group updates four state rows for the 128-channel heads.
-Each lane computes one token's gates for a group of 32 tokens.
-The recurrence consumes these gates in token order.
-Verification retains the convolution inputs and the previous recurrent state.
-After rejection, a separate kernel restores only the retained state.
+Convolution, recurrence and the output gate each use one Metal launch per chunk.
+For 128-channel heads, each SIMD group updates four state rows in batches of at least 32 tokens.
+After a rejected draft, the recurrence replays only the accepted prefix.
 
 #### Neural Accelerator (MPP) MoE Prefill
 
 Whole-RAM MoE prefill uses these optimisations:
-- Up to 8192 routed slots per MPP dispatch
-- 64-token expert tiles for 4096 or more routed slots
-- 32-token expert tiles for smaller dispatches
+- Up to 8,192 routed slots per dispatch
+- 64-token expert tiles from 4,096 slots, otherwise 32-token tiles
 - Shared sorted expert offsets between `GU` and `DN`
 - `rtr2` and `rtr3` pair lookup tables inside `dec_mpp`
 
-The [prefill chunk size](cli.md#prefill-chunk-size) depends on the available unified memory.
-Automatic batching groups complete blocks within each attention mode.
-The router, HC down projections and MTP retain their original row blocks to preserve rounding.
-The rotary tables grow only when a requested position exceeds their capacity.
-The runtime computes new angles once and reuses them for both halves of each rotation.
-
-#### GPU Scheduling
-
-Whole checkpoints submit the first layer before the host reads the n-gram table.
-The host then submits work every four layers during prefill and decode.
+Larger [prefill chunks](cli.md#prefill-chunk-size) retain the original router and MTP block sizes to preserve rounding.
 
 #### Fused Sparse-Gather QSA SDPA and Indexer Scoring
 
@@ -193,22 +136,15 @@ A single Metal kernel computes sparse-gather online-softmax attention on `bf16`,
 - Prefill tiles with more than eight queries execute in one pass.
 - Smaller tiles use an eight-way split-K reduction in 8 KB of threadgroup memory.
 - The fused QSA indexer kernel removes 80 to 335 MB per token of FP32 copies at 64K to 256K context.
-- Tiles with four 128-channel heads can share each key load across two, three or four queries.
-- Vector sums preserve the FP32 reduction order for each query.
-- Prefill aligns uneven tiles to multiples of eight when this avoids partial vectors.
-- The final split-K tile keeps its original boundaries.
-- Metal reads compressed group indices and one causal length per query.
-- Each thread computes token positions and checks the partial group during the gather.
+- The indexer shares each key load across up to four queries without changing FP32 reduction order.
+- Prefill aligns uneven tiles to multiples of eight and preserves the final split-K boundary.
+- Metal reads group indices and causal lengths directly.
 
 #### Group Selection Scaling
 
-`score_tile` decreases to four queries to limit temporary score buffers.
-For wide GPU rows, `common/topk.py` ranks blocks by their maximum scores.
-The Metal scorer pads long rows to multiples of 1,024 groups.
-This lets consecutive decode steps reuse the same compiled graph.
-Only the best K blocks can contain the best K scores.
-The final sort uses the original index order to resolve ties.
-Smaller rows use direct selection.
+The indexer pads long rows to multiples of 1,024 groups so consecutive steps reuse the compiled graph.
+For wide rows, QSA and sampling use `common/topk.py` to rank blocks by maximum score.
+The final sort covers only the best K blocks and favours lower indices for ties.
 
 ### Streaming Disk Cache Implementation
 
@@ -224,43 +160,24 @@ Run the full pure-MLX Python test suite with zero PyTorch dependency:
 
 This command runs all tests in `tests/unit/`, `tests/qwen4/`, and `tests/legacy/`. `tests/unit/test_chat_browser.py` skips automatically unless Playwright is installed.
 
-Compare Qwen4 revisions with the same local checkpoint and MTP directories.
-Use the same benchmark script for both revisions.
-The script limits unused MLX buffers to 512 MiB, as the server does.
+### Qwen4 Benchmarks
+
+Use the same local checkpoint, MTP and script for both revisions.
+Set `PYTHONPATH` to the source directory under test.
+Compare prompt and output hashes before comparing [timings](benchmarks.md#apple-m6-runtime-comparison).
 
 ```sh
 PYTHONPATH=. .venv/bin/python tests/qwen4/benchmark_decode.py "$CHECKPOINT" "$MTP"
-```
 
-Run zero warms each case with nine tokens.
-The measured runs generate 65 tokens per case and ignore stop tokens.
-Compare the prompt and output hashes before you compare timing results.
-Decode timing excludes the first token.
-
-To compare code generation at the context limit, select a directory on an external SSD.
-
-```sh
+# Fill 262,079 positions and reuse the same disk prompt cache on an external SSD.
 PYTHONPATH=. .venv/bin/python tests/qwen4/benchmark_decode.py "$CHECKPOINT" "$MTP" \
   --length 262079 --long-cache-dir "$EXTERNAL_DIR"
-```
 
-This test uses Q4 KV and the same code request after a catalogue excerpt.
-The first run stores the prefix in the `qwen4-benchmark` subdirectory.
-Use the same directory for both revisions.
-Each measured run must restore 262,078 tokens.
-The script reports the prompt duration separately from decode throughput.
-
-Use a single resident layer to compare attention when the complete checkpoint exceeds the available memory.
-Set `BASELINE` to a trusted source directory for the previous revision.
-
-```sh
+# Compare one resident layer with a trusted baseline source directory.
 PYTHONPATH=. .venv/bin/python tests/qwen4/benchmark_attention.py "$CHECKPOINT" "$BASELINE"
 ```
 
-The script loads layer 3 from the resident checkpoint and generates identical synthetic Q8 caches.
-It checks exact output equality before and after 20 alternating timing pairs.
-Each sample averages four evaluations.
-The script reports median latency in microseconds for attention and the complete layer.
+### macOS App
 
 Run native Swift unit tests and verify the signed macOS app bundle:
 

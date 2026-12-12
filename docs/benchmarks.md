@@ -4,106 +4,6 @@
 
 This document records throughput, accuracy, and numerical parity measurements for `Qwen4-35B-A3B`. Checkpoint links and memory budgets live in [qwen4-35b-a3b.md](qwen4-35b-a3b.md).
 
-## Split Checkpoint on Apple M6
-
-These measurements use a shared Mac mini and an external NVMe drive.
-The split checkpoint loads some experts from storage during generation.
-Its throughput does not predict the speed of the resident 14 GB checkpoint.
-
-| Item | Value |
-|---|---|
-| Unified memory | 24 GB |
-| Software | macOS 27.2.1, Python 3.12.12, MLX 0.32.5 |
-| Baseline | `873d39cefd66bf34741d16d71d20eb9bf4e2a9c7` |
-| 3.5+17.1 GB split | `74eb1fbbc840858eb35ba496d12994561431c2fc` |
-| Native MTP | `7cf7f0d15112f5cad4490372b5d62bc2093420af` |
-| Draft depth | 3 |
-| Sampling | Temperature 1, top-p 0.95, top-k 20, seed 17 |
-
-See the [test procedure](architecture.md#tests) for the benchmark commands.
-The `fast` router trades accuracy for speed.
-See the [accuracy results](#upstream-accuracy-and-baseline-speeds-v062-c705297) before selecting it.
-
-Each measured response contains 65 tokens.
-The decode timer excludes the first token.
-Each test order starts with a separate nine-token warm-up per case.
-The tests enable MTP with a fixed draft depth unless the table specifies plain decode.
-
-### Short Prompts
-
-The optimised runtime used `5862cf99bca48f1c4f01f34ba76acf7e922c836f`.
-Both revisions used `q8_0` KV and ran in both orders.
-Each revision ran two trials per case with `stock` and four with `fast`.
-The output token hashes matched across revisions for every case within each router mode.
-
-| Median rate (tok/s) | Prompt tokens | Stock baseline | Stock optimised | Fast baseline | Fast optimised |
-|---|---:|---:|---:|---:|---:|
-| Code, plain greedy decode | 46 | 5.61 | 11.42 | 7.67 | 11.20 |
-| Code, greedy decode | 46 | 7.48 | 22.61 | 9.46 | 23.83 |
-| Code, sampled decode | 46 | 7.30 | 20.56 | 10.96 | 24.05 |
-| Maths, greedy decode | 48 | 8.32 | 24.86 | 13.64 | 29.42 |
-| Catalogue, greedy decode | 256 | 10.45 | 26.49 | 12.95 | 33.23 |
-| Catalogue, prefill | 256 | 34.08 | 226.25 | 57.89 | 321.50 |
-
-### Decode at 262,144 Tokens
-
-The test used `q4_0` KV to leave memory for other workloads.
-The prompt contained a library catalogue and a Python coding task.
-Each router used a separate disk prompt cache.
-Each test restored 262,078 prompt tokens and processed the final prompt token.
-The response filled the remaining 65 positions.
-The decode timer excludes the cache restore and prefill.
-Expert reads show median bytes requested per trial, including the final prompt token.
-The operating system can serve some reads from memory.
-
-#### Fast Router
-
-Commit `b7e5a139bd989a1096478254ddc59424fa5f5964` built the prefix.
-The initial prompt took 996.59 seconds, including the disk prompt cache write.
-Peak MLX memory reached 7.02 GB during that run.
-The optimised decode tests used `5862cf99bca48f1c4f01f34ba76acf7e922c836f`.
-Both revisions used the 512 MiB buffer limit from `ade85fb2c54b0ca58fde2d7374a02610fd6d0b2d`.
-Each revision completed two sets of three trials per case.
-The comparison excludes runs interrupted by memory pressure.
-All six trials per revision produced identical token hashes for each case.
-Both revisions averaged 2.46 greedy tokens and 3.05 sampled tokens per verification.
-
-| Measurement | Baseline | Optimised | Speed ratio |
-|---|---:|---:|---:|
-| Greedy median (tok/s) | 6.44 | 12.30 | 1.91× |
-| Greedy range (tok/s) | 5.42–6.92 | 10.82–20.17 | — |
-| Sampled median (tok/s) | 8.17 | 15.25 | 1.87× |
-| Sampled range (tok/s) | 7.51–9.16 | 13.16–25.44 | — |
-| Greedy expert reads (GB) | 16.01 | 11.65 | — |
-| Sampled expert reads (GB) | 12.30 | 9.41 | — |
-| Peak MLX memory (GB) | 6.97 | 6.71 | — |
-
-## Resident Checkpoint Layer Timing
-
-The same Mac ran the [single-layer test](architecture.md#tests) with the 14 GB checkpoint.
-The baseline used `873d39cefd66bf34741d16d71d20eb9bf4e2a9c7`.
-The optimised runtime used `5862cf99bca48f1c4f01f34ba76acf7e922c836f`.
-Commit `4e9da69a41cc7aaddd07ca8b48213776b0cfcf22` contains the test script.
-The checkpoint revision was `e9b9b13b8bf83208ffbc55984cbcee34e92a5602`.
-
-Each run used layer 3 with a synthetic `q8_0` KV cache.
-All 15 combinations of sequence length and batch size produced identical outputs.
-Peak MLX memory reached 2.29 GB.
-These timings cover one layer and cannot determine complete model throughput.
-
-| End position | Rows | Baseline attention (µs) | Optimised attention (µs) | Baseline layer (µs) | Optimised layer (µs) |
-|---:|---:|---:|---:|---:|---:|
-| 1,024 | 4 | 705 | 693 | 1,671 | 1,661 |
-| 16,384 | 4 | 832 | 820 | 1,835 | 1,717 |
-| 32,768 | 4 | 960 | 924 | 2,576 | 2,514 |
-| 131,072 | 4 | 1,022 | 881 | 1,988 | 1,828 |
-| 262,144 | 1 | 842 | 835 | 1,258 | 1,251 |
-| 262,144 | 4 | 1,298 | 1,032 | 2,251 | 1,951 |
-| 262,144 | 8 | 1,966 | 1,362 | 3,510 | 2,773 |
-
-At the context limit, the optimised layer was faster in 11 of 20 single-row pairs.
-It was faster in every four-row and eight-row pair at that length.
-
 ## Test Environment (`lamq6` vs. Upstream [`42cd339`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/42cd33945fe88e9908b16f2dfe5f41d025f16cb0))
 
 | Item | Value |
@@ -141,6 +41,72 @@ It was faster in every four-row and eight-row pair at that length.
 | 16-step max logit difference | `2.248` (`0.148` mean) |
 | 16-step top-1 agreement | `100.0%` (`16/16` exact greedy tokens) |
 | Draft vocab pruning (`248K` vs. `131K` vs. `65K`) | `100%` exact greedy token match |
+
+## Apple M6 Runtime Comparison
+
+The [tests](architecture.md#qwen4-benchmarks) used a shared 24 GB Mac mini with an external NVMe drive.
+The Mac ran macOS 27.2.1, Python 3.12.12 and MLX 0.32.5.
+
+| Component | Revision |
+|---|---|
+| Baseline | `873d39cefd66bf34741d16d71d20eb9bf4e2a9c7` |
+| Optimised runtime | `5862cf99bca48f1c4f01f34ba76acf7e922c836f` |
+| Decode test | `ade85fb2c54b0ca58fde2d7374a02610fd6d0b2d` |
+| Long prompt prefill | `b7e5a139bd989a1096478254ddc59424fa5f5964` |
+| Layer test | `4e9da69a41cc7aaddd07ca8b48213776b0cfcf22` |
+| 3.5+17.1 GB split | `74eb1fbbc840858eb35ba496d12994561431c2fc` |
+| Native MTP | `7cf7f0d15112f5cad4490372b5d62bc2093420af` |
+| 14 GB checkpoint | `e9b9b13b8bf83208ffbc55984cbcee34e92a5602` |
+
+### 3.5+17.1 GB Split Checkpoint
+
+Decode timing covers the last 64 tokens of each 65-token response after a nine-token warm-up.
+MTP used three draft steps except for plain decode.
+Sampling used temperature 1, top-p 0.95, top-k 20 and seed 17.
+Output hashes matched across revisions for each case and router.
+The `fast` router scored lower than `stock` in [upstream accuracy tests](#upstream-accuracy-and-baseline-speeds-v062-c705297).
+
+Short prompts used `q8_0` KV with two trials per revision for `stock` and four for `fast`.
+
+| Median rate (tok/s) | Prompt tokens | Stock baseline | Stock optimised | Fast baseline | Fast optimised |
+|---|---:|---:|---:|---:|---:|
+| Code, plain greedy decode | 46 | 5.61 | 11.42 | 7.67 | 11.20 |
+| Code, greedy decode | 46 | 7.48 | 22.61 | 9.46 | 23.83 |
+| Code, sampled decode | 46 | 7.30 | 20.56 | 10.96 | 24.05 |
+| Maths, greedy decode | 48 | 8.32 | 24.86 | 13.64 | 29.42 |
+| Catalogue, greedy decode | 256 | 10.45 | 26.49 | 12.95 | 33.23 |
+| Catalogue, prefill | 256 | 34.08 | 226.25 | 57.89 | 321.50 |
+
+#### Decode at 262,144 Tokens
+
+Both revisions used `fast`, `q4_0` KV and the same 262,078-token prefix.
+Each trial processed one final prompt token before generation.
+The initial prefill took 996.59 seconds including the disk prompt cache write.
+Peak MLX memory for trials with a restored prefix fell from 6.97 GB to 6.71 GB.
+
+| Decode (tok/s) | Baseline median | Baseline range | Optimised median | Optimised range | Ratio |
+|---|---:|---:|---:|---:|---:|
+| Greedy | 6.44 | 5.42–6.92 | 12.30 | 10.82–20.17 | 1.91× |
+| Sampled | 8.17 | 7.51–9.16 | 15.25 | 13.16–25.44 | 1.87× |
+
+Each median covers six completed trials.
+The comparison excludes two baseline runs interrupted by memory pressure.
+
+### 14 GB Checkpoint, Layer 3
+
+These median timings cover one layer with a synthetic `q8_0` KV cache.
+All 15 input shapes produced identical outputs across revisions.
+At 262,144 tokens, the optimised layer ran faster in 11 of 20 single-row pairs and every multi-row pair.
+
+| End position | Rows | Baseline attention (µs) | Optimised attention (µs) | Baseline layer (µs) | Optimised layer (µs) |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 | 4 | 705 | 693 | 1,671 | 1,661 |
+| 16,384 | 4 | 832 | 820 | 1,835 | 1,717 |
+| 32,768 | 4 | 960 | 924 | 2,576 | 2,514 |
+| 131,072 | 4 | 1,022 | 881 | 1,988 | 1,828 |
+| 262,144 | 1 | 842 | 835 | 1,258 | 1,251 |
+| 262,144 | 4 | 1,298 | 1,032 | 2,251 | 1,951 |
+| 262,144 | 8 | 1,966 | 1,362 | 3,510 | 2,773 |
 
 ## Upstream Accuracy and Baseline Speeds (`v0.6.2`, [`c705297`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/c7052976b2e339d11df8c60a36a0f61f44385819))
 

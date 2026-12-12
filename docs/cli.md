@@ -29,23 +29,18 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 
 ### Prefill Chunk Size
 
-The runtime uses adaptive chunks on Macs with MPP and at least 24 GiB of unified memory.
-The runtime subtracts active MLX memory and pending KV allocations from the recommended Metal working set.
-For split checkpoints, it reserves another 512 MiB for the cold expert cache and disk reads.
+MPP Macs with at least 24 GiB select the chunk size from the recommended Metal working set.
+The runtime subtracts active MLX memory and pending KV allocations.
+Split checkpoints reserve another 512 MiB for cold experts and disk reads.
 
-| Remaining space | Tokens per chunk |
+| Remaining Metal working set | Tokens per chunk |
 |---|---:|
-| At least 2 GiB | 1024 |
-| At least 1280 MiB and below 2 GiB | 512 |
-| Below 1280 MiB | 256 |
+| Below 1,280 MiB | 256 |
+| 1,280 MiB to below 2 GiB | 512 |
+| At least 2 GiB | 1,024 |
 
-Other configurations use 256 tokens below 28 GiB and 512 tokens otherwise.
-The automatic scheduler processes the final partial block separately.
-Different chunk sizes can change floating-point rounding.
-Set a fixed size for repeatable comparisons.
-
-Below 28 GiB, prefill limits unused MLX buffers to 512 MiB for inputs of at least 256 tokens.
-The runtime respects lower allocator limits and restores the previous limit after prefill.
+Other Macs use 256 tokens below 28 GiB and 512 tokens otherwise.
+Use a fixed chunk size for repeatable comparisons.
 
 ## CLI Examples
 
