@@ -51,6 +51,32 @@ Expert reads show median bytes requested per trial, including the final prompt t
 The operating system can serve some reads from memory.
 Both revisions averaged 2.46 greedy tokens and 3.05 sampled tokens per verification.
 
+## Resident Checkpoint Layer Timing
+
+The same Mac ran the [single-layer test](architecture.md#tests) with the 14 GB checkpoint.
+The baseline used `873d39cefd66bf34741d16d71d20eb9bf4e2a9c7`.
+The optimised runtime used `5862cf99bca48f1c4f01f34ba76acf7e922c836f`.
+Commit `4e9da69a41cc7aaddd07ca8b48213776b0cfcf22` contains the test script.
+The checkpoint revision was `e9b9b13b8bf83208ffbc55984cbcee34e92a5602`.
+
+Each run used layer 3 with a synthetic `q8_0` KV cache.
+All 15 combinations of sequence length and batch size produced identical outputs.
+Peak MLX memory reached 2.29 GB.
+These timings cover one layer and cannot determine complete model throughput.
+
+| End position | Rows | Baseline attention (µs) | Optimised attention (µs) | Baseline layer (µs) | Optimised layer (µs) |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 | 4 | 705 | 693 | 1,671 | 1,661 |
+| 16,384 | 4 | 832 | 820 | 1,835 | 1,717 |
+| 32,768 | 4 | 960 | 924 | 2,576 | 2,514 |
+| 131,072 | 4 | 1,022 | 881 | 1,988 | 1,828 |
+| 262,144 | 1 | 842 | 835 | 1,258 | 1,251 |
+| 262,144 | 4 | 1,298 | 1,032 | 2,251 | 1,951 |
+| 262,144 | 8 | 1,966 | 1,362 | 3,510 | 2,773 |
+
+At the context limit, the optimised layer was faster in 11 of 20 single-row pairs.
+It was faster in every four-row and eight-row pair at that length.
+
 ## Test Environment (`lamq6` vs. Upstream [`42cd339`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/42cd33945fe88e9908b16f2dfe5f41d025f16cb0))
 
 | Item | Value |
