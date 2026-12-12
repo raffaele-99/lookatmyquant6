@@ -3,109 +3,87 @@ import SwiftUI
 
 struct LogsTab: View {
     @ObservedObject var serverManager: ServerManager
-    @State private var filterText = ""
-    @State private var refreshTask: Task<Void, Never>?
+    @State private var filterText: String = ""
+    @State private var autoScroll = true
 
     private var filteredLines: [String] {
-        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return serverManager.logLines }
-        return serverManager.logLines.filter { $0.localizedCaseInsensitiveContains(query) }
+        let trimmed = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return serverManager.logLines }
+        return serverManager.logLines.filter { $0.localizedCaseInsensitiveContains(trimmed) }
     }
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 0) {
             HStack(spacing: 8) {
-                TextField("Filter logs…", text: $filterText)
+                TextField("Filter…", text: $filterText)
                     .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 220)
 
-                Button {
+                Toggle("Auto-scroll", isOn: $autoScroll)
+                    .toggleStyle(.checkbox)
+
+                Spacer()
+
+                Button("Refresh") {
                     serverManager.refreshLogs()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .controlSize(.small)
 
-                CopyConfirmationButton(label: "Copy") {
-                    serverManager.copyToPasteboard(filteredLines.joined(separator: "\n"), notice: "Copied log lines")
+                Button("Copy") {
+                    serverManager.copyToPasteboard(filteredLines.joined(separator: "\n"))
                 }
+                .controlSize(.small)
 
-                Button {
+                Button("Reveal") {
                     serverManager.revealLogInFinder()
-                } label: {
-                    Label("Reveal", systemImage: "folder")
                 }
+                .controlSize(.small)
             }
-            .controlSize(.small)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
 
             ScrollViewReader { proxy in
-                ScrollView([.vertical, .horizontal]) {
+                ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         if filteredLines.isEmpty {
-                            Text(serverManager.logLines.isEmpty
-                                ? "No server logs yet at \(AppPaths.serverLogURL().path)."
-                                : "No log lines match \"\(filterText)\".")
-                                .font(.caption.monospaced())
+                            Text("No log entries.")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .padding(12)
                         } else {
                             ForEach(Array(filteredLines.enumerated()), id: \.offset) { idx, line in
                                 Text(line)
                                     .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(colorForLine(line))
                                     .textSelection(.enabled)
-                                    .foregroundStyle(lineColor(for: line))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     .id(idx)
                             }
                         }
                     }
                     .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(.quaternary, lineWidth: 1)
-                )
-                .onChange(of: serverManager.logLines.count) { _, newCount in
-                    if newCount > 0 && filterText.isEmpty {
-                        proxy.scrollTo(newCount - 1, anchor: .bottom)
+                .background(Color(nsColor: .textBackgroundColor))
+                .onChange(of: filteredLines.count) { _, count in
+                    if autoScroll && count > 0 {
+                        proxy.scrollTo(count - 1, anchor: .bottom)
                     }
                 }
             }
-
-            HStack {
-                Text(AppPaths.serverLogURL().path)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                Text("\(filteredLines.count) lines")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
         }
-        .padding(16)
         .onAppear {
             serverManager.refreshLogs()
-            refreshTask?.cancel()
-            refreshTask = Task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(2))
-                    guard !Task.isCancelled else { break }
-                    serverManager.refreshLogs()
-                }
-            }
-        }
-        .onDisappear {
-            refreshTask?.cancel()
-            refreshTask = nil
         }
     }
 
-    private func lineColor(for line: String) -> Color {
-        if line.localizedCaseInsensitiveContains("error") || line.localizedCaseInsensitiveContains("traceback") {
+    private func colorForLine(_ line: String) -> Color {
+        let upper = line.uppercased()
+        if upper.contains("ERROR") || upper.contains("TRACEBACK") || upper.contains("EXCEPTION") {
             return .red
         }
-        if line.localizedCaseInsensitiveContains("warn") {
+        if upper.contains("WARN") {
             return .orange
         }
         return .primary

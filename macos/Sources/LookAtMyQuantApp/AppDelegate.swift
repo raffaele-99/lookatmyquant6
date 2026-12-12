@@ -61,10 +61,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.closePopover()
                 self?.showSettingsWindow(tab: tab)
             },
-            openOnboarding: { [weak self] in
-                self?.closePopover()
-                self?.showOnboardingWindow()
-            },
             quitApp: { [weak self] in
                 self?.quitApplication()
             }
@@ -173,7 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         logsItem.target = self
         menu.addItem(logsItem)
 
-        let setupItem = NSMenuItem(title: "Setup Wizard…", action: #selector(menuOpenOnboarding), keyEquivalent: "")
+        let setupItem = NSMenuItem(title: "Setup…", action: #selector(menuOpenOnboarding), keyEquivalent: "")
         setupItem.target = self
         menu.addItem(setupItem)
 
@@ -246,7 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let hosting = NSHostingController(rootView: view)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 500),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false

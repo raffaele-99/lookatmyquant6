@@ -40,23 +40,22 @@ public enum ClientSnippets {
             ClientSnippet(
                 id: "claude-code",
                 title: "Claude Code",
-                subtitle: "Anthropic Messages API (/v1/messages)",
+                subtitle: "/v1/messages",
                 iconName: "terminal",
                 code: """
                 ANTHROPIC_BASE_URL=\(baseURL) \\
                 ANTHROPIC_AUTH_TOKEN=lamq6 \\
                 ANTHROPIC_API_KEY=lamq6 \\
                 claude --model \(modelId)
-                """,
-                note: "Run from your project directory. Tool calling and streaming work out of the box."
+                """
             ),
             ClientSnippet(
                 id: "codex-cli",
                 title: "Codex CLI",
-                subtitle: "OpenAI Responses API (/v1/responses)",
+                subtitle: "/v1/responses",
                 iconName: "chevron.left.forwardslash.chevron.right",
                 code: """
-                # Add to ~/.codex/config.toml
+                # ~/.codex/config.toml
                 model = "\(modelId)"
                 model_provider = "lamq6"
 
@@ -64,13 +63,12 @@ public enum ClientSnippets {
                 name = "LookAtMyQuant-6"
                 base_url = "\(apiV1)"
                 wire_api = "responses"
-                """,
-                note: "Uses the native /v1/responses endpoint with tool-call parsing and reasoning output."
+                """
             ),
             ClientSnippet(
                 id: "openai-python",
                 title: "OpenAI Python SDK",
-                subtitle: "Chat Completions API (/v1/chat/completions)",
+                subtitle: "/v1/chat/completions",
                 iconName: "curlybraces",
                 code: """
                 from openai import OpenAI
@@ -84,13 +82,12 @@ public enum ClientSnippets {
                     messages=[{"role": "user", "content": "What is 17 times 23?"}],
                 )
                 print(resp.choices[0].message.content)
-                """,
-                note: "Compatible with any OpenAI SDK client (Cursor, Continue, Open WebUI, etc.)."
+                """
             ),
             ClientSnippet(
                 id: "curl",
                 title: "curl",
-                subtitle: "Quick HTTP health & chat test",
+                subtitle: "/v1/chat/completions",
                 iconName: "network",
                 code: """
                 curl \(apiV1)/chat/completions \\
@@ -104,11 +101,10 @@ public enum ClientSnippets {
             ),
             ClientSnippet(
                 id: "browser-chat",
-                title: "Browser Chat UI",
-                subtitle: "Built-in local web chat (when UI is enabled)",
+                title: "Browser Chat",
+                subtitle: "Web UI",
                 iconName: "globe",
-                code: "\(baseURL)/",
-                note: "Conversation history stays in your browser's local session storage."
+                code: "\(baseURL)/"
             ),
         ]
     }

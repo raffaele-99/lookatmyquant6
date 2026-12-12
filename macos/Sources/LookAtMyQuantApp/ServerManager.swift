@@ -70,7 +70,7 @@ public enum ServerUIState: Equatable, Sendable {
         case .ready:
             return "cube.fill"
         case .busy:
-            return "sparkles"
+            return "bolt.fill"
         case .driveUnplugged:
             return "externaldrive.badge.xmark"
         case .error:

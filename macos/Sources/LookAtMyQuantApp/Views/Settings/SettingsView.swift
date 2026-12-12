@@ -14,8 +14,8 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .general: return "General"
         case .models: return "Models"
-        case .storage: return "Storage & Cache"
-        case .clients: return "Connect Clients"
+        case .storage: return "Storage"
+        case .clients: return "Clients"
         case .logs: return "Logs"
         }
     }
@@ -68,7 +68,7 @@ struct SettingsView: View {
                 .tabItem { Label(SettingsTab.logs.title, systemImage: SettingsTab.logs.systemImage) }
                 .tag(SettingsTab.logs)
         }
-        .frame(width: 680, height: 540)
+        .frame(width: 640, height: 500)
         .onAppear {
             loginItemManager.refresh()
             serverManager.refreshEnvironment()

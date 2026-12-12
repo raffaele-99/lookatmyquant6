@@ -23,7 +23,7 @@ public struct HardwareProfile: Equatable, Sendable {
     }
 
     public var summaryLabel: String {
-        "\(chipName) · \(memoryRoundedGB) GB Unified Memory"
+        "\(chipName) · \(memoryRoundedGB) GB RAM"
     }
 
     /// Reads the live Mac hardware specifications via `sysctlbyname` and `ProcessInfo`.

@@ -10,139 +10,115 @@ struct StorageTab: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                // External drives quick bar
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Mounted External Drives")
-                            .font(.headline)
-                        Spacer()
-                        Button {
-                            serverManager.refreshVolumes()
-                        } label: {
-                            Label("Refresh", systemImage: "arrow.clockwise")
-                        }
-                        .controlSize(.small)
-                    }
-
-                    if serverManager.externalVolumes.isEmpty {
-                        Text("No writable external drives mounted under /Volumes/.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    } else {
-                        ForEach(serverManager.externalVolumes) { volume in
-                            HStack(spacing: 10) {
-                                Image(systemName: "externaldrive.fill")
-                                    .foregroundStyle(volume.isLikelyBackupVolume ? .secondary : Color.accentColor)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(volume.name)
-                                        .font(.subheadline.weight(.semibold))
-                                    Text("\(Formatting.bytes(volume.availableBytes)) free / \(Formatting.bytes(volume.totalBytes))")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("Use for Models") {
-                                    serverManager.config.hfHome = volume.suggestedHuggingFacePath
-                                    serverManager.saveConfig()
-                                }
-                                .controlSize(.small)
-                                Button("Use for Prompt Cache") {
-                                    serverManager.config.promptCacheDir = volume.suggestedPromptCachePath
-                                    serverManager.saveConfig()
-                                }
-                                .controlSize(.small)
+        Form {
+            Section {
+                if serverManager.externalVolumes.isEmpty {
+                    Text("No external drives mounted.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(serverManager.externalVolumes) { volume in
+                        HStack(spacing: 10) {
+                            Image(systemName: "externaldrive.fill")
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(volume.name)
+                                Text("\(Formatting.bytes(volume.availableBytes)) free")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
                             }
-                            .padding(10)
-                            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            Spacer()
+                            Button("Models") {
+                                serverManager.config.hfHome = volume.suggestedHuggingFacePath
+                                serverManager.saveConfig()
+                            }
+                            .controlSize(.small)
+                            Button("Cache") {
+                                serverManager.config.promptCacheDir = volume.suggestedPromptCachePath
+                                serverManager.saveConfig()
+                            }
+                            .controlSize(.small)
                         }
                     }
                 }
+            } header: {
+                HStack {
+                    Text("External Drives")
+                    Spacer()
+                    Button("Refresh") {
+                        serverManager.refreshVolumes()
+                    }
+                    .controlSize(.small)
+                }
+            }
 
-                Divider()
-
-                // HF_HOME
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Model Downloads (HF_HOME)")
-                        .font(.headline)
-                    HStack {
-                        Text(serverManager.config.hfHome ?? "~/.cache/huggingface (Internal SSD default)")
+            Section("Model Weights") {
+                LabeledContent("Folder") {
+                    HStack(spacing: 8) {
+                        Text(serverManager.config.hfHome ?? "~/.cache/huggingface")
                             .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Spacer()
-                        Button("Choose…") { chooseDirectory(title: "Choose Hugging Face Cache Folder") { path in
-                            serverManager.config.hfHome = path
-                            serverManager.saveConfig()
-                        } }
+                        Button("Choose…") {
+                            chooseDirectory(title: "Choose Model Cache Folder") { path in
+                                serverManager.config.hfHome = path
+                                serverManager.saveConfig()
+                            }
+                        }
+                        .controlSize(.small)
                         if serverManager.config.hfHome != nil {
                             Button("Default") {
                                 serverManager.config.hfHome = nil
                                 serverManager.saveConfig()
                             }
+                            .controlSize(.small)
                         }
                     }
                 }
+            }
 
-                Divider()
-
-                // Disk Prompt Cache
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Toggle("Enable Disk Prompt Cache (--prompt-cache-dir)", isOn: Binding(
-                            get: { promptCacheEnabled },
-                            set: { enabled in
-                                if enabled {
-                                    if let extVol = serverManager.externalVolumes.first(where: { !$0.isLikelyBackupVolume }) {
-                                        serverManager.config.promptCacheDir = extVol.suggestedPromptCachePath
-                                        serverManager.saveConfig()
-                                    } else {
-                                        // Force explicit user folder selection rather than silently defaulting to internal SSD.
-                                        chooseDirectory(title: "Choose Disk Prompt Cache Folder (External SSD Recommended)") { path in
-                                            serverManager.config.promptCacheDir = path
-                                            serverManager.saveConfig()
-                                        }
-                                    }
-                                } else {
-                                    serverManager.config.promptCacheDir = nil
-                                    serverManager.saveConfig()
-                                }
-                            }
-                        ))
-                        .font(.headline)
-                    }
-
-                    Text("Off by default to prevent wear on the internal SSD. Best enabled on a Thunderbolt or USB-C external NVMe drive.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    if let cacheDir = serverManager.config.promptCacheDir {
-                        HStack {
-                            Text(cacheDir)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Button("Change…") {
-                                chooseDirectory(title: "Choose Disk Prompt Cache Folder") { path in
+            Section {
+                Toggle("Disk Prompt Cache", isOn: Binding(
+                    get: { promptCacheEnabled },
+                    set: { enabled in
+                        if enabled {
+                            if let extVol = serverManager.externalVolumes.first(where: { !$0.isLikelyBackupVolume && !$0.isReadOnly }) {
+                                serverManager.config.promptCacheDir = extVol.suggestedPromptCachePath
+                                serverManager.saveConfig()
+                            } else {
+                                // Require explicit user folder selection rather than silently defaulting to internal SSD.
+                                chooseDirectory(title: "Choose Prompt Cache Folder") { path in
                                     serverManager.config.promptCacheDir = path
                                     serverManager.saveConfig()
                                 }
                             }
+                        } else {
+                            serverManager.config.promptCacheDir = nil
+                            serverManager.saveConfig()
                         }
+                    }
+                ))
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("Cache Budget")
-                                    .font(.caption.weight(.semibold))
-                                Spacer()
-                                Text(Formatting.gigabytes(serverManager.config.promptCacheGb, decimals: 0))
-                                    .font(.caption.monospacedDigit())
+                if let cacheDir = serverManager.config.promptCacheDir {
+                    LabeledContent("Folder") {
+                        HStack(spacing: 8) {
+                            Text(cacheDir)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Button("Change…") {
+                                chooseDirectory(title: "Choose Prompt Cache Folder") { path in
+                                    serverManager.config.promptCacheDir = path
+                                    serverManager.saveConfig()
+                                }
                             }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    LabeledContent("Limit") {
+                        HStack(spacing: 8) {
                             Slider(
                                 value: Binding(
                                     get: { serverManager.config.promptCacheGb },
@@ -154,54 +130,54 @@ struct StorageTab: View {
                                 in: 5...50,
                                 step: 1
                             )
-                        }
-
-                        let live = serverManager.serverStatus?.promptCache
-                        let usedBytes = live?.usedBytes ?? serverManager.offlinePromptCacheStats.usedBytes
-                        let snapshots = live?.snapshotCount ?? serverManager.offlinePromptCacheStats.snapshotCount
-
-                        HStack {
-                            Text("Used: \(Formatting.bytes(usedBytes)) (\(snapshots) snapshot\(snapshots == 1 ? "" : "s"))")
+                            .frame(width: 140)
+                            Text(Formatting.gigabytes(serverManager.config.promptCacheGb, decimals: 0))
                                 .font(.caption.monospacedDigit())
-                            Spacer()
-                            Button("Clear Prompt Cache") {
+                                .frame(width: 44, alignment: .trailing)
+                        }
+                    }
+
+                    let live = serverManager.serverStatus?.promptCache
+                    let usedBytes = live?.usedBytes ?? serverManager.offlinePromptCacheStats.usedBytes
+
+                    LabeledContent("Usage") {
+                        HStack(spacing: 8) {
+                            Text(Formatting.bytes(usedBytes))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Button("Clear") {
                                 Task { await serverManager.clearPromptCache() }
                             }
-                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(serverManager.isActionInFlight || usedBytes == 0)
                         }
                     }
                 }
-
-                Divider()
-
-                // Unplugged External Drive Guard
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Protect internal SSD if external drive is unplugged", isOn: Binding(
-                        get: { serverManager.config.requireExternalVolume },
-                        set: { value in
-                            serverManager.config.requireExternalVolume = value
-                            serverManager.saveConfig()
-                        }
-                    ))
-                    .font(.subheadline.weight(.semibold))
-
-                    Text("Blocks server startup when configured storage paths are not on a currently mounted external volume under /Volumes/.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    if let warning = serverManager.storageGuard.userMessage {
-                        Label(warning, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    } else if serverManager.config.requireExternalVolume {
-                        Label("External volume guard active and verified.", systemImage: "checkmark.shield.fill")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    }
-                }
+            } header: {
+                Text("Prompt Cache")
+            } footer: {
+                Text("Off by default. External SSD recommended.")
             }
-            .padding(20)
+
+            Section {
+                Toggle("Require external drive on launch", isOn: Binding(
+                    get: { serverManager.config.requireExternalVolume },
+                    set: { value in
+                        serverManager.config.requireExternalVolume = value
+                        serverManager.saveConfig()
+                    }
+                ))
+
+                if let warning = serverManager.storageGuard.userMessage {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            } footer: {
+                Text("Blocks launch if the external drive is disconnected.")
+            }
         }
+        .formStyle(.grouped)
     }
 
     private func chooseDirectory(title: String, onSelect: (String) -> Void) {

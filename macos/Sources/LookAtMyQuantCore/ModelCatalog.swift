@@ -28,8 +28,8 @@ public enum HardwareFit: String, Codable, Sendable, Comparable {
         switch self {
         case .ideal: return "Recommended"
         case .fits: return "Fits"
-        case .tight: return "Tight Fit"
-        case .tooLarge: return "Too Large"
+        case .tight: return "Tight"
+        case .tooLarge: return "Too large"
         }
     }
 }
@@ -127,7 +127,7 @@ public enum ModelCatalog {
         fullTableRepoId: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB-FullTable",
         shortName: "18.6 GB",
         displayName: "Qwen4-35B-A3B · 18.6 GB",
-        tagline: "Highest precision whole checkpoint for 32 GB+ Macs",
+        tagline: "Whole checkpoint (32 GB+ RAM)",
         ramGB: 18.57,
         compactDiskGB: 26.49,
         fullTableDiskGB: 60.57,
@@ -140,7 +140,7 @@ public enum ModelCatalog {
         fullTableRepoId: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB-FullTable",
         shortName: "14.0 GB",
         displayName: "Qwen4-35B-A3B · 14.0 GB",
-        tagline: "Sweet spot for 24 GB Macs with 256K Q8 context headroom",
+        tagline: "Whole checkpoint (24 GB+ RAM)",
         ramGB: 14.02,
         compactDiskGB: 21.94,
         fullTableDiskGB: 56.03,
@@ -153,7 +153,7 @@ public enum ModelCatalog {
         fullTableRepoId: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB-FullTable",
         shortName: "11.8 GB",
         displayName: "Qwen4-35B-A3B · 11.8 GB",
-        tagline: "Compact whole checkpoint leaving extra RAM for multitasking",
+        tagline: "Compact whole checkpoint",
         ramGB: 11.85,
         compactDiskGB: 19.77,
         fullTableDiskGB: 53.86,
@@ -166,7 +166,7 @@ public enum ModelCatalog {
         fullTableRepoId: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-51.6GB-FullTable",
         shortName: "5.3 GB Split",
         displayName: "Qwen4-35B-A3B · 5.3+17.5 GB Split",
-        tagline: "Disk-streaming split with 1,956 hot experts resident in RAM",
+        tagline: "Split checkpoint (5.3 GB in RAM)",
         ramGB: 5.30,
         compactDiskGB: 22.09,
         fullTableDiskGB: 56.18,
@@ -179,7 +179,7 @@ public enum ModelCatalog {
         fullTableRepoId: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-51.2GB-FullTable",
         shortName: "3.5 GB Split",
         displayName: "Qwen4-35B-A3B · 3.5+17.1 GB Split",
-        tagline: "Ultra-low-RAM disk-streaming split for 8–18 GB Macs",
+        tagline: "Split checkpoint (3.5 GB in RAM)",
         ramGB: 3.50,
         compactDiskGB: 19.93,
         fullTableDiskGB: 54.01,
@@ -224,7 +224,7 @@ public enum ModelCatalog {
             return ModelRecommendation(
                 primaryTier: tier18_6,
                 recommendedRouterMode: nil,
-                reason: "With \(hardware.memoryRoundedGB) GB unified memory, the 18.6 GB whole checkpoint runs entirely in RAM with full 256K KV headroom.",
+                reason: "Fits in \(hardware.memoryRoundedGB) GB RAM.",
                 fitsByRepoId: [
                     tier18_6.repoId: .ideal,
                     tier14_0.repoId: .ideal,
@@ -239,7 +239,7 @@ public enum ModelCatalog {
             return ModelRecommendation(
                 primaryTier: tier14_0,
                 recommendedRouterMode: nil,
-                reason: "On a \(hardware.memoryRoundedGB) GB Mac, the 14.0 GB whole checkpoint fits inside Metal's working set alongside a 256K Q8 KV cache without swap.",
+                reason: "Fits in \(hardware.memoryRoundedGB) GB RAM with 256K KV cache.",
                 fitsByRepoId: [
                     tier18_6.repoId: .tight,
                     tier14_0.repoId: .ideal,
@@ -254,7 +254,7 @@ public enum ModelCatalog {
             return ModelRecommendation(
                 primaryTier: tier3_5,
                 recommendedRouterMode: "balanced",
-                reason: "On a \(hardware.memoryRoundedGB) GB Mac, the 3.5 GB split checkpoint streams cold experts smoothly from SSD while keeping macOS responsive.",
+                reason: "3.5 GB resident in RAM; remaining weights load from disk.",
                 fitsByRepoId: [
                     tier18_6.repoId: .tooLarge,
                     tier14_0.repoId: .tooLarge,
@@ -268,7 +268,7 @@ public enum ModelCatalog {
         return ModelRecommendation(
             primaryTier: tier3_5,
             recommendedRouterMode: "fast",
-            reason: "On a \(hardware.memoryRoundedGB) GB Mac, the 3.5 GB split checkpoint with fast routing keeps memory pressure low.",
+            reason: "3.5 GB resident in RAM with fast routing.",
             fitsByRepoId: [
                 tier18_6.repoId: .tooLarge,
                 tier14_0.repoId: .tooLarge,

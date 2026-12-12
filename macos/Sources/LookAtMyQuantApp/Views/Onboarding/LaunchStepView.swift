@@ -4,65 +4,43 @@ import SwiftUI
 struct LaunchStepView: View {
     @ObservedObject var serverManager: ServerManager
     let selectedTier: ModelTier
-    let storageTarget: OnboardingStorageTarget
+    let storageChoice: OnboardingStorageChoice
     let enablePromptCache: Bool
+    let promptCacheGB: Double
     let onLaunch: () -> Void
 
+    @State private var copiedAPI = false
+
+    private var isDownloaded: Bool {
+        serverManager.downloadStatuses[selectedTier.repoId]?.isAvailableLocally == true
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            // Summary Card
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Ready to Launch")
-                    .font(.subheadline.weight(.semibold))
-
-                summaryRow(label: "Model", value: selectedTier.displayName)
-                summaryRow(
-                    label: "Hugging Face Storage",
-                    value: resolvedHFPathDescription
+        Form {
+            Section("Summary") {
+                LabeledContent("Model", value: selectedTier.displayName)
+                LabeledContent("Storage", value: storageChoice.displayName)
+                LabeledContent(
+                    "Prompt Cache",
+                    value: enablePromptCache ? Formatting.gigabytes(promptCacheGB, decimals: 0) : "Off"
                 )
-                summaryRow(
-                    label: "Disk Prompt Cache",
-                    value: resolvedPromptCacheDescription
-                )
-                summaryRow(
-                    label: "Local API Endpoint",
-                    value: serverManager.config.apiBaseURLString
-                )
+                LabeledContent("Endpoint", value: serverManager.config.apiBaseURLString)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            // Live Progress / Action Card
-            VStack(alignment: .leading, spacing: 12) {
+            Section("Status") {
                 HStack {
-                    Text("Server Status")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
                     StatusPillView(state: serverManager.uiState)
+                    Spacer()
+                    if !serverManager.uiState.isRunningOrTransitioning {
+                        Button(isDownloaded ? "Start Server" : "Download & Start") {
+                            onLaunch()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(serverManager.isActionInFlight || serverManager.discoveredExecutable == nil)
+                    }
                 }
 
-                switch serverManager.uiState {
-                case .stopped:
-                    Button {
-                        onLaunch()
-                    } label: {
-                        Label("Download & Start Server", systemImage: "arrow.down.circle.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-
-                case .starting, .loading, .warmingUp:
-                    VStack(alignment: .leading, spacing: 6) {
-                        ProgressView()
-                            .progressViewStyle(.linear)
-                        Text(launchPhaseMessage)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                case .downloading(let progress, let completed, let total, let currentFile):
+                if case .downloading(let progress, let completed, let total, let file) = serverManager.uiState {
                     VStack(alignment: .leading, spacing: 6) {
                         if let progress {
                             ProgressView(value: progress)
@@ -72,119 +50,52 @@ struct LaunchStepView: View {
                                 .progressViewStyle(.linear)
                         }
                         HStack {
-                            Text(currentFile ?? "Downloading weights from Hugging Face…")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            if let file, !file.isEmpty {
+                                Text(file)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
                             Spacer()
                             if total > 0 {
                                 Text("\(Formatting.bytes(completed)) / \(Formatting.bytes(total))")
                                     .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
+                } else if case .error(let message) = serverManager.uiState {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else if serverManager.discoveredExecutable == nil {
+                    Text("lamq6 CLI was not found. Configure its path in Settings → General.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
 
-                case .ready, .busy:
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("Your local Qwen4-35B-A3B server is live and ready.", systemImage: "checkmark.seal.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.green)
-
-                        HStack(spacing: 10) {
-                            Button {
+                if serverManager.uiState.isReadyOrBusy {
+                    HStack(spacing: 10) {
+                        if serverManager.config.ui {
+                            Button("Open Chat") {
                                 serverManager.openChatInBrowser()
-                            } label: {
-                                Label("Open Chat", systemImage: "bubble.left.and.bubble.right.fill")
-                                    .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
+                        }
 
-                            CopyConfirmationButton(label: "Copy API URL") {
-                                serverManager.copyAPIURL()
+                        Button(copiedAPI ? "Copied" : "Copy API URL") {
+                            serverManager.copyAPIURL()
+                            copiedAPI = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                                copiedAPI = false
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.large)
-                            .frame(maxWidth: .infinity)
                         }
-                    }
-
-                case .driveUnplugged(_, let detail):
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(detail)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                        Button("Retry") { onLaunch() }
-                            .buttonStyle(.bordered)
-                    }
-
-                case .error(let message):
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(message)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                        HStack {
-                            Button("Retry") { onLaunch() }
-                                .buttonStyle(.borderedProminent)
-                            Button("Reveal Log") { serverManager.revealLogInFinder() }
-                                .buttonStyle(.bordered)
-                        }
+                        .buttonStyle(.bordered)
                     }
                 }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            Spacer()
         }
-        .padding(20)
-    }
-
-    private func summaryRow(label: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 145, alignment: .leading)
-            Text(value)
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-    }
-
-    private var resolvedHFPathDescription: String {
-        switch storageTarget {
-        case .external(let vol):
-            return vol.suggestedHuggingFacePath
-        case .internalSSD:
-            return "~/.cache/huggingface (Internal SSD)"
-        }
-    }
-
-    private var resolvedPromptCacheDescription: String {
-        guard enablePromptCache else { return "Off (recommended default)" }
-        switch storageTarget {
-        case .external(let vol):
-            return "\(vol.suggestedPromptCachePath) (20 GB budget)"
-        case .internalSSD:
-            let path = AppPaths.applicationSupportDirectory().appendingPathComponent("prompt-cache").path
-            return "\(path) (Internal SSD, 20 GB budget)"
-        }
-    }
-
-    private var launchPhaseMessage: String {
-        switch serverManager.uiState {
-        case .starting:
-            return "Starting local server process…"
-        case .loading:
-            return "Loading quantized weights into Apple Silicon unified memory…"
-        case .warmingUp:
-            return "Warming up Metal compute kernels…"
-        default:
-            return "Working…"
-        }
+        .formStyle(.grouped)
     }
 }

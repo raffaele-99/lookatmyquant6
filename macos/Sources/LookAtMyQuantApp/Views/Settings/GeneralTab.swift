@@ -12,8 +12,8 @@ struct GeneralTab: View {
 
     var body: some View {
         Form {
-            Section("Startup & Background Service") {
-                Toggle("Start Menu Bar App at Login", isOn: Binding(
+            Section("Startup") {
+                Toggle("Open at Login", isOn: Binding(
                     get: { loginItemManager.isEnabled },
                     set: { enabled in
                         let ok = loginItemManager.setEnabled(enabled)
@@ -23,25 +23,26 @@ struct GeneralTab: View {
                     }
                 ))
 
-                HStack {
-                    Text("Login item status: \(loginItemManager.statusDescription)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if loginItemManager.status == .requiresApproval {
+                if loginItemManager.status == .requiresApproval {
+                    HStack {
+                        Text("Requires approval in System Settings.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
                         Button("Open Login Items…") {
                             loginItemManager.openLoginItemsSettings()
                         }
                         .controlSize(.small)
                     }
                 }
+
                 if let err = loginItemManager.lastError {
                     Text(err)
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
 
-                Toggle("Auto-start server when app launches", isOn: Binding(
+                Toggle("Start server when app opens", isOn: Binding(
                     get: { serverManager.config.autoStartServer },
                     set: { value in
                         serverManager.config.autoStartServer = value
@@ -49,47 +50,34 @@ struct GeneralTab: View {
                     }
                 ))
 
-                Toggle("Keep server running in background (LaunchAgent)", isOn: Binding(
+                Toggle("Keep server running in background", isOn: Binding(
                     get: { serverManager.config.keepRunningInBackground },
                     set: { enabled in
                         Task { await serverManager.setKeepRunningInBackground(enabled) }
                     }
                 ))
-
-                HStack {
-                    Text("Delegates to `lamq6 service` (\(AppPaths.launchAgentLabel)) so CLI and Menu Bar App share one instance.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    MetricChipView(
-                        text: serverManager.isLaunchAgentLoaded ? "LaunchAgent Loaded" : "App-Managed",
-                        tint: serverManager.isLaunchAgentLoaded ? .blue : .secondary
-                    )
-                }
             }
 
-            Section("HTTP Server") {
-                HStack {
-                    Text("Host")
-                    Spacer()
+            Section("Server") {
+                LabeledContent("Host") {
                     TextField("127.0.0.1", text: $hostText)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 160)
                         .onSubmit { commitNetworkSettings() }
                 }
 
-                HStack {
-                    Text("Port")
-                    Spacer()
-                    TextField("8080", text: $portText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 100)
-                        .onSubmit { commitNetworkSettings() }
-                    Button("Apply") { commitNetworkSettings() }
-                        .controlSize(.small)
+                LabeledContent("Port") {
+                    HStack(spacing: 8) {
+                        TextField("8080", text: $portText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 90)
+                            .onSubmit { commitNetworkSettings() }
+                        Button("Apply") { commitNetworkSettings() }
+                            .controlSize(.small)
+                    }
                 }
 
-                Toggle("Enable built-in Browser Chat UI (--ui)", isOn: Binding(
+                Toggle("Browser Chat UI", isOn: Binding(
                     get: { serverManager.config.ui },
                     set: { value in
                         serverManager.config.ui = value
@@ -98,46 +86,35 @@ struct GeneralTab: View {
                 ))
             }
 
-            Section("lamq6 Executable") {
-                HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
+            Section("CLI") {
+                LabeledContent("lamq6") {
+                    HStack(spacing: 8) {
                         if let exec = serverManager.discoveredExecutable {
                             Text(exec.path)
                                 .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Text("Detected via \(exec.source)")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
                         } else {
                             Text("Not found")
-                                .font(.caption.weight(.semibold))
+                                .font(.caption)
                                 .foregroundStyle(.red)
-                            Text("Install LookAtMyQuant-6 (`uv pip install -e .`) or choose the `lamq6` binary manually.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
                         }
-                    }
-                    Spacer()
-                    Button("Choose…") { chooseExecutable() }
-                    if serverManager.config.lamq6Bin != nil {
-                        Button("Auto-Detect") {
-                            serverManager.config.lamq6Bin = nil
-                            serverManager.saveConfig()
+                        Button("Choose…") { chooseExecutable() }
+                            .controlSize(.small)
+                        if serverManager.config.lamq6Bin != nil {
+                            Button("Auto") {
+                                serverManager.config.lamq6Bin = nil
+                                serverManager.saveConfig()
+                            }
+                            .controlSize(.small)
                         }
                     }
                 }
-            }
 
-            Section("Setup") {
                 HStack {
-                    Text("Shared config: \(AppPaths.configFileURL().path)")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
                     Spacer()
-                    Button("Run Setup Wizard…") {
+                    Button("Run Setup…") {
                         openOnboarding()
                     }
                 }

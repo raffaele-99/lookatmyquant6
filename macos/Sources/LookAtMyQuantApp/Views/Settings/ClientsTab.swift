@@ -3,74 +3,59 @@ import SwiftUI
 
 struct ClientsTab: View {
     @ObservedObject var serverManager: ServerManager
+    @State private var copiedId: String?
 
-    private var snippets: [ClientSnippet] {
-        let modelId = serverManager.serverStatus?.modelId ?? serverManager.config.effectiveServedModelId
-        return ClientSnippets.all(
-            host: serverManager.config.host,
-            port: serverManager.config.port,
-            modelId: modelId
-        )
+    private var activeModelId: String {
+        if let modelId = serverManager.serverStatus?.modelId, !modelId.isEmpty {
+            return modelId
+        }
+        if let customId = serverManager.config.modelId, !customId.isEmpty {
+            return customId
+        }
+        return serverManager.config.model.split(separator: "/").last.map(String.init) ?? "qwen4"
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Connect Coding Agents & Apps")
-                            .font(.headline)
-                        Text("Base URL: \(serverManager.config.apiBaseURLString)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    CopyConfirmationButton(label: "Copy API URL") {
-                        serverManager.copyAPIURL()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
+        let snippets = ClientSnippets.all(
+            host: serverManager.config.host,
+            port: serverManager.config.port,
+            modelId: activeModelId
+        )
 
-                ForEach(snippets) { snippet in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Label(snippet.title, systemImage: snippet.iconName)
-                                .font(.subheadline.weight(.semibold))
-                            Text("· \(snippet.subtitle)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if snippet.id == "browser-chat" {
-                                Button("Open") {
-                                    serverManager.openChatInBrowser()
-                                }
-                                .controlSize(.small)
-                            }
-                            CopyConfirmationButton(label: "Copy") {
-                                serverManager.copyToPasteboard(snippet.code, notice: "Copied \(snippet.title) snippet")
+        Form {
+            ForEach(snippets) { snippet in
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(snippet.code)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } header: {
+                    HStack {
+                        Text(snippet.title)
+                        Spacer()
+                        if snippet.id == "browser-chat" {
+                            Button("Open") {
+                                serverManager.openChatInBrowser()
                             }
                             .controlSize(.small)
+                            .disabled(!serverManager.config.ui || !serverManager.uiState.isReadyOrBusy)
                         }
-
-                        Text(snippet.code)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                        if let note = snippet.note {
-                            Text(note)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                        Button(copiedId == snippet.id ? "Copied" : "Copy") {
+                            serverManager.copyToPasteboard(snippet.code)
+                            copiedId = snippet.id
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                                if copiedId == snippet.id {
+                                    copiedId = nil
+                                }
+                            }
                         }
+                        .controlSize(.small)
                     }
-                    .padding(12)
-                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
-            .padding(20)
         }
+        .formStyle(.grouped)
     }
 }
