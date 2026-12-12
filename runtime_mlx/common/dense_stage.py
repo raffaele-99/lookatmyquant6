@@ -14,7 +14,7 @@ from typing import Sequence
 import mlx.core as mx
 import numpy as np
 
-from runtime_cuda.format_metadata import (
+from .format_metadata import (
     CUSTOM_RTR_FORMATS,
     PERIODIC_RTR_KSEQ,
     _CANONICAL_PERIODIC_SLABS,

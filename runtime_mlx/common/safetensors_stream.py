@@ -12,6 +12,8 @@ from uuid import uuid4
 import mlx.core as mx
 import numpy as np
 
+CACHE_FORMAT_VERSION = 1
+
 ST_DTYPE_MAP: dict[Any, tuple[str, int]] = {
     mx.bfloat16: ("BF16", 2),
     mx.float16: ("F16", 2),
@@ -22,6 +24,30 @@ ST_DTYPE_MAP: dict[Any, tuple[str, int]] = {
     mx.int64: ("I64", 8),
 }
 ST_STR_TO_MX: dict[str, Any] = {v[0]: k for k, v in ST_DTYPE_MAP.items()}
+
+
+def atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
+    """Atomically write compact JSON metadata via a temporary file and `os.replace`."""
+    tmp = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(obj, separators=(",", ":")))
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def atomic_save_mlx(path: Path, tensors: dict[str, mx.array]) -> int:
+    """Atomically save a dictionary of MLX arrays as `.safetensors` and return byte size."""
+    tmp = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp.safetensors")
+    try:
+        mx.save_safetensors(str(tmp), tensors)
+        size = tmp.stat().st_size
+        os.replace(tmp, path)
+        return size
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def mx_dtype_from_str(name: str):

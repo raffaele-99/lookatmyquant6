@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from runtime_mlx.cli import build_parser, _validate_generate
-from runtime_mlx.inkling_codec import (
+from runtime_mlx.legacy.inkling.codec import (
     CODEC_NAMES,
     DYNBEAM_TOPOLOGIES,
     SuffixCopyIndex,
@@ -76,7 +76,7 @@ class TestInklingCodecAndTurbo(unittest.TestCase):
 
     def test_make_tree_spec_supports_16_nodes(self):
         try:
-            from runtime_mlx.inkling.fast_kernels import make_tree_spec
+            from runtime_mlx.legacy.inkling.fast_kernels import make_tree_spec
         except ImportError:
             self.skipTest("mlx not installed")
         for name, parents in DYNBEAM_TOPOLOGIES.items():
@@ -86,7 +86,7 @@ class TestInklingCodecAndTurbo(unittest.TestCase):
 
     def test_ngram_chain_l31_escalation_and_strict_gate(self):
         try:
-            from runtime_mlx.inkling.generate import NgramDraftIndex
+            from runtime_mlx.legacy.inkling.generate import NgramDraftIndex
         except ImportError:
             self.skipTest("mlx not installed")
 
@@ -183,9 +183,9 @@ class TestInklingCodecAndTurbo(unittest.TestCase):
             import mlx.core as mx
             import numpy as np
             from safetensors.numpy import save_file as save_st_np
-            from runtime_mlx.inkling.drafter import DSparkDrafterMLX
-            from runtime_mlx.inkling.generate import generate_dspark, generate_serial
-            from runtime_mlx.inkling.model import Inkling2LoopPackedMLX
+            from runtime_mlx.legacy.inkling.drafter import DSparkDrafterMLX
+            from runtime_mlx.legacy.inkling.generate import generate_dspark, generate_serial
+            from runtime_mlx.legacy.inkling.model import Inkling2LoopPackedMLX
             from tests.legacy.test_inkling import build_mini_packed_dir
         except ImportError:
             self.skipTest("mlx not installed")
@@ -254,14 +254,12 @@ class TestInklingCodecAndTurbo(unittest.TestCase):
             self.assertEqual(out_lin, out_s)
             mx.clear_cache()
 
-    def test_cli_codec_flag_mlx_and_cuda(self):
+    def test_cli_codec_flag_mlx(self):
         parser = build_parser()
         for argv in (
             ["generate", "m", "-p", "hi", "--codec", "latin"],
-            ["generate", "m", "-p", "hi", "--device", "cuda", "--codec", "latin"],
             ["chat", "m", "--codec", "latin"],
             ["serve", "m", "--codec", "latin"],
-            ["serve", "m", "--device", "cuda", "--codec", "latin"],
         ):
             args = parser.parse_args(argv)
             self.assertEqual(args.codec, "latin")
@@ -272,7 +270,7 @@ class TestInklingCodecAndTurbo(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         code = (
             "import sys; sys.modules['mlx'] = None; sys.modules['mlx.core'] = None; "
-            "from runtime_mlx.inkling_codec import resolve_codec, build_latin_codec_mask, DYNBEAM_TOPOLOGIES; "
+            "from runtime_mlx.legacy.inkling.codec import resolve_codec, build_latin_codec_mask, DYNBEAM_TOPOLOGIES; "
             "assert resolve_codec('latin') == 'latin' and 'dyn16' in DYNBEAM_TOPOLOGIES"
         )
         proc = subprocess.run(

@@ -16,9 +16,9 @@ _ROOT = str(Path(__file__).resolve().parents[2])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from runtime_mlx.inkling.batch import BatchSequence, PagedInklingPool, _prepare_batch_meta
-from runtime_mlx.inkling.model import Inkling2Config
-from runtime_mlx.inkling.nested_kv_kernels import (
+from runtime_mlx.legacy.inkling.batch import BatchSequence, PagedInklingPool, _prepare_batch_meta
+from runtime_mlx.legacy.inkling.model import Inkling2Config
+from runtime_mlx.legacy.inkling.nested_kv_kernels import (
     NESTED2_LUT,
     NESTED3_LUT,
     NESTED4_BOUNDS,

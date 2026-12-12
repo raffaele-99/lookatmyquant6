@@ -17,8 +17,8 @@ sys.path.insert(0, str(ROOT / "runtime_mlx"))
 import mlx.core as mx
 import numpy as np
 
-from runtime_mlx import block_q35 as B
-from runtime_mlx import fast_q35 as F
+from runtime_mlx.legacy.q35 import block_q35 as B
+from runtime_mlx.legacy.q35 import fast_q35 as F
 from tests.legacy.test_fast_q35 import scalar_group, trellis_group
 
 PACKED = Path(os.environ.get("LAMQ_Q35_PACKED") or ROOT.parent / "bench_models" / "lamq" / "q35_SQYFR_1p2GB")

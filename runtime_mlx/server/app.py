@@ -13,8 +13,14 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from runtime_cuda.cli import add_drafter_args, add_qwen4_args, add_vision_args, validate_draft_args
-from runtime_cuda.qwen4.codec import PLETableResolutionError
+from ..cli_args import (
+    add_drafter_args,
+    add_qwen4_args,
+    add_vision_args,
+    validate_draft_args,
+    validate_mlx_device,
+)
+from ..qwen4.codec import PLETableResolutionError
 
 from .engine import Engine
 from .handlers import MAX_CONNECTIONS, make_handler
@@ -391,7 +397,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
 def add_serve_args(p: argparse.ArgumentParser) -> None:
     """Register CLI flags for `lamq6 serve`."""
     p.add_argument("model", help="packed Inkling-2-Mini or Qwen4 directory or Hugging Face repo ID")
-    p.add_argument("--device", default="mlx", help="mlx (Apple Silicon), cuda, or cuda:N")
+    p.add_argument("--device", default="mlx", help="Apple Silicon MLX device (mlx)")
     add_drafter_args(p)
     p.add_argument(
         "--codec",
@@ -407,15 +413,10 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--context", type=int, default=None, help="prompt + completion token limit (default 262144 for Qwen4 MLX, 32768 otherwise)")
     p.add_argument("--max-tokens", type=int, default=8192, help="completion tokens when a request sets none")
     p.add_argument("--reasoning-effort", default="medium", choices=EFFORTS, help="default chat template reasoning effort")
-    p.add_argument(
-        "--no-thinking",
-        action="store_true",
-        help="CUDA only: force the none template setting and block the thinking-channel token",
-    )
     p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
     p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
     p.add_argument("--top-k", type=int, default=0, help="top-k when a request sets none (0 uses all tokens)")
-    p.add_argument("--seed", type=int, help="sampling seed for Qwen4 or CUDA when a request sets none")
+    p.add_argument("--seed", type=int, help="sampling seed for Qwen4 when a request sets none")
     p.add_argument("--prompt-cache", type=int, default=0, help="local single-user prompt-prefix snapshots kept (default 0)")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
@@ -429,7 +430,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--global-kv",
         default=None,
-        help="Qwen4 MLX defaults to q8_0 (supports bf16, q8_0, q4_0; CUDA adds auto and host_q8). Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM). Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1, k2v1_disk (MLX), or nested",
+        help="Qwen4 MLX defaults to q8_0 (supports bf16, q8_0, q4_0). Inkling MLX defaults to fp16 and supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1, k2v1_disk, or nested",
     )
     p.add_argument("--max-batch", type=int, default=32, help="max concurrent batched Inkling MLX requests (default 32; 1 = single-stream)")
     p.add_argument("--prefill-step", type=int, default=512, help="tokens per interleaved prefill quantum in batched mode (default 512)")
@@ -473,19 +474,14 @@ def _restore_signals(previous: list[tuple[int, Any]]) -> None:
 
 
 def _resolve_engine_class(args: argparse.Namespace) -> type:
-    if args.device == "mlx":
-        if getattr(args, "no_thinking", False):
-            raise SystemExit("--no-thinking requires a CUDA device")
-        # Resolve via the `runtime_mlx.server` facade so tests patching `runtime_mlx.server.Engine` work.
-        pkg = sys.modules.get("runtime_mlx.server")
-        return getattr(pkg, "Engine", Engine)
-    if args.device == "cuda" or (args.device.startswith("cuda:") and args.device[5:].isdecimal()):
-        if args.context is None:
-            args.context = 32768
-        from runtime_cuda.server import Engine as CudaEngine
-
-        return CudaEngine
-    raise SystemExit("--device must be mlx, cuda, or cuda:N")
+    """Validate `--device mlx` and resolve the MLX server `Engine` class."""
+    try:
+        validate_mlx_device(args.device)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    # Resolve via the `runtime_mlx.server` facade so tests patching `runtime_mlx.server.Engine` work.
+    pkg = sys.modules.get("runtime_mlx.server")
+    return getattr(pkg, "Engine", Engine)
 
 
 def serve(args: argparse.Namespace) -> int:

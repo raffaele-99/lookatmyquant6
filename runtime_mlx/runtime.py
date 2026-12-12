@@ -105,7 +105,7 @@ def detect_format(path: str | Path) -> str:
 
 def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
     """Read model metadata without loading weights into GPU memory."""
-    from runtime_cuda.qwen4.inspection import inspect_qwen4
+    from .qwen4.inspection import inspect_qwen4
 
     qwen4 = inspect_qwen4(path_or_repo)
     if qwen4 is not None:
@@ -203,17 +203,17 @@ def load(
     if fmt == "qwen4-vision-1":
         raise ValueError("Pass the packed Qwen4 text model as the model and the vision bundle with --vision")
     if fmt == "opgraph-packed-1":
-        from . import fast_q35
+        from .legacy.q35 import fast_q35
 
         return fast_q35.load(directory, kind=kind, verify=verify, fuse=fuse)
 
     if fmt == "inkling2-packed":
-        from .inkling import load_inkling
+        from .legacy.inkling import load_inkling
 
         return load_inkling(directory, codec=codec, global_kv_mode=global_kv)
 
     if fmt == "turbo4-packed-1":
-        from .turbo4 import load_turbo4
+        from .legacy.turbo4 import load_turbo4
 
         return load_turbo4(directory, verify=verify)
 
@@ -228,7 +228,7 @@ def load(
             ple_table=ple_table,
         )
 
-    from . import model as lamq_model
+    from .legacy import model as lamq_model
 
     model, tokenizer = lamq_model.load(directory)
     if fastpath:
@@ -239,7 +239,7 @@ def load(
         )
         layers = getattr(tm, "layers", None)
         if layers and hasattr(layers[0], "per_layer_input_gate"):
-            from . import fastpath as lamq_fastpath
+            from .legacy import fastpath as lamq_fastpath
 
             lamq_fastpath.install(model)
     return model, tokenizer
@@ -493,14 +493,14 @@ class Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
-        from runtime_cuda.qwen4.codec import QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
+        from .qwen4.codec import QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
 
         if drafter in ("mtp", QWEN4_MTP_REPO) and fmt != "qwen4-packed-1":
             raise ValueError("Native Qwen4 MTP requires a packed Qwen4 text model")
         if fmt != "qwen4-packed-1" and (vision not in (None, "auto") or vision_mode != "auto"):
             raise ValueError("Vision requires a Qwen4 packed text model")
         if fmt == "turbo4-packed-1":
-            from .turbo4 import load_turbo4
+            from .legacy.turbo4 import load_turbo4
 
             if drafter is False:
                 drafter = "none"
@@ -560,7 +560,7 @@ class Runtime:
             return cls(m, tok, model_path=model_path, format_name=fmt, vision=vision, vision_mode=vision_mode)
 
         if fmt == "inkling2-packed":
-            from .inkling import DSparkDrafterMLX, load_inkling, resolve_drafter_files
+            from .legacy.inkling import DSparkDrafterMLX, load_inkling, resolve_drafter_files
 
             drafter_path = resolve_path(drafter)
             m, tok = load_inkling(model_path, codec=codec, global_kv_mode=global_kv)
@@ -584,7 +584,7 @@ class Runtime:
             )
         import mlx.core as mx
 
-        from . import block_q35, draft_vocab_q35, drafter_q35, fast_q35
+        from .legacy.q35 import block_q35, draft_vocab_q35, drafter_q35, fast_q35
 
         drafter_path = resolve_path(drafter)
         m, tok = fast_q35.load(model_path, kind=kind, verify=verify, fuse=fuse)
@@ -675,7 +675,7 @@ class Runtime:
 
         eos = _eos_ids(self.tokenizer)
         if self.format == "turbo4-packed-1":
-            from .turbo4 import stream_turbo4
+            from .legacy.turbo4 import stream_turbo4
 
             eos = _merge_config_eos(eos, self.model_path, ("config.json",))
             stats: dict[str, Any] = {}
@@ -738,7 +738,7 @@ class Runtime:
             return
 
         if self.format == "inkling2-packed":
-            from .inkling import stream_dspark, stream_serial
+            from .legacy.inkling import stream_dspark, stream_serial
 
             stats: dict[str, Any] = {}
             t_start = time.perf_counter()
@@ -774,7 +774,7 @@ class Runtime:
             return
 
         if use_drafter and self.drafter is not None and temp == 0.0:
-            from . import drafter_q35
+            from .legacy.q35 import drafter_q35
 
             stats: dict[str, Any] = {}
             t_start = time.perf_counter()

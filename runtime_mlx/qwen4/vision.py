@@ -9,8 +9,8 @@ import mlx.core as mx
 import numpy as np
 from mlx import nn
 
-from runtime_cuda.qwen4.vision import _Qwen4VisionTower, _ranges
-from runtime_mlx.vision_common import vision_code_bits, vision_code_offsets, vision_hadamard
+from .vision_tower import _Qwen4VisionTower, _ranges
+from ..vision_common import vision_code_bits, vision_code_offsets, vision_hadamard
 
 
 def _unpack_plan(fmt, k):

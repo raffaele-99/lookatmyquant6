@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import mlx.core as mx
 
-from runtime_cuda.qwen4.codec import is_rtr_fmt, qwen4_drafter_format, read_qwen4_mtp_meta
+from .codec import is_rtr_fmt, qwen4_drafter_format, read_qwen4_mtp_meta
 
 from ..common.dense_stage import build_fast_luts
 from .cache import Qwen4CacheMLX, _Qwen4RotaryMLX, _pad_capacity, _write_ring

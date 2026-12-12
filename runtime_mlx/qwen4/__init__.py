@@ -1,7 +1,7 @@
 """Apple Silicon MLX runtime for LookAtMyQuant `qwen4-packed-1` and `qwen4-packed-1-split` models."""
 from __future__ import annotations
 
-from runtime_cuda.qwen4.codec import QWEN4_MTP_REPO
+from .codec import QWEN4_MTP_REPO
 
 from .model import (
     Qwen4CacheMLX,

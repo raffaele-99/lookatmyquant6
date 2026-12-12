@@ -14,16 +14,16 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from runtime_mlx.inkling.drafter import TREE_TOPOLOGIES
-from runtime_mlx.inkling.fast_kernels import (
+from runtime_mlx.legacy.inkling.drafter import TREE_TOPOLOGIES
+from runtime_mlx.legacy.inkling.fast_kernels import (
     irht128_rows_f32,
     kv_rht128_lm_dequantize,
     kv_rht128_lm_quantize,
     make_tree_spec,
     rht128_rows_f32,
 )
-from runtime_mlx.inkling.k2v1_disk import DiskQ8LRUSlot
-from runtime_mlx.inkling.k2v1_kernels import (
+from runtime_mlx.legacy.inkling.k2v1_disk import DiskQ8LRUSlot
+from runtime_mlx.legacy.inkling.k2v1_kernels import (
     gqa_flash_sdpa_q8_slab,
     gqa_k2v1_lru_sdpa_fast,
     gqa_k2v1_twotier_sdpa_fast,
@@ -33,8 +33,8 @@ from runtime_mlx.inkling.k2v1_kernels import (
     kv_q8_quantize,
     merge_q8_prefill_slabs,
 )
-from runtime_mlx.inkling.model import Inkling2Cache, Inkling2Config
-from runtime_mlx.prompt_cache_disk import DiskPromptCache
+from runtime_mlx.legacy.inkling.model import Inkling2Cache, Inkling2Config
+from runtime_mlx.legacy.inkling.prompt_cache import DiskPromptCache
 
 
 def _ref_attn_fp32(
@@ -319,7 +319,7 @@ class TestInklingK2V1MLX(unittest.TestCase):
 
                 with tempfile.TemporaryDirectory() as td:
                     from types import SimpleNamespace
-                    from runtime_mlx.prompt_cache_disk import _serialize_mlx_snapshot, _restore_mlx_chain
+                    from runtime_mlx.legacy.inkling.prompt_cache import _serialize_mlx_snapshot, _restore_mlx_chain
                     fake_m = SimpleNamespace(packed_dir=Path(td), cfg=cfg, make_cache=lambda c=cfg: Inkling2Cache(c))
                     tensors, meta = _serialize_mlx_snapshot(cache, None, parent_meta=None)
                     tpath = Path(td) / "base.safetensors"

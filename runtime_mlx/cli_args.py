@@ -1,0 +1,269 @@
+"""Shared MLX CLI argument builders and Qwen4 MLX benchmark subcommand."""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+import json
+from pathlib import Path
+import time
+
+from .qwen4.codec import QWEN4_FULL_TABLE_REPO
+
+CUDA_UPSTREAM_MSG = (
+    "LookAtMyQuant-6 (lamq6) targets Apple Silicon MLX only; "
+    "for NVIDIA CUDA support use upstream https://github.com/ShinMegamiBoson/lookatmyquant"
+)
+
+
+def validate_mlx_device(device: str) -> None:
+    """Validate that `--device` selects Apple Silicon MLX."""
+    if device == "mlx":
+        return
+    if device == "cuda" or (device.startswith("cuda:") and device[5:].isdecimal()):
+        raise ValueError(CUDA_UPSTREAM_MSG)
+    raise ValueError(f"--device must be mlx (got {device!r}); {CUDA_UPSTREAM_MSG}")
+
+
+def add_drafter_args(parser: argparse.ArgumentParser) -> None:
+    """Register speculative-decoding drafter and MTP CLI options."""
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--drafter",
+        metavar="PATH_OR_REPO",
+        help="speculative drafter path or repository (auto selects the Qwen4 model's native MTP)",
+    )
+    source.add_argument(
+        "--mtp",
+        dest="drafter",
+        action="store_const",
+        const="mtp",
+        help="use the native MTP companion, including on Qwen4 split models",
+    )
+    source.add_argument(
+        "--no-mtp",
+        dest="drafter",
+        action="store_const",
+        const=False,
+        help="run the target alone, even when its manifest declares a companion",
+    )
+    parser.add_argument(
+        "--draft-block-size",
+        "--draft-steps",
+        type=int,
+        dest="draft_block_size",
+        metavar="N",
+        help="draft tokens per verification (Qwen4 defaults to 3 with native MTP, 2 with Eagle-3)",
+    )
+
+
+def validate_draft_args(args: argparse.Namespace) -> None:
+    """Reject incompatible or non-positive speculative draft-step arguments."""
+    steps = getattr(args, "draft_block_size", None)
+    if steps is not None and (args.drafter in (False, "none") or steps < 1):
+        raise ValueError("--draft-block-size / --draft-steps requires enabled drafting and a positive size")
+
+
+def add_qwen4_args(parser: argparse.ArgumentParser) -> None:
+    """Register Qwen4 split-router and PLE n-gram table CLI options."""
+    parser.add_argument("--router-mode", help="split Qwen4 router mode (see available modes in lamq6 info)")
+    parser.add_argument(
+        "--ple-ram-mb",
+        type=float,
+        default=0.0,
+        help="RAM budget in MB for hot compressed n-gram buckets (default 0, stream from disk)",
+    )
+    table = parser.add_mutually_exclusive_group()
+    table.add_argument("--ple-table", metavar="PATH_OR_HF_REPO", help="use this Qwen4 n-gram fact table")
+    table.add_argument(
+        "--full-table",
+        dest="ple_table",
+        action="store_const",
+        const=QWEN4_FULL_TABLE_REPO,
+        help="use the published full 16-bit Qwen4 n-gram fact table",
+    )
+
+
+def add_vision_args(parser: argparse.ArgumentParser) -> None:
+    """Register Qwen4 multimodal vision bundle and loading-mode options."""
+    from .vision_common import VISION_MODES, VISION_VARIANTS
+
+    parser.add_argument(
+        "--vision",
+        metavar="VARIANT_OR_SOURCE",
+        help=(
+            f"Qwen4 vision bundle. Use auto, {', '.join(VISION_VARIANTS)}, a local path, "
+            "or a Hugging Face repo ID with an optional :variant suffix"
+        ),
+    )
+    parser.add_argument(
+        "--vision-mode",
+        choices=VISION_MODES,
+        default="auto",
+        help="where to keep Qwen4 vision weights",
+    )
+
+
+def qwen4_load_kwargs(args: argparse.Namespace) -> dict:
+    """Extract non-default Qwen4 loader keyword arguments from parsed CLI args."""
+    options: dict = {}
+    if getattr(args, "router_mode", None) is not None:
+        options["router_mode"] = args.router_mode
+    if getattr(args, "ple_ram_mb", 0.0):
+        options["ple_ram_mb"] = args.ple_ram_mb
+    if getattr(args, "ple_table", None) is not None:
+        options["ple_table"] = args.ple_table
+    if getattr(args, "vision", None) is not None:
+        options["vision"] = args.vision
+    if getattr(args, "vision_mode", "auto") != "auto":
+        options["vision_mode"] = args.vision_mode
+    return options
+
+
+def _benchmark_prompt_ids(args: argparse.Namespace, tokenizer) -> list[int]:
+    """Encode `--prompt` via the model chat template or return raw `--tokens`."""
+    if args.tokens is not None:
+        return args.tokens
+    tpl = getattr(tokenizer, "chat_template", "") or ""
+    messages = [{"role": "user", "content": args.prompt}]
+    if "reasoning_effort" in tpl:
+        effort = args.reasoning_effort
+        if effort == "none" and "'off'" in tpl and "'none'" not in tpl:
+            effort = "off"
+        text = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            reasoning_effort=effort,
+        )
+    else:
+        try:
+            text = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=(args.reasoning_effort != "none"),
+            )
+        except TypeError:
+            text = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+    return tokenizer.encode(text, add_special_tokens=False)
+
+
+def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
+    """Load a packed Qwen4 MLX model, stream `max_tokens`, and collect timing metrics."""
+    from .runtime import Runtime, _eos_ids, detect_format, resolve_path
+
+    if args.codec != "full":
+        raise ValueError("--codec latin is unavailable for Qwen4 MLX")
+    if args.max_tokens < 1 or not 0 <= args.temperature <= 2:
+        raise ValueError("--max-tokens must be positive and --temperature must be in [0, 2]")
+    if args.tokens is not None and args.reasoning_effort != "none":
+        raise ValueError("--reasoning-effort applies to --prompt, not pre-encoded --tokens")
+    if args.prefill_chunk is not None and args.prefill_chunk < -1:
+        raise ValueError("--prefill-chunk must be -1, 0, or a positive token count")
+
+    started = time.perf_counter()
+    path = resolve_path(args.model)
+    if detect_format(path) != "qwen4-packed-1":
+        raise ValueError("MLX benchmarking requires a packed Qwen4 model")
+    from .qwen4 import stream_qwen4
+
+    rt = Runtime.load(path, drafter=args.drafter, global_kv=args.global_kv, **qwen4_load_kwargs(args))
+    with closing(rt.model) as model:
+        load_seconds = time.perf_counter() - started
+        inputs = _benchmark_prompt_ids(args, rt.tokenizer)
+        if not inputs or len(inputs) + args.max_tokens - 1 > model.config.max_position_embeddings:
+            raise ValueError("prompt is empty or prompt and generation exceed the model context")
+        if any(t < 0 or t >= model.config.vocab_size for t in inputs):
+            raise ValueError("Token ID outside the model vocabulary")
+        eos = _eos_ids(rt.tokenizer)
+        for name in ("config.json", "generation_config.json"):
+            if (path / name).is_file():
+                cfg = json.loads((path / name).read_text())
+                stops = cfg.get("text_config", cfg).get("eos_token_id")
+                eos.update([stops] if isinstance(stops, int) else stops or [])
+
+        stats: dict = {}
+        output: list[int] = []
+        first = last = None
+        start = time.perf_counter()
+        with closing(
+            stream_qwen4(
+                model,
+                inputs,
+                max_tokens=args.max_tokens,
+                temp=args.temperature,
+                eos_ids=eos,
+                top_p=args.top_p,
+                top_k=args.top_k,
+                seed=args.seed,
+                drafter=rt.drafter,
+                draft_steps=args.draft_block_size,
+                prefill_chunk=args.prefill_chunk,
+                stats_out=stats,
+            )
+        ) as chunks:
+            for chunk in chunks:
+                last = time.perf_counter()
+                if first is None:
+                    first = last
+                output.extend(chunk)
+        ttft = first - start if first is not None else None
+        return {
+            **stats,
+            "engine": "mlx",
+            "prompt_tokens": inputs,
+            "generated_tokens": output,
+            "text": rt.tokenizer.decode(output, skip_special_tokens=True),
+            "load_seconds": load_seconds,
+            "prefill_seconds": stats.get("prompt_s", ttft),
+            "time_to_first_token_seconds": ttft,
+            "decode_tokens_per_second": (len(output) - 1) / (last - first) if len(output) > 1 and last > first else None,
+        }
+
+
+def benchmark_result(args: argparse.Namespace) -> dict:
+    """Validate benchmark options and run the Apple Silicon MLX benchmark."""
+    validate_mlx_device(args.device)
+    validate_draft_args(args)
+    if not 0 <= args.top_p <= 1 or args.top_k < 0:
+        raise ValueError("--top-p must be in [0, 1] and --top-k must be nonnegative")
+    if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
+        raise ValueError("--seed must be a 64-bit integer")
+    return _mlx_benchmark_result(args)
+
+
+def benchmark(args: argparse.Namespace) -> int:
+    """Execute `lamq6 benchmark`, print JSON results, and optionally save to `--json`."""
+    result = benchmark_result(args)
+    text = json.dumps(result, indent=2, ensure_ascii=False)
+    if args.json:
+        args.json.write_text(text + "\n")
+    print(text)
+    return 0
+
+
+def add_benchmark_command(sub: argparse._SubParsersAction) -> None:
+    """Attach the `benchmark` subcommand to the `lamq6` CLI parser."""
+    bench = sub.add_parser("benchmark", help="report token IDs and generation timing on Qwen4 MLX")
+    bench.add_argument("model", help="local model directory or Hugging Face repo ID")
+    prompt = bench.add_mutually_exclusive_group(required=True)
+    prompt.add_argument("--prompt", help="chat prompt to format and encode")
+    prompt.add_argument("--tokens", type=int, nargs="+", help="pre-encoded input token IDs")
+    bench.add_argument("--device", default="mlx", help="Apple Silicon MLX device (mlx)")
+    bench.add_argument("--max-tokens", type=int, default=32, help="maximum tokens to generate")
+    bench.add_argument("--reasoning-effort", default="none", help="chat template reasoning effort for --prompt")
+    bench.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (0.0 for greedy)")
+    bench.add_argument("--top-p", type=float, default=1.0, help="Qwen4 nucleus sampling probability")
+    bench.add_argument("--top-k", type=int, default=0, help="Qwen4 sampling vocabulary limit (0 uses all tokens)")
+    bench.add_argument("--seed", type=int, help="random seed for Qwen4 sampling")
+    add_drafter_args(bench)
+    bench.add_argument("--codec", choices=("full", "latin"), default="full")
+    bench.add_argument("--global-kv", default=None, help="Qwen4 KV cache dtype (bf16, q8_0, q4_0)")
+    bench.add_argument("--prefill-chunk", type=int, default=None, help="prompt tokens per prefill chunk")
+    add_qwen4_args(bench)
+    bench.add_argument("--json", type=Path, help="optional path to write benchmark JSON")
+    bench.set_defaults(func=benchmark)

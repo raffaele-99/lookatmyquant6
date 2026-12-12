@@ -9,7 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from runtime_cuda.qwen4.codec import (
+from .codec import (
     ColdExpertBlobStore,
     PLETableReader,
     Qwen4Config,

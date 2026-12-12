@@ -10,7 +10,7 @@ from functools import lru_cache
 
 import mlx.core as mx
 
-from runtime_cuda.format_metadata import PERIODIC_RTR_KSEQ, rtr_wpr
+from .format_metadata import PERIODIC_RTR_KSEQ, rtr_wpr
 
 HASH_MULT_U32 = 0x9E3779B1
 HASH_MULT_HEX = "0x9e3779b1u"

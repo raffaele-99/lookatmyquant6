@@ -55,9 +55,12 @@ from .repack import (
     u32_view,
 )
 from .safetensors_stream import (
+    CACHE_FORMAT_VERSION,
     ST_DTYPE_MAP,
     ST_STR_TO_MX,
+    atomic_save_mlx,
     atomic_save_mlx_streaming,
+    atomic_write_json,
     best_disk_prefix,
     evict_disk_lru,
     mx_dtype_from_str,
@@ -86,6 +89,7 @@ from .trellis_dense import (
 )
 
 __all__ = [
+    "CACHE_FORMAT_VERSION",
     "DenseStage",
     "FMT_ID",
     "HASH_MULT_HEX",
@@ -105,7 +109,9 @@ __all__ = [
     "_moe_scalar_fids",
     "_u32",
     "apple_silicon_memory_bytes",
+    "atomic_save_mlx",
     "atomic_save_mlx_streaming",
+    "atomic_write_json",
     "best_disk_prefix",
     "build_fast_luts",
     "can_repack_linear_mlx",

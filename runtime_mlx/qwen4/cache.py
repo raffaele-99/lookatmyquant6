@@ -6,7 +6,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from runtime_cuda.qwen4.codec import Qwen4Config, normalize_qwen4_kv
+from .codec import Qwen4Config, normalize_qwen4_kv
 
 from .kernels import _q4_gdn_step_multi_ab_k, _q4_gdn_step_multi_k
 

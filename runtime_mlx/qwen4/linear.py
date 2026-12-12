@@ -9,15 +9,15 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from runtime_cuda.format_metadata import CUSTOM_RTR_FORMATS
-from runtime_cuda.qwen4.codec import (
+from ..common.format_metadata import CUSTOM_RTR_FORMATS
+from .codec import (
     PERIODIC_RTR_KSEQ,
     decode_trellis_np,
     fwht_pow2_np,
     is_rtr_fmt,
     unpack_lm_codes_np,
 )
-from runtime_cuda.qwen4.embedding import StreamingEmbedding
+from .embedding import StreamingEmbedding
 
 from .. import lamq as L
 from ..common.dense_stage import DenseStage, _u32

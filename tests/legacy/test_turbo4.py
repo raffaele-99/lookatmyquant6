@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from runtime_mlx.runtime import detect_format, inspect_model
-from runtime_mlx.turbo4.tree import preset_trees
+from runtime_mlx.legacy.turbo4.tree import preset_trees
 
 
 def test_detect_and_inspect_turbo4_format():
@@ -49,7 +49,7 @@ def test_detect_and_inspect_turbo4_format():
 
 
 def test_suffix_lookup_and_tree_padding_contract():
-    from runtime_mlx.turbo4.engine import _SuffixLookup, _tree_to_mx
+    from runtime_mlx.legacy.turbo4.engine import _SuffixLookup, _tree_to_mx
 
     lk = _SuffixLookup()
     lk.reset([10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40])
@@ -72,7 +72,7 @@ def test_mlx_metal4_and_dynamic_tree_parity():
         import mlx.core as mx
     except ImportError:
         return
-    from runtime_mlx.turbo4.metal import (
+    from runtime_mlx.legacy.turbo4.metal import (
         has_metal4_mpp,
         m5_beam_expand_step,
         m5_build_dynamic_tree,
@@ -168,37 +168,6 @@ def test_mlx_metal4_and_dynamic_tree_parity():
             if ch >= 0:
                 assert ch > u and int(dp_np[ch]) == int(dp_np[u]) + 1
                 assert (int(am_np[ch]) & (1 << u)) != 0 and (int(am_np[ch]) & (1 << ch)) != 0
-
-
-def test_linux_cuda_imports_without_mlx():
-    """Verify runtime_mlx.turbo4.tree and runtime_mlx.cli never require mlx on Linux CUDA hosts."""
-    import subprocess
-    import sys
-
-    root = str(Path(__file__).resolve().parents[2])
-    code = (
-        "import sys; sys.modules['mlx'] = None; sys.modules['mlx.core'] = None; "
-        "from runtime_mlx.turbo4.tree import preset_trees; "
-        "from runtime_mlx.cli import build_parser; "
-        "assert 'chain_L31' in preset_trees(); "
-        "build_parser()"
-    )
-    subprocess.check_call([sys.executable, "-B", "-c", code], env={"PYTHONPATH": root})
-
-
-def test_cuda_nvrtc_static_guards():
-    """Verify CUDA NVRTC kernels avoid undeclared <stdint.h> types and S_reg partial-unroll spills."""
-    cuda_dir = Path(__file__).resolve().parents[2] / "runtime_cuda" / "turbo4"
-    for fname in ("deltanet.py", "fullattn.py"):
-        src = (cuda_dir / fname).read_text()
-        m = re.search(r'_TURBO_\w+_SRC\s*=\s*r"""(.*?)"""', src, re.S)
-        assert m, f"Missing CUDA source block in {fname}"
-        cu = m.group(1)
-        for bad_ty in ("uint8_t", "int8_t", "int16_t", "int32_t", "int64_t"):
-            assert not re.search(rf"\b{bad_ty}\b", cu), f"{fname}: undeclared NVRTC type `{bad_ty}`"
-        assert not re.search(r"#pragma\s+unroll\s+\d+\s*\n\s*for\s*\([^\n]*\)\s*\{[^}]*S_reg", cu), (
-            f"{fname}: partial `#pragma unroll N` on `S_reg` forces local-memory spill"
-        )
 
 
 if __name__ == "__main__":

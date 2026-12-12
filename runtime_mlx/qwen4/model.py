@@ -16,7 +16,7 @@ from uuid import uuid4
 import mlx.core as mx
 import numpy as np
 
-from runtime_cuda.qwen4.codec import (
+from .codec import (
     ColdExpertBlobStore,
     PLETableReader,
     Qwen4Config,

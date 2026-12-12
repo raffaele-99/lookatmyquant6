@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from runtime_mlx.inkling.drafter import TREE_TOPOLOGIES
-from runtime_mlx.inkling.fast_kernels import (
+from runtime_mlx.legacy.inkling.drafter import TREE_TOPOLOGIES
+from runtime_mlx.legacy.inkling.fast_kernels import (
     _RHT128_MASKS_U32,
     gqa_relpos_sinks_sdpa_fast,
     irht128_rows_f32,
@@ -27,7 +27,7 @@ from runtime_mlx.inkling.fast_kernels import (
     make_tree_spec,
     rht128_rows_f32,
 )
-from runtime_mlx.inkling.model import (
+from runtime_mlx.legacy.inkling.model import (
     Inkling2Cache,
     Inkling2Config,
     Inkling2LoopPackedMLX,
@@ -35,7 +35,7 @@ from runtime_mlx.inkling.model import (
     _resolve_slot_kv_bits,
     parse_global_kv_plan,
 )
-from runtime_mlx.prompt_cache_disk import DiskPromptCache, _model_fingerprint
+from runtime_mlx.legacy.inkling.prompt_cache import DiskPromptCache, _model_fingerprint
 from tests.legacy.test_inkling import build_mini_packed_dir
 
 # Exact unit-Gaussian Lloyd-Max levels and midpoints

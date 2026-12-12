@@ -9,27 +9,30 @@ lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --port 8080
 from __future__ import annotations
 
 import argparse
-import json
-import re
-import sys
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing
 from functools import partial
+import json
+import sys
 
-from runtime_cuda.cli import (
-    add_benchmark_command, add_drafter_args, add_qwen4_args, add_vision_args, qwen4_load_kwargs, validate_draft_args,
+from .cli_args import (
+    add_benchmark_command,
+    add_drafter_args,
+    add_qwen4_args,
+    add_vision_args,
+    qwen4_load_kwargs,
+    validate_draft_args,
+    validate_mlx_device,
 )
-from runtime_cuda.qwen4.codec import PLETableResolutionError
-
-from .runtime import Chunk, Runtime, encode_messages, encode_prompt, inspect_model
+from .qwen4.codec import PLETableResolutionError
+from .runtime import Chunk, Runtime, inspect_model
 
 
 def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: int) -> None:
+    """Register shared Apple Silicon MLX generation and model-loading arguments."""
     parser.add_argument("model", help="local model directory or Hugging Face repo ID")
-    parser.add_argument("--device", default="mlx", help="mlx (default), cuda, or cuda:N for GPU N")
-    parser.add_argument("--engine", choices=("auto", "native", "triton"), help="CUDA backend (default auto)")
-    parser.add_argument("--revision", help="Hugging Face model revision for CUDA")
-    parser.add_argument("--seed", type=int, help="random seed for Qwen4 or CUDA sampling")
+    parser.add_argument("--device", default="mlx", help="Apple Silicon MLX device (mlx)")
+    parser.add_argument("--seed", type=int, help="random seed for Qwen4 sampling")
     add_drafter_args(parser)
     parser.add_argument(
         "--mode",
@@ -37,9 +40,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         default=None,
         help="MLX speculative verifier strategy (e.g. linear/chat-fork/copy-wide, or autodyn16/autospec/dense for Turbo4)",
     )
-    parser.add_argument(
-        "--block-size", type=int, help="MLX draft block size (8 or 16)"
-    )
+    parser.add_argument("--block-size", type=int, help="MLX draft block size (8 or 16)")
     parser.add_argument(
         "--max-tokens",
         type=int,
@@ -57,18 +58,20 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     )
     parser.add_argument("--top-k", type=int, default=0, help="Qwen4 sampling vocabulary limit (0 uses all tokens)")
     parser.add_argument(
-        "--prefill-chunk", type=int,
-        help="prompt tokens per chunk (Qwen4 MLX defaults to 256 on <=24GB Macs / 512 on >=32GB; Turbo4 CUDA defaults to 256; Inkling MLX uses -1 for automatic and 0 for one pass)",
+        "--prefill-chunk",
+        type=int,
+        help=(
+            "prompt tokens per chunk (Qwen4 MLX defaults to 256 on <=24GB Macs / 512 on >=32GB; "
+            "Inkling MLX uses -1 for automatic and 0 for one pass)"
+        ),
     )
     parser.add_argument(
         "--global-kv",
         default=None,
         help=(
-            "Qwen4 MLX defaults to q8_0 (supports bf16, q8_0, q4_0; CUDA adds auto and host_q8). "
-            "Inkling defaults to fp16 on MLX and auto on CUDA Triton (fp16 or k2v1 by available VRAM). "
-            "Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, "
-            "k2v1 (two-tier K2V1 + exact Q8: RAM-offloaded on CUDA, single-pass zero-copy on Mac), "
-            "or k2v1_disk (Mac NVMe-offloaded Q8 + 4K RAM LRU for 16-24 GB Macs)"
+            "Qwen4 MLX defaults to q8_0 (supports bf16, q8_0, q4_0). "
+            "Inkling MLX defaults to fp16 and supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, "
+            "k2v1, or k2v1_disk (NVMe-offloaded Q8 + 4K RAM LRU)"
         ),
     )
     parser.add_argument("--system", default=None, help="optional system message")
@@ -118,6 +121,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
 
 
 def _load_from_args(args: argparse.Namespace) -> Runtime:
+    """Load an Apple Silicon MLX `Runtime` configured from parsed CLI flags."""
     return Runtime.load(
         args.model,
         drafter=args.drafter,
@@ -130,7 +134,8 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
     )
 
 
-def _format_stats(last) -> str:
+def _format_stats(last: Chunk) -> str:
+    """Format prompt/decode throughput, speculative acceptance, and vision stats."""
     parts = [
         f"prompt={last.prompt_tokens} tok ({last.prompt_tps:.1f} tok/s)",
         f"gen={last.generation_tokens} tok ({last.generation_tps:.1f} tok/s)",
@@ -141,15 +146,18 @@ def _format_stats(last) -> str:
         parts.append(f"serial={last.stats['serial_steps']}")
     if last.stats and last.stats.get("vision_stats"):
         vision = last.stats["vision_stats"]
-        parts.append(f"vision={vision['resolved_mode']} {vision.get('variant', 'bf16')} "
-                     f"({vision.get('avg_bpw', 16.0):.2f} bits/weight), "
-                     f"{vision['encode_ms']:.1f} ms, {vision['visual_tokens']} image tokens")
+        parts.append(
+            f"vision={vision['resolved_mode']} {vision.get('variant', 'bf16')} "
+            f"({vision.get('avg_bpw', 16.0):.2f} bits/weight), "
+            f"{vision['encode_ms']:.1f} ms, {vision['visual_tokens']} image tokens"
+        )
     if last.finish_reason:
         parts.append(f"stop={last.finish_reason}")
     return " | ".join(parts)
 
 
 def _cmd_generate(args: argparse.Namespace) -> int:
+    """Run one-shot generation from `-p/--prompt` or stdin."""
     prompt = args.prompt
     if prompt is None or prompt == "-":
         if sys.stdin.isatty() and prompt is None:
@@ -157,123 +165,36 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             return 2
         prompt = sys.stdin.read()
 
-    if args.device != "mlx":
-        try:
-            with closing(_stream_cuda(args, prompt)) as chunks:
-                return _write_generation(args, chunks)
-        except (ValueError, FileNotFoundError) as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 2
-
     rt = _load_from_args(args)
-    with closing(rt.stream(
-        prompt,
-        max_tokens=args.max_tokens,
-        chat=not args.raw,
-        system=args.system,
-        thinking=args.thinking,
-        temp=args.temp,
-        top_p=args.top_p,
-        top_k=args.top_k, seed=args.seed,
-        mode=args.mode or "linear",
-        block_size=8 if args.block_size is None else args.block_size,
-        draft_steps=args.draft_block_size,
-        adaptive=not args.no_adaptive,
-        prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
-        max_thinking_tokens=args.max_thinking_tokens,
-        **({"images": args.image} if args.image else {}),
-    )) as chunks:
-        return _write_generation(args, chunks)
-
-
-def _stream_cuda(args: argparse.Namespace, prompt: str) -> Iterator[Chunk]:
-    with _cuda_session(args) as (tokenizer, stream):
-        if args.image:
-            from .vision_common import image_prompt
-            prompt = image_prompt(prompt, len(args.image))
-        if args.raw:
-            ids = tokenizer.encode(prompt, add_special_tokens=False)
-        else:
-            ids = encode_prompt(tokenizer, prompt, system=args.system, thinking=args.thinking)
-        yield from stream(ids)
-
-
-@contextmanager
-def _cuda_session(args: argparse.Namespace):
-    from tokenizers.decoders import DecodeStream
-    from runtime_cuda import eos_ids, load_drafter, open_model, stream_tokens
-
-    open_kw: dict = {
-        "device": args.device,
-        "engine": args.engine or "auto",
-        "revision": args.revision,
-        "drafter": args.drafter,
-    }
-    if getattr(args, "codec", "full") != "full":
-        open_kw["codec"] = args.codec
-    if getattr(args, "global_kv", None) is not None:
-        open_kw["global_kv"] = args.global_kv
-    open_kw.update(qwen4_load_kwargs(args))
-    with open_model(args.model, **open_kw) as (model, tokenizer):
-        engine = getattr(model, "engine", None)
-        if engine == "qwen4":
-            if args.engine not in (None, "auto") or args.codec != "full":
-                raise ValueError("Qwen4 CUDA requires --engine auto and --codec full")
-        elif engine and qwen4_load_kwargs(args):
-            raise ValueError("--router-mode, --ple-ram-mb and --ple-table/--full-table require a Qwen4 model")
-        drafter = getattr(model, "drafter", None)
-        stop_ids = eos_ids(model, tokenizer)
-
-        def stream(ids):
-            nonlocal drafter
-            visual = {}
-            if getattr(args, "image", None):
-                if engine != "qwen4":
-                    raise ValueError("--image requires a Qwen4 packed text model")
-                prepared = model.vision.prepare(ids, args.image, max_length=model.context_limit - args.max_tokens + 1)
-                ids = prepared.ids
-                visual["prepared_vision"] = prepared
-            context = len(ids) + args.max_tokens - 1
-            if not ids or context > model.context_limit:
-                raise ValueError("prompt is empty or prompt and generation exceed the model context")
-            if engine == "native":
-                model.warn_native_kv_pressure(context)
-            # Native DSpark allocates its KV cache for a particular context.
-            if engine != "qwen4" and args.drafter and (drafter is None or getattr(drafter, "context", context) < context):
-                drafter = None
-                drafter = load_drafter(model, args.drafter, context=context)
-            decoder = DecodeStream(skip_special_tokens=True)
-            stats: dict = {}
-            count, finish = 0, "length"
-            with closing(stream_tokens(
-                model, ids, max_tokens=args.max_tokens, eos_ids=stop_ids,
-                drafter=drafter, draft_block_size=args.draft_block_size, temperature=args.temp,
-                seed=args.seed, top_p=args.top_p, top_k=args.top_k, stats_out=stats, prefill_chunk=args.prefill_chunk,
-                **visual,
-            )) as tokens:
-                for tid in tokens:
-                    if tid in stop_ids:
-                        finish = "stop"
-                        break
-                    count += 1
-                    piece = decoder.step(tokenizer.backend_tokenizer, tid) or ""
-                    if piece:
-                        yield Chunk(text=piece)
-            prefill_s = stats.get("prefill_seconds") or stats.get("time_to_first_token_seconds")
-            checks = stats.get("draft_checks")
-            yield Chunk(
-                text="", prompt_tokens=len(ids), generation_tokens=count,
-                prompt_tps=len(ids) / prefill_s if prefill_s else 0.0,
-                generation_tps=stats.get("decode_tokens_per_second") or 0.0,
-                finish_reason=finish,
-                tokens_per_check=(1 + stats["accepted_tokens"] / checks) if checks else None,
-                stats=stats,
+    try:
+        with closing(
+            rt.stream(
+                prompt,
+                max_tokens=args.max_tokens,
+                chat=not args.raw,
+                system=args.system,
+                thinking=args.thinking,
+                temp=args.temp,
+                top_p=args.top_p,
+                top_k=args.top_k,
+                seed=args.seed,
+                mode=args.mode or "linear",
+                block_size=8 if args.block_size is None else args.block_size,
+                draft_steps=args.draft_block_size,
+                adaptive=not args.no_adaptive,
+                prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
+                max_thinking_tokens=args.max_thinking_tokens,
+                **({"images": args.image} if args.image else {}),
             )
-
-        yield tokenizer, stream
+        ) as chunks:
+            return _write_generation(args, chunks)
+    finally:
+        if hasattr(rt.model, "close"):
+            rt.model.close()
 
 
 def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk]) -> int:
+    """Stream text chunks to stdout or emit a single structured JSON summary."""
     parts = []
     last = None
     for chunk in chunks:
@@ -285,16 +206,25 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk]) -> int:
         last = chunk
     if args.json:
         result = last if last is not None else Chunk(text="")
-        print(json.dumps({
-            "text": "".join(parts),
-            "prompt_tokens": result.prompt_tokens,
-            "generation_tokens": result.generation_tokens,
-            "prompt_tps": round(result.prompt_tps, 2),
-            "generation_tps": round(result.generation_tps, 2),
-            "finish_reason": result.finish_reason,
-            "tokens_per_check": round(result.tokens_per_check, 3) if result.tokens_per_check is not None else None,
-            **({"vision_stats": result.stats["vision_stats"]} if result.stats and "vision_stats" in result.stats else {}),
-        }, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "text": "".join(parts),
+                    "prompt_tokens": result.prompt_tokens,
+                    "generation_tokens": result.generation_tokens,
+                    "prompt_tps": round(result.prompt_tps, 2),
+                    "generation_tps": round(result.generation_tps, 2),
+                    "finish_reason": result.finish_reason,
+                    "tokens_per_check": round(result.tokens_per_check, 3) if result.tokens_per_check is not None else None,
+                    **(
+                        {"vision_stats": result.stats["vision_stats"]}
+                        if result.stats and "vision_stats" in result.stats
+                        else {}
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        )
     else:
         print(flush=True)
         if args.stats and last is not None:
@@ -303,16 +233,21 @@ def _write_generation(args: argparse.Namespace, chunks: Iterator[Chunk]) -> int:
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
-    if args.device != "mlx":
-        with _cuda_session(args) as (tokenizer, stream):
-            return _chat_loop(args, lambda messages: stream(encode_messages(tokenizer, messages, thinking=args.thinking)))
+    """Start an interactive multi-turn terminal chat session on MLX."""
     rt = _load_from_args(args)
     stream_chat = partial(
-        rt.stream_chat, max_tokens=args.max_tokens, thinking=args.thinking, temp=args.temp, top_p=args.top_p,
-        top_k=args.top_k, seed=args.seed,
-        mode=args.mode or "linear", block_size=8 if args.block_size is None else args.block_size,
+        rt.stream_chat,
+        max_tokens=args.max_tokens,
+        thinking=args.thinking,
+        temp=args.temp,
+        top_p=args.top_p,
+        top_k=args.top_k,
+        seed=args.seed,
+        mode=args.mode or "linear",
+        block_size=8 if args.block_size is None else args.block_size,
         draft_steps=args.draft_block_size,
-        adaptive=not args.no_adaptive, prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
+        adaptive=not args.no_adaptive,
+        prefill_chunk=-1 if args.prefill_chunk is None else args.prefill_chunk,
         max_thinking_tokens=args.max_thinking_tokens,
     )
     try:
@@ -323,6 +258,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
 
 
 def _chat_loop(args: argparse.Namespace, stream_chat: Callable) -> int:
+    """Read user turns from stdin and stream assistant replies until `/exit` or EOF."""
     base_messages: list[dict[str, str]] = []
     if args.system:
         base_messages.append({"role": "system", "content": args.system})
@@ -364,6 +300,7 @@ def _chat_loop(args: argparse.Namespace, stream_chat: Callable) -> int:
 
 
 def _cmd_info(args: argparse.Namespace) -> int:
+    """Inspect a packed model checkpoint without loading its weights."""
     info = inspect_model(args.model)
     if info["format"] == "qwen4-packed-1":
         info["format"] = info["manifest_format"]
@@ -372,7 +309,8 @@ def _cmd_info(args: argparse.Namespace) -> int:
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
-    from .sentinel import Sentinel
+    """Run a legacy Sentinel prompt/response audit."""
+    from .legacy.sentinel import Sentinel
 
     response = args.response
     if response is None or response == "-":
@@ -401,12 +339,14 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    """Launch the HTTP API server (`lamq6 serve`)."""
     from .server import serve
 
     return int(serve(args))
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level `lamq6` argument parser and register all subcommands."""
     ap = argparse.ArgumentParser(
         prog="lamq6",
         description="Run LookAtMyQuant-6 quantized models on Apple Silicon MLX.",
@@ -416,8 +356,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen = sub.add_parser("generate", help="generate text from a prompt or stdin")
     _add_runtime_args(p_gen, default_max_tokens=256)
     add_vision_args(p_gen)
-    p_gen.add_argument("--image", action="append", metavar="SOURCE",
-                       help="image path, URL, or base64 image data URI (repeat for multiple images)")
+    p_gen.add_argument(
+        "--image",
+        action="append",
+        metavar="SOURCE",
+        help="image path, URL, or base64 image data URI (repeat for multiple images)",
+    )
     p_gen.add_argument(
         "-p",
         "--prompt",
@@ -429,12 +373,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="send the prompt verbatim without applying a chat template",
     )
-    p_gen.add_argument(
-        "--json", action="store_true", help="emit JSON output instead of streaming text"
-    )
+    p_gen.add_argument("--json", action="store_true", help="emit JSON output instead of streaming text")
     p_gen.set_defaults(func=_cmd_generate)
 
-    p_chat = sub.add_parser("chat", help="interactive multi-turn chat on MLX or CUDA")
+    p_chat = sub.add_parser("chat", help="interactive multi-turn chat on Apple Silicon MLX")
     _add_runtime_args(p_chat, default_max_tokens=512)
     p_chat.set_defaults(func=_cmd_chat)
 
@@ -484,7 +426,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Validate `generate` and `chat` arguments before loading model weights."""
     try:
+        validate_mlx_device(args.device)
         validate_draft_args(args)
     except ValueError as exc:
         parser.error(str(exc))
@@ -492,28 +436,10 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
         parser.error("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
         parser.error("--seed must be a 64-bit integer")
-    if args.device == "mlx":
-        for name in ("engine", "revision"):
-            if getattr(args, name) is not None:
-                parser.error(f"--{name.replace('_', '-')} requires a CUDA device")
-        return
-    if re.fullmatch(r"cuda(?::[0-9]+)?", args.device) is None:
-        parser.error("--device must be mlx, cuda, or cuda:N")
-    for name in ("mode", "block_size"):
-        if getattr(args, name) is not None:
-            parser.error(f"--{name.replace('_', '-')} is available only with MLX")
-    for name in ("no_verify", "full_vocab", "dense_drafter", "no_adaptive"):
-        if getattr(args, name):
-            parser.error(f"--{name.replace('_', '-')} is available only with MLX")
-    if args.max_thinking_tokens is not None:
-        parser.error("--max-thinking-tokens is available only with MLX")
-    if not 0 <= args.temp <= 2:
-        parser.error("--temp must be in [0, 2] for CUDA")
-    if args.max_tokens < 1:
-        parser.error("--max-tokens must be positive for CUDA")
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments and dispatch the requested `lamq6` subcommand."""
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command in ("generate", "chat"):

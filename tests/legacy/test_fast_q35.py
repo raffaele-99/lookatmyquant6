@@ -15,8 +15,8 @@ sys.path.insert(0, str(ROOT / "runtime_mlx"))
 import mlx.core as mx
 import numpy as np
 
-from runtime_mlx import compiler_artifact as C
-from runtime_mlx import fast_q35 as F
+from runtime_mlx.legacy.q35 import compiler_artifact as C
+from runtime_mlx.legacy.q35 import fast_q35 as F
 
 
 def trellis_group(rng, rows, n, k, out_rows, inp=0):

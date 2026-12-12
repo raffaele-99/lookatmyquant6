@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from runtime_cuda.cli import qwen4_load_kwargs
+from ..cli_args import qwen4_load_kwargs
 
 from .parsers import OutputParser, Qwen4OutputParser, SPECIAL
 from .protocols import (
@@ -182,8 +182,8 @@ class Engine:
     def _load_inkling(self, args: argparse.Namespace, path: Path) -> None:
         import mlx.core as mx
 
-        from ..inkling import ContinuousBatchScheduler, PromptCache
-        from ..inkling.generate import _unwrap_model
+        from ..legacy.inkling import ContinuousBatchScheduler, PromptCache
+        from ..legacy.inkling.generate import _unwrap_model
         from ..runtime import Runtime
 
         t0 = time.perf_counter()
@@ -237,7 +237,7 @@ class Engine:
             self.scheduler = None
             self.max_concurrent = 1
             if cache_dir:
-                from ..prompt_cache_disk import DiskPromptCache
+                from ..legacy.inkling.prompt_cache import DiskPromptCache
 
                 self.prompt_cache = DiskPromptCache(
                     cache_dir,
@@ -457,7 +457,7 @@ class Engine:
                 self.hf, self.eos_ids, job["tool_names"], starts_in_think=(job["effort"] != "off")
             )
         else:
-            from ..inkling import stream_dspark, stream_serial
+            from ..legacy.inkling import stream_dspark, stream_serial
 
             common = dict(
                 max_tokens=job["max_tokens"],

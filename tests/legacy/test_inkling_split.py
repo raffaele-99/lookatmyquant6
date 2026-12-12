@@ -11,7 +11,7 @@ from unittest import mock
 import mlx.core as mx
 import numpy as np
 
-from runtime_mlx.inkling.split import (
+from runtime_mlx.legacy.inkling.split import (
     DEFAULT_EFFORT0_MARKER_IDS,
     L18FlashMemory,
     L18State,

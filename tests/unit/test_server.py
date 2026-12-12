@@ -1,0 +1,1381 @@
+"""Tests for `lamq serve` (runtime_mlx/server.py) that need no model weights."""
+from __future__ import annotations
+
+import http.client
+import json
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from runtime_mlx.server import (
+    MAX_REQUEST_BYTES, SPECIAL, BoundedHTTPServer, Engine, OutputParser, RequestError,
+    anthropic_to_openai, apply_repetition_guard, make_handler, normalize_messages, responses_to_openai,
+)  # noqa: E402
+
+IDS = {k: 1000 + i for i, k in enumerate(SPECIAL)}
+NAMES = {v: SPECIAL[k] for k, v in IDS.items()}
+
+
+class ByteTokenizer:
+    """Ids < 256 are raw bytes (so a multi-byte character can split across tokens); 1000+ are specials."""
+
+    def encode(self, s: str) -> list[int]:
+        out, i = [], 0
+        while i < len(s):
+            for k, name in SPECIAL.items():
+                if s.startswith(name, i):
+                    out.append(IDS[k])
+                    i += len(name)
+                    break
+            else:
+                out.extend(s[i].encode())
+                i += 1
+        return out
+
+    def decode(self, ids, skip_special_tokens=False, clean_up_tokenization_spaces=False) -> str:
+        out, buf = [], b""
+        for t in ids:
+            if t in NAMES:
+                out.append(buf.decode(errors="replace") + NAMES[t])
+                buf = b""
+            else:
+                buf += bytes([t])
+        return "".join(out) + buf.decode(errors="replace")
+
+
+def parse(text: str, tool_names=()):
+    tok = ByteTokenizer()
+    p = OutputParser(tok, IDS, tool_names)
+    events = []
+    for t in tok.encode(text):
+        events += p.feed(t)
+        if p.done:
+            break
+    events += p.close()
+    reasoning = "".join(e[1] for e in events if e[0] == "reasoning")
+    content = "".join(e[1] for e in events if e[0] == "content")
+    tools = [e[1]["function"] for e in events if e[0] == "tool"]
+    return reasoning, content, tools, p.finish
+
+
+def test_output_parser() -> None:
+    r, c, t, f = parse("<|message_model|><|content_thinking|>First.<|end_message|><|message_model|><|content_thinking|>Second."
+                       "<|end_message|><|message_model|><|content_text|>café ☕ 日本 🎉<|end_message|><|content_model_end_sampling|>")
+    assert (r, c, t, f) == ("First.\n\nSecond.", "café ☕ 日本 🎉", [], "stop"), (r, c, t, f)
+
+    r, c, t, f = parse('<|message_model|><|content_thinking|>Read it.<|end_message|><|message_model|>read<|content_invoke_tool_json|>'
+                       '{"name":"read","args":{"path":"a b/ü.py"}}<|end_message|><|message_model|>bash<|content_invoke_tool_json|>{}', {"read"})
+    assert r == "Read it." and c == "" and f == "tool_calls"
+    assert t == [{"name": "read", "arguments": '{"path": "a b/ü.py"}'}], "stops after the first tool call"
+
+    assert parse("bare text, no header<|content_model_end_sampling|>")[1] == "bare text, no header"
+    assert parse("<|message_model|><|content_text|>hi<|end_message|><|message_user|>imagined turn")[1] == "hi"
+
+
+def test_tool_calls_require_a_complete_declared_json_frame() -> None:
+    model, tool, end, eos = (SPECIAL[k] for k in ("model", "tool_json", "end", "eos"))
+    text = model + SPECIAL["text"] + "Continuing normally." + end + eos
+    declared = {"read", "list"}
+    for header, body in (
+        ("read", '{"path":"x"}'),
+        ("read", '{"name":"read","args":{"path":"x"}}'),
+        ("read", '{"arguments":{"path":"x"}}'),
+        ("", '{"name":"read","arguments":{"path":"x"}}'),
+    ):
+        r, c, calls, finish = parse(model + header + tool + body + end, declared)
+        assert (r, c, calls, finish) == ("", "", [{"name": "read", "arguments": '{"path": "x"}'}], "tool_calls")
+
+    for header, body, marker, names in (
+        ("read", '{"path":"x"}', tool, set()),
+        ("other", '{"path":"x"}', tool, declared),
+        ("read", '{"name":"list","args":{}}', tool, declared),
+        ("read", "not JSON", tool, declared),
+        ("read", '{"name":"read","args":{}', tool, declared),
+        ("read", '["x"]', tool, declared),
+        ("read", '{"name":"read","args":null}', tool, declared),
+        ("read", '{"name":"read","args":[]}', tool, declared),
+        ("read", '{"value":NaN}', tool, declared),
+        ("read", '{"value":1e400}', tool, declared),
+        ("read", r'{"value":"\ud800"}', tool, declared),
+        ("read", '{"path":"x"}', SPECIAL["tool_text"], declared),
+    ):
+        assert parse(model + header + marker + body + end + text, names) == ("", "Continuing normally.", [], "stop")
+    incomplete = model + "read" + tool + '{"path":"x"}'
+    assert parse(incomplete, declared)[2:] == ([], "stop")
+    assert parse(incomplete + eos, declared)[2:] == ([], "stop")
+    assert parse(incomplete + text, declared)[1:] == ("Continuing normally.", [], "stop")
+
+
+def test_prepare_carries_only_declared_tool_names() -> None:
+    engine = Engine.__new__(Engine)
+    engine.args = SimpleNamespace(context=64, max_tokens=16, reasoning_effort="none", temp=0.0, top_p=1.0)
+    engine.tok = SimpleNamespace(apply_chat_template=lambda *args, **kwargs: [1, 2])
+    engine.m = SimpleNamespace(lm_head=SimpleNamespace(order_mx=SimpleNamespace(size=1024)))
+    req = {"messages": [{"role": "user", "content": "Hello."}]}
+    assert engine.prepare(req)["tool_names"] == set()
+    assert engine.prepare(dict(req, tools=[{"type": "function", "function": {"name": "read"}}]))["tool_names"] == {"read"}
+    for tools in ({}, [{}], [{"type": "function", "function": {"name": []}}]):
+        try:
+            engine.prepare(dict(req, tools=tools))
+        except RequestError as e:
+            assert e.status == 400
+        else:
+            raise AssertionError("invalid tool declaration")
+
+
+def test_normalize_messages() -> None:
+    out = normalize_messages([
+        {"role": "developer", "content": "sys"},
+        {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+        {"role": "assistant", "content": None, "reasoning_content": "think",
+         "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path": "x"}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "data"},
+    ])
+    assert out[0] == {"role": "system", "content": "sys"}
+    assert out[1]["content"] == "ab"
+    assert out[2]["content"] == "" and out[2]["reasoning_content"] == "think"
+    assert out[2]["tool_calls"][0]["function"]["arguments"] == {"path": "x"}
+    assert out[3] == {"role": "tool", "content": "data", "tool_call_id": "c1"}
+    for bad in ([], [{"role": "wizard", "content": "x"}]):
+        try:
+            normalize_messages(bad)
+            raise AssertionError("expected RequestError")
+        except RequestError as e:
+            assert e.status == 400
+
+
+class FakeEngine:
+    args = SimpleNamespace(context=4096)
+
+    def prepare(self, req):
+        if req.get("messages") == "too long":
+            raise RequestError(400, "the request exceeds the available context size, try increasing it", "exceed_context_size_error")
+        return {"want_tool": bool(req.get("tools"))}
+
+    def render(self, req):
+        return req["messages"][0]["content"]
+
+    def tokenize(self, content, add_special):
+        return list(content.encode()) + ([999] if add_special else [])
+
+    def run(self, job, emit, gone):
+        emit("reasoning", "thinking")
+        if job["want_tool"]:
+            emit("tool", {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"path": "x"}'}})
+            finish = "tool_calls"
+        else:
+            emit("content", "Hello")
+            emit("content", " world")
+            finish = "stop"
+        return {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13, "prompt_tokens_details": {"cached_tokens": 4}}, finish
+
+
+def test_http_round_trip() -> None:
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "inkling-test"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+
+    def call(method, path, body=None, headers=None):
+        return _call(port, method, path, body, headers)
+
+    try:
+        assert json.loads(call("GET", "/health")[2]) == {"status": "ok"}
+        models = json.loads(call("GET", "/v1/models")[2])
+        assert models["data"][0]["id"] == "inkling-test" and models["data"][0]["context_length"] == 4096
+        assert call("GET", "/nope")[0] == 404
+        assert call("GET", "/v1/models", headers={"Origin": "https://example.invalid"})[0] == 403
+        assert call("GET", "/v1/models", headers={"Host": "example.invalid"})[0] == 403
+        assert call("POST", "/tokenize", {"content": "hi"}, headers={"Content-Type": "text/plain"})[0] == 415
+        assert call("POST", "/tokenize", {}, headers={"Content-Length": str(MAX_REQUEST_BYTES + 1)})[0] == 413
+        assert call("POST", "/tokenize", {"content": []})[0] == 400
+        assert json.loads(call("POST", "/tokenize", {"content": "abc", "add_special": True})[2]) == {"tokens": [97, 98, 99, 999]}
+        assert json.loads(call("POST", "/apply-template", {"messages": [{"content": "hello"}]})[2]) == {"prompt": "hello"}
+
+        st, _, data = call("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+        r = json.loads(data)
+        msg = r["choices"][0]["message"]
+        assert st == 200 and msg["content"] == "Hello world" and msg["reasoning_content"] == "thinking"
+        assert r["choices"][0]["finish_reason"] == "stop" and r["usage"]["prompt_tokens_details"]["cached_tokens"] == 4
+
+        st, ctype, data = call("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}],
+                                                                "stream": True, "stream_options": {"include_usage": True}})
+        assert st == 200 and ctype == "text/event-stream"
+        lines = [ln[6:] for ln in data.decode().split("\n") if ln.startswith("data: ")]
+        assert lines[-1] == "[DONE]"
+        events = [json.loads(x) for x in lines[:-1]]
+        deltas = [e["choices"][0]["delta"] for e in events if e["choices"]]
+        assert deltas[0] == {"role": "assistant", "content": ""}
+        assert {"reasoning_content": "thinking"} in deltas
+        tc = [d["tool_calls"][0] for d in deltas if "tool_calls" in d]
+        assert tc == [{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"path": "x"}'}, "index": 0}]
+        assert [e["choices"][0]["finish_reason"] for e in events if e["choices"]][-1] == "tool_calls"
+        assert events[-1]["choices"] == [] and events[-1]["usage"]["total_tokens"] == 13
+
+        st, _, data = call("POST", "/v1/chat/completions", {"messages": "too long", "stream": True})
+        err = json.loads(data)["error"]
+        assert st == 400 and err["type"] == "exceed_context_size_error" and "exceeds the available context size" in err["message"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _call(port, method, path, body=None, headers=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        c.request(method, path, None if body is None else json.dumps(body),
+                  {"Content-Type": "application/json", **(headers or {})})
+        r = c.getresponse()
+        return r.status, r.getheader("Content-Type"), r.read()
+    finally:
+        c.close()
+
+
+def test_network_auth_and_generation_admission():
+    entered, release = threading.Event(), threading.Event()
+
+    class BlockingEngine(FakeEngine):
+        def run(self, job, emit, gone):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("test timed out")
+            return super().run(job, emit, gone)
+
+    engine = BlockingEngine()
+    try:
+        make_handler(engine, "test", loopback=False)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("network listener must require a key")
+
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(engine, "test", api_key="test-key", loopback=False))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    auth = {"Authorization": "Bearer test-key"}
+    job = {"messages": [{"role": "user", "content": "hello"}]}
+    responses = []
+    worker = threading.Thread(target=lambda: responses.append(_call(port, "POST", "/v1/chat/completions", job, auth)))
+    try:
+        assert _call(port, "GET", "/health")[0] == 401
+        assert _call(port, "GET", "/health", headers=auth)[0] == 200
+        assert _call(port, "POST", "/tokenize", {"content": "abc"})[0] == 401
+        worker.start()
+        assert entered.wait(5)
+        assert _call(port, "POST", "/v1/chat/completions", job, auth)[0] == 503
+        release.set()
+        worker.join()
+        assert responses[0][0] == 200
+        assert _call(port, "POST", "/v1/chat/completions", job, auth)[0] == 200
+    finally:
+        release.set()
+        if worker.ident is not None:
+            worker.join()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ui_page_and_same_origin_requests():
+    job = {"messages": [{"role": "user", "content": "hi"}]}
+
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    own = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
+    try:
+        # Without --ui nothing changes: no page, and even this server's own origin is refused.
+        assert _call(port, "GET", "/")[0] == 404
+        assert _call(port, "POST", "/v1/chat/completions", job, own)[0] == 403
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test", ui=True))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    own = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
+    try:
+        st, ctype, page = _call(port, "GET", "/")
+        assert st == 200 and ctype == "text/html; charset=utf-8" and b"/v1/chat/completions" in page
+        assert _call(port, "GET", "/", headers={"Host": "example.invalid"})[0] == 403
+
+        st, _, data = _call(port, "POST", "/v1/chat/completions", job, own)
+        assert st == 200 and json.loads(data)["choices"][0]["message"]["content"] == "Hello world"
+        assert _call(port, "POST", "/v1/chat/completions", {**job, "model": "test"}, own)[0] == 200
+        old_chat = {**job, "model": "previous-model"}
+        st, _, data = _call(port, "POST", "/v1/chat/completions", old_chat, own)
+        assert st == 409 and json.loads(data)["error"]["type"] == "model_changed"
+        assert _call(port, "POST", "/v1/chat/completions", old_chat)[0] == 200
+        assert _call(port, "GET", "/v1/models", headers={"Origin": f"http://127.0.0.1:{port}"})[0] == 200
+        ipv6 = {"Host": f"[::1]:{port}", "Origin": f"http://[::1]:{port}"}
+        assert _call(port, "GET", "/v1/models", headers=ipv6)[0] == 200
+
+        refused = [
+            {"Origin": "https://example.invalid"},
+            {"Origin": "null"},
+            {"Origin": f"https://127.0.0.1:{port}"},
+            {"Origin": f"http://localhost:{port}"},  # does not name the Host the request was sent to
+            {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "cross-site"},
+            {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-site"},
+            # A rebinding name: Origin and Host agree, but the Host is not loopback.
+            {"Origin": f"http://rebind.example.invalid:{port}", "Host": f"rebind.example.invalid:{port}"},
+        ]
+        for headers in refused:
+            assert _call(port, "POST", "/v1/chat/completions", job, headers)[0] == 403, headers
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # On a network listener the page loads without the key, but its API calls still need it.
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test", api_key="test-key", loopback=False, ui=True))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    own = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
+    try:
+        assert _call(port, "GET", "/")[0] == 200
+        assert _call(port, "POST", "/v1/chat/completions", job, own)[0] == 401
+        assert _call(port, "POST", "/v1/chat/completions", job, {**own, "Authorization": "Bearer test-key"})[0] == 200
+        assert _call(port, "GET", "/health", headers={"Origin": "https://example.invalid", "Authorization": "Bearer test-key"})[0] == 403
+
+        # A TLS proxy preserves the browser's Host while forwarding HTTP to the backend.
+        public = {"Host": "chat.example.test:8443", "Origin": "https://chat.example.test:8443",
+                  "Sec-Fetch-Site": "same-origin"}
+        auth = {"Authorization": "Bearer test-key"}
+        assert _call(port, "GET", "/", headers={"Host": public["Host"]})[0] == 200
+        assert _call(port, "POST", "/v1/chat/completions", job, public)[0] == 401
+        assert _call(port, "POST", "/v1/chat/completions", job, {**public, **auth})[0] == 200
+        default_tls = {"Host": "chat.example.test:443", "Origin": "https://chat.example.test"}
+        assert _call(port, "GET", "/v1/models", headers={**default_tls, **auth})[0] == 200
+        for origin in ("http://chat.example.test:8443", "https://chat.example.test", "https://other.example.test:8443"):
+            assert _call(port, "POST", "/v1/chat/completions", job, {**public, **auth, "Origin": origin})[0] == 403
+        assert _call(port, "GET", "/health", headers={"Host": public["Host"], **auth})[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_engine_keeps_a_model_thread_across_clients():
+    class ThreadEngine(Engine):
+        def _load(self, args):
+            self.model_thread = threading.current_thread()
+
+        def _run(self, job, emit, gone):
+            return threading.current_thread()
+
+    engine = ThreadEngine(None)
+    threads = []
+    try:
+        for _ in range(2):
+            client = threading.Thread(target=lambda: threads.append(engine.run(None, None, None)))
+            client.start()
+            client.join()
+        assert threads == [engine.model_thread, engine.model_thread]
+    finally:
+        engine.close()
+    assert not engine.model_thread.is_alive()
+
+
+def test_anthropic_messages_endpoint() -> None:
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "inkling-test", api_key="secret", loopback=False))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    hdr = {"x-api-key": "secret"}
+    try:
+        # Translation check: system blocks, tool_use, mixed tool_result + text user turn
+        oai = anthropic_to_openai({
+            "system": [{"type": "text", "text": "Be terse."}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "plan"},
+                    {"type": "tool_use", "id": "tu_1", "name": "read", "input": {"path": "a.py"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "print(1)"},
+                    {"type": "text", "text": "now explain"},
+                ]},
+            ],
+            "tools": [{"name": "read", "description": "read file", "input_schema": {"type": "object"}}],
+            "thinking": {"type": "disabled"},
+            "max_tokens": 64,
+        })
+        assert oai["messages"][0] == {"role": "system", "content": "Be terse."}
+        assert oai["messages"][2]["reasoning_content"] == "plan"
+        assert oai["messages"][3] == {"role": "tool", "tool_call_id": "tu_1", "content": "print(1)"}
+        assert oai["messages"][4] == {"role": "user", "content": "now explain"}
+        assert oai["reasoning_effort"] == "none"
+        assert oai["tools"][0]["function"]["name"] == "read"
+
+        # Auth check: rejected without key, accepted with x-api-key
+        assert _call(port, "POST", "/v1/messages", {"messages": [{"role": "user", "content": "hi"}]})[0] == 401
+        st, _, data = _call(port, "POST", "/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 32}, hdr)
+        assert st == 200
+        body = json.loads(data)
+        assert body["type"] == "message" and body["stop_reason"] == "end_turn"
+        assert body["content"] == [{"type": "thinking", "thinking": "thinking"}, {"type": "text", "text": "Hello world"}]
+        assert body["usage"] == {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 4}
+
+        # Streaming with tool_use
+        st, ctype, data = _call(port, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "read", "input_schema": {"type": "object"}}],
+            "stream": True,
+        }, hdr)
+        assert st == 200 and ctype == "text/event-stream"
+        ev_names = [ln[7:] for ln in data.decode().splitlines() if ln.startswith("event: ")]
+        assert ev_names[0] == "message_start" and ev_names[-1] == "message_stop"
+        assert "content_block_start" in ev_names and "message_delta" in ev_names
+        assert '"tool_use"' in data.decode() and '"input_json_delta"' in data.decode()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_openai_responses_endpoint() -> None:
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "inkling-test"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    try:
+        oai = responses_to_openai({
+            "instructions": "Use tools carefully.",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "inspect"}]},
+                {"type": "reasoning", "summary": [{"text": "checking"}]},
+                {"type": "function_call", "call_id": "fc_1", "name": "read", "arguments": '{"path":"x"}'},
+                {"type": "function_call_output", "call_id": "fc_1", "output": "ok"},
+            ],
+            "tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}],
+            "reasoning": {"effort": "low"},
+            "max_output_tokens": 128,
+        })
+        assert oai["messages"][0] == {"role": "system", "content": "Use tools carefully."}
+        assert oai["messages"][2]["tool_calls"][0]["function"]["name"] == "read"
+        assert oai["messages"][2]["reasoning_content"] == "checking"
+        assert oai["messages"][3] == {"role": "tool", "tool_call_id": "fc_1", "content": "ok"}
+        assert oai["reasoning_effort"] == "low" and oai["max_tokens"] == 128
+
+        st, _, data = _call(port, "POST", "/v1/responses", {"input": "hi"})
+        assert st == 200
+        body = json.loads(data)
+        assert body["object"] == "response" and body["status"] == "completed" and body["output_text"] == "Hello world"
+        assert [it["type"] for it in body["output"]] == ["reasoning", "message"]
+        assert body["usage"]["input_tokens_details"]["cached_tokens"] == 4
+
+        st, ctype, data = _call(port, "POST", "/v1/responses", {
+            "input": "hi",
+            "tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}],
+            "stream": True,
+        })
+        assert st == 200 and ctype == "text/event-stream"
+        txt = data.decode()
+        assert "event: response.created" in txt and "event: response.completed" in txt
+        assert "event: response.function_call_arguments.delta" in txt
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_repetition_guard() -> None:
+    def make_loop(n, *, result="ok", vary_cmd=False):
+        msgs = [{"role": "user", "content": "fix bug"}]
+        for i in range(n):
+            cmd = f"step_{i}_unique_{chr(97 + i)}" if vary_cmd else f"echo end{i}"
+            msgs.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": {"cmd": cmd}}}],
+            })
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": result})
+        return msgs
+
+    # 5 calls -> no trigger
+    m5 = make_loop(5)
+    out5, info5 = apply_repetition_guard(m5)
+    assert info5 is None and out5 is m5
+
+    # 6 near-identical calls (digits ignored) + short output -> triggers without mutating input
+    m6 = make_loop(6)
+    out6, info6 = apply_repetition_guard(m6, endpoint="messages")
+    assert info6 == {"tool": "bash", "streak": 6, "endpoint": "messages"}
+    assert len(m6) == 13 and len(out6) == 14
+    assert out6[-1]["role"] == "user" and "bash" in out6[-1]["content"] and "6 times" in out6[-1]["content"]
+
+    # Long tool result (> 200 chars) -> no trigger
+    m_long = make_loop(6, result="x" * 201)
+    assert apply_repetition_guard(m_long)[1] is None
+
+    # Distinct non-digit args -> no trigger
+    m_var = make_loop(6, vary_cmd=True)
+    assert apply_repetition_guard(m_var)[1] is None
+
+
+def test_disk_prompt_cache_delta_round_trip() -> None:
+    import tempfile
+    import mlx.core as mx
+    from runtime_mlx.legacy.inkling.model import Inkling2Cache, Inkling2Config
+    from runtime_mlx.legacy.inkling.prompt_cache import DiskPromptCache
+
+    class TinyModel:
+        def __init__(self, tmp: Path):
+            self.packed_dir = tmp / "model"
+            self.packed_dir.mkdir(exist_ok=True)
+            (self.packed_dir / "manifest.json").write_text('{"v":1}')
+            self.cfg = Inkling2Config(
+                hidden_size=16, num_hidden_layers=2, vocab_size=64, unpadded_vocab_size=64,
+                num_attention_heads=2, num_key_value_heads=2, head_dim=8, d_rel=4, rel_extent=8,
+                local_layer_ids=(0,), sliding_window_size=4, n_layers_per_attn_res_block=2,
+                n_routed_experts=2, num_experts_per_tok=1, intermediate_size=8,
+                loop_start=1, loop_end=1, loop_passes=1,
+            )
+
+        def make_cache(self):
+            return Inkling2Cache(self.cfg)
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        model = TinyModel(root)
+        slot_dir = root / "slots"
+        dc = DiskPromptCache(slot_dir, max_entries=1, min_tokens=4, max_disk_gb=1.0)
+        dc._owner = (model, None)
+
+        # Save base snapshot at 6 tokens
+        c1 = model.make_cache()
+        c1.seq_len = 6
+        c1.kv_is_sliding = [True, False]
+        c1.keys = [mx.arange(2 * 4 * 8, dtype=mx.float32).reshape(1, 2, 4, 8),
+                   mx.arange(2 * 6 * 8, dtype=mx.float32).reshape(1, 2, 6, 8)]
+        c1.values = [c1.keys[0] + 1.0, c1.keys[1] + 2.0]
+        c1.conv_states[0][0] = mx.ones((1, 3, 16), dtype=mx.float32)
+        dc._store([1, 2, 3, 4, 5, 6], c1, None)
+
+        # Save delta extension at 9 tokens
+        c2 = model.make_cache()
+        c2.seq_len = 9
+        c2.kv_is_sliding = [True, False]
+        k_tail = mx.arange(2 * 3 * 8, dtype=mx.float32).reshape(1, 2, 3, 8) + 100.0
+        v_tail = k_tail + 5.0
+        c2.keys = [c1.keys[0] + 10.0, mx.concatenate([c1.keys[1], k_tail], axis=2)]
+        c2.values = [c1.values[0] + 10.0, mx.concatenate([c1.values[1], v_tail], axis=2)]
+        c2.conv_states[0][0] = mx.ones((1, 3, 16), dtype=mx.float32) * 3.0
+        dc._store([1, 2, 3, 4, 5, 6, 7, 8, 9], c2, None)
+
+        metas = sorted(slot_dir.glob("*.meta.json"))
+        assert len(metas) == 2
+        m_list = [json.loads(p.read_text()) for p in metas]
+        assert any(m["parent_id"] is not None and m["delta_starts"] == [0, 6] for m in m_list)
+
+        # Simulate server restart with a brand new DiskPromptCache
+        dc2 = DiskPromptCache(slot_dir, max_entries=2, min_tokens=4, max_disk_gb=1.0)
+        dc2._owner = (model, None)
+        hit = dc2._match([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], drafting=False)
+        assert hit is not None and hit["tokens"] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        rc = hit["cache"]
+        assert rc.seq_len == 9
+        assert float(mx.abs(rc.keys[1] - c2.keys[1]).max()) == 0.0
+        assert float(mx.abs(rc.values[1] - c2.values[1]).max()) == 0.0
+        assert float(mx.abs(rc.keys[0] - c2.keys[0]).max()) == 0.0
+        assert float(mx.abs(rc.conv_states[0][0] - c2.conv_states[0][0]).max()) == 0.0
+
+
+def test_continuous_batch_server_wiring() -> None:
+    import argparse
+    import queue as _queue
+    from runtime_mlx.server import add_serve_args
+
+    ap = argparse.ArgumentParser()
+    add_serve_args(ap)
+    d0 = ap.parse_args(["fake_model"])
+    assert (d0.max_batch, d0.prefill_step, d0.dspark_max_batch, d0.no_prefix_cache) == (32, 512, 4, False)
+    d1 = ap.parse_args(["fake_model", "--max-batch", "16", "--prefill-step", "256", "--dspark-max-batch", "2", "--no-prefix-cache"])
+    assert (d1.max_batch, d1.prefill_step, d1.dspark_max_batch, d1.no_prefix_cache) == (16, 256, 2, True)
+
+    engine = Engine.__new__(Engine)
+    engine.args = SimpleNamespace(
+        context=128, max_tokens=32, reasoning_effort="medium",
+        temp=0.0, top_p=1.0, prefill_chunk=-1, no_repeat_guard=True,
+    )
+    engine.tok = SimpleNamespace(apply_chat_template=lambda *a, **kw: [1, 2, 3])
+    engine.hf = ByteTokenizer()
+    engine.ids = dict(IDS)
+    engine.m = SimpleNamespace(cfg=SimpleNamespace(loop_passes=3), lm_head=SimpleNamespace(order_mx=SimpleNamespace(size=1024)))
+    engine.drafter = None
+    engine.prompt_cache = None
+
+    class FakeScheduler:
+        def __init__(self):
+            self.submitted = []
+
+        def submit(self, job, gone):
+            self.submitted.append(job)
+            q: _queue.Queue = _queue.Queue()
+            q.put(("meta", {"prompt_cached_tokens": 64, "prefill_s": 0.01}))
+            for tok in engine.hf.encode(SPECIAL["model"] + SPECIAL["text"] + "batched" + SPECIAL["end"] + SPECIAL["eos"]):
+                q.put(("tok", tok))
+            q.put(("done", {"prompt_cached_tokens": 64, "prefill_s": 0.01, "aborted": False}))
+            return q
+
+    engine.scheduler = FakeScheduler()
+    job = engine.prepare({"messages": [{"role": "user", "content": "Hello."}]})
+    emitted: list[tuple] = []
+    usage, finish = engine.run(job, lambda k, v: emitted.append((k, v)), lambda: False)
+    assert finish == "stop" and "".join(v for k, v in emitted if k == "content") == "batched"
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 64
+
+    # Concurrent HTTP admission: max_concurrent=4 admits 4 simultaneous requests with HTTP 200 and 503s the 5th
+    entered_count = [0]
+    all_entered = threading.Event()
+    release = threading.Event()
+    mu = threading.Lock()
+
+    class ConcurrentFakeEngine(FakeEngine):
+        max_concurrent = 4
+
+        def run(self, job, emit, gone):
+            with mu:
+                entered_count[0] += 1
+                if entered_count[0] == 4:
+                    all_entered.set()
+            if not release.wait(10):
+                raise RuntimeError("timed out waiting for concurrent barrier")
+            return super().run(job, emit, gone)
+
+    srv = BoundedHTTPServer(
+        ("127.0.0.1", 0),
+        make_handler(ConcurrentFakeEngine(), "inkling-batch"),
+        max_connections=24,
+    )
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_port
+    job_body = {"messages": [{"role": "user", "content": "hi"}]}
+    results: list[int] = [0] * 4
+    threads = []
+    try:
+        for i in range(4):
+            def _run_i(idx=i):
+                results[idx] = _call(port, "POST", "/v1/chat/completions", job_body)[0]
+            t = threading.Thread(target=_run_i)
+            t.start()
+            threads.append(t)
+        assert all_entered.wait(5), f"expected 4 concurrent requests admitted, got {entered_count[0]}"
+        assert _call(port, "POST", "/v1/chat/completions", job_body)[0] == 503
+        release.set()
+        for t in threads:
+            t.join()
+        assert results == [200, 200, 200, 200], results
+    finally:
+        release.set()
+        for t in threads:
+            t.join()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_qwen4_output_parser_and_effort() -> None:
+    from runtime_mlx.server import Qwen4OutputParser, _qwen4_effort
+
+    # Reasoning effort mapping for Qwen4 chat template (off, low, high, xhigh)
+    assert _qwen4_effort("none") == "off"
+    assert _qwen4_effort("off") == "off"
+    assert _qwen4_effort("minimal") == "low"
+    assert _qwen4_effort("low") == "low"
+    assert _qwen4_effort("medium") == "high"
+    assert _qwen4_effort("high") == "high"
+    assert _qwen4_effort("xhigh") == "xhigh"
+    assert _qwen4_effort("max") == "xhigh"
+    assert _qwen4_effort(0.0) == "off"
+    assert _qwen4_effort(0.25) == "low"
+    assert _qwen4_effort(0.7) == "high"
+    assert _qwen4_effort(0.95) == "xhigh"
+
+    class Q4Tok:
+        def __init__(self):
+            self.vocab = {
+                1: "plan ", 2: "step", 3: "Answer: ", 4: "391",
+                5: "<function=add>\n<parameter=a>\n17\n</parameter>\n<parameter=b>\n23\n</parameter>\n</function>",
+                6: "</thi", 7: "nk>hi",
+                248046: "<|im_end|>", 248058: "<tool_call>", 248059: "</tool_call>",
+                248068: "<think>", 248069: "</think>",
+            }
+            self.rev = {v: k for k, v in self.vocab.items()}
+
+        def convert_tokens_to_ids(self, s):
+            return self.rev.get(s, -1)
+
+        def decode(self, ids, **_kw):
+            return "".join(self.vocab[i] for i in ids)
+
+    tok = Q4Tok()
+    # 1. Thinking pre-opened by template, special token </think>, then content, then EOS
+    p = Qwen4OutputParser(tok, {248046}, set(), starts_in_think=True)
+    evs = []
+    for t in [1, 2, 248069, 3, 4, 248046]:
+        evs.extend(p.feed(t))
+    evs.extend(p.close())
+    assert p.done and p.finish == "stop", (p.done, p.finish)
+    assert "".join(v for k, v in evs if k == "reasoning") == "plan step", evs
+    assert "".join(v for k, v in evs if k == "content") == "Answer: 391", evs
+
+    # 2. Effort=off (starts outside think), XML tool call with typed JSON args
+    p2 = Qwen4OutputParser(tok, {248046}, {"add"}, starts_in_think=False)
+    evs2 = []
+    for t in [248058, 5, 248059, 248046]:
+        evs2.extend(p2.feed(t))
+    evs2.extend(p2.close())
+    assert p2.done and p2.finish == "tool_calls", (p2.done, p2.finish)
+    tools = [v for k, v in evs2 if k == "tool"]
+    assert len(tools) == 1, tools
+    assert tools[0]["function"]["name"] == "add"
+    assert json.loads(tools[0]["function"]["arguments"]) == {"a": 17, "b": 23}
+
+    # 3. Partial </think> split across text chunks
+    p3 = Qwen4OutputParser(tok, {248046}, set(), starts_in_think=True)
+    evs3 = []
+    for t in [1, 6, 7, 248046]:
+        evs3.extend(p3.feed(t))
+    evs3.extend(p3.close())
+    assert "".join(v for k, v in evs3 if k == "reasoning") == "plan ", evs3
+    assert "".join(v for k, v in evs3 if k == "content") == "hi", evs3
+
+
+def test_qwen4_serve_args_and_engine_wiring() -> None:
+    import argparse
+    from unittest.mock import patch
+    from runtime_mlx.server import Engine, add_serve_args
+
+    p = argparse.ArgumentParser()
+    add_serve_args(p)
+    args = p.parse_args([
+        "qwen4-split", "--router-mode", "fast", "--ple-ram-mb", "128", "--reasoning-effort", "off",
+    ])
+    assert args.router_mode == "fast"
+    assert args.ple_ram_mb == 128.0
+    assert args.reasoning_effort == "off"
+
+    # Verify Engine._load + prepare + _run + HTTP round-trip on a qwen4-packed-1-split model
+    class FakeQ4Tok:
+        eos_token_id = 248046
+        chat_template = "{% if reasoning_effort not in ('xhigh','high','low','off') %}{{ raise_exception('bad') }}{% endif %}"
+
+        def __init__(self):
+            self.vocab = {10: "thought", 11: "OK", 248069: "</think>", 248046: "<|im_end|>"}
+            self.rev = {v: k for k, v in self.vocab.items()}
+            self.seen_efforts = []
+
+        def convert_tokens_to_ids(self, s):
+            return self.rev.get(s, -1)
+
+        def decode(self, ids, **_kw):
+            return "".join(self.vocab[i] for i in ids)
+
+        def apply_chat_template(self, messages, **kw):
+            eff = kw.get("reasoning_effort")
+            assert eff in ("xhigh", "high", "low", "off"), eff
+            self.seen_efforts.append(eff)
+            return [1, 2, 3] if kw.get("tokenize") else "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+
+    fake_tok = FakeQ4Tok()
+    fake_model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=256, eos_token_id=248044),
+        is_split=True,
+        active_router_mode="fast",
+        close=lambda: None,
+    )
+    fake_rt = SimpleNamespace(model=fake_model, tokenizer=fake_tok, drafter=None)
+
+    def fake_stream_qwen4(model, ids, *, max_tokens, temp, top_p, top_k, eos_ids, drafter,
+                          stats_out, prompt_cache, prefill_chunk, draft_steps, seed):
+        assert model is fake_model
+        assert draft_steps is None
+        assert seed is None
+        assert 248046 in eos_ids
+        assert prompt_cache is eng.prompt_cache and prompt_cache is not None
+        assert prefill_chunk == 13
+        stats_out.update(prompt_s=0.01, rounds_s=0.01, decode_tokens=3, prompt_cached_tokens=2)
+        yield [10]
+        yield [248069]
+        yield [11, 248046]
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1-split", "router_modes": ["stock", "fast"]}))
+        (d / "config.json").write_text(json.dumps({"text_config": {"eos_token_id": 248044}}))
+        (d / "generation_config.json").write_text(json.dumps({"eos_token_id": [248046, 248044]}))
+        sargs = p.parse_args([str(d), "--router-mode", "fast", "--ple-ram-mb", "64", "--reasoning-effort", "medium",
+                              "--global-kv", "q8_0", "--prefill-chunk", "13", "--prompt-cache", "1"])
+        with (
+            patch("runtime_mlx.runtime.Runtime.load", return_value=fake_rt) as mock_load,
+            patch("runtime_mlx.qwen4.stream_qwen4", side_effect=fake_stream_qwen4),
+        ):
+            eng = Engine(sargs)
+            try:
+                assert eng.fmt == "qwen4-packed-1"
+                assert eng.scheduler is None
+                assert eng.eos_ids == {248044, 248046}
+                mock_load.assert_called_once()
+                _, kw = mock_load.call_args
+                assert kw["router_mode"] == "fast" and kw["ple_ram_mb"] == 64.0
+                assert kw["global_kv"] == "q8_0"
+
+                srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(eng, "qwen4-3.5-10.6gb"))
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    status, _, raw = _call(
+                        srv.server_port,
+                        "POST",
+                        "/v1/chat/completions",
+                        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16},
+                    )
+                    assert status == 200, (status, raw)
+                    body = json.loads(raw)
+                    assert body["usage"]["prompt_tokens_details"]["cached_tokens"] == 2
+                    msg = body["choices"][0]["message"]
+                    assert msg["reasoning_content"] == "thought", msg
+                    assert msg["content"] == "OK", msg
+                    assert body["choices"][0]["finish_reason"] == "stop"
+                    assert fake_tok.seen_efforts[-1] == "high"
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                eng.close()
+
+
+def test_qwen4_disk_prompt_cache_delta_and_restart() -> None:
+    import tempfile
+    import numpy as np
+    import mlx.core as mx
+    from runtime_mlx.qwen4.codec import Qwen4Config
+    from runtime_mlx.qwen4.model import Qwen4CacheMLX, Qwen4PromptCache
+    from runtime_mlx.qwen4.mtp import Qwen4NativeMTPCacheMLX
+
+    cfg = Qwen4Config(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=2,
+        layer_types=("linear_attention", "full_attention"),
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        indexer_compress_ratio=4,
+        indexer_head_dim=16,
+        ngram_size=3,
+    )
+    mtp_cfg = Qwen4Config(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=1,
+        layer_types=("full_attention",),
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        indexer_compress_ratio=4,
+        indexer_head_dim=16,
+    )
+
+    rng = np.random.default_rng(123)
+
+    def make_snap(kv_mode: str, n_tok: int, k_full, v_full, cmp_full, rh_full):
+        c = Qwen4CacheMLX(cfg, max_seq=max(64, n_tok), kv_mode=kv_mode)
+        c.ensure_capacity(n_tok)
+        c.append_kv(1, 0, k_full[:, :, :n_tok], v_full[:, :, :n_tok])
+        g = n_tok // 4
+        c.qsa_k_cmp[1] = cmp_full[:, :g]
+        c.qsa_k_raw[1] = mx.array(rng.standard_normal((1, 8, 16)).astype(np.float32), dtype=mx.bfloat16)
+        c.gdn_conv[0] = mx.array(rng.standard_normal((1, 3, 32)).astype(np.float32), dtype=mx.bfloat16)
+        c.gdn_rec[0] = mx.array(rng.standard_normal((1, 4, 16, 16)).astype(np.float32), dtype=mx.float32)
+        c.ple_conv[0] = mx.array(rng.standard_normal((1, 2, 16)).astype(np.float32), dtype=mx.bfloat16)
+        c.ple_ctx[0] = np.array([[n_tok - 2, n_tok - 1]], dtype=np.int64)
+        c.seen_tokens = n_tok
+
+        d = Qwen4NativeMTPCacheMLX(mtp_cfg, max_seq=max(64, n_tok))
+        d.ensure_capacity(n_tok)
+        d.append_kv(0, 0, k_full[:, :, :n_tok], v_full[:, :, :n_tok])
+        d.qsa_k_cmp[0] = cmp_full[:, :g]
+        d.qsa_k_raw[0] = mx.array(rng.standard_normal((1, 8, 16)).astype(np.float32), dtype=mx.bfloat16)
+        d.raw_history = rh_full[:, :n_tok]
+        d.last_hidden = mx.array(rng.standard_normal((1, 1, 256)).astype(np.float32), dtype=mx.bfloat16)
+        d.seen_tokens = n_tok
+        return {"target": c.snapshot_cpu(), "drafter": d.snapshot_cpu()}
+
+    for kv_mode in ("bf16", "q8_0"):
+        k_full = mx.array(rng.standard_normal((1, 1, 40, 64)).astype(np.float32), dtype=mx.bfloat16)
+        v_full = mx.array(rng.standard_normal((1, 1, 40, 64)).astype(np.float32), dtype=mx.bfloat16)
+        cmp_full = mx.array(rng.standard_normal((1, 10, 16)).astype(np.float32), dtype=mx.bfloat16)
+        rh_full = mx.array(rng.standard_normal((1, 40, 16)).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(k_full, v_full, cmp_full, rh_full)
+
+        with tempfile.TemporaryDirectory() as td:
+            pc = Qwen4PromptCache(max_entries=1, min_tokens=4, cache_dir=td, max_disk_gb=1.0)
+            dkey = f"stable_{kv_mode}"
+
+            # Base save (12 tok), delta +2 tok (same qsa_k_cmp groups=3!), delta +10 tok (groups=6)
+            s1 = make_snap(kv_mode, 12, k_full, v_full, cmp_full, rh_full)
+            pc.store(list(range(12)), s1, model_key="run1", disk_key=dkey)
+            s2 = make_snap(kv_mode, 14, k_full, v_full, cmp_full, rh_full)
+            pc.store(list(range(14)), s2, model_key="run1", disk_key=dkey)
+            s3 = make_snap(kv_mode, 24, k_full, v_full, cmp_full, rh_full)
+            pc.store(list(range(24)), s3, model_key="run1", disk_key=dkey)
+
+            # Verify delta chain actually formed on disk
+            metas = sorted((Path(td)).glob("qwen4_*.meta.json"))
+            assert len(metas) == 3
+            chain_depths = sorted(json.loads(m.read_text())["chain_depth"] for m in metas)
+            assert chain_depths == [0, 1, 2], chain_depths
+
+            # Simulate server restart with pure-disk mode (max_entries=0) and new model_key uuid
+            pc2 = Qwen4PromptCache(max_entries=0, min_tokens=4, cache_dir=td, max_disk_gb=1.0)
+            hit = pc2.match(list(range(30)), model_key="run2_different_uuid", disk_key=dkey)
+            assert hit is not None
+            toks, restored = hit
+            assert toks == list(range(24))
+            assert len(pc2) == 0  # pure-disk mode holds 0 entries in RAM
+
+            # Bit-exact parity across target & native MTP drafter caches
+            c_rest = Qwen4CacheMLX(cfg, max_seq=64, kv_mode=kv_mode)
+            c_rest.restore_from_snapshot(restored["target"])
+            assert c_rest.seen_tokens == 24
+            for name in Qwen4CacheMLX._kv_names:
+                for li, arr in s3["target"][name].items():
+                    got = getattr(c_rest, name)[li][:, :, :24]
+                    assert bool(mx.array_equal(got, arr).item()), f"{kv_mode} mismatch on {name}[{li}]"
+            assert bool(mx.array_equal(c_rest.qsa_k_cmp[1][:, :6], s3["target"]["qsa_k_cmp"][1]).item())
+            assert bool(mx.array_equal(c_rest.gdn_rec[0], s3["target"]["gdn_rec"][0]).item())
+            assert bool(mx.array_equal(c_rest.gdn_conv[0], s3["target"]["gdn_conv"][0]).item())
+            assert np.array_equal(c_rest.ple_ctx[0], s3["target"]["ple_ctx"][0])
+
+            d_rest = Qwen4NativeMTPCacheMLX(mtp_cfg, max_seq=64)
+            d_rest.restore_from_snapshot(restored["drafter"])
+            assert d_rest.seen == 24
+            assert bool(mx.array_equal(d_rest.k_cache[0][:, :, :24], s3["drafter"]["k_cache"][0]).item())
+            assert bool(mx.array_equal(d_rest.raw_history[:, :24], s3["drafter"]["raw_history"]).item())
+            assert bool(mx.array_equal(d_rest.last_hidden, s3["drafter"]["last_hidden"]).item())
+
+            # Cross-compat streaming restore (match_into_caches on existing files) + streaming save (store_from_caches)
+            c_stream = Qwen4CacheMLX(cfg, max_seq=64, kv_mode=kv_mode)
+            d_stream = Qwen4NativeMTPCacheMLX(mtp_cfg, max_seq=64)
+            reused = pc2.match_into_caches(list(range(30)), c_stream, d_stream, model_key="run3", disk_key=dkey)
+            assert reused == 24
+            assert c_stream.seen_tokens == 24 and d_stream.seen == 24
+            for name in Qwen4CacheMLX._kv_names:
+                for li, arr in s3["target"][name].items():
+                    assert bool(mx.array_equal(getattr(c_stream, name)[li][:, :, :24], arr).item())
+            assert bool(mx.array_equal(d_stream.raw_history[:, :24], s3["drafter"]["raw_history"]).item())
+
+            # Extend in-place to 32 tokens and stream-save directly from live caches (no snapshot_cpu!)
+            c_stream.append_kv(1, 24, k_full[:, :, 24:32], v_full[:, :, 24:32])
+            c_stream.qsa_k_cmp[1][:, 6:8] = cmp_full[:, 6:8]
+            c_stream.seen_tokens = 32
+            d_stream.append_kv(0, 24, k_full[:, :, 24:32], v_full[:, :, 24:32])
+            d_stream.qsa_k_cmp[0][:, 6:8] = cmp_full[:, 6:8]
+            d_stream.raw_history[:, 24:32] = rh_full[:, 24:32]
+            d_stream.seen_tokens = 32
+            pc2.store_from_caches(list(range(32)), c_stream, d_stream, model_key="run3", disk_key=dkey)
+
+            # Reload in brand-new cache via match_into_caches and check bit-exact 32-tok parity!
+            pc3 = Qwen4PromptCache(max_entries=0, min_tokens=4, cache_dir=td, max_disk_gb=1.0)
+            c_final = Qwen4CacheMLX(cfg, max_seq=64, kv_mode=kv_mode)
+            d_final = Qwen4NativeMTPCacheMLX(mtp_cfg, max_seq=64)
+            assert pc3.match_into_caches(list(range(36)), c_final, d_final, model_key="run4", disk_key=dkey) == 32
+            for name in Qwen4CacheMLX._kv_names:
+                for li, arr in getattr(c_stream, name).items():
+                    assert bool(mx.array_equal(getattr(c_final, name)[li][:, :, :32], arr[:, :, :32]).item())
+            assert bool(mx.array_equal(c_final.qsa_k_cmp[1][:, :8], cmp_full[:, :8]).item())
+            assert bool(mx.array_equal(d_final.raw_history[:, :32], rh_full[:, :32]).item())
+
+            # Verify startup sweeps stale .tmp and orphan .safetensors files
+            stale_tmp = Path(td) / ".qwen4_deadbeef.tmp.safetensors"
+            orphan_st = Path(td) / "qwen4_orphan_1234.safetensors"
+            stale_tmp.write_bytes(b"junk")
+            orphan_st.write_bytes(b"junk")
+            pc_clean = Qwen4PromptCache(max_entries=0, min_tokens=4, cache_dir=td, max_disk_gb=1.0)
+            assert not stale_tmp.exists() and not orphan_st.exists()
+
+            # Verify superseded-chain pruning when compacting to a new base while keeping distinct chats intact
+            other_toks = [100 + i for i in range(12)]
+            pc_clean.store(other_toks, s1, model_key="other", disk_key=dkey)
+            # Push first conversation past MAX_QWEN4_DELTA_CHAIN (currently depth 3 at 32 tok -> extend up to 40)
+            for n_t in (33, 34, 35, 36, 37, 38):
+                pc_clean.store(list(range(n_t)), make_snap(kv_mode, n_t, k_full, v_full, cmp_full, rh_full), model_key="c", disk_key=dkey)
+            # After compacting at depth 8 (n_t=37), older superseded chain (12..36) is pruned, while `other_toks` survives!
+            remaining = [m["tokens"] for m in pc_clean._disk_index.values()]
+            assert other_toks in remaining, "Unrelated conversation should never be pruned"
+            assert list(range(12)) not in remaining, "Superseded old chain should be pruned on base compaction"
+            assert list(range(38)) in remaining
+
+
+def test_qwen4_hardware_aware_defaults() -> None:
+    import argparse
+    import os
+    import tempfile
+    from unittest.mock import patch
+    import mlx.core as mx
+    from runtime_mlx.qwen4.model import _default_qwen4_gpu_embed, default_qwen4_prefill_chunk
+    from runtime_mlx.server import Engine, add_serve_args
+
+    # 24 GB Mac: SSD-streamed embeddings + 256-tok prefill chunk
+    with (
+        patch.dict(os.environ, {}, clear=False),
+        patch.object(mx, "default_device", return_value=mx.gpu),
+        patch.object(mx, "device_info", return_value={"memory_size": 24 * 1024**3}),
+    ):
+        os.environ.pop("LAMQ_QWEN4_GPU_EMBED", None)
+        assert _default_qwen4_gpu_embed() is False
+        assert default_qwen4_prefill_chunk() == 256
+        # Explicit env override still works on 24 GB Macs
+        os.environ["LAMQ_QWEN4_GPU_EMBED"] = "1"
+        assert _default_qwen4_gpu_embed() is True
+
+    # 32 GB Mac: GPU-resident embeddings + 512-tok prefill chunk
+    with (
+        patch.dict(os.environ, {}, clear=False),
+        patch.object(mx, "default_device", return_value=mx.gpu),
+        patch.object(mx, "device_info", return_value={"memory_size": 32 * 1024**3}),
+    ):
+        os.environ.pop("LAMQ_QWEN4_GPU_EMBED", None)
+        assert _default_qwen4_gpu_embed() is True
+        assert default_qwen4_prefill_chunk() == 512
+        # Explicit env override still works on 32 GB Macs
+        os.environ["LAMQ_QWEN4_GPU_EMBED"] = "0"
+        assert _default_qwen4_gpu_embed() is False
+
+    # Server --context defaults to 262144 for Qwen4 MLX when omitted (and respects explicit --context)
+    p = argparse.ArgumentParser()
+    add_serve_args(p)
+    assert p.parse_args(["model"]).context is None
+    assert p.parse_args(["model", "--context", "65536"]).context == 65536
+
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1"}))
+        (d / "config.json").write_text(json.dumps({"text_config": {"eos_token_id": 248044}}))
+        fake_model = SimpleNamespace(
+            config=SimpleNamespace(vocab_size=256, eos_token_id=248044),
+            is_split=False,
+            kv_mode="q8_0",
+            close=lambda: None,
+        )
+        fake_rt = SimpleNamespace(model=fake_model, tokenizer=SimpleNamespace(eos_token_id=248044), drafter=None)
+        sargs = p.parse_args([str(d)])
+        with patch("runtime_mlx.runtime.Runtime.load", return_value=fake_rt):
+            eng = Engine(sargs)
+            try:
+                assert eng.args.context == 262144
+            finally:
+                eng.close()
+
+    # Runtime.load defaults Qwen4 MLX kv_mode to q8_0 when LAMQ_GLOBAL_KV is unset
+    from runtime_mlx.runtime import Runtime
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1"}))
+        fake_m = SimpleNamespace(close=lambda: None, manifest={}, is_split=False)
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("runtime_mlx.qwen4.load_qwen4", return_value=(fake_m, SimpleNamespace())) as mock_lq,
+            patch("runtime_mlx.qwen4.codec.qwen4_drafter_source", return_value=None),
+            patch("runtime_mlx.qwen4.codec.load_qwen4_companion", return_value=(None, None)),
+        ):
+            os.environ.pop("LAMQ_GLOBAL_KV", None)
+            rt = Runtime.load(d)
+            assert rt.model is fake_m
+            assert mock_lq.call_args.kwargs["kv_mode"] == "q8_0"
+
+
+def test_responses_input_image_preserved() -> None:
+    req = {
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Describe this"},
+                    {"type": "input_image", "image_url": "https://example.com/chart.png"},
+                ],
+            }
+        ]
+    }
+    oai = responses_to_openai(req)
+    imgs: list[str] = []
+    norm = normalize_messages(oai["messages"], images=imgs)
+    assert imgs == ["https://example.com/chart.png"], imgs
+    assert "Describe this" in norm[0]["content"]
+
+
+def test_status_lifecycle_and_cache_clear() -> None:
+    import tempfile
+    from runtime_mlx.server import ServerState
+
+    with tempfile.TemporaryDirectory() as td:
+        cache_dir = Path(td)
+        f1 = cache_dir / "qwen4_1_aaaa.safetensors"
+        f2 = cache_dir / "qwen4_1_aaaa.meta.json"
+        f3 = cache_dir / ".qwen4_stale.tmp"
+        keep = cache_dir / "unrelated.txt"
+        f1.write_bytes(b"0" * 1024)
+        f2.write_text("{}")
+        f3.write_bytes(b"tmp")
+        keep.write_text("keep")
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class StatusEngine(FakeEngine):
+            fmt = "qwen4-packed-1"
+            drafter = object()
+            last_generation_tps = 48.5
+            effective_prefill_chunk = 256
+            m = SimpleNamespace(packed_dir=Path("/tmp/model"), kv_mode="q8_0", embed=SimpleNamespace(_gpu_dense=None))
+            prompt_cache = SimpleNamespace(
+                cache_dir=cache_dir,
+                max_disk_gb=20.0,
+                max_entries=0,
+                _entries=[],
+                _disk_index={"qwen4_1_aaaa": {"bytes": 1024}},
+            )
+
+            def run(self, job, emit, gone):
+                if job.get("block"):
+                    entered.set()
+                    release.wait(5)
+                return super().run(job, emit, gone)
+
+            def prepare(self, req):
+                d = super().prepare(req)
+                d["block"] = req.get("messages", [{}])[0].get("content") == "hold"
+                return d
+
+        state = ServerState(
+            model="shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
+            model_id="qwen4-test",
+            host="127.0.0.1",
+            port=0,
+            ui_enabled=True,
+            phase="downloading",
+        )
+        state.set_download(active=True, completed_bytes=500, total_bytes=1000, current_file="shard-0.safetensors")
+
+        srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(None, "qwen4-test", ui=True, state=state))
+        state.port = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_port
+        try:
+            # While downloading: /health returns 503, /v1/status returns 200 with progress, inference returns 503
+            st, _, raw = _call(port, "GET", "/health")
+            assert st == 503 and json.loads(raw)["phase"] == "downloading"
+
+            st, _, raw = _call(port, "GET", "/v1/status")
+            assert st == 200
+            snap = json.loads(raw)
+            assert snap["status"] == "loading" and snap["phase"] == "downloading"
+            assert snap["download"] == {
+                "active": True,
+                "completed_bytes": 500,
+                "total_bytes": 1000,
+                "current_file": "shard-0.safetensors",
+            }
+            assert _call(port, "GET", "/v1/models")[0] == 503
+            assert _call(port, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})[0] == 503
+
+            # Transition to ready
+            eng = StatusEngine()
+            state.attach_engine(eng)
+            state.set_phase("ready")
+
+            st, _, raw = _call(port, "GET", "/health")
+            assert st == 200 and json.loads(raw) == {"status": "ok"}
+
+            st, _, raw = _call(port, "GET", "/v1/models")
+            assert st == 200 and json.loads(raw)["data"][0]["owned_by"] == "lamq6"
+
+            st, _, raw = _call(port, "GET", "/v1/status")
+            assert st == 200
+            snap = json.loads(raw)
+            assert snap["status"] == "ready" and snap["phase"] == "ready"
+            assert snap["context_length"] == 4096 and snap["kv_mode"] == "q8_0" and snap["embed_mode"] == "stream"
+            assert snap["mtp_enabled"] is True and snap["last_generation_tps"] == 48.5
+            assert snap["prompt_cache"]["enabled"] is True
+            assert snap["prompt_cache"]["used_bytes"] == 1024 and snap["prompt_cache"]["snapshot_count"] == 1
+
+            # Busy request blocks /v1/cache/clear with HTTP 409
+            holder = threading.Thread(
+                target=lambda: _call(port, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hold"}]})
+            )
+            holder.start()
+            assert entered.wait(5)
+            st_busy, _, _ = _call(port, "POST", "/v1/cache/clear")
+            assert st_busy == 409
+            release.set()
+            holder.join(timeout=5)
+
+            # Batched engine (max_concurrent > 1) still blocks /v1/cache/clear with HTTP 409 when active_requests > 0
+            eng.max_concurrent = 4
+            state.begin_request()
+            try:
+                assert _call(port, "POST", "/v1/cache/clear")[0] == 409
+            finally:
+                state.end_request(served=False)
+                eng.max_concurrent = 1
+
+            # Idle /v1/cache/clear removes cache files and preserves unrelated files
+            st, _, raw = _call(port, "POST", "/v1/cache/clear")
+            assert st == 200
+            cleared = json.loads(raw)
+            assert cleared["removed_files"] == 3 and cleared["cleared_bytes"] >= 1024
+            assert not f1.exists() and not f2.exists() and not f3.exists() and keep.exists()
+            assert eng.prompt_cache._disk_index == {}
+        finally:
+            release.set()
+            srv.shutdown()
+            srv.server_close()
+
+        # Non-loopback /v1/cache/clear must be rejected with 403
+        srv_net = BoundedHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(FakeEngine(), "net-test", api_key="secret", loopback=False),
+        )
+        threading.Thread(target=srv_net.serve_forever, daemon=True).start()
+        try:
+            st, _, _ = _call(srv_net.server_port, "POST", "/v1/cache/clear", headers={"Authorization": "Bearer secret"})
+            assert st == 403
+        finally:
+            srv_net.shutdown()
+            srv_net.server_close()
+
+
+def test_serve_sigterm_closes_engine_cleanly() -> None:
+    import argparse
+    import os
+    import signal
+    import tempfile
+    import time
+    from unittest.mock import patch
+    from runtime_mlx.server import add_serve_args, serve
+
+    closed = threading.Event()
+    ready_port: list[int] = []
+
+    class DummyEngine:
+        max_concurrent = 1
+
+        def __init__(self, args):
+            self.args = args
+            self.args.context = 4096
+            self.scheduler = None
+
+        def warmup(self):
+            pass
+
+        def close(self):
+            closed.set()
+
+    with tempfile.TemporaryDirectory() as td:
+        model_dir = Path(td)
+        p = argparse.ArgumentParser()
+        add_serve_args(p)
+        args = p.parse_args([str(model_dir), "--port", "0", "--no-warmup"])
+
+        def _send_sigterm():
+            for _ in range(100):
+                if ready_port:
+                    break
+                time.sleep(0.02)
+            time.sleep(0.05)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        orig_init = BoundedHTTPServer.__init__
+
+        def _capture_port(self, *a, **kw):
+            orig_init(self, *a, **kw)
+            ready_port.append(self.server_port)
+
+        killer = threading.Thread(target=_send_sigterm, daemon=True)
+        killer.start()
+        with (
+            patch("runtime_mlx.server.Engine", DummyEngine),
+            patch.object(BoundedHTTPServer, "__init__", _capture_port),
+        ):
+            rc = serve(args)
+        assert rc == 0
+        assert closed.is_set(), "engine.close() must run on SIGTERM"
+
+
+def test_hf_progress_tqdm_compatibility_and_no_double_count() -> None:
+    import logging
+    from huggingface_hub._snapshot_download import _create_progress_bar
+    from huggingface_hub.utils._xet_progress_reporting import _set_aggregate_rate_postfix
+    from runtime_mlx.server import ServerState, _make_hf_progress_tqdm
+
+    state = ServerState(model="org/model", model_id="model", phase="downloading")
+    cls = _make_hf_progress_tqdm(state, "org/model", total_bytes=0)
+
+    transfer = _create_progress_bar(
+        cls=cls,
+        log_level=logging.INFO,
+        name="huggingface_hub.snapshot_download.transfer",
+        desc="Downloading bytes",
+        total=0,
+        initial=0,
+        unit="B",
+        unit_scale=True,
+    )
+    reconstruct = _create_progress_bar(
+        cls=cls,
+        log_level=logging.INFO,
+        name="huggingface_hub.snapshot_download",
+        desc="Reconstructing",
+        total=0,
+        initial=0,
+        unit="B",
+        unit_scale=True,
+    )
+    try:
+        reconstruct.total = 4096
+        transfer.total = 4096
+        reconstruct.refresh()
+        transfer.update(1024)
+        reconstruct.update(1024)
+        _set_aggregate_rate_postfix(reconstruct)
+        _set_aggregate_rate_postfix(transfer)
+        transfer.set_description_str("Download complete")
+        reconstruct.set_description("Reconstruction complete")
+    finally:
+        transfer.close()
+        reconstruct.close()
+
+    snap = state.snapshot()["download"]
+    assert snap["total_bytes"] == 4096
+    assert snap["completed_bytes"] == 1024, f"expected 1024 (no double counting), got {snap['completed_bytes']}"
+
+
+def main() -> None:
+    test_output_parser()
+    test_tool_calls_require_a_complete_declared_json_frame()
+    test_prepare_carries_only_declared_tool_names()
+    test_normalize_messages()
+    test_http_round_trip()
+    test_network_auth_and_generation_admission()
+    test_ui_page_and_same_origin_requests()
+    test_engine_keeps_a_model_thread_across_clients()
+    test_anthropic_messages_endpoint()
+    test_openai_responses_endpoint()
+    test_repetition_guard()
+    test_disk_prompt_cache_delta_round_trip()
+    test_continuous_batch_server_wiring()
+    test_qwen4_output_parser_and_effort()
+    test_qwen4_serve_args_and_engine_wiring()
+    test_qwen4_disk_prompt_cache_delta_and_restart()
+    test_qwen4_hardware_aware_defaults()
+    test_responses_input_image_preserved()
+    test_status_lifecycle_and_cache_clear()
+    test_serve_sigterm_closes_engine_cleanly()
+    test_hf_progress_tqdm_compatibility_and_no_double_count()
+    print("ALL LAMQ6 SERVE TESTS PASSED!", flush=True)
+
+
+if __name__ == "__main__":
+    main()

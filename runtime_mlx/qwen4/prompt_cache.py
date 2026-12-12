@@ -12,7 +12,10 @@ import mlx.core as mx
 import numpy as np
 
 from ..common.safetensors_stream import (
+    CACHE_FORMAT_VERSION,
+    atomic_save_mlx as _atomic_save_mlx,
     atomic_save_mlx_streaming as _atomic_save_mlx_streaming,
+    atomic_write_json as _atomic_write_json,
     best_disk_prefix,
     evict_disk_lru,
     mx_dtype_from_str as _mx_dtype_from_str,
@@ -21,12 +24,6 @@ from ..common.safetensors_stream import (
     read_safetensors_tensor as _read_safetensors_tensor,
     resolve_delta_chain,
     sweep_disk_cache_index,
-)
-from ..prompt_cache_disk import (
-    CACHE_FORMAT_VERSION,
-    CudaPromptCache,
-    _atomic_save_mlx,
-    _atomic_write_json,
 )
 
 MAX_QWEN4_DELTA_CHAIN = 8
@@ -574,7 +571,7 @@ def _stream_restore_eagle3_into(
         d_kv.last_hidden = None
 
 
-class Qwen4PromptCache(CudaPromptCache):
+class Qwen4PromptCache:
     """In-memory and atomic delta-saved streaming disk prefix cache for Qwen4 MLX."""
 
     def __init__(
@@ -585,16 +582,29 @@ class Qwen4PromptCache(CudaPromptCache):
         max_disk_gb: float = 20.0,
         min_disk_grow: int = 1,
     ):
-        super().__init__(
-            max_entries=max_entries,
-            min_tokens=min_tokens,
-            cache_dir=cache_dir,
-            max_disk_gb=max_disk_gb,
-        )
+        self.max_entries = int(max_entries)
+        self.min_tokens = int(min_tokens)
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.max_disk_bytes = int(max(0.0, float(max_disk_gb)) * (1 << 30))
         self.min_disk_grow = int(max(1, min_disk_grow))
+        self._entries: list[dict[str, Any]] = []
+        self._clock = 0
         self._disk_index: dict[str, dict[str, Any]] = {}
         if self.cache_dir is not None:
             self._load_disk_index()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def clear(self) -> None:
+        """Clear all in-memory prefix cache entries."""
+        self._entries.clear()
+
+    def reset(self) -> None:
+        """Alias for `clear()`."""
+        self.clear()
 
     def _meta_path(self, eid: str) -> Path:
         assert self.cache_dir is not None

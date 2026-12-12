@@ -15,8 +15,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from runtime_mlx import cli, fast_q35
-from runtime_mlx.sentinel import (
+from runtime_mlx import cli
+from runtime_mlx.legacy.q35 import fast_q35
+from runtime_mlx.legacy.sentinel import (
     AuditVerdict,
     Sentinel,
     TargetProfile,

@@ -1,4 +1,4 @@
-"""Qwen4 vision bundles, image patch layout and rotary positions shared by both runtimes."""
+"""Qwen4 vision bundles, image patch layout, and rotary positions for Apple Silicon MLX."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import numpy as np
-from runtime_cuda.format_metadata import PERIODIC_RTR_KSEQ, normalized_hadamard as vision_hadamard, rtr_bit_offsets
+from .common.format_metadata import PERIODIC_RTR_KSEQ, normalized_hadamard as vision_hadamard, rtr_bit_offsets
 
 QWEN4_VISION_REPO = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-vision"
 VISION_FORMAT = "qwen4-vision-1"
@@ -141,7 +141,7 @@ def _check_packed_tensors(weights, luts, linears):
 
 def read_vision_bundle(bundle_dir):
     """Read bundle metadata and verify any supplied SHA-256 digests before loading weights."""
-    from runtime_cuda.downloads import _sha256
+    from .common.downloads import _sha256
 
     directory = Path(bundle_dir)
     manifest = json.loads(_bundle_file(directory, "manifest.json").read_text())
@@ -183,8 +183,9 @@ def read_vision_bundle(bundle_dir):
 
 
 def _hub_vision_dir(repo, variant):
+    """Resolve and download the requested vision variant snapshot from Hugging Face Hub."""
     from huggingface_hub import snapshot_download
-    from runtime_cuda.downloads import resolve_with_hub_cache
+    from .common.downloads import resolve_with_hub_cache
 
     def snapshot(patterns):
         try:
@@ -216,6 +217,45 @@ def _hub_vision_dir(repo, variant):
     return snapshot([f"{variant}/*.json", f"{variant}/*.safetensors"]) / variant
 
 
+def _resolve_local_vision_path(
+    path: Path,
+    *,
+    variant: str | None,
+    default_variant: str | None,
+) -> tuple[Path, Path | None]:
+    """Resolve a local vision directory or `.safetensors` file to `(bundle_dir, direct_weight_file)`."""
+    if path.is_file():
+        if path.suffix != ".safetensors":
+            raise ValueError("Pass a vision bundle directory or its .safetensors file")
+        return path.parent, path
+    if not (path / "manifest.json").is_file():
+        return path / (variant or default_variant or "bf16"), None
+    return path, None
+
+
+def _resolve_hub_vision_source(
+    vision: str | Path,
+    *,
+    variant: str | None,
+    default_repo: str,
+    default_variant: str | None,
+) -> Path:
+    """Resolve a Hugging Face repo ID (with optional `:variant` suffix) to a cached vision bundle."""
+    repo = str(vision)
+    if isinstance(vision, Path) or repo.startswith((".", "/", "~")) or repo.count("/") != 1:
+        raise FileNotFoundError(
+            f"Vision bundle not found: {vision}. Pass --vision with a local bundle or Hub repo ID."
+        )
+    if ":" in repo:
+        repo, token = repo.rsplit(":", 1)
+        variant = _normalize_vision_variant(token)
+        if variant is None:
+            raise ValueError(f"Unknown vision variant {token!r}. Choose from {', '.join(VISION_VARIANTS)}")
+    elif variant is None and repo == default_repo:
+        variant = default_variant
+    return _hub_vision_dir(repo, variant)
+
+
 def resolve_vision_dir(vision, packed_dir=None, manifest=None):
     """Resolve and verify one vision tier, from a local bundle or a Hub snapshot."""
     if manifest is None and packed_dir is not None:
@@ -233,29 +273,21 @@ def resolve_vision_dir(vision, packed_dir=None, manifest=None):
         if variant:
             vision = default_repo
     path = Path(vision).expanduser()
-    if (vision == default_repo and packed_dir is not None and not path.is_absolute()
-            and not path.exists() and (Path(packed_dir) / path).exists()):
+    if (
+        vision == default_repo
+        and packed_dir is not None
+        and not path.is_absolute()
+        and not path.exists()
+        and (Path(packed_dir) / path).exists()
+    ):
         path = Path(packed_dir) / path
     direct = None
-    if path.is_file():
-        if path.suffix != ".safetensors":
-            raise ValueError("Pass a vision bundle directory or its .safetensors file")
-        direct, path = path, path.parent
-    elif path.is_dir():
-        if not (path / "manifest.json").is_file():
-            path = path / (variant or default_variant or "bf16")
+    if path.is_file() or path.is_dir():
+        path, direct = _resolve_local_vision_path(path, variant=variant, default_variant=default_variant)
     else:
-        repo = str(vision)
-        if isinstance(vision, Path) or repo.startswith((".", "/", "~")) or repo.count("/") != 1:
-            raise FileNotFoundError(f"Vision bundle not found: {vision}. Pass --vision with a local bundle or Hub repo ID.")
-        if ":" in repo:
-            repo, token = repo.rsplit(":", 1)
-            variant = _normalize_vision_variant(token)
-            if variant is None:
-                raise ValueError(f"Unknown vision variant {token!r}. Choose from {', '.join(VISION_VARIANTS)}")
-        elif variant is None and repo == default_repo:
-            variant = default_variant
-        path = _hub_vision_dir(repo, variant)
+        path = _resolve_hub_vision_source(
+            vision, variant=variant, default_repo=default_repo, default_variant=default_variant
+        )
     *_, weights = read_vision_bundle(path)
     if direct is not None and not direct.samefile(weights):
         raise ValueError(f"{direct.name} is not the weight_file declared in the vision manifest")
@@ -263,6 +295,7 @@ def resolve_vision_dir(vision, packed_dir=None, manifest=None):
 
 
 def smart_resize(height, width, factor=32, min_pixels=65536, max_pixels=16777216):
+    """Resize `(height, width)` to multiples of `factor` within `[min_pixels, max_pixels]`."""
     if min(height, width, factor, min_pixels) <= 0 or max_pixels < min_pixels:
         raise ValueError("Image dimensions, patch factor and pixel budget must be positive and ordered")
     if max(height, width) / min(height, width) > 200:
@@ -296,6 +329,7 @@ def _public_connection(address, timeout, source_address):
 
 
 def _download_image(url, public_only):
+    """Fetch an HTTP/HTTPS image URL with redirect, timeout, size, and SSRF bounds."""
     deadline = time.monotonic() + 15
     for _ in range(6):
         parsed = urlsplit(url)
@@ -379,6 +413,7 @@ def load_image(source, *, public_only=False):
 
 
 def _resize_images(sources, cfg, *, visual_budget=None, public_only=False):
+    """Load, budget-check, and bicubic-resize input images to patch-aligned grids."""
     from PIL import Image
 
     patch, merge = cfg.get("patch_size", 16), cfg.get("merge_size", 2)
@@ -398,6 +433,7 @@ def _resize_images(sources, cfg, *, visual_budget=None, public_only=False):
 
 
 def _patches(images, grids, cfg):
+    """Normalize RGB images and pack them into `[total_patches, 3 * T * P * P]` float32 patches."""
     patch, temporal = cfg.get("patch_size", 16), cfg.get("temporal_patch_size", 2)
     merge = cfg.get("merge_size", 2)
     mean = np.array(cfg.get("image_mean", [0.5] * 3), np.float32)
@@ -473,6 +509,7 @@ def expand_image_tokens(input_ids, image_grid_thw, *, image_token_id=IMAGE_TOKEN
 
 def compute_mrope_position_ids(input_ids, image_grid_thw=None, video_grid_thw=None, *, image_token_id=IMAGE_TOKEN_ID,
                                video_token_id=VIDEO_TOKEN_ID, spatial_merge_size=2):
+    """Compute 3D `(t, h, w)` M-RoPE position IDs and decode rope delta for multimodal tokens."""
     ids = np.asarray(input_ids, dtype=np.int64)
     if ids.ndim != 1:
         raise ValueError("Expected one sequence of token IDs")
@@ -505,6 +542,7 @@ def compute_mrope_position_ids(input_ids, image_grid_thw=None, video_grid_thw=No
 
 
 def compute_vision_interp_and_pos(grid_thw, num_grid_per_side=48, spatial_merge_size=2):
+    """Compute bilinear position-embedding taps, weights, 2D rotary coords, and frame boundaries."""
     grids = _grids(grid_thw, spatial_merge_size)
     side, merge = num_grid_per_side, spatial_merge_size
     if not len(grids):
@@ -580,13 +618,8 @@ class VisionProjector:
         with self.lock:
             if self.tower is None:
                 self._resolve()
-                if self.backend == "cuda":
-                    from runtime_cuda.qwen4.vision import Qwen4VisionCUDA
-                    self.tower = Qwen4VisionCUDA(self.directory, mode=self.mode, device=self.model.device,
-                                                 is_split=self.model.is_split)
-                else:
-                    from .qwen4.vision import Qwen4VisionMLX
-                    self.tower = Qwen4VisionMLX(self.directory, mode=self.mode, is_split=self.model.is_split)
+                from .qwen4.vision import Qwen4VisionMLX
+                self.tower = Qwen4VisionMLX(self.directory, mode=self.mode, is_split=self.model.is_split)
             return self.tower
 
     @property
@@ -603,6 +636,7 @@ class VisionProjector:
                 "output_bytes": 0, "host_staged": False}
 
     def prepare(self, ids, images, *, max_length=None, public_only=False):
+        """Validate image placeholders, resize/patch inputs, expand tokens, and compute M-RoPE positions."""
         self._resolve()
         cfg, processor = self.config, self.processor
         image_id = cfg.get("image_token_id", IMAGE_TOKEN_ID)

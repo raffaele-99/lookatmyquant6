@@ -25,8 +25,8 @@ from mlx.utils import tree_flatten
 from mlx_lm.models import qwen3_5
 from mlx_lm.models.cache import ArraysCache, KVCache
 
-from runtime_mlx import fast_q35 as F
-from runtime_mlx import kv_q35 as K
+from runtime_mlx.legacy.q35 import fast_q35 as F
+from runtime_mlx.legacy.q35 import kv_q35 as K
 
 
 def _sylvester_np(n: int) -> np.ndarray:
@@ -622,7 +622,7 @@ class PlanAndModelIntegrationTest(unittest.TestCase):
             fake_manifest = {"tensors": {}, "dense": [], "matrices": {}}
 
             with (
-                patch("runtime_mlx.compiler_artifact.read_artifact", return_value=({}, fake_manifest)),
+                patch("runtime_mlx.legacy.q35.compiler_artifact.read_artifact", return_value=({}, fake_manifest)),
                 patch("mlx_lm.utils._get_classes", return_value=(lambda _a: mock_model, type("A", (), {"from_dict": staticmethod(lambda d: d)}))),
                 patch("mlx_lm.utils.load_tokenizer", return_value="tok"),
                 patch.dict(os.environ, {"LAMQ_Q35_KV": "q35_auto", "LAMQ_Q35_KV_SINK": "6"}),

@@ -6,8 +6,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from runtime_cuda.format_metadata import e4m3_table_np
-from runtime_cuda.qwen4.codec import E2M1_NP, h16_matrix_np, is_rtr_fmt
+from .format_metadata import E2M1_NP, e4m3_table_np, h16_matrix_np, is_rtr_fmt
 
 from .. import lamq as L
 from .trellis_dense import trellis_dense_matmul

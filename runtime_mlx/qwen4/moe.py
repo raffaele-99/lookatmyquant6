@@ -8,7 +8,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from runtime_cuda.qwen4.codec import (
+from .codec import (
     ColdExpertBlobStore,
     ID_TO_FMT,
     PERIODIC_RTR_KSEQ,

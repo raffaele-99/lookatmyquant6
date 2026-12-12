@@ -13,9 +13,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from runtime_mlx.inkling.drafter import resolve_drafter_files
-from runtime_mlx.inkling.kernels import trellis_matvec, trellis_moe_grouped
-from runtime_mlx.inkling.model import (
+from runtime_mlx.legacy.inkling.drafter import resolve_drafter_files
+from runtime_mlx.legacy.inkling.kernels import trellis_matvec, trellis_moe_grouped
+from runtime_mlx.legacy.inkling.model import (
     FMT_PARAMS,
     ID_TO_FMT,
     Inkling2LoopPackedMLX,
@@ -291,7 +291,7 @@ def test_mini_model_and_runtime_integration() -> None:
 
         # Early-break stats_out & Runtime EOS-stop check
         from runtime_mlx import Runtime
-        from runtime_mlx.inkling.generate import stream_serial
+        from runtime_mlx.legacy.inkling.generate import stream_serial
 
         st_early: dict = {}
         emitted_seq: list[int] = []
@@ -327,7 +327,7 @@ def test_mini_model_and_runtime_integration() -> None:
 def test_prefill_budget_keeps_one_pass_when_it_fits() -> None:
     from unittest.mock import patch
 
-    from runtime_mlx.inkling.generate import _prefill_step
+    from runtime_mlx.legacy.inkling.generate import _prefill_step
 
     with patch.object(mx, "device_info", return_value={"max_recommended_working_set_size": 24_000_000_000}), \
          patch.object(mx, "get_active_memory", return_value=5_400_000_000):
@@ -340,7 +340,7 @@ def test_prefill_budget_keeps_one_pass_when_it_fits() -> None:
 
 def test_chunked_prefill_matches_single_pass() -> None:
     """Chunked prefill (chunks smaller than the 8-token sliding window, prompt well past it) must reproduce one pass."""
-    from runtime_mlx.inkling.generate import _prefill, stream_serial
+    from runtime_mlx.legacy.inkling.generate import _prefill, stream_serial
 
     with tempfile.TemporaryDirectory() as td:
         pdir = Path(td)
@@ -384,7 +384,7 @@ def test_chunked_prefill_matches_single_pass() -> None:
 
 def test_prompt_cache_reuse_matches_fresh_prefill() -> None:
     """PromptCache: extended, retried and unrelated prompts; reuse counts; eviction; snapshots never mutated."""
-    from runtime_mlx.inkling.generate import PromptCache, stream_serial
+    from runtime_mlx.legacy.inkling.generate import PromptCache, stream_serial
 
     with tempfile.TemporaryDirectory() as td:
         pdir = Path(td)
@@ -455,8 +455,8 @@ def test_moe_grouped_large_expert_count_parity() -> None:
 
 def test_tree_spec_and_kernels() -> None:
     """Verify causal tree metadata and tree-mode Metal conv + SDPA kernels match linear paths exactly."""
-    from runtime_mlx.inkling.drafter import TREE_TOPOLOGIES
-    from runtime_mlx.inkling.fast_kernels import (
+    from runtime_mlx.legacy.inkling.drafter import TREE_TOPOLOGIES
+    from runtime_mlx.legacy.inkling.fast_kernels import (
         gqa_relpos_sinks_sdpa_fast,
         make_tree_spec,
         short_conv4_res_fused,
@@ -509,8 +509,8 @@ def test_tree_spec_and_kernels() -> None:
 
 def test_compressed_global_kv() -> None:
     """Check optional storage across append, growth, rollback and all SDPA dispatch sizes."""
-    from runtime_mlx.inkling.fast_kernels import gqa_relpos_sinks_sdpa_fast, make_tree_spec
-    from runtime_mlx.inkling.model import Inkling2Cache, Inkling2Config
+    from runtime_mlx.legacy.inkling.fast_kernels import gqa_relpos_sinks_sdpa_fast, make_tree_spec
+    from runtime_mlx.legacy.inkling.model import Inkling2Cache, Inkling2Config
 
     rng = np.random.default_rng(718)
     data = mx.array(rng.normal(0, 0.2, (2, 8, 300, 128)).astype(np.float16))
@@ -576,7 +576,7 @@ def test_compressed_global_kv() -> None:
 
 def test_compressed_global_kv_snapshot_isolation() -> None:
     """Restoring the same prefix twice gives each continuation independent compressed buffers."""
-    from runtime_mlx.inkling.model import Inkling2Cache, Inkling2Config
+    from runtime_mlx.legacy.inkling.model import Inkling2Cache, Inkling2Config
 
     rng = np.random.default_rng(915)
     data = mx.array(rng.normal(0, 0.2, (2, 8, 262, 128)).astype(np.float16))
@@ -610,7 +610,7 @@ def test_compressed_global_kv_snapshot_isolation() -> None:
 
 def test_nvfp4_unified_moe_all_modes() -> None:
     """Verify `nvfp4` (`fid=7`) across `t1`, `grouped`, `prefill_mpp`, `prefill_v2`, `also_raw`, and `PackedMoE`."""
-    from runtime_mlx.inkling.fast_kernels import (
+    from runtime_mlx.legacy.inkling.fast_kernels import (
         UnifiedMoESide,
         _make_unified_moe_prefill_v2_kernel,
         _u32,
@@ -619,8 +619,8 @@ def test_nvfp4_unified_moe_all_modes() -> None:
         plan_moe_prefill_units,
         swiglu_rht_1152_fast,
     )
-    from runtime_mlx.inkling.kernels import nvfp4_luts_mx
-    from runtime_mlx.inkling.model import Inkling2Config, PackedMoE, softcapped_swiglu
+    from runtime_mlx.legacy.inkling.kernels import nvfp4_luts_mx
+    from runtime_mlx.legacy.inkling.model import Inkling2Config, PackedMoE, softcapped_swiglu
 
     rng = np.random.default_rng(4242)
     e2m1_mx, e4m3_mx = nvfp4_luts_mx()
@@ -771,8 +771,8 @@ def test_nvfp4_unified_moe_all_modes() -> None:
 
 def test_row_group_moe_and_f16_signs_in() -> None:
     """Verify full H=2304 `PackedMoE` with `n_rg=18` (`RG=128` rows) + `float16` pre-RHT column-scaled `*_signs_in`."""
-    from runtime_mlx.inkling.fast_kernels import build_fast_luts
-    from runtime_mlx.inkling.model import Inkling2Cache, Inkling2Config, PackedMoE
+    from runtime_mlx.legacy.inkling.fast_kernels import build_fast_luts
+    from runtime_mlx.legacy.inkling.model import Inkling2Cache, Inkling2Config, PackedMoE
 
     rng = np.random.default_rng(20261122)
     luts_np = {
@@ -846,9 +846,9 @@ def test_thinking_budget_cap_serial_and_dspark_parity() -> None:
     """`max_thinking_tokens` must inject `<|end_message|><|message_model|><|content_text|>` identically in serial and DSpark."""
     from safetensors.numpy import save_file as save_st_np
 
-    import runtime_mlx.inkling.generate as gen_mod
-    from runtime_mlx.inkling.drafter import DSparkDrafterMLX
-    from runtime_mlx.inkling.generate import generate_dspark, generate_serial
+    import runtime_mlx.legacy.inkling.generate as gen_mod
+    from runtime_mlx.legacy.inkling.drafter import DSparkDrafterMLX
+    from runtime_mlx.legacy.inkling.generate import generate_dspark, generate_serial
 
     with tempfile.TemporaryDirectory() as td:
         pdir = Path(td)
@@ -933,8 +933,8 @@ def test_thinking_budget_cap_serial_and_dspark_parity() -> None:
 
 def test_multitile_sg8_and_moe_grouped_t32() -> None:
     """Verify multi-tile DenseStage sg8 and UnifiedMoESide grouped (plan_cap=256) for T = 9..32."""
-    from runtime_mlx.inkling.fast_kernels import DenseStage, UnifiedMoESide, build_fast_luts
-    from runtime_mlx.inkling.kernels import nvfp4_luts_mx
+    from runtime_mlx.legacy.inkling.fast_kernels import DenseStage, UnifiedMoESide, build_fast_luts
+    from runtime_mlx.legacy.inkling.kernels import nvfp4_luts_mx
 
     rng = np.random.default_rng(20261125)
     e2m1_mx, e4m3_mx = nvfp4_luts_mx()
@@ -990,9 +990,9 @@ def test_multitile_sg8_and_moe_grouped_t32() -> None:
 
 def test_paged_batch_and_trim_sliding() -> None:
     """Verify Inkling2Cache.trim_sliding(), PagedInklingPool block/prefix lifecycle, and batch_kernels."""
-    from runtime_mlx.inkling.batch import BatchSequence, PagedInklingPool, _MAX_SLIDING_BLOCKS
-    from runtime_mlx.inkling.batch_kernels import PAGED_BLOCK_SIZE, _selftest as batch_kernels_selftest
-    from runtime_mlx.inkling.model import Inkling2Cache, Inkling2Config
+    from runtime_mlx.legacy.inkling.batch import BatchSequence, PagedInklingPool, _MAX_SLIDING_BLOCKS
+    from runtime_mlx.legacy.inkling.batch_kernels import PAGED_BLOCK_SIZE, _selftest as batch_kernels_selftest
+    from runtime_mlx.legacy.inkling.model import Inkling2Cache, Inkling2Config
 
     cfg_sl = Inkling2Config(num_hidden_layers=2, loop_passes=1, local_layer_ids=(0,), sliding_window_size=1024)
     cache = Inkling2Cache(cfg_sl)
@@ -1053,7 +1053,7 @@ def test_paged_batch_and_trim_sliding() -> None:
 
 def test_fast_kernels_suite() -> None:
     """Verify all H=2304 Apple Silicon fast Metal kernels against exact references."""
-    from runtime_mlx.inkling.fast_kernels import _selftest
+    from runtime_mlx.legacy.inkling.fast_kernels import _selftest
 
     _selftest()
 

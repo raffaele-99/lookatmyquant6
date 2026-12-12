@@ -12,7 +12,7 @@ from typing import Iterable, Sequence
 import mlx.core as mx
 import numpy as np
 
-from runtime_cuda.format_metadata import rtr_wpr
+from .format_metadata import rtr_wpr
 
 from .dense_stage import (
     FMT_ID,
@@ -58,7 +58,7 @@ def _try_inkling_evolved_moe(
 ) -> mx.array | None:
     """Optional Inkling-2-Mini (128 non-periodic experts) Metal 4 MPP dispatch hook."""
     try:
-        from ..inkling.specevolve_kernels import (
+        from ..legacy.inkling.specevolve_kernels import (
             unified_moe_can_use_evolved,
             unified_moe_forward_evolved,
         )

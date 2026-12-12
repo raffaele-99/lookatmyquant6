@@ -25,7 +25,7 @@ _SENTINEL_EXPORTS = (
 
 def __getattr__(name: str):
     if name in _SENTINEL_EXPORTS:
-        from . import sentinel
+        from .legacy import sentinel
 
         return getattr(sentinel, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
