@@ -107,6 +107,12 @@ The last verification block skips cache repairs when generation ends.
 The CLI and Python API decode new byte-level tokens incrementally.
 The decoder holds incomplete UTF-8 sequences until the next chunk or the end of the stream.
 
+#### Split Checkpoints
+
+The cold expert cache reads independent misses with up to six workers.
+NumPy views share the original disk record.
+The cache counts the complete record against its memory limit.
+
 ### Prefill and Long-Context Path
 
 #### Streamed Inputs

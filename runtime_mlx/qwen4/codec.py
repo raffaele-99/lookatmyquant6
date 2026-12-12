@@ -768,6 +768,7 @@ class ColdExpertBlobStore:
         self.dir = Path(packed_dir)
         self.max_cache_bytes = int(max_cache_bytes)
         self._lock = Lock()
+        self._readers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="cold-expert")
         self.cur_bytes = 0
         self._cache: OrderedDict[tuple[int, int], dict[str, Any]] = OrderedDict()
         self._fds: dict[int, int] = {}
@@ -789,6 +790,7 @@ class ColdExpertBlobStore:
 
     def close(self) -> None:
         with self._lock:
+            self._readers.shutdown(wait=True)
             for fd in self._fds.values():
                 os.close(fd)
             self._fds.clear()
@@ -797,40 +799,52 @@ class ColdExpertBlobStore:
 
     def get_expert_raw(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
         """Return parsed numpy dict `{gu_fmt, dn_fmt, gu: {...}, dn: {...}}` for a cold expert (LRU cached)."""
+        return self.get_experts_raw(layer_idx, [expert_id])[0]
+
+    def get_experts_raw(self, layer_idx: int, expert_ids) -> list[dict[str, Any]]:
+        """Read independent misses concurrently and return records in router order."""
+        keys = [(layer_idx, int(e)) for e in expert_ids]
         with self._lock:
-            return self._get(layer_idx, expert_id)
+            records = {key: self._cache.get(key) for key in keys}
+            missing = [key for key, record in records.items() if record is None]
+            if missing:
+                def read(key):
+                    layer, expert = key
+                    entry = self._index[layer][expert]
+                    return _pread_exact(self._fds[layer], entry["nbytes"], entry["offset"])
 
-    def _get(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
-        key = (layer_idx, expert_id)
-        hit = self._cache.get(key)
-        if hit is not None:
-            self._cache.move_to_end(key)
-            self.hits += 1
-            return hit
+                # A single miss needs no worker hand-off. Workers touch no cache or MLX state.
+                buffers = map(read, missing) if len(missing) == 1 else self._readers.map(read, missing)
+                for key, raw in zip(missing, buffers):
+                    self.bytes_read += len(raw)
+                    records[key] = self._parse(self._index[layer_idx][key[1]], raw)
+            self.misses += len(missing)
+            self.hits += len(keys) - len(missing)
+            for key in keys:
+                if key in self._cache:
+                    self._cache.move_to_end(key)
+                    continue
+                size = self._index[layer_idx][key[1]]["nbytes"]
+                if size > self.max_cache_bytes:
+                    continue
+                self._cache[key] = records[key]
+                self.cur_bytes += size
+                while self.cur_bytes > self.max_cache_bytes:
+                    (layer, expert), _ = self._cache.popitem(last=False)
+                    self.cur_bytes -= self._index[layer][expert]["nbytes"]
+            return [records[key] for key in keys]
 
-        self.misses += 1
-        entry = self._index[layer_idx][expert_id]
-        raw = _pread_exact(self._fds[layer_idx], entry["nbytes"], entry["offset"])
-        self.bytes_read += len(raw)
-
-        parsed: dict[str, Any] = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
+    @staticmethod
+    def _parse(entry, raw):
+        # NumPy views retain the immutable record. Account for the entire read, including any padding.
+        parsed = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
         pos = 0
         dtype_map = {"uint8": np.uint8, "int8": np.int8, "int32": np.int32, "uint32": np.uint32,
                      "float16": np.float16, "float32": np.float32}
         for part in entry["parts"]:
             nb = part["nbytes"]
             dt = dtype_map[part["dtype"]]
-            arr = np.frombuffer(raw, dtype=dt, count=nb // np.dtype(dt).itemsize, offset=pos).reshape(part["shape"]).copy()
-            parsed[part["side"]][part["name"]] = arr
+            arr = np.frombuffer(raw, dtype=dt, count=nb // np.dtype(dt).itemsize, offset=pos)
+            parsed[part["side"]][part["name"]] = arr.reshape(part["shape"])
             pos += nb
-
-        if pos > self.max_cache_bytes:
-            return parsed
-        self._cache[key] = parsed
-        self.cur_bytes += pos
-        while self.cur_bytes > self.max_cache_bytes:
-            _, evicted = self._cache.popitem(last=False)
-            ev_b = sum(a.nbytes for side in ("gu", "dn") for a in evicted[side].values())
-            self.cur_bytes = max(0, self.cur_bytes - ev_b)
         return parsed
-
