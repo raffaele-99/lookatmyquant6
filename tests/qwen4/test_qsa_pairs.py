@@ -4,28 +4,30 @@ import numpy as np
 import pytest
 
 from runtime_mlx.common.dense_stage import _u32
-from runtime_mlx.common.metal_ops import make_sparse_gather_sdpa_kernel, qsa_score_kernel, qsa_score_pair_kernel
+from runtime_mlx.common.metal_ops import make_sparse_gather_sdpa_kernel, qsa_score_kernel, qsa_score_multi_kernel
 from runtime_mlx.qwen4.kernels import _select_qsa_indices
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("groups", [1, 63, 64, 65, 513, 8191, 8192, 8193, 65535, 65536])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
-def test_paired_qsa_scores_match_individual_queries(groups, dtype):
+def test_vector_qsa_scores_match_individual_queries(groups, dtype):
     rng = np.random.default_rng(43)
     n = 4
     query = mx.array(rng.standard_normal((1, n, 4, 128), dtype=np.float32), dtype)
     keys = mx.array(rng.standard_normal((1, groups, 128), dtype=np.float32), dtype)
     complete = mx.array([0, groups // 2, groups - 1, groups], mx.int32)
-    common = dict(inputs=[query, keys, complete, _u32(groups)], output_shapes=[(1, n, groups)], output_dtypes=[mx.float32])
+    common = dict(inputs=[query, keys, complete, _u32(groups, n)], output_shapes=[(1, n, groups)], output_dtypes=[mx.float32])
     original = qsa_score_kernel(
         **common, template=[("H", 4), ("D", 128)],
         grid=(((groups + 31) // 32) * 256, n, 1), threadgroup=(256, 1, 1),
     )[0]
-    paired = qsa_score_pair_kernel(
-        **common, grid=(((groups + 63) // 64) * 128, n // 2, 1), threadgroup=(128, 1, 1),
-    )[0]
-    assert mx.array_equal(original, paired).item()
+    for rows in (2, 3, 4):
+        batched = qsa_score_multi_kernel(
+            **common, template=[("R", rows), ("PARTIAL", bool(n % rows))],
+            grid=(((groups + 63) // 64) * 128, (n + rows - 1) // rows, 1), threadgroup=(128, 1, 1),
+        )[0]
+        assert mx.array_equal(original, batched).item()
 
     if groups > 512:
         start = groups * 4 - n
@@ -47,6 +49,28 @@ def test_paired_qsa_scores_match_individual_queries(groups, dtype):
             single, mask = _select_qsa_indices(query, keys, None, mx.arange(4), t=n - 1, n=1, **args)
             assert mx.array_equal(single, indices[:, -1:]).item()
             assert mx.array_equal(mask, valid[:, -1:]).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("n", [2, 3, 5, 6, 7, 19, 21, 64])
+def test_vector_selection_preserves_uneven_causal_tiles(n):
+    # Start inside a tile. The padded final score group has no backing key.
+    groups, offset = 8193, 3
+    start = groups * 4 - n - offset
+    query = mx.random.normal((1, n + offset, 4, 128), dtype=mx.bfloat16)
+    keys = mx.random.normal((1, groups, 128), dtype=mx.bfloat16)
+    actual, counts = _select_qsa_indices(
+        query, keys, None, None, b=1, length=n + offset, start=start, end=groups * 4, gs=4,
+        t=offset, n=n, budget=2048, use_fused_score=True, allow_argpartition=True,
+    )
+    complete = mx.arange(groups * 4 - n + 1, groups * 4 + 1) // 4
+    scores = qsa_score_kernel(
+        inputs=[mx.contiguous(query[:, offset:]), keys, complete, _u32(groups)], template=[("H", 4), ("D", 128)],
+        grid=(((groups + 31) // 32) * 256, n, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(1, n, groups)], output_dtypes=[mx.float32],
+    )[0]
+    assert mx.array_equal(counts.reshape(-1) // 4, complete).item()
+    assert mx.array_equal(actual, mx.argsort(-scores, axis=-1)[..., :512]).item()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")

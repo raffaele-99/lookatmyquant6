@@ -18,7 +18,7 @@ from ..common.metal_ops import (
     get_gdn_post_kernel as _get_q4_gdn_post_k,
     make_sparse_gather_sdpa_kernel as _make_qsa_sdpa_kernel,
     qsa_score_kernel as _q4_qsa_score_k,
-    qsa_score_pair_kernel,
+    qsa_score_multi_kernel,
     rht2048_kernel as _q4_rht2048_k,
     rht2048_multi_kernel as _q4_rht2048_multi_k,
     split_k_sdpa_merge as _qsa_split_merge_c,
@@ -114,16 +114,24 @@ def _select_qsa_indices(
             h_idx = int(iq.shape[2])
             d_idx = int(iq.shape[3])
             comp_i32 = mx.contiguous(complete.reshape(n).astype(mx.int32))
-            paired = h_idx == 4 and d_idx == 128 and n % 2 == 0
-            kernel = qsa_score_pair_kernel if paired else _q4_qsa_score_k
             # Share compiled ranks over 4096 consecutive token positions. Both
             # scorers mask groups beyond the causal boundary before reading keys.
             width = (n_groups + 1023) // 1024 * 1024 if allow_argpartition and n_groups >= 8192 else n_groups
+            if h_idx == 4 and d_idx == 128 and n > 1:
+                # Prefer full vectors. Only odd tiles without a divisor need a tail.
+                rows = next((r for r in (4, 3, 2) if n % r == 0), 4)
+                kernel = qsa_score_multi_kernel
+                template = [("R", rows), ("PARTIAL", bool(n % rows))]
+                threads = 128
+                grid = (((width + 63) // 64) * threads, (n + rows - 1) // rows, 1)
+            else:
+                kernel = _q4_qsa_score_k
+                template = [("H", h_idx), ("D", d_idx)]
+                threads = 256
+                grid = (((width + 31) // 32) * threads, n, 1)
             scores = kernel(
-                inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width)],
-                template=[] if paired else [("H", h_idx), ("D", d_idx)],
-                grid=(((width + 63) // 64) * 128, n // 2, 1) if paired else (((width + 31) // 32) * 256, n, 1),
-                threadgroup=(128 if paired else 256, 1, 1),
+                inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
+                template=template, grid=grid, threadgroup=(threads, 1, 1),
                 output_shapes=[(1, n, width)],
                 output_dtypes=[mx.float32],
             )[0]
