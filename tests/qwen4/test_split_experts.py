@@ -93,6 +93,40 @@ def test_cold_reads_with_disabled_cache_and_short_file(tmp_path):
     store.close()
 
 
+@pytest.mark.parametrize(("capacity", "per_layer"), [(0, False), (6, False), (6, True)])
+def test_packed_reads_share_records_without_pinning_batches(tmp_path, monkeypatch, capacity, per_layer):
+    import weakref
+
+    store = _store(tmp_path, capacity, cache_by_layer=per_layer)
+    preadv = getattr(codec.os, "preadv", None)
+    if preadv:
+        monkeypatch.setattr(codec.os, "preadv", lambda fd, parts, pos: preadv(fd, [parts[0][:7]], pos))
+    try:
+        store.get_expert_raw(0, 3)
+        raw, offsets = store.get_experts_packed(0, [1, 3, 7])
+        assert store.hits == int(capacity > 0)
+        np.testing.assert_array_equal(offsets, [0, 64, 128])
+        expected = np.arange(128, dtype=np.int32).reshape(8, 16)[[1, 3, 7]]
+        np.testing.assert_array_equal(raw.view(np.int32).reshape(3, 16), expected)
+        raw[:] = 0
+        ref = weakref.ref(raw)
+        del raw
+        assert ref() is None
+        np.testing.assert_array_equal(store.get_expert_raw(0, 7)["gu"]["codes"].ravel(), expected[2, :8])
+        with pytest.raises(ValueError, match="unique"):
+            store.get_experts_packed(0, [1, 1])
+        with monkeypatch.context() as patch:
+            patch.delattr(codec.os, "preadv", raising=False)
+            raw, _ = store.get_experts_packed(1, [7])
+            np.testing.assert_array_equal(raw.view(np.int32), expected[2])
+        assert store.cur_bytes <= store.max_cache_bytes
+        (tmp_path / "experts.bin").write_bytes(b"")
+        with pytest.raises(EOFError, match="short pread"):
+            store.get_experts_packed(1, [2, 3])
+    finally:
+        store.close()
+
+
 def test_cold_batches_cover_every_slot_once():
     from runtime_mlx.qwen4.split_moe import _cold_batches
 
@@ -160,7 +194,8 @@ def test_split_batches_match_individual_expert_reductions(tmp_path):
     layer.cold_store = ColdExpertBlobStore(tmp_path, [{"experts": meta}])
     try:
         assert SplitExpertsMLX.supports(layer, meta)
-        batch = SplitExpertsMLX(layer)
+        batch = SplitExpertsMLX(layer, meta)
+        assert batch.layout is not None
         for t, count in [(1, 0), (1, 3), (4, 1), (5, 8), (32, 0), (36, 2)]:
             ids = np.tile(np.arange(0, 16, 2, dtype=np.uint32), (t, 1))
             ids[:, :count] = rng.integers(16, 64, (t, count))
@@ -175,6 +210,8 @@ def test_split_batches_match_individual_expert_reductions(tmp_path):
                 layer._stream_experts(*(a[i:i + 32] for a in args)) for i in range(0, t, 32)
             ])
             assert mx.array_equal(batch(*args), reference).item()
+        batch.layout = None
+        assert mx.array_equal(batch(*args), reference).item()
         layer.dn_slabs["rtr3"]["s_out"] = mx.ones((8, 2048))
         assert not SplitExpertsMLX.supports(layer, meta)
     finally:

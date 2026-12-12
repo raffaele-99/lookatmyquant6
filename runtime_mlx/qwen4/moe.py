@@ -261,7 +261,7 @@ class PackedQwen4MoEMLX:
         elif self.is_split:
             mx.eval(self.gu_slabs, self.dn_slabs, self.gu_s_in, self.router_w)
             if self._streamed_sides and SplitExpertsMLX.supports(self, em):
-                self._split_experts = SplitExpertsMLX(self)
+                self._split_experts = SplitExpertsMLX(self, em)
                 self.gu_slabs.clear()
                 self.dn_slabs.clear()
 

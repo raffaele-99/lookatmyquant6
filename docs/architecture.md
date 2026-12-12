@@ -119,6 +119,9 @@ Each layer retains frequently used records and reduces older access scores after
 The runtime packs resident weights once and keeps signs only for resident experts.
 Metal can process resident experts while the host prepares the next disk batch.
 Each disk batch contains at most 32 experts and 256 routed slots.
+The reader places standard expert records in one buffer.
+Both projections share its codes and scales through separate offsets.
+The cache copies only the records it retains from this buffer.
 The split path applies the 512-point Hadamard transform after MLX rounds the activation.
 The final reduction restores the original router order.
 

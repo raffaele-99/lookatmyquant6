@@ -7,6 +7,7 @@ import mlx.core as mx
 import numpy as np
 
 from ..common.dense_stage import FMT_ID, _has_mpp, _is_m4, _u32
+from ..common.format_metadata import rtr_wpr
 from ..common.metal_ops import rht512_kernel, rht2048_kernel
 from ..common.moe_stage import _make_moe_plan_only_kernel, _make_unified_moe_kernel
 from ..common.repack import rot_apply_vec
@@ -57,6 +58,34 @@ def _streamed(records, side, formats, width):
         mx.array(np.concatenate([p["scales"].reshape(-1) for p in parts]), mx.float16),
         mx.array(formats), mx.array(offsets), mx.array(np.arange(len(parts), dtype=np.uint32) * width),
     )
+
+
+def _packed_layout(layer, metadata):
+    """Locate the five arrays in each standard cold record, in bytes."""
+    layout = np.zeros((layer.E, 5), np.uint32)
+    for expert, entry in metadata.get("cold_index", {}).items():
+        i = int(expert)
+        gu_bytes = 4 * 2 * layer.I * rtr_wpr(layer.H, ID_TO_FMT[int(layer.gu_fmt[i])])
+        dn_bytes = 4 * layer.H * rtr_wpr(layer.I, ID_TO_FMT[int(layer.dn_fmt[i])])
+        expected = (
+            ("gu", "codes", gu_bytes, ("int32", "uint32")),
+            ("gu", "scales", 4 * layer.I, ("float16",)),
+            ("dn", "codes", dn_bytes, ("int32", "uint32")),
+            ("dn", "scales", 2 * layer.H, ("float16",)),
+            ("dn", "s_in_bits", layer.I // 8, ("uint8",)),
+        )
+        offset = 0
+        if len(entry["parts"]) != len(expected) or entry["nbytes"] % 4:
+            return None
+        for j, (side, name, size, dtypes) in enumerate(expected):
+            part = entry["parts"][j]
+            if (part["side"], part["name"], part["nbytes"]) != (side, name, size) or part["dtype"] not in dtypes:
+                return None
+            layout[i, j] = offset
+            offset += size
+        if offset > entry["nbytes"]:
+            return None
+    return layout
 
 
 def _project(stage, weights, x, ids, divisor, plan):
@@ -112,12 +141,13 @@ class SplitExpertsMLX:
         return all(part["name"] != "s_out_bits" for entry in metadata.get("cold_index", {}).values()
                    for part in entry["parts"])
 
-    def __init__(self, layer):
+    def __init__(self, layer, metadata):
         self.index = layer.layer_idx
         self.store = layer.cold_store
         self.gu, self.dn = layer._streamed_sides["gu"], layer._streamed_sides["dn"]
         self.input_signs = layer.gu_s_in
         self.cold = layer.gu_slot < 0
+        self.layout = _packed_layout(layer, metadata)
         self.gu_formats, self.dn_formats = (
             np.array([FMT_ID[ID_TO_FMT[int(f)]] for f in side], dtype=np.uint32)
             for side in (layer.gu_fmt, layer.dn_fmt)
@@ -130,6 +160,24 @@ class SplitExpertsMLX:
         self.hot_dn = _resident(layer.dn_slabs, self.dn_formats[hot], layer.dn_slot[hot], self.dn.m, signs)
         self.hot_signs = mx.array(signs)
 
+    def _cold_weights(self, unique):
+        if self.layout is None:
+            records = self.store.get_experts_raw(self.index, unique)
+            gu = _streamed(records, "gu", self.gu_formats[unique], self.gu.m)
+            dn = _streamed(records, "dn", self.dn_formats[unique], self.dn.m)
+            bits = np.stack([r["dn"]["s_in_bits"] for r in records])
+        else:
+            raw, offsets = self.store.get_experts_packed(self.index, unique)
+            positions = self.layout[unique] + offsets[:, None].astype(np.uint32)
+            gc, gs, dc, ds, sign = positions.T
+            # The two projections can address the same allocation as words or halves.
+            words = getattr(mx, "from_dlpack", mx.array)(raw.view(np.uint32))
+            scales = words.view(mx.float16)
+            gu = _Weights(words, scales, mx.array(self.gu_formats[unique]), mx.array(gc // 4), mx.array(gs // 2))
+            dn = _Weights(words, scales, mx.array(self.dn_formats[unique]), mx.array(dc // 4), mx.array(ds // 2))
+            bits = raw[sign[:, None] + np.arange(self.dn.n // 8)]
+        return gu, dn, mx.array(unpack_signs_np(bits, self.dn.n), mx.float32)
+
     def _batches(self, ids):
         cold = self.cold[ids]
         hot = np.flatnonzero(~cold)
@@ -137,12 +185,7 @@ class SplitExpertsMLX:
             pos = hot[start:start + _MAX_SLOTS]
             yield pos, mx.array(self.hot_ids[ids[pos]]), self.hot_gu, self.hot_dn, self.hot_signs
         for pos, unique, inverse in _cold_batches(ids, np.flatnonzero(cold)):
-            records = self.store.get_experts_raw(self.index, unique)
-            gu = _streamed(records, "gu", self.gu_formats[unique], self.gu.m)
-            dn = _streamed(records, "dn", self.dn_formats[unique], self.dn.m)
-            bits = np.stack([r["dn"]["s_in_bits"] for r in records])
-            signs = mx.array(unpack_signs_np(bits, self.dn.n), mx.float32)
-            yield pos, mx.array(inverse, mx.uint32), gu, dn, signs
+            yield pos, mx.array(inverse, mx.uint32), *self._cold_weights(unique)
 
     def __call__(self, x, part, top_w, shared):
         n, k = part.shape

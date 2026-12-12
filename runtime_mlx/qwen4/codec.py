@@ -745,6 +745,31 @@ def compute_qwen4_ngram_ids_np(
     return result, new_ctx
 
 
+@dataclass(slots=True)
+class _ColdRecord:
+    raw: bytes | memoryview
+    parsed: dict[str, Any] | None = None
+
+    def retain(self):
+        # A view into a staging batch would keep every expert in that batch alive.
+        if isinstance(self.raw, memoryview):
+            self.raw = bytes(self.raw)
+        return self
+
+
+def _read_cold_into(fd, target, offset):
+    """Fill one disjoint region in the batch, including after short reads."""
+    if not hasattr(os, "preadv"):
+        target[:] = _pread_exact(fd, len(target), offset)
+        return
+    while target:
+        n = os.preadv(fd, [target], offset)
+        if not n:
+            raise EOFError(f"short pread at offset {offset}")
+        target = target[n:]
+        offset += n
+
+
 class _LayerAdmission:
     """Keep frequently routed experts through a full scan of the other layers."""
 
@@ -767,7 +792,7 @@ class _LayerAdmission:
         for key in sorted(candidates, key=lambda k: self.scores[self.slots[k]], reverse=True):
             size = self.sizes[key]
             if used + size <= self.limit:
-                keep[key] = candidates[key]
+                keep[key] = candidates[key].retain()
                 used += size
         delta = used - self.used
         self.used, self.resident = used, keep
@@ -786,7 +811,7 @@ class ColdExpertBlobStore:
         self._lock = Lock()
         self._readers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="cold-expert")
         self.cur_bytes = 0
-        self._cache: OrderedDict[tuple[int, int], dict[str, Any]] = OrderedDict()
+        self._cache: OrderedDict[tuple[int, int], _ColdRecord] = OrderedDict()
         self._fds: dict[int, int] = {}
         self._index: dict[int, dict[int, dict[str, Any]]] = {}
         self._admission: dict[int, _LayerAdmission] = {}
@@ -826,39 +851,67 @@ class ColdExpertBlobStore:
         """Read independent misses concurrently and return records in router order."""
         keys = [(layer_idx, int(e)) for e in expert_ids]
         with self._lock:
-            admission = self._admission.get(layer_idx)
-            cached = admission.resident if admission is not None else self._cache
-            records = {key: cached.get(key) for key in keys}
-            missing = [key for key, record in records.items() if record is None]
-            if missing:
-                def read(key):
-                    layer, expert = key
-                    entry = self._index[layer][expert]
-                    return _pread_exact(self._fds[layer], entry["nbytes"], entry["offset"])
+            records = self._fetch(layer_idx, keys)
+            for key, record in records.items():
+                if record.parsed is None:
+                    record.parsed = self._parse(self._index[layer_idx][key[1]], record.raw)
+            return [records[key].parsed for key in keys]
 
-                # A single miss needs no worker hand-off. Workers touch no cache or MLX state.
-                buffers = map(read, missing) if len(missing) == 1 else self._readers.map(read, missing)
-                for key, raw in zip(missing, buffers, strict=True):
-                    self.bytes_read += len(raw)
-                    records[key] = self._parse(self._index[layer_idx][key[1]], raw)
-            self.misses += len(missing)
-            self.hits += len(keys) - len(missing)
-            if records and admission is not None:
-                self.cur_bytes += admission.update(records)
-                return [records[key] for key in keys]
-            for key in keys:
-                if key in self._cache:
-                    self._cache.move_to_end(key)
-                    continue
-                size = self._index[layer_idx][key[1]]["nbytes"]
-                if size > self.max_cache_bytes:
-                    continue
-                self._cache[key] = records[key]
-                self.cur_bytes += size
-                while self.cur_bytes > self.max_cache_bytes:
-                    (layer, expert), _ = self._cache.popitem(last=False)
-                    self.cur_bytes -= self._index[layer][expert]["nbytes"]
-            return [records[key] for key in keys]
+    def get_experts_packed(self, layer_idx: int, unique_ids) -> tuple[np.ndarray, np.ndarray]:
+        """Read distinct experts into one contiguous byte buffer and return their start offsets."""
+        keys = [(layer_idx, int(e)) for e in unique_ids]
+        if len(set(keys)) != len(keys):
+            raise ValueError("Packed expert IDs must be unique")
+        index = self._index[layer_idx]
+        offsets = np.cumsum([0] + [index[e]["nbytes"] for _, e in keys], dtype=np.int64)
+        batch = np.empty(int(offsets[-1]), dtype=np.uint8)
+        data = memoryview(batch)
+        targets = {key: data[offsets[i]:offsets[i + 1]] for i, key in enumerate(keys)}
+        with self._lock:
+            self._fetch(layer_idx, keys, targets)
+        return batch, offsets[:-1]
+
+    def _fetch(self, layer_idx, keys, targets=None):
+        admission = self._admission.get(layer_idx)
+        cached = admission.resident if admission is not None else self._cache
+        records = {key: cached.get(key) for key in keys}
+        missing = [key for key, record in records.items() if record is None]
+
+        def read(key):
+            layer, expert = key
+            entry = self._index[layer][expert]
+            if targets is None:
+                return _pread_exact(self._fds[layer], entry["nbytes"], entry["offset"])
+            _read_cold_into(self._fds[layer], targets[key], entry["offset"])
+            return targets[key]
+
+        # Copy hits while the workers fill the other regions. Only the caller touches the cache.
+        buffers = map(read, missing) if len(missing) <= 1 else self._readers.map(read, missing)
+        if targets is not None:
+            for key, record in records.items():
+                if record is not None:
+                    targets[key][:] = record.raw
+        for key, raw in zip(missing, buffers, strict=True):
+            self.bytes_read += len(raw)
+            records[key] = _ColdRecord(raw)
+        self.misses += len(missing)
+        self.hits += len(keys) - len(missing)
+        if records and admission is not None:
+            self.cur_bytes += admission.update(records)
+            return records
+        for key in keys:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                continue
+            size = self._index[layer_idx][key[1]]["nbytes"]
+            if size > self.max_cache_bytes:
+                continue
+            self._cache[key] = records[key].retain()
+            self.cur_bytes += size
+            while self.cur_bytes > self.max_cache_bytes:
+                (layer, expert), _ = self._cache.popitem(last=False)
+                self.cur_bytes -= self._index[layer][expert]["nbytes"]
+        return records
 
     @staticmethod
     def _parse(entry, raw):
