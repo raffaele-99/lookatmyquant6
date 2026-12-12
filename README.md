@@ -50,7 +50,7 @@ Installation carries a `lamq6` binary, which is used to generate locally and to 
 
 You'll need to pick a model. Valid `<model>` strings are listed [upstream](https://github.com/ShinMegamiBoson/lookatmyquant).
 
-Also, unless you specify otherwise, the binary will check your Mac's hardware to auto-adjust some settings at runtime. There are more
+Also, unless you specify otherwise, the binary will check your Mac's hardware to auto-adjust some settings at runtime. See [CLI & Python API](docs/cli.md#hardware-aware-defaults) for all defaults and options.
 
 ### Generating 
 
@@ -78,6 +78,17 @@ lamq6 serve <model> --prompt-cache-dir /path/to/prompt-cache
 You will lose a lot of performance without prompt caching. 
 
 
+### macOS Menu Bar App
+
+Build and install the native macOS menu bar app (`LookAtMyQuant-6.app`):
+
+```sh
+lamq6 app --build --install
+```
+
+See [macOS App & Service](docs/macos-app.md) for onboarding, Start on Login, and `lamq6 service`.
+
+
 ### Python API
 
 ```python
@@ -98,6 +109,7 @@ Upstream had a lot of technical documentation inside the README. I've not follow
 |---|---|
 | [CLI & Python API](docs/cli.md) | `lamq6` subcommands, hardware defaults, environment variables, and Python API |
 | [HTTP Server (`lamq6 serve`)](docs/server.md) | OpenAI/Anthropic/Responses endpoints, external SSD setup, streaming disk prompt cache, options, and security |
+| [macOS App & Service](docs/macos-app.md) | `LookAtMyQuant-6.app` menu bar UI, onboarding, Start on Login, and `lamq6 service` |
 | [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md) | Checkpoints, companion packages, KV memory budgets, and usage |
 | [Benchmarks](docs/benchmarks.md) | Apple M6 `lamq6` Qwen4 throughput, numerical parity, and upstream evaluations |
 | [Architecture & Tests](docs/architecture.md) | Repository layout, MLX engine internals, test commands, and upstream credits |

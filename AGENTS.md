@@ -8,7 +8,7 @@ This repository is `LookAtMyQuant-6` (`lamq6`), an Apple Silicon MLX fork of `Sh
 - Keep `lamq6` as the sole CLI entry point in `pyproject.toml`.
 - Keep the repository pure Apple Silicon MLX with zero PyTorch or CUDA runtime dependencies.
 - Keep `macos/` zero-dependency Swift 6 with `prompt_cache_dir` defaulting to off and zero personal paths.
-- Keep `main` tracking upstream. Place fork work on the active fork branch.
+- Keep `upstream/main` tracking upstream. Land fork work on `main` or feature branches.
 
 ## Documentation Architecture
 
