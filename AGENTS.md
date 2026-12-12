@@ -2,11 +2,12 @@
 
 ## Repository Scope
 
-This repository is `LookAtMyQuant-6` (`lamq6`), a fork of `ShinMegamiBoson/lookatmyquant`.
+This repository is `LookAtMyQuant-6` (`lamq6`), an Apple Silicon MLX fork of `ShinMegamiBoson/lookatmyquant`.
 
-- Focus on Apple Silicon MLX performance and memory efficiency for `Qwen4-35B-A3B`.
+- Focus on Apple Silicon MLX performance, memory efficiency, and native macOS usability for `Qwen4-35B-A3B`.
 - Keep `lamq6` as the sole CLI entry point in `pyproject.toml`.
-- Do not delete `runtime_cuda/`. `runtime_mlx/` imports shared pure-Python codec and CLI metadata from it.
+- Keep the repository pure Apple Silicon MLX with zero PyTorch or CUDA runtime dependencies.
+- Keep `macos/` zero-dependency Swift 6 with `prompt_cache_dir` defaulting to off and zero personal paths.
 - Keep `main` tracking upstream. Place fork work on the active fork branch.
 
 ## Documentation Architecture
@@ -19,14 +20,15 @@ Each documentation topic has one canonical file under `docs/`. Link to the canon
 
 - `docs/cli.md`: Subcommands, hardware-aware defaults, shared CLI options, environment variables, and Python API.
 - `docs/server.md`: `lamq6 serve`, external SSD procedure, HTTP endpoints, disk prompt cache behaviour, server-only options, and security.
+- `docs/macos-app.md`: Native macOS menu bar app (`LookAtMyQuant-6.app`), `lamq6 service` LaunchAgent CLI, onboarding, storage safety, and telemetry endpoints.
 - `docs/qwen4-35b-a3b.md`: Model specifications, checkpoints, companion packages, and KV cache memory budgets.
 - `docs/benchmarks.md`: Measured throughput, numerical parity, and upstream accuracy baselines (always include exact commit hashes).
 - `docs/architecture.md`: Repository layout, MLX engine internals, test commands, and upstream credits.
 
 ### Scope Boundaries
 
-- Document Apple Silicon MLX and `Qwen4-35B-A3B` only.
-- Do not add documentation for CUDA, NVIDIA GPUs, Modal jobs, GGUF, or legacy upstream models (Inkling, Qwen3.5, Qwen3.8, Sentinel, Sovereign).
+- Document Apple Silicon MLX, `Qwen4-35B-A3B`, and native macOS tooling only.
+- Do not add documentation for CUDA, NVIDIA GPUs, Modal jobs, GGUF, or legacy upstream models.
 - Preserve user-edited prose and `[!NOTE]` callouts unless asked to modify them.
 
 ## Documentation Style (ASD-STE100)
@@ -45,7 +47,7 @@ Write all technical documentation in ASD-STE100 style.
 
 - Avoid marketing adjectives and AI-diary phrasing (`virtually`, `seamlessly`, `dramatically`, `sweet spot`, `flagship`, `bloat`, `out of the box`).
 - Use plain reference headings (`Overview`, `Endpoints`, `Tests`) instead of changelog-style headlines.
-- Do not repeat context qualifiers (`running packed Qwen4-35B-A3B checkpoints on Apple Silicon MLX`) in every intro or heading.
+- Do not repeat context qualifiers in every intro or heading.
 - Use British spelling in prose (`optimisations`, `quantisation`, `behaviour`, `materialising`). Keep American spelling inside code identifiers and upstream proper nouns.
 - Use consistent terms across all docs: `unified memory` (or `RAM`), `disk prompt cache`, `n-gram table`, and `MTP`.
 
@@ -65,9 +67,11 @@ Write all technical documentation in ASD-STE100 style.
 
 ### Modularity and Reusability
 
-- Keep `runtime_mlx/qwen4/model.py` focused on Qwen4 orchestration rather than generic primitives.
-- Place general-purpose Apple Silicon MLX primitives in `runtime_mlx/common/` so future models inherit them cleanly.
-- Shared modules cover Metal kernels, streaming `.safetensors` I/O, native MLX repacking, and speculative verification.
+- Maintain a strict package DAG: `runtime_mlx/common/` -> `qwen4/`, `server/`, and `legacy/`.
+- Place model-agnostic Apple Silicon MLX primitives in `runtime_mlx/common/`.
+- Keep `runtime_mlx/qwen4/` independent of `runtime_mlx/legacy/`. Importing `runtime_mlx.qwen4` must load zero legacy modules.
+- Keep `runtime_mlx/server/` split into focused modules with flat control flow.
+- Keep `macos/` Swift sources split into small, focused views and extensions with zero third-party packages.
 
 ### Keep Docs in Sync
 
@@ -76,27 +80,28 @@ Write all technical documentation in ASD-STE100 style.
 
 ## Verification Checklist
 
-### MLX Tests (No PyTorch in `.venv`)
+### Python MLX Tests (No PyTorch in `.venv`)
 
-Run these suites after code changes:
+Run the full test suite after Python code changes:
 
 ```sh
-.venv/bin/pytest runtime_mlx/test_common_mlx.py runtime_mlx/test_server.py runtime_mlx/test_periodic_moe_cache.py runtime_mlx/test_cli_cuda.py
-.venv/bin/pytest -k "not vision_projector" \
-    tests/test_qwen4_chat_benchmark_cli.py \
-    tests/test_qwen4_mtp_cli.py \
-    tests/test_qwen4_mtp_defaults.py \
-    tests/test_qwen4_table_cli.py \
-    tests/test_qwen4_vision_variants.py
+.venv/bin/pytest
 ```
 
-Do not run standalone verification scripts (`runtime_mlx/test_core.py`, `runtime_mlx/test_trellis.py`) via `pytest`.
+### Native macOS App Tests and Packaging
+
+Run Swift tests and rebuild the signed app bundle after `macos/` or shared config changes:
+
+```sh
+cd macos && swift test && bash build_app.sh
+codesign --verify --deep --strict macos/dist/LookAtMyQuant-6.app
+```
 
 ### Documentation Audit
 
 Verify these conditions after any documentation edit:
 
-- Zero broken relative links or heading anchors across `README.md` and `docs/`.
+- Zero broken relative links or heading anchors across `README.md`, `AGENTS.md`, and `docs/`.
 - Zero prose sentences over 20 words or containing semicolons.
 - Zero prose sentences inside Markdown table cells.
 - Zero duplicate explanations across `docs/`.

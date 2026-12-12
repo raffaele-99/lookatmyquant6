@@ -19,7 +19,7 @@ Start the server with automatic hardware defaults:
 lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB
 ```
 
-See [Hardware-Aware Defaults](cli.md#hardware-aware-defaults) for automatic memory, chunking, and context settings.
+See [Hardware-Aware Defaults](cli.md#hardware-aware-defaults) for automatic memory, chunking, and context settings. See [macOS App and Service](macos-app.md) for `lamq6 service` and the menu bar app.
 
 ### External SSD Procedure (Recommended on 24 GB Macs)
 
@@ -61,7 +61,9 @@ Tool calling supports `"tool_choice": "auto"` and `"none"`. Forced tool selectio
 ### Utility and UI Endpoints
 
 - `GET /v1/models`: Return the served model ID and `context_length`.
-- `GET /health`: Return HTTP 200 when the model is ready.
+- `GET /health`: Return HTTP 503 while loading and HTTP 200 with `{"status": "ok"}` when ready.
+- `GET /v1/status`: Return JSON with startup phase, download progress, active MLX memory, speed, and prompt cache usage.
+- `POST /v1/cache/clear`: Clear saved disk prompt cache snapshots on loopback. Returns HTTP 409 when busy.
 - `POST /apply-template`: Render chat messages with the model chat template.
 - `POST /tokenize`: Convert input text to token IDs.
 - `GET /`: Serve the built-in browser chat page when `--ui` is set.
@@ -109,12 +111,12 @@ Prompt caching disables automatically when `LAMQ_API_KEY` is set or when `--host
 
 ### Generation and UI
 
-- `--reasoning-effort LEVEL` (default: `medium`): Set the default reasoning effort (`off`, `low`, `medium`, `high`).
+- `--reasoning-effort LEVEL` (default: `medium`): Accepts `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. `medium` maps to `high`. `xhigh` and `max` map to `xhigh`.
 - `--no-repeat-guard`: Disable the tool-loop repetition guard (also controlled by `LAMQ_REPEAT_GUARD=0`).
 - `--no-warmup`: Skip startup kernel warmup.
 - `--ui`: Enable the browser chat page at `/`.
 
-Shared model and sampling options (`--global-kv`, `--prefill-chunk`, `--draft-steps`, `--no-mtp`, `--temp`, `--top-p`, `--top-k`) are documented in [CLI Reference](cli.md#common-cli-options).
+See [CLI Reference](cli.md#common-cli-options) for shared model, KV, speculative decoding, and sampling options.
 
 ## Resource Limits and Security
 

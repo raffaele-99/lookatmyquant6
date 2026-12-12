@@ -2,37 +2,65 @@
 
 ## Repository Layout
 
-- `AGENTS.md`: Repository scope, ASD-STE100 documentation rules, and engineering conventions for agents.
-- `docs/`: Technical documentation ([CLI](cli.md), [Server](server.md), [Qwen4-35B-A3B](qwen4-35b-a3b.md), [Benchmarks](benchmarks.md)).
-- `pyproject.toml`: Package metadata and the `lamq6` CLI entry point.
-- `runtime_mlx/cli.py`, `runtime_mlx/runtime.py`: CLI dispatcher and unified `load` / `Runtime` Python API.
-- `runtime_mlx/server.py`, `runtime_mlx/chat.html`: HTTP server (`lamq6 serve`) and browser chat page.
-- `runtime_mlx/common/`: Shared MLX Metal kernels, streaming `.safetensors` I/O, Q8/Q4 repacking, and speculative verification.
-- `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model engine, Qwen4-specific Metal kernels, prompt cache, MTP drafter, and vision encoder.
-- `runtime_mlx/inkling/fast_kernels.py`: Shared Metal 4 and MPP periodic trellis and MoE kernels used by `runtime_mlx/qwen4/`.
-- `runtime_cuda/`: Pure-Python codec metadata imported by `runtime_mlx` (plus upstream CUDA code).
-- `tests/`: Unit tests for Qwen4 CLI, MTP, and vision components.
-- Upstream files: Legacy upstream compiler scripts and older runtimes kept for compatibility.
+The repository root contains nine entries:
+
+- `AGENTS.md`: Repository scope, ASD-STE100 documentation rules, and engineering conventions.
+- `LICENSE`: MIT licence.
+- `README.md`: Concise project overview, quickstart, and documentation index.
+- `pyproject.toml`: Package metadata, `lamq6` CLI entry point, and `ruff` configuration.
+- `docs/`: Canonical guides for [CLI](cli.md), [Server](server.md), [macOS App](macos-app.md), [Qwen4-35B-A3B](qwen4-35b-a3b.md), and [Benchmarks](benchmarks.md).
+- `macos/`: Native Swift 6 menu bar application (`LookAtMyQuant-6.app`) and bundle packager.
+- `runtime_mlx/`: Pure Apple Silicon MLX runtime organised into four subpackages.
+- `tests/`: Pure MLX pytest suite with zero PyTorch dependency.
+
+Top-level modules in `runtime_mlx/` handle CLI dispatch, runtime loading, hardware recommendations, and macOS service control:
+
+- `cli.py` and `cli_args.py`: CLI command parser and shared argument builders.
+- `runtime.py`: Unified `load` and `Runtime` Python API.
+- `catalog.py` and `service.py`: Hardware cataloguing, LaunchAgent control, and app launching.
+- `lamq.py` and `vision_common.py`: Core trellis helpers and shared vision utilities.
+
+Subpackages under `runtime_mlx/`:
+
+- `runtime_mlx/common/`: Shared Metal kernels, packed dense and MoE stages, streaming `.safetensors` I/O, repacking, speculative verification, metadata, and downloads.
+- `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model orchestration, layers, Metal kernels, KV and disk prompt caches, MTP drafter, codec, and vision encoder.
+- `runtime_mlx/server/`: Modular HTTP server package and built-in browser chat page (`chat.html`).
+- `runtime_mlx/legacy/`: Upstream non-Qwen4 MLX backends for Inkling, Qwen3.5, Turbo4, Gemma 4, and Sentinel.
+
+Test suites under `tests/`:
+
+- `tests/unit/`: CLI, shared MLX primitives, HTTP server, macOS service CLI, and browser chat tests.
+- `tests/qwen4/`: End-to-end synthetic MLX Qwen4, MTP, table selection, vision variant, and periodic MoE tests.
+- `tests/legacy/`: Compatibility tests for legacy MLX backends.
 
 ## Engine Internals
 
-The `Qwen4-35B-A3B` engine lives in `runtime_mlx/qwen4/`. It builds on shared primitives in `runtime_mlx/common/` and periodic MoE kernels in `runtime_mlx/inkling/fast_kernels.py`. Environment variable toggles for these paths are listed in [CLI Reference](cli.md#environment-variables).
+The `Qwen4-35B-A3B` engine in `runtime_mlx/qwen4/` imports only shared primitives from `runtime_mlx/common/`. Importing `runtime_mlx.qwen4` loads zero modules from `runtime_mlx.legacy`. Environment variable toggles live in [CLI Reference](cli.md#environment-variables).
+
+### Load-Time Optimisations
+
+- `DenseStage` and `UnifiedMoESide` concatenate weight tensors on MLX directly without CPU NumPy copies.
+- Dense layers marked for repacking skip temporary `DenseStage` construction at load time.
+- Pure-NumPy sign decoding removes intermediate array round-trips during expert loading.
 
 ### Decode Path
 
-#### Native MLX Q8 Dense Repacking
+#### Native MLX Q8 Dense Repacking and Exact BF16 Fusions
 
 At load time, the runtime repacks dense `rtr5`, `lm5`, `lm6`, and `lm8` matrices into native MLX 8-bit linear layers.
 
 Repacked layers:
-- Hyper-connection projections (including the native MTP layer)
-- Shared experts
+- Hyper-connection projections and the native MTP layer
+- Shared experts and `ple.key_proj`
 - Gated DeltaNet `qkv+z` and `out_proj`
 - Full-attention `q_proj` and `o_proj`
 
-Unchanged packed layers:
-- `k_proj` and `v_proj`
-- `lm_head`
+Exact BF16 fusions:
+- `in_proj_a` and `in_proj_b` fuse into one `in_proj_ab` projection across all 30 GDN layers.
+- `k_proj`, `v_proj`, and `index_qk_proj` fuse into one projection across all 10 full-attention layers and native MTP.
+- Final-layer hyper-connection combine fuses with `final_mixer.hc_norm`.
+
+`lm_head` remains in unpadded `DenseStage` by default.
 
 #### Unpadded Small-Batch Matmuls
 
@@ -40,40 +68,44 @@ Dense linear stages skip `T=2..8` to `16` padding during MTP verification.
 
 #### Fused Metal Decode Kernels
 
-Dedicated Metal kernels implement the following decode operations:
-- Multi-step Gated DeltaNet (GDN) recurrence with lazy verification rollback
+Dedicated Metal kernels implement these decode operations:
+- BF16-native Gated DeltaNet recurrence kernels with V-head barrier skip and lazy verification rollback
+- Single-barrier SwiGLU fused with WHT-512 using SIMD register shuffles
 - Cross-layer hyper-connection combine plus group-2048 RMSNorm
 - WHT-2048 and multi-sign WHT-2048 transforms
-- SwiGLU fused with WHT-512
+- Fused FP32 QSA indexer scorer reading BF16 compressed keys directly
 
 #### Periodic MoE Pair Lookup Tables
 
 Periodic MoE `GU` projections with `n >= 1024` use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`). Accumulation uses FP32.
 
-#### Draft Vocabulary Pruning and Sparse Verification
+#### Draft Vocabulary Pruning, Sparse Verification, and SSD-Embed Reuse
 
 During MTP drafting, `DenseStage.matmul_rotated_f16_prefix` scores only the first `N` frequency buckets. The default `N = 10` covers `65,812` rows (~90 MB read instead of ~385 MB).
 
-Target verification always scores the full 248,320-token vocabulary. Sampling verification uses sparse top-K rejection sampling.
+Target verification scores the full 248,320-token vocabulary. Sampling verification uses sparse top-K rejection sampling.
+
+On Macs with 24 GB RAM or less, streamed BF16 embeddings reuse draft lookups across verification and teacher forcing. This cuts `os.pread` calls per MTP cycle from 9 to 4.
 
 ### Prefill and Long-Context Path
 
 #### Dynamic-T Metal GDN Prefill
 
-Each GDN layer processes an entire prefill chunk in a single Metal kernel launch.
+Each GDN layer processes an entire prefill chunk in one BF16-native Metal kernel launch.
 
 #### Neural Accelerator (MPP) MoE Prefill
 
-Whole-RAM MoE prefill uses the following optimisations:
+Whole-RAM MoE prefill uses these optimisations:
 - Prefill chunking up to `4096 // k` tokens (`512` tokens for `k = 8`)
 - Shared sorted expert offsets between `GU` and `DN`
 - `rtr2` and `rtr3` pair lookup tables inside `dec_mpp`
 
-#### Fused Sparse-Gather QSA SDPA
+#### Fused Sparse-Gather QSA SDPA and Indexer Scoring
 
 A single Metal kernel computes sparse-gather online-softmax attention on `bf16`, `q8_0`, and `q4_0` KV caches.
-- Prefill executes in a single pass.
+- Prefill executes in one pass.
 - Decode and verification use an 8-way split-K reduction in 8 KB threadgroup memory.
+- The fused QSA indexer kernel removes 80 to 335 MB per token of FP32 copies at 64K to 256K context.
 
 #### Group Selection Scaling
 
@@ -81,28 +113,23 @@ A single Metal kernel computes sparse-gather online-softmax attention on `bf16`,
 
 ### Streaming Disk Cache Implementation
 
-In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` writes and reads standard `.safetensors` files via a 1-tensor-at-a-time streaming layer. Tensors transfer directly between disk and live `Qwen4CacheMLX` and `Qwen4NativeMTPCacheMLX` buffers without materialising full snapshot copies.
+In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` writes and reads `.safetensors` files one tensor at a time via `mmap`. Tensors transfer directly between disk and live `Qwen4CacheMLX` and `Qwen4NativeMTPCacheMLX` buffers without materialising full snapshot copies.
 
 ## Tests
 
-Run shared primitive, kernel, server, disk cache, periodic MoE cache, and CLI tests:
+Run the full pure-MLX Python test suite with zero PyTorch dependency:
 
 ```sh
-pytest runtime_mlx/test_common_mlx.py runtime_mlx/test_server.py runtime_mlx/test_periodic_moe_cache.py runtime_mlx/test_cli_cuda.py
+.venv/bin/pytest
 ```
 
-Run non-PyTorch Qwen4 CLI, MTP, and vision-variant tests:
+This command runs all tests in `tests/unit/`, `tests/qwen4/`, and `tests/legacy/`. `tests/unit/test_chat_browser.py` skips automatically unless Playwright is installed.
+
+Run native Swift unit tests and verify the signed macOS app bundle:
 
 ```sh
-pytest -k "not vision_projector" \
-       tests/test_qwen4_chat_benchmark_cli.py \
-       tests/test_qwen4_mtp_cli.py \
-       tests/test_qwen4_mtp_defaults.py \
-       tests/test_qwen4_table_cli.py \
-       tests/test_qwen4_vision_variants.py
+cd macos && swift test && bash build_app.sh
 ```
-
-`runtime_mlx/test_chat_browser.py` requires Playwright.
 
 ## Credits
 

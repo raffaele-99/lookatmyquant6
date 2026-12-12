@@ -14,16 +14,19 @@ This document records throughput, accuracy, and numerical parity measurements fo
 | Upstream | [`42cd33945fe88e9908b16f2dfe5f41d025f16cb0`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/42cd33945fe88e9908b16f2dfe5f41d025f16cb0) (`v0.7.0`) |
 | Checkpoint | `shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB` |
 | Settings | Native MTP (`--draft-steps 3`), `--global-kv q8_0` |
+| Model load | `18.5 s` (`14.71 GB` active, `15.24 GB` peak) |
 
 ## Apple M6 24 GB Throughput
 
 | Test Case | Upstream | `lamq6` | Ratio |
 |---|---:|---:|---:|
-| Short math, MTP-3 (`temp=1.0`) | 36.86 tok/s | 67.39 tok/s | 1.83x |
-| Short math, MTP-3 (greedy) | 37.65 tok/s | 66.93 tok/s | 1.78x |
-| Short math, plain (`--no-mtp`) | 25.04 tok/s | 33.26 tok/s | 1.33x |
-| Short code, MTP-3 (`temp=1.0`) | 28.80 tok/s | 49.25 tok/s | 1.71x |
-| Short code, MTP-3 (greedy) | 29.98 tok/s | 51.54 tok/s | 1.72x |
+| Short math, MTP-3 (`temp=1.0`) | 36.86 tok/s | 64.36 tok/s | 1.75x |
+| Short math, MTP-3 (greedy) | 37.65 tok/s | 66.75 tok/s | 1.77x |
+| Short math, MTP-4 (`temp=1.0`) | 36.86 tok/s | 69.80 tok/s | 1.89x |
+| Short math, plain (`--no-mtp`) | 25.04 tok/s | 31.12 tok/s | 1.24x |
+| Short code, MTP-3 (`temp=1.0`) | 28.80 tok/s | 48.64 tok/s | 1.69x |
+| Short code, MTP-3 (greedy) | 29.98 tok/s | 50.82 tok/s | 1.70x |
+| Short code, plain (`--no-mtp`) | 24.99 tok/s | 31.02 tok/s | 1.24x |
 | 2.5K uncached prefill | 126.2 tok/s | 549.2 tok/s | 4.35x |
 | 2.5K decode (MTP-3) | 33.60 tok/s | 46.42 tok/s | 1.38x |
 | 10.9K uncached prefill | 91.7 tok/s (114.3 s) | 546.8 tok/s (19.9 s) | 5.96x |
@@ -34,8 +37,8 @@ This document records throughput, accuracy, and numerical parity measurements fo
 
 | Check | Result |
 |---|---|
-| 16-step greedy KL divergence | `0.000759 nats` |
-| 16-step max logit difference | `2.189` |
+| 16-step greedy KL divergence | `0.000541 nats` |
+| 16-step max logit difference | `2.248` (`0.148` mean) |
 | 16-step top-1 agreement | `100.0%` (`16/16` exact greedy tokens) |
 | Draft vocab pruning (`248K` vs. `131K` vs. `65K`) | `100%` exact greedy token match |
 

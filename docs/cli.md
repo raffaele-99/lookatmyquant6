@@ -9,6 +9,9 @@
 - `lamq6 generate <model>`: Generate a single completion from `-p` or stdin.
 - `lamq6 chat <model>`: Run an interactive multi-turn terminal session.
 - `lamq6 serve <model>`: Start the HTTP server (see [HTTP Server](server.md)).
+- `lamq6 service <action>`: Manage the macOS LaunchAgent background server (see [macOS App and Service](macos-app.md)).
+- `lamq6 app`: Build, install, or launch the native macOS menu bar app (see [macOS App and Service](macos-app.md)).
+- `lamq6 benchmark <model>`: Measure prefill and decode throughput for a prompt.
 - `lamq6 info <model>`: Print checkpoint metadata without loading weights.
 
 ## Hardware-Aware Defaults
@@ -55,7 +58,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 - `--global-kv MODE` (default: `q8_0`): Set the KV cache format to `q8_0`, `bf16`, or `q4_0`.
 - `--prefill-chunk N` (default: auto): Set prompt tokens processed per chunk (`256` under 28 GiB RAM, `512` otherwise).
-- `--router-mode MODE`: Select routing mode (`stock`, `balanced`, or `fast`) for disk-streaming splits.
+- `--router-mode MODE`: Select `stock`, `balanced`, or `fast` routing for disk-streaming splits.
 - `--full-table`: Use the 40.96 GB BF16 n-gram table instead of the 6.88 GB compact table.
 - `--ple-table PATH_OR_REPO`: Override the n-gram table directory or Hugging Face repository.
 
@@ -92,7 +95,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_FAST_T4` (default: `1`): Skip `T=2..8` to `16` dense padding. Set `0` for the padded path.
 - `LAMQ_FORCE_MPP` (default: enabled): Set `0` to disable Metal 4 Neural Accelerator (MPP) MoE prefill.
 - `LAMQ_M4_TUNE` (default: enabled): Set `0` to disable M4+ Metal kernel tuning.
-- `LAMQ_FUSED_SDPA` (default: `1`): Set `0` to disable fused SDPA paths in `runtime_mlx/inkling/fast_kernels.py`.
+- `LAMQ_FUSED_SDPA` (default: `1`): Set `0` to disable fused SDPA paths in the legacy Inkling backend.
 
 ### Speculative Drafting
 
