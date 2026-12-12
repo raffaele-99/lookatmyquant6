@@ -651,7 +651,7 @@ def test_mtp_cache_only_updates_and_streaming_rewind(synthetic_qwen4_dirs):
             stream.truncate(11)
         out = [mtp.step(x[:, 27:29], h[:, 27:29], cache) for cache in (full, stream)]
         compare_at(14)
-        for a, b in zip(*out):
+        for a, b in zip(*out, strict=True):
             assert mx.array_equal(a, b).item()
         stream.restore_from_snapshot(full.snapshot_cpu())
         stream.truncate(11)

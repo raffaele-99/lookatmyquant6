@@ -1,4 +1,4 @@
-"""Shared format codecs, zero-RAM PLE n-gram reader, and flash-split expert LRU store for `qwen4-packed-1`.
+"""Shared format codecs, streamed PLE n-gram reader, and cold expert cache for `qwen4-packed-1`.
 
 Pure Python + NumPy (plus MLX loader for compact PLE metadata) for Apple Silicon MLX (`lamq6`).
 """
@@ -10,12 +10,13 @@ import mmap
 import os
 import sys
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 from ..vision_common import MROPE_SECTION

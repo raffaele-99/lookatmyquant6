@@ -35,7 +35,7 @@ def test_tiled_gdn_matches_single_row_recurrence(length):
             output_shapes=[(length, HV * DV), (HV, DV, DK)],
             output_dtypes=[mx.float32, mx.float32],
         ))
-    for reference, actual in zip(*outputs):
+    for reference, actual in zip(*outputs, strict=True):
         assert mx.array_equal(reference, actual).item()
 
 

@@ -77,7 +77,7 @@ def test_wide_prefill_keeps_router_and_hc_projection_rounding():
         return (*routes, *hc)
 
     parts = [project(x[i:i + rows]) for i in range(0, len(x), rows)]
-    for full, split in zip(project(x), zip(*parts)):
+    for full, split in zip(project(x), zip(*parts, strict=True), strict=True):
         assert mx.array_equal(full, mx.concatenate(split, axis=-2)).item()
 
 
