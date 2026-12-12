@@ -20,7 +20,6 @@ the row's end (compiler_artifact.pack_trellis). A prompt of more than one token 
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import math
 import os
@@ -30,9 +29,6 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-
-if importlib.util.find_spec("compiler_artifact") is None:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 L_STATE = 12
 RPS = 4            # rows a lane carries per pass over its columns
@@ -997,7 +993,7 @@ def _set(root, path, module):
 def load(path, kind=None, verify=True, fuse=None, kv_mode=None):
     """The packed file as an mlx_lm model whose coded matrices run through this module, and its tokenizer.
     fuse=False keeps mlx_lm's own steps between the products (the check that the fused steps equal them)."""
-    from compiler_artifact import read_artifact
+    from runtime_mlx.compiler_artifact import read_artifact
     from mlx_lm.utils import _get_classes, load_tokenizer
     path = Path(path)
     fuse = bool(FUSE_STEPS) if fuse is None else fuse

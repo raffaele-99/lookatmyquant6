@@ -149,12 +149,8 @@ def _weights(path):
     its table's value at the row's state times the row's scale, with the input rotation undone."""
     if not (path / "artifact.json").exists():
         return mx.load(str(path / "model.safetensors"))
-    import importlib.util
-    import sys
     import numpy as np
-    if importlib.util.find_spec("compiler_artifact") is None:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from compiler_artifact import decode_rotated, read_artifact
+    from runtime_mlx.compiler_artifact import decode_rotated, read_artifact
     try:
         from . import lamq
     except ImportError:  # run as a script beside lamq.py
