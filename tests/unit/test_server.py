@@ -1132,7 +1132,7 @@ def test_status_lifecycle_and_cache_clear() -> None:
             m = SimpleNamespace(packed_dir=Path("/tmp/model"), kv_mode="q8_0", embed=SimpleNamespace(_gpu_dense=None))
             prompt_cache = SimpleNamespace(
                 cache_dir=cache_dir,
-                max_disk_gb=20.0,
+                max_disk_bytes=20 * (1 << 30),
                 max_entries=0,
                 _entries=[],
                 _disk_index={"qwen4_1_aaaa": {"bytes": 1024}},
