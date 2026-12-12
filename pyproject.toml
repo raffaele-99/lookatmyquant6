@@ -46,6 +46,7 @@ turbo4-cuda = [
 ]
 
 [project.scripts]
+lamq6 = "runtime_mlx.cli:main"
 lamq = "runtime_mlx.cli:main"
 
 [tool.setuptools]

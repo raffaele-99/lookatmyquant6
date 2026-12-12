@@ -1050,6 +1050,8 @@ class Engine:
                 f"lamq serve supports packed Inkling-2-Mini (inkling2-packed) and Qwen4 (qwen4-packed-1 / qwen4-packed-1-split) models; {args.model} is {fmt}"
             )
         self.fmt = fmt
+        if getattr(args, "context", None) is None:
+            args.context = 262144 if fmt == "qwen4-packed-1" else 32768
         if fmt != "qwen4-packed-1" and getattr(args, "seed", None) is not None:
             raise ValueError("--seed on MLX requires a packed Qwen4 model")
         if fmt != "qwen4-packed-1" and getattr(args, "draft_block_size", None) is not None:
@@ -1058,7 +1060,7 @@ class Engine:
             raise ValueError("Inkling --prefill-chunk must be -1, zero, or positive")
         t = time.perf_counter()
         if fmt == "qwen4-packed-1":
-            from .qwen4 import Qwen4PromptCache
+            from .qwen4 import Qwen4PromptCache, default_qwen4_prefill_chunk
 
             self.rt = Runtime.load(
                 path,
@@ -1110,8 +1112,15 @@ class Engine:
             except Exception:
                 pass
             mode_note = f", router={self.m.active_router_mode}" if getattr(self.m, "is_split", False) else ""
+            kv_val = getattr(self.m, "kv_mode", None)
+            kv_note = f", kv={kv_val}" if kv_val else ""
+            embed_obj = getattr(self.m, "embed", None)
+            embed_note = (", embed=gpu" if getattr(embed_obj, "_gpu_dense", None) is not None else ", embed=stream") if embed_obj is not None else ""
+            chunk_eff = args.prefill_chunk if args.prefill_chunk and args.prefill_chunk > 0 else default_qwen4_prefill_chunk()
+            chunk_note = f", prefill_chunk={chunk_eff}"
             disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
-            log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{mode_note}{disk_note}, single-stream) in "
+            log(f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}"
+                f"{mode_note}{kv_note}{embed_note}{chunk_note}{disk_note}, single-stream) in "
                 f"{time.perf_counter() - t:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB")
             return
         self.rt = Runtime.load(
@@ -2135,7 +2144,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, network listening requires LAMQ_API_KEY)")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: the model's name)")
-    p.add_argument("--context", type=int, default=32768, help="prompt + completion token limit (default 32768)")
+    p.add_argument("--context", type=int, default=None, help="prompt + completion token limit (default 262144 for Qwen4 MLX, 32768 otherwise)")
     p.add_argument("--max-tokens", type=int, default=8192, help="completion tokens when a request sets none")
     p.add_argument("--reasoning-effort", default="medium", choices=EFFORTS, help="default chat template reasoning effort")
     p.add_argument("--no-thinking", action="store_true",
@@ -2148,11 +2157,11 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
     p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
     p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
-    p.add_argument("--prefill-chunk", type=int, default=-1, help="prompt tokens per chunk (Qwen4 defaults to 512, Inkling MLX uses -1 for automatic and 0 for one pass)")
+    p.add_argument("--prefill-chunk", type=int, default=-1, help="prompt tokens per chunk (Qwen4 MLX defaults to 256 on <=24GB Macs / 512 on >=32GB; Inkling MLX uses -1 for automatic and 0 for one pass)")
     p.add_argument(
         "--global-kv",
         default=None,
-        help="Qwen4 supports bf16, q8_0, q4_0 and, on CUDA, auto or host_q8. Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM). Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1, k2v1_disk (MLX), or nested",
+        help="Qwen4 MLX defaults to q8_0 (supports bf16, q8_0, q4_0; CUDA adds auto and host_q8). Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM). Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1, k2v1_disk (MLX), or nested",
     )
     p.add_argument("--max-batch", type=int, default=32,
                    help="max concurrent batched Inkling MLX requests (default 32; 1 = legacy single-stream)")
@@ -2177,7 +2186,7 @@ def serve(args: argparse.Namespace) -> int:
     max_batch = getattr(args, "max_batch", 32)
     prefill_step = getattr(args, "prefill_step", 512)
     dspark_max_batch = getattr(args, "dspark_max_batch", 4)
-    if not (0 <= args.prompt_cache <= 8 and args.context >= 2 and args.max_tokens > 0
+    if not (0 <= args.prompt_cache <= 8 and (args.context is None or args.context >= 2) and args.max_tokens > 0
             and 0 <= args.temp <= 2 and 0 <= args.top_p <= 1 and getattr(args, "top_k", 0) >= 0
             and (getattr(args, "seed", None) is None or -(1 << 63) <= args.seed < (1 << 64))
             and getattr(args, "prompt_cache_gb", 20.0) >= 0
@@ -2188,6 +2197,8 @@ def serve(args: argparse.Namespace) -> int:
             raise SystemExit("--no-thinking requires a CUDA device")
         engine_class = Engine
     elif args.device == "cuda" or (args.device.startswith("cuda:") and args.device[5:].isdecimal()):
+        if args.context is None:
+            args.context = 32768
         from runtime_cuda.server import Engine as CudaEngine
 
         engine_class = CudaEngine
@@ -2219,7 +2230,7 @@ def serve(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None, *, default_device: str = "mlx") -> int:
-    p = argparse.ArgumentParser(prog="lamq serve", description="OpenAI-compatible server for packed Inkling-2-Mini and Qwen4 models.")
+    p = argparse.ArgumentParser(prog="lamq6 serve", description="OpenAI-compatible server for packed Inkling-2-Mini and Qwen4 models.")
     add_serve_args(p)
     p.set_defaults(device=default_device)
     try:

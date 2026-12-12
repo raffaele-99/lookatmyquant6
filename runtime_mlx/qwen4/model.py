@@ -998,8 +998,34 @@ class FusedDenseStageMLX:
         return outs
 
 
+_QWEN4_HIGH_RAM_BYTES = 28 * 1024**3  # >=32 GB Macs default to GPU-resident embeds + 512-tok prefill chunks
+
+
+def default_qwen4_prefill_chunk() -> int:
+    """Hardware-aware Qwen4 MLX prefill chunk: 256 on <=24 GB Macs, 512 on >=32 GB Macs."""
+    try:
+        if mx.default_device() == mx.gpu and mx.device_info().get("memory_size", 0) < _QWEN4_HIGH_RAM_BYTES:
+            return 256
+    except Exception:
+        pass
+    return 512
+
+
+def _default_qwen4_gpu_embed(gpu_resident: bool | None = None) -> bool:
+    """Resolve whether Qwen4 BF16 embeddings stay GPU-resident (auto: >=28 GB unified memory)."""
+    if gpu_resident is not None:
+        return bool(gpu_resident)
+    env = os.environ.get("LAMQ_QWEN4_GPU_EMBED")
+    if env is not None:
+        return env.strip().lower() not in ("0", "false", "no", "off")
+    try:
+        return mx.default_device() == mx.gpu and mx.device_info().get("memory_size", 0) >= _QWEN4_HIGH_RAM_BYTES
+    except Exception:
+        return False
+
+
 class PackedQwen4EmbedMLX:
-    """Stream untouched 16-bit embeddings, or keep them GPU-resident on >=20 GB unified-memory Macs."""
+    """Input token embedding; defaults to GPU-resident BF16 on >=32 GB Macs and SSD-streamed on <=24 GB Macs."""
 
     def __init__(self, packed_dir: Path, luts_np: dict[str, np.ndarray], *, gpu_resident: bool | None = None):
         self.meta = json.loads((packed_dir / "embed_meta.json").read_text())
@@ -1008,13 +1034,7 @@ class PackedQwen4EmbedMLX:
         self._gpu_dense: mx.array | None = None
         self._stream = StreamingEmbedding.open_if_dense(path, self.meta)
         if self._stream is not None:
-            env = os.environ.get("LAMQ_QWEN4_GPU_EMBED", "1")
-            want_gpu = (
-                gpu_resident
-                if gpu_resident is not None
-                else (env != "0" and mx.default_device() == mx.gpu and mx.device_info().get("memory_size", 0) >= 20 * 1024**3)
-            )
-            if want_gpu:
+            if _default_qwen4_gpu_embed(gpu_resident):
                 st = mx.load(str(path))
                 self._gpu_dense = st["b0.dense"].astype(mx.bfloat16)
                 mx.eval(self._gpu_dense)
@@ -3119,7 +3139,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         return (logits, h_final) if return_hidden else logits
 
     def prefill(
-        self, prompt_ids, cache: Qwen4CacheMLX, *, chunk: int = 512,
+        self, prompt_ids, cache: Qwen4CacheMLX, *, chunk: int | None = None,
         drafter: Qwen4DrafterMLX | Qwen4NativeMTPMLX | None = None,
         d_kv: Qwen4DrafterCacheMLX | Qwen4NativeMTPCacheMLX | None = None,
         output_head: bool = True,
@@ -3143,7 +3163,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             images, rows = self._image_rows(ids, image_embeds, image_token_id)
         if position_ids_3d is not None:
             position_ids_3d = self._positions_3d(position_ids_3d, ids.shape[1])
-        step = chunk if chunk and chunk > 0 else 512
+        step = chunk if chunk and chunk > 0 else default_qwen4_prefill_chunk()
         wide = drafter is not None and drafter.needs_wide_hidden
         logits = h_cur = None
         for i in range(0, ids.shape[1], step):
@@ -4583,7 +4603,7 @@ def stream_qwen4(
     eos_ids: set[int] | None = None,
     drafter: Qwen4DrafterMLX | Qwen4NativeMTPMLX | None = None,
     draft_steps: int | None = None,
-    prefill_chunk: int = 512,
+    prefill_chunk: int | None = None,
     prompt_cache: Qwen4PromptCache | None = None,
     stats_out: dict[str, Any] | None = None,
     image_embeds: mx.array | None = None,

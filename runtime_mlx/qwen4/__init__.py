@@ -9,6 +9,7 @@ from .model import (
     Qwen4MLXModel,
     Qwen4PackedModelMLX,
     Qwen4PromptCache,
+    default_qwen4_prefill_chunk,
     load_qwen4,
     stream_qwen4,
 )
@@ -23,6 +24,7 @@ __all__ = [
     "Qwen4NativeMTPMLX",
     "Qwen4PackedModelMLX",
     "Qwen4PromptCache",
+    "default_qwen4_prefill_chunk",
     "load_qwen4",
     "load_qwen4_drafter_mlx",
     "stream_qwen4",

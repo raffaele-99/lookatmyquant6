@@ -222,7 +222,7 @@ def load(
 
         return load_qwen4(
             directory,
-            kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
+            kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "q8_0"),
             router_mode=router_mode,
             ple_ram_mb=float(ple_ram_mb or 0.0),
             ple_table=ple_table,
@@ -442,7 +442,7 @@ class Runtime:
 
             m, tok = load_qwen4(
                 model_path,
-                kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "bf16"),
+                kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "q8_0"),
                 router_mode=router_mode,
                 ple_ram_mb=float(ple_ram_mb or 0.0),
                 ple_table=ple_table,

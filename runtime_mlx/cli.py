@@ -59,13 +59,13 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument("--top-k", type=int, default=0, help="Qwen4 sampling vocabulary limit (0 uses all tokens)")
     parser.add_argument(
         "--prefill-chunk", type=int,
-        help="prompt tokens per chunk (Turbo4 CUDA defaults to 256, Qwen4 to 512, Inkling MLX uses -1 for automatic and 0 for one pass)",
+        help="prompt tokens per chunk (Qwen4 MLX defaults to 256 on <=24GB Macs / 512 on >=32GB; Turbo4 CUDA defaults to 256; Inkling MLX uses -1 for automatic and 0 for one pass)",
     )
     parser.add_argument(
         "--global-kv",
         default=None,
         help=(
-            "Qwen4 supports bf16, q8_0, q4_0 and, on CUDA, auto or host_q8. "
+            "Qwen4 MLX defaults to q8_0 (supports bf16, q8_0, q4_0; CUDA adds auto and host_q8). "
             "Inkling defaults to fp16 on MLX and auto on CUDA Triton (fp16 or k2v1 by available VRAM). "
             "Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, "
             "k2v1 (two-tier K2V1 + exact Q8: RAM-offloaded on CUDA, single-pass zero-copy on Mac), "
@@ -403,7 +403,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="lamq",
+        prog="lamq6",
         description="Run LookAtMyQuant quantized models on Apple silicon or NVIDIA CUDA.",
     )
     sub = ap.add_subparsers(dest="command", required=True)

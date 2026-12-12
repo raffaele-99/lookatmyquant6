@@ -1008,6 +1008,84 @@ def test_qwen4_disk_prompt_cache_delta_and_restart() -> None:
             assert list(range(38)) in remaining
 
 
+def test_qwen4_hardware_aware_defaults() -> None:
+    import argparse
+    import os
+    import tempfile
+    from unittest.mock import patch
+    import mlx.core as mx
+    from runtime_mlx.qwen4.model import _default_qwen4_gpu_embed, default_qwen4_prefill_chunk
+    from runtime_mlx.server import Engine, add_serve_args
+
+    # 24 GB Mac: SSD-streamed embeddings + 256-tok prefill chunk
+    with (
+        patch.dict(os.environ, {}, clear=False),
+        patch.object(mx, "default_device", return_value=mx.gpu),
+        patch.object(mx, "device_info", return_value={"memory_size": 24 * 1024**3}),
+    ):
+        os.environ.pop("LAMQ_QWEN4_GPU_EMBED", None)
+        assert _default_qwen4_gpu_embed() is False
+        assert default_qwen4_prefill_chunk() == 256
+        # Explicit env override still works on 24 GB Macs
+        os.environ["LAMQ_QWEN4_GPU_EMBED"] = "1"
+        assert _default_qwen4_gpu_embed() is True
+
+    # 32 GB Mac: GPU-resident embeddings + 512-tok prefill chunk
+    with (
+        patch.dict(os.environ, {}, clear=False),
+        patch.object(mx, "default_device", return_value=mx.gpu),
+        patch.object(mx, "device_info", return_value={"memory_size": 32 * 1024**3}),
+    ):
+        os.environ.pop("LAMQ_QWEN4_GPU_EMBED", None)
+        assert _default_qwen4_gpu_embed() is True
+        assert default_qwen4_prefill_chunk() == 512
+        # Explicit env override still works on 32 GB Macs
+        os.environ["LAMQ_QWEN4_GPU_EMBED"] = "0"
+        assert _default_qwen4_gpu_embed() is False
+
+    # Server --context defaults to 262144 for Qwen4 MLX when omitted (and respects explicit --context)
+    p = argparse.ArgumentParser()
+    add_serve_args(p)
+    assert p.parse_args(["model"]).context is None
+    assert p.parse_args(["model", "--context", "65536"]).context == 65536
+
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1"}))
+        (d / "config.json").write_text(json.dumps({"text_config": {"eos_token_id": 248044}}))
+        fake_model = SimpleNamespace(
+            config=SimpleNamespace(vocab_size=256, eos_token_id=248044),
+            is_split=False,
+            kv_mode="q8_0",
+            close=lambda: None,
+        )
+        fake_rt = SimpleNamespace(model=fake_model, tokenizer=SimpleNamespace(eos_token_id=248044), drafter=None)
+        sargs = p.parse_args([str(d)])
+        with patch("runtime_mlx.runtime.Runtime.load", return_value=fake_rt):
+            eng = Engine(sargs)
+            try:
+                assert eng.args.context == 262144
+            finally:
+                eng.close()
+
+    # Runtime.load defaults Qwen4 MLX kv_mode to q8_0 when LAMQ_GLOBAL_KV is unset
+    from runtime_mlx.runtime import Runtime
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1"}))
+        fake_m = SimpleNamespace(close=lambda: None, manifest={}, is_split=False)
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("runtime_mlx.qwen4.load_qwen4", return_value=(fake_m, SimpleNamespace())) as mock_lq,
+            patch("runtime_cuda.qwen4.codec.qwen4_drafter_source", return_value=None),
+            patch("runtime_cuda.qwen4.codec.load_qwen4_companion", return_value=(None, None)),
+        ):
+            os.environ.pop("LAMQ_GLOBAL_KV", None)
+            rt = Runtime.load(d)
+            assert rt.model is fake_m
+            assert mock_lq.call_args.kwargs["kv_mode"] == "q8_0"
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()
@@ -1025,6 +1103,7 @@ def main() -> None:
     test_qwen4_output_parser_and_effort()
     test_qwen4_serve_args_and_engine_wiring()
     test_qwen4_disk_prompt_cache_delta_and_restart()
+    test_qwen4_hardware_aware_defaults()
     print("ALL LAMQ SERVE TESTS PASSED!", flush=True)
 
 
