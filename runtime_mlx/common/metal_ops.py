@@ -672,8 +672,9 @@ def make_sparse_gather_sdpa_kernel(
     n_heads: int = 16,
     kv_heads: int = 2,
     head_dim: int = 256,
+    group_size: int | None = None,
 ):
-    """Fused sparse-gather online-softmax Metal SDPA (supports bf16, q8_0, q4_0 KV; GQA 8:1, D=256)."""
+    """Sparse Metal SDPA with explicit positions or compact group IDs and causal lengths."""
     if head_dim != 256 or n_heads != kv_heads * 8:
         raise ValueError(f"Unsupported sparse-gather SDPA shape: n_heads={n_heads}, kv_heads={kv_heads}, head_dim={head_dim}")
     if bits == 0:
@@ -728,6 +729,32 @@ def make_sparse_gather_sdpa_kernel(
         """
     else:
         raise ValueError(f"Unsupported sparse-gather SDPA bits={bits}")
+
+    if group_size is None:
+        index_base = "const ulong idx_base = (ulong)t * count;"
+        index_code = """
+            const bool ok = (j < j_end) && (valid[idx_base + j] != 0);
+            const int pos = ok ? indices[idx_base + j] : 0;
+        """
+    else:
+        if type(group_size) is not int or group_size < 1:
+            raise ValueError("Sparse attention group size must be positive")
+        # Each query has a fixed number of complete groups and one partial tail.
+        # A query early in the tile can see fewer complete groups than later rows.
+        in_names[-3:-1] = ["group_ids", "counts"]
+        index_base = f"""
+        constexpr uint gs = {group_size}u;
+        const uint keep = count / gs - 1u;
+        const uint seen = (uint)counts[t];
+        const uint tail = seen / gs * gs;
+        const ulong idx_base = (ulong)t * keep;
+        """
+        index_code = """
+            const bool grouped = j < keep * gs;
+            const uint base = grouped ? (uint)group_ids[idx_base + j / gs] * gs : tail;
+            const uint pos = base + j % gs;
+            const bool ok = j < j_end && pos < (grouped ? tail : seen);
+        """
 
     if split_k:
         range_code = """
@@ -792,13 +819,12 @@ def make_sparse_gather_sdpa_kernel(
         threadgroup bfloat16_t tg_v[8u * 256u];
         threadgroup uint tg_val[8];
 
-        const ulong idx_base = (ulong)t * count;
+        {index_base}
         for (uint j0 = j_start; j0 < j_end; j0 += 8u) {{
             const uint j = j0 + sg;
-            const bool ok = (j < j_end) && (valid[idx_base + j] != 0);
+            {index_code}
             if (lane == 0u) tg_val[sg] = ok ? 1u : 0u;
             if (ok) {{
-                const int pos = indices[idx_base + j];
                 {load_kv}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -823,7 +849,7 @@ def make_sparse_gather_sdpa_kernel(
         {out_code}
     """
     return mx.fast.metal_kernel(
-        name=f"lamq_sparse_sdpa_b{bits}_h{n_heads}x{kv_heads}_sk{int(split_k)}",
+        name=f"lamq_sparse_sdpa_b{bits}_h{n_heads}x{kv_heads}_sk{int(split_k)}_g{group_size or 0}",
         input_names=in_names,
         output_names=out_names,
         source=src,

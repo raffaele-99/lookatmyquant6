@@ -88,7 +88,7 @@ def _select_qsa_indices(
     iq: mx.array,
     groups_c: mx.array,
     keys_f32_t: mx.array | None,
-    offsets: mx.array,
+    offsets: mx.array | None,
     *,
     b: int,
     t: int,
@@ -101,7 +101,7 @@ def _select_qsa_indices(
     use_fused_score: bool,
     allow_argpartition: bool,
 ) -> tuple[mx.array, mx.array]:
-    """Select top-budget compressed group indices + tail indices and boolean validity mask."""
+    """Return group IDs and causal counts, or expand them to token IDs and a mask with offsets."""
     counts = mx.arange(start + t + 1, start + t + n + 1)[None, :, None]
     complete = counts // gs
     n_groups = (start + t + n) // gs
@@ -140,6 +140,8 @@ def _select_qsa_indices(
             selected = mx.argpartition(-scores, keep, axis=-1)[..., :keep].astype(mx.int32)
         else:
             selected = mx.argsort(-scores, axis=-1)[..., :keep].astype(mx.int32)
+    if offsets is None:
+        return selected, counts
     tokens = (selected[..., None] * gs + offsets).reshape(b, n, keep * gs)
     tails = mx.broadcast_to(complete * gs + offsets, (b, n, gs))
     indices = mx.minimum(mx.concatenate([tokens, tails], axis=-1), end - 1).astype(mx.int32)
@@ -180,7 +182,6 @@ def _qsa_sparse_sdpa_fast(
     iq: mx.array,
     groups_c: mx.array,
     keys_f32_t: mx.array | None,
-    offsets: mx.array,
     k_parts: list[mx.array] | tuple,
     v_parts: list[mx.array] | tuple,
     *,
@@ -201,20 +202,19 @@ def _qsa_sparse_sdpa_fast(
     outputs = []
     for t in range(0, length, score_tile):
         n = min(score_tile, length - t)
-        indices, valid = _select_qsa_indices(
-            iq, groups_c, keys_f32_t, offsets,
+        group_ids, counts = _select_qsa_indices(
+            iq, groups_c, keys_f32_t, None,
             b=1, t=t, n=n, length=length, start=start, end=end, gs=gs, budget=budget,
             use_fused_score=use_fused_score, allow_argpartition=True,
         )
-        indices = mx.contiguous(indices)
-        valid_u8 = mx.contiguous(valid.astype(mx.uint8))
-        count = int(indices.shape[-1])
+        count = (group_ids.shape[-1] + 1) * gs
+        plan = [mx.contiguous(group_ids), mx.contiguous(counts)]
         qt = mx.contiguous(q if (t == 0 and n == length) else q[:, :, t : t + n])
         if n <= 8:
             n_sp = 8
-            kern = _make_qsa_sdpa_kernel(bits, split_k=True)
+            kern = _make_qsa_sdpa_kernel(bits, split_k=True, group_size=gs)
             o_p, lse_p = kern(
-                inputs=[qt, *kv_in, indices, valid_u8, _u32(n, count, cap, n_sp)],
+                inputs=[qt, *kv_in, *plan, _u32(n, count, cap, n_sp)],
                 grid=(256, n * 2, n_sp),
                 threadgroup=(256, 1, 1),
                 output_shapes=[(n_sp, 16, n, 256), (n_sp, 16, n)],
@@ -222,9 +222,9 @@ def _qsa_sparse_sdpa_fast(
             )
             outputs.append(_qsa_split_merge_c(o_p, lse_p))
         else:
-            kern = _make_qsa_sdpa_kernel(bits, split_k=False)
+            kern = _make_qsa_sdpa_kernel(bits, split_k=False, group_size=gs)
             out = kern(
-                inputs=[qt, *kv_in, indices, valid_u8, _u32(n, count, cap)],
+                inputs=[qt, *kv_in, *plan, _u32(n, count, cap)],
                 grid=(256, n, 2),
                 threadgroup=(256, 1, 1),
                 output_shapes=[(1, 16, n, 256)],
@@ -328,14 +328,13 @@ def _qsa_attention(
         if (use_fused_score or end // gs <= budget // gs)
         else groups[:, : end // gs].astype(mx.float32).transpose(0, 2, 1)
     )
-    offsets = mx.arange(gs)
     if use_fast_qsa:
         return _qsa_sparse_sdpa_fast(
-            q, iq, groups_c, keys_f32_t, offsets, k_parts, v_parts,
+            q, iq, groups_c, keys_f32_t, k_parts, v_parts,
             start=start, end=end, gs=gs, budget=budget, bits=bits, use_fused_score=use_fused_score,
         )
     return _qsa_sparse_sdpa_fallback(
-        q, iq, groups_c, keys_f32_t, offsets, k_parts, v_parts,
+        q, iq, groups_c, keys_f32_t, mx.arange(gs), k_parts, v_parts,
         start=start, end=end, gs=gs, budget=budget, bits=bits, scale=scale, use_fused_score=use_fused_score,
     )
 

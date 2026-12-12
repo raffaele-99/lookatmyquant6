@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from runtime_mlx.common.dense_stage import _u32
-from runtime_mlx.common.metal_ops import qsa_score_kernel, qsa_score_pair_kernel
+from runtime_mlx.common.metal_ops import make_sparse_gather_sdpa_kernel, qsa_score_kernel, qsa_score_pair_kernel
 from runtime_mlx.qwen4.kernels import _select_qsa_indices
 
 
@@ -47,3 +47,39 @@ def test_paired_qsa_scores_match_individual_queries(groups, dtype):
             single, mask = _select_qsa_indices(query, keys, None, mx.arange(4), t=n - 1, n=1, **args)
             assert mx.array_equal(single, indices[:, -1:]).item()
             assert mx.array_equal(mask, valid[:, -1:]).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("bits", [0, 4, 8])
+@pytest.mark.parametrize("gs,n", [(4, 4), (4, 17), (3, 8), (16, 9)])
+def test_compact_qsa_gather_matches_expanded_indices(bits, gs, n):
+    """Include a partial last group, early queries and split boundaries inside groups."""
+    rng = np.random.default_rng(104)
+
+    def tensor(*shape):
+        return mx.array(rng.standard_normal(shape, dtype=np.float32), mx.bfloat16)
+
+    end = 9 * gs + 1
+    query = tensor(1, 16, n, 256)
+    iq, keys = tensor(1, n, 4, 128), tensor(1, end // gs, 128)
+    kv = []
+    for _ in range(2):
+        data = tensor(1, 2, end, 256)
+        kv.extend(mx.quantize(data, group_size=32, bits=bits) if bits else [data])
+    args = dict(b=1, t=0, n=n, length=n, start=end - n, end=end, gs=gs, budget=8 * gs,
+                use_fused_score=True, allow_argpartition=True)
+    ids, mask = _select_qsa_indices(iq, keys, None, mx.arange(gs), **args)
+    groups, counts = _select_qsa_indices(iq, keys, None, None, **args)
+    assert ids.shape[-1] == (groups.shape[-1] + 1) * gs
+    split = n <= 8
+    meta = _u32(n, ids.shape[-1], end, 8)
+    launch = dict(
+        grid=(256, n * 2, 8) if split else (256, n, 2),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(8, 16, n, 256), (8, 16, n)] if split else [query.shape],
+        output_dtypes=[mx.float32, mx.float32] if split else [mx.bfloat16],
+    )
+    expanded = make_sparse_gather_sdpa_kernel(bits, split)(inputs=[query, *kv, ids, mask.astype(mx.uint8), meta], **launch)
+    compact = make_sparse_gather_sdpa_kernel(bits, split, group_size=gs)(inputs=[query, *kv, groups, counts, meta], **launch)
+    for before, after in zip(expanded, compact, strict=True):
+        assert mx.array_equal(before, after).item()
