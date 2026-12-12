@@ -1,0 +1,276 @@
+import Darwin
+import Foundation
+import LookAtMyQuantCore
+
+extension ServerManager {
+    public func startServer() async {
+        guard !isActionInFlight else { return }
+        isActionInFlight = true
+        defer { isActionInFlight = false }
+
+        saveConfig()
+        refreshVolumes()
+
+        switch storageGuard {
+        case .ok:
+            break
+        case .driveUnplugged(let volumeName, _):
+            updateUIState(.driveUnplugged(volumeName: volumeName, detail: storageGuard.userMessage ?? "Drive unplugged."))
+            return
+        case .internalDiskBlocked(let reason):
+            updateUIState(.error(message: reason))
+            return
+        }
+
+        let execResult = discoveredExecutable ?? ExecutableLocator.locate(configuredPath: config.lamq6Bin)
+        discoveredExecutable = execResult
+        guard let lamq6Path = execResult?.path else {
+            updateUIState(.error(message: "Could not locate `lamq6`. Set its path in Settings -> General."))
+            return
+        }
+
+        intentionalStop = false
+        launchGraceDeadline = Date().addingTimeInterval(15.0)
+        updateUIState(.starting)
+
+        await refreshLaunchAgentState()
+
+        if config.keepRunningInBackground || isLaunchAgentLoaded {
+            let installRes = await Self.runCommand(executablePath: lamq6Path, arguments: ["service", "install"])
+            if installRes.exitCode != 0 {
+                let errText = Self.compactError(installRes)
+                updateUIState(.error(message: "LaunchAgent install failed: \(errText)"))
+                return
+            }
+            let startRes = await Self.runCommand(executablePath: lamq6Path, arguments: ["service", "start", "--wait", "0"])
+            if startRes.exitCode != 0 {
+                let errText = Self.compactError(startRes)
+                updateUIState(.error(message: "LaunchAgent start failed: \(errText)"))
+                return
+            }
+            await refreshLaunchAgentState()
+            await pollStatusOnce()
+            return
+        }
+
+        // Foreground app-managed process path
+        await stopManagedProcessOnly()
+        let supportsServiceRun = await checkSupportsServiceRun(lamq6Path: lamq6Path)
+        let arguments = supportsServiceRun ? ["service", "run"] : config.buildServeArguments()
+
+        do {
+            try launchManagedProcess(executablePath: lamq6Path, arguments: arguments)
+            await pollStatusOnce()
+        } catch {
+            updateUIState(.error(message: "Failed to launch server: \(error.localizedDescription)"))
+        }
+    }
+
+    public func stopServer() async {
+        guard !isActionInFlight else { return }
+        isActionInFlight = true
+        defer { isActionInFlight = false }
+
+        intentionalStop = true
+        launchGraceDeadline = nil
+        await refreshLaunchAgentState()
+
+        let hadOwnedServer = isLaunchAgentLoaded || managedProcess != nil
+        if isLaunchAgentLoaded, let lamq6Path = discoveredExecutable?.path ?? ExecutableLocator.locate(configuredPath: config.lamq6Bin)?.path {
+            _ = await Self.runCommand(executablePath: lamq6Path, arguments: ["service", "stop"])
+            await refreshLaunchAgentState()
+        }
+
+        await stopManagedProcessOnly()
+
+        // Only signal a cached PID when stopping an externally launched server (not one we already stopped via launchctl or Process).
+        if !hadOwnedServer, let pid = serverStatus?.pid, pid > 1 {
+            _ = Darwin.kill(pid_t(pid), SIGTERM)
+            try? await Task.sleep(for: .milliseconds(400))
+        }
+
+        serverStatus = nil
+        updateUIState(.stopped)
+        evaluateStorageGuard()
+        refreshOfflineCacheAndDownloads()
+    }
+
+    public func restartServer() async {
+        guard !isActionInFlight else { return }
+        saveConfig()
+        await refreshLaunchAgentState()
+
+        if config.keepRunningInBackground && isLaunchAgentLoaded,
+           let lamq6Path = discoveredExecutable?.path ?? ExecutableLocator.locate(configuredPath: config.lamq6Bin)?.path
+        {
+            isActionInFlight = true
+            defer { isActionInFlight = false }
+            evaluateStorageGuard()
+            guard storageGuard.isOK else {
+                if case .driveUnplugged(let volumeName, _) = storageGuard {
+                    updateUIState(.driveUnplugged(volumeName: volumeName, detail: storageGuard.userMessage ?? "Drive unplugged."))
+                } else if let msg = storageGuard.userMessage {
+                    updateUIState(.error(message: msg))
+                }
+                return
+            }
+            launchGraceDeadline = Date().addingTimeInterval(15.0)
+            updateUIState(.starting)
+            _ = await Self.runCommand(executablePath: lamq6Path, arguments: ["service", "install"])
+            let res = await Self.runCommand(executablePath: lamq6Path, arguments: ["service", "restart", "--wait", "0"])
+            if res.exitCode != 0 {
+                updateUIState(.error(message: "Restart failed: \(Self.compactError(res))"))
+            }
+            await refreshLaunchAgentState()
+            await pollStatusOnce()
+            return
+        }
+
+        await stopServer()
+        await startServer()
+    }
+
+    /// Refreshes the installed LaunchAgent plist (e.g. after toggling `startOnLogin`) without interrupting a running server.
+    public func syncLaunchAgentConfig() async {
+        await refreshLaunchAgentState()
+        let plistExists = FileManager.default.fileExists(atPath: AppPaths.launchAgentPlistURL().path)
+        guard config.keepRunningInBackground || isLaunchAgentLoaded || plistExists else {
+            return
+        }
+        guard let lamq6Path = discoveredExecutable?.path ?? ExecutableLocator.locate(configuredPath: config.lamq6Bin)?.path else {
+            return
+        }
+        _ = await Self.runCommand(executablePath: lamq6Path, arguments: ["service", "install"])
+    }
+
+    public func setKeepRunningInBackground(_ enabled: Bool) async {
+        let wasRunning = uiState.isRunningOrTransitioning
+        config.keepRunningInBackground = enabled
+        saveConfig()
+
+        guard let lamq6Path = discoveredExecutable?.path ?? ExecutableLocator.locate(configuredPath: config.lamq6Bin)?.path else {
+            return
+        }
+
+        if enabled {
+            if isManagingOwnProcess {
+                await stopServer()
+            }
+            let installRes = await Self.runCommand(executablePath: lamq6Path, arguments: ["service", "install"])
+            if installRes.exitCode != 0 {
+                showNotice("Background service install failed: \(Self.compactError(installRes))")
+            } else if wasRunning {
+                _ = await Self.runCommand(executablePath: lamq6Path, arguments: ["service", "start", "--wait", "0"])
+                showNotice("Server handed off to macOS LaunchAgent.")
+            }
+            await refreshLaunchAgentState()
+        } else {
+            await refreshLaunchAgentState()
+            if isLaunchAgentLoaded || FileManager.default.fileExists(atPath: AppPaths.launchAgentPlistURL().path) {
+                _ = await Self.runCommand(executablePath: lamq6Path, arguments: ["service", "uninstall"])
+                await refreshLaunchAgentState()
+            }
+            if wasRunning {
+                await startServer()
+            }
+        }
+    }
+
+    public func switchModel(to modelRef: String, routerMode: String? = nil, fullTable: Bool? = nil) async {
+        let changed = config.model != modelRef
+            || (routerMode != nil && config.routerMode != routerMode)
+            || (fullTable != nil && config.fullTable != fullTable)
+        config.model = modelRef
+        if let tier = ModelCatalog.tier(matching: modelRef) {
+            config.routerMode = routerMode ?? tier.recommendedRouterMode(for: hardware)
+        } else if let routerMode {
+            config.routerMode = routerMode
+        }
+        if let fullTable {
+            config.fullTable = fullTable
+        }
+        saveConfig()
+
+        if changed && uiState.isRunningOrTransitioning {
+            await restartServer()
+        }
+    }
+
+    /// Clears the disk prompt cache via `POST /v1/cache/clear` when running, or safe local file deletion when stopped.
+    public func clearPromptCache() async {
+        if serverStatus != nil {
+            var request = URLRequest(url: config.cacheClearURL)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 10.0
+
+            do {
+                let (data, response) = try await urlSession.data(for: request)
+                let httpCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if httpCode == 409 {
+                    showNotice("Server is busy — wait for the active response to finish before clearing cache.")
+                    return
+                }
+                if (200..<300).contains(httpCode) {
+                    let result = try JSONDecoder().decode(CacheClearResponse.self, from: data)
+                    showNotice("Cleared \(Formatting.bytes(result.clearedBytes)) (\(result.removedFiles) files).")
+                    await pollStatusOnce()
+                    return
+                }
+                showNotice("Cache clear returned HTTP \(httpCode).")
+            } catch {
+                showNotice("Could not clear cache: \(error.localizedDescription)")
+            }
+            return
+        }
+
+        // Offline cleanup path when server is stopped
+        guard let cacheDir = config.promptCacheDir, !cacheDir.isEmpty else {
+            showNotice("Disk prompt cache is disabled.")
+            return
+        }
+        let targetDir = cacheDir
+        let clearResult: Result<CacheClearResponse, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let res = try VolumeInspector.clearPromptCacheDirectory(at: targetDir)
+                return .success(res)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch clearResult {
+        case .success(let res):
+            showNotice("Cleared \(Formatting.bytes(res.clearedBytes)) (\(res.removedFiles) files).")
+            refreshOfflineCacheAndDownloads()
+        case .failure(let error):
+            showNotice("Could not clear cache: \(error.localizedDescription)")
+        }
+    }
+
+    /// Called synchronously during `applicationWillTerminate`.
+    public func shutdownForTermination() {
+        pollingTask?.cancel()
+        pollingTask = nil
+        noticeTask?.cancel()
+        noticeTask = nil
+
+        guard !config.keepRunningInBackground, let proc = managedProcess else {
+            return
+        }
+        intentionalStop = true
+        if proc.isRunning {
+            proc.terminate()
+            let deadline = Date().addingTimeInterval(2.5)
+            while proc.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if proc.isRunning {
+                Darwin.kill(proc.processIdentifier, SIGKILL)
+            }
+        }
+        try? managedLogHandle?.close()
+        managedLogHandle = nil
+        managedProcess = nil
+        isManagingOwnProcess = false
+    }
+}

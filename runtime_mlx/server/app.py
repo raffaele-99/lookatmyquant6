@@ -1,0 +1,616 @@
+"""Server lifecycle, telemetry state, early-bind HTTP server, and CLI entrypoint for `lamq6 serve`."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from runtime_cuda.cli import add_drafter_args, add_qwen4_args, add_vision_args, validate_draft_args
+from runtime_cuda.qwen4.codec import PLETableResolutionError
+
+from .engine import Engine
+from .handlers import MAX_CONNECTIONS, make_handler
+from .protocols import EFFORTS, _is_loopback, server_log
+
+
+def _mlx_telemetry() -> tuple[str | None, dict[str, int]]:
+    """Read Apple Silicon MLX memory and device info safely (returns zeros off-MLX)."""
+    try:
+        import mlx.core as mx
+
+        info = mx.device_info() or {}
+        dev_name = info.get("device_name")
+        mem = {
+            "active_bytes": int(mx.get_active_memory()),
+            "peak_bytes": int(mx.get_peak_memory()),
+            "cache_bytes": int(mx.get_cache_memory()),
+            "system_total_bytes": int(info.get("memory_size", 0) or 0),
+            "recommended_working_set_bytes": int(info.get("max_recommended_working_set_size", 0) or 0),
+        }
+        return (str(dev_name) if dev_name else None), mem
+    except Exception:
+        return None, {
+            "active_bytes": 0,
+            "peak_bytes": 0,
+            "cache_bytes": 0,
+            "system_total_bytes": 0,
+            "recommended_working_set_bytes": 0,
+        }
+
+
+def _prompt_cache_telemetry(engine: Any) -> dict[str, Any]:
+    """Summarize disk and memory prompt-cache state for `/v1/status`."""
+    pc = getattr(engine, "prompt_cache", None) if engine is not None else None
+    if pc is None:
+        return {"enabled": False, "dir": None, "budget_gb": 0.0, "used_bytes": 0, "snapshot_count": 0, "memory_entries": 0}
+    cache_dir = getattr(pc, "cache_dir", None)
+    entries = getattr(pc, "_entries", None)
+    mem_entries = len(entries) if isinstance(entries, list) else 0
+    budget_gb = float(getattr(pc, "max_disk_gb", 0.0) or 0.0)
+    used_bytes, snap_count = 0, 0
+    if cache_dir is not None:
+        disk_index = getattr(pc, "_disk_index", None)
+        if isinstance(disk_index, dict):
+            snap_count = len(disk_index)
+            used_bytes = sum(int(m.get("bytes", 0) or 0) for m in disk_index.values() if isinstance(m, dict))
+        else:
+            p = Path(cache_dir)
+            if p.is_dir():
+                for fp in p.iterdir():
+                    if fp.is_file() and fp.suffix == ".safetensors":
+                        try:
+                            used_bytes += fp.stat().st_size
+                            snap_count += 1
+                        except OSError:
+                            pass
+    return {
+        "enabled": cache_dir is not None or mem_entries > 0 or int(getattr(pc, "max_entries", 0) or 0) > 0,
+        "dir": str(cache_dir) if cache_dir is not None else None,
+        "budget_gb": budget_gb,
+        "used_bytes": int(used_bytes),
+        "snapshot_count": int(snap_count),
+        "memory_entries": int(mem_entries),
+    }
+
+
+def clear_engine_prompt_cache(engine: Any) -> dict[str, int]:
+    """Delete disk prompt-cache files and clear in-memory snapshots on an idle engine."""
+    pc = getattr(engine, "prompt_cache", None) if engine is not None else None
+    if pc is None:
+        return {"cleared_bytes": 0, "removed_files": 0}
+    cleared_bytes = 0
+    removed_files = 0
+    entries = getattr(pc, "_entries", None)
+    if isinstance(entries, list):
+        entries.clear()
+    cache_dir = getattr(pc, "cache_dir", None)
+    if cache_dir is not None:
+        p = Path(cache_dir)
+        if p.is_dir():
+            for fp in list(p.iterdir()):
+                name = fp.name
+                is_cache = name.endswith((".safetensors", ".meta.json")) or (name.startswith(".") and ".tmp" in name)
+                if not is_cache or not fp.is_file():
+                    continue
+                try:
+                    sz = fp.stat().st_size
+                    fp.unlink()
+                    cleared_bytes += sz
+                    removed_files += 1
+                except OSError:
+                    pass
+    disk_index = getattr(pc, "_disk_index", None)
+    if isinstance(disk_index, dict):
+        disk_index.clear()
+    return {"cleared_bytes": int(cleared_bytes), "removed_files": int(removed_files)}
+
+
+class ServerState:
+    """Thread-safe lifecycle, download progress, and telemetry state for `lamq6 serve`."""
+
+    def __init__(
+        self,
+        *,
+        model: str = "",
+        model_id: str = "",
+        host: str = "127.0.0.1",
+        port: int = 0,
+        ui_enabled: bool = False,
+        phase: str = "ready",
+        engine: Any = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.started_at = time.monotonic()
+        self.model = model
+        self.model_id = model_id
+        self.host = host
+        self.port = port
+        self.ui_enabled = ui_enabled
+        self.phase = phase
+        self.error: str | None = None
+        self.engine = engine
+        self.active_requests = 0
+        self.requests_served = 0
+        self.last_generation_tps: float | None = None
+        self.download_active = False
+        self.download_completed_bytes = 0
+        self.download_total_bytes = 0
+        self.download_current_file: str | None = None
+
+    @property
+    def status_label(self) -> str:
+        with self._lock:
+            if self.phase == "ready":
+                return "ready"
+            return "error" if self.phase == "error" else "loading"
+
+    @property
+    def is_ready(self) -> bool:
+        with self._lock:
+            return self.phase == "ready" and self.engine is not None
+
+    def set_phase(self, phase: str, *, error: str | None = None) -> None:
+        with self._lock:
+            self.phase = phase
+            self.error = error
+            if phase != "downloading":
+                self.download_active = False
+
+    def set_download(
+        self,
+        *,
+        active: bool,
+        completed_bytes: int | None = None,
+        total_bytes: int | None = None,
+        current_file: str | None = None,
+    ) -> None:
+        with self._lock:
+            self.download_active = active
+            if completed_bytes is not None:
+                self.download_completed_bytes = max(0, int(completed_bytes))
+            if total_bytes is not None:
+                self.download_total_bytes = max(0, int(total_bytes))
+            if current_file is not None:
+                self.download_current_file = current_file
+
+    def add_download_bytes(self, delta: int, *, current_file: str | None = None) -> None:
+        with self._lock:
+            self.download_active = True
+            self.download_completed_bytes = max(0, self.download_completed_bytes + int(delta))
+            if current_file:
+                self.download_current_file = current_file
+
+    def attach_engine(self, engine: Any) -> None:
+        with self._lock:
+            self.engine = engine
+
+    def begin_request(self) -> None:
+        with self._lock:
+            self.active_requests += 1
+
+    def end_request(self, *, served: bool = True, tps: float | None = None) -> None:
+        with self._lock:
+            self.active_requests = max(0, self.active_requests - 1)
+            if served:
+                self.requests_served += 1
+            if tps is not None and tps > 0:
+                self.last_generation_tps = round(float(tps), 2)
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return a JSON-serializable `/v1/status` payload."""
+        with self._lock:
+            phase, error, engine = self.phase, self.error, self.engine
+            active_reqs, served, last_tps = self.active_requests, self.requests_served, self.last_generation_tps
+            dl = {
+                "active": self.download_active,
+                "completed_bytes": self.download_completed_bytes,
+                "total_bytes": self.download_total_bytes,
+                "current_file": self.download_current_file,
+            }
+            model_spec, model_id, host, port, ui_enabled = self.model, self.model_id, self.host, self.port, self.ui_enabled
+            uptime = max(0.0, time.monotonic() - self.started_at)
+
+        if last_tps is None and engine is not None:
+            eng_tps = getattr(engine, "last_generation_tps", None)
+            if isinstance(eng_tps, (int, float)) and eng_tps > 0:
+                last_tps = round(float(eng_tps), 2)
+
+        dev_name, mem = _mlx_telemetry()
+        args = getattr(engine, "args", None) if engine is not None else None
+        model_obj = getattr(engine, "m", None) if engine is not None else None
+        packed_dir = getattr(model_obj, "packed_dir", None) if model_obj is not None else None
+        embed_obj = getattr(model_obj, "embed", None) if model_obj is not None else None
+        embed_mode = None
+        if embed_obj is not None:
+            embed_mode = "gpu" if getattr(embed_obj, "_gpu_dense", None) is not None else "stream"
+
+        kv_mode = getattr(model_obj, "kv_mode", None)
+        if kv_mode is None and model_obj is not None:
+            kv_mode = getattr(getattr(model_obj, "cfg", None), "global_kv_mode", None)
+
+        prefill_chunk = getattr(engine, "effective_prefill_chunk", None)
+        if prefill_chunk is None and args is not None:
+            raw_chunk = getattr(args, "prefill_chunk", None)
+            if isinstance(raw_chunk, int) and raw_chunk > 0:
+                prefill_chunk = raw_chunk
+
+        return {
+            "status": "ready" if phase == "ready" else ("error" if phase == "error" else "loading"),
+            "phase": phase,
+            "error": error,
+            "pid": os.getpid(),
+            "uptime_seconds": round(uptime, 1),
+            "model": model_spec,
+            "model_id": model_id,
+            "model_path": str(packed_dir) if packed_dir is not None else None,
+            "format": getattr(engine, "fmt", None) if engine is not None else None,
+            "device_name": dev_name,
+            "host": host,
+            "port": port,
+            "ui_enabled": ui_enabled,
+            "context_length": getattr(args, "context", None) if args is not None else None,
+            "kv_mode": kv_mode,
+            "embed_mode": embed_mode,
+            "prefill_chunk": prefill_chunk,
+            "mtp_enabled": getattr(engine, "drafter", None) is not None if engine is not None else False,
+            "busy": active_reqs > 0,
+            "active_requests": active_reqs,
+            "requests_served": served,
+            "last_generation_tps": last_tps,
+            "memory": mem,
+            "prompt_cache": _prompt_cache_telemetry(engine),
+            "download": dl,
+        }
+
+
+def _make_hf_progress_tqdm(state: ServerState, model_spec: str, total_bytes: int):
+    """Build a `huggingface_hub.utils.tqdm` subclass reporting download bytes to `ServerState`."""
+    from huggingface_hub.utils import tqdm as hf_tqdm
+
+    class _ServerProgressTqdm(hf_tqdm):
+        def __init__(self, *args, **kwargs):
+            kwargs["disable"] = True
+            bar_name = str(kwargs.get("name") or "")
+            desc = str(kwargs.get("desc") or "")
+            unit = str(kwargs.get("unit") or "")
+            is_byte_bar = unit in ("B", "iB") or bool(kwargs.get("unit_scale"))
+            # Ignore the secondary `.transfer` bar so bytes are never double-counted.
+            self._track_bytes = is_byte_bar and not bar_name.endswith(".transfer") and desc != "Downloading bytes"
+            self._desc = desc
+            super().__init__(*args, **kwargs)
+            if self._track_bytes:
+                if total_bytes == 0 and isinstance(self.total, (int, float)) and self.total > 0:
+                    state.set_download(active=True, total_bytes=int(self.total), current_file=desc or model_spec)
+                elif desc:
+                    state.set_download(active=True, current_file=desc)
+
+        def update(self, n=1):
+            res = super().update(n)
+            if self._track_bytes and n and n > 0:
+                if total_bytes == 0 and isinstance(self.total, (int, float)) and self.total > state.download_total_bytes:
+                    state.set_download(active=True, total_bytes=int(self.total))
+                cur = getattr(self, "desc", None) or self._desc or None
+                state.add_download_bytes(int(n), current_file=str(cur) if cur else None)
+            return res
+
+        def refresh(self, *args, **kwargs):
+            if self._track_bytes and total_bytes == 0 and isinstance(self.total, (int, float)) and self.total > state.download_total_bytes:
+                state.set_download(active=True, total_bytes=int(self.total))
+            return super().refresh(*args, **kwargs)
+
+        def set_description(self, desc=None, refresh=True):
+            if desc:
+                self._desc = str(desc)
+                if self._track_bytes:
+                    state.set_download(active=True, current_file=self._desc)
+            return super().set_description(desc, refresh=refresh)
+
+        def set_description_str(self, desc=None, refresh=True):
+            if desc:
+                self._desc = str(desc)
+                if self._track_bytes:
+                    state.set_download(active=True, current_file=self._desc)
+            return super().set_description_str(desc, refresh=refresh)
+
+    return _ServerProgressTqdm
+
+
+def resolve_model_with_progress(model_spec: str, state: ServerState) -> str:
+    """Resolve a local path or download a Hugging Face repo while updating `ServerState` progress."""
+    p = Path(model_spec).expanduser()
+    if p.exists():
+        return str(p)
+    if not (model_spec.count("/") == 1 and not model_spec.startswith((".", "/", "~"))):
+        raise FileNotFoundError(f"model path does not exist: {model_spec}")
+
+    from huggingface_hub import HfApi, snapshot_download
+
+    try:
+        cached = snapshot_download(repo_id=model_spec, local_files_only=True)
+        return str(cached)
+    except Exception:
+        pass
+
+    state.set_phase("downloading")
+    total_bytes = 0
+    try:
+        info = HfApi().model_info(model_spec, files_metadata=True)
+        for sib in getattr(info, "siblings", None) or ():
+            sz = getattr(sib, "size", None)
+            if isinstance(sz, int) and sz > 0:
+                total_bytes += sz
+    except Exception:
+        total_bytes = 0
+    state.set_download(active=True, completed_bytes=0, total_bytes=total_bytes, current_file=model_spec)
+    server_log(f"downloading {model_spec}" + (f" ({total_bytes / 1e9:.2f} GB)" if total_bytes else ""))
+
+    progress_cls = _make_hf_progress_tqdm(state, model_spec, total_bytes)
+    try:
+        local_dir = snapshot_download(repo_id=model_spec, tqdm_class=progress_cls)
+    finally:
+        state.set_download(active=False)
+    return str(local_dir)
+
+
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """Bound the number of HTTP worker threads, including connections still sending headers."""
+
+    allow_reuse_address = True
+
+    def __init__(self, address, handler, *, max_connections: int = MAX_CONNECTIONS):
+        self._connections = threading.BoundedSemaphore(max(MAX_CONNECTIONS, int(max_connections)))
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
+
+
+def add_serve_args(p: argparse.ArgumentParser) -> None:
+    """Register CLI flags for `lamq6 serve`."""
+    p.add_argument("model", help="packed Inkling-2-Mini or Qwen4 directory or Hugging Face repo ID")
+    p.add_argument("--device", default="mlx", help="mlx (Apple Silicon), cuda, or cuda:N")
+    add_drafter_args(p)
+    p.add_argument(
+        "--codec",
+        choices=("full", "latin"),
+        default="full",
+        help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
+    )
+    add_qwen4_args(p)
+    add_vision_args(p)
+    p.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, network listening requires LAMQ_API_KEY)")
+    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: the model's name)")
+    p.add_argument("--context", type=int, default=None, help="prompt + completion token limit (default 262144 for Qwen4 MLX, 32768 otherwise)")
+    p.add_argument("--max-tokens", type=int, default=8192, help="completion tokens when a request sets none")
+    p.add_argument("--reasoning-effort", default="medium", choices=EFFORTS, help="default chat template reasoning effort")
+    p.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="CUDA only: force the none template setting and block the thinking-channel token",
+    )
+    p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
+    p.add_argument("--top-p", type=float, default=1.0, help="top-p when a request sets none")
+    p.add_argument("--top-k", type=int, default=0, help="top-k when a request sets none (0 uses all tokens)")
+    p.add_argument("--seed", type=int, help="sampling seed for Qwen4 or CUDA when a request sets none")
+    p.add_argument("--prompt-cache", type=int, default=0, help="local single-user prompt-prefix snapshots kept (default 0)")
+    p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
+    p.add_argument("--prompt-cache-gb", type=float, default=20.0, help="disk budget in GiB for --prompt-cache-dir (default 20)")
+    p.add_argument("--no-repeat-guard", action="store_true", help="disable the stateless agent tool-loop repetition guard")
+    p.add_argument(
+        "--prefill-chunk",
+        type=int,
+        default=-1,
+        help="prompt tokens per chunk (Qwen4 MLX defaults to 256 on <=24GB Macs / 512 on >=32GB; Inkling MLX uses -1 for automatic and 0 for one pass)",
+    )
+    p.add_argument(
+        "--global-kv",
+        default=None,
+        help="Qwen4 MLX defaults to q8_0 (supports bf16, q8_0, q4_0; CUDA adds auto and host_q8). Inkling Triton defaults to auto (fp16 or k2v1 by available VRAM). Inkling supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1, k2v1_disk (MLX), or nested",
+    )
+    p.add_argument("--max-batch", type=int, default=32, help="max concurrent batched Inkling MLX requests (default 32; 1 = single-stream)")
+    p.add_argument("--prefill-step", type=int, default=512, help="tokens per interleaved prefill quantum in batched mode (default 512)")
+    p.add_argument("--dspark-max-batch", type=int, default=4, help="load-adaptive DSpark cutoff in batched mode (default 4)")
+    p.add_argument("--no-prefix-cache", action="store_true", help="disable automatic zero-copy shared-prefix KV reuse in batched mode")
+    p.add_argument("--no-verify", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--no-warmup", action="store_true")
+    p.add_argument("--ui", action="store_true", help="serve a browser chat page at / and accept that page's same-origin requests")
+
+
+def _install_shutdown_signals(srv: BoundedHTTPServer, stop_event: threading.Event) -> list[tuple[int, Any]]:
+    """Install SIGTERM and SIGINT handlers on the main thread for clean `launchd` shutdown."""
+    if threading.current_thread() is not threading.main_thread():
+        return []
+
+    def _request_shutdown(signum, _frame):
+        if stop_event.is_set():
+            return
+        stop_event.set()
+        sig_name = signal.Signals(signum).name if signum in signal.Signals._value2member_map_ else str(signum)
+        server_log(f"received {sig_name}; shutting down")
+        threading.Thread(target=srv.shutdown, name="lamq6-shutdown", daemon=True).start()
+
+    previous: list[tuple[int, Any]] = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            old = signal.getsignal(sig)
+            signal.signal(sig, _request_shutdown)
+            previous.append((sig, old))
+        except (OSError, ValueError):
+            pass
+    return previous
+
+
+def _restore_signals(previous: list[tuple[int, Any]]) -> None:
+    for sig, old in previous:
+        try:
+            signal.signal(sig, old)
+        except (OSError, ValueError):
+            pass
+
+
+def _resolve_engine_class(args: argparse.Namespace) -> type:
+    if args.device == "mlx":
+        if getattr(args, "no_thinking", False):
+            raise SystemExit("--no-thinking requires a CUDA device")
+        # Resolve via the `runtime_mlx.server` facade so tests patching `runtime_mlx.server.Engine` work.
+        pkg = sys.modules.get("runtime_mlx.server")
+        return getattr(pkg, "Engine", Engine)
+    if args.device == "cuda" or (args.device.startswith("cuda:") and args.device[5:].isdecimal()):
+        if args.context is None:
+            args.context = 32768
+        from runtime_cuda.server import Engine as CudaEngine
+
+        return CudaEngine
+    raise SystemExit("--device must be mlx, cuda, or cuda:N")
+
+
+def serve(args: argparse.Namespace) -> int:
+    """Validate arguments, bind the HTTP server early, load the model, and serve until shutdown."""
+    validate_draft_args(args)
+    api_key = os.environ.get("LAMQ_API_KEY")
+    loopback = _is_loopback(args.host)
+    if not loopback and not api_key:
+        raise SystemExit("network listening requires LAMQ_API_KEY")
+    max_batch = getattr(args, "max_batch", 32)
+    prefill_step = getattr(args, "prefill_step", 512)
+    dspark_max_batch = getattr(args, "dspark_max_batch", 4)
+    if not (
+        0 <= args.prompt_cache <= 8
+        and (args.context is None or args.context >= 2)
+        and args.max_tokens > 0
+        and 0 <= args.temp <= 2
+        and 0 <= args.top_p <= 1
+        and getattr(args, "top_k", 0) >= 0
+        and (getattr(args, "seed", None) is None or -(1 << 63) <= args.seed < (1 << 64))
+        and getattr(args, "prompt_cache_gb", 20.0) >= 0
+        and 1 <= max_batch <= 128
+        and prefill_step >= 64
+        and dspark_max_batch >= 0
+    ):
+        raise SystemExit("invalid server limits or sampling defaults")
+
+    engine_class = _resolve_engine_class(args)
+    if not loopback or api_key:
+        args.prompt_cache = 0
+        args.prompt_cache_dir = None
+
+    original_model = str(args.model)
+    model_id = args.model_id or original_model.rstrip("/").split("/")[-1]
+    state = ServerState(
+        model=original_model,
+        model_id=model_id,
+        host=args.host,
+        port=args.port,
+        ui_enabled=bool(args.ui),
+        phase="starting",
+    )
+    handler = make_handler(None, model_id, api_key=api_key, loopback=loopback, ui=args.ui, state=state)
+    max_conns = max(MAX_CONNECTIONS, int(max_batch) * 2 + 16)
+    stop_event = threading.Event()
+    load_error: list[BaseException] = []
+    engine_lock = threading.Lock()
+    loaded_engine: list[Any] = []
+
+    def _close_loaded_engines() -> None:
+        with engine_lock:
+            to_close = list(loaded_engine)
+            loaded_engine.clear()
+        for eng in to_close:
+            try:
+                eng.close()
+            except Exception:
+                pass
+
+    with BoundedHTTPServer((args.host, args.port), handler, max_connections=max_conns) as srv:
+        state.port = int(srv.server_port)
+        prev_signals = _install_shutdown_signals(srv, stop_event)
+        address = f"[{args.host}]" if ":" in args.host else args.host
+
+        def _bootstrap() -> None:
+            try:
+                if args.device == "mlx":
+                    args.model = resolve_model_with_progress(original_model, state)
+                if stop_event.is_set():
+                    return
+                state.set_phase("loading")
+                eng = engine_class(args)
+                with engine_lock:
+                    if stop_event.is_set():
+                        try:
+                            eng.close()
+                        except Exception:
+                            pass
+                        return
+                    loaded_engine.append(eng)
+                state.attach_engine(eng)
+                if not args.no_warmup:
+                    state.set_phase("warming_up")
+                    eng.warmup()
+                if stop_event.is_set():
+                    return
+                state.set_phase("ready")
+                batch_note = f", max_batch {args.max_batch}" if getattr(eng, "scheduler", None) is not None else ""
+                server_log(
+                    f"serving {model_id!r} on http://{address}:{srv.server_port}/v1 (context {args.context}, "
+                    f"reasoning_effort {args.reasoning_effort}, temp {args.temp}{batch_note})"
+                )
+                if args.ui and loopback:
+                    server_log(f"chat page on http://{address}:{srv.server_port}/")
+                elif args.ui:
+                    server_log("browser chat enabled at / on your HTTPS proxy")
+            except BaseException as exc:
+                state.set_phase("error", error=str(exc))
+                load_error.append(exc)
+                server_log(f"startup failed: {exc}")
+                srv.shutdown()
+
+        loader = threading.Thread(target=_bootstrap, name="lamq6-loader", daemon=True)
+        loader.start()
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            stop_event.set()
+        finally:
+            stop_event.set()
+            _restore_signals(prev_signals)
+            loader.join(timeout=5.0)
+            _close_loaded_engines()
+
+    if load_error:
+        raise load_error[0]
+    return 0
+
+
+def main(argv: list[str] | None = None, *, default_device: str = "mlx") -> int:
+    """CLI entry point for `lamq6 serve`."""
+    p = argparse.ArgumentParser(prog="lamq6 serve", description="OpenAI- and Anthropic-compatible HTTP server for LookAtMyQuant-6.")
+    add_serve_args(p)
+    p.set_defaults(device=default_device)
+    try:
+        return serve(p.parse_args(argv))
+    except (ValueError, PLETableResolutionError) as exc:
+        p.error(str(exc))

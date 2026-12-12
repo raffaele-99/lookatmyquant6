@@ -1,0 +1,263 @@
+import Foundation
+
+/// Shared configuration schema stored at `~/Library/Application Support/LookAtMyQuant-6/config.json`.
+/// Field names and defaults match Python `runtime_mlx/service.py` exactly.
+public struct AppConfig: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 1
+    public static let defaultModel = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB"
+
+    public var schemaVersion: Int
+    public var onboardingCompleted: Bool
+    public var model: String
+    public var modelId: String?
+    public var host: String
+    public var port: Int
+    public var ui: Bool
+    public var context: Int
+    public var globalKv: String
+    public var reasoningEffort: String
+    public var routerMode: String?
+    public var fullTable: Bool
+    public var temp: Double?
+    public var topP: Double?
+    public var topK: Int?
+    public var hfHome: String?
+    /// Disk prompt cache directory. MUST default to `nil` (OFF) so internal SSD is never written without opt-in.
+    public var promptCacheDir: String?
+    public var promptCacheGb: Double
+    public var requireExternalVolume: Bool
+    public var startOnLogin: Bool
+    public var autoStartServer: Bool
+    public var keepRunningInBackground: Bool
+    public var lamq6Bin: String?
+
+    public init(
+        schemaVersion: Int = AppConfig.currentSchemaVersion,
+        onboardingCompleted: Bool = false,
+        model: String = AppConfig.defaultModel,
+        modelId: String? = nil,
+        host: String = "127.0.0.1",
+        port: Int = 8080,
+        ui: Bool = true,
+        context: Int = 262_144,
+        globalKv: String = "q8_0",
+        reasoningEffort: String = "medium",
+        routerMode: String? = nil,
+        fullTable: Bool = false,
+        temp: Double? = nil,
+        topP: Double? = nil,
+        topK: Int? = nil,
+        hfHome: String? = nil,
+        promptCacheDir: String? = nil,
+        promptCacheGb: Double = 20.0,
+        requireExternalVolume: Bool = false,
+        startOnLogin: Bool = false,
+        autoStartServer: Bool = true,
+        keepRunningInBackground: Bool = false,
+        lamq6Bin: String? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.onboardingCompleted = onboardingCompleted
+        self.model = model
+        self.modelId = modelId
+        self.host = host
+        self.port = port
+        self.ui = ui
+        self.context = context
+        self.globalKv = globalKv
+        self.reasoningEffort = reasoningEffort
+        self.routerMode = routerMode
+        self.fullTable = fullTable
+        self.temp = temp
+        self.topP = topP
+        self.topK = topK
+        self.hfHome = hfHome
+        self.promptCacheDir = promptCacheDir
+        self.promptCacheGb = promptCacheGb
+        self.requireExternalVolume = requireExternalVolume
+        self.startOnLogin = startOnLogin
+        self.autoStartServer = autoStartServer
+        self.keepRunningInBackground = keepRunningInBackground
+        self.lamq6Bin = lamq6Bin
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case onboardingCompleted = "onboarding_completed"
+        case model
+        case modelId = "model_id"
+        case host
+        case port
+        case ui
+        case context
+        case globalKv = "global_kv"
+        case reasoningEffort = "reasoning_effort"
+        case routerMode = "router_mode"
+        case fullTable = "full_table"
+        case temp
+        case topP = "top_p"
+        case topK = "top_k"
+        case hfHome = "hf_home"
+        case promptCacheDir = "prompt_cache_dir"
+        case promptCacheGb = "prompt_cache_gb"
+        case requireExternalVolume = "require_external_volume"
+        case startOnLogin = "start_on_login"
+        case autoStartServer = "auto_start_server"
+        case keepRunningInBackground = "keep_running_in_background"
+        case lamq6Bin = "lamq6_bin"
+    }
+
+    /// Defensive decoding: any missing or null field falls back to its sensible default.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = AppConfig()
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? defaults.schemaVersion
+        self.onboardingCompleted = try c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? defaults.onboardingCompleted
+        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
+        self.modelId = try c.decodeIfPresent(String.self, forKey: .modelId)
+        self.host = try c.decodeIfPresent(String.self, forKey: .host) ?? defaults.host
+        self.port = try c.decodeIfPresent(Int.self, forKey: .port) ?? defaults.port
+        self.ui = try c.decodeIfPresent(Bool.self, forKey: .ui) ?? defaults.ui
+        self.context = try c.decodeIfPresent(Int.self, forKey: .context) ?? defaults.context
+        self.globalKv = try c.decodeIfPresent(String.self, forKey: .globalKv) ?? defaults.globalKv
+        self.reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? defaults.reasoningEffort
+        self.routerMode = try c.decodeIfPresent(String.self, forKey: .routerMode)
+        self.fullTable = try c.decodeIfPresent(Bool.self, forKey: .fullTable) ?? defaults.fullTable
+        self.temp = try c.decodeIfPresent(Double.self, forKey: .temp)
+        self.topP = try c.decodeIfPresent(Double.self, forKey: .topP)
+        self.topK = try c.decodeIfPresent(Int.self, forKey: .topK)
+        self.hfHome = Self.normalizedOptionalPath(try c.decodeIfPresent(String.self, forKey: .hfHome))
+        self.promptCacheDir = Self.normalizedOptionalPath(try c.decodeIfPresent(String.self, forKey: .promptCacheDir))
+        self.promptCacheGb = try c.decodeIfPresent(Double.self, forKey: .promptCacheGb) ?? defaults.promptCacheGb
+        self.requireExternalVolume = try c.decodeIfPresent(Bool.self, forKey: .requireExternalVolume) ?? defaults.requireExternalVolume
+        self.startOnLogin = try c.decodeIfPresent(Bool.self, forKey: .startOnLogin) ?? defaults.startOnLogin
+        self.autoStartServer = try c.decodeIfPresent(Bool.self, forKey: .autoStartServer) ?? defaults.autoStartServer
+        self.keepRunningInBackground = try c.decodeIfPresent(Bool.self, forKey: .keepRunningInBackground) ?? defaults.keepRunningInBackground
+        self.lamq6Bin = Self.normalizedOptionalPath(try c.decodeIfPresent(String.self, forKey: .lamq6Bin))
+    }
+
+    /// Encodes all keys explicitly (including `null` optionals) to match Python `service.py` JSON layout.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encode(onboardingCompleted, forKey: .onboardingCompleted)
+        try c.encode(model, forKey: .model)
+        try c.encode(modelId, forKey: .modelId)
+        try c.encode(host, forKey: .host)
+        try c.encode(port, forKey: .port)
+        try c.encode(ui, forKey: .ui)
+        try c.encode(context, forKey: .context)
+        try c.encode(globalKv, forKey: .globalKv)
+        try c.encode(reasoningEffort, forKey: .reasoningEffort)
+        try c.encode(routerMode, forKey: .routerMode)
+        try c.encode(fullTable, forKey: .fullTable)
+        try c.encode(temp, forKey: .temp)
+        try c.encode(topP, forKey: .topP)
+        try c.encode(topK, forKey: .topK)
+        try c.encode(Self.normalizedOptionalPath(hfHome), forKey: .hfHome)
+        try c.encode(Self.normalizedOptionalPath(promptCacheDir), forKey: .promptCacheDir)
+        try c.encode(promptCacheGb, forKey: .promptCacheGb)
+        try c.encode(requireExternalVolume, forKey: .requireExternalVolume)
+        try c.encode(startOnLogin, forKey: .startOnLogin)
+        try c.encode(autoStartServer, forKey: .autoStartServer)
+        try c.encode(keepRunningInBackground, forKey: .keepRunningInBackground)
+        try c.encode(Self.normalizedOptionalPath(lamq6Bin), forKey: .lamq6Bin)
+    }
+
+    private static func normalizedOptionalPath(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Normalizes a server bind host into a client-connectable host authority (`0.0.0.0` -> `127.0.0.1`, `::` -> `[::1]`, IPv6 bracketed).
+    public static func normalizedClientHost(for host: String) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "0.0.0.0" {
+            return "127.0.0.1"
+        }
+        if trimmed == "::" {
+            return "[::1]"
+        }
+        if trimmed.contains(":") && !trimmed.hasPrefix("[") {
+            return "[\(trimmed)]"
+        }
+        return trimmed
+    }
+
+    /// Base URL for loopback connections (normalizes `0.0.0.0` / `::` and brackets IPv6 literals).
+    public var localBaseURL: URL {
+        let formattedHost = Self.normalizedClientHost(for: host)
+        return URL(string: "http://\(formattedHost):\(port)") ?? URL(string: "http://127.0.0.1:8080")!
+    }
+
+    public var apiBaseURLString: String {
+        "\(localBaseURL.absoluteString)/v1"
+    }
+
+    public var chatURL: URL {
+        localBaseURL.appendingPathComponent("")
+    }
+
+    public var statusURL: URL {
+        localBaseURL.appendingPathComponent("v1/status")
+    }
+
+    public var cacheClearURL: URL {
+        localBaseURL.appendingPathComponent("v1/cache/clear")
+    }
+
+    /// Effective display model ID served over `/v1/models` when `modelId` is not overridden.
+    public var effectiveServedModelId: String {
+        if let modelId, !modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return modelId
+        }
+        let cleaned = model.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if let last = cleaned.split(separator: "/").last {
+            return String(last)
+        }
+        return cleaned.isEmpty ? "Qwen4-35B-A3B-LookAtMyQuant-14.0GB" : cleaned
+    }
+
+    /// Builds direct `lamq6 serve ...` CLI arguments as a resilient fallback when `lamq6 service run` is unavailable.
+    public func buildServeArguments() -> [String] {
+        var args = [
+            "serve",
+            model,
+            "--host", host,
+            "--port", String(port),
+            "--context", String(context),
+            "--global-kv", globalKv,
+            "--reasoning-effort", reasoningEffort,
+        ]
+        if let modelId, !modelId.isEmpty {
+            args.append(contentsOf: ["--model-id", modelId])
+        }
+        if ui {
+            args.append("--ui")
+        }
+        if let routerMode, !routerMode.isEmpty {
+            args.append(contentsOf: ["--router-mode", routerMode])
+        }
+        if fullTable {
+            args.append("--full-table")
+        }
+        if let temp {
+            args.append(contentsOf: ["--temp", String(temp)])
+        }
+        if let topP {
+            args.append(contentsOf: ["--top-p", String(topP)])
+        }
+        if let topK {
+            args.append(contentsOf: ["--top-k", String(topK)])
+        }
+        if let promptCacheDir, !promptCacheDir.isEmpty {
+            args.append(contentsOf: [
+                "--prompt-cache", "0",
+                "--prompt-cache-dir", promptCacheDir,
+                "--prompt-cache-gb", String(format: "%.1f", promptCacheGb),
+            ])
+        }
+        return args
+    }
+}

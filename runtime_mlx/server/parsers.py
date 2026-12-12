@@ -1,0 +1,448 @@
+"""Streaming token-level output parsers for `lamq6 serve` (Inkling and Qwen4)."""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from typing import Any
+
+SPECIAL = {
+    "user": "<|message_user|>",
+    "model": "<|message_model|>",
+    "system": "<|message_system|>",
+    "tool": "<|message_tool|>",
+    "text": "<|content_text|>",
+    "thinking": "<|content_thinking|>",
+    "eos": "<|content_model_end_sampling|>",
+    "end": "<|end_message|>",
+    "tool_json": "<|content_invoke_tool_json|>",
+    "tool_text": "<|content_invoke_tool_text|>",
+}
+
+_QWEN4_FUNC_RE = re.compile(r"<function=([^>\n]+)>\s*(.*?)\s*</function>", re.DOTALL)
+_QWEN4_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
+_THINK_END_TAGS = ("</think>",)
+_TEXT_OPEN_TAGS = ("<think>", "<tool_call>")
+
+
+def _reject_json_constant(value: str):
+    """Reject NaN/Infinity constants during JSON decoding."""
+    raise ValueError(f"{value} is not a JSON number")
+
+
+def _decode_tokens(tokenizer: Any, toks: list[int]) -> str:
+    """Decode token IDs without stripping special tokens or mangling whitespace."""
+    try:
+        return tokenizer.decode(toks, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    except TypeError:
+        return tokenizer.decode(toks, skip_special_tokens=False)
+
+
+def _make_tool_call_event(
+    name: Any,
+    args: Any,
+    tool_names: set[str] | frozenset[str],
+) -> tuple[str, dict[str, Any]] | None:
+    """Validate and serialize a parsed tool call into a server event tuple."""
+    if not isinstance(name, str) or name not in tool_names or not isinstance(args, dict):
+        return None
+    try:
+        arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
+        arguments.encode("utf-8")  # Reject unpaired surrogates before writing SSE.
+    except (ValueError, RecursionError):
+        return None
+    return (
+        "tool",
+        {
+            "id": "call_" + uuid.uuid4().hex[:24],
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        },
+    )
+
+
+def _trailing_partial_tag_len(buf: str, tags: tuple[str, ...]) -> int:
+    """Return length of the longest suffix of `buf` that starts any tag in `tags`."""
+    hold = 0
+    for tag in tags:
+        limit = min(len(tag) - 1, len(buf))
+        for k in range(limit, hold, -1):
+            if tag.startswith(buf[-k:]):
+                hold = k
+                break
+    return hold
+
+
+class OutputParser:
+    """Token-level parser for Inkling's output grammar.
+
+        <|message_model|><|content_thinking|>...<|end_message|>                -> reasoning
+        <|message_model|><|content_text|>...<|end_message|>                    -> content
+        <|message_model|>NAME<|content_invoke_tool_json|>{json}<|end_message|> -> one tool call
+        <|content_model_end_sampling|>                                         -> end of turn
+    """
+
+    def __init__(self, tokenizer, ids: dict[str, int], tool_names=()):
+        self.tok = tokenizer
+        self.tool_names = frozenset(tool_names)
+        self.I = ids
+        self.other_roles = {ids["user"], ids["system"], ids["tool"]}
+        self.state = "between"
+        self.header: list[int] = []
+        self.pending: list[int] = []
+        self.tool_tokens: list[int] = []
+        self.tool_name = ""
+        self.new_segment = False
+        self.seen = {"reasoning": False, "content": False}
+        self.done = False
+        self.finish = "stop"
+
+    def _dec(self, toks: list[int]) -> str:
+        return _decode_tokens(self.tok, toks)
+
+    def _enter(self, state: str) -> None:
+        self.state, self.new_segment = state, True
+
+    def _emit(self, s: str, out: list) -> None:
+        kind = "reasoning" if self.state == "thinking" else "content"
+        if self.new_segment and self.seen[kind]:
+            s = "\n\n" + s  # Consecutive thinking (or text) messages.
+        self.new_segment = False
+        self.seen[kind] = True
+        out.append((kind, s))
+
+    def _push(self, t: int, out: list) -> None:
+        self.pending.append(t)
+        s = self._dec(self.pending)
+        if s and not s.endswith("\ufffd"):  # Hold back incomplete UTF-8 sequences.
+            self.pending = []
+            self._emit(s, out)
+
+    def _flush(self, out: list) -> None:
+        if not self.pending:
+            return
+        s = self._dec(self.pending).replace("\ufffd", "")
+        self.pending = []
+        if s:
+            self._emit(s, out)
+
+    def _finish_tool(self, out: list) -> None:
+        try:
+            obj = json.loads(self._dec(self.tool_tokens), parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(obj, dict):
+            return
+        name: Any = self.tool_name
+        if not name or ("name" in obj and ("args" in obj or "arguments" in obj)):
+            name = obj.get("name")
+            if self.tool_name and name != self.tool_name:
+                return
+            args = obj.get("args", obj.get("arguments"))
+        else:
+            args = obj.get("arguments", obj)
+        event = _make_tool_call_event(name, args, self.tool_names)
+        if event is None:
+            return
+        out.append(event)
+        self.done, self.finish = True, "tool_calls"
+
+    def _feed_between(self, t: int, out: list) -> None:
+        I = self.I
+        if t == I["model"]:
+            self.state, self.header = "header", []
+        elif t in (I["thinking"], I["text"]):
+            self._enter("thinking" if t == I["thinking"] else "text")
+        elif t != I["end"]:
+            self._enter("text")
+            self._push(t, out)
+
+    def _feed_header(self, t: int, out: list) -> None:
+        I = self.I
+        if t in (I["thinking"], I["text"]):
+            self._enter("thinking" if t == I["thinking"] else "text")
+        elif t in (I["tool_json"], I["tool_text"]):
+            self.state = "tool" if t == I["tool_json"] and self.tool_names else "discard_tool"
+            self.tool_tokens = []
+            self.tool_name = self._dec(self.header).strip()
+        elif t == I["end"]:
+            self.state = "between"
+        else:
+            self.header.append(t)
+            if len(self.header) > 64:  # Not a tool header after all.
+                self._enter("text")
+                for h in self.header:
+                    self._push(h, out)
+
+    def _feed_body(self, t: int, out: list) -> None:
+        I = self.I
+        if t == I["end"]:
+            self._flush(out)
+            self.state = "between"
+        elif t == I["model"]:
+            self._flush(out)
+            self.state, self.header = "header", []
+        elif t in (I["thinking"], I["text"]):
+            self._flush(out)
+            self._enter("thinking" if t == I["thinking"] else "text")
+        else:
+            self._push(t, out)
+
+    def _feed_tool(self, t: int, out: list) -> None:
+        I = self.I
+        if t == I["end"]:
+            if self.state == "tool":
+                self._finish_tool(out)
+            self.state = "between"
+        elif t == I["model"]:
+            self.state, self.header = "header", []
+        elif t in (I["text"], I["thinking"]):
+            self._enter("thinking" if t == I["thinking"] else "text")
+        elif self.state == "tool":
+            self.tool_tokens.append(t)
+
+    def feed(self, t: int) -> list:
+        """Consume one generated token ID and return parsed events."""
+        out: list = []
+        if self.done:
+            return out
+        if t == self.I["eos"] or t in self.other_roles:
+            if self.state in ("thinking", "text"):
+                self._flush(out)
+            self.done = True
+            return out
+        if self.state == "between":
+            self._feed_between(t, out)
+        elif self.state == "header":
+            self._feed_header(t, out)
+        elif self.state in ("thinking", "text"):
+            self._feed_body(t, out)
+        elif self.state in ("tool", "discard_tool"):
+            self._feed_tool(t, out)
+        return out
+
+    def close(self) -> list:
+        """Flush any buffered text at stream completion."""
+        out: list = []
+        if self.state in ("thinking", "text"):
+            self._flush(out)
+        return out
+
+
+class Qwen4OutputParser:
+    """Streaming parser for Qwen4 `<think>...</think>` reasoning and `<tool_call>` blocks."""
+
+    def __init__(
+        self,
+        tokenizer,
+        eos_ids: set[int],
+        tool_names: set[str],
+        *,
+        starts_in_think: bool = True,
+    ):
+        self.tok = tokenizer
+        self.eos_ids = set(eos_ids)
+        self.tool_names = set(tool_names)
+        self.state = "thinking" if starts_in_think else "text"
+        self.pending: list[int] = []
+        self.buf = ""
+        self.tool_buf = ""
+        self.done = False
+        self.finish = "stop"
+        self.think_start_id = self._special_id("<think>")
+        self.think_end_id = self._special_id("</think>")
+        self.tool_start_id = self._special_id("<tool_call>")
+        self.tool_end_id = self._special_id("</tool_call>")
+
+    def _special_id(self, tok_str: str) -> int | None:
+        fn = getattr(self.tok, "convert_tokens_to_ids", None)
+        if fn is None:
+            return None
+        tid = fn(tok_str)
+        if not isinstance(tid, int) or tid < 0:
+            return None
+        unk = getattr(self.tok, "unk_token_id", None)
+        return None if (unk is not None and tid == unk) else tid
+
+    def _dec(self, toks: list[int]) -> str:
+        return _decode_tokens(self.tok, toks)
+
+    def _append_decoded(self, text: str) -> None:
+        if self.state == "tool":
+            self.tool_buf += text
+        else:
+            self.buf += text
+
+    def _flush_pending_to_buf(self) -> None:
+        if not self.pending:
+            return
+        s = self._dec(self.pending).replace("\ufffd", "")
+        self.pending = []
+        if s:
+            self._append_decoded(s)
+
+    def _parse_tool_body(self, body: str, out: list) -> None:
+        if not self.tool_names:
+            return
+        body_s = body.strip()
+        if not body_s:
+            return
+        match = _QWEN4_FUNC_RE.search(body_s)
+        if match is not None:
+            name, args = self._parse_xml_tool(match)
+        else:
+            parsed = self._parse_json_tool(body_s)
+            if parsed is None:
+                return
+            name, args = parsed
+        event = _make_tool_call_event(name, args, self.tool_names)
+        if event is None:
+            return
+        out.append(event)
+        self.finish = "tool_calls"
+
+    @staticmethod
+    def _parse_xml_tool(match: re.Match[str]) -> tuple[str, dict[str, Any]]:
+        name = match.group(1).strip()
+        args: dict[str, Any] = {}
+        for pm in _QWEN4_PARAM_RE.finditer(match.group(2)):
+            key = pm.group(1).strip()
+            raw_val = pm.group(2)
+            try:
+                val = json.loads(raw_val, parse_constant=_reject_json_constant)
+            except (ValueError, RecursionError):
+                val = raw_val
+            args[key] = val
+        return name, args
+
+    @staticmethod
+    def _parse_json_tool(body_s: str) -> tuple[Any, Any] | None:
+        try:
+            obj = json.loads(body_s, parse_constant=_reject_json_constant)
+            if not isinstance(obj, dict):
+                return None
+            name = obj.get("name")
+            args = obj.get("arguments", obj.get("args", {}))
+            if isinstance(args, str):
+                args = json.loads(args, parse_constant=_reject_json_constant)
+            return name, args
+        except (ValueError, RecursionError):
+            return None
+
+    def _drain_thinking(self, out: list, *, final: bool) -> bool:
+        idx = self.buf.find("</think>")
+        if idx != -1:
+            if idx > 0:
+                out.append(("reasoning", self.buf[:idx]))
+            self.buf = self.buf[idx + 8 :]
+            self.state = "text"
+            return True
+        hold = 0 if final else _trailing_partial_tag_len(self.buf, _THINK_END_TAGS)
+        emit_s = self.buf[: len(self.buf) - hold]
+        if emit_s:
+            out.append(("reasoning", emit_s))
+        self.buf = self.buf[len(self.buf) - hold :]
+        return False
+
+    def _drain_text(self, out: list, *, final: bool) -> bool:
+        t_idx = self.buf.find("<think>")
+        tc_idx = self.buf.find("<tool_call>")
+        candidates = [(i, tag) for i, tag in ((t_idx, "<think>"), (tc_idx, "<tool_call>")) if i != -1]
+        if candidates:
+            idx, tag = min(candidates, key=lambda x: x[0])
+            if idx > 0:
+                out.append(("content", self.buf[:idx]))
+            self.buf = self.buf[idx + len(tag) :]
+            if tag == "<think>":
+                self.state = "thinking"
+            else:
+                self.state = "tool"
+                self.tool_buf = ""
+            return True
+        hold = 0 if final else _trailing_partial_tag_len(self.buf, _TEXT_OPEN_TAGS)
+        emit_s = self.buf[: len(self.buf) - hold]
+        if emit_s:
+            out.append(("content", emit_s))
+        self.buf = self.buf[len(self.buf) - hold :]
+        return False
+
+    def _drain_tool(self, out: list, *, final: bool) -> bool:
+        if self.buf:
+            self.tool_buf += self.buf
+            self.buf = ""
+        end_idx = self.tool_buf.find("</tool_call>")
+        if end_idx != -1:
+            self._parse_tool_body(self.tool_buf[:end_idx], out)
+            self.buf = self.tool_buf[end_idx + 12 :]
+            self.tool_buf = ""
+            self.state = "text"
+            return True
+        if final:
+            self._parse_tool_body(self.tool_buf, out)
+            self.tool_buf = ""
+            self.state = "text"
+        return False
+
+    def _drain(self, out: list, *, final: bool = False) -> None:
+        while self.buf or (self.state == "tool" and final):
+            if self.state == "thinking":
+                if not self._drain_thinking(out, final=final):
+                    return
+            elif self.state == "text":
+                if not self._drain_text(out, final=final):
+                    return
+            elif self.state == "tool":
+                if not self._drain_tool(out, final=final):
+                    return
+
+    def _handle_special_token(self, t: int, out: list) -> bool:
+        if t in self.eos_ids:
+            self._flush_pending_to_buf()
+            self._drain(out, final=True)
+            self.done = True
+            return True
+        if self.think_end_id is not None and t == self.think_end_id:
+            self._flush_pending_to_buf()
+            self._drain(out, final=True)
+            self.state = "text"
+            return True
+        if self.think_start_id is not None and t == self.think_start_id:
+            self._flush_pending_to_buf()
+            self._drain(out, final=True)
+            self.state = "thinking"
+            return True
+        if self.tool_start_id is not None and t == self.tool_start_id:
+            self._flush_pending_to_buf()
+            self._drain(out, final=True)
+            self.state = "tool"
+            self.tool_buf = ""
+            return True
+        if self.tool_end_id is not None and t == self.tool_end_id:
+            self._flush_pending_to_buf()
+            if self.state == "tool":
+                self._parse_tool_body(self.tool_buf, out)
+                self.tool_buf = ""
+                self.state = "text"
+            return True
+        return False
+
+    def feed(self, t: int) -> list:
+        """Consume one generated token ID and return parsed events."""
+        out: list = []
+        if self.done or self._handle_special_token(t, out):
+            return out
+        self.pending.append(t)
+        s = self._dec(self.pending)
+        if s and not s.endswith("\ufffd"):
+            self.pending = []
+            self._append_decoded(s)
+            self._drain(out, final=False)
+        return out
+
+    def close(self) -> list:
+        """Flush any buffered text at stream completion."""
+        out: list = []
+        self._flush_pending_to_buf()
+        self._drain(out, final=True)
+        return out

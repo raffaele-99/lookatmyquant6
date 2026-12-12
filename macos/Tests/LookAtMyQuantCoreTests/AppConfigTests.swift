@@ -1,0 +1,140 @@
+import Foundation
+import LookAtMyQuantCore
+import XCTest
+
+final class AppConfigTests: XCTestCase {
+    func testDefaultsNeverEnableInternalPromptCache() {
+        let config = AppConfig()
+        XCTAssertEqual(config.schemaVersion, 1)
+        XCTAssertFalse(config.onboardingCompleted)
+        XCTAssertEqual(config.model, "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB")
+        XCTAssertNil(config.modelId)
+        XCTAssertEqual(config.host, "127.0.0.1")
+        XCTAssertEqual(config.port, 8080)
+        XCTAssertTrue(config.ui)
+        XCTAssertEqual(config.context, 262_144)
+        XCTAssertEqual(config.globalKv, "q8_0")
+        XCTAssertEqual(config.reasoningEffort, "medium")
+        XCTAssertNil(config.routerMode)
+        XCTAssertFalse(config.fullTable)
+        XCTAssertNil(config.hfHome)
+        XCTAssertNil(config.promptCacheDir, "prompt_cache_dir must default to nil (OFF)")
+        XCTAssertEqual(config.promptCacheGb, 20.0, accuracy: 0.001)
+        XCTAssertFalse(config.requireExternalVolume)
+        XCTAssertFalse(config.startOnLogin)
+        XCTAssertTrue(config.autoStartServer)
+        XCTAssertFalse(config.keepRunningInBackground)
+        XCTAssertNil(config.lamq6Bin)
+    }
+
+    func testRoundTripAndSnakeCaseSchemaMatchPythonContract() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lamq6-config-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let configURL = tempDir.appendingPathComponent("config.json")
+        let store = ConfigStore(fileURL: configURL)
+
+        var original = AppConfig()
+        original.onboardingCompleted = true
+        original.model = ModelCatalog.tier18_6.repoId
+        original.port = 9090
+        original.globalKv = "q4_0"
+        original.reasoningEffort = "high"
+        original.hfHome = "/Volumes/SampleSSD/huggingface"
+        original.promptCacheDir = "/Volumes/SampleSSD/prompt-cache"
+        original.promptCacheGb = 35.0
+        original.requireExternalVolume = true
+        original.keepRunningInBackground = true
+        original.temp = 0.7
+        original.topP = 0.9
+        original.topK = 40
+
+        try store.save(original)
+        let loaded = try store.loadStrict()
+        XCTAssertEqual(loaded, original)
+
+        // Verify exact snake_case keys and explicit nulls in emitted JSON.
+        let rawData = try Data(contentsOf: configURL)
+        let rawObject = try XCTUnwrap(try JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+        let expectedKeys: Set<String> = [
+            "schema_version",
+            "onboarding_completed",
+            "model",
+            "model_id",
+            "host",
+            "port",
+            "ui",
+            "context",
+            "global_kv",
+            "reasoning_effort",
+            "router_mode",
+            "full_table",
+            "temp",
+            "top_p",
+            "top_k",
+            "hf_home",
+            "prompt_cache_dir",
+            "prompt_cache_gb",
+            "require_external_volume",
+            "start_on_login",
+            "auto_start_server",
+            "keep_running_in_background",
+            "lamq6_bin",
+        ]
+        XCTAssertEqual(Set(rawObject.keys), expectedKeys)
+        XCTAssertTrue(rawObject["model_id"] is NSNull)
+        XCTAssertTrue(rawObject["lamq6_bin"] is NSNull)
+    }
+
+    func testDefensiveDecodingMissingAndExtraKeys() throws {
+        let partialJSON = """
+        {
+          "port": 8123,
+          "ui": false,
+          "future_unknown_field": "ignored"
+        }
+        """
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(partialJSON.utf8))
+        XCTAssertEqual(decoded.schemaVersion, 1)
+        XCTAssertEqual(decoded.port, 8123)
+        XCTAssertFalse(decoded.ui)
+        XCTAssertEqual(decoded.host, "127.0.0.1")
+        XCTAssertEqual(decoded.context, 262_144)
+        XCTAssertEqual(decoded.globalKv, "q8_0")
+        XCTAssertNil(decoded.promptCacheDir)
+        XCTAssertTrue(decoded.autoStartServer)
+    }
+
+    func testMissingAndCorruptConfigFilesFallbackSafely() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lamq6-corrupt-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let configURL = tempDir.appendingPathComponent("config.json")
+        let store = ConfigStore(fileURL: configURL)
+        XCTAssertEqual(store.load(), AppConfig())
+
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try Data("{not valid json".utf8).write(to: configURL)
+        XCTAssertEqual(store.load(), AppConfig())
+    }
+
+    func testBuildServeArgumentsOmitsPromptCacheWhenNil() {
+        var config = AppConfig()
+        let argsWithoutCache = config.buildServeArguments()
+        XCTAssertFalse(argsWithoutCache.contains("--prompt-cache-dir"))
+        XCTAssertTrue(argsWithoutCache.contains("--ui"))
+        XCTAssertTrue(argsWithoutCache.contains("q8_0"))
+
+        config.promptCacheDir = "/Volumes/SampleSSD/cache"
+        config.promptCacheGb = 25.0
+        config.fullTable = true
+        config.routerMode = "balanced"
+        let argsWithCache = config.buildServeArguments()
+        XCTAssertTrue(argsWithCache.contains("--prompt-cache-dir"))
+        XCTAssertTrue(argsWithCache.contains("/Volumes/SampleSSD/cache"))
+        XCTAssertTrue(argsWithCache.contains("--full-table"))
+        XCTAssertTrue(argsWithCache.contains("--router-mode"))
+    }
+}

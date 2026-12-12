@@ -1,0 +1,474 @@
+"""HTTP request handler and server context for `lamq6 serve`."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import re
+import select
+import socket
+import threading
+import time
+import traceback
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+from .protocols import (
+    ClientGone,
+    RequestError,
+    _is_loopback,
+    anthropic_to_openai,
+    format_anthropic_message,
+    format_chat_completion,
+    format_responses_object,
+    responses_to_openai,
+)
+from .sse import SSEWriter, stream_anthropic_message, stream_chat_completion, stream_responses_api
+
+MAX_REQUEST_BYTES = 1 << 20
+MAX_CONNECTIONS = 8
+REQUEST_TIMEOUT = 15
+UI_PAGE = Path(__file__).with_name("chat.html")
+UI_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-cache",
+}
+_HTTP_AUTHORITY = re.compile(r"(?:[A-Za-z0-9._-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]+)?")
+
+_UTILITY_ROUTES = {"/apply-template": "render", "/tokenize": "tokenize"}
+_API_ROUTES = {
+    "/v1/chat/completions": "chat",
+    "/chat/completions": "chat",
+    "/v1/messages": "messages",
+    "/messages": "messages",
+    "/v1/responses": "responses",
+    "/responses": "responses",
+}
+_COMPLETE_FORMATTERS = {
+    "chat": format_chat_completion,
+    "messages": format_anthropic_message,
+    "responses": format_responses_object,
+}
+_STREAM_WRITERS = {
+    "chat": stream_chat_completion,
+    "messages": stream_anthropic_message,
+    "responses": stream_responses_api,
+}
+
+
+@dataclass
+class ServerContext:
+    """Immutable configuration and shared admission state bound to a `RequestHandler` class."""
+
+    state: Any
+    model_id: str
+    loopback: bool
+    ui: bool
+    page: bytes
+    expected_auth: bytes | None
+    expected_xkey: bytes | None
+    clear_cache_fn: Callable[[Any], dict[str, int]]
+    _sem_lock: threading.Lock = field(default_factory=threading.Lock)
+    _sem_holder: list[tuple[int, threading.BoundedSemaphore]] = field(default_factory=list)
+
+    def get_semaphore(self) -> threading.BoundedSemaphore:
+        """Return the generation concurrency semaphore sized to the attached engine."""
+        eng = self.state.engine
+        mc = max(1, int(getattr(eng, "max_concurrent", 1))) if eng is not None else 1
+        with self._sem_lock:
+            if not self._sem_holder or self._sem_holder[0][0] != mc:
+                self._sem_holder[:] = [(mc, threading.BoundedSemaphore(mc))]
+            return self._sem_holder[0][1]
+
+    @staticmethod
+    def max_body_for(eng: Any) -> int:
+        max_body = MAX_REQUEST_BYTES
+        if eng is not None and (getattr(eng, "is_qwen4", False) or getattr(eng, "fmt", None) == "qwen4-packed-1"):
+            from ..vision_common import MAX_IMAGE_BYTES
+
+            max_body += 4 * ((MAX_IMAGE_BYTES + 2) // 3)
+        return max_body
+
+
+class RequestHandler(BaseHTTPRequestHandler):
+    """Top-level HTTP/1.1 request handler for inference, utility, status, and UI routes."""
+
+    protocol_version = "HTTP/1.1"
+    server_version = "lamq6-serve"
+    timeout = REQUEST_TIMEOUT
+    ctx: ServerContext  # Bound on per-server subclass by `make_handler`.
+
+    def handle(self) -> None:
+        def expire() -> None:
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        deadline = self._deadline = threading.Timer(REQUEST_TIMEOUT, expire)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            self.handle_one_request()
+        finally:
+            deadline.cancel()
+            self.close_connection = True
+
+    def log_message(self, fmt, *a) -> None:
+        pass
+
+    def _json(self, status: int, obj: dict[str, Any]) -> None:
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _error(self, status: int, message: str, etype: str = "invalid_request_error") -> None:
+        self._json(status, {"error": {"message": message, "type": etype, "code": status}})
+
+    def _gone(self) -> bool:
+        try:
+            r, _, _ = select.select([self.connection], [], [], 0)
+            return bool(r) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
+    def _check_host_and_origin(self, require_key: bool) -> bool:
+        hosts = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        if origins and not self.ctx.ui:
+            self._error(403, "browser origins are disabled")
+            return False
+        if not (self.ctx.loopback or origins or not require_key):
+            return True
+        try:
+            if len(hosts) != 1 or not _HTTP_AUTHORITY.fullmatch(hosts[0]):
+                raise ValueError
+            authority = urlsplit("//" + hosts[0].lower())
+            hostname, port = authority.hostname, authority.port
+        except ValueError:
+            self._error(403, "a valid Host is required")
+            return False
+        local_host = _is_loopback(hostname or "")
+        if self.ctx.loopback and not local_host:
+            self._error(403, "local requests require a loopback Host")
+            return False
+        if not origins:
+            return True
+        scheme, default_port = ("http", 80) if local_host else ("https", 443)
+        host = f"[{hostname}]" if ":" in (hostname or "") else (hostname or "")
+        if port is not None and port != default_port:
+            host += f":{port}"
+        sites = self.headers.get_all("Sec-Fetch-Site", [])
+        if len(origins) != 1 or origins[0].lower() != f"{scheme}://{host}" or (sites and sites != ["same-origin"]):
+            self._error(403, "chat requests require the page's own origin")
+            return False
+        return True
+
+    def _check_api_key(self) -> bool:
+        if self.ctx.expected_auth is None:
+            return True
+        auth = self.headers.get_all("Authorization", [])
+        xkey = self.headers.get_all("x-api-key", [])
+        ok_bearer = len(auth) == 1 and hmac.compare_digest(auth[0].encode(), self.ctx.expected_auth)
+        ok_xkey = (
+            self.ctx.expected_xkey is not None
+            and len(xkey) == 1
+            and hmac.compare_digest(xkey[0].encode(), self.ctx.expected_xkey)
+        )
+        if ok_bearer or ok_xkey:
+            return True
+        self._error(401, "valid bearer authentication required", "authentication_error")
+        return False
+
+    def _authorized(self, require_key: bool = True) -> bool:
+        if not self._check_host_and_origin(require_key):
+            return False
+        return self._check_api_key() if require_key else True
+
+    def handle_expect_100(self) -> bool:
+        if self._authorized():
+            self._error(417, "Expect is not supported")
+        return False
+
+    def do_OPTIONS(self) -> None:
+        if self._authorized():
+            self._error(405, "OPTIONS is not supported")
+
+    def _serve_ui_page(self) -> None:
+        body = self.ctx.page
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in UI_HEADERS.items():
+            self.send_header(name, value)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        path = self.path.split("?")[0].rstrip("/")
+        if self.ctx.ui and path == "":
+            if self._authorized(require_key=False):
+                self._serve_ui_page()
+            return
+        if not self._authorized():
+            return
+        state = self.ctx.state
+        if path in ("/health", "/v1/health"):
+            if state.is_ready:
+                self._json(200, {"status": "ok"})
+            else:
+                snap = state.snapshot()
+                body: dict[str, Any] = {"status": snap["status"], "phase": snap["phase"]}
+                if snap["error"]:
+                    body["error"] = snap["error"]
+                self._json(503, body)
+        elif path in ("/v1/status", "/status"):
+            self._json(200, state.snapshot())
+        elif path in ("/v1/models", "/models"):
+            if not state.is_ready or state.engine is None:
+                self._error(503, "model is loading", "server_loading")
+                return
+            self._json(
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": self.ctx.model_id,
+                            "object": "model",
+                            "created": int(time.time()),
+                            "owned_by": "lamq6",
+                            "context_length": state.engine.args.context,
+                        }
+                    ],
+                },
+            )
+        else:
+            self._error(404, f"not found: {self.path}")
+
+    def _handle_cache_clear(self) -> None:
+        if not self.ctx.loopback:
+            self._error(403, "cache management is available on loopback only")
+            return
+        state = self.ctx.state
+        if not state.is_ready or state.engine is None:
+            self._error(503, "model is loading", "server_loading")
+            return
+        if state.active_requests > 0:
+            self._error(409, "cannot clear prompt cache while generation is active", "server_busy")
+            return
+        sem = self.ctx.get_semaphore()
+        if not sem.acquire(blocking=False):
+            self._error(409, "cannot clear prompt cache while generation is active", "server_busy")
+            return
+        try:
+            if state.active_requests > 0:
+                self._error(409, "cannot clear prompt cache while generation is active", "server_busy")
+                return
+            result = self.ctx.clear_cache_fn(state.engine)
+        finally:
+            sem.release()
+        self._json(200, result)
+
+    def _read_json_body(self, max_bytes: int) -> dict[str, Any] | None:
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
+            self._error(400, "one Content-Length header is required")
+            return None
+        try:
+            length = int(lengths[0])
+        except ValueError:
+            length = 0
+        if length <= 0 or not lengths[0].isascii() or not lengths[0].isdigit():
+            self._error(400, "invalid Content-Length")
+            return None
+        if length > max_bytes:
+            self._error(413, "request body is too large")
+            return None
+        if self.headers.get_content_type() != "application/json":
+            self._error(415, "Content-Type must be application/json")
+            return None
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("incomplete request body")
+            req = json.loads(raw)
+            if not isinstance(req, dict):
+                raise ValueError("request body must be a JSON object")
+            return req
+        except (ValueError, RecursionError):
+            self._error(400, "invalid JSON request body")
+            return None
+        except OSError:
+            return None
+
+    def do_POST(self) -> None:
+        if not self._authorized():
+            return
+        path = self.path.split("?")[0].rstrip("/")
+        if path in ("/v1/cache/clear", "/cache/clear"):
+            self._deadline.cancel()
+            self._handle_cache_clear()
+            return
+
+        utility = _UTILITY_ROUTES.get(path)
+        api_kind = _API_ROUTES.get(path)
+        if utility is None and api_kind is None:
+            self._error(404, "endpoint not found")
+            return
+
+        state = self.ctx.state
+        if not state.is_ready or state.engine is None:
+            self._error(503, "model is loading", "server_loading")
+            return
+        eng = state.engine
+
+        operation = getattr(eng, utility, None) if utility is not None else None
+        if utility is not None and operation is None:
+            self._error(404, "endpoint not found")
+            return
+
+        req = self._read_json_body(MAX_REQUEST_BYTES if utility is not None else self.ctx.max_body_for(eng))
+        if req is None:
+            return
+        self._deadline.cancel()
+
+        if utility is None and self.headers.get("Origin") and req.get("model", self.ctx.model_id) != self.ctx.model_id:
+            self._error(409, "the served model has changed", "model_changed")
+            return
+
+        sem = self.ctx.get_semaphore()
+        if not sem.acquire(blocking=False):
+            self._error(503, "model is busy", "server_overloaded")
+            return
+        state.begin_request()
+        served = False
+        try:
+            if utility is None:
+                self._generate(eng, req, api_kind or "chat")
+                served = True
+            else:
+                self._tokenizer_response(utility, operation, req)
+        finally:
+            state.end_request(served=served, tps=getattr(eng, "last_generation_tps", None))
+            sem.release()
+
+    def _tokenizer_response(self, utility: str, operation: Callable, req: dict[str, Any]) -> None:
+        try:
+            if utility == "render":
+                result: dict[str, Any] = {"prompt": operation(req)}
+            else:
+                content, add_special = req.get("content"), req.get("add_special", False)
+                if not isinstance(content, str) or type(add_special) is not bool:
+                    raise RequestError(400, "tokenize requires string content and boolean add_special")
+                result = {"tokens": operation(content, add_special)}
+        except RequestError as e:
+            self._error(e.status, e.message, e.etype)
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+        else:
+            self._json(200, result)
+
+    def _generate(self, eng: Any, req: dict[str, Any], api_kind: str) -> None:
+        try:
+            if "stream" in req and type(req["stream"]) is not bool:
+                raise RequestError(400, "stream must be a boolean")
+            if api_kind == "chat":
+                if req.get("stream_options") is not None and not isinstance(req["stream_options"], dict):
+                    raise RequestError(400, "stream_options must be an object")
+                oai_req = req
+            elif api_kind == "messages":
+                oai_req = anthropic_to_openai(req)
+            else:
+                oai_req = responses_to_openai(req)
+            oai_req["_remote_image_client"] = not self.ctx.loopback
+            job = eng.prepare(oai_req)
+        except RequestError as e:
+            self._error(e.status, e.message, e.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+
+        if req.get("stream"):
+            writer = SSEWriter(self)
+            _STREAM_WRITERS[api_kind](writer, eng, self.ctx.model_id, req, job)
+        else:
+            self._run_complete(eng, job, _COMPLETE_FORMATTERS[api_kind])
+
+    def _run_complete(self, eng: Any, job: dict[str, Any], formatter: Callable[..., dict[str, Any]]) -> None:
+        text: dict[str, list[str]] = {"reasoning": [], "content": []}
+        calls: list[dict[str, Any]] = []
+
+        def emit(kind: str, payload: Any) -> None:
+            (calls if kind == "tool" else text[kind]).append(payload)
+
+        try:
+            usage, finish = eng.run(job, emit, self._gone)
+        except ClientGone:
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(200, formatter(self.ctx.model_id, text, calls, usage, finish))
+
+
+def make_handler(
+    engine: Any,
+    model_id: str,
+    *,
+    api_key: str | None = None,
+    loopback: bool = True,
+    ui: bool = False,
+    state: Any = None,
+):
+    """Bind HTTP transport to an engine (or early-bind `ServerState` whose engine attaches after load)."""
+    if not loopback and not api_key:
+        raise ValueError("network listening requires an API key")
+    from .app import ServerState, clear_engine_prompt_cache
+
+    if state is None:
+        state = ServerState(
+            model=str(getattr(getattr(engine, "args", None), "model", model_id)),
+            model_id=model_id,
+            host="127.0.0.1" if loopback else "0.0.0.0",
+            ui_enabled=ui,
+            phase="ready" if engine is not None else "starting",
+            engine=engine,
+        )
+    elif engine is not None and state.engine is None:
+        state.attach_engine(engine)
+
+    context = ServerContext(
+        state=state,
+        model_id=model_id,
+        loopback=loopback,
+        ui=ui,
+        page=UI_PAGE.read_bytes() if ui else b"",
+        expected_auth=f"Bearer {api_key}".encode() if api_key else None,
+        expected_xkey=api_key.encode() if api_key else None,
+        clear_cache_fn=clear_engine_prompt_cache,
+    )
+    if state.engine is not None:
+        context.get_semaphore()
+
+    class BoundHandler(RequestHandler):
+        ctx = context
+
+    return BoundHandler

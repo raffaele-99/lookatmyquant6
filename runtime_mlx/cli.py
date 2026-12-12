@@ -400,10 +400,16 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    from .server import serve
+
+    return int(serve(args))
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="lamq6",
-        description="Run LookAtMyQuant quantized models on Apple silicon or NVIDIA CUDA.",
+        description="Run LookAtMyQuant-6 quantized models on Apple Silicon MLX.",
     )
     sub = ap.add_subparsers(dest="command", required=True)
 
@@ -464,12 +470,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--json", action="store_true", help="emit JSON verdict")
     p_audit.set_defaults(func=_cmd_audit)
 
-    from .server import add_serve_args, serve
+    from .server import add_serve_args
+    from .service import add_app_command, add_service_command
 
-    p_serve = sub.add_parser("serve", help="OpenAI-compatible HTTP server (packed Inkling-2-Mini and Qwen4 models)")
+    p_serve = sub.add_parser("serve", help="OpenAI- and Anthropic-compatible HTTP server")
     add_serve_args(p_serve)
-    p_serve.set_defaults(func=serve)
+    p_serve.set_defaults(func=_cmd_serve)
 
+    add_service_command(sub)
+    add_app_command(sub)
     add_benchmark_command(sub)
     return ap
 

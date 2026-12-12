@@ -1,0 +1,107 @@
+"""OpenAI- and Anthropic-compatible HTTP server package (`lamq6 serve`)."""
+
+from __future__ import annotations
+
+import sys
+import time
+
+from .app import (
+    BoundedHTTPServer,
+    ServerState,
+    _make_hf_progress_tqdm,
+    add_serve_args,
+    clear_engine_prompt_cache,
+    main,
+    resolve_model_with_progress,
+    serve,
+)
+from .engine import Engine
+from .handlers import (
+    MAX_CONNECTIONS,
+    MAX_REQUEST_BYTES,
+    REQUEST_TIMEOUT,
+    UI_HEADERS,
+    UI_PAGE,
+    RequestHandler,
+    ServerContext,
+    make_handler,
+)
+from .parsers import (
+    OutputParser,
+    Qwen4OutputParser,
+    SPECIAL,
+    _reject_json_constant,
+)
+from .protocols import (
+    EFFORTS,
+    REPEAT_GUARD_MAX_RESULT_CHARS,
+    REPEAT_GUARD_MIN_STREAK,
+    ClientGone,
+    RequestError,
+    _anthropic_content,
+    _canon_tool_args,
+    _image_source,
+    _is_loopback,
+    _number,
+    _prepare_vision,
+    _qwen4_effort,
+    anthropic_to_openai,
+    apply_repetition_guard,
+    format_anthropic_message,
+    format_chat_completion,
+    format_responses_object,
+    normalize_messages,
+    request_tools,
+    responses_to_openai,
+)
+
+
+def log(msg: str) -> None:
+    """Print a timestamped server log line to stderr."""
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+__all__ = [
+    "BoundedHTTPServer",
+    "ClientGone",
+    "EFFORTS",
+    "Engine",
+    "MAX_CONNECTIONS",
+    "MAX_REQUEST_BYTES",
+    "OutputParser",
+    "Qwen4OutputParser",
+    "REPEAT_GUARD_MAX_RESULT_CHARS",
+    "REPEAT_GUARD_MIN_STREAK",
+    "REQUEST_TIMEOUT",
+    "RequestError",
+    "RequestHandler",
+    "SPECIAL",
+    "ServerContext",
+    "ServerState",
+    "UI_HEADERS",
+    "UI_PAGE",
+    "_anthropic_content",
+    "_canon_tool_args",
+    "_image_source",
+    "_is_loopback",
+    "_make_hf_progress_tqdm",
+    "_number",
+    "_prepare_vision",
+    "_qwen4_effort",
+    "_reject_json_constant",
+    "add_serve_args",
+    "anthropic_to_openai",
+    "apply_repetition_guard",
+    "clear_engine_prompt_cache",
+    "format_anthropic_message",
+    "format_chat_completion",
+    "format_responses_object",
+    "log",
+    "main",
+    "make_handler",
+    "normalize_messages",
+    "request_tools",
+    "resolve_model_with_progress",
+    "responses_to_openai",
+    "serve",
+]

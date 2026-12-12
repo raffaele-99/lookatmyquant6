@@ -1086,6 +1086,272 @@ def test_qwen4_hardware_aware_defaults() -> None:
             assert mock_lq.call_args.kwargs["kv_mode"] == "q8_0"
 
 
+def test_responses_input_image_preserved() -> None:
+    req = {
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Describe this"},
+                    {"type": "input_image", "image_url": "https://example.com/chart.png"},
+                ],
+            }
+        ]
+    }
+    oai = responses_to_openai(req)
+    imgs: list[str] = []
+    norm = normalize_messages(oai["messages"], images=imgs)
+    assert imgs == ["https://example.com/chart.png"], imgs
+    assert "Describe this" in norm[0]["content"]
+
+
+def test_status_lifecycle_and_cache_clear() -> None:
+    import tempfile
+    from runtime_mlx.server import ServerState
+
+    with tempfile.TemporaryDirectory() as td:
+        cache_dir = Path(td)
+        f1 = cache_dir / "qwen4_1_aaaa.safetensors"
+        f2 = cache_dir / "qwen4_1_aaaa.meta.json"
+        f3 = cache_dir / ".qwen4_stale.tmp"
+        keep = cache_dir / "unrelated.txt"
+        f1.write_bytes(b"0" * 1024)
+        f2.write_text("{}")
+        f3.write_bytes(b"tmp")
+        keep.write_text("keep")
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class StatusEngine(FakeEngine):
+            fmt = "qwen4-packed-1"
+            drafter = object()
+            last_generation_tps = 48.5
+            effective_prefill_chunk = 256
+            m = SimpleNamespace(packed_dir=Path("/tmp/model"), kv_mode="q8_0", embed=SimpleNamespace(_gpu_dense=None))
+            prompt_cache = SimpleNamespace(
+                cache_dir=cache_dir,
+                max_disk_gb=20.0,
+                max_entries=0,
+                _entries=[],
+                _disk_index={"qwen4_1_aaaa": {"bytes": 1024}},
+            )
+
+            def run(self, job, emit, gone):
+                if job.get("block"):
+                    entered.set()
+                    release.wait(5)
+                return super().run(job, emit, gone)
+
+            def prepare(self, req):
+                d = super().prepare(req)
+                d["block"] = req.get("messages", [{}])[0].get("content") == "hold"
+                return d
+
+        state = ServerState(
+            model="shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
+            model_id="qwen4-test",
+            host="127.0.0.1",
+            port=0,
+            ui_enabled=True,
+            phase="downloading",
+        )
+        state.set_download(active=True, completed_bytes=500, total_bytes=1000, current_file="shard-0.safetensors")
+
+        srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(None, "qwen4-test", ui=True, state=state))
+        state.port = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_port
+        try:
+            # While downloading: /health returns 503, /v1/status returns 200 with progress, inference returns 503
+            st, _, raw = _call(port, "GET", "/health")
+            assert st == 503 and json.loads(raw)["phase"] == "downloading"
+
+            st, _, raw = _call(port, "GET", "/v1/status")
+            assert st == 200
+            snap = json.loads(raw)
+            assert snap["status"] == "loading" and snap["phase"] == "downloading"
+            assert snap["download"] == {
+                "active": True,
+                "completed_bytes": 500,
+                "total_bytes": 1000,
+                "current_file": "shard-0.safetensors",
+            }
+            assert _call(port, "GET", "/v1/models")[0] == 503
+            assert _call(port, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})[0] == 503
+
+            # Transition to ready
+            eng = StatusEngine()
+            state.attach_engine(eng)
+            state.set_phase("ready")
+
+            st, _, raw = _call(port, "GET", "/health")
+            assert st == 200 and json.loads(raw) == {"status": "ok"}
+
+            st, _, raw = _call(port, "GET", "/v1/models")
+            assert st == 200 and json.loads(raw)["data"][0]["owned_by"] == "lamq6"
+
+            st, _, raw = _call(port, "GET", "/v1/status")
+            assert st == 200
+            snap = json.loads(raw)
+            assert snap["status"] == "ready" and snap["phase"] == "ready"
+            assert snap["context_length"] == 4096 and snap["kv_mode"] == "q8_0" and snap["embed_mode"] == "stream"
+            assert snap["mtp_enabled"] is True and snap["last_generation_tps"] == 48.5
+            assert snap["prompt_cache"]["enabled"] is True
+            assert snap["prompt_cache"]["used_bytes"] == 1024 and snap["prompt_cache"]["snapshot_count"] == 1
+
+            # Busy request blocks /v1/cache/clear with HTTP 409
+            holder = threading.Thread(
+                target=lambda: _call(port, "POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hold"}]})
+            )
+            holder.start()
+            assert entered.wait(5)
+            st_busy, _, _ = _call(port, "POST", "/v1/cache/clear")
+            assert st_busy == 409
+            release.set()
+            holder.join(timeout=5)
+
+            # Batched engine (max_concurrent > 1) still blocks /v1/cache/clear with HTTP 409 when active_requests > 0
+            eng.max_concurrent = 4
+            state.begin_request()
+            try:
+                assert _call(port, "POST", "/v1/cache/clear")[0] == 409
+            finally:
+                state.end_request(served=False)
+                eng.max_concurrent = 1
+
+            # Idle /v1/cache/clear removes cache files and preserves unrelated files
+            st, _, raw = _call(port, "POST", "/v1/cache/clear")
+            assert st == 200
+            cleared = json.loads(raw)
+            assert cleared["removed_files"] == 3 and cleared["cleared_bytes"] >= 1024
+            assert not f1.exists() and not f2.exists() and not f3.exists() and keep.exists()
+            assert eng.prompt_cache._disk_index == {}
+        finally:
+            release.set()
+            srv.shutdown()
+            srv.server_close()
+
+        # Non-loopback /v1/cache/clear must be rejected with 403
+        srv_net = BoundedHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(FakeEngine(), "net-test", api_key="secret", loopback=False),
+        )
+        threading.Thread(target=srv_net.serve_forever, daemon=True).start()
+        try:
+            st, _, _ = _call(srv_net.server_port, "POST", "/v1/cache/clear", headers={"Authorization": "Bearer secret"})
+            assert st == 403
+        finally:
+            srv_net.shutdown()
+            srv_net.server_close()
+
+
+def test_serve_sigterm_closes_engine_cleanly() -> None:
+    import argparse
+    import os
+    import signal
+    import tempfile
+    import time
+    from unittest.mock import patch
+    from runtime_mlx.server import add_serve_args, serve
+
+    closed = threading.Event()
+    ready_port: list[int] = []
+
+    class DummyEngine:
+        max_concurrent = 1
+
+        def __init__(self, args):
+            self.args = args
+            self.args.context = 4096
+            self.scheduler = None
+
+        def warmup(self):
+            pass
+
+        def close(self):
+            closed.set()
+
+    with tempfile.TemporaryDirectory() as td:
+        model_dir = Path(td)
+        p = argparse.ArgumentParser()
+        add_serve_args(p)
+        args = p.parse_args([str(model_dir), "--port", "0", "--no-warmup"])
+
+        def _send_sigterm():
+            for _ in range(100):
+                if ready_port:
+                    break
+                time.sleep(0.02)
+            time.sleep(0.05)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        orig_init = BoundedHTTPServer.__init__
+
+        def _capture_port(self, *a, **kw):
+            orig_init(self, *a, **kw)
+            ready_port.append(self.server_port)
+
+        killer = threading.Thread(target=_send_sigterm, daemon=True)
+        killer.start()
+        with (
+            patch("runtime_mlx.server.Engine", DummyEngine),
+            patch.object(BoundedHTTPServer, "__init__", _capture_port),
+        ):
+            rc = serve(args)
+        assert rc == 0
+        assert closed.is_set(), "engine.close() must run on SIGTERM"
+
+
+def test_hf_progress_tqdm_compatibility_and_no_double_count() -> None:
+    import logging
+    from huggingface_hub._snapshot_download import _create_progress_bar
+    from huggingface_hub.utils._xet_progress_reporting import _set_aggregate_rate_postfix
+    from runtime_mlx.server import ServerState, _make_hf_progress_tqdm
+
+    state = ServerState(model="org/model", model_id="model", phase="downloading")
+    cls = _make_hf_progress_tqdm(state, "org/model", total_bytes=0)
+
+    transfer = _create_progress_bar(
+        cls=cls,
+        log_level=logging.INFO,
+        name="huggingface_hub.snapshot_download.transfer",
+        desc="Downloading bytes",
+        total=0,
+        initial=0,
+        unit="B",
+        unit_scale=True,
+    )
+    reconstruct = _create_progress_bar(
+        cls=cls,
+        log_level=logging.INFO,
+        name="huggingface_hub.snapshot_download",
+        desc="Reconstructing",
+        total=0,
+        initial=0,
+        unit="B",
+        unit_scale=True,
+    )
+    try:
+        reconstruct.total = 4096
+        transfer.total = 4096
+        reconstruct.refresh()
+        transfer.update(1024)
+        reconstruct.update(1024)
+        _set_aggregate_rate_postfix(reconstruct)
+        _set_aggregate_rate_postfix(transfer)
+        transfer.set_description_str("Download complete")
+        reconstruct.set_description("Reconstruction complete")
+    finally:
+        transfer.close()
+        reconstruct.close()
+
+    snap = state.snapshot()["download"]
+    assert snap["total_bytes"] == 4096
+    assert snap["completed_bytes"] == 1024, f"expected 1024 (no double counting), got {snap['completed_bytes']}"
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()
@@ -1104,7 +1370,11 @@ def main() -> None:
     test_qwen4_serve_args_and_engine_wiring()
     test_qwen4_disk_prompt_cache_delta_and_restart()
     test_qwen4_hardware_aware_defaults()
-    print("ALL LAMQ SERVE TESTS PASSED!", flush=True)
+    test_responses_input_image_preserved()
+    test_status_lifecycle_and_cache_clear()
+    test_serve_sigterm_closes_engine_cleanly()
+    test_hf_progress_tqdm_compatibility_and_no_double_count()
+    print("ALL LAMQ6 SERVE TESTS PASSED!", flush=True)
 
 
 if __name__ == "__main__":

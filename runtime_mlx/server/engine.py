@@ -1,0 +1,526 @@
+"""Single-thread MLX inference engine supporting Qwen4 and Inkling-2-Mini models."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable
+
+from runtime_cuda.cli import qwen4_load_kwargs
+
+from .parsers import OutputParser, Qwen4OutputParser, SPECIAL
+from .protocols import (
+    EFFORTS,
+    ClientGone,
+    RequestError,
+    _is_loopback,
+    _number,
+    _prepare_vision,
+    _qwen4_effort,
+    apply_repetition_guard,
+    normalize_messages,
+    request_tools,
+    server_log,
+)
+
+
+def _collect_qwen4_eos_ids(path: Path, tok: Any, hf: Any) -> set[int]:
+    """Gather all EOS token IDs from tokenizer, config JSONs, and Qwen4 special tokens."""
+    from ..runtime import _eos_ids
+
+    eos = set(_eos_ids(tok))
+    for fname in ("config.json", "generation_config.json"):
+        fpath = path / fname
+        if not fpath.exists():
+            continue
+        cfg_json = json.loads(fpath.read_text())
+        cfg_eos = cfg_json.get("text_config", cfg_json).get("eos_token_id")
+        if isinstance(cfg_eos, int):
+            eos.add(cfg_eos)
+        elif isinstance(cfg_eos, list):
+            eos.update(int(x) for x in cfg_eos)
+    convert_fn = getattr(hf, "convert_tokens_to_ids", None)
+    unk = getattr(hf, "unk_token_id", None)
+    if convert_fn is not None:
+        for special_eos in ("<|im_end|>", "<|endoftext|>"):
+            tid = convert_fn(special_eos)
+            if isinstance(tid, int) and tid >= 0 and (unk is None or tid != unk):
+                eos.add(tid)
+    return eos
+
+
+class Engine:
+    """Loads the model once and serves either continuous-batched (`--max-batch > 1`) or single-stream requests."""
+
+    def __init__(self, args: argparse.Namespace):
+        # MLX arrays carry stream handles bound to their creating thread; run all MLX work on one executor thread.
+        self.scheduler = None
+        self.max_concurrent = 1
+        self.last_generation_tps: float | None = None
+        self.effective_prefill_chunk: int | None = None
+        self._sched_future = None
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lamq6-mlx")
+        try:
+            self._executor.submit(self._load, args).result()
+            if self.scheduler is not None:
+                self._sched_future = self._executor.submit(self.scheduler.run_forever)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Stop scheduler, close model handles, and shut down the worker thread."""
+        sched = getattr(self, "scheduler", None)
+        if sched is not None:
+            sched.stop()
+        sf = getattr(self, "_sched_future", None)
+        if sf is not None:
+            try:
+                sf.result(timeout=5.0)
+            except Exception:
+                pass
+            self._sched_future = None
+        m = getattr(self, "m", None)
+        if m is not None and hasattr(m, "close"):
+            try:
+                m.close()
+            except Exception:
+                pass
+        ex = getattr(self, "_executor", None)
+        if ex is not None:
+            ex.shutdown(wait=True, cancel_futures=True)
+
+    def _load(self, args: argparse.Namespace) -> None:
+        from ..runtime import detect_format, resolve_path
+
+        self.args = args
+        path = resolve_path(args.model)
+        fmt = detect_format(path)
+        if fmt not in ("inkling2-packed", "qwen4-packed-1"):
+            raise SystemExit(
+                f"lamq6 serve supports packed Inkling-2-Mini (inkling2-packed) and Qwen4 "
+                f"(qwen4-packed-1 / qwen4-packed-1-split) models; {args.model} is {fmt}"
+            )
+        self.fmt = fmt
+        if getattr(args, "context", None) is None:
+            args.context = 262144 if fmt == "qwen4-packed-1" else 32768
+        if fmt == "qwen4-packed-1":
+            self._load_qwen4(args, path)
+            return
+        if getattr(args, "seed", None) is not None:
+            raise ValueError("--seed on MLX requires a packed Qwen4 model")
+        if getattr(args, "draft_block_size", None) is not None:
+            raise ValueError("--draft-steps on MLX requires a packed Qwen4 model")
+        if args.prefill_chunk < -1:
+            raise ValueError("Inkling --prefill-chunk must be -1, zero, or positive")
+        self._load_inkling(args, path)
+
+    def _load_qwen4(self, args: argparse.Namespace, path: Path) -> None:
+        import mlx.core as mx
+
+        from ..qwen4 import Qwen4PromptCache, default_qwen4_prefill_chunk
+        from ..runtime import Runtime
+
+        t0 = time.perf_counter()
+        self.rt = Runtime.load(
+            path,
+            drafter=args.drafter,
+            verify=not args.no_verify,
+            global_kv=getattr(args, "global_kv", None),
+            **qwen4_load_kwargs(args),
+        )
+        self.tok = self.rt.tokenizer
+        inner = getattr(self.tok, "_tokenizer", None)
+        self.hf = inner if (inner is not None and hasattr(inner, "convert_tokens_to_ids")) else self.tok
+        self.m = self.rt.model
+        self.drafter = self.rt.drafter
+        self.ids = {}
+        self.eos_ids = _collect_qwen4_eos_ids(path, self.tok, self.hf)
+        self.scheduler = None
+        self.max_concurrent = 1
+
+        cache_dir = getattr(args, "prompt_cache_dir", None)
+        if cache_dir:
+            self.prompt_cache = Qwen4PromptCache(
+                max_entries=int(args.prompt_cache or 0),
+                cache_dir=cache_dir,
+                max_disk_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
+            )
+        elif args.prompt_cache:
+            self.prompt_cache = Qwen4PromptCache(max_entries=args.prompt_cache)
+        else:
+            self.prompt_cache = None
+
+        try:
+            mx.set_cache_limit(512 << 20)
+        except Exception:
+            pass
+
+        mode_note = f", router={self.m.active_router_mode}" if getattr(self.m, "is_split", False) else ""
+        kv_val = getattr(self.m, "kv_mode", None)
+        kv_note = f", kv={kv_val}" if kv_val else ""
+        embed_obj = getattr(self.m, "embed", None)
+        embed_note = (
+            (", embed=gpu" if getattr(embed_obj, "_gpu_dense", None) is not None else ", embed=stream")
+            if embed_obj is not None
+            else ""
+        )
+        chunk_eff = args.prefill_chunk if args.prefill_chunk and args.prefill_chunk > 0 else default_qwen4_prefill_chunk()
+        self.effective_prefill_chunk = int(chunk_eff)
+        disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
+        server_log(
+            f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}"
+            f"{mode_note}{kv_note}{embed_note}, prefill_chunk={chunk_eff}{disk_note}, single-stream) in "
+            f"{time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB"
+        )
+
+    def _load_inkling(self, args: argparse.Namespace, path: Path) -> None:
+        import mlx.core as mx
+
+        from ..inkling import ContinuousBatchScheduler, PromptCache
+        from ..inkling.generate import _unwrap_model
+        from ..runtime import Runtime
+
+        t0 = time.perf_counter()
+        self.rt = Runtime.load(
+            path,
+            drafter=args.drafter,
+            verify=not args.no_verify,
+            codec=getattr(args, "codec", "full"),
+            global_kv=getattr(args, "global_kv", None),
+        )
+        self.tok = self.rt.tokenizer
+        self.hf = getattr(self.tok, "_tokenizer", self.tok)
+        self.m = _unwrap_model(self.rt.model)
+        self.drafter = self.rt.drafter
+        self.ids = {}
+        for k, s in SPECIAL.items():
+            tid = self.hf.convert_tokens_to_ids(s)
+            if not isinstance(tid, int) or tid < 0:
+                raise SystemExit(f"tokenizer has no {s}; is this an Inkling-2 model?")
+            self.ids[k] = tid
+        self.eos_ids = {self.ids["eos"]}
+
+        cache_dir = getattr(args, "prompt_cache_dir", None)
+        req_max_batch = max(1, int(getattr(args, "max_batch", 32)))
+        kv_mode_active = getattr(self.m.cfg, "global_kv_mode", "fp16")
+        kv_single_only = kv_mode_active not in ("fp16", "fp8", "q4", "nested")
+        if req_max_batch > 1 and (cache_dir or kv_single_only):
+            why = f"--global-kv {kv_mode_active}" if kv_single_only else "--prompt-cache-dir"
+            server_log(f"note: falling back to --max-batch 1 because {why} is active")
+            req_max_batch = 1
+
+        if req_max_batch > 1 and self.m.cfg.use_fast_metal:
+            self.prompt_cache = None
+            allow_pfx = (
+                not getattr(args, "no_prefix_cache", False)
+                and _is_loopback(getattr(args, "host", "127.0.0.1"))
+                and not os.environ.get("LAMQ_API_KEY")
+            )
+            self.scheduler = ContinuousBatchScheduler(
+                self.m,
+                drafter=self.drafter,
+                eos_id=self.ids["eos"],
+                max_batch=req_max_batch,
+                prefill_step=max(64, int(getattr(args, "prefill_step", 512))),
+                dspark_max_batch=max(0, int(getattr(args, "dspark_max_batch", 4))),
+                enable_prefix_cache=allow_pfx,
+                auto_start=False,
+            )
+            self.max_concurrent = req_max_batch * 2
+        else:
+            self.scheduler = None
+            self.max_concurrent = 1
+            if cache_dir:
+                from ..prompt_cache_disk import DiskPromptCache
+
+                self.prompt_cache = DiskPromptCache(
+                    cache_dir,
+                    max_entries=max(1, int(args.prompt_cache or 2)),
+                    max_disk_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
+                )
+            elif args.prompt_cache:
+                self.prompt_cache = PromptCache(max_entries=args.prompt_cache)
+            else:
+                self.prompt_cache = None
+
+        batch_note = f", max_batch={req_max_batch}" if self.scheduler is not None else ", single-stream"
+        server_log(
+            f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}{batch_note}) in "
+            f"{time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB"
+        )
+
+    def _repeat_guard_enabled(self) -> bool:
+        if getattr(self.args, "no_repeat_guard", False):
+            return False
+        return os.environ.get("LAMQ_REPEAT_GUARD", "1").strip() not in ("0", "false", "no", "off")
+
+    def _apply_template(self, req: dict, *, tokenize: bool, guard: bool = False, images=None):
+        if images is None and getattr(self, "fmt", None) == "qwen4-packed-1":
+            images = []
+        messages = normalize_messages(req.get("messages"), images=images)
+        if guard and self._repeat_guard_enabled():
+            messages, _ = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
+        tools, tool_names = request_tools(req)
+        effort = req.get("reasoning_effort")
+        if isinstance(effort, dict):
+            effort = effort.get("effort")
+        if isinstance(effort, str):
+            effort = effort.strip().lower()
+            if effort not in EFFORTS:
+                raise RequestError(400, "unknown reasoning_effort")
+        else:
+            effort = _number({"reasoning_effort": effort}, "reasoning_effort", self.args.reasoning_effort, low=0, high=0.99)
+        if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
+            effort = _qwen4_effort(effort)
+        elif effort == "off":
+            effort = "none"
+        add_prompt = req.get("add_generation_prompt", True)
+        if type(add_prompt) is not bool:
+            raise RequestError(400, "add_generation_prompt must be a boolean")
+        kw: dict[str, Any] = dict(tokenize=tokenize, add_generation_prompt=add_prompt, reasoning_effort=effort)
+        if tools:
+            kw["tools"] = tools
+        try:
+            return self.tok.apply_chat_template(messages, **kw), effort, tool_names
+        except Exception as e:
+            raise RequestError(400, "chat template could not render messages and tools") from e
+
+    def render(self, req: dict) -> str:
+        """Render messages into a formatted chat prompt string."""
+        return self._apply_template(req, tokenize=False, guard=False)[0]
+
+    def tokenize(self, content: str, add_special: bool = False) -> list[int]:
+        """Encode plain text into model token IDs."""
+        return self.tok.encode(content, add_special_tokens=add_special)
+
+    def prepare(self, req: dict) -> dict:
+        """Validate and tokenize a request before sending any response bytes."""
+        images = [] if getattr(self, "fmt", None) == "qwen4-packed-1" else None
+        enc, effort, tool_names = self._apply_template(
+            dict(req, add_generation_prompt=True), tokenize=True, guard=True, images=images
+        )
+        if isinstance(enc, dict) or hasattr(enc, "input_ids"):
+            enc = enc["input_ids"]
+        ids = [int(x) for x in enc]
+        ctx = self.args.context
+        vision = None
+        if images:
+            vision = _prepare_vision(self.rt.vision, ids, images, ctx, req)
+            ids = vision.ids
+        if not ids:
+            raise RequestError(400, "chat template produced no tokens")
+        if len(ids) >= ctx:
+            raise RequestError(
+                400,
+                f"the request exceeds the available context size, try increasing it "
+                f"(prompt {len(ids)} tokens, context {ctx})",
+                "exceed_context_size_error",
+            )
+        max_tokens = _number(req, "max_completion_tokens", None, low=1, integer=True)
+        if max_tokens is None:
+            max_tokens = _number(req, "max_tokens", self.args.max_tokens, low=1, integer=True)
+        vocab_size = (
+            self.m.config.vocab_size
+            if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1"
+            else self.m.lm_head.order_mx.size
+        )
+        return {
+            "ids": ids,
+            "effort": effort,
+            "tool_names": tool_names,
+            "max_tokens": min(max_tokens, ctx - len(ids)),
+            "temp": _number(req, "temperature", self.args.temp, low=0, high=2),
+            "top_p": _number(req, "top_p", self.args.top_p, low=0, high=1),
+            "top_k": min(_number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True), vocab_size),
+            "seed": _number(
+                req,
+                "seed",
+                getattr(self.args, "seed", None),
+                low=-(1 << 63),
+                high=(1 << 64) - 1,
+                integer=True,
+            ),
+            "use_cache": vision is None and req.get("cache_prompt", True) is not False,
+            "vision": vision,
+        }
+
+    def run(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
+        """Generate for a prepared request, sending parsed events to `emit`. Returns `(usage, finish_reason)`."""
+        if getattr(self, "scheduler", None) is not None:
+            return self._run_batched(job, emit, gone)
+        return self._executor.submit(self._run, job, emit, gone).result()
+
+    def _run_batched(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
+        import queue as _queue
+
+        ids = job["ids"]
+        if gone():
+            raise ClientGone()
+        t0 = time.perf_counter()
+        aborted = threading.Event()
+
+        def _is_gone() -> bool:
+            if aborted.is_set():
+                return True
+            if gone():
+                aborted.set()
+                return True
+            return False
+
+        tok_q = self.scheduler.submit(job, _is_gone)
+        parser = OutputParser(self.hf, self.ids, job["tool_names"])
+        n_gen, reused, prompt_s, finish = 0, 0, 0.0, None
+        try:
+            while True:
+                try:
+                    kind, payload = tok_q.get(timeout=0.5)
+                except _queue.Empty:
+                    if _is_gone():
+                        raise ClientGone()
+                    continue
+                if kind == "err":
+                    raise payload
+                if kind == "meta":
+                    reused = int(payload.get("prompt_cached_tokens", 0) or 0)
+                    prompt_s = float(payload.get("prefill_s", 0.0) or 0.0)
+                    continue
+                if kind == "done":
+                    if payload.get("aborted"):
+                        raise ClientGone()
+                    reused = int(payload.get("prompt_cached_tokens", reused) or 0)
+                    prompt_s = float(payload.get("prefill_s", prompt_s) or 0.0)
+                    break
+                n_gen += 1
+                for ev in parser.feed(int(payload)):
+                    emit(*ev)
+                if parser.done or n_gen >= job["max_tokens"]:
+                    aborted.set()
+                    break
+            for ev in parser.close():
+                emit(*ev)
+            finish = parser.finish if parser.done else "length"
+        finally:
+            aborted.set()
+            elapsed = time.perf_counter() - t0
+            gen_tps = n_gen / max(elapsed - prompt_s, 1e-9)
+            if n_gen > 0:
+                self.last_generation_tps = gen_tps
+            server_log(
+                f"[batch] prompt {len(ids)} tok (cached {reused}, prefill {prompt_s:.1f}s) | gen {n_gen} tok "
+                f"({gen_tps:.1f} tok/s) | effort {job['effort']} temp {job['temp']} | {finish or 'aborted'}"
+            )
+        usage = {
+            "prompt_tokens": len(ids),
+            "completion_tokens": n_gen,
+            "total_tokens": len(ids) + n_gen,
+            "prompt_tokens_details": {"cached_tokens": reused},
+        }
+        return usage, finish
+
+    def _run(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
+        import mlx.core as mx
+
+        ids = job["ids"]
+        if gone():
+            raise ClientGone()
+        stats: dict[str, Any] = {}
+        mx.reset_peak_memory()
+        t0 = time.perf_counter()
+        if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
+            from ..qwen4 import stream_qwen4
+
+            visual = self.rt.vision.encode(job["vision"]) if job.get("vision") is not None else {}
+            gen = stream_qwen4(
+                self.m,
+                ids,
+                max_tokens=job["max_tokens"],
+                temp=job["temp"],
+                top_p=job["top_p"],
+                top_k=job["top_k"],
+                seed=job.get("seed"),
+                eos_ids=self.eos_ids,
+                drafter=self.drafter,
+                stats_out=stats,
+                prefill_chunk=self.args.prefill_chunk,
+                draft_steps=getattr(self.args, "draft_block_size", None),
+                prompt_cache=self.prompt_cache if job["use_cache"] else None,
+                **visual,
+            )
+            del visual
+            parser: Any = Qwen4OutputParser(
+                self.hf, self.eos_ids, job["tool_names"], starts_in_think=(job["effort"] != "off")
+            )
+        else:
+            from ..inkling import stream_dspark, stream_serial
+
+            common = dict(
+                max_tokens=job["max_tokens"],
+                eos_ids={self.ids["eos"]},
+                temp=job["temp"],
+                top_p=job["top_p"],
+                top_k=job["top_k"],
+                stats_out=stats,
+                prefill_chunk=self.args.prefill_chunk,
+                prompt_cache=self.prompt_cache if job["use_cache"] else None,
+            )
+            gen = stream_dspark(self.m, self.drafter, ids, **common) if self.drafter is not None else stream_serial(self.m, ids, **common)
+            parser = OutputParser(self.hf, self.ids, job["tool_names"])
+
+        n_gen, finish, last_check = 0, None, time.perf_counter()
+        try:
+            for chunk in gen:
+                for tok_id in chunk:
+                    n_gen += 1
+                    for ev in parser.feed(int(tok_id)):
+                        emit(*ev)
+                    if parser.done or n_gen >= job["max_tokens"]:
+                        break
+                if parser.done or n_gen >= job["max_tokens"]:
+                    break
+                if time.perf_counter() - last_check > 2.0:
+                    last_check = time.perf_counter()
+                    if gone():
+                        raise ClientGone()
+            for ev in parser.close():
+                emit(*ev)
+            finish = parser.finish if parser.done else "length"
+        finally:
+            gen.close()
+            elapsed = time.perf_counter() - t0
+            reused = int(stats.get("prompt_cached_tokens", 0) or 0)
+            prompt_s = float(stats.get("prompt_s", 0.0) or 0.0)
+            gen_tps = n_gen / max(elapsed - prompt_s, 1e-9)
+            if n_gen > 0:
+                self.last_generation_tps = gen_tps
+            server_log(
+                f"prompt {len(ids)} tok (cached {reused}, prefill {prompt_s:.1f}s) | gen {n_gen} tok "
+                f"({gen_tps:.1f} tok/s) | effort {job['effort']} temp {job['temp']} | "
+                f"{finish or 'aborted'} | peak {mx.get_peak_memory() / 1e9:.2f} GB"
+            )
+            if len(ids) >= 8192:
+                import gc
+
+                gc.collect()
+                mx.clear_cache()
+        usage = {
+            "prompt_tokens": len(ids),
+            "completion_tokens": n_gen,
+            "total_tokens": len(ids) + n_gen,
+            "prompt_tokens_details": {"cached_tokens": reused},
+        }
+        return usage, finish
+
+    def warmup(self) -> None:
+        """Compile Metal kernels for greedy and sampled paths before the first real request."""
+        t0 = time.perf_counter()
+        for temp in (0.0, 0.7):
+            job = self.prepare({"messages": [{"role": "user", "content": "Say OK."}], "max_tokens": 4, "temperature": temp})
+            job["use_cache"] = False
+            self.run(job, lambda *a: None, lambda: False)
+        server_log(f"warmup {time.perf_counter() - t0:.1f}s")
