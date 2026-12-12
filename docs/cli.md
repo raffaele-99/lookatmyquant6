@@ -84,7 +84,8 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 ### Speculative Decoding
 
-- `--draft-steps N` (default: `3`): Set draft tokens per verify step. Keep at `3` on base M-series chips.
+- `--draft-steps N` sets a fixed draft length and disables [prompt lookup](architecture.md#prompt-lookup).
+  Native MTP normally proposes three tokens per verification.
 - `--no-mtp`: Disable the native MTP drafter on whole checkpoints.
 - `--mtp`: Enable the native MTP drafter on disk-streaming splits.
 

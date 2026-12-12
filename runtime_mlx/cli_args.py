@@ -55,7 +55,7 @@ def add_drafter_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         dest="draft_block_size",
         metavar="N",
-        help="draft tokens per verification (Qwen4 defaults to 3 with native MTP, 2 with Eagle-3)",
+        help="fixed draft length without prompt lookup (native MTP normally uses 3, Eagle-3 uses 2)",
     )
 
 

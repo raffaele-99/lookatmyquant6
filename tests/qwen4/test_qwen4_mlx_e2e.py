@@ -680,6 +680,49 @@ def test_mtp_resident_and_streamed_embeddings_match(synthetic_qwen4_dirs, monkey
     assert tokens[0] == tokens[1]
 
 
+@pytest.mark.parametrize("resident", ["0", "1"])
+def test_lookup_verification_replays_the_anchor_after_full_and_partial_matches(
+    synthetic_qwen4_dirs, monkeypatch, resident,
+):
+    from runtime_mlx.common.prompt_lookup import PromptLookup
+
+    monkeypatch.setenv("LAMQ_QWEN4_GPU_EMBED", resident)
+    model = Qwen4MLXModel(synthetic_qwen4_dirs[0], kv_mode="q4_0")
+    try:
+        draft = Qwen4NativeMTPMLX(synthetic_qwen4_dirs[1], model)
+        prompt = list(range(1, 25))
+        params = dict(max_tokens=33, temp=0.0, eos_ids={-1})
+        greedy = [i for block in stream_qwen4(model, prompt, **params) for i in block]
+        calls = []
+
+        def propose(lookup, limit):
+            # Control the candidates, including the rejected first token. The
+            # target, prompt prefill, MTP replay and cache rewind are all real.
+            pos = len(lookup._ids) - len(prompt)
+            candidates = greedy[pos:pos + limit]
+            calls.append((pos, limit))
+            if len(calls) in (3, 4):
+                j = 2 if len(calls) == 3 else 0
+                candidates[j] = (candidates[j] + 1) % model.config.vocab_size
+            return candidates if len(calls) <= 4 else []
+
+        monkeypatch.setattr(PromptLookup, "propose", propose)
+        stats = {}
+        blocks = list(stream_qwen4(model, prompt, drafter=draft, stats_out=stats, **params))
+        assert [i for block in blocks for i in block] == greedy
+        assert calls[:4] == [(1, 3), (5, 7), (13, 7), (16, 3)]
+        assert (stats["lookup_checks"], stats["lookup_matches"]) == (4, 12)
+
+        def unexpected(*args):
+            pytest.fail("Sampling and fixed draft lengths must bypass prompt lookup")
+
+        monkeypatch.setattr(PromptLookup, "propose", unexpected)
+        for options in ({"temp": 0.8, "top_k": 20, "seed": 33}, {"draft_steps": 3}):
+            list(stream_qwen4(model, prompt, drafter=draft, max_tokens=6, eos_ids={-1}, **options))
+    finally:
+        model.close()
+
+
 def test_ngram_read_ahead_restores_prefix_and_tail(synthetic_qwen4_dirs, monkeypatch):
     from runtime_mlx.qwen4 import model as model_module
 

@@ -94,6 +94,17 @@ Sampling and QSA share the [block selection algorithm](#group-selection-scaling)
 
 On Macs with 24 GB RAM or less, streamed BF16 embeddings reuse draft lookups across verification and teacher forcing. This cuts `os.pread` calls per MTP cycle from 9 to 4.
 
+#### Prompt Lookup
+
+Automatic greedy text generation with native MTP checks for repeated passages.
+`common/prompt_lookup.py` indexes the preceding 12 tokens in the prompt and generated text.
+The position table uses at most 2 MiB per request.
+The runtime checks the complete suffix before it proposes a continuation.
+The target verifies each candidate and supplies the first correction.
+A complete match permits up to seven proposals in the next block.
+After a poor match, the learned drafter handles four blocks.
+The MTP cache receives only verified target states.
+
 #### Native MTP Cache
 
 Teacher forcing computes only the KV and indexer updates for accepted target states.
