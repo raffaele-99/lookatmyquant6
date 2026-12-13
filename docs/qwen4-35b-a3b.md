@@ -67,6 +67,22 @@ The vision encoder downloads on demand when `--image` is passed. Select a tier w
 | `5.5bpw` | 307.0 |
 | `bf16` | 893.1 |
 
+### Swift-Qwen4 BF16 Attention Overlay
+
+This local hybrid combines the `14.0GB` checkpoint with BF16 attention projections from [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B).
+Routed experts, hyper-connections, and output weights remain quantised, so outputs differ from full BF16 Swift.
+
+- Symlinks immutable files from the original cached `14.0GB` model and writes 2.56 GB of BF16 tensors.
+- Keep the original cached `14.0GB` checkpoint in place while using the overlay.
+- Downloads only 130 attention projections via pinned commits and verified HTTP byte ranges.
+- Preserves exact BF16 attention weights, automatic native MTP, streamed tables, and a separate disk prompt cache key.
+- Pass `--base` for a non-cache base path, `--swift` for offline shards, or `--verify-only` for SHA-256 verification.
+
+```sh
+python -m runtime_mlx.qwen4.swift_overlay -o /path/to/swift-qwen4-overlay
+lamq6 generate /path/to/swift-qwen4-overlay -p "Solve 3x + 4y = 31 and 5x - 2y = 17." --stats
+```
+
 ## Memory Requirements
 
 Base active memory for `14.0GB` with native MTP loaded:

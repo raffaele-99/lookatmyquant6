@@ -172,6 +172,18 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         if ple_dir is None and any(1 <= i <= self.config.num_hidden_layers for i in self.config.ple_layer_ids):
             raise FileNotFoundError(f"Missing Qwen4 n-gram table for {self.packed_dir}. Set ple_table or --ple-table.")
 
+        layer_metas = [
+            json.loads((self.packed_dir / f"layer_{i:02d}_meta.json").read_text())
+            for i in range(self.config.num_hidden_layers)
+        ]
+        overlay_paths = None
+        if self.manifest.get("weight_overlay") is not None:
+            from .swift_overlay import validate_weight_overlay
+
+            overlay_paths = validate_weight_overlay(
+                self.packed_dir, self.manifest, layer_metas, steering.keys(),
+            )
+
         with ExitStack() as opened:
             self.embed = PackedQwen4EmbedMLX(self.packed_dir, luts_np, gpu_resident=False if self.is_split else None)
             opened.callback(self.embed.close)
@@ -180,10 +192,6 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             if self.ple_reader is not None:
                 opened.callback(self.ple_reader.close)
 
-            layer_metas = [
-                json.loads((self.packed_dir / f"layer_{i:02d}_meta.json").read_text())
-                for i in range(self.config.num_hidden_layers)
-            ]
             self.cold_store = (
                 ColdExpertBlobStore(
                     self.packed_dir, layer_metas, max_cache_bytes=cold_cache_mb * 1024 * 1024, cache_by_layer=True,
@@ -197,6 +205,18 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             self.layers: list[Qwen4DecoderLayerMLX] = []
             for i in range(self.config.num_hidden_layers):
                 lt = mx.load(str(self.packed_dir / f"layer_{i:02d}_packed.safetensors"))
+                if overlay_paths is not None:
+                    ov = mx.load(str(overlay_paths[i]))
+                    for key, tensor in ov.items():
+                        if tensor.dtype != mx.bfloat16:
+                            raise ValueError(f"Overlay tensor {key!r} must be bfloat16, got {tensor.dtype}")
+                        if not (key.startswith("lin.") and key.endswith(".dense")):
+                            raise ValueError(f"Unexpected overlay tensor key {key!r}")
+                        prefix = f"lin.{key.removeprefix('lin.').removesuffix('.dense')}."
+                        for stale in [k for k in lt if k.startswith(prefix)]:
+                            del lt[stale]
+                        lt[key] = tensor
+                    del ov
                 self.layers.append(Qwen4DecoderLayerMLX(
                     i, lt, layer_metas[i], steering, self.luts, self.fast_luts, self.config,
                     ple_reader=self.ple_reader, cold_store=self.cold_store,

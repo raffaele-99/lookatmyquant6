@@ -42,6 +42,7 @@ The `Qwen4-35B-A3B` engine in `runtime_mlx/qwen4/` imports only shared primitive
 - `DenseStage` and `UnifiedMoESide` concatenate weight tensors on MLX directly without CPU NumPy copies.
 - Dense layers marked for repacking skip temporary `DenseStage` construction at load time.
 - Pure-NumPy sign decoding removes intermediate array round-trips during expert loading.
+- Optional `weight_overlay` manifests in `qwen4/swift_overlay.py` validate and merge per-layer BF16 overrides at load time. See [Swift-Qwen4 BF16 Attention Overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay).
 
 ### Decode Path
 
