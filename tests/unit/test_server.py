@@ -235,6 +235,51 @@ def _call(port, method, path, body=None, headers=None):
         c.close()
 
 
+def test_qwen4_alias_follows_the_current_model() -> None:
+    messages = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 32}
+    for primary, context, effort, expected in (
+        ("qwen4-35b", 4096, "medium", "high"),
+        ("Swift-Qwen4", 262144, "max", "xhigh"),
+        ("Qwen4", 8192, "none", "off"),
+    ):
+        engine = FakeEngine()
+        engine.fmt = "qwen4-packed-1"
+        engine.args = SimpleNamespace(context=context, reasoning_effort=effort)
+        with BoundedHTTPServer(("127.0.0.1", 0), make_handler(engine, primary, ui=True)) as srv:
+            threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+            port = srv.server_port
+            origin = {"Origin": f"http://127.0.0.1:{port}"}
+            try:
+                for path in ("/models", "/v1/models"):
+                    models = json.loads(_call(port, "GET", path)[2])["data"]
+                    ids = [primary] if primary == "Qwen4" else [primary, "Qwen4"]
+                    assert [m["id"] for m in models] == ids
+                    for model in models:
+                        assert model["context_length"] == context
+                        assert model["reasoning"] is True
+                        assert model["reasoning_efforts"] == ["off", "low", "high", "xhigh"]
+                        assert model["default_reasoning_effort"] == expected
+
+                for route, body in (("chat/completions", messages), ("messages", messages), ("responses", {"input": "hi"})):
+                    path = f"/v1/{route}"
+                    req = dict(body, model="Qwen4")
+                    status, _, raw = _call(port, "POST", path, req, origin)
+                    assert status == 200 and json.loads(raw)["model"] == "Qwen4"
+                    status, _, raw = _call(port, "POST", path, dict(req, stream=True), origin)
+                    assert status == 200
+                    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: {")]
+                    first = events[0]
+                    assert first.get("response", first.get("message", first))["model"] == "Qwen4"
+
+                # The alias is request-local. Other clients still see the primary ID.
+                for name in (primary, "unknown"):
+                    status, _, raw = _call(port, "POST", "/v1/chat/completions", dict(messages, model=name))
+                    assert status == 200 and json.loads(raw)["model"] == primary
+                assert _call(port, "POST", "/v1/chat/completions", dict(messages, model="stale"), origin)[0] == 409
+            finally:
+                srv.shutdown()
+
+
 def test_network_auth_and_generation_admission():
     entered, release = threading.Event(), threading.Event()
 
