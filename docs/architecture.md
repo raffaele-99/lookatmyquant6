@@ -42,7 +42,7 @@ The `Qwen4-35B-A3B` engine in `runtime_mlx/qwen4/` imports only shared primitive
 - `DenseStage` and `UnifiedMoESide` concatenate weight tensors on MLX directly without CPU NumPy copies.
 - Dense layers marked for repacking skip temporary `DenseStage` construction at load time.
 - Pure-NumPy sign decoding removes intermediate array round-trips during expert loading.
-- Optional `weight_overlay` manifests in `qwen4/swift_overlay.py` validate and merge per-layer BF16 overrides at load time. See [Swift-Qwen4 BF16 Attention Overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay).
+- Optional `weight_overlay` manifests in `qwen4/swift_overlay.py` validate, merge, and materialise per-layer BF16 overrides at load time. See [Swift-Qwen4 BF16 Attention Overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay).
 
 ### Decode Path
 
@@ -58,6 +58,7 @@ Repacked layers:
 
 Exact BF16 fusions:
 - `in_proj_a` and `in_proj_b` fuse into one `in_proj_ab` projection across all 30 GDN layers.
+- Dense BF16 `in_proj_qkv` and `in_proj_z` overlays fuse into one projection across all 30 GDN layers.
 - `k_proj`, `v_proj`, and `index_qk_proj` fuse into one projection across all 10 full-attention layers and native MTP.
 - Final-layer hyper-connection combine fuses with `final_mixer.hc_norm`.
 
@@ -66,7 +67,6 @@ Exact BF16 fusions:
 #### Unpadded Small-Batch Matmuls
 
 Dense linear stages skip `T=2..8` to `16` padding during MTP verification.
-On MPP hardware, large vocabulary projections process two output rows per input load.
 
 #### Fused Metal Decode Kernels
 
@@ -81,8 +81,6 @@ Dedicated Metal kernels implement these decode operations:
 
 Periodic MoE `GU` projections with `n >= 1024` use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`). Accumulation uses FP32.
 
-Both expert projections share one routing plan for 9 to 256 routed slots.
-
 #### Draft Vocabulary Pruning, Sparse Verification, and SSD-Embed Reuse
 
 During MTP drafting, `DenseStage.matmul_rotated_f16_prefix` scores only the first `N` frequency buckets. The default `N = 10` covers `65,812` rows (~90 MB read instead of ~385 MB).
@@ -91,61 +89,29 @@ Target verification scores the full 248,320-token vocabulary. Sampling verificat
 
 On Macs with 24 GB RAM or less, streamed BF16 embeddings reuse draft lookups across verification and teacher forcing. This cuts `os.pread` calls per MTP cycle from 9 to 4.
 
-#### Prompt Lookup
-
-During greedy text generation, native MTP can reuse passages that match the last 12 tokens.
-`common/prompt_lookup.py` proposes up to seven tokens after a full match.
-The target splits eight-row quantised projections into four-row tiles to preserve rounding.
-During generation, MTP keeps one rewind point for rejected drafts.
-
-#### Split Checkpoints
-
-`qwen4/split_moe.py` runs resident experts while up to six workers read cold experts.
-Each disk batch holds up to 32 experts and 256 routed slots.
-Both projections share the same read buffer.
-Each layer caches frequently used experts within its share of the [memory budget](qwen4-35b-a3b.md#disk-streaming-splits-qwen4-packed-1-split).
-
-#### Text Streaming
-
-The CLI and Python API retain incomplete UTF-8 sequences between chunks.
-The server buffers tool arguments without copying the entire call for each token.
-
 ### Prefill and Long-Context Path
-
-For chunks of at least 128 tokens, a worker reads the next n-gram table batch during GPU execution.
-On Macs below 28 GiB, prefill caps unused MLX buffers at 512 MiB for inputs of at least 256 tokens.
 
 #### Dynamic-T Metal GDN Prefill
 
-Convolution, recurrence and the output gate each use one Metal launch per chunk.
-For 128-channel heads, each SIMD group updates four state rows in batches of at least 32 tokens.
-After a rejected draft, the recurrence replays only the accepted prefix.
+Each GDN layer processes an entire prefill chunk in one BF16-native Metal kernel launch.
 
 #### Neural Accelerator (MPP) MoE Prefill
 
 Whole-RAM MoE prefill uses these optimisations:
-- Up to 8,192 routed slots per dispatch
-- 64-token expert tiles from 4,096 slots, otherwise 32-token tiles
+- Prefill chunking up to `1024` tokens based on available Metal working set
 - Shared sorted expert offsets between `GU` and `DN`
 - `rtr2` and `rtr3` pair lookup tables inside `dec_mpp`
-
-Larger [prefill chunks](cli.md#prefill-chunk-size) retain the original router and MTP block sizes to preserve rounding.
 
 #### Fused Sparse-Gather QSA SDPA and Indexer Scoring
 
 A single Metal kernel computes sparse-gather online-softmax attention on `bf16`, `q8_0`, and `q4_0` KV caches.
-- Prefill tiles with more than eight queries execute in one pass.
-- Smaller tiles use an eight-way split-K reduction in 8 KB of threadgroup memory.
+- Prefill executes in one pass.
+- Decode and verification use an 8-way split-K reduction in 8 KB threadgroup memory.
 - The fused QSA indexer kernel removes 80 to 335 MB per token of FP32 copies at 64K to 256K context.
-- The indexer shares each key load across up to four queries without changing FP32 reduction order.
-- Prefill aligns uneven tiles to multiples of eight and preserves the final split-K boundary.
-- Metal reads group indices and causal lengths directly.
 
 #### Group Selection Scaling
 
-The indexer pads long rows to multiples of 1,024 groups so consecutive steps reuse the compiled graph.
-For wide rows, QSA and sampling use `common/topk.py` to rank blocks by maximum score.
-The final sort covers only the best K blocks and favours lower indices for ties.
+`score_tile` scales down to `4` so temporary buffers stay at or below 16 MiB up to 1M context. Wide rows rank candidate blocks with `common/topk.py`.
 
 ### Streaming Disk Cache Implementation
 
@@ -160,25 +126,6 @@ Run the full pure-MLX Python test suite with zero PyTorch dependency:
 ```
 
 This command runs all tests in `tests/unit/`, `tests/qwen4/`, and `tests/legacy/`. `tests/unit/test_chat_browser.py` skips automatically unless Playwright is installed.
-
-### Qwen4 Benchmarks
-
-Use the same local checkpoint, MTP and script for both revisions.
-Set `PYTHONPATH` to the source directory under test.
-Compare prompt and output hashes before comparing [timings](benchmarks.md#apple-m6-runtime-comparison).
-
-```sh
-PYTHONPATH=. .venv/bin/python tests/qwen4/benchmark_decode.py "$CHECKPOINT" "$MTP"
-
-# Fill 262,079 positions and reuse the same disk prompt cache on an external SSD.
-PYTHONPATH=. .venv/bin/python tests/qwen4/benchmark_decode.py "$CHECKPOINT" "$MTP" \
-  --length 262079 --long-cache-dir "$EXTERNAL_DIR"
-
-# Compare one resident layer with a trusted baseline source directory.
-PYTHONPATH=. .venv/bin/python tests/qwen4/benchmark_attention.py "$CHECKPOINT" "$BASELINE"
-```
-
-### macOS App
 
 Run native Swift unit tests and verify the signed macOS app bundle:
 

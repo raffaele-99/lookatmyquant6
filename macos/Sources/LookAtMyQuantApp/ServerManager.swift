@@ -18,7 +18,7 @@ public enum ServerUIState: Equatable, Sendable {
     public var pillLabel: String {
         switch self {
         case .stopped:
-            return "Stopped"
+            return "Unloaded"
         case .starting:
             return "Starting…"
         case .downloading(let progress, _, _, _):
@@ -92,6 +92,7 @@ public final class ServerManager: ObservableObject {
     @Published public var config: AppConfig
     @Published public private(set) var hardware: HardwareProfile
     @Published public private(set) var recommendation: ModelRecommendation
+    @Published public private(set) var swiftRecommendation: ModelRecommendation
     @Published public internal(set) var serverStatus: ServerStatus?
     @Published public internal(set) var uiState: ServerUIState = .stopped
     @Published public internal(set) var storageGuard: StorageGuardResult = .ok
@@ -99,6 +100,8 @@ public final class ServerManager: ObservableObject {
     @Published public private(set) var internalVolume: StorageVolume?
     @Published public private(set) var externalVolumes: [StorageVolume] = []
     @Published public private(set) var downloadStatuses: [String: LocalDownloadStatus] = [:]
+    @Published public private(set) var swiftOverlayStatuses: [String: LocalDownloadStatus] = [:]
+    @Published public private(set) var hasReusableSwiftOverlay = false
     @Published public private(set) var offlinePromptCacheStats = DiskPromptCacheStats(usedBytes: 0, snapshotCount: 0)
     @Published public private(set) var isLaunchAgentLoaded = false
     @Published public internal(set) var isActionInFlight = false
@@ -124,11 +127,13 @@ public final class ServerManager: ObservableObject {
         self.configStore = configStore
         let loadedConfig = configStore.load()
         let detectedHardware = HardwareProfile.current()
-        let rec = ModelCatalog.recommend(for: detectedHardware)
+        let rec = ModelCatalog.recommend(for: detectedHardware, swiftOverlay: false)
+        let swiftRec = ModelCatalog.recommend(for: detectedHardware, swiftOverlay: true)
 
         self.config = loadedConfig
         self.hardware = detectedHardware
         self.recommendation = rec
+        self.swiftRecommendation = swiftRec
 
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.timeoutIntervalForRequest = 1.5
@@ -147,7 +152,7 @@ public final class ServerManager: ObservableObject {
             await refreshLaunchAgentState()
             if config.onboardingCompleted && config.autoStartServer && !uiState.isRunningOrTransitioning {
                 if storageGuard.isOK && discoveredExecutable != nil {
-                    await startServer()
+                    await loadModel()
                 }
             }
         }
@@ -216,6 +221,20 @@ public final class ServerManager: ObservableObject {
         }
     }
 
+    public func recommendation(swiftOverlay: Bool) -> ModelRecommendation {
+        swiftOverlay ? swiftRecommendation : recommendation
+    }
+
+    public func isTierDownloaded(_ tier: ModelTier, swiftOverlay: Bool) -> Bool {
+        guard downloadStatuses[tier.repoId]?.isAvailableLocally == true else {
+            return false
+        }
+        if tier.effectiveSwiftOverlay(swiftOverlay) {
+            return swiftOverlayStatuses[tier.repoId]?.isAvailableLocally == true
+        }
+        return true
+    }
+
     public func refreshOfflineCacheAndDownloads() {
         let hfHomeURL = ModelCatalog.resolvedHuggingFaceHome(configuredHfHome: config.hfHome)
         let configuredModel = config.model
@@ -224,6 +243,7 @@ public final class ServerManager: ObservableObject {
 
         Task.detached(priority: .utility) {
             var statuses: [String: LocalDownloadStatus] = [:]
+            var swiftStatuses: [String: LocalDownloadStatus] = [:]
             for tier in ModelCatalog.allTiers {
                 let effectiveRepo = tier.effectiveRepoId(fullTable: fullTable)
                 let status = ModelCatalog.localDownloadStatus(for: effectiveRepo, hfHome: hfHomeURL)
@@ -232,10 +252,14 @@ public final class ServerManager: ObservableObject {
                     // Also check compact repo if FullTable isn't downloaded yet.
                     statuses[effectiveRepo] = status
                 }
+                if tier.supportsSwiftOverlay {
+                    swiftStatuses[tier.repoId] = ModelCatalog.localSwiftOverlayStatus(for: effectiveRepo, hfHome: hfHomeURL)
+                }
             }
             if !configuredModel.isEmpty && statuses[configuredModel] == nil {
                 statuses[configuredModel] = ModelCatalog.localDownloadStatus(for: configuredModel, hfHome: hfHomeURL)
             }
+            let reusableSwift = ModelCatalog.hasAnyReusableSwiftOverlay(hfHome: hfHomeURL)
 
             let cacheStats: DiskPromptCacheStats
             if let cacheDir, !cacheDir.isEmpty {
@@ -253,6 +277,8 @@ public final class ServerManager: ObservableObject {
 
             await MainActor.run { [weak self] in
                 self?.downloadStatuses = statuses
+                self?.swiftOverlayStatuses = swiftStatuses
+                self?.hasReusableSwiftOverlay = reusableSwift
                 self?.offlinePromptCacheStats = cacheStats
             }
         }

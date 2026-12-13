@@ -36,7 +36,7 @@ from ..common.trellis_dense import trellis_dense_matmul
 from .kernels import _q4_rht2048_multi_k
 from .ops import _block16_rht_in_mx, _dense_linear, _projection_rows
 
-_FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, "lm6", "lm8"}
+_FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, "lm5", "lm6", "lm8"}
 
 
 def _can_use_dense_stage_mx(fmt: str, n: int) -> bool:
@@ -45,7 +45,7 @@ def _can_use_dense_stage_mx(fmt: str, n: int) -> bool:
 
 def _dense_stage_item(fmt: str, m: int, tensors: dict[str, Any], luts: dict[str, mx.array]) -> dict[str, Any]:
     item: dict[str, Any] = {"fmt": fmt, "m": m, "codes": tensors["codes"], "scales": tensors["scales"]}
-    if fmt in ("lm6", "lm8"):
+    if fmt in ("lm5", "lm6", "lm8"):
         item["levels"] = tensors.get("lut", luts.get(fmt))
     elif "lut" in tensors:
         item["lut"] = tensors["lut"]
@@ -176,7 +176,7 @@ class PackedQwen4LinearMLX:
         # Keep individual projection and Q8 repack entry points usable as views
         # of the owning stage. DenseStage appends four read-ahead words.
         words = padded_codes[:-4].reshape(self.m, -1)
-        self.codes = words.view(mx.uint8) if self.fmt in ("lm6", "lm8") else words
+        self.codes = words.view(mx.uint8) if self.codes.dtype == mx.uint8 else words
         self.scales = scales
         self._stage_item.update(codes=self.codes, scales=scales)
         if self._stage is not None:
@@ -244,7 +244,7 @@ class FusedDenseStageMLX:
             self.stage = _Qwen4DenseStage(items, self.n, fast_luts)
             word = 0
             for lin, (lo, hi) in zip(linears, self.stage.slices):
-                n_words = lin.codes.size // 4 if lin.fmt in ("lm6", "lm8") else lin.codes.size
+                n_words = lin.codes.size // 4 if lin.codes.dtype == mx.uint8 else lin.codes.size
                 lin._use_stage_storage(self.stage.codes[word : word + n_words + 4], self.stage.scales[lo:hi])
                 word += n_words
             self.s_in_stack = mx.stack([lin.s_in.astype(mx.float32) for lin in linears], axis=0)  # [n_mats, n]

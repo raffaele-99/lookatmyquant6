@@ -182,6 +182,27 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
     return info
 
 
+def _reject_split_swift_spec(path_or_repo: str | Path) -> None:
+    from .catalog import lookup_variant
+
+    variant = lookup_variant(str(path_or_repo))
+    if variant is not None and variant.is_split:
+        raise ValueError(
+            "Swift BF16 attention overlay requires a whole Qwen4 checkpoint "
+            "(18.6GB, 14.0GB, or 11.8GB); split checkpoints are not supported."
+        )
+
+
+def _apply_swift_overlay_if_requested(model_path: Path, fmt: str, *, swift: bool) -> Path:
+    if not swift:
+        return model_path
+    if fmt != "qwen4-packed-1":
+        raise ValueError("Swift BF16 attention overlay requires a whole packed Qwen4 model")
+    from .qwen4.swift_overlay import ensure_swift_overlay
+
+    return ensure_swift_overlay(model_path)
+
+
 def load(
     path_or_repo: str | Path,
     *,
@@ -194,10 +215,14 @@ def load(
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
     ple_table: str | Path | None = None,
+    swift: bool = False,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
+    if swift:
+        _reject_split_swift_spec(path_or_repo)
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
+    directory = _apply_swift_overlay_if_requested(directory, fmt, swift=swift)
     if fmt in ("qwen4-mtp-1", "qwen4-drafter-nvfp4r-1"):
         raise ValueError("Pass the packed Qwen4 text model as the model and its drafter with --drafter")
     if fmt == "qwen4-vision-1":
@@ -514,10 +539,14 @@ class Runtime:
         ple_table: str | Path | None = None,
         vision: str | Path | None = None,
         vision_mode: str = "auto",
+        swift: bool = False,
     ) -> Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
+        if swift:
+            _reject_split_swift_spec(model)
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
+        model_path = _apply_swift_overlay_if_requested(model_path, fmt, swift=swift)
         from .qwen4.codec import QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
 
         if drafter in ("mtp", QWEN4_MTP_REPO) and fmt != "qwen4-packed-1":

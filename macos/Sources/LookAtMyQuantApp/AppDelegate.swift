@@ -135,17 +135,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         if serverManager.uiState.isRunningOrTransitioning {
-            let stopItem = NSMenuItem(title: "Stop Server", action: #selector(menuStopServer), keyEquivalent: "")
-            stopItem.target = self
-            menu.addItem(stopItem)
+            let unloadItem = NSMenuItem(title: "Unload Model", action: #selector(menuUnloadModel), keyEquivalent: "")
+            unloadItem.target = self
+            unloadItem.isEnabled = !serverManager.isActionInFlight
+            menu.addItem(unloadItem)
 
-            let restartItem = NSMenuItem(title: "Restart Server", action: #selector(menuRestartServer), keyEquivalent: "")
-            restartItem.target = self
-            menu.addItem(restartItem)
+            let reloadItem = NSMenuItem(title: "Reload Model", action: #selector(menuReloadModel), keyEquivalent: "")
+            reloadItem.target = self
+            reloadItem.isEnabled = !serverManager.isActionInFlight
+            menu.addItem(reloadItem)
         } else {
-            let startItem = NSMenuItem(title: "Start Server", action: #selector(menuStartServer), keyEquivalent: "")
-            startItem.target = self
-            menu.addItem(startItem)
+            let loadItem = NSMenuItem(title: "Load Model", action: #selector(menuLoadModel), keyEquivalent: "")
+            loadItem.target = self
+            loadItem.isEnabled = !serverManager.isActionInFlight
+            menu.addItem(loadItem)
         }
 
         menu.addItem(.separator())
@@ -187,16 +190,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = nil
     }
 
-    @objc private func menuStartServer() {
-        Task { await serverManager.startServer() }
+    @objc private func menuLoadModel() {
+        Task { await serverManager.loadModel() }
     }
 
-    @objc private func menuStopServer() {
-        Task { await serverManager.stopServer() }
+    @objc private func menuUnloadModel() {
+        Task { await serverManager.unloadModel() }
     }
 
-    @objc private func menuRestartServer() {
-        Task { await serverManager.restartServer() }
+    @objc private func menuReloadModel() {
+        Task { await serverManager.reloadModel() }
     }
 
     @objc private func menuOpenChat() {
@@ -242,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let hosting = NSHostingController(rootView: view)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 580, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 560),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false

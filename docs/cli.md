@@ -21,26 +21,10 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 | Parameter | < 28 GiB RAM (24 GB Mac) | >= 28 GiB RAM (32 GB+ Mac) | Override |
 |---|---|---|---|
 | BF16 embeddings (1.02 GB) | Streamed (`os.pread`) | GPU-resident | `LAMQ_QWEN4_GPU_EMBED` |
-| Prefill chunk size | `256` to `1024` tokens | `256` to `1024` tokens | `--prefill-chunk N` |
+| Prefill chunk size | Auto (`256`–`1024`) | Auto (`256`–`1024`) | `--prefill-chunk N` |
 | KV cache format | `q8_0` | `q8_0` | `--global-kv` |
-| Native MTP on whole checkpoints | Enabled | Enabled | `--no-mtp`, `--draft-steps` |
-| Native MTP on split checkpoints | Disabled | Disabled | `--mtp` |
+| Native MTP (whole / split) | Enabled / Disabled | Enabled / Disabled | `--no-mtp`, `--mtp`, `--draft-steps` |
 | Server context limit | `262144` tokens | `262144` tokens | `--context N` |
-
-### Prefill Chunk Size
-
-MPP Macs with at least 24 GiB select the chunk size from the recommended Metal working set.
-The runtime subtracts active MLX memory and pending KV allocations.
-Split checkpoints reserve another 512 MiB for cold experts and disk reads.
-
-| Remaining Metal working set | Tokens per chunk |
-|---|---:|
-| Below 1,280 MiB | 256 |
-| 1,280 MiB to below 2 GiB | 512 |
-| At least 2 GiB | 1,024 |
-
-Other Macs use 256 tokens below 28 GiB and 512 tokens otherwise.
-Use a fixed chunk size for repeatable comparisons.
 
 ## CLI Examples
 
@@ -73,15 +57,15 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 ### Model and Memory
 
 - `--global-kv MODE` (default: `q8_0`): Set the KV cache format to `q8_0`, `bf16`, or `q4_0`.
-- `--prefill-chunk N` overrides the [automatic prefill chunk size](#prefill-chunk-size).
+- `--prefill-chunk N` (default: auto): Set prompt tokens processed per chunk (`256`, `512`, or `1024` automatically).
 - `--router-mode MODE`: Select `stock`, `balanced`, or `fast` routing for disk-streaming splits.
 - `--full-table`: Use the 40.96 GB BF16 n-gram table instead of the 6.88 GB compact table.
 - `--ple-table PATH_OR_REPO`: Override the n-gram table directory or Hugging Face repository.
+- `--swift`: Apply the [Swift-Qwen4 BF16 attention overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay) to a whole checkpoint.
 
 ### Speculative Decoding
 
-- `--draft-steps N` sets a fixed draft length and disables [prompt lookup](architecture.md#prompt-lookup).
-  Native MTP normally proposes three tokens per verification.
+- `--draft-steps N` (default: `3`): Set draft tokens per verification step.
 - `--no-mtp`: Disable the native MTP drafter on whole checkpoints.
 - `--mtp`: Enable the native MTP drafter on disk-streaming splits.
 
@@ -131,3 +115,4 @@ for chunk in rt.stream("Solve 3x + 4y = 31 and 5x - 2y = 17.", max_tokens=1536):
 ```
 
 Pass `global_kv="bf16"` or `global_kv="q4_0"` to `Runtime.load` to override the `q8_0` default.
+Pass `swift=True` to enable the Swift BF16 attention overlay on whole checkpoints.

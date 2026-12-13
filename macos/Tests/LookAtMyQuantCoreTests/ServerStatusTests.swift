@@ -15,6 +15,7 @@ final class ServerStatusTests: XCTestCase {
           "model_id": "Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
           "model_path": "/path/to/snapshot",
           "format": "qwen4-packed-1",
+          "swift_overlay": true,
           "device_name": "Apple M6",
           "host": "127.0.0.1",
           "port": 8080,
@@ -56,6 +57,7 @@ final class ServerStatusTests: XCTestCase {
         XCTAssertEqual(status.pid, 12345)
         XCTAssertEqual(status.uptimeSeconds, 120.5, accuracy: 0.01)
         XCTAssertEqual(status.modelId, "Qwen4-35B-A3B-LookAtMyQuant-14.0GB")
+        XCTAssertTrue(status.swiftOverlay)
         XCTAssertEqual(status.deviceName, "Apple M6")
         XCTAssertTrue(status.uiEnabled)
         XCTAssertEqual(status.contextLength, 262_144)

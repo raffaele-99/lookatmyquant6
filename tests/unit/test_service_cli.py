@@ -76,6 +76,8 @@ def test_config_round_trip_and_ssd_safe_defaults(tmp_path: Path) -> None:
     # Never default large disk caches to internal SSD without opt-in
     assert cfg.prompt_cache_dir is None
     assert cfg.hf_home is None
+    assert cfg.auto_start_server is False
+    assert cfg.swift_overlay is False
     assert cfg.model.endswith("-14.0GB")
     assert cfg.port == 8080
     assert cfg.ui is True
@@ -203,7 +205,11 @@ def test_plist_generation_and_serve_argv(tmp_path: Path) -> None:
     assert "--prompt-cache-gb" in argv and "30.0" in argv
     assert "--full-table" in argv
     assert "--router-mode" in argv and "balanced" in argv
+    assert "--swift" not in argv
     assert "--ui" in argv
+
+    cfg.swift_overlay = True
+    assert "--swift" in build_serve_argv(cfg)
 
     # When prompt_cache_dir is None (default), --prompt-cache-dir is omitted
     cfg_no_cache = ServiceConfig.default_for_hardware(ram_gb=24.0)
@@ -328,3 +334,64 @@ def test_service_run_exits_cleanly_when_external_drive_disconnected(tmp_path: Pa
     assert rc == 0  # Clean exit so launchd KeepAlive(SuccessfulExit=false) does not spin-loop
     mock_serve.assert_not_called()
     assert "NonExistentTestVolumeXYZ" in capsys.readouterr().err
+
+
+def test_swift_catalog_recommendations_overlay_scan_and_service_install(tmp_path: Path) -> None:
+    from runtime_mlx.catalog import SWIFT_OVERLAY_REVISION_PREFIX, swift_overlays_dir
+
+    v32, r32 = recommend_qwen4(32.0, swift=True)
+    assert v32.repo_id.endswith("-18.6GB") and r32 is None
+    v24, r24 = recommend_qwen4(24.0, swift=True)
+    assert v24.repo_id.endswith("-11.8GB") and r24 is None
+
+    by_short = {v.short_name: v for v in QWEN4_CATALOG}
+    assert fit_rating(by_short["11.8 GB"], 24.0, swift=True) == "ideal"
+    assert fit_rating(by_short["14.0 GB"], 24.0, swift=True) == "fits"
+    assert fit_rating(by_short["18.6 GB"], 24.0, swift=True) == "too_large"
+    assert fit_rating(by_short["3.5 GB Split"], 24.0, swift=True) == "too_large"
+
+    hf_root = tmp_path / "hf"
+    ov_dir = swift_overlays_dir(hf_root) / f"swift-shinmegamiboson--Qwen4-35B-A3B-LookAtMyQuant-11.8GB-abc123-{SWIFT_OVERLAY_REVISION_PREFIX}"
+    ov_dir.mkdir(parents=True)
+    (ov_dir / "manifest.json").write_text('{"format":"qwen4-packed-1","weight_overlay":{"kind":"layer_linear_overlay"}}')
+    (ov_dir / "layer_00_overlay.safetensors").write_bytes(b"z" * 1024)
+    scanned = scan_local_models(hf_root)
+    assert scanned["shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB"]["swift_overlay_ready"] is True
+    assert scanned["shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB"]["swift_overlay_bytes"] >= 1024
+    assert scanned["shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB"]["swift_overlay_ready"] is False
+
+    env = {
+        "LAMQ_CONFIG_DIR": str(tmp_path / "config"),
+        "LAMQ_LOG_DIR": str(tmp_path / "logs"),
+        "LAMQ_LAUNCH_AGENTS_DIR": str(tmp_path / "agents"),
+    }
+    with (
+        patch.dict(os.environ, env, clear=False),
+        patch("runtime_mlx.service.platform.system", return_value="Darwin"),
+    ):
+        assert cli_main([
+            "service", "install",
+            "--model", "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB",
+            "--swift",
+        ]) == 0
+        cfg_path = tmp_path / "config" / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        assert cfg["swift_overlay"] is True
+
+        # Switching to a split model without --swift automatically clears swift_overlay.
+        assert cli_main([
+            "service", "install",
+            "--model", "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB",
+        ]) == 0
+        cfg = json.loads(cfg_path.read_text())
+        assert cfg["swift_overlay"] is False
+
+        # Explicitly requesting --swift with a split checkpoint errors cleanly.
+        import pytest
+
+        with pytest.raises(SystemExit):
+            cli_main([
+                "service", "install",
+                "--model", "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB",
+                "--swift",
+            ])

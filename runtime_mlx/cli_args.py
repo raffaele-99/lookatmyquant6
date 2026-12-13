@@ -84,6 +84,11 @@ def add_qwen4_args(parser: argparse.ArgumentParser) -> None:
         const=QWEN4_FULL_TABLE_REPO,
         help="use the published full 16-bit Qwen4 n-gram fact table",
     )
+    parser.add_argument(
+        "--swift",
+        action="store_true",
+        help="apply the Swift-Qwen4-35B-A3B BF16 attention overlay (whole checkpoints only)",
+    )
 
 
 def add_vision_args(parser: argparse.ArgumentParser) -> None:
@@ -119,6 +124,8 @@ def qwen4_load_kwargs(args: argparse.Namespace) -> dict:
         options["vision"] = args.vision
     if getattr(args, "vision_mode", "auto") != "auto":
         options["vision_mode"] = args.vision_mode
+    if getattr(args, "swift", False):
+        options["swift"] = True
     return options
 
 
@@ -169,6 +176,10 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
         raise ValueError("--prefill-chunk must be -1, 0, or a positive token count")
 
     started = time.perf_counter()
+    if getattr(args, "swift", False):
+        from .runtime import _reject_split_swift_spec
+
+        _reject_split_swift_spec(args.model)
     path = resolve_path(args.model)
     if detect_format(path) != "qwen4-packed-1":
         raise ValueError("MLX benchmarking requires a packed Qwen4 model")

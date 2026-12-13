@@ -1077,3 +1077,97 @@ def test_lm_head_repack_draft_cfg_and_drafter_cache_edge_cases(tmp_path: Path, m
     assert matched_bad == 0
     assert cache2.seen_tokens == 0
     assert d_kv2.seen == 0 and d_kv2.last_hidden is None
+
+
+def test_lm5_dense_stage_and_lm_head_draft_vocab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from runtime_mlx import lamq as L
+
+    rng = np.random.default_rng(23)
+    m, n = 64, 512
+    q = rng.integers(0, 32, size=(m, n), dtype=np.int32)
+    codes_u32 = L.pack_codes(q, 5)
+    scales_np = rng.uniform(0.02, 0.25, size=(m,)).astype(np.float16)
+    levels_np = np.linspace(-1.5, 1.5, 32, dtype=np.float32)
+    w_ref = levels_np.astype(np.float16)[q].astype(np.float32) * scales_np.astype(np.float32)[:, None]
+    fast_luts = build_fast_luts({})
+
+    for codes_mx in (mx.array(codes_u32.view(np.int32)), mx.array(codes_u32.view(np.uint8))):
+        stage = DenseStage(
+            [{"fmt": "lm5", "m": m, "codes": codes_mx, "scales": mx.array(scales_np), "levels": mx.array(levels_np)}],
+            n,
+            fast_luts,
+        )
+        w_deq = np.array(stage.dequant_f16(), dtype=np.float32)
+        assert float(np.max(np.abs(w_deq - w_ref.astype(np.float16).astype(np.float32)))) == 0.0
+        for T in (1, 4, 8, 12, 40):
+            x = mx.array(rng.standard_normal((T, n)).astype(np.float16))
+            y = np.array(stage.matmul_rotated_f16(x, T), dtype=np.float32)
+            y_ref = np.array(x, dtype=np.float32) @ w_ref.T
+            rel = float(np.max(np.abs(y - y_ref)) / (np.max(np.abs(y_ref)) + 1e-6))
+            assert rel < 2e-3, f"lm5 DenseStage T={T} rel={rel}"
+            if T == 12:
+                y_sg8 = np.array(stage.matmul_rotated_sg8_f16(stage._pack_x_for_sg8(x, T, 2), T=T, nt=2), dtype=np.float32)
+                rel_sg8 = float(np.max(np.abs(y_sg8 - y_ref)) / (np.max(np.abs(y_ref)) + 1e-6))
+                assert rel_sg8 < 2e-3, f"lm5 DenseStage sg8 rel={rel_sg8}"
+
+    # Verify a mixed fp16 + lm8 + lm6 + lm5 head fuses into one stage and enables draft_logits.
+    V, D = 192, 256
+    head_dir = tmp_path / "head_lm5"
+    head_dir.mkdir()
+    luts = {
+        "lm5": mx.array(np.linspace(-1.2, 1.2, 32, dtype=np.float32)),
+        "lm6": mx.array(np.linspace(-1.2, 1.2, 64, dtype=np.float32)),
+        "lm8": mx.array(np.linspace(-1.2, 1.2, 256, dtype=np.float32)),
+    }
+    perm = rng.permutation(V).astype(np.int32)
+    b_sizes = [16, 32, 48, 48, 48]
+    head_meta = {
+        "shape": [V, D],
+        "buckets": [
+            {"bucket": 0, "fmt": "fp16", "rows": b_sizes[0]},
+            {"bucket": 1, "fmt": "lm8", "rows": b_sizes[1]},
+            {"bucket": 2, "fmt": "lm6", "rows": b_sizes[2]},
+            {"bucket": 3, "fmt": "lm5", "rows": b_sizes[3]},
+            {"bucket": 4, "fmt": "lm5", "rows": b_sizes[4]},
+        ],
+    }
+    (head_dir / "head_meta.json").write_text(json.dumps(head_meta))
+    tensors: dict[str, mx.array] = {}
+    off = 0
+    for idx, bm in enumerate(head_meta["buckets"]):
+        rows = bm["rows"]
+        fmt = bm["fmt"]
+        tensors[f"b{idx}.rows"] = mx.array(perm[off : off + rows], dtype=mx.int32)
+        off += rows
+        if fmt == "fp16":
+            tensors[f"b{idx}.dense"] = mx.array(rng.standard_normal((rows, D)).astype(np.float32) * 0.2, dtype=mx.float16)
+        else:
+            tensors[f"b{idx}.scales"] = mx.array(rng.uniform(0.05, 0.2, size=(rows,)).astype(np.float16))
+            tensors[f"b{idx}.s_in"] = mx.array(rng.choice([-1.0, 1.0], size=(D,)).astype(np.float32))
+            if fmt == "lm8":
+                tensors[f"b{idx}.codes"] = mx.array(rng.integers(0, 256, size=(rows, D), dtype=np.uint8))
+            elif fmt == "lm6":
+                q6 = rng.integers(0, 64, size=(rows, D), dtype=np.int32)
+                tensors[f"b{idx}.codes"] = mx.array(L.pack_codes(q6, 6).view(np.uint8))
+            else:
+                q5 = rng.integers(0, 32, size=(rows, D), dtype=np.int32)
+                tensors[f"b{idx}.codes"] = mx.array(L.pack_codes(q5, 5).view(np.int32))
+    mx.save_safetensors(str(head_dir / "head_packed.safetensors"), tensors)
+
+    monkeypatch.setenv("LAMQ_QWEN4_REPACK_HEAD", "0")
+    monkeypatch.setenv("LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS", "4")
+    head = PackedQwen4LMHeadMLX(head_dir, luts, fast_luts)
+    assert len(head._fast_groups) == 2
+    assert head.can_draft_vocab is True
+
+    x1 = mx.array(rng.standard_normal((1, 1, D)).astype(np.float32) * 0.4, dtype=mx.bfloat16)
+    y_full = head(x1)
+    y_draft, d_ids = head.draft_logits(x1)
+    mx.eval(y_full, y_draft, d_ids)
+    assert int(d_ids.size) == sum(b_sizes[:4])
+    assert float(mx.max(mx.abs(y_full[0, 0, d_ids] - y_draft[0, 0])).item()) < 2e-2
+
+    x4 = mx.array(rng.standard_normal((1, 4, D)).astype(np.float32) * 0.4, dtype=mx.bfloat16)
+    y4 = head(x4)
+    mx.eval(y4)
+    assert y4.shape == (1, 4, V) and not bool(mx.any(mx.isnan(y4)).item())

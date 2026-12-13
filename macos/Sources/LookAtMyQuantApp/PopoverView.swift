@@ -9,11 +9,31 @@ struct PopoverView: View {
     @State private var copiedAPI = false
     @State private var confirmClearCache = false
 
-    private var activeModelDisplay: String {
-        if let modelId = serverManager.serverStatus?.modelId, !modelId.isEmpty {
-            return ModelCatalog.displayName(for: modelId)
+    private var isCustomLocalOverlay: Bool {
+        ModelCatalog.tier(matching: serverManager.config.model) == nil
+            && ModelCatalog.isLocalOverlayDirectory(serverManager.config.model)
+    }
+
+    private var activeSwiftOverlay: Bool {
+        if let status = serverManager.serverStatus {
+            return status.swiftOverlay
         }
-        return ModelCatalog.displayName(for: serverManager.config.model)
+        if let tier = ModelCatalog.tier(matching: serverManager.config.model) {
+            return tier.effectiveSwiftOverlay(serverManager.config.swiftOverlay)
+        }
+        return serverManager.config.swiftOverlay || isCustomLocalOverlay
+    }
+
+    private var activeModelDisplay: String {
+        if let statusModel = serverManager.serverStatus?.model,
+           let tier = ModelCatalog.tier(matching: statusModel)
+        {
+            return tier.displayName(swiftOverlay: activeSwiftOverlay)
+        }
+        if let modelId = serverManager.serverStatus?.modelId, !modelId.isEmpty {
+            return ModelCatalog.displayName(for: modelId, swiftOverlay: activeSwiftOverlay)
+        }
+        return ModelCatalog.displayName(for: serverManager.config.model, swiftOverlay: activeSwiftOverlay)
     }
 
     private var activeStatsLine: String? {
@@ -167,7 +187,10 @@ struct PopoverView: View {
     // MARK: - Model & Controls
 
     private var modelAndControlsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let useSwift = serverManager.config.swiftOverlay
+        let activeRec = serverManager.recommendation(swiftOverlay: useSwift)
+
+        return VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .center, spacing: 6) {
                     Text(activeModelDisplay)
@@ -178,12 +201,24 @@ struct PopoverView: View {
                     Menu("Model") {
                         ForEach(ModelCatalog.allTiers) { tier in
                             let isCurrent = ModelCatalog.tier(matching: serverManager.config.model)?.repoId == tier.repoId
-                            let isRecommended = serverManager.recommendation.primaryTier.repoId == tier.repoId
-                            let title = isRecommended ? "\(tier.shortName) (Recommended)" : tier.shortName
+                            let isRecommended = activeRec.primaryTier.repoId == tier.repoId
+                                && (!useSwift || tier.supportsSwiftOverlay)
+                            let suffix: String = {
+                                if useSwift && !tier.supportsSwiftOverlay {
+                                    return " (Stock)"
+                                }
+                                return isRecommended ? " (Recommended)" : ""
+                            }()
+                            let title = "\(tier.shortName)\(suffix)"
                             Button {
                                 Task {
                                     let router = tier.recommendedRouterMode(for: serverManager.hardware)
-                                    await serverManager.switchModel(to: tier.repoId, routerMode: router)
+                                    let targetSwift = tier.effectiveSwiftOverlay(useSwift)
+                                    await serverManager.switchModel(
+                                        to: tier.effectiveRepoId(fullTable: serverManager.config.fullTable),
+                                        routerMode: router,
+                                        swiftOverlay: targetSwift
+                                    )
                                 }
                             } label: {
                                 if isCurrent {
@@ -209,30 +244,47 @@ struct PopoverView: View {
                 }
             }
 
+            if !isCustomLocalOverlay {
+                Picker("Variant", selection: Binding(
+                    get: { serverManager.config.swiftOverlay },
+                    set: { enabled in
+                        Task { await serverManager.setSwiftOverlay(enabled) }
+                    }
+                )) {
+                    Text("Stock").tag(false)
+                    Text("Swift").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .disabled(serverManager.isActionInFlight)
+                .help("Choose Stock quantised weights or Swift BF16 attention overlay (whole checkpoints).")
+            }
+
             HStack(spacing: 8) {
                 if serverManager.uiState.isRunningOrTransitioning {
                     Button {
-                        Task { await serverManager.stopServer() }
+                        Task { await serverManager.unloadModel() }
                     } label: {
-                        Text("Stop")
+                        Text("Unload Model")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
                     .disabled(serverManager.isActionInFlight)
 
                     Button {
-                        Task { await serverManager.restartServer() }
+                        Task { await serverManager.reloadModel() }
                     } label: {
-                        Text("Restart")
+                        Text("Reload")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
                     .disabled(serverManager.isActionInFlight)
                 } else {
                     Button {
-                        Task { await serverManager.startServer() }
+                        Task { await serverManager.loadModel() }
                     } label: {
-                        Text("Start Server")
+                        Text("Load Model")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -272,7 +324,7 @@ struct PopoverView: View {
                             .font(.subheadline.monospacedDigit())
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Idle")
+                        Text("Unloaded")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }

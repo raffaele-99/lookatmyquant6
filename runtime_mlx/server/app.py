@@ -135,6 +135,7 @@ class ServerState:
         host: str = "127.0.0.1",
         port: int = 0,
         ui_enabled: bool = False,
+        swift_overlay: bool = False,
         phase: str = "ready",
         engine: Any = None,
     ) -> None:
@@ -145,6 +146,7 @@ class ServerState:
         self.host = host
         self.port = port
         self.ui_enabled = ui_enabled
+        self.swift_overlay = bool(swift_overlay)
         self.phase = phase
         self.error: str | None = None
         self.engine = engine
@@ -227,6 +229,7 @@ class ServerState:
                 "current_file": self.download_current_file,
             }
             model_spec, model_id, host, port, ui_enabled = self.model, self.model_id, self.host, self.port, self.ui_enabled
+            swift_overlay = self.swift_overlay
             uptime = max(0.0, time.monotonic() - self.started_at)
 
         if last_tps is None and engine is not None:
@@ -237,6 +240,9 @@ class ServerState:
         dev_name, mem = _mlx_telemetry()
         args = getattr(engine, "args", None) if engine is not None else None
         model_obj = getattr(engine, "m", None) if engine is not None else None
+        manifest = getattr(model_obj, "manifest", None) if model_obj is not None else None
+        if isinstance(manifest, dict) and manifest.get("weight_overlay") is not None:
+            swift_overlay = True
         packed_dir = getattr(model_obj, "packed_dir", None) if model_obj is not None else None
         embed_obj = getattr(model_obj, "embed", None) if model_obj is not None else None
         embed_mode = None
@@ -263,6 +269,7 @@ class ServerState:
             "model_id": model_id,
             "model_path": str(packed_dir) if packed_dir is not None else None,
             "format": getattr(engine, "fmt", None) if engine is not None else None,
+            "swift_overlay": swift_overlay,
             "device_name": dev_name,
             "host": host,
             "port": port,
@@ -334,41 +341,97 @@ def _make_hf_progress_tqdm(state: ServerState, model_spec: str, total_bytes: int
     return _ServerProgressTqdm
 
 
-def resolve_model_with_progress(model_spec: str, state: ServerState) -> str:
+def _default_model_id(model_spec: str, *, swift: bool = False) -> str:
+    leaf = model_spec.rstrip("/").split("/")[-1]
+    if not swift or leaf.lower().startswith("swift-"):
+        return leaf
+    if leaf.startswith("Qwen4-"):
+        return f"Swift-{leaf}"
+    return f"{leaf}-swift"
+
+
+def resolve_model_with_progress(
+    model_spec: str,
+    state: ServerState,
+    *,
+    swift: bool = False,
+    cancel_check: Any = None,
+) -> str:
     """Resolve a local path or download a Hugging Face repo while updating `ServerState` progress."""
+    if swift:
+        from ..catalog import lookup_variant
+
+        variant = lookup_variant(model_spec)
+        if variant is not None and variant.is_split:
+            raise ValueError(
+                "Swift BF16 attention overlay requires a whole Qwen4 checkpoint "
+                "(18.6GB, 14.0GB, or 11.8GB); split checkpoints are not supported."
+            )
+
     p = Path(model_spec).expanduser()
     if p.exists():
-        return str(p)
-    if not (model_spec.count("/") == 1 and not model_spec.startswith((".", "/", "~"))):
+        resolved = str(p)
+    elif not (model_spec.count("/") == 1 and not model_spec.startswith((".", "/", "~"))):
         raise FileNotFoundError(f"model path does not exist: {model_spec}")
+    else:
+        from huggingface_hub import HfApi, snapshot_download
 
-    from huggingface_hub import HfApi, snapshot_download
+        resolved = None
+        try:
+            resolved = str(snapshot_download(repo_id=model_spec, local_files_only=True))
+        except Exception:
+            pass
+
+        if resolved is None:
+            state.set_phase("downloading")
+            total_bytes = 0
+            try:
+                info = HfApi().model_info(model_spec, files_metadata=True)
+                for sib in getattr(info, "siblings", None) or ():
+                    sz = getattr(sib, "size", None)
+                    if isinstance(sz, int) and sz > 0:
+                        total_bytes += sz
+            except Exception:
+                total_bytes = 0
+            state.set_download(active=True, completed_bytes=0, total_bytes=total_bytes, current_file=model_spec)
+            server_log(f"downloading {model_spec}" + (f" ({total_bytes / 1e9:.2f} GB)" if total_bytes else ""))
+
+            progress_cls = _make_hf_progress_tqdm(state, model_spec, total_bytes)
+            try:
+                resolved = str(snapshot_download(repo_id=model_spec, tqdm_class=progress_cls))
+            finally:
+                state.set_download(active=False)
+
+    if not swift:
+        return resolved
+
+    from ..runtime import detect_format
+
+    if detect_format(resolved) != "qwen4-packed-1":
+        raise ValueError("Swift BF16 attention overlay requires a whole packed Qwen4 model")
+
+    from ..qwen4.swift_overlay import ensure_swift_overlay
+
+    downloading_started = [False]
+
+    def _on_swift_progress(completed: int, total: int, label: str) -> None:
+        if not downloading_started[0]:
+            downloading_started[0] = True
+            state.set_phase("downloading")
+            server_log(f"building Swift BF16 attention overlay ({total / 1e9:.2f} GB)")
+        state.set_download(active=True, completed_bytes=completed, total_bytes=total, current_file=label)
 
     try:
-        cached = snapshot_download(repo_id=model_spec, local_files_only=True)
-        return str(cached)
-    except Exception:
-        pass
-
-    state.set_phase("downloading")
-    total_bytes = 0
-    try:
-        info = HfApi().model_info(model_spec, files_metadata=True)
-        for sib in getattr(info, "siblings", None) or ():
-            sz = getattr(sib, "size", None)
-            if isinstance(sz, int) and sz > 0:
-                total_bytes += sz
-    except Exception:
-        total_bytes = 0
-    state.set_download(active=True, completed_bytes=0, total_bytes=total_bytes, current_file=model_spec)
-    server_log(f"downloading {model_spec}" + (f" ({total_bytes / 1e9:.2f} GB)" if total_bytes else ""))
-
-    progress_cls = _make_hf_progress_tqdm(state, model_spec, total_bytes)
-    try:
-        local_dir = snapshot_download(repo_id=model_spec, tqdm_class=progress_cls)
+        overlay_path = ensure_swift_overlay(
+            resolved,
+            progress_cb=_on_swift_progress,
+            cancel_check=cancel_check,
+            quiet=True,
+        )
     finally:
-        state.set_download(active=False)
-    return str(local_dir)
+        if downloading_started[0]:
+            state.set_download(active=False)
+    return str(overlay_path)
 
 
 class BoundedHTTPServer(ThreadingHTTPServer):
@@ -515,13 +578,24 @@ def serve(args: argparse.Namespace) -> int:
         args.prompt_cache_dir = None
 
     original_model = str(args.model)
-    model_id = args.model_id or original_model.rstrip("/").split("/")[-1]
+    swift_enabled = bool(getattr(args, "swift", False))
+    if swift_enabled:
+        from ..catalog import lookup_variant
+
+        variant = lookup_variant(original_model)
+        if variant is not None and variant.is_split:
+            raise ValueError(
+                "Swift BF16 attention overlay requires a whole Qwen4 checkpoint "
+                "(18.6GB, 14.0GB, or 11.8GB); split checkpoints are not supported."
+            )
+    model_id = args.model_id or _default_model_id(original_model, swift=swift_enabled)
     state = ServerState(
         model=original_model,
         model_id=model_id,
         host=args.host,
         port=args.port,
         ui_enabled=bool(args.ui),
+        swift_overlay=swift_enabled,
         phase="starting",
     )
     handler = make_handler(None, model_id, api_key=api_key, loopback=loopback, ui=args.ui, state=state)
@@ -549,7 +623,9 @@ def serve(args: argparse.Namespace) -> int:
         def _bootstrap() -> None:
             try:
                 if args.device == "mlx":
-                    args.model = resolve_model_with_progress(original_model, state)
+                    args.model = resolve_model_with_progress(
+                        original_model, state, swift=swift_enabled, cancel_check=stop_event.is_set,
+                    )
                 if stop_event.is_set():
                     return
                 state.set_phase("loading")

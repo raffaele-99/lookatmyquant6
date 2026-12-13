@@ -11,6 +11,11 @@ from pathlib import Path
 from typing import Any
 
 
+SWIFT_OVERLAY_DISK_GB = 2.56
+SWIFT_OVERLAY_REVISION = "b4be5d497ee6c2ac6312aa32f88fdfead364422e"
+SWIFT_OVERLAY_REVISION_PREFIX = SWIFT_OVERLAY_REVISION[:12]
+
+
 @dataclass(frozen=True)
 class Qwen4Variant:
     """One published Qwen4-35B-A3B LookAtMyQuant checkpoint edition."""
@@ -25,6 +30,20 @@ class Qwen4Variant:
     is_split: bool
     default_router_mode: str | None
     summary: str
+    swift_peak_memory_gb: float | None = None
+
+    @property
+    def supports_swift(self) -> bool:
+        return not self.is_split
+
+    def effective_memory_gb(self, *, swift: bool = False) -> float:
+        if swift and self.swift_peak_memory_gb is not None:
+            return self.swift_peak_memory_gb
+        return self.peak_memory_gb
+
+    def effective_disk_gb(self, *, full_table: bool = False, swift: bool = False) -> float:
+        base = self.full_table_disk_gb if full_table else self.compact_disk_gb
+        return round(base + (SWIFT_OVERLAY_DISK_GB if (swift and self.supports_swift) else 0.0), 2)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -42,6 +61,7 @@ QWEN4_CATALOG: tuple[Qwen4Variant, ...] = (
         is_split=False,
         default_router_mode=None,
         summary="Highest quality whole checkpoint. Best for Macs with 32 GB or more unified memory.",
+        swift_peak_memory_gb=19.85,
     ),
     Qwen4Variant(
         repo_id="shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
@@ -54,6 +74,7 @@ QWEN4_CATALOG: tuple[Qwen4Variant, ...] = (
         is_split=False,
         default_router_mode=None,
         summary="Balanced quality and speed. Fits 24 GB Macs with full 256K context and zero swap.",
+        swift_peak_memory_gb=15.50,
     ),
     Qwen4Variant(
         repo_id="shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB",
@@ -66,6 +87,7 @@ QWEN4_CATALOG: tuple[Qwen4Variant, ...] = (
         is_split=False,
         default_router_mode=None,
         summary="Compact whole checkpoint. Leaves extra memory headroom on 24 GB Macs.",
+        swift_peak_memory_gb=13.38,
     ),
     Qwen4Variant(
         repo_id="shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB",
@@ -159,8 +181,20 @@ def detect_hardware(*, use_mlx: bool = False) -> HardwareProfile:
     )
 
 
-def fit_rating(variant: Qwen4Variant, ram_gb: float) -> str:
+def fit_rating(variant: Qwen4Variant, ram_gb: float, *, swift: bool = False) -> str:
     """Rate how comfortably `variant` fits in `ram_gb` GiB of unified memory."""
+    if swift:
+        if variant.is_split:
+            return "too_large"
+        if ram_gb >= 32.0:
+            return "ideal" if variant.repo_id.endswith(("-18.6GB", "-14.0GB")) else "fits"
+        if ram_gb >= 22.0:
+            if variant.repo_id.endswith("-11.8GB"):
+                return "ideal"
+            if variant.repo_id.endswith("-14.0GB"):
+                return "fits"
+            return "too_large"
+        return "too_large"
     if ram_gb >= 32.0:
         return "ideal" if variant.repo_id.endswith(("-18.6GB", "-14.0GB")) else "fits"
     if ram_gb >= 22.0:
@@ -185,10 +219,14 @@ def fit_rating(variant: Qwen4Variant, ram_gb: float) -> str:
     return "too_large"
 
 
-def recommend_qwen4(ram_gb: float | None = None) -> tuple[Qwen4Variant, str | None]:
+def recommend_qwen4(ram_gb: float | None = None, *, swift: bool = False) -> tuple[Qwen4Variant, str | None]:
     """Return `(recommended_variant, router_mode)` for a Mac's unified memory size."""
     if ram_gb is None:
         ram_gb = detect_hardware().total_ram_gb
+    if swift:
+        if ram_gb >= 32.0:
+            return _BY_REPO["shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB"], None
+        return _BY_REPO["shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB"], None
     if ram_gb >= 32.0:
         return _BY_REPO["shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB"], None
     if ram_gb >= 22.0:
@@ -200,6 +238,21 @@ def recommend_qwen4(ram_gb: float | None = None) -> tuple[Qwen4Variant, str | No
 
 def lookup_variant(repo_id: str) -> Qwen4Variant | None:
     return _BY_REPO.get(repo_id) or _BY_FULL_REPO.get(repo_id)
+
+
+def hf_home_dir(hf_home: str | Path | None = None) -> Path:
+    """Resolve the Hugging Face root directory without mutating environment state."""
+    if hf_home:
+        base = Path(hf_home).expanduser()
+        return base.parent if base.name == "hub" else base
+    env_home = os.environ.get("HF_HOME")
+    if env_home:
+        return Path(env_home).expanduser()
+    env_hub = os.environ.get("HF_HUB_CACHE")
+    if env_hub:
+        p = Path(env_hub).expanduser()
+        return p.parent if p.name == "hub" else p
+    return Path.home() / ".cache" / "huggingface"
 
 
 def hf_hub_dir(hf_home: str | Path | None = None) -> Path:
@@ -216,13 +269,42 @@ def hf_hub_dir(hf_home: str | Path | None = None) -> Path:
     return Path.home() / ".cache" / "huggingface" / "hub"
 
 
+def swift_overlays_dir(hf_home: str | Path | None = None) -> Path:
+    """Return the SSD-safe directory for auto-built Swift overlays inside `hf_home`."""
+    return hf_home_dir(hf_home) / "lamq6-overlays"
+
+
 def _repo_cache_dir_name(repo_id: str) -> str:
     return "models--" + repo_id.replace("/", "--")
+
+
+def _find_local_swift_overlay(overlays_root: Path, repo_id: str) -> tuple[Path | None, int]:
+    """Find a completed Swift overlay directory for `repo_id` inside `overlays_root`."""
+    if not overlays_root.is_dir():
+        return None, 0
+    prefix = f"swift-{repo_id.replace('/', '--')}-"
+    suffix = f"-{SWIFT_OVERLAY_REVISION_PREFIX}"
+    candidates = [
+        p for p in overlays_root.iterdir()
+        if p.is_dir() and p.name.startswith(prefix) and p.name.endswith(suffix) and (p / "manifest.json").is_file()
+    ]
+    if not candidates:
+        return None, 0
+    best = max(candidates, key=lambda p: p.stat().st_mtime)
+    size_bytes = 0
+    for fp in best.iterdir():
+        if fp.is_file() and not fp.is_symlink():
+            try:
+                size_bytes += fp.stat().st_size
+            except OSError:
+                pass
+    return best, size_bytes
 
 
 def scan_local_models(hf_home: str | Path | None = None) -> dict[str, dict[str, Any]]:
     """Inspect local Hugging Face cache for downloaded Qwen4 catalog editions."""
     hub = hf_hub_dir(hf_home)
+    overlays_root = swift_overlays_dir(hf_home)
     results: dict[str, dict[str, Any]] = {}
     for variant in QWEN4_CATALOG:
         for rid in (variant.repo_id, variant.full_table_repo_id):
@@ -243,10 +325,17 @@ def scan_local_models(hf_home: str | Path | None = None) -> dict[str, dict[str, 
                             size_bytes += bf.stat().st_size
                         except OSError:
                             pass
+            swift_path: Path | None = None
+            swift_bytes = 0
+            if variant.supports_swift:
+                swift_path, swift_bytes = _find_local_swift_overlay(overlays_root, rid)
             results[rid] = {
                 "downloaded": snapshot_path is not None,
                 "size_bytes": size_bytes,
                 "snapshot_path": str(snapshot_path) if snapshot_path is not None else None,
+                "swift_overlay_ready": swift_path is not None,
+                "swift_overlay_bytes": swift_bytes,
+                "swift_overlay_path": str(swift_path) if swift_path is not None else None,
             }
     return results
 

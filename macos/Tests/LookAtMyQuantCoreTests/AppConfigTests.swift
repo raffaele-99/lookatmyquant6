@@ -17,12 +17,13 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(config.reasoningEffort, "medium")
         XCTAssertNil(config.routerMode)
         XCTAssertFalse(config.fullTable)
+        XCTAssertFalse(config.swiftOverlay)
         XCTAssertNil(config.hfHome)
         XCTAssertNil(config.promptCacheDir, "prompt_cache_dir must default to nil (OFF)")
         XCTAssertEqual(config.promptCacheGb, 20.0, accuracy: 0.001)
         XCTAssertFalse(config.requireExternalVolume)
         XCTAssertFalse(config.startOnLogin)
-        XCTAssertTrue(config.autoStartServer)
+        XCTAssertFalse(config.autoStartServer, "auto_start_server must default to false so the menu bar app does not load weights on launch")
         XCTAssertFalse(config.keepRunningInBackground)
         XCTAssertNil(config.lamq6Bin)
     }
@@ -38,6 +39,7 @@ final class AppConfigTests: XCTestCase {
         var original = AppConfig()
         original.onboardingCompleted = true
         original.model = ModelCatalog.tier18_6.repoId
+        original.swiftOverlay = true
         original.port = 9090
         original.globalKv = "q4_0"
         original.reasoningEffort = "high"
@@ -70,6 +72,7 @@ final class AppConfigTests: XCTestCase {
             "reasoning_effort",
             "router_mode",
             "full_table",
+            "swift_overlay",
             "temp",
             "top_p",
             "top_k",
@@ -103,7 +106,8 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(decoded.context, 262_144)
         XCTAssertEqual(decoded.globalKv, "q8_0")
         XCTAssertNil(decoded.promptCacheDir)
-        XCTAssertTrue(decoded.autoStartServer)
+        XCTAssertFalse(decoded.swiftOverlay)
+        XCTAssertFalse(decoded.autoStartServer)
     }
 
     func testMissingAndCorruptConfigFilesFallbackSafely() throws {
@@ -124,17 +128,29 @@ final class AppConfigTests: XCTestCase {
         var config = AppConfig()
         let argsWithoutCache = config.buildServeArguments()
         XCTAssertFalse(argsWithoutCache.contains("--prompt-cache-dir"))
+        XCTAssertFalse(argsWithoutCache.contains("--swift"))
         XCTAssertTrue(argsWithoutCache.contains("--ui"))
         XCTAssertTrue(argsWithoutCache.contains("q8_0"))
+        XCTAssertEqual(config.effectiveServedModelId, "Qwen4-35B-A3B-LookAtMyQuant-14.0GB")
 
         config.promptCacheDir = "/Volumes/SampleSSD/cache"
         config.promptCacheGb = 25.0
         config.fullTable = true
+        config.swiftOverlay = true
         config.routerMode = "balanced"
         let argsWithCache = config.buildServeArguments()
         XCTAssertTrue(argsWithCache.contains("--prompt-cache-dir"))
         XCTAssertTrue(argsWithCache.contains("/Volumes/SampleSSD/cache"))
         XCTAssertTrue(argsWithCache.contains("--full-table"))
+        XCTAssertTrue(argsWithCache.contains("--swift"))
         XCTAssertTrue(argsWithCache.contains("--router-mode"))
+        XCTAssertEqual(config.effectiveServedModelId, "Swift-Qwen4-35B-A3B-LookAtMyQuant-14.0GB")
+
+        config.modelId = "custom-id"
+        XCTAssertEqual(config.effectiveServedModelId, "custom-id")
+
+        config.modelId = nil
+        config.model = ModelCatalog.tier3_5.repoId
+        XCTAssertEqual(config.effectiveServedModelId, "Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB")
     }
 }

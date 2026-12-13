@@ -282,12 +282,20 @@ class _LocalSwiftSource:
         self.root = root.resolve()
         if not self.root.is_dir():
             raise FileNotFoundError(f"Local Swift directory does not exist: {root}")
+        self.overlay_meta: dict[str, Any] | None = None
+        if (mp := self.root / "manifest.json").is_file():
+            ov = json.loads(mp.read_text(encoding="utf-8")).get("weight_overlay")
+            if isinstance(ov, dict) and ov.get("kind") == OVERLAY_KIND:
+                self.overlay_meta = verify_overlay_dir(self.root, check_hashes=True)
 
     def _shard(self, name: str) -> Path:
         p = self.root / _safe_name(name, "Swift shard")
         if not p.is_file():
             raise FileNotFoundError(f"Missing Swift shard {name!r} in {self.root}")
         return p
+
+    def tensor_key(self, spec: ProjectionSpec) -> str:
+        return spec.overlay_key if self.overlay_meta is not None else spec.swift_key
 
     def read_config(self) -> dict[str, Any]:
         p = self.root / "config.json"
@@ -296,6 +304,14 @@ class _LocalSwiftSource:
         return json.loads(p.read_text(encoding="utf-8"))
 
     def read_weight_map(self) -> dict[str, str]:
+        if self.overlay_meta is not None:
+            cfg = Qwen4Config.from_dict(self.read_config())
+            pat = str(self.overlay_meta["layer_file_pattern"])
+            return {
+                spec.swift_key: pat.format(layer=li)
+                for li, specs in expected_attention_projections(cfg).items()
+                for spec in specs
+            }
         if (idx := self.root / "model.safetensors.index.json").is_file():
             wmap = json.loads(idx.read_text(encoding="utf-8")).get("weight_map")
             if not isinstance(wmap, dict) or not wmap:
@@ -396,6 +412,9 @@ class _RemoteHFSwiftSource:
             return json.loads(buf.decode("utf-8"))
 
         return _with_retry(_once)
+
+    def tensor_key(self, spec: ProjectionSpec) -> str:
+        return spec.swift_key
 
     def read_config(self) -> dict[str, Any]:
         return self._fetch_json("config.json")
@@ -617,7 +636,7 @@ def _plan_swift_ranges(
         for spec in projections[li]:
             shard = weight_map[spec.swift_key]
             hdr, data_base, fsize = headers[shard]
-            lo, hi = _validate_bf16(hdr, spec.swift_key, spec.shape, data_base, fsize, shard)
+            lo, hi = _validate_bf16(hdr, source.tensor_key(spec), spec.shape, data_base, fsize, shard)
             layer_ranges.append(ResolvedTensorRange(spec, shard, data_base + lo, data_base + hi - 1))
             total_tensors += 1
             total_bytes += hi - lo
@@ -631,6 +650,12 @@ def _plan_swift_ranges(
 def _write_layer_overlay(
     out_path: Path, layer_idx: int, ranges: list[ResolvedTensorRange],
     source: _LocalSwiftSource | _RemoteHFSwiftSource, metadata: dict[str, str],
+    *,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    completed_before: int = 0,
+    total_bytes: int = 0,
+    progress_label: str = "",
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     hdr: dict[str, Any] = {"__metadata__": metadata}
     off = 0
@@ -642,21 +667,29 @@ def _write_layer_overlay(
     tmp = out_path.with_name(f".{out_path.name}.{uuid4().hex[:8]}.tmp")
     records: list[dict[str, Any]] = []
     retries = 3 if isinstance(source, _RemoteHFSwiftSource) else 1
+    committed = completed_before
     try:
         with tmp.open("wb") as fh:
             fh.write(struct.pack("<Q", len(hdr_bytes)))
             fh.write(hdr_bytes)
             for item in ranges:
+                if cancel_check is not None and cancel_check():
+                    raise RuntimeError("Swift overlay download cancelled")
                 pos = fh.tell()
+                tensor_base = committed
 
-                def _stream(it: ResolvedTensorRange = item, p: int = pos) -> str:
+                def _stream(it: ResolvedTensorRange = item, p: int = pos, base_done: int = tensor_base) -> str:
                     fh.seek(p)
                     fh.truncate(p)
                     hasher, written = hashlib.sha256(), 0
                     for chunk in source.iter_shard_range(it.shard, it.start, it.end_inclusive):
+                        if cancel_check is not None and cancel_check():
+                            raise RuntimeError("Swift overlay download cancelled")
                         fh.write(chunk)
                         hasher.update(chunk)
                         written += len(chunk)
+                        if progress_cb is not None and total_bytes > 0:
+                            progress_cb(base_done + written, total_bytes, progress_label)
                     if written != it.nbytes:
                         raise EOFError(f"Wrote {written} bytes for {it.spec.swift_key}, expected {it.nbytes}")
                     return hasher.hexdigest()
@@ -665,6 +698,7 @@ def _write_layer_overlay(
                     "layer": layer_idx, "key": item.spec.overlay_key, "shape": list(item.spec.shape),
                     "dtype": "BF16", "nbytes": item.nbytes, "sha256": _with_retry(_stream, retries=retries),
                 })
+                committed += item.nbytes
         if (actual := tmp.stat().st_size) != expected_size:
             raise RuntimeError(f"Overlay file {out_path.name} size {actual} != expected {expected_size}")
         os.replace(tmp, out_path)
@@ -736,6 +770,8 @@ def build_swift_overlay(
     hf_home: str | Path | None = None, swift_source: str | Path = DEFAULT_SWIFT_REPO,
     swift_revision: str = DEFAULT_SWIFT_REVISION, hf_base_url: str = "https://huggingface.co",
     dry_run: bool = False, force: bool = False, quiet: bool = False,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Build a storage-efficient local BF16 attention overlay for Swift-Qwen4-35B-A3B."""
     resolved_base = resolve_local_base_dir(base_dir, base_revision=base_revision, hf_home=hf_home)
@@ -745,10 +781,16 @@ def build_swift_overlay(
 
     swift_candidate = Path(swift_source).expanduser()
     if swift_candidate.exists() or str(swift_source).startswith((".", "/", "~")):
-        source_obj: _LocalSwiftSource | _RemoteHFSwiftSource = _LocalSwiftSource(swift_candidate)
-        overlay_repo: str | None = None
-        overlay_rev = swift_candidate.resolve().name if _SHA40_RE.match(swift_candidate.resolve().name) else None
-        overlay_source_kind = "local"
+        local_src = _LocalSwiftSource(swift_candidate)
+        source_obj: _LocalSwiftSource | _RemoteHFSwiftSource = local_src
+        if local_src.overlay_meta is not None:
+            overlay_repo = local_src.overlay_meta.get("overlay_repo")
+            overlay_rev = local_src.overlay_meta.get("overlay_revision")
+            overlay_source_kind = "local_overlay"
+        else:
+            overlay_repo = None
+            overlay_rev = swift_candidate.resolve().name if _SHA40_RE.match(swift_candidate.resolve().name) else None
+            overlay_source_kind = "local"
     else:
         repo_str = str(swift_source)
         pinned = PINNED_SWIFT_SHARDS if (repo_str == DEFAULT_SWIFT_REPO and swift_revision == DEFAULT_SWIFT_REVISION) else None
@@ -778,12 +820,24 @@ def build_swift_overlay(
     st_meta = {"format": "lamq6-weight-overlay", "kind": OVERLAY_KIND, "source": overlay_repo or "local", "revision": overlay_rev or "local"}
     all_records: list[dict[str, Any]] = []
     overlay_disk_bytes = replaced_base_bytes = 0
+    completed_tensor_bytes = 0
     old_fmt_deltas: dict[str, int] = {}
 
+    if progress_cb is not None:
+        progress_cb(0, total_bytes, "Swift BF16 attention overlay")
+
     for li in range(base_cfg.num_hidden_layers):
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("Swift overlay download cancelled")
         layer_ranges = plan[li]
         ov_name = OVERLAY_FILE_PATTERN.format(layer=li)
-        layer_bytes, layer_records = _write_layer_overlay(out_path / ov_name, li, layer_ranges, source_obj, {**st_meta, "layer": str(li)})
+        label = f"Swift overlay: {ov_name} ({li + 1}/{base_cfg.num_hidden_layers})"
+        layer_bytes, layer_records = _write_layer_overlay(
+            out_path / ov_name, li, layer_ranges, source_obj, {**st_meta, "layer": str(li)},
+            progress_cb=progress_cb, completed_before=completed_tensor_bytes,
+            total_bytes=total_bytes, progress_label=label, cancel_check=cancel_check,
+        )
+        completed_tensor_bytes += sum(item.nbytes for item in layer_ranges)
         overlay_disk_bytes += layer_bytes
         all_records.extend(layer_records)
         hdr = _read_local_header(resolved_base / f"layer_{li:02d}_packed.safetensors")[0]
@@ -842,13 +896,188 @@ def build_swift_overlay(
     return summary
 
 
+def default_swift_overlay_dir(
+    base_dir: str | Path,
+    *,
+    hf_home: str | Path | None = None,
+    swift_revision: str | None = None,
+) -> Path:
+    """Return a deterministic SSD-safe cache path inside `<hf_home>/lamq6-overlays/`."""
+    from ..catalog import swift_overlays_dir
+
+    rev = DEFAULT_SWIFT_REVISION if swift_revision is None else swift_revision
+    resolved_base = Path(base_dir).expanduser().resolve()
+    base_repo, base_rev = _infer_base_provenance(resolved_base, None)
+    swift_tag = rev[:12]
+    if base_repo is not None:
+        rev_tag = (base_rev or resolved_base.name)[:12]
+        if not re.match(r"^[A-Za-z0-9._-]+$", rev_tag):
+            rev_tag = hashlib.sha256(str(resolved_base).encode("utf-8")).hexdigest()[:12]
+        folder = f"swift-{base_repo.replace('/', '--')}-{rev_tag}-{swift_tag}"
+    else:
+        hasher = hashlib.sha256(str(resolved_base).encode("utf-8"))
+        manifest_path = resolved_base / "manifest.json"
+        if manifest_path.is_file():
+            hasher.update(manifest_path.read_bytes())
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", resolved_base.name).strip("-") or "qwen4"
+        folder = f"swift-local-{slug}-{hasher.hexdigest()[:12]}-{swift_tag}"
+    return swift_overlays_dir(hf_home) / folder
+
+
+def _is_matching_overlay(
+    overlay_dir: Path,
+    resolved_base: Path,
+    *,
+    expected_repo: str | None,
+    expected_revision: str | None,
+) -> bool:
+    if not (overlay_dir / "manifest.json").is_file():
+        return False
+    try:
+        meta = verify_overlay_dir(overlay_dir, check_hashes=False)
+    except Exception:
+        return False
+    if expected_repo is not None and meta.get("overlay_repo") != expected_repo:
+        return False
+    if expected_revision is not None and meta.get("overlay_revision") != expected_revision:
+        return False
+    try:
+        base_l0 = (resolved_base / "layer_00_packed.safetensors").resolve(strict=True)
+        ov_l0 = (overlay_dir / "layer_00_packed.safetensors").resolve(strict=True)
+        return base_l0 == ov_l0
+    except OSError:
+        return False
+
+
+def _find_reusable_sibling_overlay(
+    overlays_root: Path,
+    *,
+    exclude_dir: Path,
+    swift_repo: str,
+    swift_revision: str,
+) -> Path | None:
+    if not overlays_root.is_dir():
+        return None
+    exclude_real = exclude_dir.resolve()
+    for cand in sorted(overlays_root.iterdir(), key=lambda p: p.name):
+        if not cand.is_dir():
+            continue
+        try:
+            if cand.resolve() == exclude_real:
+                continue
+            meta = verify_overlay_dir(cand, check_hashes=False)
+        except Exception:
+            continue
+        if meta.get("overlay_repo") == swift_repo and meta.get("overlay_revision") == swift_revision:
+            return cand
+    return None
+
+
+def _clean_interrupted_managed_overlay(overlay_dir: Path) -> None:
+    """Clean a partial managed overlay directory that failed before writing any overlay layer."""
+    if not overlay_dir.is_dir() or (overlay_dir / "manifest.json").exists():
+        return
+    entries = list(overlay_dir.iterdir())
+    if not entries:
+        return
+    if all(
+        entry.is_symlink()
+        or (not entry.is_dir() and (_LAYER_META_RE.match(entry.name) or _LAYER_OVERLAY_RE.match(entry.name) or entry.name.startswith(".")))
+        for entry in entries
+    ):
+        for entry in entries:
+            entry.unlink(missing_ok=True)
+
+
+def ensure_swift_overlay(
+    base_dir: str | Path,
+    *,
+    hf_home: str | Path | None = None,
+    swift_source: str | Path | None = None,
+    swift_revision: str | None = None,
+    hf_base_url: str = "https://huggingface.co",
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    quiet: bool = False,
+) -> Path:
+    """Ensure a verified Swift BF16 attention overlay exists for `base_dir` and return its path."""
+    resolved_swift_source: str | Path = DEFAULT_SWIFT_REPO if swift_source is None else swift_source
+    resolved_swift_revision = DEFAULT_SWIFT_REVISION if swift_revision is None else swift_revision
+    resolved_base = Path(base_dir).expanduser().resolve()
+    manifest_path = resolved_base / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Base directory {resolved_base} must contain manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("weight_overlay") is not None:
+        verify_overlay_dir(resolved_base, check_hashes=False)
+        return resolved_base
+    if manifest.get("format") != "qwen4-packed-1":
+        raise ValueError(
+            "Swift BF16 attention overlay requires a whole Qwen4 checkpoint "
+            "(18.6GB, 14.0GB, or 11.8GB); split checkpoints are not supported."
+        )
+
+    swift_candidate = Path(resolved_swift_source).expanduser()
+    is_local_src = swift_candidate.exists() or str(resolved_swift_source).startswith((".", "/", "~"))
+    expected_repo = None if is_local_src else str(resolved_swift_source)
+    expected_rev = (
+        swift_candidate.resolve().name if (is_local_src and _SHA40_RE.match(swift_candidate.resolve().name)) else None
+    ) if is_local_src else resolved_swift_revision
+    dir_rev = expected_rev or resolved_swift_revision
+
+    overlay_dir = default_swift_overlay_dir(resolved_base, hf_home=hf_home, swift_revision=dir_rev)
+    if _is_matching_overlay(overlay_dir, resolved_base, expected_repo=expected_repo, expected_revision=expected_rev):
+        return overlay_dir
+
+    _clean_interrupted_managed_overlay(overlay_dir)
+    if not is_local_src and expected_repo is not None:
+        sibling = _find_reusable_sibling_overlay(
+            overlay_dir.parent,
+            exclude_dir=overlay_dir,
+            swift_repo=expected_repo,
+            swift_revision=resolved_swift_revision,
+        )
+        if sibling is not None:
+            try:
+                build_swift_overlay(
+                    overlay_dir,
+                    base_dir=resolved_base,
+                    swift_source=sibling,
+                    swift_revision=resolved_swift_revision,
+                    force=overlay_dir.exists(),
+                    quiet=quiet,
+                    progress_cb=progress_cb,
+                    cancel_check=cancel_check,
+                )
+                return overlay_dir
+            except RuntimeError as exc:
+                if "cancelled" in str(exc).lower():
+                    raise
+                _clean_interrupted_managed_overlay(overlay_dir)
+            except Exception:
+                _clean_interrupted_managed_overlay(overlay_dir)
+
+    build_swift_overlay(
+        overlay_dir,
+        base_dir=resolved_base,
+        swift_source=resolved_swift_source,
+        swift_revision=resolved_swift_revision,
+        hf_base_url=hf_base_url,
+        force=overlay_dir.exists(),
+        quiet=quiet,
+        progress_cb=progress_cb,
+        cancel_check=cancel_check,
+    )
+    return overlay_dir
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="python -m runtime_mlx.qwen4.swift_overlay",
-        description="Build or verify a local BF16 attention overlay combining a 14.0GB LookAtMyQuant Qwen4 base with Swift-Qwen4-35B-A3B.",
+        description="Build or verify a local BF16 attention overlay combining a whole LookAtMyQuant Qwen4 base with Swift-Qwen4-35B-A3B.",
     )
     ap.add_argument("-o", "--output", required=True, help="user-specified output directory for the overlay")
-    ap.add_argument("--base", default=None, help=f"local 14.0GB Qwen4 directory (default: offline HF cache lookup for {DEFAULT_BASE_REPO}@{DEFAULT_BASE_REVISION})")
+    ap.add_argument("--base", default=None, help=f"local whole Qwen4 directory (default: offline HF cache lookup for {DEFAULT_BASE_REPO}@{DEFAULT_BASE_REVISION})")
     ap.add_argument("--swift", default=DEFAULT_SWIFT_REPO, help=f"Swift HF repo ID (default: {DEFAULT_SWIFT_REPO}) or local directory")
     ap.add_argument("--swift-revision", default=DEFAULT_SWIFT_REVISION, help=f"pinned 40-char commit SHA for remote range reads (default: {DEFAULT_SWIFT_REVISION})")
     ap.add_argument("--dry-run", action="store_true", help="validate metadata and shard headers without writing files or downloading weights")
@@ -879,8 +1108,8 @@ __all__ = [
     "DEFAULT_BASE_REPO", "DEFAULT_BASE_REVISION", "DEFAULT_SWIFT_REPO", "DEFAULT_SWIFT_REVISION",
     "EXPECTED_35B_TENSOR_BYTES", "EXPECTED_35B_TENSOR_COUNT", "OVERLAY_FILE_PATTERN", "OVERLAY_KIND",
     "OVERLAY_VERSION", "PINNED_SWIFT_SHARDS", "ProjectionSpec", "ResolvedTensorRange", "build_parser",
-    "build_swift_overlay", "expected_attention_projections", "main", "overlay_fingerprint_parts",
-    "resolve_local_base_dir", "validate_weight_overlay", "verify_overlay_dir",
+    "build_swift_overlay", "default_swift_overlay_dir", "ensure_swift_overlay", "expected_attention_projections",
+    "main", "overlay_fingerprint_parts", "resolve_local_base_dir", "validate_weight_overlay", "verify_overlay_dir",
 ]
 
 

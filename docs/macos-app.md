@@ -61,7 +61,7 @@ The app detects the Apple Silicon chip and total unified memory. It highlights t
 | 16 GB to 18 GB | `Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB` | 3.50 | 19.93 | `balanced` |
 | Under 16 GB | `Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB` | 3.50 | 19.93 | `fast` |
 
-The `11.8GB` whole checkpoint and the `5.3-17.5GB` split checkpoint remain selectable in the onboarding list and in Settings.
+The `11.8GB` whole checkpoint and the `5.3-17.5GB` split checkpoint remain selectable in the onboarding list and in Settings. Select **Stock** or **Swift** to use standard quantised weights or the [Swift BF16 attention overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay) on whole checkpoints.
 
 ### Step 2: Storage Location and SSD Safety
 
@@ -71,31 +71,31 @@ The app scans mounted external drives under `/Volumes/` and displays free space 
 - Selecting the internal SSD requires explicit confirmation in the wizard.
 - Disk prompt caching starts disabled by default so internal storage does not grow silently.
 
-### Step 3: Download and Launch
+### Step 3: Download and Load
 
-Click **Download & Start Server** to begin. The progress view tracks download bytes, weight loading, and Metal kernel warmup. Once ready, click **Open Chat** or **Copy API URL**.
+Click **Download & Load** or **Load Model** to begin. The progress view tracks download bytes, weight loading, and Metal kernel warmup. Once ready, click **Open Chat** or **Copy API URL**. Click **Finish Later** to keep the app in the menu bar without loading a model.
 
 ## Menu Bar App
 
 ### Menu Bar Icon and Popover
 
-Left-click the menu bar icon to open the status popover. Right-click the icon for a quick action menu.
+The menu bar app starts with no model loaded by default so idle unified memory stays free. Left-click the menu bar icon to open the popover. Right-click the icon for a quick action menu.
 
-The popover displays live server controls and telemetry:
+The popover displays live model controls and telemetry:
 
-- **Status badge:** Shows `Stopped`, `Starting`, `Downloading`, `Loading`, `Warming Up`, `Ready`, `Busy`, `Drive Unplugged`, or `Error`.
-- **Lifecycle buttons:** Start, stop, or restart the server cleanly.
+- **Status badge:** Shows `Unloaded`, `Starting`, `Downloading`, `Loading`, `Warming Up`, `Ready`, `Busy`, `Drive Unplugged`, or `Error`.
+- **Model lifecycle buttons:** Click **Load Model** to start serving. Click **Unload Model** to free RAM or **Reload** to restart.
 - **Active model card:** Displays model name, context limit, KV precision, MTP badge, and recent generation speed.
-- **Unified memory bar:** Shows active MLX memory against the recommended Metal working set.
+- **Unified memory bar:** Shows `Unloaded` at zero model RAM, or active MLX memory against total unified memory.
 - **Disk prompt cache row:** Shows used space, snapshot count, and a quick clear button when enabled.
-- **Quick actions:** Open the browser chat page, copy the `/v1` API URL, or switch models inline.
+- **Quick actions:** Open the browser chat page, copy the `/v1` API URL, or switch between Stock, Swift, and checkpoint sizes.
 
 ### Settings Window
 
 Open Settings from the popover footer to customise behaviour across five tabs:
 
-- **General:** Control Start at Login via `SMAppService`, auto-start, and background LaunchAgent mode. Set host, port, browser UI, and the `lamq6` binary path.
-- **Models:** Check hardware-fit badges, download sizes, and local directories. Toggle the 40.96 GB FullTable n-gram table, reasoning effort, and KV precision.
+- **General:** Control Start at Login via `SMAppService`, opt-in auto-load on launch, and background LaunchAgent mode. Set host, port, browser UI, and the `lamq6` binary path.
+- **Models:** Switch between Stock and Swift variants, check hardware-fit badges, and pick local directories. Toggle FullTable, reasoning effort, and KV precision.
 - **Storage & Cache:** Pick drives for Hugging Face downloads and the optional disk prompt cache. Set the cache budget, clear snapshots, and enable disconnect protection.
 - **Connect Clients:** Copy setup commands for Claude Code, Codex CLI, OpenAI Python, `curl`, and the browser chat URL.
 - **Logs:** Stream the tail of `server.log`, filter lines, copy log text, or reveal the log file in Finder.
@@ -151,6 +151,7 @@ lamq6 service install \
 - `--reasoning-effort LEVEL`: Select `off`, `low`, `medium`, `high`, or `xhigh`.
 - `--router-mode MODE`: Select `stock`, `balanced`, or `fast` for split checkpoints.
 - `--full-table` / `--no-full-table`: Enable or disable the 40.96 GB BF16 n-gram table.
+- `--swift` / `--no-swift`: Enable or disable the Swift BF16 attention overlay on whole checkpoints.
 - `--hf-home PATH`: Set the Hugging Face download directory.
 - `--prompt-cache-dir PATH`: Opt in to a disk prompt cache directory. Disabled by default.
 - `--prompt-cache-gb N`: Set the disk prompt cache budget in GiB. The default is `20.0`.
@@ -178,7 +179,5 @@ The LaunchAgent runs with `KeepAlive` set to `SuccessfulExit: false`. Crashes re
 - `GET /health`: Returns HTTP 503 with the current startup phase while loading. Returns HTTP 200 with `{"status": "ok"}` once ready.
 - `GET /v1/status`: Returns JSON with lifecycle phase, download byte progress, and model settings. Also reports active MLX memory, generation speed, and prompt cache usage.
 - `POST /v1/cache/clear`: Deletes saved disk prompt cache snapshots and resets the cache index. Loopback only. Returns HTTP 409 when a generation request is active.
-
-`GET /v1/status` reports the last request's [prefill chunk size](cli.md#prefill-chunk-size) in `prefill_chunk`.
 
 See [HTTP Server](server.md#resource-limits-and-security) for authentication and loopback security rules.

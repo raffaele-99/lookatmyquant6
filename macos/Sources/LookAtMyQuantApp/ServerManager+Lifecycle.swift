@@ -3,6 +3,18 @@ import Foundation
 import LookAtMyQuantCore
 
 extension ServerManager {
+    public func loadModel() async {
+        await startServer()
+    }
+
+    public func unloadModel() async {
+        await stopServer()
+    }
+
+    public func reloadModel() async {
+        await restartServer()
+    }
+
     public func startServer() async {
         guard !isActionInFlight else { return }
         isActionInFlight = true
@@ -86,7 +98,12 @@ extension ServerManager {
         // Only signal a cached PID when stopping an externally launched server (not one we already stopped via launchctl or Process).
         if !hadOwnedServer, let pid = serverStatus?.pid, pid > 1 {
             _ = Darwin.kill(pid_t(pid), SIGTERM)
-            try? await Task.sleep(for: .milliseconds(400))
+            for _ in 0..<30 {
+                if Darwin.kill(pid_t(pid), 0) != 0 {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
         }
 
         serverStatus = nil
@@ -176,23 +193,61 @@ extension ServerManager {
         }
     }
 
-    public func switchModel(to modelRef: String, routerMode: String? = nil, fullTable: Bool? = nil) async {
-        let changed = config.model != modelRef
-            || (routerMode != nil && config.routerMode != routerMode)
-            || (fullTable != nil && config.fullTable != fullTable)
-        config.model = modelRef
-        if let tier = ModelCatalog.tier(matching: modelRef) {
-            config.routerMode = routerMode ?? tier.recommendedRouterMode(for: hardware)
-        } else if let routerMode {
-            config.routerMode = routerMode
+    public func switchModel(
+        to modelRef: String,
+        routerMode: String? = nil,
+        fullTable: Bool? = nil,
+        swiftOverlay: Bool? = nil
+    ) async {
+        let targetFullTable = fullTable ?? config.fullTable
+        let matchedTier = ModelCatalog.tier(matching: modelRef)
+        let resolvedModelRef = matchedTier?.effectiveRepoId(fullTable: targetFullTable) ?? modelRef
+        let resolvedRouterMode: String?
+        if let matchedTier {
+            resolvedRouterMode = routerMode ?? matchedTier.recommendedRouterMode(for: hardware)
+        } else {
+            resolvedRouterMode = routerMode ?? config.routerMode
         }
-        if let fullTable {
-            config.fullTable = fullTable
+        let requestedSwift = swiftOverlay ?? config.swiftOverlay
+        let resolvedSwift: Bool
+        if let matchedTier {
+            resolvedSwift = matchedTier.effectiveSwiftOverlay(requestedSwift)
+        } else if ModelCatalog.isLocalOverlayDirectory(resolvedModelRef) {
+            resolvedSwift = false
+        } else {
+            resolvedSwift = requestedSwift
         }
+
+        let changed = config.model != resolvedModelRef
+            || config.routerMode != resolvedRouterMode
+            || config.fullTable != targetFullTable
+            || config.swiftOverlay != resolvedSwift
+
+        config.model = resolvedModelRef
+        config.routerMode = resolvedRouterMode
+        config.fullTable = targetFullTable
+        config.swiftOverlay = resolvedSwift
         saveConfig()
 
         if changed && uiState.isRunningOrTransitioning {
             await restartServer()
+        }
+    }
+
+    public func setSwiftOverlay(_ enabled: Bool) async {
+        if enabled {
+            if let currentTier = ModelCatalog.tier(matching: config.model), !currentTier.supportsSwiftOverlay {
+                let targetTier = swiftRecommendation.primaryTier
+                await switchModel(
+                    to: targetTier.effectiveRepoId(fullTable: config.fullTable),
+                    routerMode: nil,
+                    swiftOverlay: true
+                )
+                return
+            }
+            await switchModel(to: config.model, swiftOverlay: true)
+        } else {
+            await switchModel(to: config.model, swiftOverlay: false)
         }
     }
 

@@ -52,6 +52,7 @@ from .linear import (
 from .moe import PackedQwen4MoEMLX, _StreamedMoESide
 from .ops import (
     _apply_partial_rope_mx,
+    _dense_linear,
     _fa_gate_c,
     _hc_combine_c,
     _hc_inj_c,
@@ -259,7 +260,36 @@ class Qwen4DecoderLayerMLX:
             layer_idx, "linear_attn.out_proj", layer_tensors, layer_meta, steering, luts, fast_luts,
             build_stage=(dense_bits not in (6, 8)),
         )
-        if dense_bits in (6, 8):
+        self._qkvz_w: mx.array | None = None
+        self._qkvz_split = 0
+        can_fuse_qkvz_dense = (
+            self.in_proj_qkv.fmt == "fp16"
+            and self.in_proj_z.fmt == "fp16"
+            and self.in_proj_qkv.lora_A is None
+            and self.in_proj_z.lora_A is None
+            and self.in_proj_qkv.row_scale is None
+            and self.in_proj_z.row_scale is None
+            and self.in_proj_qkv.codes.dtype == self.in_proj_z.codes.dtype
+        )
+        if can_fuse_qkvz_dense:
+            qkvz_w = mx.concatenate([self.in_proj_qkv.codes, self.in_proj_z.codes], axis=0)
+            qkv_split = self.in_proj_qkv.m
+            mx.eval(qkvz_w)
+            self._qkvz_w = qkvz_w
+            self._qkvz_split = qkv_split
+            self.qkvz_fused = lambda x, _w=qkvz_w, _s=qkv_split: (
+                (y := _dense_linear(x, _w if _w.dtype == x.dtype else _w.astype(x.dtype)))[..., :_s],
+                y[..., _s:],
+            )
+            self.in_proj_qkv = None
+            self.in_proj_z = None
+            if dense_bits in (6, 8):
+                rep_out = _maybe_repack_linear_mlx(self.out_proj, bits=dense_bits)
+                if rep_out is not None:
+                    self.out_proj = rep_out
+                else:
+                    self.out_proj._ensure_stage()
+        elif dense_bits in (6, 8):
             rep_qkvz = _maybe_repack_fused_mlx([self.in_proj_qkv, self.in_proj_z], bits=dense_bits)
             if rep_qkvz is not None:
                 self.qkvz_fused = rep_qkvz
@@ -274,6 +304,13 @@ class Qwen4DecoderLayerMLX:
                 self.out_proj._ensure_stage()
         else:
             self.qkvz_fused = FusedDenseStageMLX([self.in_proj_qkv, self.in_proj_z], fast_luts)
+
+        dense_eval = [
+            lin.codes for lin in (self.in_proj_qkv, self.in_proj_z, self.out_proj)
+            if isinstance(lin, PackedQwen4LinearMLX) and lin.fmt == "fp16"
+        ]
+        if dense_eval:
+            mx.eval(*dense_eval)
 
         in_proj_a = steering[f"{pref}.linear_attn.in_proj_a.weight"].astype(mx.bfloat16)
         in_proj_b = steering[f"{pref}.linear_attn.in_proj_b.weight"].astype(mx.bfloat16)
@@ -341,6 +378,7 @@ class Qwen4DecoderLayerMLX:
             if k_weight.dtype == v_weight.dtype == idx_qk_w.dtype:
                 self._kv_idx_w = mx.concatenate([k_weight, v_weight, idx_qk_w], axis=0)
                 self._kv_idx_splits = (int(k_weight.shape[0]), int(k_weight.shape[0] + v_weight.shape[0]))
+                mx.eval(self._kv_idx_w)
                 self._idx_qk_w = None
                 self.qkv_fused = None
             else:
@@ -369,6 +407,7 @@ class Qwen4DecoderLayerMLX:
                 self.q_proj._ensure_stage()
             self._kv_idx_w = mx.concatenate([self.k_proj.codes, self.v_proj.codes, idx_qk_w], axis=0)
             self._kv_idx_splits = (self.k_proj.m, self.k_proj.m + self.v_proj.m)
+            mx.eval(self._kv_idx_w)
             self._idx_qk_w = None
             self.k_proj = None
             self.v_proj = None
@@ -380,6 +419,13 @@ class Qwen4DecoderLayerMLX:
             self.qkv_fused = lambda x: (q_proj(x), k_proj(x), v_proj(x))
         else:
             self.qkv_fused = FusedDenseStageMLX([self.q_proj, self.k_proj, self.v_proj], fast_luts)
+
+        dense_eval = [
+            lin.codes for lin in (self.q_proj, self.o_proj, getattr(self, "k_proj", None), getattr(self, "v_proj", None))
+            if isinstance(lin, PackedQwen4LinearMLX) and lin.fmt == "fp16"
+        ]
+        if dense_eval:
+            mx.eval(*dense_eval)
 
     @property
     def in_proj_a(self) -> mx.array:

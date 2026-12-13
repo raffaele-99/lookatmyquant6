@@ -30,6 +30,8 @@ from runtime_mlx.qwen4.swift_overlay import (
     EXPECTED_35B_TENSOR_COUNT,
     PINNED_SWIFT_SHARDS,
     build_swift_overlay,
+    default_swift_overlay_dir,
+    ensure_swift_overlay,
     expected_attention_projections,
     resolve_local_base_dir,
     verify_overlay_dir,
@@ -270,13 +272,29 @@ def test_local_overlay_e2e_parity_mtp_streamed_tables_and_prompt_cache(tmp_path:
     try:
         assert qwen4_drafter_source(None, overlay_model) == mtp_dir
         gdn, fa = overlay_model.layers[0], overlay_model.layers[1]
-        for lin in (gdn.in_proj_qkv, gdn.in_proj_z, gdn.out_proj, fa.q_proj, fa.o_proj):
+        for lin in (gdn.out_proj, fa.q_proj, fa.o_proj):
             assert isinstance(lin, PackedQwen4LinearMLX) and lin.fmt == "fp16" and lin.codes.dtype == mx.bfloat16
-        assert mx.array_equal(gdn.in_proj_qkv.codes, swift_weights["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"]).item()
+        assert gdn._qkvz_w is not None and gdn._qkvz_w.dtype == mx.bfloat16
+        assert gdn.in_proj_qkv is None and gdn.in_proj_z is None
+        assert mx.array_equal(gdn._qkvz_w[: gdn._qkvz_split], swift_weights["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"]).item()
+        assert mx.array_equal(gdn._qkvz_w[gdn._qkvz_split :], swift_weights["model.language_model.layers.0.linear_attn.in_proj_z.weight"]).item()
         assert fa._kv_idx_w is not None and fa._kv_idx_w.dtype == mx.bfloat16
         s0, s1 = fa._kv_idx_splits
         assert mx.array_equal(fa._kv_idx_w[:s0], swift_weights["model.language_model.layers.1.self_attn.k_proj.weight"]).item()
         assert mx.array_equal(fa._kv_idx_w[s0:s1], swift_weights["model.language_model.layers.1.self_attn.v_proj.weight"]).item()
+
+        # Verify overlay weights are materialised during __init__, not lazily on first forward.
+        eager_dir = tmp_path / "eager_overlay"
+        shutil.copytree(overlay_dir, eager_dir, symlinks=True)
+        eager_model = Qwen4MLXModel(eager_dir, kv_mode="q8_0")
+        try:
+            for ov_file in eager_dir.glob("layer_*_overlay.safetensors"):
+                ov_file.unlink()
+            lg_eager, _ = eager_model.prefill([5, 19, 42], eager_model.make_cache(max_seq=32), chunk=3)
+            mx.eval(lg_eager)
+            assert not bool(mx.any(mx.isnan(lg_eager)).item())
+        finally:
+            eager_model.close()
 
         prompt = [5, 19, 42, 77, 13, 88, 101, 23, 64, 9, 17, 31, 55, 72]
         lg_base, _ = base_model.prefill(prompt, base_model.make_cache(max_seq=128), chunk=6)
@@ -407,13 +425,20 @@ def test_safe_force_invalid_inputs_and_malformed_declarations(tmp_path: Path):
     with pytest.raises(FileExistsError, match="symlinked manifest"):
         build_swift_overlay(sym_snap, base_dir=base_dir, swift_source=swift_dir, force=True, quiet=True)
 
-    # Valid --force rebuild succeeds on both completed and interrupted overlay directories.
+    # Valid --force rebuild succeeds on both completed and interrupted overlay directories,
+    # and an existing verified overlay can be reused offline as --swift for another base checkpoint.
     valid_ov = tmp_path / "valid_ov"
-    build_swift_overlay(valid_ov, base_dir=base_dir, swift_source=swift_dir, quiet=True)
+    orig_sum = build_swift_overlay(valid_ov, base_dir=base_dir, swift_source=swift_dir, quiet=True)
     build_swift_overlay(valid_ov, base_dir=base_dir, swift_source=swift_dir, force=True, quiet=True)
     (valid_ov / "manifest.json").unlink()  # Interrupted build
     build_swift_overlay(valid_ov, base_dir=base_dir, swift_source=swift_dir, force=True, quiet=True)
     assert verify_overlay_dir(valid_ov, check_hashes=True)["tensor_count"] == 7
+
+    reused_ov = tmp_path / "reused_ov"
+    reused_sum = build_swift_overlay(reused_ov, base_dir=other_base, swift_source=valid_ov, quiet=True)
+    assert reused_sum["overlay_sha256"] == orig_sum["overlay_sha256"]
+    assert reused_sum["overlay_source"] == "local_overlay"
+    assert verify_overlay_dir(reused_ov, check_hashes=True)["overlay_sha256"] == orig_sum["overlay_sha256"]
 
     # Single-file Swift + CLI verify-only tamper detection.
     single_swift = tmp_path / "swift_single"
@@ -544,3 +569,140 @@ def test_hf_cache_lookup_python_m_cli_runtime_and_serve(
         assert usage["completion_tokens"] == 4 and finish in ("stop", "length")
     finally:
         eng.close()
+
+
+def test_ensure_swift_overlay_cache_reuse_progress_and_cli_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from runtime_mlx.cli_args import qwen4_load_kwargs
+    from runtime_mlx.server.app import ServerState, _default_model_id, resolve_model_with_progress
+
+    base_dir, mtp_dir = _build_synthetic_qwen4_and_mtp(tmp_path)
+    bm = json.loads((base_dir / "manifest.json").read_text(encoding="utf-8"))
+    bm["mtp_repo"] = str(mtp_dir)
+    (base_dir / "manifest.json").write_text(json.dumps(bm), encoding="utf-8")
+
+    other_base = tmp_path / "other_base"
+    shutil.copytree(base_dir, other_base)
+
+    swift_dir = tmp_path / "swift_src"
+    _make_swift_source(base_dir, swift_dir, sharded=True)
+    hf_home = tmp_path / "hf_home"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+
+    repo_id = "example-org/Swift-Qwen4-Test"
+    with _MockHFServer(swift_dir, repo_id, _TEST_REV) as srv:
+        from runtime_mlx.qwen4 import swift_overlay as mod
+
+        monkeypatch.setattr(mod, "PINNED_SWIFT_SHARDS", srv.pinned_shards())
+        monkeypatch.setattr(mod, "DEFAULT_SWIFT_REPO", repo_id)
+        monkeypatch.setattr(mod, "DEFAULT_SWIFT_REVISION", _TEST_REV)
+
+        # Cancellation mid-build leaves no manifest.json and subsequent call recovers cleanly.
+        cancel_calls = [0]
+
+        def _cancel_after_two() -> bool:
+            cancel_calls[0] += 1
+            return cancel_calls[0] > 2
+
+        with pytest.raises(RuntimeError, match="cancelled"):
+            ensure_swift_overlay(
+                base_dir, hf_home=hf_home, swift_source=repo_id, swift_revision=_TEST_REV,
+                hf_base_url=srv.base_url, cancel_check=_cancel_after_two, quiet=True,
+            )
+        expected_dir = default_swift_overlay_dir(base_dir, hf_home=hf_home, swift_revision=_TEST_REV)
+        assert not (expected_dir / "manifest.json").exists()
+
+        # Full build reports monotonic byte progress and caches inside <hf_home>/lamq6-overlays/.
+        progress_events: list[tuple[int, int, str]] = []
+        ov_dir = ensure_swift_overlay(
+            base_dir, hf_home=hf_home, swift_source=repo_id, swift_revision=_TEST_REV,
+            hf_base_url=srv.base_url,
+            progress_cb=lambda done, total, label: progress_events.append((done, total, label)),
+            quiet=True,
+        )
+        assert ov_dir == expected_dir
+        assert verify_overlay_dir(ov_dir, check_hashes=True)["tensor_count"] == 7
+        assert len(progress_events) >= 2
+        assert all(a[0] <= b[0] for a, b in zip(progress_events, progress_events[1:]))
+        assert progress_events[-1][0] == progress_events[-1][1] > 0
+
+        # Second call reuses the cached overlay with zero network requests and zero progress callbacks.
+        hits_before = srv.range_hits
+        recheck_events: list[tuple[int, int, str]] = []
+        assert ensure_swift_overlay(
+            base_dir, hf_home=hf_home, swift_source=repo_id, swift_revision=_TEST_REV,
+            hf_base_url=srv.base_url,
+            progress_cb=lambda d, t, lbl: recheck_events.append((d, t, lbl)),
+            quiet=True,
+        ) == ov_dir
+        assert srv.range_hits == hits_before
+        assert recheck_events == []
+
+        # Passing an already-built overlay directory is idempotent.
+        assert ensure_swift_overlay(ov_dir, hf_home=hf_home, quiet=True) == ov_dir
+
+        # Building for a second tier automatically reuses the cached sibling overlay offline.
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+        ov_other = ensure_swift_overlay(
+            other_base, hf_home=hf_home, swift_source=repo_id, swift_revision=_TEST_REV,
+            hf_base_url=srv.base_url, quiet=True,
+        )
+        assert ov_other != ov_dir
+        assert verify_overlay_dir(ov_other, check_hashes=True)["overlay_source"] == "local_overlay"
+        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+        # Split checkpoints are rejected cleanly.
+        split_base = tmp_path / "split_base"
+        shutil.copytree(base_dir, split_base)
+        sm = json.loads((split_base / "manifest.json").read_text(encoding="utf-8"))
+        sm["format"] = "qwen4-packed-1-split"
+        (split_base / "manifest.json").write_text(json.dumps(sm), encoding="utf-8")
+        with pytest.raises(ValueError, match="split checkpoints are not supported"):
+            ensure_swift_overlay(split_base, hf_home=hf_home, quiet=True)
+
+        # resolve_model_with_progress reports Swift overlay state and _default_model_id adds Swift- prefix.
+        assert _default_model_id("shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB", swift=True) == "Swift-Qwen4-35B-A3B-LookAtMyQuant-11.8GB"
+        assert _default_model_id("shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB", swift=False) == "Qwen4-35B-A3B-LookAtMyQuant-11.8GB"
+        assert _default_model_id("/tmp/Swift-Qwen4-custom", swift=True) == "Swift-Qwen4-custom"
+
+        state = ServerState(model=str(base_dir), model_id="test", swift_overlay=True, phase="starting")
+        resolved = resolve_model_with_progress(str(base_dir), state, swift=True)
+        assert Path(resolved) == ov_dir
+        assert state.snapshot()["swift_overlay"] is True
+
+        # Reject split catalog repo ID upfront before downloading.
+        with pytest.raises(ValueError, match="split checkpoints are not supported"):
+            resolve_model_with_progress(
+                "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB", state, swift=True,
+            )
+
+        # Verify CLI parsers register --swift across generate, chat, serve, and benchmark.
+        parser = lamq_cli.build_parser()
+        for sub_argv in (
+            ["generate", str(base_dir), "--swift", "-p", "hi"],
+            ["chat", str(base_dir), "--swift"],
+            ["serve", str(base_dir), "--swift"],
+            ["benchmark", str(base_dir), "--prompt", "hi", "--swift"],
+        ):
+            parsed = parser.parse_args(sub_argv)
+            assert parsed.swift is True
+            assert qwen4_load_kwargs(parsed)["swift"] is True
+
+        # Runtime.load(..., swift=True) resolves and loads the cached overlay cleanly.
+        class _TinyTok:
+            eos_token_id, unk_token_id, chat_template = 255, 0, "reasoning_effort"
+            apply_chat_template = lambda self, msgs, *, tokenize=True, **kw: [5, 19, 42] if tokenize else "hi"  # noqa: E731
+            encode = lambda self, text, add_special_tokens=False: [5, 19, 42]  # noqa: E731
+            decode = lambda self, ids, skip_special_tokens=True: "ok"  # noqa: E731
+            convert_tokens_to_ids = lambda self, tok: 255 if tok == "<|im_end|>" else -1  # noqa: E731
+
+        import transformers
+
+        monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: _TinyTok())
+        rt = Runtime.load(base_dir, swift=True, global_kv="q8_0")
+        try:
+            assert rt.model_path == ov_dir
+            assert rt.model.manifest.get("weight_overlay") is not None
+        finally:
+            rt.model.close()

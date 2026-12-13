@@ -112,6 +112,8 @@ class Engine:
         if fmt == "qwen4-packed-1":
             self._load_qwen4(args, path)
             return
+        if getattr(args, "swift", False):
+            raise ValueError("--swift requires a whole packed Qwen4 model")
         if getattr(args, "seed", None) is not None:
             raise ValueError("--seed on MLX requires a packed Qwen4 model")
         if getattr(args, "draft_block_size", None) is not None:
@@ -140,7 +142,7 @@ class Engine:
         self.m = self.rt.model
         self.drafter = self.rt.drafter
         self.ids = {}
-        self.eos_ids = _collect_qwen4_eos_ids(path, self.tok, self.hf)
+        self.eos_ids = _collect_qwen4_eos_ids(getattr(self.rt, "model_path", None) or path, self.tok, self.hf)
         self.scheduler = None
         self.max_concurrent = 1
 
