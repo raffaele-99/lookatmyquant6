@@ -60,7 +60,7 @@ Tool calling supports `"tool_choice": "auto"` and `"none"`. Forced tool selectio
 
 ### Utility and UI Endpoints
 
-- `GET /v1/models`: Return the served model ID and `context_length`.
+- `GET /v1/models`: Return the active model ID and the `Qwen4` alias with `context_length` and reasoning metadata.
 - `GET /health`: Return HTTP 503 while loading and HTTP 200 with `{"status": "ok"}` when ready.
 - `GET /v1/status`: Return JSON with startup phase, download progress, active MLX memory, speed, and prompt cache usage.
 - `POST /v1/cache/clear`: Clear saved disk prompt cache snapshots on loopback. Returns HTTP 409 when busy.
@@ -99,7 +99,7 @@ Prompt caching disables automatically when `LAMQ_API_KEY` is set or when `--host
 
 - `--host ADDR` (default: `127.0.0.1`): Set the bind address. Non-loopback binding requires `LAMQ_API_KEY`.
 - `--port PORT` (default: `8080`): Set the TCP listen port.
-- `--model-id ID` (default: model directory name): Set the model ID returned by `/v1/models`.
+- `--model-id ID` (default: model directory name): Set the primary model ID returned by `/v1/models`.
 
 ### Context and Prompt Cache
 

@@ -42,6 +42,7 @@ The `Qwen4-35B-A3B` engine in `runtime_mlx/qwen4/` imports only shared primitive
 - `DenseStage` and `UnifiedMoESide` concatenate weight tensors on MLX directly without CPU NumPy copies.
 - Dense layers marked for repacking skip temporary `DenseStage` construction at load time.
 - Pure-NumPy sign decoding removes intermediate array round-trips during expert loading.
+- Optional `weight_overlay` manifests in `qwen4/swift_overlay.py` validate, merge, and materialise per-layer BF16 overrides at load time. See [Swift-Qwen4 BF16 Attention Overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay).
 
 ### Decode Path
 
@@ -57,6 +58,7 @@ Repacked layers:
 
 Exact BF16 fusions:
 - `in_proj_a` and `in_proj_b` fuse into one `in_proj_ab` projection across all 30 GDN layers.
+- Dense BF16 `in_proj_qkv` and `in_proj_z` overlays fuse into one projection across all 30 GDN layers.
 - `k_proj`, `v_proj`, and `index_qk_proj` fuse into one projection across all 10 full-attention layers and native MTP.
 - Final-layer hyper-connection combine fuses with `final_mixer.hc_norm`.
 
@@ -96,7 +98,7 @@ Each GDN layer processes an entire prefill chunk in one BF16-native Metal kernel
 #### Neural Accelerator (MPP) MoE Prefill
 
 Whole-RAM MoE prefill uses these optimisations:
-- Prefill chunking up to `4096 // k` tokens (`512` tokens for `k = 8`)
+- Prefill chunking up to `1024` tokens based on available Metal working set
 - Shared sorted expert offsets between `GU` and `DN`
 - `rtr2` and `rtr3` pair lookup tables inside `dec_mpp`
 
@@ -109,7 +111,7 @@ A single Metal kernel computes sparse-gather online-softmax attention on `bf16`,
 
 #### Group Selection Scaling
 
-`score_tile` scales down to `4` so temporary buffers stay at or below 16 MiB up to 1M context. When group count exceeds 2,048, top-K selection uses `mx.argpartition`.
+`score_tile` scales down to `4` so temporary buffers stay at or below 16 MiB up to 1M context. Wide rows rank candidate blocks with `common/topk.py`.
 
 ### Streaming Disk Cache Implementation
 

@@ -182,6 +182,27 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
     return info
 
 
+def _reject_split_swift_spec(path_or_repo: str | Path) -> None:
+    from .catalog import lookup_variant
+
+    variant = lookup_variant(str(path_or_repo))
+    if variant is not None and variant.is_split:
+        raise ValueError(
+            "Swift BF16 attention overlay requires a whole Qwen4 checkpoint "
+            "(18.6GB, 14.0GB, or 11.8GB); split checkpoints are not supported."
+        )
+
+
+def _apply_swift_overlay_if_requested(model_path: Path, fmt: str, *, swift: bool) -> Path:
+    if not swift:
+        return model_path
+    if fmt != "qwen4-packed-1":
+        raise ValueError("Swift BF16 attention overlay requires a whole packed Qwen4 model")
+    from .qwen4.swift_overlay import ensure_swift_overlay
+
+    return ensure_swift_overlay(model_path)
+
+
 def load(
     path_or_repo: str | Path,
     *,
@@ -194,10 +215,14 @@ def load(
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
     ple_table: str | Path | None = None,
+    swift: bool = False,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
+    if swift:
+        _reject_split_swift_spec(path_or_repo)
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
+    directory = _apply_swift_overlay_if_requested(directory, fmt, swift=swift)
     if fmt in ("qwen4-mtp-1", "qwen4-drafter-nvfp4r-1"):
         raise ValueError("Pass the packed Qwen4 text model as the model and its drafter with --drafter")
     if fmt == "qwen4-vision-1":
@@ -323,12 +348,25 @@ def encode_prompt(
     return _unwrap_ids(tokenizer.encode(prompt))
 
 
+def _byte_level_backend(tokenizer):
+    """Use the fast tokenizer directly only when decoded chunks concatenate unchanged."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or getattr(tokenizer, "clean_up_tokenization_spaces", False):
+        return None
+    try:
+        from tokenizers.decoders import ByteLevel
+    except ImportError:
+        return None
+    return backend if isinstance(getattr(backend, "decoder", None), ByteLevel) else None
+
+
 class _IncrementalDecoder:
     """Decode emitted token IDs incrementally using mlx_lm's detokenizer when available."""
 
     def __init__(self, tokenizer):
         self._tokenizer = tokenizer
         self._detok = getattr(tokenizer, "detokenizer", None)
+        self._byte_level = _byte_level_backend(tokenizer) if self._detok is None else None
         self._tokens: list[int] = []
         self._printed = ""
         if self._detok is not None:
@@ -346,6 +384,14 @@ class _IncrementalDecoder:
                     parts.append(seg)
             return "".join(parts)
         self._tokens.extend(int(t) for t in token_ids)
+        if self._byte_level is not None:
+            text = self._byte_level.decode(self._tokens, skip_special_tokens=True)
+            # A token can end in the middle of a UTF-8 character. Delay the
+            # chunk until the remaining bytes arrive or the stream ends.
+            if text.endswith("\ufffd"):
+                return ""
+            self._tokens.clear()
+            return text
         full = self._tokenizer.decode(self._tokens, skip_special_tokens=True)
         delta = full[len(self._printed) :]
         self._printed = full
@@ -355,6 +401,10 @@ class _IncrementalDecoder:
         if self._detok is not None:
             self._detok.finalize()
             return self._detok.last_segment or ""
+        if self._byte_level is not None and self._tokens:
+            text = self._byte_level.decode(self._tokens, skip_special_tokens=True)
+            self._tokens.clear()
+            return text
         return ""
 
 
@@ -489,10 +539,14 @@ class Runtime:
         ple_table: str | Path | None = None,
         vision: str | Path | None = None,
         vision_mode: str = "auto",
+        swift: bool = False,
     ) -> Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
+        if swift:
+            _reject_split_swift_spec(model)
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
+        model_path = _apply_swift_overlay_if_requested(model_path, fmt, swift=swift)
         from .qwen4.codec import QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
 
         if drafter in ("mtp", QWEN4_MTP_REPO) and fmt != "qwen4-packed-1":

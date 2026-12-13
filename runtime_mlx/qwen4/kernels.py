@@ -7,21 +7,25 @@ from ..common.metal_ops import (
     gdn_pre_dyn_kernel as _q4_gdn_pre_dyn_k,
     gdn_pre_kernel as _q4_gdn_pre_k,
     gdn_pre_multi_kernel as _q4_gdn_pre_multi_k,
+    gdn_rollback_ab_kernel as _q4_gdn_rollback_ab_k,
     gdn_step_ab_kernel as _q4_gdn_step_ab_k,
     gdn_step_dyn_ab_kernel as _q4_gdn_step_dyn_ab_k,
     gdn_step_dyn_kernel as _q4_gdn_step_dyn_k,
     gdn_step_kernel as _q4_gdn_step_k,
     gdn_step_multi_ab_kernel as _q4_gdn_step_multi_ab_k,
     gdn_step_multi_kernel as _q4_gdn_step_multi_k,
+    gdn_step_tiled_ab_kernel as _q4_gdn_step_tiled_ab_k,
     get_gdn_post_kernel as _get_q4_gdn_post_k,
     make_sparse_gather_sdpa_kernel as _make_qsa_sdpa_kernel,
     qsa_score_kernel as _q4_qsa_score_k,
+    qsa_score_multi_kernel,
     rht2048_kernel as _q4_rht2048_k,
     rht2048_multi_kernel as _q4_rht2048_multi_k,
     split_k_sdpa_merge as _qsa_split_merge_c,
     swiglu_rht512_kernel as _q4_swiglu_rht512_k,
 )
 from ..common.dense_stage import _u32
+from ..common.topk import block_topk_indices
 
 # Fused Qwen4 HC residual combine + next group-2048 RMSNorm in 1 Metal launch (exact bfloat16 parity)
 _QWEN4_HC_COMBINE_NORM_SRC = """
@@ -84,7 +88,7 @@ def _select_qsa_indices(
     iq: mx.array,
     groups_c: mx.array,
     keys_f32_t: mx.array | None,
-    offsets: mx.array,
+    offsets: mx.array | None,
     *,
     b: int,
     t: int,
@@ -97,7 +101,7 @@ def _select_qsa_indices(
     use_fused_score: bool,
     allow_argpartition: bool,
 ) -> tuple[mx.array, mx.array]:
-    """Select top-budget compressed group indices + tail indices and boolean validity mask."""
+    """Return group IDs and causal counts, or expand them to token IDs and a mask with offsets."""
     counts = mx.arange(start + t + 1, start + t + n + 1)[None, :, None]
     complete = counts // gs
     n_groups = (start + t + n) // gs
@@ -110,12 +114,25 @@ def _select_qsa_indices(
             h_idx = int(iq.shape[2])
             d_idx = int(iq.shape[3])
             comp_i32 = mx.contiguous(complete.reshape(n).astype(mx.int32))
-            scores = _q4_qsa_score_k(
-                inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(n_groups)],
-                template=[("H", h_idx), ("D", d_idx)],
-                grid=(((n_groups + 31) // 32) * 256, n, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[(1, n, n_groups)],
+            # Share compiled ranks over 4096 consecutive token positions. Both
+            # scorers mask groups beyond the causal boundary before reading keys.
+            width = (n_groups + 1023) // 1024 * 1024 if allow_argpartition and n_groups >= 8192 else n_groups
+            if h_idx == 4 and d_idx == 128 and n > 1:
+                # Prefer full vectors. Only odd tiles without a divisor need a tail.
+                rows = next((r for r in (4, 3, 2) if n % r == 0), 4)
+                kernel = qsa_score_multi_kernel
+                template = [("R", rows), ("PARTIAL", bool(n % rows))]
+                threads = 128
+                grid = (((width + 63) // 64) * threads, (n + rows - 1) // rows, 1)
+            else:
+                kernel = _q4_qsa_score_k
+                template = [("H", h_idx), ("D", d_idx)]
+                threads = 256
+                grid = (((width + 31) // 32) * threads, n, 1)
+            scores = kernel(
+                inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
+                template=template, grid=grid, threadgroup=(threads, 1, 1),
+                output_shapes=[(1, n, width)],
                 output_dtypes=[mx.float32],
             )[0]
         else:
@@ -124,10 +141,15 @@ def _select_qsa_indices(
             iq_tile = iq_sub.reshape(b, n * iq.shape[2], -1).astype(mx.float32)
             scores = mx.maximum(iq_tile @ keys_f32_t[:, :, :n_groups], 0).reshape(b, n, iq.shape[2], n_groups).sum(axis=2)
             scores = mx.where(candidates < complete, scores, -mx.inf)
-        if allow_argpartition and n_groups > 2048:
+        ranked = block_topk_indices(scores, keep) if allow_argpartition else None
+        if ranked is not None:
+            selected = ranked.astype(mx.int32)
+        elif allow_argpartition and n_groups > 2048:
             selected = mx.argpartition(-scores, keep, axis=-1)[..., :keep].astype(mx.int32)
         else:
             selected = mx.argsort(-scores, axis=-1)[..., :keep].astype(mx.int32)
+    if offsets is None:
+        return selected, counts
     tokens = (selected[..., None] * gs + offsets).reshape(b, n, keep * gs)
     tails = mx.broadcast_to(complete * gs + offsets, (b, n, gs))
     indices = mx.minimum(mx.concatenate([tokens, tails], axis=-1), end - 1).astype(mx.int32)
@@ -163,12 +185,35 @@ def _qsa_dense_causal(
     return tiles[0] if len(tiles) == 1 else mx.concatenate(tiles, axis=2)
 
 
+def _qsa_score_tiles(length: int, tile: int, vector: bool):
+    """Align uneven prefill tiles without changing which queries use split-K."""
+    if length <= tile:
+        yield 0, length
+        return
+    if not vector or tile < 16 or tile % 2 == 0 or tile % 3 == 0:
+        for start in range(0, length, tile):
+            yield start, min(tile, length - start)
+        return
+
+    # Only the last tile can contain eight or fewer queries here. It uses split-K.
+    # Preserve that tail and fold any new short remainder into the previous tile.
+    tail = length % tile
+    stop = length - tail if tail <= 8 else length
+    step = tile // 8 * 8
+    start = 0
+    while stop - start > step + 8:
+        yield start, step
+        start += step
+    yield start, stop - start
+    if stop < length:
+        yield stop, tail
+
+
 def _qsa_sparse_sdpa_fast(
     q: mx.array,
     iq: mx.array,
     groups_c: mx.array,
     keys_f32_t: mx.array | None,
-    offsets: mx.array,
     k_parts: list[mx.array] | tuple,
     v_parts: list[mx.array] | tuple,
     *,
@@ -187,22 +232,21 @@ def _qsa_sparse_sdpa_fast(
     score_tile = max(4, min(64, (16 << 20) // max(1, h_idx * n_groups_max * 4)))
     kv_in = [*k_parts, *v_parts]
     outputs = []
-    for t in range(0, length, score_tile):
-        n = min(score_tile, length - t)
-        indices, valid = _select_qsa_indices(
-            iq, groups_c, keys_f32_t, offsets,
+    vector = use_fused_score and h_idx == 4 and iq.shape[-1] == 128
+    for t, n in _qsa_score_tiles(length, score_tile, vector):
+        group_ids, counts = _select_qsa_indices(
+            iq, groups_c, keys_f32_t, None,
             b=1, t=t, n=n, length=length, start=start, end=end, gs=gs, budget=budget,
             use_fused_score=use_fused_score, allow_argpartition=True,
         )
-        indices = mx.contiguous(indices)
-        valid_u8 = mx.contiguous(valid.astype(mx.uint8))
-        count = int(indices.shape[-1])
+        count = (group_ids.shape[-1] + 1) * gs
+        plan = [mx.contiguous(group_ids), mx.contiguous(counts)]
         qt = mx.contiguous(q if (t == 0 and n == length) else q[:, :, t : t + n])
         if n <= 8:
             n_sp = 8
-            kern = _make_qsa_sdpa_kernel(bits, split_k=True)
+            kern = _make_qsa_sdpa_kernel(bits, split_k=True, group_size=gs)
             o_p, lse_p = kern(
-                inputs=[qt, *kv_in, indices, valid_u8, _u32(n, count, cap, n_sp)],
+                inputs=[qt, *kv_in, *plan, _u32(n, count, cap, n_sp)],
                 grid=(256, n * 2, n_sp),
                 threadgroup=(256, 1, 1),
                 output_shapes=[(n_sp, 16, n, 256), (n_sp, 16, n)],
@@ -210,9 +254,9 @@ def _qsa_sparse_sdpa_fast(
             )
             outputs.append(_qsa_split_merge_c(o_p, lse_p))
         else:
-            kern = _make_qsa_sdpa_kernel(bits, split_k=False)
+            kern = _make_qsa_sdpa_kernel(bits, split_k=False, group_size=gs)
             out = kern(
-                inputs=[qt, *kv_in, indices, valid_u8, _u32(n, count, cap)],
+                inputs=[qt, *kv_in, *plan, _u32(n, count, cap)],
                 grid=(256, n, 2),
                 threadgroup=(256, 1, 1),
                 output_shapes=[(1, 16, n, 256)],
@@ -316,14 +360,13 @@ def _qsa_attention(
         if (use_fused_score or end // gs <= budget // gs)
         else groups[:, : end // gs].astype(mx.float32).transpose(0, 2, 1)
     )
-    offsets = mx.arange(gs)
     if use_fast_qsa:
         return _qsa_sparse_sdpa_fast(
-            q, iq, groups_c, keys_f32_t, offsets, k_parts, v_parts,
+            q, iq, groups_c, keys_f32_t, k_parts, v_parts,
             start=start, end=end, gs=gs, budget=budget, bits=bits, use_fused_score=use_fused_score,
         )
     return _qsa_sparse_sdpa_fallback(
-        q, iq, groups_c, keys_f32_t, offsets, k_parts, v_parts,
+        q, iq, groups_c, keys_f32_t, mx.arange(gs), k_parts, v_parts,
         start=start, end=end, gs=gs, budget=budget, bits=bits, scale=scale, use_fused_score=use_fused_score,
     )
 
@@ -335,12 +378,14 @@ __all__ = [
     "_q4_gdn_pre_dyn_k",
     "_q4_gdn_pre_k",
     "_q4_gdn_pre_multi_k",
+    "_q4_gdn_rollback_ab_k",
     "_q4_gdn_step_ab_k",
     "_q4_gdn_step_dyn_ab_k",
     "_q4_gdn_step_dyn_k",
     "_q4_gdn_step_k",
     "_q4_gdn_step_multi_ab_k",
     "_q4_gdn_step_multi_k",
+    "_q4_gdn_step_tiled_ab_k",
     "_q4_hc_combine_norm_k",
     "_q4_qsa_score_k",
     "_q4_rht2048_k",

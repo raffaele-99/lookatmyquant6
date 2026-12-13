@@ -18,6 +18,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var reasoningEffort: String
     public var routerMode: String?
     public var fullTable: Bool
+    public var swiftOverlay: Bool
     public var temp: Double?
     public var topP: Double?
     public var topK: Int?
@@ -44,6 +45,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         reasoningEffort: String = "medium",
         routerMode: String? = nil,
         fullTable: Bool = false,
+        swiftOverlay: Bool = false,
         temp: Double? = nil,
         topP: Double? = nil,
         topK: Int? = nil,
@@ -52,7 +54,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         promptCacheGb: Double = 20.0,
         requireExternalVolume: Bool = false,
         startOnLogin: Bool = false,
-        autoStartServer: Bool = true,
+        autoStartServer: Bool = false,
         keepRunningInBackground: Bool = false,
         lamq6Bin: String? = nil
     ) {
@@ -68,6 +70,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.reasoningEffort = reasoningEffort
         self.routerMode = routerMode
         self.fullTable = fullTable
+        self.swiftOverlay = swiftOverlay
         self.temp = temp
         self.topP = topP
         self.topK = topK
@@ -94,6 +97,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case reasoningEffort = "reasoning_effort"
         case routerMode = "router_mode"
         case fullTable = "full_table"
+        case swiftOverlay = "swift_overlay"
         case temp
         case topP = "top_p"
         case topK = "top_k"
@@ -123,6 +127,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? defaults.reasoningEffort
         self.routerMode = try c.decodeIfPresent(String.self, forKey: .routerMode)
         self.fullTable = try c.decodeIfPresent(Bool.self, forKey: .fullTable) ?? defaults.fullTable
+        self.swiftOverlay = try c.decodeIfPresent(Bool.self, forKey: .swiftOverlay) ?? defaults.swiftOverlay
         self.temp = try c.decodeIfPresent(Double.self, forKey: .temp)
         self.topP = try c.decodeIfPresent(Double.self, forKey: .topP)
         self.topK = try c.decodeIfPresent(Int.self, forKey: .topK)
@@ -151,6 +156,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         try c.encode(reasoningEffort, forKey: .reasoningEffort)
         try c.encode(routerMode, forKey: .routerMode)
         try c.encode(fullTable, forKey: .fullTable)
+        try c.encode(swiftOverlay, forKey: .swiftOverlay)
         try c.encode(temp, forKey: .temp)
         try c.encode(topP, forKey: .topP)
         try c.encode(topK, forKey: .topK)
@@ -213,10 +219,21 @@ public struct AppConfig: Codable, Equatable, Sendable {
             return modelId
         }
         let cleaned = model.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let leaf: String
         if let last = cleaned.split(separator: "/").last {
-            return String(last)
+            leaf = String(last)
+        } else {
+            leaf = cleaned.isEmpty ? "Qwen4-35B-A3B-LookAtMyQuant-14.0GB" : cleaned
         }
-        return cleaned.isEmpty ? "Qwen4-35B-A3B-LookAtMyQuant-14.0GB" : cleaned
+        let tier = ModelCatalog.tier(matching: model)
+        let activeSwift = tier?.effectiveSwiftOverlay(swiftOverlay) ?? swiftOverlay
+        guard activeSwift, !leaf.lowercased().hasPrefix("swift-") else {
+            return leaf
+        }
+        if leaf.hasPrefix("Qwen4-") {
+            return "Swift-\(leaf)"
+        }
+        return "\(leaf)-swift"
     }
 
     /// Builds direct `lamq6 serve ...` CLI arguments as a resilient fallback when `lamq6 service run` is unavailable.
@@ -241,6 +258,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         }
         if fullTable {
             args.append("--full-table")
+        }
+        if swiftOverlay {
+            args.append("--swift")
         }
         if let temp {
             args.append(contentsOf: ["--temp", String(temp)])

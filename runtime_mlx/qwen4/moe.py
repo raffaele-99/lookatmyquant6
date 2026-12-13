@@ -21,6 +21,7 @@ from .codec import (
 
 from ..common.dense_stage import (
     FMT_ID as FK_FMT_ID,
+    _has_mpp,
     _is_m4,
     _lut_inputs,
     _u32,
@@ -42,6 +43,7 @@ from ..common.repack import (
 )
 from .kernels import _q4_rht2048_k, _q4_swiglu_rht512_k
 from .linear import FusedDenseStageMLX, _make_packed_linear, _packed_matvec_mx
+from .split_moe import SplitExpertsMLX
 from .ops import (
     _block16_rht_in_mx,
     _fa_gate_c,
@@ -253,10 +255,15 @@ class PackedQwen4MoEMLX:
 
         # Build zero-sync single-launch Metal 4 UnifiedMoESide for whole-RAM models (H%256==0, I%256==0)
         self._fast_moe = False
+        self._split_experts = None
         if will_build_fast:
             self._init_fast_mlx_moe(em, fast_luts, raw_signs_np)
         elif self.is_split:
             mx.eval(self.gu_slabs, self.dn_slabs, self.gu_s_in, self.router_w)
+            if self._streamed_sides and SplitExpertsMLX.supports(self, em):
+                self._split_experts = SplitExpertsMLX(self, em)
+                self.gu_slabs.clear()
+                self.dn_slabs.clear()
 
     def _unpack_output_signs(self, side: str, fmt: str, bits, width: int) -> mx.array | None:
         if bits is None or fmt in self._disabled_out_rot[side]:
@@ -386,6 +393,8 @@ class PackedQwen4MoEMLX:
         eids = part.reshape(-1).astype(mx.uint32)
         n_slots = eids.shape[0]
         sorted_cache = compute_moe_sorted_offsets(eids, self.E) if n_slots > _MAX_ROUTED_SLOTS else None
+        # Both projections address the same slots, even when their weight formats differ.
+        plan = self._gu_side.plan_grouped(eids) if 8 < n_slots <= _MAX_ROUTED_SLOTS else None
         if self.H == 2048 and x.dtype == mx.bfloat16 and is_gpu:
             xr_gu = _q4_rht2048_k(
                 inputs=[x, self.gu_s_in],
@@ -397,14 +406,15 @@ class PackedQwen4MoEMLX:
         else:
             xr_gu = _rot_apply_vec(x, self.gu_s_in, transpose=False).astype(mx.float16)
 
+        x_nv = None
         if self._gu_s_blk_all is not None:
-            x_rep = mx.repeat(x, k, axis=0)
-            xr_rep = mx.repeat(xr_gu, k, axis=0)
-            x_nv = _block16_rht_in_mx(x_rep, self._gu_s_blk_all[eids]).astype(mx.float16)
-            gu_y = self._gu_side(xr_rep, eids, x_div=1, sorted_cache=sorted_cache, x_raw_f16=x_nv)
-        else:
-            gu_y = self._gu_side(xr_gu, eids, x_div=k, sorted_cache=sorted_cache)
+            xr_gu = mx.repeat(xr_gu, k, axis=0)
+            x_nv = _block16_rht_in_mx(mx.repeat(x, k, axis=0), self._gu_s_blk_all[eids]).astype(mx.float16)
+        gu_y = self._gu_side(
+            xr_gu, eids, x_div=k if x_nv is None else 1, sorted_cache=sorted_cache, plan=plan, x_raw_f16=x_nv,
+        )
 
+        mid_nv = None
         if (
             self.I == 512
             and self._gu_s_out_all is None
@@ -419,16 +429,13 @@ class PackedQwen4MoEMLX:
                 output_shapes=[(n_slots, 512)],
                 output_dtypes=[mx.float16],
             )[0]
-            dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache)
         else:
             gu_out = _rotate_expert_output(gu_y, eids, self._gu_s_out_all, self._gu_out_mask).astype(x.dtype)
             mid = _pc_swiglu_c(gu_out, self.I)
             xr_dn = _rot_apply_vec(mid, self._dn_s_in_all[eids], transpose=False).astype(mx.float16)
             if self._dn_s_blk_all is not None:
                 mid_nv = _block16_rht_in_mx(mid, self._dn_s_blk_all[eids]).astype(mx.float16)
-                dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache, x_raw_f16=mid_nv)
-            else:
-                dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache)
+        dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache, plan=plan, x_raw_f16=mid_nv)
         dn_out = _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
 
         return _moe_reduce_c(dn_out, top_w, sh, x.shape[0], k, self.H)
@@ -469,9 +476,23 @@ class PackedQwen4MoEMLX:
 
         part, top_w = _moe_route_c(x, self.router_w, k, kth, self.cfg.norm_topk_prob)
 
+        if self._split_experts is not None:
+            # A final single-token chunk uses the original T=1 reduction order.
+            block = max(1, _MAX_ROUTED_SLOTS // k)
+            tail = N % block
+            if N > block and 0 < tail * k <= 8:
+                main = self._split_experts(x[:-tail], part[:-tail], top_w[:-tail], sh[:-tail])
+                last = self._split_experts(x[-tail:], part[-tail:], top_w[-tail:], sh[-tail:])
+                return mx.concatenate([main, last]).reshape(B, T, H)
+            return self._split_experts(x, part, top_w, sh).reshape(B, T, H)
+
         if self._fast_moe:
-            # Whole-RAM UnifiedMoESide supports >256 slots via M5/M6 Neural Accelerator MPP prefill (up to 4096 slots).
-            chunk_n = max(1, 4096 // k) if is_gpu else max(1, _MAX_ROUTED_SLOTS // k)
+            # The sorted MPP planner uses 32-bit slot indices. Limit the intermediate
+            # activations to one 1024-token Qwen4 chunk even for larger user overrides.
+            slots = 4096 if is_gpu else _MAX_ROUTED_SLOTS
+            if is_gpu and N * k > slots and _has_mpp():
+                slots = 8192
+            chunk_n = max(1, slots // k)
             if N <= chunk_n:
                 return self._fast_experts(x, part, top_w, sh, is_gpu=is_gpu).reshape(B, T, H)
             chunks = [

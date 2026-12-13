@@ -65,6 +65,15 @@ def _legacy_side(args):
     return side
 
 
+@pytest.mark.parametrize("slots", [16, 32, 96, 256])
+def test_grouped_plan_is_independent_of_projection_formats(slots):
+    gu = ms.UnifiedMoESide(*_side_args(("rtr2", "rtr2p5"), 121))
+    dn = ms.UnifiedMoESide(*_side_args(("rtr3p5", "rtr3", "rtr2"), 122))
+    inputs = _inputs(slots, 128, 1)
+    plan = gu.plan_grouped(inputs[1])
+    np.testing.assert_array_equal(_run(dn, inputs, plan=plan), _run(dn, inputs))
+
+
 def test_40_periodic_layers_share_metal_kernels_and_match_legacy(monkeypatch):
     rng = np.random.default_rng(61)
     formats = _CANONICAL_PERIODIC_SLABS
@@ -146,6 +155,22 @@ def test_sorted_large_prefill_uses_matching_table_offsets(mpp, monkeypatch):
     side, legacy = ms.UnifiedMoESide(*args), _legacy_side(args)
     np.testing.assert_array_equal(_run(side, inputs, sorted_out=True),
                                   _run(legacy, inputs, sorted_out=True))
+
+
+@pytest.mark.parametrize("x_div", [1, 8])
+def test_wide_mpp_prefill_matches_smaller_tiles(x_div):
+    if not ds._has_mpp():
+        pytest.skip("requires Metal Performance Primitives")
+    side = ms.UnifiedMoESide(*_side_args(_CANONICAL_PERIODIC_SLABS, 42))
+    x, eids, _, raw = _inputs(8192, side.n_cols, x_div)
+    # Exercise repeated hot experts, partial tiles and the highest slot index.
+    eids[:256] = mx.arange(256, dtype=mx.uint32)
+    full = _run(side, (x, eids, x_div, raw))
+    parts = []
+    for offset in range(0, 8192, 2048):
+        rows = slice(offset // x_div, (offset + 2048) // x_div)
+        parts.append(_run(side, (x[rows], eids[offset : offset + 2048], x_div, raw[rows])))
+    np.testing.assert_array_equal(full, np.concatenate(parts))
 
 
 @pytest.mark.parametrize("tokens", [4, 16])

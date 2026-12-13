@@ -1,4 +1,4 @@
-"""Shared format codecs, zero-RAM PLE n-gram reader, and flash-split expert LRU store for `qwen4-packed-1`.
+"""Shared format codecs, streamed PLE n-gram reader, and cold expert cache for `qwen4-packed-1`.
 
 Pure Python + NumPy (plus MLX loader for compact PLE metadata) for Apple Silicon MLX (`lamq6`).
 """
@@ -10,8 +10,10 @@ import mmap
 import os
 import sys
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -319,16 +321,19 @@ class SplitRouters:
 
 def fwht_pow2_np(x: np.ndarray) -> np.ndarray:
     """Normalized Sylvester Walsh-Hadamard transform along last axis (power-of-2 n)."""
-    y = np.asarray(x, dtype=np.float32).copy()
+    y = np.array(x, dtype=np.float32, order="C", copy=True)
     n = y.shape[-1]
+    dst = np.empty_like(y)
     h = 1
     while h < n:
-        y = y.reshape(*y.shape[:-1], -1, 2, h)
-        a = y[..., 0, :]
-        b = y[..., 1, :]
-        y = np.stack([a + b, a - b], axis=-2).reshape(*x.shape)
+        src = y.reshape(-1, 2, h)
+        out = dst.reshape(-1, 2, h)
+        np.add(src[:, 0], src[:, 1], out=out[:, 0])
+        np.subtract(src[:, 0], src[:, 1], out=out[:, 1])
+        y, dst = dst, y
         h <<= 1
-    return y * np.float32(1.0 / math.sqrt(n))
+    y *= np.float32(1.0 / math.sqrt(n))
+    return y
 
 
 def unpack_lm_codes_np(packed: np.ndarray, n: int, bits: int) -> np.ndarray:
@@ -357,6 +362,13 @@ def unpack_lm_codes_np(packed: np.ndarray, n: int, bits: int) -> np.ndarray:
     raise ValueError(f"Unsupported lm bits={bits}")
 
 
+@lru_cache(maxsize=64)
+def _trellis_indices(n: int, steps: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
+    """Reuse the word indices and shift amounts across rows with the same packing."""
+    bits = rtr_bit_offsets(n, steps)
+    return bits >> 5, (bits & 31).astype(np.uint64)
+
+
 def decode_trellis_np(
     packed_i32: np.ndarray, scales_f16: np.ndarray, lut_f32: np.ndarray, n: int,
     k_or_fmt: int | str | None = None, *, k: int | None = None,
@@ -378,10 +390,9 @@ def decode_trellis_np(
     if u.shape[-1] != wpr:
         raise ValueError(f"Trellis row of {n} columns needs {wpr} words, got {u.shape[-1]}")
     u = np.concatenate([u, np.zeros((*u.shape[:-1], 1), dtype=np.uint64)], axis=-1)
-    bp = rtr_bit_offsets(n, steps)
-    wi, off = bp >> 5, bp & 31
+    wi, off = _trellis_indices(n, steps)
     pair = u[..., wi] | (u[..., wi + 1] << np.uint64(32))
-    states = ((pair >> off.astype(np.uint64)) & np.uint64(4095)).astype(np.int64)
+    states = ((pair >> off) & np.uint64(4095)).astype(np.int64)
     W = np.asarray(lut_f32, dtype=np.float32).reshape(4096)[states]
     return W * np.asarray(scales_f16, dtype=np.float32)[..., None]
 
@@ -569,17 +580,32 @@ class PLETableReader:
 
     def _pread_one(self, req: tuple[int, int]) -> bytes:
         row_bytes, off = req
-        return os.pread(self._bin_fd, row_bytes, off)
+        return _pread_exact(self._bin_fd, row_bytes, off)
 
     def _pread_shard_row(self, row: int) -> bytes:
         shard, local_row = divmod(row, self.rows_per_shard)
         return _pread_exact(self._shard_fds[shard], self.row_bytes, local_row * self.row_bytes)
 
+    def _read_rows(self, read: Callable, requests: list) -> list[bytes]:
+        """Keep parallel reads in order without scheduling a Python task for every prompt row."""
+        pool = self._io_pool
+        if pool is None or len(requests) < 2:
+            return list(map(read, requests))
+        batch = min(128, math.ceil(len(requests) / (2 * self.io_workers)))
+        if batch == 1:
+            return list(pool.map(read, requests))
+
+        def read_batch(start: int) -> list[bytes]:
+            return list(map(read, requests[start : start + batch]))
+
+        batches = pool.map(read_batch, range(0, len(requests), batch))
+        return [row for rows in batches for row in rows]
+
     def lookup_rows(self, row_ids: np.ndarray) -> np.ndarray:
         """Look up arbitrary row_ids [...] -> float32 [..., dim]."""
         ids = np.asarray(row_ids)
         sharded = self.meta.get("format") == "bf16_sharded"
-        if sharded and ids.size and ids.dtype.kind not in "iu":
+        if ids.size and ids.dtype.kind not in "iu":
             raise TypeError("PLE row IDs must be integers")
         ids = ids.astype(np.int64, copy=False)
         flat = ids.reshape(-1)
@@ -588,12 +614,11 @@ class PLETableReader:
 
         # Deduplicate row_ids within batch (common across bigrams/trigrams!)
         uniq, inv = np.unique(flat, return_inverse=True)
+        if uniq[0] < 0 or uniq[-1] >= self.num_rows:
+            raise IndexError(f"PLE row IDs must be in [0, {self.num_rows})")
         if sharded:
-            if uniq[0] < 0 or uniq[-1] >= self.num_rows:
-                raise IndexError(f"PLE row IDs must be in [0, {self.num_rows})")
             rows = uniq.tolist()
-            read = self._io_pool.map if self._io_pool is not None and len(rows) > 1 else map
-            raw = b"".join(read(self._pread_shard_row, rows))
+            raw = b"".join(self._read_rows(self._pread_shard_row, rows))
             self.disk_reads += len(rows)
             self.disk_bytes += len(raw)
             decoded = decode_bf16_bytes_np(raw).reshape(-1, self.dim)
@@ -603,9 +628,9 @@ class PLETableReader:
         # Group by bucket for batched RHT/dequant
         by_bucket: dict[int, list[tuple[int, int]]] = {}
         for ui, r_id in enumerate(uniq.tolist()):
-            bi = r_id >> 12
+            bi = r_id // self.block_rows
             kb = int(self.bucket_ids[r_id])
-            start = bi << 12
+            start = bi * self.block_rows
             prev = int(np.count_nonzero(self.bucket_ids[start:r_id] == kb))
             loc = int(self.block_prefix[bi, kb]) + prev
             by_bucket.setdefault(kb, []).append((ui, loc))
@@ -638,14 +663,14 @@ class PLETableReader:
                 self.disk_bytes += len(pairs) * row_bytes
 
         if cold_reqs:
-            if len(cold_reqs) > 1 and self._io_pool is not None:
-                fetched = list(self._io_pool.map(self._pread_one, cold_reqs))
-            else:
-                fetched = [os.pread(self._bin_fd, rb, off) for rb, off in cold_reqs]
+            fetched = self._read_rows(self._pread_one, cold_reqs)
             for kb, s0, cnt in cold_slices:
                 bucket_raw[kb] = fetched[s0 : s0 + cnt]
 
-        # Pass 2: batched per-bucket decode + inverse FWHT
+        # Small decode batches often touch many buckets. Transform their rows together.
+        # Keep large prompt transforms bucket-local to bound scratch space.
+        combine = len(uniq) <= 256 and len(bucket_raw) > 1
+        rotated = []
         for kb, raw_list in bucket_raw.items():
             em = self.buckets[kb]
             fmt = em["fmt"]
@@ -664,7 +689,17 @@ class PLETableReader:
                     k = int(fmt[2:])
                     idx = unpack_lm_codes_np(c_bytes, self.dim, k)
                     Q = self.luts[fmt][idx] * scales.astype(np.float32)[:, None]
-                uniq_out[uis] = fwht_pow2_np(Q) * self.bucket_s_in[kb][None, :]
+                if combine:
+                    rotated.append((uis, Q, self.bucket_s_in[kb]))
+                else:
+                    uniq_out[uis] = fwht_pow2_np(Q) * self.bucket_s_in[kb]
+        if rotated:
+            decoded = fwht_pow2_np(np.concatenate([q for _, q, _ in rotated]))
+            start = 0
+            for uis, _, signs in rotated:
+                end = start + len(uis)
+                uniq_out[uis] = decoded[start:end] * signs
+                start = end
 
         return uniq_out[inv].reshape(*ids.shape, self.dim)
 
@@ -689,55 +724,98 @@ def compute_qwen4_ngram_ids_np(
     """
     ids = np.asarray(input_ids, dtype=np.int64)
     ctx_len = ngram_size - 1
-    B, T = ids.shape
-    hist = np.concatenate([np.asarray(prev_ctx, dtype=np.int64), ids], axis=1)  # [B, ctx_len + T]
+    hist = np.concatenate([np.asarray(prev_ctx, dtype=np.int64), ids], axis=1)
     new_ctx = hist[:, -ctx_len:].copy()
-    S = hist.shape[1]
-    pos = np.arange(S, dtype=np.int64)
-    eos_pos = np.where(hist == eos_token_id, pos[None, :], -1)
-    prev_eos_inc = np.maximum.accumulate(eos_pos, axis=1)
-    prev_eos = np.concatenate([np.full((B, 1), -1, dtype=np.int64), prev_eos_inc[:, :-1]], axis=1)
-    seg_start = prev_eos + 1
-    pos_in_seg = pos[None, :] - seg_start
-
-    shifted = [hist]
-    for sh in range(1, ngram_size):
-        src_pos = np.maximum(pos - sh, 0)
-        gathered = hist[:, src_pos]
-        valid = (pos_in_seg >= sh) & ((pos - sh)[None, :] >= 0)
-        shifted.append(np.where(valid, gathered, eos_token_id))
-
     mult = np.asarray(layer_multipliers, dtype=np.int64)
     vsizes = np.asarray(head_vocab_sizes, dtype=np.int64)
     offsets = np.asarray(head_offsets, dtype=np.int64)
 
-    blocks = []
-    for ng in range(2, ngram_size + 1):
-        s_idx = (ng - 2) * heads_per_ngram
-        e_idx = s_idx + heads_per_ngram
-        # Note: exact 64-bit signed arithmetic matching PyTorch int64!
-        mixed = np.int64(shifted[0]) * mult[0]
-        for p_i in range(1, ng):
-            mixed = np.bitwise_xor(mixed, np.int64(shifted[p_i]) * mult[p_i])
-        # PyTorch torch.remainder on signed int64 with positive divisor returns [0, d-1] (same as Python/NumPy %!)
-        ng_ids = (mixed[:, :, None] % vsizes[None, None, s_idx:e_idx]) + offsets[None, None, s_idx:e_idx]
-        blocks.append(ng_ids)
+    # Each longer n-gram adds one XOR term. Once a shift encounters EOS,
+    # its older positions must also be EOS, including across chunk boundaries.
+    result = np.empty((*ids.shape, ctx_len * heads_per_ngram), dtype=np.int64)
+    mixed = ids * mult[0]
+    previous = None
+    for shift in range(1, ngram_size):
+        earlier = hist[:, ctx_len - shift : -shift]
+        previous = earlier if previous is None else np.where(previous == eos_token_id, eos_token_id, earlier)
+        mixed ^= previous * mult[shift]
+        heads = slice((shift - 1) * heads_per_ngram, shift * heads_per_ngram)
+        out = result[..., heads]
+        np.remainder(mixed[..., None], vsizes[heads], out=out)
+        out += offsets[heads]
+    return result, new_ctx
 
-    full = np.concatenate(blocks, axis=-1)[:, -T:, :]
-    return full, new_ctx
+
+@dataclass(slots=True)
+class _ColdRecord:
+    raw: bytes | memoryview
+    parsed: dict[str, Any] | None = None
+
+    def retain(self):
+        # A view into a staging batch would keep every expert in that batch alive.
+        if isinstance(self.raw, memoryview):
+            self.raw = bytes(self.raw)
+        return self
+
+
+def _read_cold_into(fd, target, offset):
+    """Fill one disjoint region in the batch, including after short reads."""
+    if not hasattr(os, "preadv"):
+        target[:] = _pread_exact(fd, len(target), offset)
+        return
+    while target:
+        n = os.preadv(fd, [target], offset)
+        if not n:
+            raise EOFError(f"short pread at offset {offset}")
+        target = target[n:]
+        offset += n
+
+
+class _LayerAdmission:
+    """Keep frequently routed experts through a full scan of the other layers."""
+
+    def __init__(self, layer, entries, limit):
+        self.sizes = {(layer, i): entry["nbytes"] for i, entry in entries.items()}
+        self.limit = limit
+        self.scores = np.zeros(len(entries), dtype=np.float32)
+        self.slots = {key: i for i, key in enumerate(self.sizes)}
+        self.resident = {}
+        self.used = 0
+
+    def update(self, records):
+        # Count a routed expert once per batch. Decay keeps the cache responsive
+        # when the topic changes, without discarding uncached experts' scores.
+        self.scores *= 0.625
+        self.scores[[self.slots[key] for key in records]] += 1
+        candidates = self.resident | records
+        keep = {}
+        used = 0
+        for key in sorted(candidates, key=lambda k: self.scores[self.slots[k]], reverse=True):
+            size = self.sizes[key]
+            if used + size <= self.limit:
+                keep[key] = candidates[key].retain()
+                used += size
+        delta = used - self.used
+        self.used, self.resident = used, keep
+        return delta
 
 
 class ColdExpertBlobStore:
-    """Thread-safe 4096B-aligned `pread` + bounded LRU cache for Stage 5 / Stage 6 cold flash experts."""
+    """Read aligned expert records concurrently with a bounded host cache."""
 
-    def __init__(self, packed_dir: Path, layer_metas: list[dict[str, Any]], max_cache_bytes: int = 256 * 1024 * 1024):
+    def __init__(
+        self, packed_dir: Path, layer_metas: list[dict[str, Any]], max_cache_bytes: int = 256 * 1024 * 1024,
+        *, cache_by_layer: bool = False,
+    ):
         self.dir = Path(packed_dir)
         self.max_cache_bytes = int(max_cache_bytes)
         self._lock = Lock()
+        self._readers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="cold-expert")
         self.cur_bytes = 0
-        self._cache: OrderedDict[tuple[int, int], dict[str, Any]] = OrderedDict()
+        self._cache: OrderedDict[tuple[int, int], _ColdRecord] = OrderedDict()
         self._fds: dict[int, int] = {}
         self._index: dict[int, dict[int, dict[str, Any]]] = {}
+        self._admission: dict[int, _LayerAdmission] = {}
         self.hits = 0
         self.misses = 0
         self.bytes_read = 0
@@ -749,54 +827,104 @@ class ColdExpertBlobStore:
                 if cfile:
                     self._fds[li] = os.open(str(self.dir / cfile), os.O_RDONLY)
                     self._index[li] = {int(k): v for k, v in exp.get("cold_index", {}).items()}
+            if cache_by_layer and self.max_cache_bytes > 0 and self._index:
+                share = self.max_cache_bytes // len(self._index)
+                self._admission = {li: _LayerAdmission(li, index, share) for li, index in self._index.items()}
         except Exception:
             self.close()
             raise
 
     def close(self) -> None:
         with self._lock:
+            self._readers.shutdown(wait=True)
             for fd in self._fds.values():
                 os.close(fd)
             self._fds.clear()
             self._cache.clear()
+            self._admission.clear()
             self.cur_bytes = 0
 
     def get_expert_raw(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
-        """Return parsed numpy dict `{gu_fmt, dn_fmt, gu: {...}, dn: {...}}` for a cold expert (LRU cached)."""
+        """Return a parsed NumPy record for one cold expert."""
+        return self.get_experts_raw(layer_idx, [expert_id])[0]
+
+    def get_experts_raw(self, layer_idx: int, expert_ids) -> list[dict[str, Any]]:
+        """Read independent misses concurrently and return records in router order."""
+        keys = [(layer_idx, int(e)) for e in expert_ids]
         with self._lock:
-            return self._get(layer_idx, expert_id)
+            records = self._fetch(layer_idx, keys)
+            for key, record in records.items():
+                if record.parsed is None:
+                    record.parsed = self._parse(self._index[layer_idx][key[1]], record.raw)
+            return [records[key].parsed for key in keys]
 
-    def _get(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
-        key = (layer_idx, expert_id)
-        hit = self._cache.get(key)
-        if hit is not None:
-            self._cache.move_to_end(key)
-            self.hits += 1
-            return hit
+    def get_experts_packed(self, layer_idx: int, unique_ids) -> tuple[np.ndarray, np.ndarray]:
+        """Read distinct experts into one contiguous byte buffer and return their start offsets."""
+        keys = [(layer_idx, int(e)) for e in unique_ids]
+        if len(set(keys)) != len(keys):
+            raise ValueError("Packed expert IDs must be unique")
+        index = self._index[layer_idx]
+        offsets = np.cumsum([0] + [index[e]["nbytes"] for _, e in keys], dtype=np.int64)
+        batch = np.empty(int(offsets[-1]), dtype=np.uint8)
+        data = memoryview(batch)
+        targets = {key: data[offsets[i]:offsets[i + 1]] for i, key in enumerate(keys)}
+        with self._lock:
+            self._fetch(layer_idx, keys, targets)
+        return batch, offsets[:-1]
 
-        self.misses += 1
-        entry = self._index[layer_idx][expert_id]
-        raw = _pread_exact(self._fds[layer_idx], entry["nbytes"], entry["offset"])
-        self.bytes_read += len(raw)
+    def _fetch(self, layer_idx, keys, targets=None):
+        admission = self._admission.get(layer_idx)
+        cached = admission.resident if admission is not None else self._cache
+        records = {key: cached.get(key) for key in keys}
+        missing = [key for key, record in records.items() if record is None]
 
-        parsed: dict[str, Any] = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
+        def read(key):
+            layer, expert = key
+            entry = self._index[layer][expert]
+            if targets is None:
+                return _pread_exact(self._fds[layer], entry["nbytes"], entry["offset"])
+            _read_cold_into(self._fds[layer], targets[key], entry["offset"])
+            return targets[key]
+
+        # Copy hits while the workers fill the other regions. Only the caller touches the cache.
+        buffers = map(read, missing) if len(missing) <= 1 else self._readers.map(read, missing)
+        if targets is not None:
+            for key, record in records.items():
+                if record is not None:
+                    targets[key][:] = record.raw
+        for key, raw in zip(missing, buffers, strict=True):
+            self.bytes_read += len(raw)
+            records[key] = _ColdRecord(raw)
+        self.misses += len(missing)
+        self.hits += len(keys) - len(missing)
+        if records and admission is not None:
+            self.cur_bytes += admission.update(records)
+            return records
+        for key in keys:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                continue
+            size = self._index[layer_idx][key[1]]["nbytes"]
+            if size > self.max_cache_bytes:
+                continue
+            self._cache[key] = records[key].retain()
+            self.cur_bytes += size
+            while self.cur_bytes > self.max_cache_bytes:
+                (layer, expert), _ = self._cache.popitem(last=False)
+                self.cur_bytes -= self._index[layer][expert]["nbytes"]
+        return records
+
+    @staticmethod
+    def _parse(entry, raw):
+        # NumPy views retain the immutable record. Account for the entire read, including any padding.
+        parsed = {"gu_fmt": entry["gu_fmt"], "dn_fmt": entry["dn_fmt"], "gu": {}, "dn": {}}
         pos = 0
         dtype_map = {"uint8": np.uint8, "int8": np.int8, "int32": np.int32, "uint32": np.uint32,
                      "float16": np.float16, "float32": np.float32}
         for part in entry["parts"]:
             nb = part["nbytes"]
             dt = dtype_map[part["dtype"]]
-            arr = np.frombuffer(raw, dtype=dt, count=nb // np.dtype(dt).itemsize, offset=pos).reshape(part["shape"]).copy()
-            parsed[part["side"]][part["name"]] = arr
+            arr = np.frombuffer(raw, dtype=dt, count=nb // np.dtype(dt).itemsize, offset=pos)
+            parsed[part["side"]][part["name"]] = arr.reshape(part["shape"])
             pos += nb
-
-        if pos > self.max_cache_bytes:
-            return parsed
-        self._cache[key] = parsed
-        self.cur_bytes += pos
-        while self.cur_bytes > self.max_cache_bytes:
-            _, evicted = self._cache.popitem(last=False)
-            ev_b = sum(a.nbytes for side in ("gu", "dn") for a in evicted[side].values())
-            self.cur_bytes = max(0, self.cur_bytes - ev_b)
         return parsed
-

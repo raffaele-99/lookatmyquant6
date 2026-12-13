@@ -36,7 +36,7 @@ Each tier ships in two storage editions with the same runtime memory usage:
 
 ### Disk-Streaming Splits (`qwen4-packed-1-split`)
 
-Split checkpoints keep dense layers, the output head, and hot routed experts in memory. Cold experts stream from storage through a 256 MB LRU cache.
+Split checkpoints keep dense layers, the output head, and hot routed experts in memory. Cold experts stream from storage through a 256 MiB LRU cache.
 
 - `5.3 GB` split: 1,956 hot experts in 4.59 GB memory.
 - `3.5 GB` split: 644 hot experts in 2.79 GB memory.
@@ -64,6 +64,23 @@ The vision encoder downloads on demand when `--image` is passed. Select a tier w
 | `4.0bpw` | 223.3 |
 | `5.5bpw` | 307.0 |
 | `bf16` | 893.1 |
+
+### Swift-Qwen4 BF16 Attention Overlay
+
+Pass `--swift` on any whole checkpoint (`18.6GB`, `14.0GB`, or `11.8GB`) to apply BF16 attention projections from [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B). Split checkpoints do not support Swift.
+
+- Downloads 2.56 GB of BF16 tensors once into `<HF_HOME>/lamq6-overlays/` and symlinks base files.
+- Switching whole tiers reuses cached BF16 overlay weights offline.
+
+| Whole Checkpoint | Stock RAM (GB) | Swift RAM (GB) | Swift Compact Disk (GB) |
+|---|---:|---:|---:|
+| `18.6 GB` | 18.57 | 19.85 | 29.05 |
+| `14.0 GB` | 14.02 | 15.50 | 24.50 |
+| `11.8 GB` | 11.85 | 13.38 | 22.33 |
+
+```sh
+lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB --swift
+```
 
 ## Memory Requirements
 

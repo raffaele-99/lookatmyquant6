@@ -40,6 +40,12 @@ def _qwen4_disk_fingerprint(model: Any, drafter: Any = None) -> str:
         fp = p / fname
         if fp.exists():
             h.update(fp.read_bytes())
+    manifest = getattr(model, "manifest", None)
+    if isinstance(manifest, dict) and manifest.get("weight_overlay") is not None:
+        from .swift_overlay import overlay_fingerprint_parts
+
+        for name, size, mtime_ns in overlay_fingerprint_parts(p, manifest):
+            h.update(f"|ov={name}:{size}:{mtime_ns}".encode())
     ple_dir = getattr(model, "ple_dir", None)
     ple_tag = str(Path(ple_dir).resolve()) if ple_dir is not None else ""
     h.update(f"|router={model.active_router_mode}|kv={model.kv_mode}|ple={ple_tag}".encode())

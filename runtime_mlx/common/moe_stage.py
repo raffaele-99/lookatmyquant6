@@ -1,7 +1,7 @@
 """Unified single-launch multi-format Metal 4 MoE (`UnifiedMoESide`) kernels.
 
 Shared by Qwen4-35B-A3B (256 periodic/scalar experts) and Inkling-2-Mini (128 experts)
-with zero top-level imports from `runtime_mlx.inkling.*`.
+without importing either model package.
 """
 from __future__ import annotations
 
@@ -34,56 +34,6 @@ from .dense_stage import (
     _u32,
 )
 from .trellis_dense import HASH_MULT_HEX, _TrellisWindow
-
-
-def _try_inkling_evolved_moe(
-    x_rot_f16: mx.array,
-    x_raw_f16: mx.array | None,
-    eids_flat: mx.array,
-    codes: mx.array,
-    scales: mx.array,
-    kern_fid: mx.array,
-    exp_code_off: mx.array,
-    exp_scale_off: mx.array,
-    nv_tuple: tuple,
-    m_rows: int,
-    n_cols: int,
-    x_div: int,
-    n_rg: int,
-    fids: tuple[int, ...],
-    fast_luts: dict[str, mx.array],
-    *,
-    n_slots: int,
-    evolved_plan: tuple[mx.array, mx.array, int, int] | None,
-) -> mx.array | None:
-    """Optional Inkling-2-Mini (128 non-periodic experts) Metal 4 MPP dispatch hook."""
-    try:
-        from ..legacy.inkling.specevolve_kernels import (
-            unified_moe_can_use_evolved,
-            unified_moe_forward_evolved,
-        )
-    except ImportError:
-        return None
-    if not unified_moe_can_use_evolved(m_rows, n_cols, n_rg, x_div, n_slots):
-        return None
-    return unified_moe_forward_evolved(
-        x_rot_f16,
-        x_raw_f16,
-        eids_flat,
-        codes,
-        scales,
-        kern_fid,
-        exp_code_off,
-        exp_scale_off,
-        nv_tuple,
-        m_rows,
-        n_cols,
-        x_div,
-        n_rg,
-        fids,
-        fast_luts,
-        evolved_plan=evolved_plan,
-    )
 
 
 def _moe_kernel_fids(present: Iterable[int], n_cols: int) -> tuple[int, ...]:
@@ -1344,6 +1294,21 @@ class UnifiedMoESide:
             self._nv_tuple = ()
             mx.eval(self.codes, self.scales, self.exp_fid, self._kern_fid, self.exp_code_off, self.exp_scale_off)
 
+    def plan_grouped(self, eids_flat: mx.array) -> mx.array:
+        """Group up to four slots per expert. Either projection can consume the plan."""
+        n_slots = eids_flat.size
+        if n_slots > 256:
+            raise ValueError("Grouped expert plans use 8-bit slot indices")
+        plan_cap = 256 if self._periodic or n_slots > 64 else 64
+        n_threads = 128 if self.n_experts <= 128 else 256
+        return _make_moe_plan_only_kernel(self.fids, plan_cap=plan_cap, n_experts=self.n_experts)(
+            inputs=[eids_flat.astype(mx.uint32), self.exp_fid, _u32(n_slots)],
+            grid=(n_threads, 1, 1),
+            threadgroup=(n_threads, 1, 1),
+            output_shapes=[(1 + 2 * plan_cap,)],
+            output_dtypes=[mx.uint32],
+        )[0]
+
     def __call__(
         self,
         x_rot_f16: mx.array,
@@ -1355,41 +1320,15 @@ class UnifiedMoESide:
         sorted_in: bool = False,
         sorted_out: bool = False,
         x_raw_f16: mx.array | None = None,
-        evolved_plan: tuple[mx.array, mx.array, int, int] | None = None,
     ) -> mx.array:
         n_slots = int(eids_flat.shape[0])
-        if (
-            not self._periodic
-            and _has_mpp()
-            and self.n_experts == 128
-            and not sorted_in
-            and not sorted_out
-            and (n_slots <= 8 or n_slots > 256)
-        ):
-            out_ev = _try_inkling_evolved_moe(
-                x_rot_f16,
-                x_raw_f16,
-                eids_flat,
-                self.codes,
-                self.scales,
-                self._kern_fid,
-                self.exp_code_off,
-                self.exp_scale_off,
-                self._nv_tuple,
-                self.m_rows,
-                self.n_cols,
-                x_div,
-                self.n_rg,
-                self.fids,
-                self.fast_luts,
-                n_slots=n_slots,
-                evolved_plan=evolved_plan,
-            )
-            if out_ev is not None:
-                return out_ev
         nv_tail = [(x_raw_f16 if x_raw_f16 is not None else x_rot_f16).reshape(-1), *self._nv_args] if self.has_nvfp4 else []
+        small_mpp = self._periodic and self.n_experts == 256 and 0 < n_slots <= 256 and _has_mpp()
         if n_slots <= 8 and not sorted_in and not sorted_out:
             sg, ntg = (4, 60) if _is_m4() else (8, 160)
+            if small_mpp:
+                # Four SIMD groups, two row blocks per group, four rows per block.
+                sg, ntg = 4, (n_slots * self.m_rows + 31) // 32
             kern = _make_unified_moe_kernel(self.n_cols, self.fids, "t1", rps=4, sg=sg, n_rg=self.n_rg, stage_rtr=self._stage_rtr)
             mt = _u32(self.m_rows, n_slots, x_div, ntg)
             return kern(
@@ -1402,20 +1341,15 @@ class UnifiedMoESide:
         if n_slots <= 256 and not sorted_in and not sorted_out:
             # T=2..32 pre-planned lean half-warp mc=4 + low-reg c3/c4 + lpr=8 (avoids 32-token MPP tile padding!)
             if plan is None:
-                # Use one planner for periodic chunks of up to 256 routed rows.
-                plan_cap = 256 if self._periodic or n_slots > 64 else 64
-                n_tg_p = 128 if self.n_experts <= 128 else 256
-                plan = _make_moe_plan_only_kernel(self.fids, plan_cap=plan_cap, n_experts=self.n_experts)(
-                    inputs=[eids_flat.astype(mx.uint32), self.exp_fid, _u32(n_slots)],
-                    grid=(n_tg_p, 1, 1),
-                    threadgroup=(n_tg_p, 1, 1),
-                    output_shapes=[(1 + 2 * plan_cap,)],
-                    output_dtypes=[mx.uint32],
-                )[0]
+                plan = self.plan_grouped(eids_flat)
             if _is_m4():
                 sg_g, rps_g = 8, 2
                 lpr_g = 16 if (self.n_cols == 2304 and n_slots > 32) else 8
                 ntg_g = 120 if (self.n_cols == 2304 and 40 < n_slots <= 56) else 160
+            elif small_mpp:
+                # Eight lanes per row double the coverage of the single-token grid.
+                sg_g, rps_g, lpr_g = 4, 4, 8
+                ntg_g = min(1024, (n_slots * self.m_rows + 63) // 64)
             else:
                 sg_g, rps_g, ntg_g, lpr_g = 8, 4, 160, 8
             kern = _make_unified_moe_kernel(self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g, n_rg=self.n_rg, stage_rtr=self._stage_rtr)
@@ -1429,11 +1363,13 @@ class UnifiedMoESide:
                 output_shapes=[(n_slots, self.m_rows)],
                 output_dtypes=[mx.float32],
             )[0]
-        # Prefill (n_slots > 256, or explicit sorted_in/sorted_out): format-homogeneous 32-token work units!
+        # Larger MPP tiles amortise weight decoding for frequently selected experts.
+        # The SIMD fallback has a fixed 32-token layout.
         offsets, order = sorted_cache if sorted_cache is not None else compute_moe_sorted_offsets(eids_flat, self.n_experts)
-        tile_t = 32
+        mpp = _has_mpp()
+        tile_t = 64 if mpp and self.n_experts == 256 and n_slots >= 4096 else 32
         units, ucnt, max_u = plan_moe_prefill_units(offsets, self.exp_fid, self.fids, n_slots, tile_t=tile_t)
-        if _has_mpp():
+        if mpp:
             m_tile, sg_p = 64, 4
             rblocks = (self.m_rows + m_tile - 1) // m_tile
             kern = _make_unified_moe_prefill_mpp_kernel(

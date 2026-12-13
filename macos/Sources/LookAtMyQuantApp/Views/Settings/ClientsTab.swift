@@ -9,10 +9,7 @@ struct ClientsTab: View {
         if let modelId = serverManager.serverStatus?.modelId, !modelId.isEmpty {
             return modelId
         }
-        if let customId = serverManager.config.modelId, !customId.isEmpty {
-            return customId
-        }
-        return serverManager.config.model.split(separator: "/").last.map(String.init) ?? "qwen4"
+        return serverManager.config.effectiveServedModelId
     }
 
     var body: some View {

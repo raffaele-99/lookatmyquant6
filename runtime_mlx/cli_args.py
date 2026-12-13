@@ -9,6 +9,9 @@ import time
 
 from .qwen4.codec import QWEN4_FULL_TABLE_REPO
 
+QWEN4_PREFILL_HELP = "prompt tokens per chunk. Qwen4 selects 256, 512 or 1024 from the hardware and available memory."
+PREFILL_CHUNK_HELP = QWEN4_PREFILL_HELP + " Inkling uses -1 for automatic selection and 0 for one pass."
+
 CUDA_UPSTREAM_MSG = (
     "LookAtMyQuant-6 (lamq6) targets Apple Silicon MLX only; "
     "for NVIDIA CUDA support use upstream https://github.com/ShinMegamiBoson/lookatmyquant"
@@ -52,7 +55,7 @@ def add_drafter_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         dest="draft_block_size",
         metavar="N",
-        help="draft tokens per verification (Qwen4 defaults to 3 with native MTP, 2 with Eagle-3)",
+        help="fixed draft length without prompt lookup (native MTP normally uses 3, Eagle-3 uses 2)",
     )
 
 
@@ -80,6 +83,11 @@ def add_qwen4_args(parser: argparse.ArgumentParser) -> None:
         action="store_const",
         const=QWEN4_FULL_TABLE_REPO,
         help="use the published full 16-bit Qwen4 n-gram fact table",
+    )
+    parser.add_argument(
+        "--swift",
+        action="store_true",
+        help="apply the Swift-Qwen4-35B-A3B BF16 attention overlay (whole checkpoints only)",
     )
 
 
@@ -116,6 +124,8 @@ def qwen4_load_kwargs(args: argparse.Namespace) -> dict:
         options["vision"] = args.vision
     if getattr(args, "vision_mode", "auto") != "auto":
         options["vision_mode"] = args.vision_mode
+    if getattr(args, "swift", False):
+        options["swift"] = True
     return options
 
 
@@ -166,6 +176,10 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
         raise ValueError("--prefill-chunk must be -1, 0, or a positive token count")
 
     started = time.perf_counter()
+    if getattr(args, "swift", False):
+        from .runtime import _reject_split_swift_spec
+
+        _reject_split_swift_spec(args.model)
     path = resolve_path(args.model)
     if detect_format(path) != "qwen4-packed-1":
         raise ValueError("MLX benchmarking requires a packed Qwen4 model")
@@ -263,7 +277,7 @@ def add_benchmark_command(sub: argparse._SubParsersAction) -> None:
     add_drafter_args(bench)
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
     bench.add_argument("--global-kv", default=None, help="Qwen4 KV cache dtype (bf16, q8_0, q4_0)")
-    bench.add_argument("--prefill-chunk", type=int, default=None, help="prompt tokens per prefill chunk")
+    bench.add_argument("--prefill-chunk", type=int, default=None, help=QWEN4_PREFILL_HELP)
     add_qwen4_args(bench)
     bench.add_argument("--json", type=Path, help="optional path to write benchmark JSON")
     bench.set_defaults(func=benchmark)

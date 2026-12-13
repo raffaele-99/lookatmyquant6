@@ -26,36 +26,65 @@ class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
         super().clear()
         self.last_hidden = None
         self.raw_history = None
+        self._streaming = False
+        self._anchor = None
 
     @property
     def seen(self):
         return self.seen_tokens
 
+    def start_streaming(self):
+        """After storing the prompt, only the first proposal needs a rewind point."""
+        self._streaming = True
+        self.raw_history = None
+        self._anchor = None
+
+    def mark_anchor(self):
+        # _write_ring returns a new array on each append. Holding this small
+        # reference preserves all rotations even if a draft wraps the ring.
+        self._anchor = self.seen, self.qsa_k_raw[0]
+
     def write_raw_ring(self, li, ring, raw, start):
         # A rewind can land inside any compressed group. Keep its original
         # members and their image/text rotations, even after the ring wraps.
-        if self.raw_history is None:
-            self.raw_history = mx.zeros((raw.shape[0], self.cap, raw.shape[2]), dtype=raw.dtype)
-        self.raw_history[:, start:start + raw.shape[1]] = raw
+        if not self._streaming:
+            if self.raw_history is None:
+                self.raw_history = mx.zeros((raw.shape[0], self.cap, raw.shape[2]), dtype=raw.dtype)
+            self.raw_history[:, start:start + raw.shape[1]] = raw
         super().write_raw_ring(li, ring, raw, start)
 
     def ensure_capacity(self, needed, batch_size=None):
-        if batch_size is not None and self.raw_history is not None and self.raw_history.shape[0] != batch_size:
+        ring = self.qsa_k_raw.get(0)
+        if batch_size is not None and ring is not None and ring.shape[0] != batch_size:
             raise ValueError("Native MTP cache batch size changed during inference")
         old_cap = self.cap
         super().ensure_capacity(needed, batch_size)
         if self.cap != old_cap and self.raw_history is not None:
             self.raw_history = _pad_capacity(self.raw_history, 1, self.cap)
 
+    def pending_kv_bytes(self, needed, batch_size=1):
+        size = super().pending_kv_bytes(needed, batch_size)
+        if self._streaming:
+            return size
+        raw_width = self.cfg.indexer_head_dim + 2 * int(self.cfg.head_dim * self.cfg.partial_rotary_factor)
+        existing = 0 if self.raw_history is None else self.cap
+        return size + batch_size * (self._capacity_for(needed) - existing) * raw_width * 2
+
     def truncate(self, pos: int):
         if not isinstance(pos, int) or not 0 <= pos <= self.seen:
             raise ValueError(f"Cannot truncate native MTP cache from {self.seen} to {pos}")
         if pos == self.seen:
             return
-        first = max(0, pos - self.raw_ring)
-        ring = mx.zeros_like(self.qsa_k_raw[0])
-        if pos:
-            ring = _write_ring(ring, self.raw_history[:, first:pos], first)
+        if self._streaming:
+            if self._anchor is None or pos != self._anchor[0]:
+                raise ValueError("Streaming MTP can only rewind to the saved draft anchor")
+            ring = self._anchor[1]
+            self._anchor = None
+        else:
+            first = max(0, pos - self.raw_ring)
+            ring = mx.zeros_like(self.qsa_k_raw[0])
+            if pos:
+                ring = _write_ring(ring, self.raw_history[:, first:pos], first)
         self.qsa_k_raw[0] = ring
         self.seen_tokens = pos
         self.last_hidden = None
@@ -72,6 +101,8 @@ class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
 
     def restore_from_snapshot(self, snap):
         super().restore_from_snapshot(snap)
+        self._streaming = False
+        self._anchor = None
         raw = snap["raw_history"]
         self.raw_history = None if raw is None else _pad_capacity(raw, 1, self.cap)
         self.last_hidden = snap["last_hidden"]
@@ -118,6 +149,17 @@ class Qwen4NativeMTPMLX:
     def step(self, tok_emb, h_wide, kv_cache=None, *, logits=True, position=None, position_ids_3d=None,
              rope_delta=None):
         """Return optional draft logits and the wide residual for the next proposal."""
+        return self._forward(
+            tok_emb, h_wide, kv_cache, logits=logits, position=position,
+            position_ids_3d=position_ids_3d, rope_delta=rope_delta,
+        )
+
+    def update_cache(self, tok_emb, h_wide, kv_cache, *, position_ids_3d=None):
+        """Teacher-force accepted target states without building the unused prediction graph."""
+        self._forward(tok_emb, h_wide, kv_cache, position_ids_3d=position_ids_3d, cache_only=True)
+
+    def _forward(self, tok_emb, h_wide, kv_cache, *, logits=False, position=None, position_ids_3d=None,
+                 rope_delta=None, cache_only=False):
         cfg = self.config
         if tok_emb.ndim != 3 or tok_emb.shape[-1] != cfg.hidden_size or not tok_emb.shape[1]:
             raise ValueError("Expected token embeddings of shape [batch, length, hidden_size]")
@@ -137,7 +179,13 @@ class Qwen4NativeMTPMLX:
         hn = qwen4_rms_norm_mx(hidden, self.norm_hidden, cfg.rms_norm_eps)
         en = qwen4_rms_norm_mx(tok_emb, self.norm_embedding, cfg.rms_norm_eps)
         h = (_steering_linear(en, self.fc_embedding)[:, :, None] + _steering_linear(hn, self.fc_hidden))
-        if logits is not False:
+        if cache_only:
+            x, _, _ = self.layer.attn_hc(h.reshape(h_wide.shape))
+            self.layer._run_full_attn_common(
+                x, cos, sin, self.rotary.cos_table, self.rotary.sin_table, cache=kv_cache,
+                start_pos=start, custom_rope=True, cache_only=True,
+            )
+        elif logits is not False:
             h, h_norm_carry = self.layer.forward_pass1(
                 h.reshape(h_wide.shape), None, cos, sin, self.rotary.cos_table,
                 self.rotary.sin_table, kv_cache, start_pos=start, custom_rope=True,
@@ -153,6 +201,8 @@ class Qwen4NativeMTPMLX:
         kv_cache.seen_tokens = start + length
         kv_cache.rope_delta = delta
         kv_cache.last_hidden = None  # Only the target can supply the next teacher-forced residual.
+        if cache_only:
+            return None
         return (self.lm_head(mixed) if logits is True else mixed), h
 
 

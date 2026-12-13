@@ -119,22 +119,31 @@ _RHT2048_MULTI_SRC = (
 
 # Fused SwiGLU + 512-point RHT: grid=(N_slots * 256, 1, 1), threadgroup=(256, 1, 1).
 # Inputs: gu[N_slots, 1024] (f32), s_dn[E, 512] (f32), eids[N_slots] (u32) -> y[N_slots, 512] (f16).
-_SWIGLU_RHT512_SRC = """
+_RHT512_HEADER = """
     // 1-barrier SwiGLU + 512-point WHT (H_8 (x) H_64 via register pair + simd_shuffle_xor + 1 TG barrier).
     const uint slot = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x; // 0..255
     const uint lane = thread_index_in_simdgroup; // 0..31
     const uint eid = eids[slot];
-    const device float* gp = gu + (ulong)slot * 1024u;
-    const device float* up = gp + 512u;
     const device float* sp = s_dn + (ulong)eid * 512u;
     const uint base = tid * 2u;
+"""
+_SWIGLU_RHT512_INPUT = """
+    const device float* gp = gu + (ulong)slot * 1024u;
+    const device float* up = gp + 512u;
     const float g0 = (float)(bfloat16_t)gp[base];
     const float u0 = (float)(bfloat16_t)up[base];
     float v0 = (float)(bfloat16_t)((g0 / (1.0f + metal::precise::exp(-g0))) * u0) * sp[base];
     const float g1 = (float)(bfloat16_t)gp[base + 1u];
     const float u1 = (float)(bfloat16_t)up[base + 1u];
     float v1 = (float)(bfloat16_t)((g1 / (1.0f + metal::precise::exp(-g1))) * u1) * sp[base + 1u];
+"""
+_RHT512_INPUT = """
+    const device bfloat16_t* mp = mid + (ulong)slot * 512u;
+    float v0 = (float)mp[base] * sp[base];
+    float v1 = (float)mp[base + 1u] * sp[base + 1u];
+"""
+_RHT512_BODY = """
     { float a = v0; v0 = a + v1; v1 = a - v1; }
     #pragma unroll
     for (uint s = 0; s < 5u; s++) {
@@ -186,7 +195,13 @@ swiglu_rht512_kernel = mx.fast.metal_kernel(
     name="lamq_swiglu_rht512_f16",
     input_names=["gu", "s_dn", "eids"],
     output_names=["y"],
-    source=_SWIGLU_RHT512_SRC,
+    source=_RHT512_HEADER + _SWIGLU_RHT512_INPUT + _RHT512_BODY,
+)
+rht512_kernel = mx.fast.metal_kernel(
+    name="lamq_rht512_f16",
+    input_names=["mid", "s_dn", "eids"],
+    output_names=["y"],
+    source=_RHT512_HEADER + _RHT512_INPUT + _RHT512_BODY,
 )
 
 
@@ -219,7 +234,7 @@ _GDN_PRE_SRC = """
     out[c] = v;
 """
 
-def _build_gdn_step_src(*, mode: str, fused_ab: bool) -> str:
+def _build_gdn_step_src(*, mode: str, fused_ab: bool, rows: int = 1, state_only: bool = False) -> str:
     """Build fused Metal GDN recurrence source (`mode` in {'single', 'multi', 'dyn'})."""
     if mode == "single":
         a_expr = "(float)ab_p[hv]" if fused_ab else "(float)a_p[hv]"
@@ -263,57 +278,85 @@ def _build_gdn_step_src(*, mode: str, fused_ab: bool) -> str:
 """
     t_decl = "    const uint T_steps = t_meta[0];\n" if mode == "dyn" else ""
     t_bound = "T_steps" if mode == "dyn" else "T_STEPS"
-    a_expr = "(float)ab_p[(ulong)t * (2u * HV) + hv]" if fused_ab else "(float)a_p[(ulong)t * HV + hv]"
-    b_expr = "(float)ab_p[(ulong)t * (2u * HV) + HV + hv]" if fused_ab else "(float)b_p[(ulong)t * HV + hv]"
+    a_expr = "(float)ab_p[(ulong)gate_t * (2u * HV) + hv]" if fused_ab else "(float)a_p[(ulong)gate_t * HV + hv]"
+    b_expr = "(float)ab_p[(ulong)gate_t * (2u * HV) + HV + hv]" if fused_ab else "(float)b_p[(ulong)gate_t * HV + hv]"
+    # Each SIMD group owns independent value rows for the same key head.
+    # In longer chunks, each lane computes the gates for one of 32 time steps.
+    share_gates = mode == "dyn" and rows > 1 and not state_only
+    gate_index = f"min(base + dk_idx, {t_bound} - 1u)" if share_gates else "base"
+    gate_batch = 32 if share_gates else 1
+    gate_count = "min(32u, T_steps - base)" if share_gates else "1u"
+    decay = "simd_shuffle(decay, ushort(j))" if share_gates else "decay"
+    rate = "simd_shuffle(rate, ushort(j))" if share_gates else "rate"
+    unroll = "#pragma unroll 4" if share_gates else "#pragma unroll"
+    write_y = "" if state_only else """
+                o = simd_sum(o);
+                if (dk_idx == 0) y[(ulong)t * y_stride + hv * DV + dv_idx + r] = o;
+    """
     return f"""
-    // Fused multi-token GDN recurrence keeping state S in registers.
-    // Grid: (32, DV, HV), Threadgroup: (32, 1, 1). state layout: [HV, DV, DK].
+    // Grid: (32, DV / R, HV). One SIMD group per R rows of state [HV, DV, DK].
+    constexpr uint R = {rows}u;
     const uint hv = thread_position_in_grid.z;
     const uint hk = hv / (HV / HK);
     constexpr int n_per_t = DK / 32;
     const uint dk_idx = thread_position_in_threadgroup.x;
-    const uint dv_idx = thread_position_in_grid.y;
+    const uint dv_idx = thread_position_in_grid.y * R;
 {t_decl}    const device float* i_state = state_in + ((ulong)hv * DV + dv_idx) * DK;
     device float* o_state = state_out + ((ulong)hv * DV + dv_idx) * DK;
     const float a_en = A_exp_neg[hv];
     const float dtb = dt_bias[hv];
     const ulong x_stride = 2u * HK * DK + HV * DV;
     const ulong y_stride = (ulong)HV * DV;
-    float st[n_per_t];
+    float st[R][n_per_t];
     #pragma unroll
-    for (int i = 0; i < n_per_t; ++i) {{
-        st[i] = i_state[n_per_t * dk_idx + i];
+    for (uint r = 0; r < R; ++r) {{
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {{
+            st[r][i] = i_state[r * DK + n_per_t * dk_idx + i];
+        }}
     }}
-    for (uint t = 0; t < {t_bound}; ++t) {{
-        const device float* xt = x + (ulong)t * x_stride;
-        const device float* q_ = xt + hk * DK;
-        const device float* k_ = xt + HK * DK + hk * DK;
+    for (uint base = 0; base < {t_bound}; base += {gate_batch}u) {{
+        const uint gate_t = {gate_index};
         const float sp = {a_expr} + dtb;
         const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
-        const float g = metal::precise::exp(a_en * softp);
-        const float beta = 1.0f / (1.0f + metal::precise::exp(-{b_expr}));
-        float kv_mem = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < n_per_t; ++i) {{
-            const uint s_idx = n_per_t * dk_idx + i;
-            st[i] = st[i] * g;
-            kv_mem += st[i] * k_[s_idx];
+        const float decay = metal::precise::exp(a_en * softp);
+        const float rate = 1.0f / (1.0f + metal::precise::exp(-{b_expr}));
+        {unroll}
+        for (uint j = 0; j < {gate_count}; ++j) {{
+            const uint t = base + j;
+            const float g = {decay};
+            const float beta = {rate};
+            const device float* xt = x + (ulong)t * x_stride;
+            const device float* q_ = xt + hk * DK;
+            const device float* k_ = xt + HK * DK + hk * DK;
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {{
+                float kv_mem = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < n_per_t; ++i) {{
+                    const uint s_idx = n_per_t * dk_idx + i;
+                    st[r][i] *= g;
+                    kv_mem += st[r][i] * k_[s_idx];
+                }}
+                kv_mem = simd_sum(kv_mem);
+                const float delta = (xt[2u * HK * DK + hv * DV + dv_idx + r] - kv_mem) * beta;
+                float o = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < n_per_t; ++i) {{
+                    const uint s_idx = n_per_t * dk_idx + i;
+                    st[r][i] += k_[s_idx] * delta;
+                    o += st[r][i] * q_[s_idx];
+                }}
+                {write_y}
+            }}
         }}
-        kv_mem = simd_sum(kv_mem);
-        const float delta = (xt[2u * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
-        float o = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < n_per_t; ++i) {{
-            const uint s_idx = n_per_t * dk_idx + i;
-            st[i] = st[i] + k_[s_idx] * delta;
-            o += st[i] * q_[s_idx];
-        }}
-        o = simd_sum(o);
-        if (thread_index_in_simdgroup == 0) y[(ulong)t * y_stride + hv * DV + dv_idx] = o;
     }}
     #pragma unroll
-    for (int i = 0; i < n_per_t; ++i) {{
-        o_state[n_per_t * dk_idx + i] = st[i];
+    for (uint r = 0; r < R; ++r) {{
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {{
+            o_state[r * DK + n_per_t * dk_idx + i] = st[r][i];
+        }}
     }}
 """
 
@@ -469,6 +512,19 @@ gdn_step_dyn_ab_kernel = mx.fast.metal_kernel(
     source=_GDN_STEP_DYN_AB_SRC,
 )
 
+gdn_step_tiled_ab_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_step_tiled_ab",
+    input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in", "t_meta"],
+    output_names=["y", "state_out"],
+    source=_build_gdn_step_src(mode="dyn", fused_ab=True, rows=4),
+)
+gdn_rollback_ab_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_rollback_ab",
+    input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in", "t_meta"],
+    output_names=["state_out"],
+    source=_build_gdn_step_src(mode="dyn", fused_ab=True, state_only=True),
+)
+
 _gdn_post_ks: dict[tuple[float, bool], Any] = {}
 
 
@@ -496,7 +552,8 @@ def get_gdn_post_kernel(eps: float, gate_sigmoid: bool):
 # ---------------------------------------------------------------------------
 
 # Fused QSA indexer scorer: grid=(ceil(n_groups / 32) * 256, n, 1), threadgroup=(256, 1, 1).
-# Inputs: iq[n, H, D] (bf16/f32), groups[n_groups, D] (bf16/f32), complete[n] (i32/u32), meta=[n_groups] (u32).
+# Inputs: iq[n, H, D] (bf16/f32), groups[key_count, D] (bf16/f32), complete[n] (i32/u32), meta=[n_groups] (u32).
+# n_groups is the padded width of the output. complete never exceeds key_count.
 # Output: scores[n, n_groups] (f32) with exact FP32 accumulation and causal -INFINITY masking.
 _QSA_SCORE_SRC = """
     // Fused ReLU(iq @ groups.T).sum(head) + causal mask in FP32 without casting/transposing groups.
@@ -551,6 +608,71 @@ qsa_score_kernel = mx.fast.metal_kernel(
     source=_QSA_SCORE_SRC,
 )
 
+# Each vector component scores a different query from the same key.
+# Keep the scalar kernel's FP32 accumulation order for each query.
+qsa_score_multi_kernel = mx.fast.metal_kernel(
+    name="lamq_qsa_score_multi_f32",
+    input_names=["iq", "groups", "complete", "meta"],
+    output_names=["scores"],
+    source="""
+        using Rows = metal::vec<float, R>;
+        const uint lane = thread_index_in_simdgroup;
+        const uint base = threadgroup_position_in_grid.x * 64u + simdgroup_index_in_threadgroup;
+        const uint row = threadgroup_position_in_grid.y * R;
+        const uint width = meta[0];
+        const uint count = PARTIAL ? min(uint(R), meta[1] - row) : uint(R);
+        int limit = int(complete[row]);
+        float query[R * 16u];
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            const uint t = row + min(r, count - 1u);
+            limit = max(limit, int(complete[t]));
+            #pragma unroll
+            for (uint i = 0; i < 16u; ++i)
+                query[r * 16u + i] = (float)iq[t * 512u + i * 32u + lane];
+        }
+
+        #pragma unroll 2
+        for (uint it = 0; it < 16u; ++it) {
+            const uint g = base + it * 4u;
+            if (g >= width) break;
+            if (int(g) >= limit) {
+                if (lane == 0u) {
+                    #pragma unroll
+                    for (uint r = 0; r < R; ++r) if (r < count) scores[(row + r) * width + g] = -INFINITY;
+                }
+                continue;
+            }
+            float key[4];
+            #pragma unroll
+            for (uint i = 0; i < 4u; ++i)
+                key[i] = (float)groups[g * 128u + i * 32u + lane];
+
+            Rows total(0.0f);
+            #pragma unroll
+            for (uint h = 0; h < 4u; ++h) {
+                Rows acc(0.0f);
+                #pragma unroll
+                for (uint i = 0; i < 4u; ++i) {
+                    Rows q;
+                    #pragma unroll
+                    for (uint r = 0; r < R; ++r) q[r] = query[r * 16u + h * 4u + i];
+                    acc = fma(q, Rows(key[i]), acc);
+                }
+                const Rows dot = simd_sum(acc);
+                #pragma unroll
+                for (uint r = 0; r < R; ++r)
+                    if (lane == 0u && dot[r] > 0.0f) total[r] += dot[r];
+            }
+            if (lane == 0u) {
+                #pragma unroll
+                for (uint r = 0; r < R; ++r)
+                    if (r < count) scores[(row + r) * width + g] = int(g) < int(complete[row + r]) ? total[r] : -INFINITY;
+            }
+        }
+    """,
+)
+
 
 # ---------------------------------------------------------------------------
 # Fused sparse-gather online-softmax Metal SDPA (bf16 / q8_0 / q4_0, GQA 8:1, D=256)
@@ -564,8 +686,9 @@ def make_sparse_gather_sdpa_kernel(
     n_heads: int = 16,
     kv_heads: int = 2,
     head_dim: int = 256,
+    group_size: int | None = None,
 ):
-    """Fused sparse-gather online-softmax Metal SDPA (supports bf16, q8_0, q4_0 KV; GQA 8:1, D=256)."""
+    """Sparse Metal SDPA with explicit positions or compact group IDs and causal lengths."""
     if head_dim != 256 or n_heads != kv_heads * 8:
         raise ValueError(f"Unsupported sparse-gather SDPA shape: n_heads={n_heads}, kv_heads={kv_heads}, head_dim={head_dim}")
     if bits == 0:
@@ -620,6 +743,32 @@ def make_sparse_gather_sdpa_kernel(
         """
     else:
         raise ValueError(f"Unsupported sparse-gather SDPA bits={bits}")
+
+    if group_size is None:
+        index_base = "const ulong idx_base = (ulong)t * count;"
+        index_code = """
+            const bool ok = (j < j_end) && (valid[idx_base + j] != 0);
+            const int pos = ok ? indices[idx_base + j] : 0;
+        """
+    else:
+        if type(group_size) is not int or group_size < 1:
+            raise ValueError("Sparse attention group size must be positive")
+        # Each query has a fixed number of complete groups and one partial tail.
+        # A query early in the tile can see fewer complete groups than later rows.
+        in_names[-3:-1] = ["group_ids", "counts"]
+        index_base = f"""
+        constexpr uint gs = {group_size}u;
+        const uint keep = count / gs - 1u;
+        const uint seen = (uint)counts[t];
+        const uint tail = seen / gs * gs;
+        const ulong idx_base = (ulong)t * keep;
+        """
+        index_code = """
+            const bool grouped = j < keep * gs;
+            const uint base = grouped ? (uint)group_ids[idx_base + j / gs] * gs : tail;
+            const uint pos = base + j % gs;
+            const bool ok = j < j_end && pos < (grouped ? tail : seen);
+        """
 
     if split_k:
         range_code = """
@@ -684,13 +833,12 @@ def make_sparse_gather_sdpa_kernel(
         threadgroup bfloat16_t tg_v[8u * 256u];
         threadgroup uint tg_val[8];
 
-        const ulong idx_base = (ulong)t * count;
+        {index_base}
         for (uint j0 = j_start; j0 < j_end; j0 += 8u) {{
             const uint j = j0 + sg;
-            const bool ok = (j < j_end) && (valid[idx_base + j] != 0);
+            {index_code}
             if (lane == 0u) tg_val[sg] = ok ? 1u : 0u;
             if (ok) {{
-                const int pos = indices[idx_base + j];
                 {load_kv}
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -715,7 +863,7 @@ def make_sparse_gather_sdpa_kernel(
         {out_code}
     """
     return mx.fast.metal_kernel(
-        name=f"lamq_sparse_sdpa_b{bits}_h{n_heads}x{kv_heads}_sk{int(split_k)}",
+        name=f"lamq_sparse_sdpa_b{bits}_h{n_heads}x{kv_heads}_sk{int(split_k)}_g{group_size or 0}",
         input_names=in_names,
         output_names=out_names,
         source=src,

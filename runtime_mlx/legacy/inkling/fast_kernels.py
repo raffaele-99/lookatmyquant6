@@ -65,7 +65,7 @@ from ...common.dense_stage import (
     build_rtr_multitable,
 )
 from ...common.moe_stage import (
-    UnifiedMoESide,
+    UnifiedMoESide as _UnifiedMoESide,
     _emit_decode_ch16_tg,
     _make_moe_offsets_kernel,
     _make_moe_plan_only_kernel,
@@ -79,6 +79,42 @@ from ...common.moe_stage import (
     compute_moe_sorted_offsets,
     plan_moe_prefill_units,
 )
+
+
+class UnifiedMoESide(_UnifiedMoESide):
+    """Dispatch the specialised Inkling kernels before the shared Metal implementation."""
+
+    def __call__(
+        self,
+        x_rot_f16: mx.array,
+        eids_flat: mx.array,
+        x_div: int,
+        sorted_cache: tuple[mx.array, mx.array] | None = None,
+        plan: mx.array | None = None,
+        dynamic_routing: bool = False,
+        sorted_in: bool = False,
+        sorted_out: bool = False,
+        x_raw_f16: mx.array | None = None,
+        evolved_plan: tuple[mx.array, mx.array, int, int] | None = None,
+    ) -> mx.array:
+        n_slots = int(eids_flat.shape[0])
+        if (
+            not self._periodic
+            and self.n_experts == 128
+            and not sorted_in
+            and not sorted_out
+            and (n_slots <= 8 or n_slots > 256)
+            and _has_mpp()
+            and unified_moe_can_use_evolved(self.m_rows, self.n_cols, self.n_rg, x_div, n_slots)
+        ):
+            return unified_moe_forward_evolved(
+                x_rot_f16, x_raw_f16, eids_flat, self.codes, self.scales, self._kern_fid,
+                self.exp_code_off, self.exp_scale_off, self._nv_tuple, self.m_rows, self.n_cols,
+                x_div, self.n_rg, self.fids, self.fast_luts, evolved_plan=evolved_plan,
+            )
+        return super().__call__(
+            x_rot_f16, eids_flat, x_div, sorted_cache, plan, dynamic_routing, sorted_in, sorted_out, x_raw_f16,
+        )
 
 
 @lru_cache(maxsize=64)

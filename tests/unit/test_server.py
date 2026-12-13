@@ -235,6 +235,51 @@ def _call(port, method, path, body=None, headers=None):
         c.close()
 
 
+def test_qwen4_alias_follows_the_current_model() -> None:
+    messages = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 32}
+    for primary, context, effort, expected in (
+        ("qwen4-35b", 4096, "medium", "high"),
+        ("Swift-Qwen4", 262144, "max", "xhigh"),
+        ("Qwen4", 8192, "none", "off"),
+    ):
+        engine = FakeEngine()
+        engine.fmt = "qwen4-packed-1"
+        engine.args = SimpleNamespace(context=context, reasoning_effort=effort)
+        with BoundedHTTPServer(("127.0.0.1", 0), make_handler(engine, primary, ui=True)) as srv:
+            threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+            port = srv.server_port
+            origin = {"Origin": f"http://127.0.0.1:{port}"}
+            try:
+                for path in ("/models", "/v1/models"):
+                    models = json.loads(_call(port, "GET", path)[2])["data"]
+                    ids = [primary] if primary == "Qwen4" else [primary, "Qwen4"]
+                    assert [m["id"] for m in models] == ids
+                    for model in models:
+                        assert model["context_length"] == context
+                        assert model["reasoning"] is True
+                        assert model["reasoning_efforts"] == ["off", "low", "high", "xhigh"]
+                        assert model["default_reasoning_effort"] == expected
+
+                for route, body in (("chat/completions", messages), ("messages", messages), ("responses", {"input": "hi"})):
+                    path = f"/v1/{route}"
+                    req = dict(body, model="Qwen4")
+                    status, _, raw = _call(port, "POST", path, req, origin)
+                    assert status == 200 and json.loads(raw)["model"] == "Qwen4"
+                    status, _, raw = _call(port, "POST", path, dict(req, stream=True), origin)
+                    assert status == 200
+                    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: {")]
+                    first = events[0]
+                    assert first.get("response", first.get("message", first))["model"] == "Qwen4"
+
+                # The alias is request-local. Other clients still see the primary ID.
+                for name in (primary, "unknown"):
+                    status, _, raw = _call(port, "POST", "/v1/chat/completions", dict(messages, model=name))
+                    assert status == 200 and json.loads(raw)["model"] == primary
+                assert _call(port, "POST", "/v1/chat/completions", dict(messages, model="stale"), origin)[0] == 409
+            finally:
+                srv.shutdown()
+
+
 def test_network_auth_and_generation_admission():
     entered, release = threading.Event(), threading.Event()
 
@@ -754,6 +799,28 @@ def test_qwen4_output_parser_and_effort() -> None:
     evs3.extend(p3.close())
     assert "".join(v for k, v in evs3 if k == "reasoning") == "plan ", evs3
     assert "".join(v for k, v in evs3 if k == "content") == "hi", evs3
+
+
+def test_qwen4_streams_partial_tags_and_large_tool_arguments() -> None:
+    from runtime_mlx.server import Qwen4OutputParser
+
+    class Tokens:
+        pieces = ('1 < 2 <<thi', 'nk>plan</th', 'ink><tool_', 'call>', '{"name":"count","arguments":{"text":"',
+                  '🍏', '"}}', '</tool_call>', 'done<', '<tool_call>')
+
+        def convert_tokens_to_ids(self, token):
+            return self.pieces.index(token) if token in self.pieces else -1
+
+        def decode(self, ids, **kwargs):
+            return "".join(self.pieces[i] for i in ids)
+
+    parser = Qwen4OutputParser(Tokens(), {100}, {"count"}, starts_in_think=False)
+    ids = [0, 1, 2, 3, 4] + [5] * 8192 + [6, 7, 9, 4, 5, 6, 7, 8, 100]
+    events = [event for i in ids for event in parser.feed(i)] + parser.close()
+    assert "".join(v for k, v in events if k == "content") == "1 < 2 <done<"
+    assert "".join(v for k, v in events if k == "reasoning") == "plan"
+    args = [json.loads(v["function"]["arguments"]) for k, v in events if k == "tool"]
+    assert args == [{"text": "🍏" * 8192}, {"text": "🍏"}]
 
 
 def test_qwen4_serve_args_and_engine_wiring() -> None:

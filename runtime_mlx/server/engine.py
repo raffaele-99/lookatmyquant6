@@ -112,6 +112,8 @@ class Engine:
         if fmt == "qwen4-packed-1":
             self._load_qwen4(args, path)
             return
+        if getattr(args, "swift", False):
+            raise ValueError("--swift requires a whole packed Qwen4 model")
         if getattr(args, "seed", None) is not None:
             raise ValueError("--seed on MLX requires a packed Qwen4 model")
         if getattr(args, "draft_block_size", None) is not None:
@@ -140,7 +142,7 @@ class Engine:
         self.m = self.rt.model
         self.drafter = self.rt.drafter
         self.ids = {}
-        self.eos_ids = _collect_qwen4_eos_ids(path, self.tok, self.hf)
+        self.eos_ids = _collect_qwen4_eos_ids(getattr(self.rt, "model_path", None) or path, self.tok, self.hf)
         self.scheduler = None
         self.max_concurrent = 1
 
@@ -170,7 +172,9 @@ class Engine:
             if embed_obj is not None
             else ""
         )
-        chunk_eff = args.prefill_chunk if args.prefill_chunk and args.prefill_chunk > 0 else default_qwen4_prefill_chunk()
+        chunk_eff = args.prefill_chunk if args.prefill_chunk and args.prefill_chunk > 0 else default_qwen4_prefill_chunk(
+            split=getattr(self.m, "is_split", False)
+        )
         self.effective_prefill_chunk = int(chunk_eff)
         disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
         server_log(
@@ -493,6 +497,8 @@ class Engine:
         finally:
             gen.close()
             elapsed = time.perf_counter() - t0
+            if "prefill_chunk" in stats:
+                self.effective_prefill_chunk = int(stats["prefill_chunk"])
             reused = int(stats.get("prompt_cached_tokens", 0) or 0)
             prompt_s = float(stats.get("prompt_s", 0.0) or 0.0)
             gen_tps = n_gen / max(elapsed - prompt_s, 1e-9)

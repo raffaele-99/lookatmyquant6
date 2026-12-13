@@ -7,8 +7,46 @@ struct ModelsTab: View {
 
     private let contextOptions = [32_768, 65_536, 131_072, 262_144]
 
+    private var isCustomLocalOverlay: Bool {
+        ModelCatalog.tier(matching: serverManager.config.model) == nil
+            && ModelCatalog.isLocalOverlayDirectory(serverManager.config.model)
+    }
+
     var body: some View {
         Form {
+            Section {
+                Picker("Model Variant", selection: Binding(
+                    get: { serverManager.config.swiftOverlay },
+                    set: { enabled in
+                        serverManager.config.swiftOverlay = enabled
+                        if enabled,
+                           let currentTier = ModelCatalog.tier(matching: serverManager.config.model),
+                           !currentTier.supportsSwiftOverlay
+                        {
+                            let recTier = serverManager.swiftRecommendation.primaryTier
+                            serverManager.config.model = recTier.effectiveRepoId(fullTable: serverManager.config.fullTable)
+                            serverManager.config.routerMode = nil
+                        }
+                        serverManager.saveConfig()
+                    }
+                )) {
+                    Text("Stock").tag(false)
+                    Text("Swift (BF16 Attention)").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .disabled(isCustomLocalOverlay)
+            } header: {
+                Text("Variant")
+            } footer: {
+                if isCustomLocalOverlay {
+                    Text("Selected local folder already includes a Swift BF16 attention overlay.")
+                } else if serverManager.config.swiftOverlay {
+                    Text("Adds 2.56 GB BF16 attention weights from ukisai/Swift-Qwen4-35B-A3B (+~1.5 GB RAM). Whole checkpoints only.")
+                } else {
+                    Text("Standard quantised LookAtMyQuant checkpoints. Supports whole and disk-streaming split models.")
+                }
+            }
+
             Section {
                 if ModelCatalog.tier(matching: serverManager.config.model) == nil {
                     LabeledContent("Custom") {
@@ -104,12 +142,12 @@ struct ModelsTab: View {
 
                 if serverManager.uiState.isRunningOrTransitioning {
                     HStack {
-                        Text("Restart to apply changes.")
+                        Text("Reload model to apply changes.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Restart Server") {
-                            Task { await serverManager.restartServer() }
+                        Button("Reload Model") {
+                            Task { await serverManager.reloadModel() }
                         }
                         .controlSize(.small)
                     }
@@ -124,16 +162,26 @@ struct ModelsTab: View {
     }
 
     private func tierRow(_ tier: ModelTier) -> some View {
+        let useSwift = serverManager.config.swiftOverlay
+        let isDisabledForSwift = useSwift && !tier.supportsSwiftOverlay
         let isSelected = ModelCatalog.tier(matching: serverManager.config.model)?.repoId == tier.repoId
-        let isPrimary = serverManager.recommendation.primaryTier.repoId == tier.repoId
-        let fit = serverManager.recommendation.fit(for: tier)
-        let status = serverManager.downloadStatuses[tier.repoId] ?? .notDownloaded
-        let diskGB = tier.diskGB(fullTable: serverManager.config.fullTable)
+        let activeRec = serverManager.recommendation(swiftOverlay: useSwift)
+        let isPrimary = !isDisabledForSwift
+            && activeRec.primaryTier.repoId == tier.repoId
+            && activeRec.fit(for: tier) == .ideal
+        let fit = activeRec.fit(for: tier)
+        let baseStatus = serverManager.downloadStatuses[tier.repoId] ?? .notDownloaded
+        let swiftStatus = serverManager.swiftOverlayStatuses[tier.repoId] ?? .notDownloaded
+        let ramGB = tier.ramGB(swiftOverlay: useSwift)
+        let diskGB = tier.diskGB(fullTable: serverManager.config.fullTable, swiftOverlay: useSwift)
 
         return Button {
             let repo = tier.effectiveRepoId(fullTable: serverManager.config.fullTable)
             serverManager.config.model = repo
             serverManager.config.routerMode = tier.recommendedRouterMode(for: serverManager.hardware)
+            if !tier.supportsSwiftOverlay {
+                serverManager.config.swiftOverlay = false
+            }
             serverManager.saveConfig()
         } label: {
             HStack(alignment: .center, spacing: 10) {
@@ -142,11 +190,15 @@ struct ModelsTab: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
-                        Text(tier.displayName)
+                        Text(tier.displayName(swiftOverlay: useSwift))
                             .font(.body.weight(isSelected ? .medium : .regular))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(isDisabledForSwift ? .secondary : .primary)
 
-                        if isPrimary {
+                        if isDisabledForSwift {
+                            Text("Stock only")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if isPrimary {
                             Text("Recommended")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(Color.accentColor)
@@ -161,7 +213,14 @@ struct ModelsTab: View {
                         }
                     }
 
-                    Text(detailLine(ramGB: tier.ramGB, diskGB: diskGB, status: status))
+                    Text(detailLine(
+                        tier: tier,
+                        useSwift: useSwift,
+                        ramGB: ramGB,
+                        diskGB: diskGB,
+                        baseStatus: baseStatus,
+                        swiftStatus: swiftStatus
+                    ))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -172,12 +231,35 @@ struct ModelsTab: View {
             .padding(.vertical, 2)
         }
         .buttonStyle(.plain)
+        .disabled(isDisabledForSwift)
     }
 
-    private func detailLine(ramGB: Double, diskGB: Double, status: LocalDownloadStatus) -> String {
+    private func detailLine(
+        tier: ModelTier,
+        useSwift: Bool,
+        ramGB: Double,
+        diskGB: Double,
+        baseStatus: LocalDownloadStatus,
+        swiftStatus: LocalDownloadStatus
+    ) -> String {
+        if useSwift && !tier.supportsSwiftOverlay {
+            return "Requires whole checkpoint (18.6 GB, 14.0 GB, or 11.8 GB)"
+        }
         let ram = "\(Formatting.gigabytes(ramGB)) RAM"
         let disk = Formatting.gigabytes(diskGB)
-        if status.isAvailableLocally {
+        if useSwift {
+            if baseStatus.isAvailableLocally && swiftStatus.isAvailableLocally {
+                return "\(ram) · \(disk) · Downloaded"
+            }
+            if baseStatus.isAvailableLocally {
+                let extra = serverManager.hasReusableSwiftOverlay
+                    ? "Local Swift weights"
+                    : "+\(Formatting.gigabytes(ModelCatalog.swiftOverlayDiskGB)) Swift"
+                return "\(ram) · Base cached · \(extra)"
+            }
+            return "\(ram) · \(disk)"
+        }
+        if baseStatus.isAvailableLocally {
             return "\(ram) · \(disk) · Downloaded"
         }
         return "\(ram) · \(disk)"
@@ -191,6 +273,9 @@ struct ModelsTab: View {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             serverManager.config.model = url.path
+            if ModelCatalog.isLocalOverlayDirectory(url.path) {
+                serverManager.config.swiftOverlay = false
+            }
             serverManager.saveConfig()
         }
     }

@@ -189,4 +189,37 @@ final class VolumeAndCacheTests: XCTestCase {
         )
         XCTAssertEqual(envDetected, expectedEnvPath)
     }
+
+    func testLocalSwiftOverlayDetectionAndLocalOverlayDirectoryCheck() throws {
+        let fm = FileManager.default
+        let tempHF = fm.temporaryDirectory
+            .appendingPathComponent("lamq6-swift-ov-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempHF) }
+
+        let repoId = ModelCatalog.tier11_8.repoId
+        XCTAssertEqual(ModelCatalog.localSwiftOverlayStatus(for: repoId, hfHome: tempHF), .notDownloaded)
+        XCTAssertFalse(ModelCatalog.hasAnyReusableSwiftOverlay(hfHome: tempHF))
+
+        let overlayDir = ModelCatalog.swiftOverlaysDirectory(hfHome: tempHF)
+            .appendingPathComponent(
+                "swift-shinmegamiboson--Qwen4-35B-A3B-LookAtMyQuant-11.8GB-abcdef123456-\(ModelCatalog.swiftOverlayRevisionPrefix)",
+                isDirectory: true
+            )
+        try fm.createDirectory(at: overlayDir, withIntermediateDirectories: true)
+        try Data(repeating: 0x55, count: 4096).write(to: overlayDir.appendingPathComponent("layer_00_overlay.safetensors"))
+
+        // Without manifest.json, partial overlay must not count as downloaded.
+        XCTAssertEqual(ModelCatalog.localSwiftOverlayStatus(for: repoId, hfHome: tempHF), .notDownloaded)
+        XCTAssertFalse(ModelCatalog.hasAnyReusableSwiftOverlay(hfHome: tempHF))
+        XCTAssertFalse(ModelCatalog.isLocalOverlayDirectory(overlayDir.path))
+
+        let manifestJSON = #"{"format":"qwen4-packed-1","weight_overlay":{"kind":"layer_linear_overlay"}}"#
+        try Data(manifestJSON.utf8).write(to: overlayDir.appendingPathComponent("manifest.json"))
+
+        let status = ModelCatalog.localSwiftOverlayStatus(for: repoId, hfHome: tempHF)
+        XCTAssertTrue(status.isAvailableLocally)
+        XCTAssertGreaterThan(status.sizeBytes ?? 0, 4096)
+        XCTAssertTrue(ModelCatalog.hasAnyReusableSwiftOverlay(hfHome: tempHF))
+        XCTAssertTrue(ModelCatalog.isLocalOverlayDirectory(overlayDir.path))
+    }
 }

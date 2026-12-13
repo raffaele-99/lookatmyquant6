@@ -34,6 +34,7 @@ FMT_ID = {
     "rtr3": 5,
     "rtr4": 6,
     "nvfp4": 7,
+    "lm5": 9,
     "lm6": 10,
     "lm8": 11,
     "rtr1p5": 12,
@@ -157,7 +158,7 @@ _DS_LUT = {
     5: "rtr3_g2",
     6: "rtr4",
 }
-_DS_SIZE = {0: 2048, 1: 2048, 2: 2048, 6: 4096, 10: 64, 11: 256}
+_DS_SIZE = {0: 2048, 1: 2048, 2: 2048, 6: 4096, 9: 32, 10: 64, 11: 256}
 
 
 @lru_cache(maxsize=128)
@@ -180,7 +181,12 @@ def _ds_decode(f: int, n: int) -> str:
             terms = [f"tab[(a[{q}]>>{8 * i})&255u]" for i in range(4)]
             src.append(f"v.q[{q}]=half4({','.join(terms)});")
     else:
-        if f == 10:
+        if f == 9:
+            src.append("uint b=80u*c,h=b>>5,w0=p[h],w1=p[h+1u],w2=p[h+2u];")
+            src.append("uint a0=(c&1u)?((w0>>16)|(w1<<16)):w0;")
+            src.append("uint a1=(c&1u)?((w1>>16)|(w2<<16)):w1;")
+            src.append("uint a2=(c&1u)?(w2>>16):(w2&0xFFFFu);")
+        elif f == 10:
             src.append("uint a0=p[3*c],a1=p[3*c+1],a2=p[3*c+2];")
         else:
             k = f + 1 if f < 3 else f - 2
@@ -237,7 +243,7 @@ def _ds_decode(f: int, n: int) -> str:
                     value = "half4(" + ",".join(values) + ")"
                 else:
                     fields = [
-                        field(j * 6, 6) if f == 10 else field((15 - j) * 4, 12)
+                        field(j * 5, 5) if f == 9 else (field(j * 6, 6) if f == 10 else field((15 - j) * 4, 12))
                         for j in range(i, i + 4)
                     ]
                     value = "half4(" + ",".join(f"tab[{a}]" for a in fields) + ")"
@@ -786,6 +792,32 @@ def _emit_decode_ch16(
             for b in range(t_or_c):
                 a(f"            {acc_expr_fn(b)} += (float)hs{b};")
 
+    elif fid == 9:  # lm5 (16 cols = 10 bytes = 2.5 uint32 words)
+        a("            const uint b0 = c * 80u, odd = c & 1u;")
+        a(f"            const device uint* p = {ptr_expr} + (b0 >> 5u);")
+        a("            const uint w0 = p[0], w1 = p[1], w2 = p[2];")
+        a("            const uint lo = odd ? ((w0 >> 16u) | (w1 << 16u)) : w0;")
+        a("            const uint mid = odd ? ((w1 >> 16u) | (w2 << 16u)) : w1;")
+        a("            const uint hi = odd ? (w2 >> 16u) : (w2 & 0xFFFFu);")
+        a("            const uint v0 = lo & 0xFFFFFu;")
+        a("            const uint v1 = (lo >> 20u) | ((mid & 0xFFu) << 12u);")
+        a("            const uint v2 = (mid >> 8u) & 0xFFFFFu;")
+        a("            const uint v3 = (mid >> 28u) | (hi << 4u);")
+        if mode == "dot":
+            for b in range(t_or_c):
+                a(f"            half hs{b} = 0.0h;")
+        for q in range(4):
+            a(f"            {{ const half4 wv = half4(lv[v{q} & 31u], lv[(v{q} >> 5u) & 31u], lv[(v{q} >> 10u) & 31u], lv[(v{q} >> 15u) & 31u]);")
+            if mode == "dequant":
+                a(f"              *(device half4*)({dequant_out_expr} + {q * 4}u) = half4(float4(wv) * sc); }}")
+            else:
+                for b in range(t_or_c):
+                    a(f"              hs{b} += dot(wv, {x_expr_fn(b, q)});")
+                a("            }")
+        if mode == "dot":
+            for b in range(t_or_c):
+                a(f"            {acc_expr_fn(b)} += (float)hs{b};")
+
     elif fid == 10:  # lm6 (16 cols = 12 bytes = 3 uint32 words)
         a(f"            const device uint* p = {ptr_expr} + c * 3u;")
         a("            const uint u0 = p[0], u1 = p[1], u2 = p[2];")
@@ -1094,6 +1126,8 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
             if fid == 3:
                 ha("    uint w_prev[RB];")
                 ha(f"    for (uint i = 0; i < RB; i++) w_prev[i] = (w_first + 1u < {wpr_c}u) ? p[i][w_first + 1u] : 0u;")
+        elif fid == 9:
+            ha("    const uint first = 8u * q * 5u, w_first = first >> 5, off = first & 31u;")
         elif fid == 10:
             ha("    const uint first = 8u * q * 6u, w_first = first >> 5, off = first & 31u;")
         elif fid == 11:
@@ -1108,6 +1142,8 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
         ha("        }")
         if not scalar and fid in (0, 1, 2, 3, 4, 5, 6):
             ha(f"        const uint wi = w_first - s * {k}u;")
+        elif fid == 9:
+            ha("        const uint wi = w_first + s * 5u;")
         elif fid == 10:
             ha("        const uint wi = w_first + s * 6u;")
         elif fid == 11:
@@ -1163,6 +1199,14 @@ def _make_sg8_dense_stage_kernel(n: int, fids: tuple[int, ...], rb: int = 2, sg:
                 ex0 = f"extract_bits(w0, {b0}u, 12u)" if b0 + 12 <= 32 else f"insert_bits(extract_bits(w0, {b0}u, {32-b0}u), w1, {32-b0}u, {12-(32-b0)}u)"
                 ex1 = f"extract_bits(w0, {b1}u, 12u)" if b1 + 12 <= 32 else f"insert_bits(extract_bits(w0, {b1}u, {32-b1}u), w1, {32-b1}u, {12-(32-b1)}u)"
                 ha(f"            ELEMS_H2(Am.thread_elements()) = half2(scalar_luts[{ex0}], scalar_luts[{ex1}]); {mac(j)}")
+        elif fid == 9:
+            ha("            const uint w0 = pw[0], w1 = pw[1];")
+            ha("            const uint lo = (off == 0u) ? w0 : ((w0 >> off) | (w1 << (32u - off)));")
+            ha("            const uint hi = (off == 0u) ? w1 : (w1 >> off);")
+            ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[lo & 31u], lv[(lo >> 5u) & 31u]); {mac(0)}")
+            ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[(lo >> 10u) & 31u], lv[(lo >> 15u) & 31u]); {mac(1)}")
+            ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[(lo >> 20u) & 31u], lv[(lo >> 25u) & 31u]); {mac(2)}")
+            ha(f"            ELEMS_H2(Am.thread_elements()) = half2(lv[((lo >> 30u) | (hi << 2u)) & 31u], lv[(hi >> 3u) & 31u]); {mac(3)}")
         elif fid == 10:
             ha("            const uint w0 = pw[0], w1 = pw[1];")
             ha("            const uint lo = (off == 0u) ? w0 : ((w0 >> 16u) | (w1 << 16u)), hi = (off == 0u) ? w1 : (w1 >> 16u);")
@@ -1239,7 +1283,7 @@ class DenseStage:
         self.n = int(n)
         self.fast_luts = fast_luts
         self._matrix_luts = any(
-            FMT_ID[it["fmt"]] in _NEW_RTR or (it.get("lut") is not None and it["fmt"] not in ("lm6", "lm8"))
+            FMT_ID[it["fmt"]] in _NEW_RTR or (it.get("lut") is not None and it["fmt"] not in ("lm5", "lm6", "lm8"))
             for it in items
         )
         codes_parts, scales_parts, levels_parts, signs_parts = [], [], [], []
@@ -1254,10 +1298,13 @@ class DenseStage:
             fids.add(fid)
             m_rows = int(it["m"])
             raw_codes = it["codes"] if isinstance(it["codes"], mx.array) else mx.array(it["codes"])
-            if fmt in ("lm6", "lm8"):
-                raw_u8 = mx.contiguous(raw_codes.astype(mx.uint8)).reshape(m_rows, -1)
-                assert raw_u8.shape[1] % 4 == 0
-                c_u32 = raw_u8.view(mx.uint32)
+            if fmt in ("lm5", "lm6", "lm8"):
+                if raw_codes.dtype in (mx.int32, mx.uint32):
+                    c_u32 = mx.contiguous(raw_codes.view(mx.uint32)).reshape(m_rows, -1)
+                else:
+                    raw_u8 = mx.contiguous(raw_codes.astype(mx.uint8)).reshape(m_rows, -1)
+                    assert raw_u8.shape[1] % 4 == 0
+                    c_u32 = raw_u8.view(mx.uint32)
                 table = it.get("lut")
                 lv_src = it["levels"] if table is None else table
                 lv = (lv_src if isinstance(lv_src, mx.array) else mx.array(lv_src)).astype(mx.float16).reshape(-1)
@@ -1386,38 +1433,8 @@ class DenseStage:
                 T,
                 self.fast_luts,
             )
-        if T == 1:
-            if _is_m4():
-                if self.total_out > 10000:
-                    rps, sg, ntg = 2, 4, 60
-                elif self.total_out <= 3072:
-                    rps, sg, ntg = 2, 4, 160
-                else:
-                    rps, sg, ntg = 1, 4, 160
-            else:
-                rps, sg, ntg = (2, 4, 160) if self.total_out <= 3072 else (2, 8, 160)
-            kern = _make_dense_stage_kernel(self.n, self.fids, 1, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts)
-            mt = _u32(self.total_out, self.n_mats, ntg)
-            return kern(
-                template=[("N_MATS", self.n_mats)],
-                inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
-                grid=(ntg * sg * 32, 1, 1),
-                threadgroup=(sg * 32, 1, 1),
-                output_shapes=[(1, self.total_out)],
-                output_dtypes=[mx.float32],
-            )[0]
         if T <= 8:
-            rps, sg, ntg = (2, 4, 40) if (_is_m4() and self.total_out <= 3072) else (1, 8, 160)
-            kern = _make_dense_stage_kernel(self.n, self.fids, T, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts)
-            mt = _u32(self.total_out, self.n_mats, ntg)
-            return kern(
-                template=[("N_MATS", self.n_mats)],
-                inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
-                grid=(ntg * sg * 32, 1, 1),
-                threadgroup=(sg * 32, 1, 1),
-                output_shapes=[(T, self.total_out)],
-                output_dtypes=[mx.float32],
-            )[0]
+            return self._matmul_small(x_rot_f16, T, self.n_mats, self.total_out)
         if W_cached is None and (self._matrix_luts or T <= 32):
             nt = min(4, (T + 7) // 8)
             return self.matmul_rotated_sg8_f16(self._pack_x_for_sg8(x_rot_f16, T, nt), T=T, nt=nt)
@@ -1431,18 +1448,27 @@ class DenseStage:
 
     def matmul_rotated_f16_prefix(self, x_rot_f16: mx.array, n_mats_sub: int, total_out_sub: int) -> mx.array:
         """T=1 prefix matmul over the first `n_mats_sub` matrices (`total_out_sub` rows), zero extra weight RAM."""
-        if _is_m4():
-            rps, sg, ntg = (2, 4, 60) if total_out_sub > 10000 else ((2, 4, 160) if total_out_sub <= 3072 else (1, 4, 160))
+        return self._matmul_small(x_rot_f16, 1, n_mats_sub, total_out_sub)
+
+    def _matmul_small(self, x: mx.array, tokens: int, n_mats: int, rows: int) -> mx.array:
+        if rows >= 32768 and _has_mpp():
+            # Spread vocabulary buckets over more groups. Each pair of rows shares the input loads.
+            rps, sg, ntg = 2, 8, 640
+        elif tokens > 1:
+            rps, sg, ntg = (2, 4, 40) if _is_m4() and rows <= 3072 else (1, 8, 160)
+        elif _is_m4():
+            rps, sg, ntg = (2, 4, 60) if rows > 10000 else ((2, 4, 160) if rows <= 3072 else (1, 4, 160))
         else:
-            rps, sg, ntg = (2, 4, 160) if total_out_sub <= 3072 else (2, 8, 160)
-        kern = _make_dense_stage_kernel(self.n, self.fids, 1, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts)
-        mt = _u32(total_out_sub, n_mats_sub, ntg)
+            rps, sg, ntg = (2, 4, 160) if rows <= 3072 else (2, 8, 160)
+        kern = _make_dense_stage_kernel(
+            self.n, self.fids, tokens, rps=rps, sg=sg, stage_rtr=self._stage_rtr, matrix_luts=self._matrix_luts,
+        )
         return kern(
-            template=[("N_MATS", n_mats_sub)],
-            inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, mt],
+            template=[("N_MATS", n_mats)],
+            inputs=[x.reshape(-1), self.codes, self.scales, self.levels, self.dims, *self._lut_args, _u32(rows, n_mats, ntg)],
             grid=(ntg * sg * 32, 1, 1),
             threadgroup=(sg * 32, 1, 1),
-            output_shapes=[(1, total_out_sub)],
+            output_shapes=[(tokens, rows)],
             output_dtypes=[mx.float32],
         )[0]
 

@@ -17,9 +17,11 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .protocols import (
+    EFFORTS,
     ClientGone,
     RequestError,
     _is_loopback,
+    _qwen4_effort,
     anthropic_to_openai,
     format_anthropic_message,
     format_chat_completion,
@@ -31,6 +33,7 @@ from .sse import SSEWriter, stream_anthropic_message, stream_chat_completion, st
 MAX_REQUEST_BYTES = 1 << 20
 MAX_CONNECTIONS = 8
 REQUEST_TIMEOUT = 15
+MODEL_ALIAS = "Qwen4"
 UI_PAGE = Path(__file__).with_name("chat.html")
 UI_HEADERS = {
     "Content-Security-Policy": (
@@ -78,6 +81,11 @@ class ServerContext:
     clear_cache_fn: Callable[[Any], dict[str, int]]
     _sem_lock: threading.Lock = field(default_factory=threading.Lock)
     _sem_holder: list[tuple[int, threading.BoundedSemaphore]] = field(default_factory=list)
+
+    @property
+    def model_ids(self) -> tuple[str, ...]:
+        """Keep the primary ID first for clients that track checkpoint changes."""
+        return (self.model_id,) if self.model_id == MODEL_ALIAS else (self.model_id, MODEL_ALIAS)
 
     def get_semaphore(self) -> threading.BoundedSemaphore:
         """Return the generation concurrency semaphore sized to the attached engine."""
@@ -249,21 +257,21 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not state.is_ready or state.engine is None:
                 self._error(503, "model is loading", "server_loading")
                 return
-            self._json(
-                200,
-                {
-                    "object": "list",
-                    "data": [
-                        {
-                            "id": self.ctx.model_id,
-                            "object": "model",
-                            "created": int(time.time()),
-                            "owned_by": "lamq6",
-                            "context_length": state.engine.args.context,
-                        }
-                    ],
-                },
-            )
+            eng = state.engine
+            info = {
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "lamq6",
+                "context_length": eng.args.context,
+            }
+            if getattr(eng, "fmt", None) == "qwen4-packed-1":
+                info.update(
+                    reasoning=True,
+                    reasoning_efforts=list(dict.fromkeys(map(_qwen4_effort, EFFORTS))),
+                    default_reasoning_effort=_qwen4_effort(getattr(eng.args, "reasoning_effort", "medium")),
+                )
+            models = [{"id": name, **info} for name in self.ctx.model_ids]
+            self._json(200, {"object": "list", "data": models})
         else:
             self._error(404, f"not found: {self.path}")
 
@@ -354,9 +362,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         self._deadline.cancel()
 
-        if utility is None and self.headers.get("Origin") and req.get("model", self.ctx.model_id) != self.ctx.model_id:
-            self._error(409, "the served model has changed", "model_changed")
-            return
+        model_id = req.get("model", self.ctx.model_id)
+        if model_id not in self.ctx.model_ids:
+            if utility is None and self.headers.get("Origin"):
+                self._error(409, "the served model has changed", "model_changed")
+                return
+            model_id = self.ctx.model_id
 
         sem = self.ctx.get_semaphore()
         if not sem.acquire(blocking=False):
@@ -366,7 +377,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         served = False
         try:
             if utility is None:
-                self._generate(eng, req, api_kind or "chat")
+                self._generate(eng, req, api_kind or "chat", model_id)
                 served = True
             else:
                 self._tokenizer_response(utility, operation, req)
@@ -391,7 +402,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         else:
             self._json(200, result)
 
-    def _generate(self, eng: Any, req: dict[str, Any], api_kind: str) -> None:
+    def _generate(self, eng: Any, req: dict[str, Any], api_kind: str, model_id: str) -> None:
         try:
             if "stream" in req and type(req["stream"]) is not bool:
                 raise RequestError(400, "stream must be a boolean")
@@ -415,11 +426,11 @@ class RequestHandler(BaseHTTPRequestHandler):
 
         if req.get("stream"):
             writer = SSEWriter(self)
-            _STREAM_WRITERS[api_kind](writer, eng, self.ctx.model_id, req, job)
+            _STREAM_WRITERS[api_kind](writer, eng, model_id, req, job)
         else:
-            self._run_complete(eng, job, _COMPLETE_FORMATTERS[api_kind])
+            self._run_complete(eng, job, _COMPLETE_FORMATTERS[api_kind], model_id)
 
-    def _run_complete(self, eng: Any, job: dict[str, Any], formatter: Callable[..., dict[str, Any]]) -> None:
+    def _run_complete(self, eng: Any, job: dict[str, Any], formatter: Callable[..., dict[str, Any]], model_id: str) -> None:
         text: dict[str, list[str]] = {"reasoning": [], "content": []}
         calls: list[dict[str, Any]] = []
 
@@ -434,7 +445,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self._error(500, "server error", "server_error")
             return
-        self._json(200, formatter(self.ctx.model_id, text, calls, usage, finish))
+        self._json(200, formatter(model_id, text, calls, usage, finish))
 
 
 def make_handler(

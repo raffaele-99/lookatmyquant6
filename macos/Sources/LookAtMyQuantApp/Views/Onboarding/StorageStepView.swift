@@ -5,6 +5,7 @@ import SwiftUI
 struct StorageStepView: View {
     @ObservedObject var serverManager: ServerManager
     let selectedTier: ModelTier
+    let useSwiftOverlay: Bool
     @Binding var storageChoice: OnboardingStorageChoice
     @Binding var externalHFHomePath: String?
     @Binding var confirmedInternalSSD: Bool
@@ -13,7 +14,7 @@ struct StorageStepView: View {
     @Binding var requireExternalVolume: Bool
 
     private var requiredDiskGB: Double {
-        selectedTier.compactDiskGB
+        selectedTier.diskGB(fullTable: false, swiftOverlay: useSwiftOverlay)
     }
 
     private func existingCachePath(for volume: StorageVolume) -> String? {

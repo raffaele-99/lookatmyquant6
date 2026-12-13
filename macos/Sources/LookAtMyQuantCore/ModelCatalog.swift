@@ -42,6 +42,7 @@ public struct ModelTier: Identifiable, Equatable, Sendable {
     public let displayName: String
     public let tagline: String
     public let ramGB: Double
+    public let swiftRamGB: Double?
     public let compactDiskGB: Double
     public let fullTableDiskGB: Double
     public let kind: ModelDistributionKind
@@ -54,6 +55,7 @@ public struct ModelTier: Identifiable, Equatable, Sendable {
         displayName: String,
         tagline: String,
         ramGB: Double,
+        swiftRamGB: Double? = nil,
         compactDiskGB: Double,
         fullTableDiskGB: Double,
         kind: ModelDistributionKind,
@@ -66,14 +68,38 @@ public struct ModelTier: Identifiable, Equatable, Sendable {
         self.displayName = displayName
         self.tagline = tagline
         self.ramGB = ramGB
+        self.swiftRamGB = swiftRamGB
         self.compactDiskGB = compactDiskGB
         self.fullTableDiskGB = fullTableDiskGB
         self.kind = kind
         self.defaultRouterMode = defaultRouterMode
     }
 
-    public func diskGB(fullTable: Bool) -> Double {
-        fullTable ? fullTableDiskGB : compactDiskGB
+    public var supportsSwiftOverlay: Bool {
+        kind == .whole
+    }
+
+    public func effectiveSwiftOverlay(_ requested: Bool) -> Bool {
+        requested && supportsSwiftOverlay
+    }
+
+    public func ramGB(swiftOverlay: Bool) -> Double {
+        if swiftOverlay, let swiftRamGB {
+            return swiftRamGB
+        }
+        return ramGB
+    }
+
+    public func diskGB(fullTable: Bool, swiftOverlay: Bool = false) -> Double {
+        let base = fullTable ? fullTableDiskGB : compactDiskGB
+        return base + (effectiveSwiftOverlay(swiftOverlay) ? ModelCatalog.swiftOverlayDiskGB : 0.0)
+    }
+
+    public func displayName(swiftOverlay: Bool) -> String {
+        if effectiveSwiftOverlay(swiftOverlay) {
+            return "Swift-Qwen4-35B-A3B · \(shortName)"
+        }
+        return displayName
     }
 
     public func effectiveRepoId(fullTable: Bool) -> String {
@@ -122,6 +148,9 @@ public enum LocalDownloadStatus: Equatable, Sendable {
 
 /// Curated Qwen4-35B-A3B model catalog, hardware-fit recommender, and local Hugging Face cache scanner.
 public enum ModelCatalog {
+    public static let swiftOverlayDiskGB: Double = 2.56
+    public static let swiftOverlayRevisionPrefix = "b4be5d497ee6"
+
     public static let tier18_6 = ModelTier(
         repoId: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB",
         fullTableRepoId: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB-FullTable",
@@ -129,6 +158,7 @@ public enum ModelCatalog {
         displayName: "Qwen4-35B-A3B · 18.6 GB",
         tagline: "Whole checkpoint (32 GB+ RAM)",
         ramGB: 18.57,
+        swiftRamGB: 19.85,
         compactDiskGB: 26.49,
         fullTableDiskGB: 60.57,
         kind: .whole,
@@ -142,6 +172,7 @@ public enum ModelCatalog {
         displayName: "Qwen4-35B-A3B · 14.0 GB",
         tagline: "Whole checkpoint (24 GB+ RAM)",
         ramGB: 14.02,
+        swiftRamGB: 15.50,
         compactDiskGB: 21.94,
         fullTableDiskGB: 56.03,
         kind: .whole,
@@ -155,6 +186,7 @@ public enum ModelCatalog {
         displayName: "Qwen4-35B-A3B · 11.8 GB",
         tagline: "Compact whole checkpoint",
         ramGB: 11.85,
+        swiftRamGB: 13.38,
         compactDiskGB: 19.77,
         fullTableDiskGB: 53.86,
         kind: .whole,
@@ -197,28 +229,89 @@ public enum ModelCatalog {
 
     public static func tier(matching modelRef: String) -> ModelTier? {
         let normalized = modelRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unwrapped = normalized.hasPrefix("Swift-") ? String(normalized.dropFirst("Swift-".count)) : normalized
         return allTiers.first { tier in
-            tier.repoId == normalized
+            let repoLeaf = String(tier.repoId.split(separator: "/").last ?? "")
+            let fullLeaf = String(tier.fullTableRepoId.split(separator: "/").last ?? "")
+            return tier.repoId == normalized
                 || tier.fullTableRepoId == normalized
-                || normalized.hasSuffix("/" + tier.repoId.split(separator: "/").last!)
-                || normalized.hasSuffix("/" + tier.fullTableRepoId.split(separator: "/").last!)
+                || unwrapped == repoLeaf
+                || unwrapped == fullLeaf
+                || normalized.hasSuffix("/" + repoLeaf)
+                || normalized.hasSuffix("/" + fullLeaf)
         }
     }
 
-    public static func displayName(for modelRef: String) -> String {
+    public static func displayName(for modelRef: String, swiftOverlay: Bool = false) -> String {
+        let isPrefixedSwift = modelRef.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "/")
+            .last
+            .map { $0.lowercased().hasPrefix("swift-") } ?? false
+        let effectiveSwift = swiftOverlay || isPrefixedSwift
         if let tier = tier(matching: modelRef) {
-            return tier.displayName
+            return tier.displayName(swiftOverlay: effectiveSwift)
         }
         let trimmed = modelRef.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let leaf: String
         if let last = trimmed.split(separator: "/").last {
-            return String(last)
+            leaf = String(last)
+        } else {
+            leaf = trimmed.isEmpty ? "Unknown Model" : trimmed
         }
-        return trimmed.isEmpty ? "Unknown Model" : trimmed
+        if effectiveSwift && !leaf.lowercased().contains("swift") {
+            return "Swift-\(leaf)"
+        }
+        return leaf
     }
 
     /// Recommends the best Qwen4-35B-A3B checkpoint and classifies every catalog tier for the given Mac hardware.
-    public static func recommend(for hardware: HardwareProfile) -> ModelRecommendation {
+    public static func recommend(for hardware: HardwareProfile, swiftOverlay: Bool = false) -> ModelRecommendation {
         let ramGB = hardware.memoryGB
+
+        if swiftOverlay {
+            if ramGB >= 32.0 {
+                return ModelRecommendation(
+                    primaryTier: tier18_6,
+                    recommendedRouterMode: nil,
+                    reason: "BF16 attention overlay fits in \(hardware.memoryRoundedGB) GB RAM.",
+                    fitsByRepoId: [
+                        tier18_6.repoId: .ideal,
+                        tier14_0.repoId: .ideal,
+                        tier11_8.repoId: .fits,
+                        tier5_3.repoId: .tooLarge,
+                        tier3_5.repoId: .tooLarge,
+                    ]
+                )
+            }
+
+            if ramGB >= 22.0 {
+                return ModelRecommendation(
+                    primaryTier: tier11_8,
+                    recommendedRouterMode: nil,
+                    reason: "Fits in \(hardware.memoryRoundedGB) GB RAM with BF16 attention and 256K KV cache.",
+                    fitsByRepoId: [
+                        tier18_6.repoId: .tooLarge,
+                        tier14_0.repoId: .fits,
+                        tier11_8.repoId: .ideal,
+                        tier5_3.repoId: .tooLarge,
+                        tier3_5.repoId: .tooLarge,
+                    ]
+                )
+            }
+
+            return ModelRecommendation(
+                primaryTier: tier11_8,
+                recommendedRouterMode: nil,
+                reason: "Swift BF16 attention requires a whole checkpoint (24 GB+ RAM recommended).",
+                fitsByRepoId: [
+                    tier18_6.repoId: .tooLarge,
+                    tier14_0.repoId: .tooLarge,
+                    tier11_8.repoId: .tooLarge,
+                    tier5_3.repoId: .tooLarge,
+                    tier3_5.repoId: .tooLarge,
+                ]
+            )
+        }
 
         if ramGB >= 32.0 {
             return ModelRecommendation(
@@ -279,8 +372,86 @@ public enum ModelCatalog {
         )
     }
 
-    public static func fit(for tier: ModelTier, hardware: HardwareProfile) -> HardwareFit {
-        recommend(for: hardware).fit(for: tier)
+    public static func fit(for tier: ModelTier, hardware: HardwareProfile, swiftOverlay: Bool = false) -> HardwareFit {
+        recommend(for: hardware, swiftOverlay: swiftOverlay).fit(for: tier)
+    }
+
+    /// Directory inside `hfHome` where auto-built Swift overlays are stored.
+    public static func swiftOverlaysDirectory(hfHome: URL) -> URL {
+        let base = hfHome.lastPathComponent == "hub" ? hfHome.deletingLastPathComponent() : hfHome
+        return base.appendingPathComponent("lamq6-overlays", isDirectory: true)
+    }
+
+    /// Checks whether a local model folder path is already a built weight-overlay checkpoint.
+    public static func isLocalOverlayDirectory(_ modelRef: String) -> Bool {
+        let trimmed = modelRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") || trimmed.hasPrefix("~") else { return false }
+        let manifestURL = URL(fileURLWithPath: AppPaths.expandPath(trimmed), isDirectory: true)
+            .appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: manifestURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let overlay = obj["weight_overlay"] as? [String: Any]
+        else {
+            return false
+        }
+        return !overlay.isEmpty
+    }
+
+    /// Checks whether a completed Swift overlay exists in `<hfHome>/lamq6-overlays/` for `repoId`.
+    public static func localSwiftOverlayStatus(
+        for repoId: String,
+        hfHome: URL
+    ) -> LocalDownloadStatus {
+        let fm = FileManager.default
+        let overlaysDir = swiftOverlaysDirectory(hfHome: hfHome)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: overlaysDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return .notDownloaded
+        }
+        let prefix = "swift-" + repoId.replacingOccurrences(of: "/", with: "--") + "-"
+        let suffix = "-\(swiftOverlayRevisionPrefix)"
+        for entry in entries {
+            let name = entry.lastPathComponent
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { continue }
+            let manifestURL = entry.appendingPathComponent("manifest.json")
+            guard let vals = try? manifestURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  vals.isRegularFile == true,
+                  vals.isSymbolicLink != true
+            else {
+                continue
+            }
+            let bytes = directoryLogicalSize(at: entry, skipIncomplete: true)
+            if bytes > 0 {
+                return .downloaded(sizeBytes: bytes)
+            }
+        }
+        return .notDownloaded
+    }
+
+    /// Returns true if any completed Swift overlay exists in `<hfHome>/lamq6-overlays/` and can be reused offline.
+    public static func hasAnyReusableSwiftOverlay(hfHome: URL) -> Bool {
+        let fm = FileManager.default
+        let overlaysDir = swiftOverlaysDirectory(hfHome: hfHome)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: overlaysDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        let suffix = "-\(swiftOverlayRevisionPrefix)"
+        return entries.contains { entry in
+            let name = entry.lastPathComponent
+            guard name.hasPrefix("swift-"), name.hasSuffix(suffix) else { return false }
+            let manifestURL = entry.appendingPathComponent("manifest.json")
+            guard let vals = try? manifestURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
+                return false
+            }
+            return vals.isRegularFile == true && vals.isSymbolicLink != true
+        }
     }
 
     /// Resolves the effective Hugging Face cache home directory (`config.hfHome` -> `HF_HOME` env -> `~/.cache/huggingface`).

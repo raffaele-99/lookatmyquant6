@@ -42,7 +42,7 @@ struct GeneralTab: View {
                         .foregroundStyle(.orange)
                 }
 
-                Toggle("Start server when app opens", isOn: Binding(
+                Toggle("Load model when app opens", isOn: Binding(
                     get: { serverManager.config.autoStartServer },
                     set: { value in
                         serverManager.config.autoStartServer = value

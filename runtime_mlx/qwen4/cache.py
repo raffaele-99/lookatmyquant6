@@ -6,9 +6,9 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from ..common.dense_stage import _u32
 from .codec import Qwen4Config, normalize_qwen4_kv
-
-from .kernels import _q4_gdn_step_multi_ab_k, _q4_gdn_step_multi_k
+from .kernels import _q4_gdn_rollback_ab_k, _q4_gdn_step_multi_k
 
 
 def _grown_capacity(cap: int, needed: int, alignment: int = 1) -> int:
@@ -57,11 +57,17 @@ class _Qwen4RotaryMLX:
         if needed <= self._rope_len:
             return
         new_len = max(needed, self._rope_len * 2, 8192)
-        pos = mx.arange(0, new_len, dtype=mx.float32)
+        pos = mx.arange(self._rope_len, new_len, dtype=mx.float32)
         freqs = pos[:, None] * self.inv_freq[None, :]
-        emb = mx.concatenate([freqs, freqs], axis=-1)
-        self.cos_table = mx.cos(emb).astype(mx.bfloat16)
-        self.sin_table = mx.sin(emb).astype(mx.bfloat16)
+
+        def extend(table, fn):
+            # Both halves of a rotation use the same frequencies.
+            half = fn(freqs).astype(mx.bfloat16)
+            tail = mx.concatenate([half, half], axis=-1)
+            return mx.concatenate([table, tail], axis=0) if self._rope_len else tail
+
+        self.cos_table = extend(self.cos_table, mx.cos)
+        self.sin_table = extend(self.sin_table, mx.sin)
         mx.eval(self.cos_table, self.sin_table)
         self._rope_len = new_len
 
@@ -83,7 +89,9 @@ class _Qwen4RotaryMLX:
         if position_ids_3d is None:
             if start_pos + delta < 0:
                 raise ValueError("rope_delta produces a negative rotary position")
-            self._ensure_rope(end_pos + delta + self.config.indexer_compress_ratio + 16)
+            # A QSA group uses the first row in that group. No future position
+            # is read, including when a verification block ends at capacity.
+            self._ensure_rope(end_pos + delta)
             cos = mx.expand_dims(self.cos_table[start_pos + delta : end_pos + delta], axis=0)
             sin = mx.expand_dims(self.sin_table[start_pos + delta : end_pos + delta], axis=0)
         else:
@@ -117,6 +125,7 @@ class Qwen4CacheMLX:
 
     def clear(self) -> None:
         self.seen_tokens = 0
+        self.prefill_chunk: int | None = None
         self.rope_delta = 0
         self.gdn_conv: dict[int, mx.array | None] = {}
         self.gdn_rec: dict[int, mx.array | None] = {}
@@ -132,7 +141,7 @@ class Qwen4CacheMLX:
         self.ple_conv: dict[int, mx.array | None] = {}
 
         # Per-step state for speculative verification.
-        self.gdn_conv_hist: dict[int, list[mx.array] | mx.array] = {}
+        self.gdn_conv_hist: dict[int, list[mx.array] | mx.array | tuple[mx.array, mx.array]] = {}
         self.gdn_rec_hist: dict[int, list[mx.array]] = {}
         self.gdn_rec_rollback: dict[int, tuple] = {}
         self.ple_conv_hist: dict[int, list[mx.array]] = {}
@@ -157,7 +166,13 @@ class Qwen4CacheMLX:
         """Restore recurrent states and the raw indexer ring at the accepted boundary."""
         idx = n_keep - 1
         for li, hl in self.gdn_conv_hist.items():
-            if isinstance(hl, mx.array):
+            if isinstance(hl, tuple):
+                prev, inputs = hl
+                kept = inputs[max(0, n_keep - 3) : n_keep]
+                if n_keep < 3:
+                    kept = mx.concatenate([prev[n_keep:], kept], axis=0)
+                self.gdn_conv[li] = kept[None]
+            elif isinstance(hl, mx.array):
                 self.gdn_conv[li] = hl[idx : idx + 1]
             else:
                 self.gdn_conv[li] = hl[idx]
@@ -166,13 +181,13 @@ class Qwen4CacheMLX:
         for li, rb in self.gdn_rec_rollback.items():
             if len(rb) == 9:
                 S_prev, x_gdn, ab_f, A_exp_neg, dt_bias, HK, HV, DK, DV = rb
-                _, S_kept = _q4_gdn_step_multi_ab_k(
-                    inputs=[x_gdn[:n_keep], ab_f[:n_keep], A_exp_neg, dt_bias, S_prev],
-                    template=[("T_STEPS", n_keep), ("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+                (S_kept,) = _q4_gdn_rollback_ab_k(
+                    inputs=[x_gdn, ab_f, A_exp_neg, dt_bias, S_prev, _u32(n_keep)],
+                    template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
                     grid=(32, DV, HV),
-                    threadgroup=(32, 1, 1),
-                    output_shapes=[(n_keep, HV * DV), (HV, DV, DK)],
-                    output_dtypes=[mx.float32, mx.float32],
+                    threadgroup=(32, 8, 1),
+                    output_shapes=[(HV, DV, DK)],
+                    output_dtypes=[mx.float32],
                 )
             else:
                 S_prev, x_gdn, a_f, b_f, A_exp_neg, dt_bias, HK, HV, DK, DV = rb
@@ -200,11 +215,16 @@ class Qwen4CacheMLX:
         self.seen_tokens = start_pos + n_keep
         self.clear_verify_history()
 
+    def _capacity_for(self, needed: int) -> int:
+        if needed <= self.cap:
+            return self.cap
+        return _grown_capacity(self.cap, needed, self.cfg.indexer_compress_ratio)
+
     def ensure_capacity(self, needed: int, batch_size: int = 1) -> None:
         if needed <= self.cap:
             return
         gs = self.cfg.indexer_compress_ratio
-        new_cap = _grown_capacity(self.cap, needed, gs)
+        new_cap = self._capacity_for(needed)
         for name in self._kv_names:
             buffers = getattr(self, name)
             for li in buffers:
@@ -212,6 +232,19 @@ class Qwen4CacheMLX:
         for li in self.qsa_k_cmp:
             self.qsa_k_cmp[li] = _pad_capacity(self.qsa_k_cmp[li], 1, new_cap // gs)
         self.cap = new_cap
+
+    def pending_kv_bytes(self, needed: int, batch_size: int = 1) -> int:
+        """Estimate additional KV and pooled indexer storage before the first chunk."""
+        cfg = self.cfg
+        gs = cfg.indexer_compress_ratio
+        capacity = self._capacity_for(needed)
+        width = cfg.num_key_value_heads * cfg.head_dim
+        # Quantised rows store a 16-bit scale and bias per group of 32.
+        row = width * self.bits // 8 + width // 32 * 4 if self.bits else width * 2
+        layers = cfg.layer_types.count("full_attention")
+        kv_rows = capacity * layers - self.cap * len(self.k_cache)
+        groups = (capacity * layers - self.cap * len(self.qsa_k_cmp)) // gs
+        return batch_size * (kv_rows * 2 * row + groups * cfg.indexer_head_dim * 2)
 
     def append_kv(self, li: int, start: int, k: mx.array, v: mx.array):
         """Append a chunk and return packed K/V components, still at cache capacity."""
@@ -308,6 +341,11 @@ class Qwen4DrafterCacheMLX:
         self.last_hidden: mx.array | None = None
         self.k = [mx.zeros((1, self.n_kv_heads, self.cap, self.head_dim), dtype=mx.bfloat16) for _ in range(self.n_layers)]
         self.v = [mx.zeros((1, self.n_kv_heads, self.cap, self.head_dim), dtype=mx.bfloat16) for _ in range(self.n_layers)]
+
+    def pending_kv_bytes(self, needed: int, batch_size: int = 1) -> int:
+        capacity = self.cap if needed <= self.cap else _grown_capacity(self.cap, needed)
+        rows = max(0, batch_size * capacity - self.k[0].shape[0] * self.cap)
+        return rows * self.n_layers * self.n_kv_heads * self.head_dim * 4
 
     def ensure_capacity(self, needed: int, batch_size: int | None = None) -> None:
         if batch_size is not None and self.k[0].shape[0] != batch_size:

@@ -472,6 +472,7 @@ def test_qwen4_native_mtp_greedy_and_sampled_speculation(
         assert isinstance(drafter, Qwen4NativeMTPMLX)
 
         prompt = list(range(3, 27))
+        assert list(stream_qwen4(model, prompt, max_tokens=0, drafter=drafter)) == []
         plain_tokens = [
             tok
             for chunk in stream_qwen4(
@@ -481,8 +482,8 @@ def test_qwen4_native_mtp_greedy_and_sampled_speculation(
         ]
         assert len(plain_tokens) == 12
 
-        # Greedy speculative decoding (k=2 and k=4) must reproduce the exact same token sequence!
-        for draft_steps in (2, 4):
+        # Include a verification block beyond the old six-token Metal limit.
+        for draft_steps in (2, 4, 8):
             stats: dict[str, Any] = {}
             mtp_tokens = [
                 tok
@@ -518,6 +519,32 @@ def test_qwen4_native_mtp_greedy_and_sampled_speculation(
         assert 1 <= len(sampled_a) <= 10
         assert sampled_a == sampled_b
         assert all(0 <= t < 256 for t in sampled_a)
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("disk", [False, True])
+def test_prefill_chunk_is_chosen_once_per_cached_request(synthetic_qwen4_dirs, tmp_path, monkeypatch, disk):
+    target_dir, _ = synthetic_qwen4_dirs
+    model = Qwen4MLXModel(target_dir, kv_mode="bf16")
+    sizes = []
+
+    def choose(cache, d_kv, length, batch_size):
+        sizes.append(length)
+        return 512 if length > 1 else 256
+
+    monkeypatch.setattr(model, "prefill_chunk_size", choose)
+    prompt = list(range(1, 25))
+    cache = Qwen4PromptCache(max_entries=0 if disk else 1, min_tokens=8, cache_dir=tmp_path if disk else None)
+    try:
+        outputs = []
+        for cached, step in ((0, 512), (len(prompt) - 1, 256)):
+            stats = {}
+            outputs.append(list(stream_qwen4(model, prompt, prompt_cache=cache, max_tokens=1, stats_out=stats)))
+            assert stats["prompt_cached_tokens"] == cached
+            assert stats["prefill_chunk"] == step
+        assert outputs[0] == outputs[1]
+        assert sizes == [len(prompt) - 1, 1]
     finally:
         model.close()
 
@@ -609,3 +636,157 @@ def test_runtime_detection_and_lazy_inkling_import(synthetic_qwen4_dirs: tuple[P
     out = subprocess.check_output([sys.executable, "-c", code], text=True)
     assert out.strip() == "OK"
     assert hasattr(Runtime, "load")
+
+
+def test_mtp_cache_only_updates_and_streaming_rewind(synthetic_qwen4_dirs):
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    model = Qwen4MLXModel(target_dir, kv_mode="bf16")
+    try:
+        mtp = Qwen4NativeMTPMLX(mtp_dir, model)
+        full = mtp.make_cache(64)
+        stream = mtp.make_cache(64)
+        stream.start_streaming()
+        cfg = mtp.config
+        h = mx.random.normal((1, 32, cfg.hidden_size * cfg.hc_count), dtype=mx.bfloat16)
+        x = model.embed.lookup_np(np.arange(1, 33)[None])
+        positions = np.arange(32)[None] + np.arange(3)[:, None]
+
+        def compare_at(pos):
+            assert stream.seen == full.seen == pos
+            assert stream.raw_history is None
+            assert full.raw_history is not None
+            for name in ("k_cache", "v_cache"):
+                a, b = getattr(full, name)[0], getattr(stream, name)[0]
+                assert mx.array_equal(a[:, :, :pos], b[:, :, :pos]).item()
+            groups = pos // cfg.indexer_compress_ratio
+            assert mx.array_equal(full.qsa_k_cmp[0][:, :groups], stream.qsa_k_cmp[0][:, :groups]).item()
+            assert mx.array_equal(full.qsa_k_raw[0], stream.qsa_k_raw[0]).item()
+
+        for lo, hi in [(0, 11), (11, 12), (12, 27)]:
+            kwargs = {"position_ids_3d": positions[:, lo:hi]}
+            mtp.step(x[:, lo:hi], h[:, lo:hi], full, logits=False, **kwargs)
+            mtp.update_cache(x[:, lo:hi], h[:, lo:hi], stream, **kwargs)
+            compare_at(hi)
+            if hi == 12:
+                stream.mark_anchor()
+        # The draft crossed the end of the raw ring. A saved reference must still rewind exactly.
+        full.truncate(12)
+        stream.truncate(12)
+        compare_at(12)
+        with pytest.raises(ValueError, match="anchor"):
+            stream.truncate(11)
+        out = [mtp.step(x[:, 27:29], h[:, 27:29], cache) for cache in (full, stream)]
+        compare_at(14)
+        for a, b in zip(*out, strict=True):
+            assert mx.array_equal(a, b).item()
+        stream.restore_from_snapshot(full.snapshot_cpu())
+        stream.truncate(11)
+        assert stream.seen == 11
+    finally:
+        model.close()
+
+
+def test_mtp_resident_and_streamed_embeddings_match(synthetic_qwen4_dirs, monkeypatch):
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    tokens = []
+    for resident in ("0", "1"):
+        monkeypatch.setenv("LAMQ_QWEN4_GPU_EMBED", resident)
+        model = Qwen4MLXModel(target_dir, kv_mode="q8_0")
+        try:
+            assert (model.embed._gpu_dense is not None) == (resident == "1")
+            mtp = Qwen4NativeMTPMLX(mtp_dir, model)
+            blocks = stream_qwen4(
+                model, list(range(1, 25)), drafter=mtp, max_tokens=17, draft_steps=3,
+                temp=0.8, top_p=0.95, top_k=20, seed=31, eos_ids={-1},
+            )
+            tokens.append([token for block in blocks for token in block])
+        finally:
+            model.close()
+    assert len(tokens[0]) == 17
+    assert tokens[0] == tokens[1]
+
+
+@pytest.mark.parametrize("resident", ["0", "1"])
+def test_lookup_verification_replays_the_anchor_after_full_and_partial_matches(
+    synthetic_qwen4_dirs, monkeypatch, resident,
+):
+    from runtime_mlx.common.prompt_lookup import PromptLookup
+
+    monkeypatch.setenv("LAMQ_QWEN4_GPU_EMBED", resident)
+    model = Qwen4MLXModel(synthetic_qwen4_dirs[0], kv_mode="q4_0")
+    try:
+        draft = Qwen4NativeMTPMLX(synthetic_qwen4_dirs[1], model)
+        prompt = list(range(1, 25))
+        params = dict(max_tokens=33, temp=0.0, eos_ids={-1})
+        greedy = [i for block in stream_qwen4(model, prompt, **params) for i in block]
+        calls = []
+
+        def propose(lookup, limit):
+            # Control the candidates, including the rejected first token. The
+            # target, prompt prefill, MTP replay and cache rewind are all real.
+            pos = len(lookup._ids) - len(prompt)
+            candidates = greedy[pos:pos + limit]
+            calls.append((pos, limit))
+            if len(calls) in (3, 4):
+                j = 2 if len(calls) == 3 else 0
+                candidates[j] = (candidates[j] + 1) % model.config.vocab_size
+            return candidates if len(calls) <= 4 else []
+
+        monkeypatch.setattr(PromptLookup, "propose", propose)
+        stats = {}
+        blocks = list(stream_qwen4(model, prompt, drafter=draft, stats_out=stats, **params))
+        assert [i for block in blocks for i in block] == greedy
+        assert calls[:4] == [(1, 3), (5, 7), (13, 7), (16, 3)]
+        assert (stats["lookup_checks"], stats["lookup_matches"]) == (4, 12)
+
+        def exact(lookup, limit):
+            pos = len(lookup._ids) - len(prompt)
+            calls.append((pos, limit))
+            return greedy[pos:pos + limit]
+
+        monkeypatch.setattr(PromptLookup, "propose", exact)
+        for budget in (10, 11):
+            calls.clear()
+            blocks = stream_qwen4(model, prompt, drafter=draft, max_tokens=budget, eos_ids={-1})
+            assert [i for block in blocks for i in block] == greedy[:budget]
+            assert calls == [(1, 3), (5, 3), (9, budget - 9)]
+
+        def unexpected(*args):
+            pytest.fail("Sampling and fixed draft lengths must bypass prompt lookup")
+
+        monkeypatch.setattr(PromptLookup, "propose", unexpected)
+        for options in ({"temp": 0.8, "top_k": 20, "seed": 33}, {"draft_steps": 3}):
+            list(stream_qwen4(model, prompt, drafter=draft, max_tokens=6, eos_ids={-1}, **options))
+    finally:
+        model.close()
+
+
+def test_ngram_read_ahead_restores_prefix_and_tail(synthetic_qwen4_dirs, monkeypatch):
+    from runtime_mlx.qwen4 import model as model_module
+
+    model = Qwen4MLXModel(synthetic_qwen4_dirs[0], kv_mode="bf16")
+    try:
+        def resume():
+            cache = model.make_cache(max_seq=512)
+            model.prefill([10, 11, 12], cache, output_head=False)
+            prompt = [i % 250 for i in range(259)]
+            prompt[127] = model.config.eos_token_id
+            logits, hidden = model.prefill(prompt, cache, chunk=128)
+            return logits, hidden, cache
+
+        actual, h, cache = resume()
+        batches = model_module._prefill_batches
+        monkeypatch.setattr(
+            model_module, "_prefill_batches",
+            lambda ids, ranges, layers, cache, pool: batches(ids, ranges, layers, cache, None),
+        )
+        reference, h_ref, serial = resume()
+        assert mx.array_equal(actual, reference).item()
+        assert mx.array_equal(h, h_ref).item()
+        assert cache.seen_tokens == serial.seen_tokens == 262
+        assert cache.ple_ctx
+        for layer in cache.ple_ctx:
+            np.testing.assert_array_equal(cache.ple_ctx[layer], serial.ple_ctx[layer])
+            assert mx.array_equal(cache.ple_conv[layer], serial.ple_conv[layer]).item()
+    finally:
+        model.close()

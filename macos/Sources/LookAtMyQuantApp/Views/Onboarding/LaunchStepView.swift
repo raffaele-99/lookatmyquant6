@@ -4,6 +4,7 @@ import SwiftUI
 struct LaunchStepView: View {
     @ObservedObject var serverManager: ServerManager
     let selectedTier: ModelTier
+    let useSwiftOverlay: Bool
     let storageChoice: OnboardingStorageChoice
     let enablePromptCache: Bool
     let promptCacheGB: Double
@@ -11,14 +12,19 @@ struct LaunchStepView: View {
 
     @State private var copiedAPI = false
 
+    private var effectiveSwift: Bool {
+        selectedTier.effectiveSwiftOverlay(useSwiftOverlay)
+    }
+
     private var isDownloaded: Bool {
-        serverManager.downloadStatuses[selectedTier.repoId]?.isAvailableLocally == true
+        serverManager.isTierDownloaded(selectedTier, swiftOverlay: effectiveSwift)
     }
 
     var body: some View {
         Form {
             Section("Summary") {
-                LabeledContent("Model", value: selectedTier.displayName)
+                LabeledContent("Model", value: selectedTier.displayName(swiftOverlay: effectiveSwift))
+                LabeledContent("Variant", value: effectiveSwift ? "Swift (BF16 Attention)" : "Stock")
                 LabeledContent("Storage", value: storageChoice.displayName)
                 LabeledContent(
                     "Prompt Cache",
@@ -32,7 +38,7 @@ struct LaunchStepView: View {
                     StatusPillView(state: serverManager.uiState)
                     Spacer()
                     if !serverManager.uiState.isRunningOrTransitioning {
-                        Button(isDownloaded ? "Start Server" : "Download & Start") {
+                        Button(isDownloaded ? "Load Model" : "Download & Load") {
                             onLaunch()
                         }
                         .buttonStyle(.borderedProminent)

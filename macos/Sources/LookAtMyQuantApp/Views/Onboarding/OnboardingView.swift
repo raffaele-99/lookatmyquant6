@@ -10,7 +10,7 @@ enum OnboardingStep: Int, CaseIterable {
         switch self {
         case .model: return "Choose a Model"
         case .storage: return "Choose Storage"
-        case .launch: return "Start Server"
+        case .launch: return "Load Model"
         }
     }
 }
@@ -35,6 +35,7 @@ struct OnboardingView: View {
 
     @State private var step: OnboardingStep = .model
     @State private var selectedTier: ModelTier
+    @State private var useSwiftOverlay: Bool
     @State private var storageChoice: OnboardingStorageChoice = .internalSSD
     @State private var externalHFHomePath: String?
     @State private var confirmedInternalSSD = false
@@ -45,9 +46,11 @@ struct OnboardingView: View {
     init(serverManager: ServerManager, onFinish: @escaping () -> Void) {
         self.serverManager = serverManager
         self.onFinish = onFinish
+        let initialSwift = serverManager.config.swiftOverlay
         let initialTier = ModelCatalog.tier(matching: serverManager.config.model)
-            ?? serverManager.recommendation.primaryTier
+            ?? serverManager.recommendation(swiftOverlay: initialSwift).primaryTier
         _selectedTier = State(initialValue: initialTier)
+        _useSwiftOverlay = State(initialValue: initialTier.effectiveSwiftOverlay(initialSwift))
     }
 
     private var canProceedFromStorage: Bool {
@@ -79,12 +82,14 @@ struct OnboardingView: View {
                 case .model:
                     ModelStepView(
                         serverManager: serverManager,
-                        selectedTier: $selectedTier
+                        selectedTier: $selectedTier,
+                        useSwiftOverlay: $useSwiftOverlay
                     )
                 case .storage:
                     StorageStepView(
                         serverManager: serverManager,
                         selectedTier: selectedTier,
+                        useSwiftOverlay: useSwiftOverlay,
                         storageChoice: $storageChoice,
                         externalHFHomePath: $externalHFHomePath,
                         confirmedInternalSSD: $confirmedInternalSSD,
@@ -96,6 +101,7 @@ struct OnboardingView: View {
                     LaunchStepView(
                         serverManager: serverManager,
                         selectedTier: selectedTier,
+                        useSwiftOverlay: useSwiftOverlay,
                         storageChoice: storageChoice,
                         enablePromptCache: enablePromptCache,
                         promptCacheGB: promptCacheGB,
@@ -111,7 +117,7 @@ struct OnboardingView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
         }
-        .frame(width: 580, height: 500)
+        .frame(width: 580, height: 560)
         .onAppear {
             serverManager.refreshEnvironment()
             hydrateInitialSelections()
@@ -177,7 +183,9 @@ struct OnboardingView: View {
             externalHFHomePath = existingHF
             requireExternalVolume = cfg.requireExternalVolume
         } else if let preferredExternal = serverManager.externalVolumes.first(where: {
-            !$0.isReadOnly && !$0.isLikelyBackupVolume && $0.availableGB >= selectedTier.compactDiskGB + 5.0
+            !$0.isReadOnly
+                && !$0.isLikelyBackupVolume
+                && $0.availableGB >= selectedTier.diskGB(fullTable: false, swiftOverlay: useSwiftOverlay) + 5.0
         }) {
             storageChoice = .external(preferredExternal)
             externalHFHomePath = preferredExternal.resolvedHuggingFacePath()
@@ -200,6 +208,7 @@ struct OnboardingView: View {
     private func applyConfigOnly(markCompleted: Bool) {
         serverManager.config.model = selectedTier.repoId
         serverManager.config.fullTable = false
+        serverManager.config.swiftOverlay = selectedTier.effectiveSwiftOverlay(useSwiftOverlay)
         serverManager.config.routerMode = selectedTier.recommendedRouterMode(for: serverManager.hardware)
 
         switch storageChoice {

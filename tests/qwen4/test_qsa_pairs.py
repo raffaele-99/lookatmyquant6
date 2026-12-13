@@ -1,0 +1,154 @@
+"""Exact QSA group selection at decode and full-context lengths."""
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from runtime_mlx.common.dense_stage import _u32
+from runtime_mlx.common.metal_ops import make_sparse_gather_sdpa_kernel, qsa_score_kernel, qsa_score_multi_kernel
+from runtime_mlx.qwen4.kernels import _qsa_score_tiles, _qsa_sparse_sdpa_fast, _select_qsa_indices
+
+
+def test_vector_score_tiles_preserve_split_k_boundaries():
+    for tile in range(4, 65):
+        for length in (1, 8, 9, 32, 256, 512, 1024, 2 * tile + 3, 3 * tile + 8, 4 * tile + 9):
+            regular = [(i, min(tile, length - i)) for i in range(0, length, tile)]
+            assert list(_qsa_score_tiles(length, tile, False)) == regular
+            plan = list(_qsa_score_tiles(length, tile, True))
+            assert [(i, n) for i, n in regular if n <= 8] == [(i, n) for i, n in plan if n <= 8]
+            end = 0
+            for i, n in plan:
+                assert i == end and 0 < n <= 64
+                end = i + n
+            assert end == length
+            if tile < 16 or tile % 2 == 0 or tile % 3 == 0:
+                assert plan == regular
+    assert list(_qsa_score_tiles(55, 17, True)) == [(0, 16), (16, 16), (32, 19), (51, 4)]
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_aligned_prefill_matches_original_qsa_tiles(monkeypatch):
+    from runtime_mlx.qwen4 import kernels
+
+    # Exercise the full-window tile shape with a small cache.
+    end, n = 8192, 55
+
+    def tensor(*shape):
+        return mx.random.normal(shape, dtype=mx.bfloat16)
+
+    q, iq = tensor(1, 16, n, 256), tensor(1, n, 4, 128)
+    groups = tensor(1, end // 4, 128)
+    kv = [mx.quantize(tensor(1, 2, end, 256), group_size=32, bits=4) for _ in range(2)]
+    mx.eval(*kv)
+
+    def attend(align):
+        def tiles(length, tile, vector):
+            assert vector
+            return _qsa_score_tiles(length, 17, align)
+
+        monkeypatch.setattr(kernels, "_qsa_score_tiles", tiles)
+        return _qsa_sparse_sdpa_fast(
+            q, iq, groups, None, *kv, start=end - n, end=end, gs=4, budget=2048, bits=4, use_fused_score=True,
+        )
+
+    assert mx.array_equal(attend(True), attend(False)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("groups", [1, 63, 64, 65, 513, 8191, 8192, 8193, 65535, 65536])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+def test_vector_qsa_scores_match_individual_queries(groups, dtype):
+    rng = np.random.default_rng(43)
+    n = 4
+    query = mx.array(rng.standard_normal((1, n, 4, 128), dtype=np.float32), dtype)
+    keys = mx.array(rng.standard_normal((1, groups, 128), dtype=np.float32), dtype)
+    complete = mx.array([0, groups // 2, groups - 1, groups], mx.int32)
+    common = dict(inputs=[query, keys, complete, _u32(groups, n)], output_shapes=[(1, n, groups)], output_dtypes=[mx.float32])
+    original = qsa_score_kernel(
+        **common, template=[("H", 4), ("D", 128)],
+        grid=(((groups + 31) // 32) * 256, n, 1), threadgroup=(256, 1, 1),
+    )[0]
+    for rows in (2, 3, 4):
+        batched = qsa_score_multi_kernel(
+            **common, template=[("R", rows), ("PARTIAL", bool(n % rows))],
+            grid=(((groups + 63) // 64) * 128, (n + rows - 1) // rows, 1), threadgroup=(128, 1, 1),
+        )[0]
+        assert mx.array_equal(original, batched).item()
+
+    if groups > 512:
+        start = groups * 4 - n
+        args = dict(b=1, length=n, start=start, end=start + n, gs=4, budget=2048,
+                    use_fused_score=True, allow_argpartition=True)
+        indices, valid = _select_qsa_indices(query, keys, None, mx.arange(4), t=0, n=n, **args)
+        # Use the same causal tile. At 513 groups, a single row can take the dense shortcut.
+        counts = mx.arange(start + 1, start + n + 1, dtype=mx.int32)
+        reference = qsa_score_kernel(
+            inputs=[query, keys, counts // 4, _u32(groups)], template=[("H", 4), ("D", 128)],
+            grid=(((groups + 31) // 32) * 256, n, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(1, n, groups)], output_dtypes=[mx.float32],
+        )[0]
+        selected = mx.argsort(-reference, axis=-1)[..., :512]
+        assert mx.array_equal(indices[..., :2048:4] // 4, selected).item()
+        assert mx.all(valid[..., :2048]).item()
+        assert mx.array_equal(mx.sum(valid[0, :, 2048:], axis=-1), counts % 4).item()
+        if groups > 8192:
+            single, mask = _select_qsa_indices(query, keys, None, mx.arange(4), t=n - 1, n=1, **args)
+            assert mx.array_equal(single, indices[:, -1:]).item()
+            assert mx.array_equal(mask, valid[:, -1:]).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("n", [2, 3, 5, 6, 7, 19, 21, 64])
+def test_vector_selection_preserves_uneven_causal_tiles(n):
+    # Start inside a tile. The padded final score group has no backing key.
+    groups, offset = 8193, 3
+    start = groups * 4 - n - offset
+    query = mx.random.normal((1, n + offset, 4, 128), dtype=mx.bfloat16)
+    keys = mx.random.normal((1, groups, 128), dtype=mx.bfloat16)
+    actual, counts = _select_qsa_indices(
+        query, keys, None, None, b=1, length=n + offset, start=start, end=groups * 4, gs=4,
+        t=offset, n=n, budget=2048, use_fused_score=True, allow_argpartition=True,
+    )
+    complete = mx.arange(groups * 4 - n + 1, groups * 4 + 1) // 4
+    scores = qsa_score_kernel(
+        inputs=[mx.contiguous(query[:, offset:]), keys, complete, _u32(groups)], template=[("H", 4), ("D", 128)],
+        grid=(((groups + 31) // 32) * 256, n, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(1, n, groups)], output_dtypes=[mx.float32],
+    )[0]
+    assert mx.array_equal(counts.reshape(-1) // 4, complete).item()
+    assert mx.array_equal(actual, mx.argsort(-scores, axis=-1)[..., :512]).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("bits", [0, 4, 8])
+@pytest.mark.parametrize("gs,n", [(4, 4), (4, 17), (3, 8), (16, 9)])
+def test_compact_qsa_gather_matches_expanded_indices(bits, gs, n):
+    """Include a partial last group, early queries and split boundaries inside groups."""
+    rng = np.random.default_rng(104)
+
+    def tensor(*shape):
+        return mx.array(rng.standard_normal(shape, dtype=np.float32), mx.bfloat16)
+
+    end = 9 * gs + 1
+    query = tensor(1, 16, n, 256)
+    iq, keys = tensor(1, n, 4, 128), tensor(1, end // gs, 128)
+    kv = []
+    for _ in range(2):
+        data = tensor(1, 2, end, 256)
+        kv.extend(mx.quantize(data, group_size=32, bits=bits) if bits else [data])
+    args = dict(b=1, t=0, n=n, length=n, start=end - n, end=end, gs=gs, budget=8 * gs,
+                use_fused_score=True, allow_argpartition=True)
+    ids, mask = _select_qsa_indices(iq, keys, None, mx.arange(gs), **args)
+    groups, counts = _select_qsa_indices(iq, keys, None, None, **args)
+    assert ids.shape[-1] == (groups.shape[-1] + 1) * gs
+    split = n <= 8
+    meta = _u32(n, ids.shape[-1], end, 8)
+    launch = dict(
+        grid=(256, n * 2, 8) if split else (256, n, 2),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(8, 16, n, 256), (8, 16, n)] if split else [query.shape],
+        output_dtypes=[mx.float32, mx.float32] if split else [mx.bfloat16],
+    )
+    expanded = make_sparse_gather_sdpa_kernel(bits, split)(inputs=[query, *kv, ids, mask.astype(mx.uint8), meta], **launch)
+    compact = make_sparse_gather_sdpa_kernel(bits, split, group_size=gs)(inputs=[query, *kv, groups, counts, meta], **launch)
+    for before, after in zip(expanded, compact, strict=True):
+        assert mx.array_equal(before, after).item()

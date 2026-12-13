@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .catalog import detect_hardware, list_external_volumes, recommend_qwen4, scan_local_models
+from .catalog import detect_hardware, list_external_volumes, lookup_variant, recommend_qwen4, scan_local_models
 
 APP_NAME = "LookAtMyQuant-6"
 LAUNCH_AGENT_LABEL = "com.lookatmyquant.lamq6"
@@ -63,6 +63,7 @@ class ServiceConfig:
     reasoning_effort: str = "medium"
     router_mode: str | None = None
     full_table: bool = False
+    swift_overlay: bool = False
     temp: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -71,7 +72,7 @@ class ServiceConfig:
     prompt_cache_gb: float = 20.0
     require_external_volume: bool = False
     start_on_login: bool = False
-    auto_start_server: bool = True
+    auto_start_server: bool = False
     keep_running_in_background: bool = False
     lamq6_bin: str | None = None
 
@@ -91,6 +92,8 @@ class ServiceConfig:
             fields["model"] = base.model
         fields["schema_version"] = SCHEMA_VERSION
         fields["port"] = int(fields["port"])
+        fields["full_table"] = bool(fields["full_table"])
+        fields["swift_overlay"] = bool(fields["swift_overlay"])
         fields["prompt_cache_gb"] = float(fields["prompt_cache_gb"])
         if fields["context"] is not None:
             fields["context"] = int(fields["context"])
@@ -228,6 +231,8 @@ def build_serve_argv(cfg: ServiceConfig) -> list[str]:
         argv.extend(["--router-mode", cfg.router_mode])
     if cfg.full_table:
         argv.append("--full-table")
+    if cfg.swift_overlay:
+        argv.append("--swift")
     if cfg.temp is not None:
         argv.extend(["--temp", str(cfg.temp)])
     if cfg.top_p is not None:
@@ -428,6 +433,16 @@ def _cmd_service_install(args: argparse.Namespace) -> int:
         cfg.router_mode = args.router_mode
     if args.full_table is not None:
         cfg.full_table = bool(args.full_table)
+    if args.swift is not None:
+        cfg.swift_overlay = bool(args.swift)
+    selected_variant = lookup_variant(cfg.model)
+    if selected_variant is not None and selected_variant.is_split and cfg.swift_overlay:
+        if args.swift is True:
+            raise ValueError(
+                "Swift BF16 attention overlay requires a whole Qwen4 checkpoint "
+                "(18.6GB, 14.0GB, or 11.8GB); split checkpoints are not supported."
+            )
+        cfg.swift_overlay = False
     if args.hf_home is not None:
         cfg.hf_home = args.hf_home or None
     if args.prompt_cache_dir is not None:
@@ -456,6 +471,7 @@ def _cmd_service_install(args: argparse.Namespace) -> int:
     print(f"Config:                {cfg_path}")
     print(f"Logs:                  {log_path}")
     print(f"Model:                 {cfg.model}")
+    print(f"Variant:               {'Swift (BF16 attention)' if cfg.swift_overlay else 'Stock'}")
     print(f"Start on login:        {'yes' if cfg.start_on_login else 'no'}")
     if args.start:
         return _service_start(cfg_path, plist_path, wait_seconds=args.wait)
@@ -598,6 +614,8 @@ def _cmd_service_status(args: argparse.Namespace) -> int:
     print(f"Endpoint:     {_http_base_url(cfg)}/v1")
     print(f"LaunchAgent:  {'installed' if installed else 'not installed'} ({'loaded' if loaded else 'unloaded'})")
     print(f"Model:        {(live or {}).get('model_id') or cfg.model}")
+    swift_active = bool((live or {}).get("swift_overlay")) if isinstance(live, dict) else bool(cfg.swift_overlay)
+    print(f"Variant:      {'Swift (BF16 attention)' if swift_active else 'Stock'}")
     if isinstance(live, dict):
         mem = live.get("memory") or {}
         active_gb = (mem.get("active_bytes") or 0) / 1e9
@@ -785,6 +803,12 @@ def add_service_command(sub: argparse._SubParsersAction) -> None:
     p_inst.add_argument("--reasoning-effort", default=None, choices=("off", "low", "medium", "high", "xhigh"))
     p_inst.add_argument("--router-mode", default=None, choices=("stock", "balanced", "fast"))
     p_inst.add_argument("--full-table", action=argparse.BooleanOptionalAction, default=None)
+    p_inst.add_argument(
+        "--swift",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable the Swift-Qwen4-35B-A3B BF16 attention overlay (whole checkpoints only)",
+    )
     p_inst.add_argument("--hf-home", default=None, help="directory for Hugging Face model downloads (e.g. external SSD)")
     p_inst.add_argument("--prompt-cache-dir", default=None, help="opt-in directory for disk prompt cache (off by default)")
     p_inst.add_argument("--prompt-cache-gb", type=float, default=None, help="disk prompt cache budget in GiB (default 20)")

@@ -20,7 +20,7 @@ from .codec import (
 from .embedding import StreamingEmbedding
 
 from .. import lamq as L
-from ..common.dense_stage import DenseStage, _u32
+from ..common.dense_stage import DenseStage, _has_mpp, _u32
 from ..common.metal_ops import (
     HIGH_RAM_BYTES as _QWEN4_HIGH_RAM_BYTES,
     apple_silicon_memory_bytes,
@@ -28,14 +28,15 @@ from ..common.metal_ops import (
 )
 from ..common.repack import (
     nvfp4_luts_mx as _nvfp4_luts_mx,
+    repacked_matmul,
     rot_apply_vec as _rot_apply_vec,
     u32_view as _u32_view,
 )
 from ..common.trellis_dense import trellis_dense_matmul
 from .kernels import _q4_rht2048_multi_k
-from .ops import _block16_rht_in_mx, _dense_linear
+from .ops import _block16_rht_in_mx, _dense_linear, _projection_rows
 
-_FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, "lm6", "lm8"}
+_FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, "lm5", "lm6", "lm8"}
 
 
 def _can_use_dense_stage_mx(fmt: str, n: int) -> bool:
@@ -44,7 +45,7 @@ def _can_use_dense_stage_mx(fmt: str, n: int) -> bool:
 
 def _dense_stage_item(fmt: str, m: int, tensors: dict[str, Any], luts: dict[str, mx.array]) -> dict[str, Any]:
     item: dict[str, Any] = {"fmt": fmt, "m": m, "codes": tensors["codes"], "scales": tensors["scales"]}
-    if fmt in ("lm6", "lm8"):
+    if fmt in ("lm5", "lm6", "lm8"):
         item["levels"] = tensors.get("lut", luts.get(fmt))
     elif "lut" in tensors:
         item["lut"] = tensors["lut"]
@@ -175,7 +176,7 @@ class PackedQwen4LinearMLX:
         # Keep individual projection and Q8 repack entry points usable as views
         # of the owning stage. DenseStage appends four read-ahead words.
         words = padded_codes[:-4].reshape(self.m, -1)
-        self.codes = words.view(mx.uint8) if self.fmt in ("lm6", "lm8") else words
+        self.codes = words.view(mx.uint8) if self.codes.dtype == mx.uint8 else words
         self.scales = scales
         self._stage_item.update(codes=self.codes, scales=scales)
         if self._stage is not None:
@@ -243,7 +244,7 @@ class FusedDenseStageMLX:
             self.stage = _Qwen4DenseStage(items, self.n, fast_luts)
             word = 0
             for lin, (lo, hi) in zip(linears, self.stage.slices):
-                n_words = lin.codes.size // 4 if lin.fmt in ("lm6", "lm8") else lin.codes.size
+                n_words = lin.codes.size // 4 if lin.codes.dtype == mx.uint8 else lin.codes.size
                 lin._use_stage_storage(self.stage.codes[word : word + n_words + 4], self.stage.scales[lo:hi])
                 word += n_words
             self.s_in_stack = mx.stack([lin.s_in.astype(mx.float32) for lin in linears], axis=0)  # [n_mats, n]
@@ -284,10 +285,22 @@ class FusedDenseStageMLX:
         return outs
 
 
-def default_qwen4_prefill_chunk() -> int:
-    """Hardware-aware Qwen4 MLX prefill chunk: 256 on <=24 GB Macs, 512 on >=32 GB Macs."""
+def default_qwen4_prefill_chunk(*, pending_bytes: int = 0, split: bool = False) -> int:
+    """Choose a prompt chunk after reserving space for the requested context."""
     mem = apple_silicon_memory_bytes()
-    return 256 if (0 < mem < _QWEN4_HIGH_RAM_BYTES) else 512
+    if mem >= 24 << 30:
+        working_set = int(mx.device_info().get("max_recommended_working_set_size", 0))
+        if working_set and _has_mpp():
+            available = working_set - mx.get_active_memory() - pending_bytes
+            if split:
+                # The host cache and in-flight cold batches are outside MLX.
+                available -= 512 << 20
+            if available >= 2 << 30:
+                return 1024
+            if available >= 1280 << 20:
+                return 512
+            return 256
+    return _projection_rows(mem)
 
 
 def _default_qwen4_gpu_embed(gpu_resident: bool | None = None) -> bool:
@@ -308,11 +321,15 @@ class PackedQwen4EmbedMLX:
         self.V, self.D = int(self.meta["shape"][0]), int(self.meta["shape"][1])
         path = packed_dir / "embed_packed.safetensors"
         self._gpu_dense: mx.array | None = None
+        self._gpu_rows: mx.array | None = None
         self._stream = StreamingEmbedding.open_if_dense(path, self.meta)
         if self._stream is not None:
             if _default_qwen4_gpu_embed(gpu_resident):
                 st = mx.load(str(path))
-                self._gpu_dense = st["b0.dense"].astype(mx.bfloat16)
+                bucket = int(self.meta["buckets"][0].get("bucket", 0))
+                self._gpu_dense = st[f"b{bucket}.dense"].astype(mx.bfloat16)
+                if self._stream.local_rows is not None:
+                    self._gpu_rows = mx.array(self._stream.local_rows, dtype=mx.int32)
                 mx.eval(self._gpu_dense)
                 self._stream.close()
                 self._stream = None
@@ -342,13 +359,15 @@ class PackedQwen4EmbedMLX:
     def lookup_gpu(self, ids_mx: mx.array) -> mx.array:
         """Pure-GPU gather when dense 16-bit embeddings are resident in unified memory."""
         assert self._gpu_dense is not None
+        if self._gpu_rows is not None:
+            ids_mx = self._gpu_rows[ids_mx]
         return self._gpu_dense[ids_mx]
 
     def lookup(self, ids_np: np.ndarray | mx.array) -> mx.array:
         """Decode rows, preserving the stored precision of dense 16-bit embeddings."""
         if self._gpu_dense is not None:
             ids_mx = ids_np if isinstance(ids_np, mx.array) else mx.array(np.asarray(ids_np, dtype=np.int32), dtype=mx.int32)
-            return self._gpu_dense[ids_mx]
+            return self.lookup_gpu(ids_mx)
         ids_np = np.asarray(ids_np)
         if self._stream is not None:
             return mx.array(self._stream.lookup(ids_np))
@@ -378,6 +397,11 @@ class PackedQwen4EmbedMLX:
 
     def lookup_np(self, ids_np: np.ndarray) -> mx.array:
         """Return BF16 model activations `[..., D]`."""
+        if self._stream is not None:
+            bits = mx.array(self._stream.lookup_bits(np.asarray(ids_np)))
+            if self._stream.dtype == "BF16":
+                return bits.view(mx.bfloat16)
+            return bits.view(mx.float16).astype(mx.bfloat16)
         return self.lookup(ids_np).astype(mx.bfloat16)
 
     def __call__(self, input_ids: mx.array) -> mx.array:
@@ -539,7 +563,7 @@ class PackedQwen4LMHeadMLX:
             wq, sc, bi, bits = self._repacked_q
             orig = x.shape[:-1]
             x2 = x.reshape(-1, self.D)
-            y = mx.quantized_matmul(x2, wq, sc, bi, transpose=True, group_size=64, bits=bits)
+            y = repacked_matmul(x2, wq, sc, bi, bits)
             return y.astype(mx.float32).reshape(*orig, self.V)
         orig = x.shape[:-1]
         x2 = x.reshape(-1, self.D)

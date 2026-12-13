@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 import mlx.core as mx
 import numpy as np
 
+from ..common.prompt_lookup import PromptLookup
+from ..common.repack import tile_quantized_projections
 from ..common.speculative import (
     draw_token as _draw_token,
     sample_next_mx as _sample_next_mx,
@@ -79,6 +82,57 @@ def _draft_one_step(
     return tok_d, h_d
 
 
+def _draft_block(
+    model, drafter, d_kv, next_id, h_cur, k_d, *, wide, sampling, use_sparse_samp, temp, top_p, top_k, next_key,
+):
+    """Run the learned drafter and reuse its embeddings during target verification."""
+    draft_ids: list[int] = []
+    draft_probs: list[mx.array] = []
+    draft_q_idxs: list[mx.array] = []
+    draft_embs: list[mx.array] = []
+    use_draft_vocab = model.lm_head.can_draft_vocab and (not sampling or use_sparse_samp)
+    h_d = h_cur
+    gpu_embed = model.embed._gpu_dense is not None
+    t_d = next_id
+    if gpu_embed:
+        t_d_mx = mx.array([[next_id]], dtype=mx.int32)
+        draft_tok_mxs: list[mx.array] = []
+    for j in range(k_d):
+        if gpu_embed:
+            emb_d = model.embed.lookup_gpu(t_d_mx)
+        else:
+            emb_d = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
+        draft_embs.append(emb_d)
+        tok_d, h_d = _draft_one_step(
+            model, drafter, d_kv, emb_d, h_d,
+            wide=wide, use_draft_vocab=use_draft_vocab, use_sparse_samp=use_sparse_samp,
+            sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
+            next_key=next_key, draft_q_idxs=draft_q_idxs, draft_probs=draft_probs,
+        )
+        if wide and j == 0 and k_d > 1:
+            d_kv.mark_anchor()
+        if gpu_embed:
+            draft_tok_mxs.append(tok_d)
+            t_d_mx = tok_d.reshape(1, 1).astype(mx.int32)
+        else:
+            # Host-backed embeddings need each proposed token ID.
+            mx.eval(tok_d, h_d)
+            t_d = int(tok_d.item())
+            draft_ids.append(t_d)
+
+    # Reuse the proposal embeddings, then fetch only the last new token.
+    if gpu_embed:
+        draft_stack = mx.stack(draft_tok_mxs)
+        mx.eval(draft_stack, h_d)
+        draft_ids = draft_stack.tolist()
+        emb_last = model.embed.lookup_gpu(t_d_mx)
+    else:
+        emb_last = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
+
+    verify_embs = mx.concatenate([*draft_embs, emb_last], axis=1)
+    return draft_ids, verify_embs, draft_q_idxs, draft_probs
+
+
 def stream_qwen4(
     model: "Qwen4MLXModel",
     prompt_ids: list[int],
@@ -100,7 +154,7 @@ def stream_qwen4(
     rope_delta: int = 0,
 ) -> Iterator[list[int]]:
     sampling = temp > 0.0
-    if sampling and max_tokens <= 0:
+    if max_tokens <= 0:
         return
     rng_key = mx.random.key(int(seed) & ((1 << 64) - 1)) if sampling and seed is not None else None
 
@@ -116,6 +170,7 @@ def stream_qwen4(
     n = len(prompt_ids)
     max_seq = min(n + max_tokens + 64, max(2048, n + 1024))
     cache = model.make_cache(max_seq=max_seq)
+    automatic = draft_steps is None and not sampling and image_embeds is None and position_ids_3d is None
     if draft_steps is None:
         draft_steps = drafter.default_draft_steps if drafter is not None else 0
     drafter = drafter if draft_steps > 0 else None
@@ -164,10 +219,13 @@ def stream_qwen4(
                 snap = {"target": cache.snapshot_cpu(), "drafter": d_kv.snapshot_cpu() if d_kv is not None else None}
                 prompt_cache.store(prompt_ids[:-1], snap, model_key=key, disk_key=dkey)
                 del snap
+    if wide:
+        d_kv.start_streaming()
     logits, h_cur = model.prefill(
         prompt_ids[cache.seen_tokens :],
         cache,
-        chunk=prefill_chunk,
+        # Keep the prefix chunk size when processing the last token after a cache write.
+        chunk=cache.prefill_chunk or prefill_chunk,
         drafter=drafter,
         d_kv=d_kv,
         image_embeds=image_embeds,
@@ -179,7 +237,7 @@ def stream_qwen4(
     prompt_s = time.perf_counter() - t0
     if stats_out is not None:
         # A streaming caller can close the generator as soon as it sees EOS.
-        stats_out.update(prompt_s=prompt_s, prompt_cached_tokens=reused)
+        stats_out.update(prompt_s=prompt_s, prompt_cached_tokens=reused, prefill_chunk=cache.prefill_chunk)
     next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
 
     generated = 1
@@ -192,6 +250,12 @@ def stream_qwen4(
     t_dec = time.perf_counter()
     decode_tokens = 0
     verify_calls = 0
+    use_sparse_samp = sampling and 0 < top_k < model.config.vocab_size and (2.0**-126 <= temp <= 2.0**126)
+    lookup = PromptLookup(prompt_ids, max_tokens) if automatic and wide else None
+    lookup_steps = draft_steps
+    lookup_checks = lookup_matches = 0
+    if lookup:
+        lookup.push([next_id])
 
     while generated < max_tokens:
         k_d = min(draft_steps, max_tokens - generated) if drafter is not None else 0
@@ -208,65 +272,36 @@ def stream_qwen4(
         else:
             assert drafter is not None and d_kv is not None
             d_base = d_kv.seen
-            draft_ids: list[int] = []
-            draft_probs: list[mx.array] = []
-            draft_q_idxs: list[mx.array] = []
-            draft_embs: list[mx.array] = []
-            use_sparse_samp = sampling and 0 < top_k < model.config.vocab_size and (2.0**-126 <= temp <= 2.0**126)
-            use_draft_vocab = model.lm_head.can_draft_vocab and (not sampling or use_sparse_samp)
-            h_d = h_cur
-            gpu_embed = model.embed._gpu_dense is not None
-            if gpu_embed:
-                # Pipelined GPU draft loop: zero CPU-GPU syncs across all k_d draft steps!
-                t_d_mx = mx.array([[next_id]], dtype=mx.int32)
-                draft_tok_mxs: list[mx.array] = []
-                for _ in range(k_d):
-                    emb_d = model.embed.lookup_gpu(t_d_mx)
-                    draft_embs.append(emb_d)
-                    tok_d, h_d = _draft_one_step(
-                        model, drafter, d_kv, emb_d, h_d,
-                        wide=wide, use_draft_vocab=use_draft_vocab, use_sparse_samp=use_sparse_samp,
-                        sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
-                        next_key=next_key, draft_q_idxs=draft_q_idxs, draft_probs=draft_probs,
-                    )
-                    draft_tok_mxs.append(tok_d)
-                    t_d_mx = tok_d.reshape(1, 1).astype(mx.int32)
-                draft_stack = mx.stack(draft_tok_mxs)
-                mx.eval(draft_stack, h_d)
-                draft_ids = [int(x) for x in draft_stack.tolist()]
-                emb_last = model.embed.lookup_gpu(draft_tok_mxs[-1].reshape(1, 1).astype(mx.int32))
+            # Widen only for a complete pair of four-row verification tiles.
+            limit = lookup_steps if max_tokens - generated >= lookup_steps else k_d
+            draft_ids = lookup.propose(limit) if lookup else []
+            from_history = bool(draft_ids)
+            if from_history:
+                k_d = len(draft_ids)
+                lookup_checks += 1
             else:
-                t_d = next_id
-                for _ in range(k_d):
-                    emb_d = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
-                    draft_embs.append(emb_d)
-                    tok_d, h_d = _draft_one_step(
-                        model, drafter, d_kv, emb_d, h_d,
-                        wide=wide, use_draft_vocab=use_draft_vocab, use_sparse_samp=use_sparse_samp,
-                        sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
-                        next_key=next_key, draft_q_idxs=draft_q_idxs, draft_probs=draft_probs,
-                    )
-                    # The packed embeddings live on the host and need this token ID.
-                    mx.eval(tok_d, h_d)
-                    t_d = int(tok_d.item())
-                    draft_ids.append(t_d)
-                # Only the final proposed token needs one new SSD lookup; reuse draft_embs for the first k_d tokens!
-                emb_last = model.embed.lookup_np(np.array([[draft_ids[-1]]], dtype=np.int64))
-
-            verify_embs = mx.concatenate([*draft_embs, emb_last], axis=1)
+                lookup_steps = draft_steps
+                draft_ids, verify_embs, draft_q_idxs, draft_probs = _draft_block(
+                    model, drafter, d_kv, next_id, h_cur, k_d,
+                    wide=wide, sampling=sampling, use_sparse_samp=use_sparse_samp,
+                    temp=temp, top_p=top_p, top_k=top_k, next_key=next_key,
+                )
             start_pos = cache.seen_tokens
             verify_ids = [next_id] + draft_ids
             v_np = np.array([verify_ids], dtype=np.int64)
             v_in = mx.array(v_np, dtype=mx.int32)
-            v_logits, v_h = model(
-                v_in,
-                cache=cache,
-                return_hidden=True,
-                ids_np=v_np,
-                record_hist=True,
-                return_wide_hidden=wide,
-                inputs_embeds=verify_embs,
-            )
+            if from_history:
+                verify_embs = model.embed.lookup_np(v_np)
+            with tile_quantized_projections(draft_steps + 1) if k_d > draft_steps else nullcontext():
+                v_logits, v_h = model(
+                    v_in,
+                    cache=cache,
+                    return_hidden=True,
+                    ids_np=v_np,
+                    record_hist=True,
+                    return_wide_hidden=wide,
+                    inputs_embeds=verify_embs,
+                )
             verify_calls += 1
             if use_sparse_samp:
                 pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)
@@ -294,6 +329,12 @@ def stream_qwen4(
                     if generated + len(accepted) < max_tokens:
                         accepted.append(v_tok_list[k_d])
 
+            if from_history:
+                lookup_matches += n_match
+                # The small verification kernels handle at most eight rows including the anchor.
+                lookup_steps = 7 if n_match == k_d else draft_steps
+                if n_match * 2 < k_d:
+                    lookup.reject()
             emit = []
             hit_eos = False
             for tid in accepted:
@@ -304,38 +345,44 @@ def stream_qwen4(
                 if tid in eos or generated >= max_tokens:
                     hit_eos = True
                     break
+            if hit_eos:
+                # These caches belong to this request. There is no next anchor.
+                yield emit
+                break
             n_keep = n_match + 1
-            if sampling:
-                # The anchor and all emitted tokens before the next anchor
-                # belong in both caches, even if EOS fell inside the block.
-                n_keep = min(n_keep, len(emit))
             if n_keep < len(verify_ids):
                 cache.rollback_verify(n_keep, start_pos)
             else:
                 cache.clear_verify_history()
+            if lookup:
+                lookup.push(emit)
+            if from_history:
+                # No draft step has advanced the cache. Replay the anchor too,
+                # using the previous target residual and each verified predecessor.
+                previous = h_cur if n_keep == 1 else mx.concatenate([h_cur, v_h[:, :n_keep - 1]], axis=1)
+                drafter.update_cache(verify_embs[:, :n_keep], previous, kv_cache=d_kv)
+            else:
+                d_kv.truncate(d_base + 1)
+                if n_keep > 1:
+                    acc_emb = verify_embs[:, 1:n_keep]
+                    if wide:
+                        drafter.update_cache(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv)
+                    else:
+                        drafter.step(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv)
             h_cur = v_h[:, n_keep - 1 : n_keep, :]
-
-            d_kv.truncate(d_base + 1)
-            if n_keep > 1:
-                acc_emb = verify_embs[:, 1:n_keep]
-                if wide:
-                    drafter.step(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv, logits=False)
-                else:
-                    drafter.step(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv)
             d_kv.last_hidden = h_cur
             if wide:
-                # The raw indexer history is only read on a rewind. Submit
-                # accepted writes now so a long decode has bounded lazy state.
+                # Submit accepted writes before the host consumes the next block.
                 mx.async_eval(*d_kv.pending_arrays())
 
             yield emit
-            if hit_eos:
-                break
 
     rounds_s = time.perf_counter() - t_dec
     if stats_out is not None:
         stats_out.update({
             "rounds_s": rounds_s,
+            "lookup_checks": lookup_checks,
+            "lookup_matches": lookup_matches,
             "decode_tokens": decode_tokens,
             "tokens_per_check": (decode_tokens / verify_calls) if verify_calls > 0 else 1.0,
         })
