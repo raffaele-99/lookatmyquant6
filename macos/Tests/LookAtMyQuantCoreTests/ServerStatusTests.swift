@@ -18,7 +18,7 @@ final class ServerStatusTests: XCTestCase {
           "swift_overlay": true,
           "device_name": "Apple M6",
           "host": "127.0.0.1",
-          "port": 8080,
+          "port": 5267,
           "ui_enabled": true,
           "context_length": 262144,
           "kv_mode": "q8_0",

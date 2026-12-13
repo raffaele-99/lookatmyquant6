@@ -3,7 +3,7 @@
 lamq6 generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB -p "What is 17 * 23?"
 lamq6 chat shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB
 lamq6 info shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB
-lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --port 8080
+lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB --port 5267
 """
 
 from __future__ import annotations

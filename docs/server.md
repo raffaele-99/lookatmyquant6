@@ -39,7 +39,7 @@ Store model downloads and prompt caches on an external NVMe SSD to avoid interna
 ### Example Request
 
 ```sh
-curl http://127.0.0.1:8080/v1/chat/completions \
+curl http://127.0.0.1:5267/v1/chat/completions \
     -H 'Content-Type: application/json' \
     -d '{
       "model": "Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
@@ -98,7 +98,7 @@ Prompt caching disables automatically when `LAMQ_API_KEY` is set or when `--host
 ### Networking and Identity
 
 - `--host ADDR` (default: `127.0.0.1`): Set the bind address. Non-loopback binding requires `LAMQ_API_KEY`.
-- `--port PORT` (default: `8080`): Set the TCP listen port.
+- `--port PORT` (default: `5267`): Set the TCP listen port.
 - `--model-id ID` (default: model directory name): Set the primary model ID returned by `/v1/models`.
 
 ### Context and Prompt Cache

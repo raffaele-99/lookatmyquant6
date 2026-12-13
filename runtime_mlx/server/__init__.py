@@ -7,6 +7,7 @@ import time
 
 from .app import (
     BoundedHTTPServer,
+    DEFAULT_PORT,
     ServerState,
     _make_hf_progress_tqdm,
     add_serve_args,
@@ -64,6 +65,7 @@ def log(msg: str) -> None:
 __all__ = [
     "BoundedHTTPServer",
     "ClientGone",
+    "DEFAULT_PORT",
     "EFFORTS",
     "Engine",
     "MAX_CONNECTIONS",

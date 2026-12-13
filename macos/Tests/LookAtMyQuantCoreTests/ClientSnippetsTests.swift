@@ -6,25 +6,25 @@ final class ClientSnippetsTests: XCTestCase {
     func testGeneratesAllClientSnippetsWithExpectedEndpoints() {
         let snippets = ClientSnippets.all(
             host: "127.0.0.1",
-            port: 8080,
+            port: AppConfig.defaultPort,
             modelId: "Qwen4-35B-A3B-LookAtMyQuant-14.0GB"
         )
         let ids = Set(snippets.map(\.id))
         XCTAssertEqual(ids, ["claude-code", "codex-cli", "openai-python", "curl", "browser-chat"])
 
         let claude = snippets.first { $0.id == "claude-code" }
-        XCTAssertTrue(claude?.code.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:8080") == true)
+        XCTAssertTrue(claude?.code.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:5267") == true)
         XCTAssertTrue(claude?.code.contains("Qwen4-35B-A3B-LookAtMyQuant-14.0GB") == true)
 
         let codex = snippets.first { $0.id == "codex-cli" }
-        XCTAssertTrue(codex?.code.contains("http://127.0.0.1:8080/v1") == true)
+        XCTAssertTrue(codex?.code.contains("http://127.0.0.1:5267/v1") == true)
         XCTAssertTrue(codex?.code.contains("wire_api = \"responses\"") == true)
 
         let openai = snippets.first { $0.id == "openai-python" }
-        XCTAssertTrue(openai?.code.contains("base_url=\"http://127.0.0.1:8080/v1\"") == true)
+        XCTAssertTrue(openai?.code.contains("base_url=\"http://127.0.0.1:5267/v1\"") == true)
 
         let browser = snippets.first { $0.id == "browser-chat" }
-        XCTAssertEqual(browser?.code, "http://127.0.0.1:8080/")
+        XCTAssertEqual(browser?.code, "http://127.0.0.1:5267/")
     }
 
     func testNormalizesWildcardHostToLoopback() {

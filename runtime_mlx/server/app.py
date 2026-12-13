@@ -27,6 +27,8 @@ from .engine import Engine
 from .handlers import MAX_CONNECTIONS, make_handler
 from .protocols import EFFORTS, _is_loopback, server_log
 
+DEFAULT_PORT = 5267
+
 
 def _mlx_telemetry() -> tuple[str | None, dict[str, int]]:
     """Read Apple Silicon MLX memory and device info safely (returns zeros off-MLX)."""
@@ -476,7 +478,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     add_qwen4_args(p)
     add_vision_args(p)
     p.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, network listening requires LAMQ_API_KEY)")
-    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"TCP listen port (default {DEFAULT_PORT})")
     p.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: the model's name)")
     p.add_argument("--context", type=int, default=None, help="prompt + completion token limit (default 262144 for Qwen4 MLX, 32768 otherwise)")
     p.add_argument("--max-tokens", type=int, default=8192, help="completion tokens when a request sets none")

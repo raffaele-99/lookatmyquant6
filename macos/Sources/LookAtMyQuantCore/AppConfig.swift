@@ -5,6 +5,7 @@ import Foundation
 public struct AppConfig: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 1
     public static let defaultModel = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB"
+    public static let defaultPort = 5267
 
     public var schemaVersion: Int
     public var onboardingCompleted: Bool
@@ -38,7 +39,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         model: String = AppConfig.defaultModel,
         modelId: String? = nil,
         host: String = "127.0.0.1",
-        port: Int = 8080,
+        port: Int = AppConfig.defaultPort,
         ui: Bool = true,
         context: Int = 262_144,
         globalKv: String = "q8_0",
@@ -194,7 +195,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     /// Base URL for loopback connections (normalizes `0.0.0.0` / `::` and brackets IPv6 literals).
     public var localBaseURL: URL {
         let formattedHost = Self.normalizedClientHost(for: host)
-        return URL(string: "http://\(formattedHost):\(port)") ?? URL(string: "http://127.0.0.1:8080")!
+        return URL(string: "http://\(formattedHost):\(port)") ?? URL(string: "http://127.0.0.1:\(AppConfig.defaultPort)")!
     }
 
     public var apiBaseURLString: String {

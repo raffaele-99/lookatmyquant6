@@ -79,8 +79,15 @@ def test_config_round_trip_and_ssd_safe_defaults(tmp_path: Path) -> None:
     assert cfg.auto_start_server is False
     assert cfg.swift_overlay is False
     assert cfg.model.endswith("-14.0GB")
-    assert cfg.port == 8080
+    assert cfg.port == 5267
     assert cfg.ui is True
+
+    import argparse
+    from runtime_mlx.server import DEFAULT_PORT, add_serve_args
+
+    ap = argparse.ArgumentParser()
+    add_serve_args(ap)
+    assert ap.parse_args(["dummy-model"]).port == DEFAULT_PORT == cfg.port
 
     save_config(cfg, cfg_path)
     loaded = load_config(cfg_path, ram_gb=24.0)
@@ -147,11 +154,11 @@ def test_external_volume_guard(tmp_path: Path) -> None:
     assert check_external_volumes(cfg_local, volumes_root=fake_volumes) is None
 
     # Wildcard and IPv6 host normalization in _http_base_url
-    assert _http_base_url(ServiceConfig(host="0.0.0.0", port=8080)) == "http://127.0.0.1:8080"
-    assert _http_base_url(ServiceConfig(host="", port=8080)) == "http://127.0.0.1:8080"
-    assert _http_base_url(ServiceConfig(host="::", port=8080)) == "http://[::1]:8080"
-    assert _http_base_url(ServiceConfig(host="::1", port=8080)) == "http://[::1]:8080"
-    assert _http_base_url(ServiceConfig(host="[::1]", port=8080)) == "http://[::1]:8080"
+    assert _http_base_url(ServiceConfig(host="0.0.0.0", port=5267)) == "http://127.0.0.1:5267"
+    assert _http_base_url(ServiceConfig(host="", port=5267)) == "http://127.0.0.1:5267"
+    assert _http_base_url(ServiceConfig(host="::", port=5267)) == "http://[::1]:5267"
+    assert _http_base_url(ServiceConfig(host="::1", port=5267)) == "http://[::1]:5267"
+    assert _http_base_url(ServiceConfig(host="[::1]", port=5267)) == "http://[::1]:5267"
 
 
 def test_list_external_volumes_skips_hidden_and_root_symlink(tmp_path: Path) -> None:

@@ -22,6 +22,7 @@ from .catalog import detect_hardware, list_external_volumes, lookup_variant, rec
 APP_NAME = "LookAtMyQuant-6"
 LAUNCH_AGENT_LABEL = "com.lookatmyquant.lamq6"
 SCHEMA_VERSION = 1
+DEFAULT_PORT = 5267
 MAX_LOG_BYTES = 20 * 1024 * 1024
 APP_BUNDLE_NAME = "LookAtMyQuant-6.app"
 
@@ -56,7 +57,7 @@ class ServiceConfig:
     model: str = ""
     model_id: str | None = None
     host: str = "127.0.0.1"
-    port: int = 8080
+    port: int = DEFAULT_PORT
     ui: bool = True
     context: int | None = 262144
     global_kv: str = "q8_0"
@@ -797,7 +798,7 @@ def add_service_command(sub: argparse._SubParsersAction) -> None:
     p_inst.add_argument("--model", default=None, help="model repo ID or local path (default: auto-recommended)")
     p_inst.add_argument("--model-id", default=None, help="API model ID reported by /v1/models")
     p_inst.add_argument("--host", default=None, help="bind address (default 127.0.0.1)")
-    p_inst.add_argument("--port", type=int, default=None, help="TCP listen port (default 8080)")
+    p_inst.add_argument("--port", type=int, default=None, help=f"TCP listen port (default {DEFAULT_PORT})")
     p_inst.add_argument("--context", type=int, default=None, help="context token limit (default 262144)")
     p_inst.add_argument("--global-kv", default=None, choices=("q8_0", "q4_0", "bf16"), help="KV cache format")
     p_inst.add_argument("--reasoning-effort", default=None, choices=("off", "low", "medium", "high", "xhigh"))

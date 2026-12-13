@@ -68,7 +68,7 @@ struct GeneralTab: View {
 
                 LabeledContent("Port") {
                     HStack(spacing: 8) {
-                        TextField("8080", text: $portText)
+                        TextField(String(AppConfig.defaultPort), text: $portText)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 90)
                             .onSubmit { commitNetworkSettings() }

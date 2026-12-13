@@ -145,7 +145,7 @@ lamq6 service install \
 - `--model MODEL`: Set the Hugging Face repository ID or local model directory.
 - `--model-id ID`: Set the API model identifier returned by `/v1/models`.
 - `--host ADDR`: Set the bind address. The default is `127.0.0.1`.
-- `--port PORT`: Set the listen port. The default is `8080`.
+- `--port PORT`: Set the listen port. The default is `5267`.
 - `--context N`: Set the context token limit. The default is `262144`.
 - `--global-kv MODE`: Select `q8_0`, `q4_0`, or `bf16`.
 - `--reasoning-effort LEVEL`: Select `off`, `low`, `medium`, `high`, or `xhigh`.
