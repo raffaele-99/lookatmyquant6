@@ -790,3 +790,192 @@ def test_ngram_read_ahead_restores_prefix_and_tail(synthetic_qwen4_dirs, monkeyp
             assert mx.array_equal(cache.ple_conv[layer], serial.ple_conv[layer]).item()
     finally:
         model.close()
+
+
+@pytest.mark.parametrize("kv_mode", ["bf16", "q8_0"])
+@pytest.mark.parametrize("use_mtp", [False, True])
+def test_qwen4_hot_and_post_gen_cache_multiturn_parity(
+    synthetic_qwen4_dirs: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kv_mode: str,
+    use_mtp: bool,
+) -> None:
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    model = Qwen4MLXModel(target_dir, kv_mode=kv_mode)
+    try:
+        drafter = load_qwen4_drafter_mlx(mtp_dir, model) if use_mtp else None
+        cache_dir = tmp_path / f"hot_{kv_mode}_{use_mtp}"
+        pc = Qwen4PromptCache(max_entries=0, min_tokens=8, cache_dir=cache_dir)
+
+        def run_tokens(prompt, *, prompt_cache, max_tokens=8, eos_ids=None, stats_out=None):
+            return [
+                tok
+                for block in stream_qwen4(
+                    model,
+                    prompt,
+                    max_tokens=max_tokens,
+                    temp=0.0,
+                    eos_ids=eos_ids if eos_ids is not None else {-1},
+                    drafter=drafter,
+                    draft_steps=3 if use_mtp else 0,
+                    prompt_cache=prompt_cache,
+                    stats_out=stats_out,
+                )
+                for tok in block
+            ]
+
+        prompt1 = list(range(5, 25))  # 20 tokens (> indexer_budget=16)
+        ref1 = run_tokens(prompt1, prompt_cache=None, max_tokens=8)
+        # Force an EOS mid-generation to verify EOS rollback + MTP cache sync.
+        mid_eos = ref1[4]
+        ref1_eos = run_tokens(prompt1, prompt_cache=None, max_tokens=10, eos_ids={mid_eos})
+        assert ref1_eos[-1] == mid_eos and len(ref1_eos) >= 2
+
+        st1: dict = {}
+        got1 = run_tokens(prompt1, prompt_cache=pc, max_tokens=10, eos_ids={mid_eos}, stats_out=st1)
+        assert got1 == ref1_eos
+        assert st1["prompt_cached_tokens"] == 0
+
+        # Turn 2 extends prompt1 + generated assistant tokens + new user tokens:
+        # must hit live hot cache with ZERO disk restores and reuse all generated tokens except final EOS.
+        disk_restores = [0]
+        orig_match_into = pc.match_into_caches
+
+        def counted_match_into(*args, **kwargs):
+            disk_restores[0] += 1
+            return orig_match_into(*args, **kwargs)
+
+        monkeypatch.setattr(pc, "match_into_caches", counted_match_into)
+
+        prompt2 = prompt1 + got1 + [60, 61, 62]
+        ref2 = run_tokens(prompt2, prompt_cache=None, max_tokens=8)
+        st2: dict = {}
+        got2 = run_tokens(prompt2, prompt_cache=pc, max_tokens=8, stats_out=st2)
+        assert got2 == ref2
+        assert st2["prompt_cached_tokens"] == len(prompt1) + len(got1) - 1
+        assert disk_restores[0] == 0
+
+        # Exact-prompt retry ("Regenerate") must rewind via pre-gen rollback checkpoint with 0 disk restores.
+        st_retry: dict = {}
+        got_retry = run_tokens(prompt2, prompt_cache=pc, max_tokens=8, stats_out=st_retry)
+        assert got_retry == ref2
+        assert st_retry["prompt_cached_tokens"] == len(prompt2) - 1
+        assert disk_restores[0] == 0
+
+        # Branching right after prompt2 (diverging from generated assistant token) also rewinds in-place.
+        alt_tok = (got2[0] + 7) % 250 + 1
+        prompt_branch = prompt2 + [alt_tok, 77]
+        ref_branch = run_tokens(prompt_branch, prompt_cache=None, max_tokens=6)
+        st_branch: dict = {}
+        got_branch = run_tokens(prompt_branch, prompt_cache=pc, max_tokens=6, stats_out=st_branch)
+        assert got_branch == ref_branch
+        assert st_branch["prompt_cached_tokens"] == len(prompt2) - 1
+        assert disk_restores[0] == 0
+
+        # Simulated restart: fresh cache instance restores post-gen disk snapshot via batched streaming restore.
+        pc_reload = Qwen4PromptCache(max_entries=0, min_tokens=8, cache_dir=cache_dir)
+        prompt3 = prompt2 + got2 + [80, 81, 82]
+        ref3 = run_tokens(prompt3, prompt_cache=None, max_tokens=6)
+        st3: dict = {}
+        got3 = run_tokens(prompt3, prompt_cache=pc_reload, max_tokens=6, stats_out=st3)
+        assert got3 == ref3
+        assert st3["prompt_cached_tokens"] == len(prompt2) + len(got2) - 1
+    finally:
+        model.close()
+
+
+def test_qwen4_deferred_disk_save_and_abort_parity(
+    synthetic_qwen4_dirs: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    model = Qwen4MLXModel(target_dir, kv_mode="q8_0")
+    try:
+        drafter = load_qwen4_drafter_mlx(mtp_dir, model)
+        cache_dir = tmp_path / "deferred_pc"
+        pc = Qwen4PromptCache(max_entries=0, min_tokens=8, cache_dir=cache_dir, defer_disk_save=True)
+
+        prompt1 = list(range(10, 30))
+        gen = stream_qwen4(
+            model, prompt1, max_tokens=12, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3, prompt_cache=pc,
+        )
+        # Consume only 2 chunks and close early (simulating client disconnect / abort).
+        emitted: list[int] = []
+        for idx, blk in enumerate(gen):
+            emitted.extend(blk)
+            if idx == 1:
+                break
+        gen.close()
+
+        # Deferred mode: nothing written to disk yet before flush_pending_disk().
+        assert list(cache_dir.glob("*.safetensors")) == []
+        assert pc.flush_pending_disk() is True
+        assert len(list(cache_dir.glob("*.safetensors"))) == 1
+        assert pc.flush_pending_disk() is False
+
+        # Next turn continuing from the aborted prefix matches exact tokens and parity.
+        prompt2 = prompt1 + emitted + [90, 91]
+        ref2 = [
+            tok
+            for blk in stream_qwen4(
+                model, prompt2, max_tokens=6, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3,
+            )
+            for tok in blk
+        ]
+        st2: dict = {}
+        got2 = [
+            tok
+            for blk in stream_qwen4(
+                model, prompt2, max_tokens=6, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3,
+                prompt_cache=pc, stats_out=st2,
+            )
+            for tok in blk
+        ]
+        assert got2 == ref2
+        assert st2["prompt_cached_tokens"] == len(prompt1) + len(emitted) - 1
+
+        # Session switch (hot miss) automatically persists pending deferred cache before releasing RAM.
+        other_prompt = list(range(100, 120))
+        st_other: dict = {}
+        list(stream_qwen4(
+            model, other_prompt, max_tokens=4, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3,
+            prompt_cache=pc, stats_out=st_other,
+        ))
+        assert st_other["prompt_cached_tokens"] == 0
+        # Cancel pending save for other_prompt; prompt2's snapshot must already be on disk from the hot miss.
+        pc.cancel_pending_disk()
+        assert pc.flush_pending_disk() is False
+        pc_disk = Qwen4PromptCache(max_entries=0, min_tokens=8, cache_dir=cache_dir)
+        assert pc_disk._best_disk_prefix(prompt2 + got2 + [95], pc_disk._disk_index[next(iter(pc_disk._disk_index))]["disk_key"]) is not None
+
+        # Short Turn-1 prompt (< min_tokens) that grows past min_tokens during generation must still cache for Turn 2.
+        pc_short = Qwen4PromptCache(max_entries=0, min_tokens=16, cache_dir=tmp_path / "short_t1")
+        short_p1 = [1, 2, 3, 4, 5, 6]  # 6 < 16
+        gen_s1 = [
+            tok
+            for blk in stream_qwen4(
+                model, short_p1, max_tokens=14, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3, prompt_cache=pc_short,
+            )
+            for tok in blk
+        ]
+        # 6 + 13 = 19 >= 16 -> cached for Turn 2!
+        short_p2 = short_p1 + gen_s1 + [99, 100]
+        ref_s2 = [
+            tok
+            for blk in stream_qwen4(model, short_p2, max_tokens=6, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3)
+            for tok in blk
+        ]
+        st_s2: dict = {}
+        got_s2 = [
+            tok
+            for blk in stream_qwen4(
+                model, short_p2, max_tokens=6, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3,
+                prompt_cache=pc_short, stats_out=st_s2,
+            )
+            for tok in blk
+        ]
+        assert got_s2 == ref_s2
+        assert st_s2["prompt_cached_tokens"] == len(short_p1) + len(gen_s1) - 1
+    finally:
+        model.close()

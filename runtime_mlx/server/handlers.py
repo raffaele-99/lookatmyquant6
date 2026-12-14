@@ -446,6 +446,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(500, "server error", "server_error")
             return
         self._json(200, formatter(model_id, text, calls, usage, finish))
+        flush_fn = getattr(eng, "schedule_cache_flush", None)
+        if callable(flush_fn):
+            flush_fn()
 
 
 def make_handler(

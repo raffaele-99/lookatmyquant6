@@ -84,6 +84,9 @@ class SSEWriter:
             self.started.set()
             if self._keepalive.ident is not None:
                 self._keepalive.join()
+            flush_fn = getattr(eng, "schedule_cache_flush", None)
+            if callable(flush_fn):
+                flush_fn()
 
 
 def stream_chat_completion(

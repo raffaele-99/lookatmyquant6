@@ -68,6 +68,9 @@ class _MappedSafetensorsHandle:
     def seek(self, offset: int, whence: int = 0) -> int:
         return self._fh.seek(offset, whence)
 
+    def fileno(self) -> int:
+        return self._fh.fileno()
+
     def close(self) -> None:
         if self.mm is not None:
             try:
@@ -87,13 +90,18 @@ class _MappedSafetensorsHandle:
         self.close()
 
 
+_SAVE_EVAL_BATCH_BYTES = 32 * 1024 * 1024
+_SAVE_WRITE_BUFFER_BYTES = 4 * 1024 * 1024
+
+
 def atomic_save_mlx_streaming(
     path: Path,
     specs: Sequence[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]],
 ) -> int:
-    """Write a standard `.safetensors` file streaming one tensor at a time with bounded peak memory."""
+    """Write a standard `.safetensors` file streaming bounded batches with minimal GPU syncs."""
     tmp = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp.safetensors")
     hdr: dict[str, Any] = {}
+    spec_bytes: list[int] = []
     off = 0
     for name, shape, dtype, _ in specs:
         st_dt, itemsize = ST_DTYPE_MAP[dtype]
@@ -102,13 +110,29 @@ def atomic_save_mlx_streaming(
             nel *= int(d)
         nb = nel * itemsize
         hdr[name] = {"dtype": st_dt, "shape": [int(d) for d in shape], "data_offsets": [off, off + nb]}
+        spec_bytes.append(nb)
         off += nb
     hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
     try:
-        with open(tmp, "wb") as f:
+        with open(tmp, "wb", buffering=_SAVE_WRITE_BUFFER_BYTES) as f:
             f.write(struct.pack("<Q", len(hb)))
             f.write(hb)
-            for name, shape, dtype, producer in specs:
+            pending: list[mx.array] = []
+            pending_bytes = 0
+
+            def _flush_pending() -> None:
+                nonlocal pending_bytes
+                if not pending:
+                    return
+                mx.eval(*pending)
+                for arr in pending:
+                    raw = memoryview(np.asarray(arr.view(mx.uint8)))
+                    f.write(raw)
+                    del raw
+                pending.clear()
+                pending_bytes = 0
+
+            for (name, shape, dtype, producer), nb in zip(specs, spec_bytes):
                 expected_shape = tuple(int(d) for d in shape)
                 arr = mx.contiguous(producer())
                 if tuple(int(d) for d in arr.shape) != expected_shape or arr.dtype != dtype:
@@ -119,10 +143,11 @@ def atomic_save_mlx_streaming(
                 if arr.size == 0:
                     del arr
                     continue
-                mx.eval(arr)
-                raw = memoryview(np.asarray(arr.view(mx.uint8)))
-                f.write(raw)
-                del raw, arr
+                pending.append(arr)
+                pending_bytes += nb
+                if pending_bytes >= _SAVE_EVAL_BATCH_BYTES:
+                    _flush_pending()
+            _flush_pending()
         size = tmp.stat().st_size
         os.replace(tmp, path)
         return size
@@ -134,20 +159,11 @@ def atomic_save_mlx_streaming(
 def open_safetensors_header(path: Path) -> tuple[Any, dict[str, Any], int]:
     """Open a `.safetensors` file and return `(handle, header_dict, data_base_offset)`."""
     f = open(path, "rb")
-    mm: mmap.mmap | None = None
     try:
         hlen = struct.unpack("<Q", f.read(8))[0]
         hdr = json.loads(f.read(hlen).decode("utf-8"))
-        fsize = os.fstat(f.fileno()).st_size
-        if fsize > 0:
-            try:
-                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-            except (OSError, ValueError):
-                mm = None
-        return _MappedSafetensorsHandle(f, mm), hdr, 8 + hlen
+        return _MappedSafetensorsHandle(f, None), hdr, 8 + hlen
     except Exception:
-        if mm is not None:
-            mm.close()
         f.close()
         raise
 
@@ -160,18 +176,29 @@ def read_safetensors_tensor(fh: Any, hdr: dict[str, Any], data_base: int, name: 
     shape = info["shape"]
     if hi == lo:
         return mx.zeros(tuple(shape), dtype=dt)
+    nbytes = hi - lo
+    offset = data_base + lo
+    fileno_fn = getattr(fh, "fileno", None)
+    if callable(fileno_fn):
+        try:
+            fd = fileno_fn()
+            raw = os.pread(fd, nbytes, offset)
+            if len(raw) == nbytes:
+                return mx.array(np.frombuffer(raw, dtype=np.uint8)).view(dt).reshape(shape)
+        except OSError:
+            pass
     mm = getattr(fh, "mm", None)
     if mm is not None:
         mv = memoryview(mm)
-        sl = mv[data_base + lo : data_base + hi]
+        sl = mv[offset : offset + nbytes]
         try:
             arr = mx.array(np.frombuffer(sl, dtype=np.uint8)).view(dt).reshape(shape)
         finally:
             sl.release()
             mv.release()
         return arr
-    fh.seek(data_base + lo)
-    raw = fh.read(hi - lo)
+    fh.seek(offset)
+    raw = fh.read(nbytes)
     return mx.array(np.frombuffer(raw, dtype=np.uint8)).view(dt).reshape(shape)
 
 

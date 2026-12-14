@@ -72,8 +72,9 @@ def _prompt_cache_telemetry(engine: Any) -> dict[str, Any]:
     if cache_dir is not None:
         disk_index = getattr(pc, "_disk_index", None)
         if isinstance(disk_index, dict):
-            snap_count = len(disk_index)
-            used_bytes = sum(int(m.get("bytes", 0) or 0) for m in disk_index.values() if isinstance(m, dict))
+            entries_snap = list(disk_index.values())
+            snap_count = len(entries_snap)
+            used_bytes = sum(int(m.get("bytes", 0) or 0) for m in entries_snap if isinstance(m, dict))
         else:
             p = Path(cache_dir)
             if p.is_dir():
@@ -95,35 +96,53 @@ def _prompt_cache_telemetry(engine: Any) -> dict[str, Any]:
 
 
 def clear_engine_prompt_cache(engine: Any) -> dict[str, int]:
-    """Delete disk prompt-cache files and clear in-memory snapshots on an idle engine."""
+    """Delete disk prompt-cache files and clear in-memory and live hot snapshots on an idle engine."""
     pc = getattr(engine, "prompt_cache", None) if engine is not None else None
     if pc is None:
         return {"cleared_bytes": 0, "removed_files": 0}
-    cleared_bytes = 0
-    removed_files = 0
-    entries = getattr(pc, "_entries", None)
-    if isinstance(entries, list):
-        entries.clear()
-    cache_dir = getattr(pc, "cache_dir", None)
-    if cache_dir is not None:
-        p = Path(cache_dir)
-        if p.is_dir():
-            for fp in list(p.iterdir()):
-                name = fp.name
-                is_cache = name.endswith((".safetensors", ".meta.json")) or (name.startswith(".") and ".tmp" in name)
-                if not is_cache or not fp.is_file():
-                    continue
-                try:
-                    sz = fp.stat().st_size
-                    fp.unlink()
-                    cleared_bytes += sz
-                    removed_files += 1
-                except OSError:
-                    pass
-    disk_index = getattr(pc, "_disk_index", None)
-    if isinstance(disk_index, dict):
-        disk_index.clear()
-    return {"cleared_bytes": int(cleared_bytes), "removed_files": int(removed_files)}
+
+    if hasattr(pc, "cancel_pending_disk"):
+        pc.cancel_pending_disk()
+
+    def _do_clear() -> dict[str, int]:
+        cleared_bytes = 0
+        removed_files = 0
+        entries = getattr(pc, "_entries", None)
+        if isinstance(entries, list):
+            entries.clear()
+        if hasattr(pc, "release_hot"):
+            pc.release_hot()
+        cache_dir = getattr(pc, "cache_dir", None)
+        if cache_dir is not None:
+            p = Path(cache_dir)
+            if p.is_dir():
+                for fp in list(p.iterdir()):
+                    name = fp.name
+                    is_cache = name.endswith((".safetensors", ".meta.json")) or (name.startswith(".") and ".tmp" in name)
+                    if not is_cache or not fp.is_file():
+                        continue
+                    try:
+                        sz = fp.stat().st_size
+                        fp.unlink()
+                        cleared_bytes += sz
+                        removed_files += 1
+                    except OSError:
+                        pass
+        disk_index = getattr(pc, "_disk_index", None)
+        if isinstance(disk_index, dict):
+            disk_index.clear()
+        try:
+            import mlx.core as mx
+
+            mx.clear_cache()
+        except Exception:
+            pass
+        return {"cleared_bytes": int(cleared_bytes), "removed_files": int(removed_files)}
+
+    ex = getattr(engine, "_executor", None)
+    if ex is not None:
+        return ex.submit(_do_clear).result()
+    return _do_clear()
 
 
 class ServerState:

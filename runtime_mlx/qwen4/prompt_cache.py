@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -29,6 +30,39 @@ from ..common.safetensors_stream import (
 MAX_QWEN4_DELTA_CHAIN = 8
 QWEN4_KV_NAMES = ("k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias")
 QWEN4_FIXED_NAMES = ("qsa_k_raw", "gdn_conv", "gdn_rec", "ple_conv")
+_RESTORE_EVAL_BATCH_BYTES = 64 * 1024 * 1024
+
+
+def _capture_drafter_state(d_kv: Any | None) -> dict[str, Any] | None:
+    """Capture tiny recurrent/anchor metadata for zero-copy live drafter rewind."""
+    if d_kv is None:
+        return None
+    if hasattr(d_kv, "clone_state"):
+        return {
+            "kind": "native_mtp",
+            "state": d_kv.clone_state(),
+            "last_hidden": getattr(d_kv, "last_hidden", None),
+        }
+    return {
+        "kind": "eagle3",
+        "seen": int(d_kv.seen),
+        "last_hidden": getattr(d_kv, "last_hidden", None),
+    }
+
+
+def _restore_drafter_state(d_kv: Any | None, saved: dict[str, Any] | None) -> None:
+    """Restore recurrent/anchor metadata on a live drafter cache during in-place rewind."""
+    if d_kv is None or saved is None:
+        return
+    if saved["kind"] == "native_mtp":
+        d_kv.restore_state(saved["state"])
+        d_kv.last_hidden = saved["last_hidden"]
+        d_kv._streaming = True
+        d_kv.raw_history = None
+        d_kv._anchor = None
+    else:
+        d_kv.seen = int(saved["seen"])
+        d_kv.last_hidden = saved["last_hidden"]
 
 
 def _qwen4_disk_fingerprint(model: Any, drafter: Any = None) -> str:
@@ -443,35 +477,53 @@ def _stream_restore_grow_tensor(
     total_cap: int,
     empty_spec: list[Any] | None,
 ) -> mx.array:
-    """Stream-reconstruct one growable tensor along `axis` (1 or 2) from a delta chain into `total_cap`."""
+    """Build one lazy growable tensor along `axis` (1 or 2) from a delta chain into `total_cap`."""
     base_idx = 0
     for idx, pm in enumerate(chain_part_metas):
         if int(pm.get(delta_field, 0)) == 0:
             base_idx = idx
-    buf = None
+
+    parts: list[mx.array] = []
+    offsets: list[int] = []
+    filled = 0
+    contiguous = True
     for pm, (fh, hdr, dbase) in zip(chain_part_metas[base_idx:], opened_files[base_idx:]):
         if tk not in hdr:
             continue
         part = _read_safetensors_tensor(fh, hdr, dbase, tk)
-        if buf is None:
-            shp = list(part.shape)
-            shp[axis] = total_cap
-            buf = mx.zeros(tuple(shp), dtype=part.dtype)
         st = int(pm.get(delta_field, 0))
+        if st != filled:
+            contiguous = False
+        parts.append(part)
+        offsets.append(st)
+        filled += int(part.shape[axis])
+
+    if not parts:
+        if empty_spec is not None:
+            shp, dt = list(empty_spec[0]), _mx_dtype_from_str(empty_spec[1])
+            shp[axis] = total_cap
+            return mx.zeros(tuple(shp), dtype=dt)
+        raise KeyError(f"Missing tensor {tk} in disk prompt cache chain")
+
+    if contiguous:
+        if len(parts) == 1 and filled == total_cap:
+            return parts[0]
+        if filled < total_cap:
+            pad_shp = list(parts[0].shape)
+            pad_shp[axis] = total_cap - filled
+            parts.append(mx.zeros(tuple(pad_shp), dtype=parts[0].dtype))
+        return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=axis)
+
+    # Defensive fallback for non-contiguous/overlapping delta offsets.
+    shp = list(parts[0].shape)
+    shp[axis] = total_cap
+    buf = mx.zeros(tuple(shp), dtype=parts[0].dtype)
+    for st, part in zip(offsets, parts):
         slen = int(part.shape[axis])
         if axis == 2:
             buf[:, :, st : st + slen] = part
         else:
             buf[:, st : st + slen] = part
-        mx.eval(buf)
-        del part
-    if buf is None and empty_spec is not None:
-        shp, dt = list(empty_spec[0]), _mx_dtype_from_str(empty_spec[1])
-        shp[axis] = total_cap
-        buf = mx.zeros(tuple(shp), dtype=dt)
-        mx.eval(buf)
-    if buf is None:
-        raise KeyError(f"Missing tensor {tk} in disk prompt cache chain")
     return buf
 
 
@@ -481,7 +533,7 @@ def _stream_restore_qwen4_cache_into(
     chain_part_metas: list[dict[str, Any]],
     opened_files: list[tuple[Any, dict[str, Any], int]],
 ) -> None:
-    """Restore a `[base, delta1, ...]` chain directly into `target_cache` one tensor at a time."""
+    """Restore a `[base, delta1, ...]` chain into `target_cache` with single-concat and bounded batched eval."""
     leaf_meta = chain_part_metas[-1]
     if str(leaf_meta["kv_mode"]) != str(target_cache.kv_mode):
         raise ValueError("Qwen4 snapshot KV mode differs from the active cache")
@@ -490,32 +542,47 @@ def _stream_restore_qwen4_cache_into(
     target_cache.cap = max(target_cache.cap, ((seen + gs - 1) // gs) * gs)
     cap = target_cache.cap
 
+    pending_eval: list[mx.array] = []
+    pending_bytes = 0
+
+    def _queue_eval(arr: mx.array) -> None:
+        nonlocal pending_bytes
+        pending_eval.append(arr)
+        pending_bytes += int(arr.nbytes)
+        if pending_bytes >= _RESTORE_EVAL_BATCH_BYTES:
+            mx.eval(*pending_eval)
+            pending_eval.clear()
+            pending_bytes = 0
+
     empty_kv = leaf_meta.get("empty_kv") or {}
     for name in QWEN4_KV_NAMES:
         d: dict[int, mx.array] = {}
         for li in leaf_meta["kv_layers"].get(name, ()):
-            d[int(li)] = _stream_restore_grow_tensor(
+            arr = _stream_restore_grow_tensor(
                 chain_part_metas, opened_files, f"{prefix}.{name}.{li}", "delta_kv", 2, cap, empty_kv.get(f"{name}.{li}"),
             )
+            d[int(li)] = arr
+            _queue_eval(arr)
         setattr(target_cache, name, d)
 
     empty_cmp = leaf_meta.get("empty_cmp") or {}
     cmp_d: dict[int, mx.array] = {}
     for li in leaf_meta.get("cmp_layers", ()):
-        cmp_d[int(li)] = _stream_restore_grow_tensor(
+        arr = _stream_restore_grow_tensor(
             chain_part_metas, opened_files, f"{prefix}.qsa_k_cmp.{li}", "delta_cmp", 1, cap // gs, empty_cmp.get(str(li)),
         )
+        cmp_d[int(li)] = arr
+        _queue_eval(arr)
     target_cache.qsa_k_cmp = cmp_d
 
     leaf_fh, leaf_hdr, leaf_dbase = opened_files[-1]
     fixed_nones = leaf_meta.get("fixed_nones") or {}
-    fixed_eval: list[mx.array] = []
     for name in QWEN4_FIXED_NAMES:
         d_f: dict[int, mx.array | None] = {}
         for li in leaf_meta["fixed_layers"].get(name, ()):
             arr = _read_safetensors_tensor(leaf_fh, leaf_hdr, leaf_dbase, f"{prefix}.{name}.{li}")
-            fixed_eval.append(arr)
             d_f[int(li)] = arr
+            _queue_eval(arr)
         for li in fixed_nones.get(name, ()):
             d_f[int(li)] = None
         setattr(target_cache, name, d_f)
@@ -530,20 +597,23 @@ def _stream_restore_qwen4_cache_into(
 
     if "has_raw_history" in leaf_meta:
         if leaf_meta["has_raw_history"]:
-            target_cache.raw_history = _stream_restore_grow_tensor(
+            rh = _stream_restore_grow_tensor(
                 chain_part_metas, opened_files, f"{prefix}.raw_history", "delta_rh", 1, cap, leaf_meta.get("empty_rh"),
             )
+            target_cache.raw_history = rh
+            _queue_eval(rh)
         else:
             target_cache.raw_history = None
     if "has_last_hidden" in leaf_meta:
         if leaf_meta["has_last_hidden"]:
             lh = _read_safetensors_tensor(leaf_fh, leaf_hdr, leaf_dbase, f"{prefix}.last_hidden")
-            fixed_eval.append(lh)
             target_cache.last_hidden = lh
+            _queue_eval(lh)
         else:
             target_cache.last_hidden = None
-    if fixed_eval:
-        mx.eval(*fixed_eval)
+    if pending_eval:
+        mx.eval(*pending_eval)
+        pending_eval.clear()
 
 
 def _stream_restore_eagle3_into(
@@ -568,13 +638,16 @@ def _stream_restore_eagle3_into(
         for i in range(n_layers)
     ]
     d_kv.seen = d_seen
+    to_eval: list[mx.array] = [*d_kv.k, *d_kv.v]
     lfh, lhdr, ldbase = opened[-1]
     if leaf_d.get("has_last_hidden"):
         lh = _read_safetensors_tensor(lfh, lhdr, ldbase, "d.last_hidden")
-        mx.eval(lh)
         d_kv.last_hidden = lh
+        to_eval.append(lh)
     else:
         d_kv.last_hidden = None
+    if to_eval:
+        mx.eval(*to_eval)
 
 
 class Qwen4PromptCache:
@@ -587,6 +660,7 @@ class Qwen4PromptCache:
         cache_dir: str | Path | None = None,
         max_disk_gb: float = 20.0,
         min_disk_grow: int = 1,
+        defer_disk_save: bool = False,
     ):
         self.max_entries = int(max_entries)
         self.min_tokens = int(min_tokens)
@@ -595,18 +669,33 @@ class Qwen4PromptCache:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_disk_bytes = int(max(0.0, float(max_disk_gb)) * (1 << 30))
         self.min_disk_grow = int(max(1, min_disk_grow))
+        self.defer_disk_save = bool(defer_disk_save)
         self._entries: list[dict[str, Any]] = []
         self._clock = 0
         self._disk_index: dict[str, dict[str, Any]] = {}
+        self._hot: dict[str, Any] | None = None
+        self._pending_disk: dict[str, Any] | None = None
+        self._disk_lock = threading.Lock()
         if self.cache_dir is not None:
             self._load_disk_index()
 
     def __len__(self) -> int:
         return len(self._entries)
 
+    def cancel_pending_disk(self) -> None:
+        """Cancel any deferred disk persistence job not yet started."""
+        with self._disk_lock:
+            self._pending_disk = None
+
+    def release_hot(self) -> None:
+        """Release the live in-place hot cache and cancel any pending flush for it."""
+        self.cancel_pending_disk()
+        self._hot = None
+
     def clear(self) -> None:
-        """Clear all in-memory prefix cache entries."""
+        """Clear all in-memory prefix cache entries and release any live hot cache."""
         self._entries.clear()
+        self.release_hot()
 
     def reset(self) -> None:
         """Alias for `clear()`."""
@@ -836,6 +925,110 @@ class Qwen4PromptCache:
             pass
         return len(disk_meta["tokens"])
 
+    def _persist_hot(self, hot: dict[str, Any], job: dict[str, Any]) -> None:
+        """Persist a live hot cache to disk or `_entries` without allocating an extra live cache."""
+        toks = job["tokens"]
+        model_key = job["model_key"]
+        disk_key = job["disk_key"]
+        cache = hot["cache"]
+        d_kv = hot["d_kv"]
+        if self.max_entries == 0 and self.cache_dir is not None:
+            self.store_from_caches(toks, cache, d_kv, model_key=model_key, disk_key=disk_key)
+        elif self.max_entries > 0:
+            snap = {
+                "target": cache.snapshot_cpu(),
+                "drafter": d_kv.snapshot_cpu() if d_kv is not None else None,
+            }
+            self.store(toks, snap, model_key=model_key, disk_key=disk_key)
+            del snap
+
+    def flush_pending_disk(self) -> bool:
+        """Persist any deferred post-generation hot cache snapshot on the MLX worker thread."""
+        with self._disk_lock:
+            job = self._pending_disk
+            self._pending_disk = None
+        if job is None or job["hot"] is not self._hot:
+            return False
+        self._persist_hot(job["hot"], job)
+        return True
+
+    def take_hot(
+        self,
+        ids: Sequence[int],
+        model_key: str = "",
+    ) -> tuple[int, Any, Any | None] | None:
+        """Transfer ownership of the live 1-slot hot cache if it (or its pre-gen rollback) prefixes `ids`.
+
+        On a miss, persists any unpersisted pending snapshot and drops the old hot cache immediately
+        before the caller allocates a fresh cache so peak unified memory stays at 1.0x.
+        """
+        hot = self._hot
+        self._hot = None
+        if hot is None:
+            return None
+
+        with self._disk_lock:
+            pending = self._pending_disk
+            self._pending_disk = None
+
+        ids_l = [int(x) for x in ids]
+        if hot["model_key"] == model_key:
+            ht = hot["tokens"]
+            cache = hot["cache"]
+            d_kv = hot["d_kv"]
+            if len(ht) < len(ids_l) and ids_l[: len(ht)] == ht:
+                cache.prefill_chunk = None
+                cache.clear_verify_history()
+                return len(ht), cache, d_kv
+            rb = hot.get("rollback")
+            if rb is not None:
+                rb_toks, rb_target, rb_drafter = rb
+                if len(rb_toks) < len(ids_l) and ids_l[: len(rb_toks)] == rb_toks:
+                    cache.restore_state(rb_target)
+                    cache.prefill_chunk = None
+                    _restore_drafter_state(d_kv, rb_drafter)
+                    return len(rb_toks), cache, d_kv
+
+        if pending is not None and pending["hot"] is hot:
+            self._persist_hot(hot, pending)
+        del hot
+        return None
+
+    def put_hot(
+        self,
+        tokens: Sequence[int],
+        cache: Any,
+        d_kv: Any | None,
+        *,
+        model_key: str = "",
+        disk_key: str | None = None,
+        rollback: tuple[list[int], dict[str, Any], dict[str, Any] | None] | None = None,
+    ) -> None:
+        """Park the live `(cache, d_kv)` in the single hot slot and persist now or after stream completion."""
+        toks = [int(t) for t in tokens]
+        hot = {
+            "tokens": toks,
+            "cache": cache,
+            "d_kv": d_kv,
+            "model_key": model_key,
+            "disk_key": disk_key,
+            "rollback": rollback,
+        }
+        self._hot = hot
+        should_persist = len(toks) >= self.min_tokens and (self.cache_dir is not None or self.max_entries > 0)
+        if should_persist:
+            with self._disk_lock:
+                self._pending_disk = {
+                    "hot": hot,
+                    "tokens": toks,
+                    "model_key": model_key,
+                    "disk_key": disk_key,
+                }
+            if not self.defer_disk_save:
+                self.flush_pending_disk()
+        else:
+            self.cancel_pending_disk()
+
     def store_from_caches(
         self,
         tokens: Sequence[int],
@@ -867,11 +1060,13 @@ __all__ = [
     "QWEN4_KV_NAMES",
     "Qwen4PromptCache",
     "_atomic_save_mlx_streaming",
+    "_capture_drafter_state",
     "_mx_dtype_from_str",
     "_open_safetensors_header",
     "_plan_qwen4_cache_stream",
     "_qwen4_disk_fingerprint",
     "_read_safetensors_tensor",
+    "_restore_drafter_state",
     "_restore_qwen4_cache_part",
     "_restore_qwen4_chain",
     "_serialize_qwen4_cache_part",

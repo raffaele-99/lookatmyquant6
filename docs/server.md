@@ -82,7 +82,7 @@ Set `--prompt-cache-dir PATH` to save incremental delta `.safetensors` snapshots
 
 Each snapshot stores target KV state, GDN and PLE recurrent state, and native MTP cache state. Cache keys track model weights, router mode, KV format, n-gram table, and drafter metadata. Changing `--context` or `LAMQ_QWEN4_GPU_EMBED` does not invalidate saved entries.
 
-With the default `--prompt-cache 0`, disk caching uses streaming I/O directly to and from active buffers. Peak save and restore overhead stays near `1.04x` the KV size (~0.15 GB at 256K).
+With the default `--prompt-cache 0`, the server reuses the active conversation's live KV state in place between turns. On a session switch, it frees that cache first to keep peak KV RAM near `1.0x`. Disk snapshots save after generation completes using batched streaming I/O, keeping writes off the first-token path.
 
 ### Compaction and Cleanup
 
@@ -122,7 +122,7 @@ See [CLI Reference](cli.md#common-cli-options) for shared model, KV, speculative
 
 - Maximum JSON request body size is 1 MiB.
 - When the server is busy, new requests receive HTTP 503.
-- At model load, the server sets `mx.set_cache_limit(512 MiB)`.
+- At model load, the server sets `mx.set_cache_limit(512 MiB)` and wires Metal weights within the OS working-set limit.
 - After requests of 8,192 tokens or more, the server runs `gc.collect()` and `mx.clear_cache()`.
 - Set `LAMQ_API_KEY` to require `Authorization: Bearer <key>` or `x-api-key: <key>` auth.
 - Terminate TLS with a reverse proxy when exposing the server on a network.

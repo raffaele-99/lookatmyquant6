@@ -20,7 +20,12 @@ from ..common.speculative import (
     verify_sampled_sparse as _verify_sampled_sparse,
 )
 from ..vision_common import IMAGE_TOKEN_ID
-from .prompt_cache import Qwen4PromptCache, _qwen4_disk_fingerprint
+from .prompt_cache import (
+    Qwen4PromptCache,
+    _capture_drafter_state,
+    _qwen4_disk_fingerprint,
+    _restore_drafter_state,
+)
 
 if TYPE_CHECKING:
     from .drafter import Qwen4DrafterMLX
@@ -169,21 +174,26 @@ def stream_qwen4(
     t0 = time.perf_counter()
     n = len(prompt_ids)
     max_seq = min(n + max_tokens + 64, max(2048, n + 1024))
-    cache = model.make_cache(max_seq=max_seq)
     automatic = draft_steps is None and not sampling and image_embeds is None and position_ids_3d is None
     if draft_steps is None:
         draft_steps = drafter.default_draft_steps if drafter is not None else 0
     drafter = drafter if draft_steps > 0 else None
     wide = drafter is not None and drafter.needs_wide_hidden
-    d_kv = drafter.make_cache(max_seq=max_seq) if drafter is not None else None
     reused = 0
     if image_embeds is not None or position_ids_3d is not None or rope_delta:
+        if prompt_cache is not None:
+            prompt_cache.release_hot()
         prompt_cache = None  # Text prefix keys identify token IDs only.
-    if (
-        prompt_cache is not None
-        and (prompt_cache.max_entries > 0 or prompt_cache.cache_dir is not None)
-        and n - 1 >= max(1, prompt_cache.min_tokens)
-    ):
+
+    cache_active = prompt_cache is not None and (prompt_cache.max_entries > 0 or prompt_cache.cache_dir is not None)
+    cache_enabled = cache_active and n - 1 >= max(1, prompt_cache.min_tokens)
+    key = ""
+    dkey = None
+    cache = None
+    d_kv = None
+    rollback = None
+    if cache_active:
+        assert prompt_cache is not None
         key = json.dumps((
             str(model.packed_dir),
             model._prefix_identity,
@@ -192,39 +202,42 @@ def stream_qwen4(
             drafter._prefix_identity if drafter is not None else None,
         ))
         dkey = _qwen4_disk_fingerprint(model, drafter) if prompt_cache.cache_dir is not None else None
-        if prompt_cache.max_entries == 0 and prompt_cache.cache_dir is not None:
-            # Pure-disk streaming path: 1.0x peak KV RAM (enables 256K context on 24 GB unified memory!).
-            reused = prompt_cache.match_into_caches(prompt_ids, cache, d_kv, model_key=key, disk_key=dkey)
-            if reused < n - 1:
-                model.prefill(
-                    prompt_ids[reused:-1], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv, output_head=False,
-                )
-                cache.materialize()
-                if d_kv is not None:
-                    mx.eval(*d_kv.pending_arrays())
-                prompt_cache.store_from_caches(prompt_ids[:-1], cache, d_kv, model_key=key, disk_key=dkey)
+    if cache_enabled:
+        assert prompt_cache is not None
+        hot_hit = prompt_cache.take_hot(prompt_ids, model_key=key)
+        if hot_hit is not None:
+            reused, cache, d_kv = hot_hit
         else:
-            hit = prompt_cache.match(prompt_ids, model_key=key, disk_key=dkey)
-            if hit is not None:
-                tokens, snap = hit
-                cache.restore_from_snapshot(snap["target"])
-                if d_kv is not None:
-                    d_kv.restore_from_snapshot(snap["drafter"])
-                del snap
-                reused = len(tokens)
-            if reused < n - 1:
-                model.prefill(
-                    prompt_ids[reused:-1], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv, output_head=False,
-                )
-                snap = {"target": cache.snapshot_cpu(), "drafter": d_kv.snapshot_cpu() if d_kv is not None else None}
-                prompt_cache.store(prompt_ids[:-1], snap, model_key=key, disk_key=dkey)
-                del snap
+            cache = model.make_cache(max_seq=max_seq)
+            d_kv = drafter.make_cache(max_seq=max_seq) if drafter is not None else None
+            if prompt_cache.max_entries == 0 and prompt_cache.cache_dir is not None:
+                reused = prompt_cache.match_into_caches(prompt_ids, cache, d_kv, model_key=key, disk_key=dkey)
+            else:
+                hit = prompt_cache.match(prompt_ids, model_key=key, disk_key=dkey)
+                if hit is not None:
+                    tokens, snap = hit
+                    cache.restore_from_snapshot(snap["target"])
+                    if d_kv is not None:
+                        d_kv.restore_from_snapshot(snap["drafter"])
+                    del snap
+                    reused = len(tokens)
+        if reused < n - 1:
+            model.prefill(
+                prompt_ids[reused:-1], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv, output_head=False,
+            )
+        rollback = (list(prompt_ids[:-1]), cache.clone_state(), _capture_drafter_state(d_kv))
+    else:
+        if prompt_cache is not None:
+            prompt_cache.release_hot()
+        cache = model.make_cache(max_seq=max_seq)
+        d_kv = drafter.make_cache(max_seq=max_seq) if drafter is not None else None
+
     if wide:
         d_kv.start_streaming()
     logits, h_cur = model.prefill(
         prompt_ids[cache.seen_tokens :],
         cache,
-        # Keep the prefix chunk size when processing the last token after a cache write.
+        # Keep the prefix chunk size when processing the last token after a cache checkpoint.
         chunk=cache.prefill_chunk or prefill_chunk,
         drafter=drafter,
         d_kv=d_kv,
@@ -240,152 +253,214 @@ def stream_qwen4(
         stats_out.update(prompt_s=prompt_s, prompt_cached_tokens=reused, prefill_chunk=cache.prefill_chunk)
     next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
 
+    cached_tokens = list(prompt_ids) if cache_active else []
+    cache_sync_ok = cache_active
     generated = 1
-    yield [next_id]
-    if next_id in eos or generated >= max_tokens:
-        if stats_out is not None:
-            stats_out.update({"rounds_s": 0.0, "decode_tokens": 0})
-        return
 
-    t_dec = time.perf_counter()
-    decode_tokens = 0
-    verify_calls = 0
-    use_sparse_samp = sampling and 0 < top_k < model.config.vocab_size and (2.0**-126 <= temp <= 2.0**126)
-    lookup = PromptLookup(prompt_ids, max_tokens) if automatic and wide else None
-    lookup_steps = draft_steps
-    lookup_checks = lookup_matches = 0
-    if lookup:
-        lookup.push([next_id])
-
-    while generated < max_tokens:
-        k_d = min(draft_steps, max_tokens - generated) if drafter is not None else 0
-        if k_d <= 0:
-            step_np = np.array([[next_id]], dtype=np.int64)
-            step_in = mx.array(step_np, dtype=mx.int32)
-            logits = model(step_in, cache=cache, ids_np=step_np)
-            next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
-            generated += 1
-            decode_tokens += 1
-            yield [next_id]
-            if next_id in eos:
-                break
+    def _sync_verified_state(
+        n_keep: int,
+        start_pos: int,
+        verify_ids: list[int],
+        verify_embs: mx.array,
+        v_h: mx.array,
+        *,
+        from_history: bool,
+        d_base: int,
+        prev_h_cur: mx.array,
+    ) -> mx.array:
+        if n_keep < len(verify_ids):
+            cache.rollback_verify(n_keep, start_pos)
         else:
-            assert drafter is not None and d_kv is not None
-            d_base = d_kv.seen
-            # Widen only for a complete pair of four-row verification tiles.
-            limit = lookup_steps if max_tokens - generated >= lookup_steps else k_d
-            draft_ids = lookup.propose(limit) if lookup else []
-            from_history = bool(draft_ids)
-            if from_history:
-                k_d = len(draft_ids)
-                lookup_checks += 1
-            else:
-                lookup_steps = draft_steps
-                draft_ids, verify_embs, draft_q_idxs, draft_probs = _draft_block(
-                    model, drafter, d_kv, next_id, h_cur, k_d,
-                    wide=wide, sampling=sampling, use_sparse_samp=use_sparse_samp,
-                    temp=temp, top_p=top_p, top_k=top_k, next_key=next_key,
-                )
-            start_pos = cache.seen_tokens
-            verify_ids = [next_id] + draft_ids
-            v_np = np.array([verify_ids], dtype=np.int64)
-            v_in = mx.array(v_np, dtype=mx.int32)
-            if from_history:
-                verify_embs = model.embed.lookup_np(v_np)
-            with tile_quantized_projections(draft_steps + 1) if k_d > draft_steps else nullcontext():
-                v_logits, v_h = model(
-                    v_in,
-                    cache=cache,
-                    return_hidden=True,
-                    ids_np=v_np,
-                    record_hist=True,
-                    return_wide_hidden=wide,
-                    inputs_embeds=verify_embs,
-                )
-            verify_calls += 1
-            if use_sparse_samp:
-                pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)
-                accepted, n_match = _verify_sampled_sparse(
-                    v_in[0, 1:], mx.stack(draft_q_idxs), mx.stack(draft_probs), pi, pp, key=next_key(),
-                )
-            elif sampling:
-                p = _sampling_probs(v_logits[0], temp, top_p, top_k)
-                accepted, n_match = _verify_sampled(v_in[0, 1:], mx.stack(draft_probs), p, key=next_key())
-            else:
-                v_toks = mx.argmax(v_logits[0], axis=-1)
-                mx.eval(v_toks, v_h)
-                v_tok_list = [int(x) for x in v_toks.tolist()]
-                accepted = []
-                n_match = 0
-                for j in range(k_d):
-                    tgt = v_tok_list[j]
-                    if tgt == draft_ids[j]:
-                        accepted.append(tgt)
-                        n_match += 1
-                    else:
-                        accepted.append(tgt)
-                        break
+            cache.clear_verify_history()
+        if from_history:
+            previous = prev_h_cur if n_keep == 1 else mx.concatenate([prev_h_cur, v_h[:, : n_keep - 1]], axis=1)
+            drafter.update_cache(verify_embs[:, :n_keep], previous, kv_cache=d_kv)
+        else:
+            d_kv.truncate(d_base + 1)
+            if n_keep > 1:
+                acc_emb = verify_embs[:, 1:n_keep]
+                if wide:
+                    drafter.update_cache(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv)
                 else:
-                    if generated + len(accepted) < max_tokens:
-                        accepted.append(v_tok_list[k_d])
+                    drafter.step(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv)
+        new_h_cur = v_h[:, n_keep - 1 : n_keep, :]
+        d_kv.last_hidden = new_h_cur
+        if wide:
+            # Submit accepted writes before the host consumes the next block.
+            mx.async_eval(*d_kv.pending_arrays())
+        return new_h_cur
 
-            if from_history:
-                lookup_matches += n_match
-                # The small verification kernels handle at most eight rows including the anchor.
-                lookup_steps = 7 if n_match == k_d else draft_steps
-                if n_match * 2 < k_d:
-                    lookup.reject()
-            emit = []
-            hit_eos = False
-            for tid in accepted:
-                emit.append(tid)
+    try:
+        yield [next_id]
+        if next_id in eos or generated >= max_tokens:
+            if stats_out is not None:
+                stats_out.update({"rounds_s": 0.0, "decode_tokens": 0})
+            return
+
+        t_dec = time.perf_counter()
+        decode_tokens = 0
+        verify_calls = 0
+        use_sparse_samp = sampling and 0 < top_k < model.config.vocab_size and (2.0**-126 <= temp <= 2.0**126)
+        lookup = PromptLookup(prompt_ids, max_tokens) if automatic and wide else None
+        lookup_steps = draft_steps
+        lookup_checks = lookup_matches = 0
+        if lookup:
+            lookup.push([next_id])
+
+        while generated < max_tokens:
+            k_d = min(draft_steps, max_tokens - generated) if drafter is not None else 0
+            if k_d <= 0:
+                prev_tok = next_id
+                step_np = np.array([[prev_tok]], dtype=np.int64)
+                step_in = mx.array(step_np, dtype=mx.int32)
+                logits = model(step_in, cache=cache, ids_np=step_np)
+                if cache_active:
+                    cached_tokens.append(prev_tok)
+                next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
                 generated += 1
                 decode_tokens += 1
-                next_id = tid
-                if tid in eos or generated >= max_tokens:
-                    hit_eos = True
+                yield [next_id]
+                if next_id in eos:
                     break
-            if hit_eos:
-                # These caches belong to this request. There is no next anchor.
-                yield emit
-                break
-            n_keep = n_match + 1
-            if n_keep < len(verify_ids):
-                cache.rollback_verify(n_keep, start_pos)
             else:
-                cache.clear_verify_history()
-            if lookup:
-                lookup.push(emit)
-            if from_history:
-                # No draft step has advanced the cache. Replay the anchor too,
-                # using the previous target residual and each verified predecessor.
-                previous = h_cur if n_keep == 1 else mx.concatenate([h_cur, v_h[:, :n_keep - 1]], axis=1)
-                drafter.update_cache(verify_embs[:, :n_keep], previous, kv_cache=d_kv)
-            else:
-                d_kv.truncate(d_base + 1)
-                if n_keep > 1:
-                    acc_emb = verify_embs[:, 1:n_keep]
-                    if wide:
-                        drafter.update_cache(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv)
+                assert drafter is not None and d_kv is not None
+                d_base = d_kv.seen
+                # Widen only for a complete pair of four-row verification tiles.
+                limit = lookup_steps if max_tokens - generated >= lookup_steps else k_d
+                draft_ids = lookup.propose(limit) if lookup else []
+                from_history = bool(draft_ids)
+                if from_history:
+                    k_d = len(draft_ids)
+                    lookup_checks += 1
+                else:
+                    lookup_steps = draft_steps
+                    draft_ids, verify_embs, draft_q_idxs, draft_probs = _draft_block(
+                        model, drafter, d_kv, next_id, h_cur, k_d,
+                        wide=wide, sampling=sampling, use_sparse_samp=use_sparse_samp,
+                        temp=temp, top_p=top_p, top_k=top_k, next_key=next_key,
+                    )
+                start_pos = cache.seen_tokens
+                verify_ids = [next_id] + draft_ids
+                v_np = np.array([verify_ids], dtype=np.int64)
+                v_in = mx.array(v_np, dtype=mx.int32)
+                if from_history:
+                    verify_embs = model.embed.lookup_np(v_np)
+                cache_sync_ok = False
+                with tile_quantized_projections(draft_steps + 1) if k_d > draft_steps else nullcontext():
+                    v_logits, v_h = model(
+                        v_in,
+                        cache=cache,
+                        return_hidden=True,
+                        ids_np=v_np,
+                        record_hist=True,
+                        return_wide_hidden=wide,
+                        inputs_embeds=verify_embs,
+                    )
+                verify_calls += 1
+                if use_sparse_samp:
+                    pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)
+                    accepted, n_match = _verify_sampled_sparse(
+                        v_in[0, 1:], mx.stack(draft_q_idxs), mx.stack(draft_probs), pi, pp, key=next_key(),
+                    )
+                elif sampling:
+                    p = _sampling_probs(v_logits[0], temp, top_p, top_k)
+                    accepted, n_match = _verify_sampled(v_in[0, 1:], mx.stack(draft_probs), p, key=next_key())
+                else:
+                    v_toks = mx.argmax(v_logits[0], axis=-1)
+                    mx.eval(v_toks, v_h)
+                    v_tok_list = [int(x) for x in v_toks.tolist()]
+                    accepted = []
+                    n_match = 0
+                    for j in range(k_d):
+                        tgt = v_tok_list[j]
+                        if tgt == draft_ids[j]:
+                            accepted.append(tgt)
+                            n_match += 1
+                        else:
+                            accepted.append(tgt)
+                            break
                     else:
-                        drafter.step(acc_emb, v_h[:, : n_keep - 1], kv_cache=d_kv)
-            h_cur = v_h[:, n_keep - 1 : n_keep, :]
-            d_kv.last_hidden = h_cur
-            if wide:
-                # Submit accepted writes before the host consumes the next block.
-                mx.async_eval(*d_kv.pending_arrays())
+                        if generated + len(accepted) < max_tokens:
+                            accepted.append(v_tok_list[k_d])
 
-            yield emit
+                if from_history:
+                    lookup_matches += n_match
+                    # The small verification kernels handle at most eight rows including the anchor.
+                    lookup_steps = 7 if n_match == k_d else draft_steps
+                    if n_match * 2 < k_d:
+                        lookup.reject()
+                emit = []
+                hit_eos = False
+                for tid in accepted:
+                    emit.append(tid)
+                    generated += 1
+                    decode_tokens += 1
+                    next_id = tid
+                    if tid in eos or generated >= max_tokens:
+                        hit_eos = True
+                        break
+                if hit_eos:
+                    if cache_active:
+                        n_keep = len(emit)
+                        h_cur = _sync_verified_state(
+                            n_keep, start_pos, verify_ids, verify_embs, v_h,
+                            from_history=from_history, d_base=d_base, prev_h_cur=h_cur,
+                        )
+                        cached_tokens.extend(verify_ids[:n_keep])
+                        cache_sync_ok = True
+                    yield emit
+                    break
+                n_keep = n_match + 1
+                h_cur = _sync_verified_state(
+                    n_keep, start_pos, verify_ids, verify_embs, v_h,
+                    from_history=from_history, d_base=d_base, prev_h_cur=h_cur,
+                )
+                if cache_active:
+                    cached_tokens.extend(verify_ids[:n_keep])
+                    cache_sync_ok = True
+                if lookup:
+                    lookup.push(emit)
 
-    rounds_s = time.perf_counter() - t_dec
-    if stats_out is not None:
-        stats_out.update({
-            "rounds_s": rounds_s,
-            "lookup_checks": lookup_checks,
-            "lookup_matches": lookup_matches,
-            "decode_tokens": decode_tokens,
-            "tokens_per_check": (decode_tokens / verify_calls) if verify_calls > 0 else 1.0,
-        })
+                yield emit
+
+        rounds_s = time.perf_counter() - t_dec
+        if stats_out is not None:
+            stats_out.update({
+                "rounds_s": rounds_s,
+                "lookup_checks": lookup_checks,
+                "lookup_matches": lookup_matches,
+                "decode_tokens": decode_tokens,
+                "tokens_per_check": (decode_tokens / verify_calls) if verify_calls > 0 else 1.0,
+            })
+    finally:
+        if cache_active and cache_sync_ok and prompt_cache is not None:
+            if len(cached_tokens) == n and rollback is not None:
+                # Zero assistant tokens entered the cache (e.g. max_tokens=1 or immediate EOS):
+                # rewind to n-1 so exact-prompt retries still hit even after a server restart.
+                rb_toks, rb_target, rb_drafter = rollback
+                cache.restore_state(rb_target)
+                _restore_drafter_state(d_kv, rb_drafter)
+                save_tokens = rb_toks
+                save_rollback = None
+            else:
+                save_tokens = cached_tokens
+                save_rollback = rollback
+            if (
+                len(save_tokens) >= max(1, prompt_cache.min_tokens)
+                and cache.seen_tokens == len(save_tokens)
+                and (d_kv is None or d_kv.seen == len(save_tokens) - 1)
+            ):
+                cache.materialize()
+                if d_kv is not None:
+                    mx.eval(*d_kv.pending_arrays())
+                prompt_cache.put_hot(
+                    save_tokens,
+                    cache,
+                    d_kv,
+                    model_key=key,
+                    disk_key=dkey,
+                    rollback=save_rollback,
+                )
 
 
 __all__ = ["stream_qwen4"]

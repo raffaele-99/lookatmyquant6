@@ -63,6 +63,7 @@ class Engine:
         self.max_concurrent = 1
         self.last_generation_tps: float | None = None
         self.effective_prefill_chunk: int | None = None
+        self._prev_wired_limit: int | None = None
         self._sched_future = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lamq6-mlx")
         try:
@@ -73,8 +74,30 @@ class Engine:
             self.close()
             raise
 
+    def _flush_prompt_cache(self) -> None:
+        pc = getattr(self, "prompt_cache", None)
+        if pc is None or not hasattr(pc, "flush_pending_disk"):
+            return
+        try:
+            pc.flush_pending_disk()
+        except Exception as exc:
+            server_log(f"prompt cache background save skipped: {exc}")
+
+    def schedule_cache_flush(self) -> None:
+        """Queue deferred post-generation prompt-cache persistence onto the MLX worker thread."""
+        pc = getattr(self, "prompt_cache", None)
+        if pc is None or not getattr(pc, "defer_disk_save", False) or not hasattr(pc, "flush_pending_disk"):
+            return
+        ex = getattr(self, "_executor", None)
+        if ex is None:
+            return
+        try:
+            ex.submit(self._flush_prompt_cache)
+        except RuntimeError:
+            pass
+
     def close(self) -> None:
-        """Stop scheduler, close model handles, and shut down the worker thread."""
+        """Stop scheduler, flush/release cache, close model handles, and restore wired memory."""
         sched = getattr(self, "scheduler", None)
         if sched is not None:
             sched.stop()
@@ -85,15 +108,40 @@ class Engine:
             except Exception:
                 pass
             self._sched_future = None
+        ex = getattr(self, "_executor", None)
+        pc = getattr(self, "prompt_cache", None)
+        if ex is not None and pc is not None:
+            def _release_cache() -> None:
+                if hasattr(pc, "flush_pending_disk"):
+                    try:
+                        pc.flush_pending_disk()
+                    except Exception:
+                        pass
+                if hasattr(pc, "release_hot"):
+                    pc.release_hot()
+
+            try:
+                ex.submit(_release_cache).result(timeout=15.0)
+            except Exception:
+                if hasattr(pc, "release_hot"):
+                    pc.release_hot()
         m = getattr(self, "m", None)
         if m is not None and hasattr(m, "close"):
             try:
                 m.close()
             except Exception:
                 pass
-        ex = getattr(self, "_executor", None)
         if ex is not None:
             ex.shutdown(wait=True, cancel_futures=True)
+        prev_wire = getattr(self, "_prev_wired_limit", None)
+        if prev_wire is not None:
+            try:
+                import mlx.core as mx
+
+                mx.set_wired_limit(prev_wire)
+            except Exception:
+                pass
+            self._prev_wired_limit = None
 
     def _load(self, args: argparse.Namespace) -> None:
         from ..runtime import detect_format, resolve_path
@@ -152,14 +200,21 @@ class Engine:
                 max_entries=int(args.prompt_cache or 0),
                 cache_dir=cache_dir,
                 max_disk_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
+                defer_disk_save=True,
             )
         elif args.prompt_cache:
-            self.prompt_cache = Qwen4PromptCache(max_entries=args.prompt_cache)
+            self.prompt_cache = Qwen4PromptCache(max_entries=args.prompt_cache, defer_disk_save=True)
         else:
             self.prompt_cache = None
 
         try:
             mx.set_cache_limit(512 << 20)
+        except Exception:
+            pass
+        try:
+            ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
+            if ws > 0 and hasattr(mx, "set_wired_limit"):
+                self._prev_wired_limit = mx.set_wired_limit(ws)
         except Exception:
             pass
 
@@ -439,6 +494,8 @@ class Engine:
         if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
             from ..qwen4 import stream_qwen4
 
+            if not job["use_cache"] and self.prompt_cache is not None and hasattr(self.prompt_cache, "release_hot"):
+                self.prompt_cache.release_hot()
             visual = self.rt.vision.encode(job["vision"]) if job.get("vision") is not None else {}
             gen = stream_qwen4(
                 self.m,
@@ -523,10 +580,28 @@ class Engine:
         return usage, finish
 
     def warmup(self) -> None:
-        """Compile Metal kernels for greedy and sampled paths before the first real request."""
+        """Compile Metal kernels for prefill, greedy, and sampled paths before the first real request."""
         t0 = time.perf_counter()
-        for temp in (0.0, 0.7):
-            job = self.prepare({"messages": [{"role": "user", "content": "Say OK."}], "max_tokens": 4, "temperature": temp})
+        if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
+            ctx = int(getattr(self.args, "context", 0) or 0)
+            prefill_text = ("Warmup. " * 64 + "Say OK.") if ctx >= 512 else "Say OK."
+            passes = (
+                {"messages": [{"role": "user", "content": prefill_text}], "max_tokens": 4, "temperature": 0.0},
+                {
+                    "messages": [{"role": "user", "content": "Say OK."}],
+                    "max_tokens": 4,
+                    "temperature": 0.7,
+                    "top_p": 0.95,
+                    "top_k": 20,
+                },
+            )
+        else:
+            passes = (
+                {"messages": [{"role": "user", "content": "Say OK."}], "max_tokens": 4, "temperature": 0.0},
+                {"messages": [{"role": "user", "content": "Say OK."}], "max_tokens": 4, "temperature": 0.7},
+            )
+        for req in passes:
+            job = self.prepare(req)
             job["use_cache"] = False
             self.run(job, lambda *a: None, lambda: False)
         server_log(f"warmup {time.perf_counter() - t0:.1f}s")
