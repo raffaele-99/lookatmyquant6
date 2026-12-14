@@ -160,7 +160,7 @@ class StreamingEmbedding:
         rows = (tokens if self.local_rows is None else self.local_rows[tokens]).tolist()
         if not rows:
             return np.empty((*ids.shape, self.dim), dtype="<u2")
-        if cap <= 0:
+        if cap <= 0 or (self._mm_u2 is not None and len(rows) > cap):
             self.disk_reads += len(rows)
             if self._mm_u2 is not None:
                 bits = np.ascontiguousarray(self._mm_u2[rows])

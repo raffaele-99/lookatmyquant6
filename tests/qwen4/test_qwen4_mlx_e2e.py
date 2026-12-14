@@ -1260,3 +1260,47 @@ def test_incremental_lookup_adaptive_depth_and_subset_sampling_e2e(
         assert all(0 <= t < model.config.vocab_size for t in s_a)
     finally:
         model.close()
+
+
+def test_draft_vocab_gpu_embed_cache_whole_ram_only_and_exact(
+    synthetic_qwen4_dirs: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whole-RAM packs cache draft-vocab embeddings on GPU; split packs and opt-out stay at zero GPU bytes."""
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    monkeypatch.setenv("LAMQ_QWEN4_GPU_EMBED", "0")
+    monkeypatch.setenv("LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS", "2")
+
+    model = Qwen4MLXModel(target_dir, kv_mode="bf16")
+    try:
+        assert model.embed._gpu_dense is None
+        assert model.lm_head.can_draft_vocab is True
+        drafter = load_qwen4_drafter_mlx(mtp_dir, model)
+        cache = model.get_draft_embed_cache()
+        assert cache is not None
+        tbl, id_map = cache
+        ids_np = model.lm_head.draft_vocab_ids_np
+        assert ids_np is not None
+        assert tbl.shape == (int(ids_np.size), model.config.hidden_size)
+        ref = model.embed.lookup_np(ids_np.reshape(1, -1))[0]
+        assert mx.array_equal(tbl, ref).item()
+        assert len(id_map) == int(ids_np.size)
+
+        prompt = list(range(3, 27))
+        with_cache = [t for ch in stream_qwen4(model, prompt, max_tokens=10, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3) for t in ch]
+        # Disabling via env must return None and produce bit-exact identical tokens
+        monkeypatch.setenv("LAMQ_QWEN4_DRAFT_GPU_EMBED", "0")
+        model._draft_embed_cache = None
+        model._draft_embed_checked = False
+        assert model.get_draft_embed_cache() is None
+        without_cache = [t for ch in stream_qwen4(model, prompt, max_tokens=10, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3) for t in ch]
+        assert with_cache == without_cache
+
+        # Split models must never allocate the GPU draft-vocab table
+        monkeypatch.delenv("LAMQ_QWEN4_DRAFT_GPU_EMBED", raising=False)
+        model.is_split = True
+        model._draft_embed_cache = None
+        model._draft_embed_checked = False
+        assert model.get_draft_embed_cache() is None
+    finally:
+        model.close()

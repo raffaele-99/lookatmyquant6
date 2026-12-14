@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,10 +11,36 @@ import mlx.core as mx
 from .codec import is_rtr_fmt, qwen4_drafter_format, read_qwen4_mtp_meta
 
 from ..common.dense_stage import build_fast_luts
+from ..common.repack import repacked_matmul
 from .cache import Qwen4CacheMLX, _Qwen4RotaryMLX, _pad_capacity, _write_ring
 from .drafter import Qwen4DrafterMLX
 from .layers import Qwen4DecoderLayerMLX, Qwen4GatedResidualMLX
 from .ops import _steering_linear, qwen4_rms_norm_mx
+
+
+@mx.compile
+def _mtp_pre_fc_q8_c(
+    tok_emb: mx.array,
+    h_wide: mx.array,
+    norm_emb: mx.array,
+    norm_hid: mx.array,
+    wqe: mx.array,
+    sce: mx.array,
+    bie: mx.array,
+    wqh: mx.array,
+    sch: mx.array,
+    bih: mx.array,
+    eps: float,
+    hc_count: int,
+    hidden_size: int,
+) -> mx.array:
+    """Fused MTP pre-FC norms + Q8 embedding/hidden projections."""
+    hidden = h_wide.reshape(h_wide.shape[0], h_wide.shape[1], hc_count, hidden_size)
+    hn = qwen4_rms_norm_mx(hidden, norm_hid, eps)
+    en = qwen4_rms_norm_mx(tok_emb, norm_emb, eps)
+    pe = repacked_matmul(en, wqe, sce, bie, 8)
+    ph = repacked_matmul(hn, wqh, sch, bih, 8)
+    return (pe[:, :, None] + ph).reshape(h_wide.shape)
 
 
 class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
@@ -138,10 +165,37 @@ class Qwen4NativeMTPMLX:
         self.norm_hidden = steering["mtp.pre_fc_norm_hidden.weight"].reshape(-1, self.config.hidden_size)
         self.fc_embedding = steering["mtp.fc_embedding.weight"]
         self.fc_hidden = steering["mtp.fc_hidden.weight"]
+        self._fc_q8: tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array] | None = None
         self.layer = Qwen4DecoderLayerMLX(0, packed, meta, steering, luts, fast_luts, self.config,
                                           prefix="mtp.layers.0")
         self.final_mixer = Qwen4GatedResidualMLX("mtp.hyper_connection_mixer", None, None, None, steering,
                                                 luts, fast_luts, self.config, use_combine=False)
+        # Repack BF16 drafter-only steering linears to native MLX Q8 (lossless under target verification).
+        hc_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "8"))
+        if (
+            hc_bits in (6, 8)
+            and mx.default_device() == mx.gpu
+            and self.config.hidden_size >= 512
+            and (self.config.hidden_size % 64) == 0
+        ):
+            wqe, sce, bie = mx.quantize(self.fc_embedding.astype(mx.bfloat16), group_size=64, bits=8)
+            wqh, sch, bih = mx.quantize(self.fc_hidden.astype(mx.bfloat16), group_size=64, bits=8)
+            mx.eval(wqe, sce, bie, wqh, sch, bih)
+            self._fc_q8 = (wqe, sce, bie, wqh, sch, bih)
+            self.fc_embedding = None
+            self.fc_hidden = None
+            fm = self.final_mixer
+            if fm._down_w.shape[0] >= 256 and fm._down_w.shape[1] >= 256 and (fm._down_w.shape[1] % 64) == 0:
+                fm._down_m = int(fm._down_w.shape[0])
+                fm._dn_q8 = mx.quantize(fm._down_w.astype(mx.bfloat16), group_size=64, bits=8)
+                fm._up_q8 = mx.quantize(fm._up_w.astype(mx.bfloat16), group_size=64, bits=8)
+                mx.eval(fm._dn_q8, fm._up_q8)
+                fm._hc_bits = 8
+                fm._fast_q8 = True
+                fm._down_w = None
+                fm._up_w = None
+        if hasattr(target, "get_draft_embed_cache"):
+            target.get_draft_embed_cache()
 
     def make_cache(self, max_seq=2048):
         return Qwen4NativeMTPCacheMLX(self.config, max_seq)
@@ -175,26 +229,32 @@ class Qwen4NativeMTPMLX:
         cos, sin = self.rotary.angles(start + 1, length, delta, position_ids_3d)
         kv_cache.ensure_capacity(start + length, batch_size=batch)
 
-        hidden = h_wide.reshape(batch, length, cfg.hc_count, cfg.hidden_size)
-        hn = qwen4_rms_norm_mx(hidden, self.norm_hidden, cfg.rms_norm_eps)
-        en = qwen4_rms_norm_mx(tok_emb, self.norm_embedding, cfg.rms_norm_eps)
-        h = (_steering_linear(en, self.fc_embedding)[:, :, None] + _steering_linear(hn, self.fc_hidden))
+        if self._fc_q8 is not None:
+            h_flat = _mtp_pre_fc_q8_c(
+                tok_emb, h_wide, self.norm_embedding, self.norm_hidden,
+                *self._fc_q8, cfg.rms_norm_eps, cfg.hc_count, cfg.hidden_size,
+            )
+        else:
+            hidden = h_wide.reshape(batch, length, cfg.hc_count, cfg.hidden_size)
+            hn = qwen4_rms_norm_mx(hidden, self.norm_hidden, cfg.rms_norm_eps)
+            en = qwen4_rms_norm_mx(tok_emb, self.norm_embedding, cfg.rms_norm_eps)
+            h_flat = (_steering_linear(en, self.fc_embedding)[:, :, None] + _steering_linear(hn, self.fc_hidden)).reshape(h_wide.shape)
         if cache_only:
-            x, _, _ = self.layer.attn_hc(h.reshape(h_wide.shape))
+            x, _, _ = self.layer.attn_hc(h_flat)
             self.layer._run_full_attn_common(
                 x, cos, sin, self.rotary.cos_table, self.rotary.sin_table, cache=kv_cache,
                 start_pos=start, custom_rope=True, cache_only=True,
             )
         elif logits is not False:
             h, h_norm_carry = self.layer.forward_pass1(
-                h.reshape(h_wide.shape), None, cos, sin, self.rotary.cos_table,
+                h_flat, None, cos, sin, self.rotary.cos_table,
                 self.rotary.sin_table, kv_cache, start_pos=start, custom_rope=True,
                 next_norm_w=self.final_mixer.hc_norm,
             )
             mixed = self.final_mixer(h, h_norm=h_norm_carry)
         else:
             h = self.layer.forward_pass1(
-                h.reshape(h_wide.shape), None, cos, sin, self.rotary.cos_table,
+                h_flat, None, cos, sin, self.rotary.cos_table,
                 self.rotary.sin_table, kv_cache, start_pos=start, custom_rope=True,
             )
             mixed = None

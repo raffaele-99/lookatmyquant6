@@ -54,9 +54,10 @@ def _draft_one_step(
     next_key: Callable[[], mx.array | None],
     draft_q_idxs: list[mx.array],
     draft_probs: list[mx.array],
-) -> tuple[mx.array, mx.array, mx.array | None]:
-    """Execute one speculative draft step and return `(proposed_token_mx, next_hidden, draft_vocab_ids)`."""
+) -> tuple[mx.array, mx.array | None, mx.array, mx.array | None]:
+    """Execute one speculative draft step and return `(token_mx, draft_local_idx, next_hidden, draft_vocab_ids)`."""
     d_vids: mx.array | None = None
+    local_d: mx.array | None = None
     if use_draft_vocab:
         if wide:
             mixed_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv, logits=None)
@@ -69,7 +70,9 @@ def _draft_one_step(
             qi = d_vids[lqi]
             draft_q_idxs.append(qi)
             draft_probs.append(qp)
-            tok_d = qi[_draw_token(qp, next_key())]
+            draw_pos = _draw_token(qp, next_key())
+            local_d = lqi[draw_pos]
+            tok_d = qi[draw_pos]
         elif use_subset_samp:
             q_sub = _sampling_probs(lg_d[0, 0], temp, top_p, top_k)
             local_d = _draw_token(q_sub, next_key())
@@ -77,7 +80,8 @@ def _draft_one_step(
             draft_q_idxs.append(q_sub[local_d])
             tok_d = d_vids[local_d]
         else:
-            tok_d = d_vids[mx.argmax(lg_d[0, 0])]
+            local_d = mx.argmax(lg_d[0, 0])
+            tok_d = d_vids[local_d]
     else:
         if wide:
             lg_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv)
@@ -95,7 +99,7 @@ def _draft_one_step(
             tok_d = _draw_token(q, next_key())
         else:
             tok_d = mx.argmax(lg_d[0, 0])
-    return tok_d, h_d, d_vids
+    return tok_d, local_d, h_d, d_vids
 
 
 def _draft_block(
@@ -110,17 +114,28 @@ def _draft_block(
     use_draft_vocab = model.lm_head.can_draft_vocab and (not sampling or use_sparse_samp or use_subset_samp)
     h_d = h_cur
     gpu_embed = model.embed._gpu_dense is not None
+    draft_cache = model.get_draft_embed_cache() if (not gpu_embed and use_draft_vocab) else None
     t_d = next_id
+    draft_tok_mxs: list[mx.array] = []
     if gpu_embed:
         t_d_mx = mx.array([[next_id]], dtype=mx.int32)
-        draft_tok_mxs: list[mx.array] = []
+    elif draft_cache is not None:
+        draft_emb_table, draft_id_map = draft_cache
+        idx0 = draft_id_map.get(next_id)
+        emb_next = (
+            draft_emb_table[idx0].reshape(1, 1, -1)
+            if idx0 is not None
+            else model.embed.lookup_np(np.array([[next_id]], dtype=np.int64))
+        )
     for j in range(k_d):
         if gpu_embed:
             emb_d = model.embed.lookup_gpu(t_d_mx)
+        elif draft_cache is not None:
+            emb_d = emb_next
         else:
             emb_d = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
         draft_embs.append(emb_d)
-        tok_d, h_d, d_vids = _draft_one_step(
+        tok_d, local_d, h_d, d_vids = _draft_one_step(
             model, drafter, d_kv, emb_d, h_d,
             wide=wide, use_draft_vocab=use_draft_vocab, use_sparse_samp=use_sparse_samp,
             use_subset_samp=use_subset_samp, sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
@@ -133,6 +148,10 @@ def _draft_block(
         if gpu_embed:
             draft_tok_mxs.append(tok_d)
             t_d_mx = tok_d.reshape(1, 1).astype(mx.int32)
+        elif draft_cache is not None:
+            assert local_d is not None
+            draft_tok_mxs.append(tok_d)
+            emb_next = draft_emb_table[local_d].reshape(1, 1, -1)
         else:
             # Host-backed embeddings need each proposed token ID.
             mx.eval(tok_d, h_d)
@@ -141,14 +160,20 @@ def _draft_block(
 
     # Reuse the proposal embeddings, then fetch only the last new token.
     if gpu_embed:
-        draft_stack = mx.stack(draft_tok_mxs)
-        mx.eval(draft_stack, h_d)
-        draft_ids = draft_stack.tolist()
         emb_last = model.embed.lookup_gpu(t_d_mx)
+        verify_embs = mx.concatenate([*draft_embs, emb_last], axis=1)
+        draft_stack = mx.stack(draft_tok_mxs)
+        mx.eval(draft_stack, verify_embs)
+        draft_ids = draft_stack.tolist()
+    elif draft_cache is not None:
+        verify_embs = mx.concatenate([*draft_embs, emb_next], axis=1)
+        draft_stack = mx.stack(draft_tok_mxs)
+        mx.eval(draft_stack, verify_embs)
+        draft_ids = draft_stack.tolist()
     else:
         emb_last = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
+        verify_embs = mx.concatenate([*draft_embs, emb_last], axis=1)
 
-    verify_embs = mx.concatenate([*draft_embs, emb_last], axis=1)
     return draft_ids, verify_embs, draft_q_idxs, draft_probs, draft_vids
 
 

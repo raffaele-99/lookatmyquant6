@@ -416,6 +416,7 @@ class PackedQwen4LMHeadMLX:
         self.V, self.D = int(self.meta["shape"][0]), int(self.meta["shape"][1])
         self.luts = luts
         self._draft_cfg: tuple[int, int, mx.array] | None = None
+        self._draft_ids_np: np.ndarray | None = None
         self._repacked_q: tuple[mx.array, mx.array, mx.array, int] | None = None
         st = mx.load(str(packed_dir / "head_packed.safetensors"))
         self.buckets: list[dict[str, Any]] = []
@@ -520,13 +521,19 @@ class PackedQwen4LMHeadMLX:
             stage_mats = n_draft_bk - 1
             stage_rows = sum(self._fast_groups[1]["bucket_rows"][:stage_mats])
             total_draft = int(self._fast_groups[0]["bucket"]["m"]) + stage_rows
-            d_ids = mx.array(full_order[:total_draft], dtype=mx.int32)
+            draft_ids_np = full_order[:total_draft].copy()
+            d_ids = mx.array(draft_ids_np, dtype=mx.int32)
             mx.eval(d_ids)
             self._draft_cfg = (stage_mats, stage_rows, d_ids)
+            self._draft_ids_np = draft_ids_np
 
     @property
     def can_draft_vocab(self) -> bool:
         return self._draft_cfg is not None and self._repacked_q is None
+
+    @property
+    def draft_vocab_ids_np(self) -> np.ndarray | None:
+        return self._draft_ids_np if self.can_draft_vocab else None
 
     def draft_logits(self, x: mx.array) -> tuple[mx.array, mx.array]:
         """Fast T=1 draft-only logits over the top frequency buckets (zero inv_perm, zero extra weight RAM)."""

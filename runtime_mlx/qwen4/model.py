@@ -180,6 +180,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         self.packed_dir = Path(packed_dir)
         self._prefix_identity = uuid4().hex
         self._disk_fp_cache: dict[tuple, str] = {}
+        self._draft_embed_cache: tuple[mx.array, dict[int, int]] | None = None
+        self._draft_embed_checked: bool = False
         self._repack_config: tuple[int, int, int] = (
             int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "8")),
             int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "6")),
@@ -300,7 +302,36 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         self.active_router_mode = mode
 
     def close(self) -> None:
+        self._draft_embed_cache = None
+        self._draft_embed_checked = False
         self._close_files()
+
+    def get_draft_embed_cache(self) -> tuple[mx.array, dict[int, int]] | None:
+        """Lazily cache draft-vocab BF16 embeddings on GPU for whole-RAM packs (zero per-step host syncs)."""
+        if self._draft_embed_checked:
+            return self._draft_embed_cache
+        self._draft_embed_checked = True
+        if self.is_split or self.embed._gpu_dense is not None:
+            return None
+        if os.environ.get("LAMQ_QWEN4_DRAFT_GPU_EMBED", "1").strip().lower() in ("0", "false", "no", "off"):
+            return None
+        ids_np = self.lm_head.draft_vocab_ids_np
+        if ids_np is None or ids_np.size == 0:
+            return None
+        table = self.embed.lookup_np(ids_np.reshape(1, -1))[0]
+        mx.eval(table)
+        stream = self.embed._stream
+        if stream is not None and stream._mm is not None and hasattr(stream._mm, "madvise"):
+            import mmap
+
+            if hasattr(mmap, "MADV_DONTNEED"):
+                try:
+                    stream._mm.madvise(mmap.MADV_DONTNEED)
+                except OSError:
+                    pass
+        id_map = {int(tid): idx for idx, tid in enumerate(ids_np.tolist())}
+        self._draft_embed_cache = (table, id_map)
+        return self._draft_embed_cache
 
     def make_cache(self, max_seq: int = 2048) -> Qwen4CacheMLX:
         return Qwen4CacheMLX(self.config, max_seq=max_seq, kv_mode=self.kv_mode)
