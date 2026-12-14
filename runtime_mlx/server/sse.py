@@ -284,8 +284,7 @@ def stream_responses_api(
     """Stream OpenAI `/v1/responses` SSE events."""
     rid, created = "resp_" + uuid.uuid4().hex[:24], int(time.time())
     output_items: list[dict[str, Any]] = []
-    text_buf: list[str] = []
-    reason_buf: list[str] = []
+    all_text: list[str] = []
     open_item: list[dict[str, Any] | None] = [None]
 
     def send_ev(ev_type: str, data: dict[str, Any]) -> None:
@@ -296,14 +295,13 @@ def stream_responses_api(
         if it is None:
             return
         idx = it["index"]
+        full = "".join(it["buf"])
         if it["kind"] == "reasoning":
-            full = "".join(reason_buf)
             item = {"id": it["id"], "type": "reasoning", "status": "completed", "summary": [{"type": "summary_text", "text": full}]}
             send_ev("response.reasoning_summary_text.done", {"item_id": it["id"], "output_index": idx, "summary_index": 0, "text": full})
             send_ev("response.output_item.done", {"output_index": idx, "item": item})
             output_items.append(item)
         else:
-            full = "".join(text_buf)
             part = {"type": "output_text", "text": full, "annotations": []}
             item = {"id": it["id"], "type": "message", "status": "completed", "role": "assistant", "content": [part]}
             send_ev("response.output_text.done", {"item_id": it["id"], "output_index": idx, "content_index": 0, "text": full})
@@ -317,11 +315,11 @@ def stream_responses_api(
         idx = len(output_items)
         if kind == "reasoning":
             item_id = "rs_" + uuid.uuid4().hex[:24]
-            open_item[0] = {"kind": "reasoning", "id": item_id, "index": idx}
+            open_item[0] = {"kind": "reasoning", "id": item_id, "index": idx, "buf": []}
             send_ev("response.output_item.added", {"output_index": idx, "item": {"id": item_id, "type": "reasoning", "status": "in_progress", "summary": []}})
             return open_item[0]
         item_id = "msg_" + uuid.uuid4().hex[:24]
-        open_item[0] = {"kind": "content", "id": item_id, "index": idx}
+        open_item[0] = {"kind": "content", "id": item_id, "index": idx, "buf": []}
         send_ev("response.output_item.added", {"output_index": idx, "item": {"id": item_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}})
         send_ev("response.content_part.added", {"item_id": item_id, "output_index": idx, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}})
         return open_item[0]
@@ -345,11 +343,11 @@ def stream_responses_api(
             emit_tool(payload)
             return
         it = open_item[0] if (open_item[0] is not None and open_item[0]["kind"] == kind) else open_block(kind)
+        it["buf"].append(payload)
         if kind == "reasoning":
-            reason_buf.append(payload)
             send_ev("response.reasoning_summary_text.delta", {"item_id": it["id"], "output_index": it["index"], "summary_index": 0, "delta": payload})
         else:
-            text_buf.append(payload)
+            all_text.append(payload)
             send_ev("response.output_text.delta", {"item_id": it["id"], "output_index": it["index"], "content_index": 0, "delta": payload})
 
     base_resp = {"id": rid, "object": "response", "created_at": created, "status": "in_progress", "model": model_id, "output": []}
@@ -365,7 +363,7 @@ def stream_responses_api(
             **base_resp,
             "status": "incomplete" if finish == "length" else "completed",
             "output": output_items,
-            "output_text": "".join(text_buf),
+            "output_text": "".join(all_text),
             "usage": {
                 "input_tokens": int(usage.get("prompt_tokens", 0)),
                 "output_tokens": int(usage.get("completion_tokens", 0)),

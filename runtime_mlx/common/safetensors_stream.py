@@ -94,12 +94,10 @@ _SAVE_EVAL_BATCH_BYTES = 32 * 1024 * 1024
 _SAVE_WRITE_BUFFER_BYTES = 4 * 1024 * 1024
 
 
-def atomic_save_mlx_streaming(
-    path: Path,
+def _build_safetensors_header(
     specs: Sequence[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]],
-) -> int:
-    """Write a standard `.safetensors` file streaming bounded batches with minimal GPU syncs."""
-    tmp = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp.safetensors")
+) -> tuple[bytes, list[int], int]:
+    """Compute safetensors JSON header bytes, per-tensor byte counts, and total data bytes."""
     hdr: dict[str, Any] = {}
     spec_bytes: list[int] = []
     off = 0
@@ -113,17 +111,110 @@ def atomic_save_mlx_streaming(
         spec_bytes.append(nb)
         off += nb
     hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+    return hb, spec_bytes, off
+
+
+def stage_mlx_streaming(
+    specs: Sequence[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]],
+    *,
+    max_stage_bytes: int,
+    abort_check: Callable[[], bool] | None = None,
+) -> tuple[bytes, list[bytes]] | None:
+    """Materialise bounded streaming tensor specs on the MLX thread into immutable host byte chunks.
+
+    Returns `None` if the total payload exceeds `max_stage_bytes` or if `abort_check()` triggers.
+    """
+    hb, spec_bytes, total_bytes = _build_safetensors_header(specs)
+    if total_bytes > max_stage_bytes:
+        return None
+    chunks: list[bytes] = []
+    pending: list[mx.array] = []
+    pending_bytes = 0
+
+    def _flush_pending() -> bool:
+        nonlocal pending_bytes
+        if not pending:
+            return True
+        if abort_check is not None and abort_check():
+            pending.clear()
+            pending_bytes = 0
+            return False
+        mx.eval(*pending)
+        for arr in pending:
+            chunks.append(np.asarray(arr.view(mx.uint8)).tobytes())
+        pending.clear()
+        pending_bytes = 0
+        return True
+
+    for (name, shape, dtype, producer), nb in zip(specs, spec_bytes):
+        if abort_check is not None and abort_check():
+            return None
+        expected_shape = tuple(int(d) for d in shape)
+        arr = mx.contiguous(producer())
+        if tuple(int(d) for d in arr.shape) != expected_shape or arr.dtype != dtype:
+            raise ValueError(
+                f"Streaming producer mismatch for {name!r}: expected shape={expected_shape}, dtype={dtype}; "
+                f"got shape={tuple(arr.shape)}, dtype={arr.dtype}"
+            )
+        if arr.size == 0:
+            del arr
+            continue
+        pending.append(arr)
+        pending_bytes += nb
+        if pending_bytes >= _SAVE_EVAL_BATCH_BYTES:
+            if not _flush_pending():
+                return None
+    if not _flush_pending():
+        return None
+    return hb, chunks
+
+
+def atomic_write_staged_safetensors(path: Path, header_bytes: bytes, chunks: Sequence[bytes]) -> int:
+    """Atomically write pre-staged safetensors header and byte chunks without touching MLX."""
+    tmp = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp.safetensors")
     try:
+        with open(tmp, "wb", buffering=_SAVE_WRITE_BUFFER_BYTES) as f:
+            f.write(struct.pack("<Q", len(header_bytes)))
+            f.write(header_bytes)
+            for chunk in chunks:
+                if chunk:
+                    f.write(chunk)
+        size = tmp.stat().st_size
+        os.replace(tmp, path)
+        return size
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def atomic_save_mlx_streaming(
+    path: Path,
+    specs: Sequence[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]],
+    *,
+    abort_check: Callable[[], bool] | None = None,
+) -> int:
+    """Write a standard `.safetensors` file streaming bounded batches with minimal GPU syncs.
+
+    Returns `-1` without committing if `abort_check()` returns True before completion.
+    """
+    tmp = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp.safetensors")
+    hb, spec_bytes, _ = _build_safetensors_header(specs)
+    try:
+        aborted = False
         with open(tmp, "wb", buffering=_SAVE_WRITE_BUFFER_BYTES) as f:
             f.write(struct.pack("<Q", len(hb)))
             f.write(hb)
             pending: list[mx.array] = []
             pending_bytes = 0
 
-            def _flush_pending() -> None:
+            def _flush_pending() -> bool:
                 nonlocal pending_bytes
                 if not pending:
-                    return
+                    return True
+                if abort_check is not None and abort_check():
+                    pending.clear()
+                    pending_bytes = 0
+                    return False
                 mx.eval(*pending)
                 for arr in pending:
                     raw = memoryview(np.asarray(arr.view(mx.uint8)))
@@ -131,8 +222,12 @@ def atomic_save_mlx_streaming(
                     del raw
                 pending.clear()
                 pending_bytes = 0
+                return True
 
             for (name, shape, dtype, producer), nb in zip(specs, spec_bytes):
+                if abort_check is not None and abort_check():
+                    aborted = True
+                    break
                 expected_shape = tuple(int(d) for d in shape)
                 arr = mx.contiguous(producer())
                 if tuple(int(d) for d in arr.shape) != expected_shape or arr.dtype != dtype:
@@ -146,8 +241,14 @@ def atomic_save_mlx_streaming(
                 pending.append(arr)
                 pending_bytes += nb
                 if pending_bytes >= _SAVE_EVAL_BATCH_BYTES:
-                    _flush_pending()
-            _flush_pending()
+                    if not _flush_pending():
+                        aborted = True
+                        break
+            if not aborted and not _flush_pending():
+                aborted = True
+        if aborted:
+            tmp.unlink(missing_ok=True)
+            return -1
         size = tmp.stat().st_size
         os.replace(tmp, path)
         return size

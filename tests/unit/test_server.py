@@ -1478,6 +1478,259 @@ def test_sse_keepalive_during_prefill_and_silent_tool_buffering() -> None:
     assert wire.index(": prefilling\n\n") < wire.index("planning") < wire.index(": keepalive\n\n") < wire.index("call_1")
 
 
+def test_responses_sse_reopened_blocks_do_not_repeat_previous_text() -> None:
+    import io
+    from runtime_mlx.server.sse import SSEWriter, stream_responses_api
+
+    class _FakeHandler:
+        def __init__(self) -> None:
+            self.wfile = io.BytesIO()
+            self.close_connection = False
+
+        def send_response(self, _code: int) -> None:
+            pass
+
+        def send_header(self, _k: str, _v: str) -> None:
+            pass
+
+        def end_headers(self) -> None:
+            pass
+
+        def _gone(self) -> bool:
+            return False
+
+    class _InterleavedEngine:
+        def run(self, job, emit, gone):
+            emit("reasoning", "Think 1")
+            emit("content", "Part 1")
+            emit("tool", {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"path":"a"}'}})
+            emit("content", "Part 2")
+            emit("reasoning", "Think 2")
+            return {"prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15}, "stop"
+
+    h = _FakeHandler()
+    writer = SSEWriter(h, keepalive_interval=0.0)
+    stream_responses_api(writer, _InterleavedEngine(), "Qwen4", {}, {"ids": [1, 2]})
+    raw = h.wfile.getvalue().decode("utf-8")
+    completed = None
+    for line in raw.splitlines():
+        if line.startswith("data: "):
+            obj = json.loads(line[6:])
+            if obj.get("type") == "response.completed":
+                completed = obj["response"]
+    assert completed is not None
+    items = completed["output"]
+    assert [it["type"] for it in items] == ["reasoning", "message", "function_call", "message", "reasoning"]
+    assert items[0]["summary"][0]["text"] == "Think 1"
+    assert items[1]["content"][0]["text"] == "Part 1"
+    assert items[3]["content"][0]["text"] == "Part 2"
+    assert items[4]["summary"][0]["text"] == "Think 2"
+    assert completed["output_text"] == "Part 1Part 2"
+
+
+def test_qwen4_parser_textual_tool_close_tag_emits_immediately() -> None:
+    from runtime_mlx.server import Qwen4OutputParser
+
+    class _TextOnlyToolTok:
+        # No special token ID for </tool_call> — emitted as split plain text chunks.
+        pieces = {
+            1: "<tool_call>",
+            2: '{"name":"read","arguments":{"path":"x.py"}}',
+            3: "</tool_",
+            4: "call>",
+            5: "After tool.",
+            6: '<tool_call>{"name":"read","arguments":{"path":"y.py"}}</tool_call>Done.',
+            99: "<|im_end|>",
+        }
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return 1 if tok == "<tool_call>" else (99 if tok == "<|im_end|>" else -1)
+
+        def decode(self, ids, **_kw) -> str:
+            return "".join(self.pieces[i] for i in ids)
+
+    p = Qwen4OutputParser(_TextOnlyToolTok(), {99}, {"read"}, starts_in_think=False)
+    assert p.feed(1) == []
+    assert p.feed(2) == []
+    assert p.buf == ""
+    assert p.feed(3) == []
+    # Closing text arrives while self.buf is empty: must emit tool IMMEDIATELY before EOS.
+    ev4 = p.feed(4)
+    assert len(ev4) == 1 and ev4[0][0] == "tool"
+    assert json.loads(ev4[0][1]["function"]["arguments"]) == {"path": "x.py"}
+    # Following text emits immediately as content, not swallowed by tool_buf.
+    assert p.feed(5) == [("content", "After tool.")]
+    # Second textual tool call + trailing text in one chunk also drains cleanly.
+    ev6 = p.feed(6)
+    assert ev6[0][0] == "tool" and json.loads(ev6[0][1]["function"]["arguments"]) == {"path": "y.py"}
+    assert ev6[1] == ("content", "Done.")
+    assert p.feed(99) == [] and p.done is True
+
+
+def test_verified_boundary_template_prefix_cache_correctness() -> None:
+    class _ChatBpeTok:
+        chat_template = "v1"
+
+        def __init__(self) -> None:
+            self.encode_calls: list[str] = []
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            self.encode_calls.append(text)
+            out: list[int] = []
+            i = 0
+            while i < len(text):
+                if text.startswith("<|im_start|>", i):
+                    out.append(1000)
+                    i += len("<|im_start|>")
+                elif text.startswith("<|im_end|>", i):
+                    out.append(1001)
+                    i += len("<|im_end|>")
+                else:
+                    out.append(ord(text[i]))
+                    i += 1
+            return out
+
+        def apply_chat_template(self, messages, *, tokenize=True, add_generation_prompt=True, reasoning_effort="high", tools=None):
+            parts = [f"<|im_start|>system\ntpl={self.chat_template}|tools={json.dumps(tools or [], sort_keys=True)}<|im_end|>\n"]
+            for m in messages:
+                parts.append(f"<|im_start|>{m['role']}\n{m.get('content', '')}<|im_end|>\n")
+            if add_generation_prompt:
+                parts.append(f"<|im_start|>assistant\neffort={reasoning_effort}\n")
+            rendered = "".join(parts)
+            return self.encode(rendered, add_special_tokens=False) if tokenize else rendered
+
+    tok = _ChatBpeTok()
+    eng = Engine.__new__(Engine)
+    eng.fmt = "qwen4-packed-1"
+    eng.args = SimpleNamespace(context=4096, max_tokens=64, reasoning_effort="high", temp=0.0, top_p=1.0, no_repeat_guard=False)
+    eng.tok = tok
+    eng.m = SimpleNamespace(config=SimpleNamespace(vocab_size=2048))
+
+    def direct_ids(req: dict) -> list[int]:
+        from runtime_mlx.server import _qwen4_effort
+        from runtime_mlx.server.protocols import request_tools
+
+        msgs = normalize_messages(req["messages"])
+        msgs, _ = apply_repetition_guard(msgs)
+        tools, _ = request_tools(req)
+        eff = _qwen4_effort(req.get("reasoning_effort", eng.args.reasoning_effort))
+        kw = dict(tokenize=True, add_generation_prompt=True, reasoning_effort=eff)
+        if tools:
+            kw["tools"] = tools
+        return tok.apply_chat_template(msgs, **kw)
+
+    req1 = {"messages": [{"role": "user", "content": "A" * 200}]}
+    j1 = eng.prepare(req1)
+    assert j1["ids"] == direct_ids(req1)
+
+    # Turn 2 appends assistant + user: prefix must NOT be re-encoded.
+    tok.encode_calls.clear()
+    req2 = {
+        "messages": [
+            {"role": "user", "content": "A" * 200},
+            {"role": "assistant", "content": "reply"},
+            {"role": "user", "content": "next"},
+        ]
+    }
+    j2 = eng.prepare(req2)
+    assert all("A" * 200 not in s for s in tok.encode_calls), tok.encode_calls
+    assert j2["ids"] == direct_ids(req2)
+
+    # Changing reasoning_effort still matches exact direct tokenization and reuses prefix before assistant header.
+    tok.encode_calls.clear()
+    req3 = dict(req2, reasoning_effort="off")
+    j3 = eng.prepare(req3)
+    assert all("A" * 200 not in s for s in tok.encode_calls), tok.encode_calls
+    assert j3["ids"] == direct_ids(req3)
+
+    # Changing tools invalidates system prefix cleanly (zero stale prompt).
+    req4 = dict(req2, tools=[{"type": "function", "function": {"name": "read"}}])
+    j4 = eng.prepare(req4)
+    assert j4["ids"] == direct_ids(req4) and j4["ids"] != j2["ids"]
+
+    # Repetition guard transient nudge changes prompt accurately without corrupting later non-guarded turns.
+    loop_msgs = [{"role": "user", "content": "fix"}]
+    for i in range(6):
+        loop_msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"ls"}'}}]})
+        loop_msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "ok"})
+    j_guard = eng.prepare({"messages": loop_msgs})
+    assert j_guard["ids"] == direct_ids({"messages": loop_msgs})
+
+    # Template mutation invalidates cached prefixes cleanly.
+    tok.chat_template = "v2"
+    j_v2 = eng.prepare(req2)
+    assert j_v2["ids"] == direct_ids(req2) and j_v2["ids"] != j2["ids"]
+
+
+def test_pressure_aware_post_request_cleanup_and_flush_preemption() -> None:
+    import gc
+    from unittest.mock import patch
+    import mlx.core as mx
+
+    eng = Engine.__new__(Engine)
+    eng.fmt = "qwen4-packed-1"
+    eng.args = SimpleNamespace(prefill_chunk=-1, draft_block_size=None)
+    eng.m = SimpleNamespace()
+    eng.drafter = None
+    eng.eos_ids = {2}
+    eng.hf = SimpleNamespace(convert_tokens_to_ids=lambda _s: -1, decode=lambda ids, **_kw: "ok")
+    eng.prompt_cache = None
+    eng.capacity_controller = None
+    eng._working_set_bytes = 16 * (1 << 30)
+    eng._waiting_lock = threading.Lock()
+    eng._waiting_requests = 0
+
+    def fake_stream(reused_val):
+        def _gen(*_a, stats_out=None, **_kw):
+            stats_out.update(prompt_s=0.01, prompt_cached_tokens=reused_val, prefill_chunk=256)
+            yield [2]
+        return _gen
+
+    base_job = {
+        "ids": list(range(10000)),
+        "effort": "off",
+        "tool_names": set(),
+        "max_tokens": 4,
+        "temp": 0.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "seed": None,
+        "use_cache": False,
+        "vision": None,
+        "bypass_capacity": True,
+    }
+    # Hot-cache hit (uncached < 8192) under low memory pressure skips gc.collect().
+    with (
+        patch("runtime_mlx.qwen4.stream_qwen4", side_effect=fake_stream(9900)),
+        patch.object(gc, "collect") as mock_gc,
+        patch.object(mx, "get_cache_memory", return_value=64 << 20),
+        patch.object(mx, "get_active_memory", return_value=4 << 30),
+    ):
+        eng._run(base_job, lambda *_a: None, lambda: False)
+        assert mock_gc.call_count == 0
+
+    # Large uncached prefill (>= 8192) triggers gc.collect() + mx.clear_cache().
+    with (
+        patch("runtime_mlx.qwen4.stream_qwen4", side_effect=fake_stream(0)),
+        patch.object(gc, "collect") as mock_gc,
+        patch.object(mx, "clear_cache") as mock_clear,
+        patch.object(mx, "get_cache_memory", return_value=64 << 20),
+        patch.object(mx, "get_active_memory", return_value=4 << 30),
+    ):
+        eng._run(base_job, lambda *_a: None, lambda: False)
+        assert mock_gc.call_count == 1 and mock_clear.call_count == 1
+
+    # Waiting request preempts deferred background cache flush immediately.
+    flushed = []
+    eng.prompt_cache = SimpleNamespace(flush_pending_disk=lambda **kw: flushed.append(kw))
+    eng._waiting_requests = 1
+    eng._flush_prompt_cache()
+    assert flushed == []
+    eng._waiting_requests = 0
+    eng._flush_prompt_cache()
+    assert len(flushed) == 1 and flushed[0]["wait"] is False
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()

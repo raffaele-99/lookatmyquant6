@@ -193,6 +193,7 @@ def stream_qwen4(
     cache = None
     d_kv = None
     rollback = None
+    retained_checkpoints: list[tuple[list[int], dict[str, Any], dict[str, Any] | None]] = []
     if cache_active:
         assert prompt_cache is not None
         key = json.dumps((
@@ -208,9 +209,14 @@ def stream_qwen4(
         hot_hit = prompt_cache.take_hot(prompt_ids, model_key=key)
         if hot_hit is not None:
             reused, cache, d_kv = hot_hit
+            retained_checkpoints = list(getattr(prompt_cache, "_last_taken_checkpoints", ()))
+            if wide and d_kv is not None:
+                d_kv.start_streaming()
         else:
             cache = model.make_cache(max_seq=max_seq)
             d_kv = drafter.make_cache(max_seq=max_seq) if drafter is not None else None
+            if wide and d_kv is not None:
+                d_kv.start_streaming()
             if prompt_cache.max_entries == 0 and prompt_cache.cache_dir is not None:
                 reused = prompt_cache.match_into_caches(prompt_ids, cache, d_kv, model_key=key, disk_key=dkey)
             else:
@@ -222,6 +228,8 @@ def stream_qwen4(
                         d_kv.restore_from_snapshot(snap["drafter"])
                     del snap
                     reused = len(tokens)
+            if wide and d_kv is not None:
+                d_kv.start_streaming()
         if reused < n - 1:
             model.prefill(
                 prompt_ids[reused:-1], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv, output_head=False,
@@ -232,9 +240,9 @@ def stream_qwen4(
             prompt_cache.release_hot()
         cache = model.make_cache(max_seq=max_seq)
         d_kv = drafter.make_cache(max_seq=max_seq) if drafter is not None else None
+        if wide and d_kv is not None:
+            d_kv.start_streaming()
 
-    if wide:
-        d_kv.start_streaming()
     logits, h_cur = model.prefill(
         prompt_ids[cache.seen_tokens :],
         cache,
@@ -257,6 +265,43 @@ def stream_qwen4(
     cached_tokens = list(prompt_ids) if cache_active else []
     cache_sync_ok = cache_active
     generated = 1
+    ckpt_interval = max(1, int(getattr(prompt_cache, "checkpoint_interval", 512))) if cache_active else 0
+    max_ckpts = max(1, int(getattr(prompt_cache, "max_checkpoints", 4))) if cache_active else 0
+    gen_checkpoints: list[tuple[list[int], dict[str, Any], dict[str, Any] | None]] = []
+    last_ckpt_len = len(rollback[0]) if rollback is not None else len(cached_tokens)
+
+    def _maybe_capture_checkpoint() -> None:
+        nonlocal last_ckpt_len
+        if not cache_active or prompt_cache is None or ckpt_interval <= 0:
+            return
+        cur_len = len(cached_tokens)
+        if cur_len - last_ckpt_len < ckpt_interval or cur_len < max(1, prompt_cache.min_tokens):
+            return
+        if cache.seen_tokens != cur_len or (d_kv is not None and d_kv.seen != cur_len - 1):
+            return
+        t_state = cache.clone_state()
+        d_state = _capture_drafter_state(d_kv)
+        to_async: list[mx.array] = []
+        for field in ("qsa_k_raw", "gdn_conv", "ple_conv"):
+            for arr in t_state[field].values():
+                if arr is not None:
+                    to_async.append(arr)
+        if d_state is not None:
+            if d_state.get("last_hidden") is not None:
+                to_async.append(d_state["last_hidden"])
+            if d_state.get("kind") == "native_mtp":
+                for arr in d_state["state"]["qsa_k_raw"].values():
+                    if arr is not None:
+                        to_async.append(arr)
+        if to_async:
+            mx.async_eval(*to_async)
+        gen_checkpoints.append((list(cached_tokens), t_state, d_state))
+        keep_gen = max(0, max_ckpts - (1 if rollback is not None else 0))
+        if keep_gen == 0:
+            gen_checkpoints.clear()
+        elif len(gen_checkpoints) > keep_gen:
+            del gen_checkpoints[:-keep_gen]
+        last_ckpt_len = cur_len
 
     def _sync_verified_state(
         n_keep: int,
@@ -291,20 +336,21 @@ def stream_qwen4(
             mx.async_eval(*d_kv.pending_arrays())
         return new_h_cur
 
+    t_dec: float | None = None
+    decode_tokens = 0
+    verify_calls = 0
+    lookup_checks = 0
+    lookup_matches = 0
+
     try:
         yield [next_id]
         if next_id in eos or generated >= max_tokens:
-            if stats_out is not None:
-                stats_out.update({"rounds_s": 0.0, "decode_tokens": 0})
             return
 
         t_dec = time.perf_counter()
-        decode_tokens = 0
-        verify_calls = 0
         use_sparse_samp = sampling and 0 < top_k < model.config.vocab_size and (2.0**-126 <= temp <= 2.0**126)
         lookup = PromptLookup(prompt_ids, max_tokens) if automatic and wide else None
         lookup_steps = draft_steps
-        lookup_checks = lookup_matches = 0
         if lookup:
             lookup.push([next_id])
 
@@ -318,6 +364,7 @@ def stream_qwen4(
                 logits = model(step_in, cache=cache, ids_np=step_np)
                 if cache_active:
                     cached_tokens.append(prev_tok)
+                    _maybe_capture_checkpoint()
                 next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
                 generated += 1
                 decode_tokens += 1
@@ -423,6 +470,7 @@ def stream_qwen4(
                 if cache_active:
                     cached_tokens.extend(verify_ids[:n_keep])
                     cache_sync_ok = True
+                    _maybe_capture_checkpoint()
                 if lookup:
                     lookup.push(emit)
 
@@ -433,9 +481,9 @@ def stream_qwen4(
                         time.perf_counter() - step_t0,
                         sync_fn=(lambda: mx.eval(*d_kv.pending_arrays())) if wide else None,
                     )
-
-        rounds_s = time.perf_counter() - t_dec
+    finally:
         if stats_out is not None:
+            rounds_s = (time.perf_counter() - t_dec) if t_dec is not None else 0.0
             stats_out.update({
                 "rounds_s": rounds_s,
                 "lookup_checks": lookup_checks,
@@ -443,7 +491,6 @@ def stream_qwen4(
                 "decode_tokens": decode_tokens,
                 "tokens_per_check": (decode_tokens / verify_calls) if verify_calls > 0 else 1.0,
             })
-    finally:
         if cache_active and cache_sync_ok and prompt_cache is not None:
             if len(cached_tokens) == n and rollback is not None:
                 # Zero assistant tokens entered the cache (e.g. max_tokens=1 or immediate EOS):
@@ -453,9 +500,28 @@ def stream_qwen4(
                 _restore_drafter_state(d_kv, rb_drafter)
                 save_tokens = rb_toks
                 save_rollback = None
+                save_checkpoints = [c for c in retained_checkpoints if len(c[0]) < len(rb_toks)][-max(0, max_ckpts - 1) :]
             else:
                 save_tokens = cached_tokens
                 save_rollback = rollback
+                by_len: dict[int, tuple[list[int], dict[str, Any], dict[str, Any] | None]] = {}
+                for c in retained_checkpoints:
+                    if len(c[0]) < len(save_tokens):
+                        by_len[len(c[0])] = c
+                if rollback is not None and len(rollback[0]) < len(save_tokens):
+                    by_len[len(rollback[0])] = rollback
+                for c in gen_checkpoints:
+                    if len(c[0]) < len(save_tokens):
+                        by_len[len(c[0])] = c
+                # Keep pre-gen rollback pinned plus the most recent checkpoints up to max_checkpoints.
+                ordered = [by_len[k] for k in sorted(by_len)]
+                if len(ordered) > max_ckpts:
+                    pinned = [rollback] if (rollback is not None and len(rollback[0]) in by_len) else []
+                    others = [c for c in ordered if not pinned or len(c[0]) != len(pinned[0][0])]
+                    keep_n = max(0, max_ckpts - len(pinned))
+                    save_checkpoints = sorted(pinned + (others[-keep_n:] if keep_n else []), key=lambda c: len(c[0]))
+                else:
+                    save_checkpoints = ordered
             if (
                 len(save_tokens) >= max(1, prompt_cache.min_tokens)
                 and cache.seen_tokens == len(save_tokens)
@@ -471,6 +537,7 @@ def stream_qwen4(
                     model_key=key,
                     disk_key=dkey,
                     rollback=save_rollback,
+                    checkpoints=save_checkpoints,
                 )
 
 

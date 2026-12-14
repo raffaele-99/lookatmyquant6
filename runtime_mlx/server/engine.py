@@ -13,7 +13,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..cli_args import qwen4_load_kwargs
-from ..common.capacity import DEFAULT_CAPACITY, CapacityController, normalize_capacity
+from ..common.capacity import (
+    DEFAULT_CAPACITY,
+    CapacityController,
+    InferenceCancelled,
+    cancel_scope,
+    normalize_capacity,
+)
 
 from .parsers import OutputParser, Qwen4OutputParser, SPECIAL
 from .protocols import (
@@ -69,7 +75,13 @@ class Engine:
             normalize_capacity(getattr(args, "capacity", DEFAULT_CAPACITY))
         )
         self._prev_wired_limit: int | None = None
+        self._working_set_bytes: int = 0
         self._sched_future = None
+        self._waiting_lock = threading.Lock()
+        self._waiting_requests = 0
+        self._tpl_lock = threading.Lock()
+        self._tok_prefix_cache: list[tuple[tuple[Any, ...], str, list[int]]] = []
+        self._tok_boundary_probe: tuple[tuple[Any, ...], str | None] | None = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lamq6-mlx")
         try:
             self._executor.submit(self._load, args).result()
@@ -83,11 +95,22 @@ class Engine:
         """Update live inference duty-cycle capacity (20-100 in 10% steps)."""
         return self.capacity_controller.set_capacity(value)
 
+    def _has_waiting_request(self) -> bool:
+        lock = getattr(self, "_waiting_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            return getattr(self, "_waiting_requests", 0) > 0
+
     def _flush_prompt_cache(self) -> None:
         pc = getattr(self, "prompt_cache", None)
         if pc is None or not hasattr(pc, "flush_pending_disk"):
             return
+        if self._has_waiting_request():
+            return
         try:
+            pc.flush_pending_disk(wait=False, abort_check=self._has_waiting_request)
+        except TypeError:
             pc.flush_pending_disk()
         except Exception as exc:
             server_log(f"prompt cache background save skipped: {exc}")
@@ -126,14 +149,29 @@ class Engine:
                         pc.flush_pending_disk()
                     except Exception:
                         pass
+                if hasattr(pc, "close"):
+                    try:
+                        pc.close()
+                    except Exception:
+                        pass
                 if hasattr(pc, "release_hot"):
                     pc.release_hot()
 
             try:
                 ex.submit(_release_cache).result(timeout=15.0)
             except Exception:
+                if hasattr(pc, "close"):
+                    try:
+                        pc.close()
+                    except Exception:
+                        pass
                 if hasattr(pc, "release_hot"):
                     pc.release_hot()
+        elif pc is not None and hasattr(pc, "close"):
+            try:
+                pc.close()
+            except Exception:
+                pass
         m = getattr(self, "m", None)
         if m is not None and hasattr(m, "close"):
             try:
@@ -222,6 +260,7 @@ class Engine:
             pass
         try:
             ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
+            self._working_set_bytes = ws
             if ws > 0 and hasattr(mx, "set_wired_limit"):
                 self._prev_wired_limit = mx.set_wired_limit(ws)
         except Exception:
@@ -328,6 +367,112 @@ class Engine:
             return False
         return os.environ.get("LAMQ_REPEAT_GUARD", "1").strip() not in ("0", "false", "no", "off")
 
+    def _verified_boundary_delim(self, kw_sample: dict[str, Any]) -> tuple[tuple[Any, ...], str | None]:
+        """Probe once per tokenizer/template whether incremental encoding at special-token boundaries is bit-exact."""
+        tok = self.tok
+        tpl_id = (
+            id(tok),
+            getattr(tok, "chat_template", None),
+            getattr(tok, "name_or_path", None),
+        )
+        probe = getattr(self, "_tok_boundary_probe", None)
+        if probe is not None and probe[0] == tpl_id:
+            return probe
+        delim: str | None = None
+        encode_fn = getattr(tok, "encode", None)
+        if callable(encode_fn):
+            try:
+                probe_msgs = [{"role": "user", "content": "hi"}]
+                probe_kw = {k: v for k, v in kw_sample.items() if k in ("reasoning_effort",)}
+                rendered = tok.apply_chat_template(probe_msgs, tokenize=False, add_generation_prompt=True, **probe_kw)
+                if isinstance(rendered, str):
+                    direct = tok.apply_chat_template(probe_msgs, tokenize=True, add_generation_prompt=True, **probe_kw)
+                    if isinstance(direct, dict) or hasattr(direct, "input_ids"):
+                        direct = direct["input_ids"]
+                    direct_ids = [int(x) for x in direct]
+                    enc_ids = [int(x) for x in encode_fn(rendered, add_special_tokens=False)]
+                    if enc_ids == direct_ids:
+                        for cand in ("<|im_start|>", "<|message_user|>", "<|message_model|>"):
+                            if cand not in rendered:
+                                continue
+                            c_ids = [int(x) for x in encode_fn(cand, add_special_tokens=False)]
+                            if len(c_ids) != 1:
+                                continue
+                            if (
+                                [int(x) for x in encode_fn("a" + cand + "b", add_special_tokens=False)]
+                                == [int(x) for x in encode_fn("a", add_special_tokens=False)]
+                                + c_ids
+                                + [int(x) for x in encode_fn("b", add_special_tokens=False)]
+                                and [int(x) for x in encode_fn("a\n" + cand + "user\n", add_special_tokens=False)]
+                                == [int(x) for x in encode_fn("a\n", add_special_tokens=False)]
+                                + [int(x) for x in encode_fn(cand + "user\n", add_special_tokens=False)]
+                            ):
+                                delim = cand
+                                break
+            except Exception:
+                delim = None
+        result = (tpl_id, delim)
+        self._tok_boundary_probe = result
+        return result
+
+    def _tokenize_rendered_incremental(self, rendered: str, tpl_sig: tuple[Any, ...], delim: str) -> list[int]:
+        """Reuse cached token IDs for verified special-token prefixes of `rendered`."""
+        lock = getattr(self, "_tpl_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._tpl_lock = lock
+        cache = getattr(self, "_tok_prefix_cache", None)
+        if cache is None:
+            cache = []
+            self._tok_prefix_cache = cache
+
+        def _enc(text: str) -> list[int]:
+            return [int(x) for x in self.tok.encode(text, add_special_tokens=False)]
+
+        best_str = ""
+        best_ids: list[int] | None = None
+        with lock:
+            for sig, p_str, p_ids in cache:
+                if sig != tpl_sig:
+                    continue
+                plen = len(p_str)
+                if plen > len(best_str) and rendered.startswith(p_str):
+                    if plen == len(rendered) or rendered.startswith(delim, plen):
+                        best_str = p_str
+                        best_ids = p_ids
+
+        if best_ids is not None:
+            tail = rendered[len(best_str) :]
+            if not tail:
+                return list(best_ids)
+            last_d = tail.rfind(delim)
+            new_entries: list[tuple[tuple[Any, ...], str, list[int]]] = []
+            if last_d > 0:
+                mid_ids = best_ids + _enc(tail[:last_d])
+                ids = mid_ids + _enc(tail[last_d:])
+                new_entries.append((tpl_sig, rendered[: len(best_str) + last_d], mid_ids))
+            else:
+                ids = best_ids + _enc(tail)
+            new_entries.append((tpl_sig, rendered, ids))
+        else:
+            last_d = rendered.rfind(delim)
+            new_entries = []
+            if last_d > 0:
+                p_ids = _enc(rendered[:last_d])
+                ids = p_ids + _enc(rendered[last_d:])
+                new_entries.append((tpl_sig, rendered[:last_d], p_ids))
+            else:
+                ids = _enc(rendered)
+            new_entries.append((tpl_sig, rendered, ids))
+
+        with lock:
+            for entry in new_entries:
+                cache[:] = [e for e in cache if not (e[0] == entry[0] and e[1] == entry[1])]
+                cache.append(entry)
+            if len(cache) > 8:
+                del cache[:-8]
+        return list(ids)
+
     def _apply_template(self, req: dict, *, tokenize: bool, guard: bool = False, images=None):
         if images is None and getattr(self, "fmt", None) == "qwen4-packed-1":
             images = []
@@ -355,6 +500,12 @@ class Engine:
         if tools:
             kw["tools"] = tools
         try:
+            if tokenize:
+                tpl_id, delim = self._verified_boundary_delim(kw)
+                if delim is not None:
+                    rendered = self.tok.apply_chat_template(messages, **{**kw, "tokenize": False})
+                    if isinstance(rendered, str):
+                        return self._tokenize_rendered_incremental(rendered, (*tpl_id, delim), delim), effort, tool_names
             return self.tok.apply_chat_template(messages, **kw), effort, tool_names
         except Exception as e:
             raise RequestError(400, "chat template could not render messages and tools") from e
@@ -422,7 +573,26 @@ class Engine:
         """Generate for a prepared request, sending parsed events to `emit`. Returns `(usage, finish_reason)`."""
         if getattr(self, "scheduler", None) is not None:
             return self._run_batched(job, emit, gone)
-        return self._executor.submit(self._run, job, emit, gone).result()
+        lock = getattr(self, "_waiting_lock", None)
+        if lock is not None:
+            with lock:
+                self._waiting_requests = getattr(self, "_waiting_requests", 0) + 1
+        decremented = False
+
+        def _entry() -> tuple[dict, str]:
+            nonlocal decremented
+            if lock is not None:
+                with lock:
+                    self._waiting_requests = max(0, getattr(self, "_waiting_requests", 1) - 1)
+                decremented = True
+            return self._run(job, emit, gone)
+
+        try:
+            return self._executor.submit(_entry).result()
+        finally:
+            if lock is not None and not decremented:
+                with lock:
+                    self._waiting_requests = max(0, getattr(self, "_waiting_requests", 1) - 1)
 
     def _run_batched(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
         import queue as _queue
@@ -501,7 +671,7 @@ class Engine:
         mx.reset_peak_memory()
         t0 = time.perf_counter()
         cap_ctrl = None if job.get("bypass_capacity") else getattr(self, "capacity_controller", None)
-        cap_ctx = cap_ctrl.scope(cancel_check=gone) if cap_ctrl is not None else nullcontext()
+        cap_ctx = cap_ctrl.scope(cancel_check=gone) if cap_ctrl is not None else cancel_scope(gone)
         with cap_ctx:
             if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
                 from ..qwen4 import stream_qwen4
@@ -563,6 +733,8 @@ class Engine:
                 for ev in parser.close():
                     emit(*ev)
                 finish = parser.finish if parser.done else "length"
+            except InferenceCancelled:
+                raise ClientGone()
             finally:
                 gen.close()
                 elapsed = time.perf_counter() - t0
@@ -578,10 +750,21 @@ class Engine:
                     f"({gen_tps:.1f} tok/s) | effort {job['effort']} temp {job['temp']} | "
                     f"{finish or 'aborted'} | peak {mx.get_peak_memory() / 1e9:.2f} GB"
                 )
-                if len(ids) >= 8192:
+                uncached_prefill = max(0, len(ids) - reused)
+                cache_bytes = int(mx.get_cache_memory())
+                active_bytes = int(mx.get_active_memory())
+                ws_bytes = int(getattr(self, "_working_set_bytes", 0) or 0)
+                high_pressure = (
+                    ws_bytes > 0
+                    and cache_bytes >= (128 << 20)
+                    and (active_bytes + cache_bytes) >= int(ws_bytes * 0.85)
+                )
+                if uncached_prefill >= 8192 or high_pressure:
                     import gc
 
                     gc.collect()
+                    mx.clear_cache()
+                elif cache_bytes >= (512 << 20):
                     mx.clear_cache()
         usage = {
             "prompt_tokens": len(ids),

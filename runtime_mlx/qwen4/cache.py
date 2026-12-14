@@ -280,21 +280,21 @@ class Qwen4CacheMLX:
         return {
             "seen": self.seen_tokens,
             "rope_delta": self.rope_delta,
-            "qsa_k_raw": {li: mx.array(r) for li, r in self.qsa_k_raw.items()},
-            "gdn_conv": dict(self.gdn_conv),
+            "qsa_k_raw": {li: None if r is None else mx.array(r) for li, r in self.qsa_k_raw.items()},
+            "gdn_conv": {li: None if a is None else mx.array(a) for li, a in self.gdn_conv.items()},
             "gdn_rec": dict(self.gdn_rec),
             "ple_ctx": {k: None if v is None else v.copy() for k, v in self.ple_ctx.items()},
-            "ple_conv": dict(self.ple_conv),
+            "ple_conv": {li: None if a is None else mx.array(a) for li, a in self.ple_conv.items()},
         }
 
     def restore_state(self, snap: dict[str, Any]) -> None:
         self.seen_tokens = snap["seen"]
         self.rope_delta = snap.get("rope_delta", 0)
-        self.qsa_k_raw = {li: mx.array(r) for li, r in snap["qsa_k_raw"].items()}
-        self.gdn_conv = dict(snap["gdn_conv"])
+        self.qsa_k_raw = {li: None if r is None else mx.array(r) for li, r in snap["qsa_k_raw"].items()}
+        self.gdn_conv = {li: None if a is None else mx.array(a) for li, a in snap["gdn_conv"].items()}
         self.gdn_rec = dict(snap["gdn_rec"])
         self.ple_ctx = {k: None if v is None else v.copy() for k, v in snap["ple_ctx"].items()}
-        self.ple_conv = dict(snap["ple_conv"])
+        self.ple_conv = {li: None if a is None else mx.array(a) for li, a in snap["ple_conv"].items()}
         self.clear_verify_history()
 
     def snapshot_cpu(self, n_tokens: int | None = None) -> dict[str, Any]:

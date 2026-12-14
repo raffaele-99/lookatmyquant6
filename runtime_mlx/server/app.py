@@ -108,6 +108,8 @@ def clear_engine_prompt_cache(engine: Any) -> dict[str, int]:
     def _do_clear() -> dict[str, int]:
         cleared_bytes = 0
         removed_files = 0
+        if hasattr(pc, "wait_disk_io"):
+            pc.wait_disk_io()
         entries = getattr(pc, "_entries", None)
         if isinstance(entries, list):
             entries.clear()

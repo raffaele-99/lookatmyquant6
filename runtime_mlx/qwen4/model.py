@@ -7,12 +7,13 @@ on top of the cohesive submodules in `runtime_mlx/qwen4/{cache,layers,kernels,dr
 from __future__ import annotations
 
 import json
+import os
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
 import mlx.core as mx
@@ -34,7 +35,7 @@ from ..common.speculative import (
     sampling_probs as _sampling_probs,
     verify_sampled as _verify_sampled,
 )
-from ..common.capacity import current_capacity_controller
+from ..common.capacity import InferenceCancelled, current_cancel_check, current_capacity_controller
 from ..common.dense_stage import build_fast_luts
 from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from ..vision_common import IMAGE_TOKEN_ID
@@ -148,6 +149,12 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
         self.packed_dir = Path(packed_dir)
         self._prefix_identity = uuid4().hex
+        self._disk_fp_cache: dict[tuple, str] = {}
+        self._repack_config: tuple[int, int, int] = (
+            int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "8")),
+            int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "8")),
+            int(os.environ.get("LAMQ_QWEN4_REPACK_HEAD", "0")),
+        )
         self.manifest = json.loads((self.packed_dir / "manifest.json").read_text())
         cfg = json.loads((self.packed_dir / "config.json").read_text())
         self.config = Qwen4Config.from_dict(cfg)
@@ -399,6 +406,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         image_token_id: int = IMAGE_TOKEN_ID,
         position_ids_3d: np.ndarray | None = None,
         rope_delta: int = 0,
+        cancel_check: Callable[[], bool] | None = None,
     ):
         """Append a prompt or suffix, returning its last-token logits and hidden state."""
         ids = np.asarray(prompt_ids, dtype=np.int64)
@@ -440,8 +448,13 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             if ple_layers:
                 pool = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-prefill"))
             batches = _prefill_batches(ids, ranges, ple_layers, cache, pool)
+            active_cancel = cancel_check if cancel_check is not None else current_cancel_check()
+            if active_cancel is not None and active_cancel():
+                raise InferenceCancelled()
             batch = next(batches)
             while batch is not None:
+                if active_cancel is not None and active_cancel():
+                    raise InferenceCancelled()
                 chunk_t0 = time.perf_counter()
                 i, stop, pending_ple = batch
                 part = ids[:, i:stop]
@@ -468,6 +481,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     rope_delta=rope_delta,
                     return_wide_hidden=wide,
                 )
+                if active_cancel is not None and active_cancel():
+                    raise InferenceCancelled()
                 # The CPU context is ready. Read ahead while Metal finishes this chunk.
                 batch = next(batches, None)
                 if need_hidden:
@@ -480,9 +495,11 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                         d_kv.last_hidden = h_cur
                 pending = d_kv.pending_arrays() if d_kv is not None else ()
                 cache.materialize(logits, h_cur, *pending)
+                if active_cancel is not None and active_cancel():
+                    raise InferenceCancelled()
                 cap_ctrl = current_capacity_controller()
                 if cap_ctrl is not None:
-                    cap_ctrl.pace(time.perf_counter() - chunk_t0)
+                    cap_ctrl.pace(time.perf_counter() - chunk_t0, cancel_check=active_cancel)
         return logits, h_cur
 
 

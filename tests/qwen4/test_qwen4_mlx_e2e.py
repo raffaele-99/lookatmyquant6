@@ -979,3 +979,183 @@ def test_qwen4_deferred_disk_save_and_abort_parity(
         assert st_s2["prompt_cached_tokens"] == len(short_p1) + len(gen_s1) - 1
     finally:
         model.close()
+
+
+@pytest.mark.parametrize("kv_mode", ["bf16", "q8_0"])
+@pytest.mark.parametrize("use_mtp", [False, True])
+def test_qwen4_multi_checkpoint_late_divergence_rollback_parity(
+    synthetic_qwen4_dirs: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kv_mode: str,
+    use_mtp: bool,
+) -> None:
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    model = Qwen4MLXModel(target_dir, kv_mode=kv_mode)
+    try:
+        drafter = load_qwen4_drafter_mlx(mtp_dir, model) if use_mtp else None
+        cache_dir = tmp_path / f"ckpt_{kv_mode}_{use_mtp}"
+        pc = Qwen4PromptCache(
+            max_entries=0,
+            min_tokens=8,
+            cache_dir=cache_dir,
+            checkpoint_interval=6,
+            max_checkpoints=4,
+        )
+
+        def run_tokens(prompt, *, prompt_cache, max_tokens=10, stats_out=None):
+            return [
+                tok
+                for blk in stream_qwen4(
+                    model,
+                    prompt,
+                    max_tokens=max_tokens,
+                    temp=0.0,
+                    eos_ids={-1},
+                    drafter=drafter,
+                    draft_steps=3 if use_mtp else 0,
+                    prompt_cache=prompt_cache,
+                    stats_out=stats_out,
+                )
+                for tok in blk
+            ]
+
+        prompt1 = list(range(5, 25))  # 20 tokens
+        gen1 = run_tokens(prompt1, prompt_cache=pc, max_tokens=22)
+        assert len(gen1) == 22
+        assert pc._hot is not None
+        assert len(pc._hot["checkpoints"]) >= 2
+        if use_mtp:
+            # Native MTP starts streaming before bulk prefill, never allocating raw_history.
+            assert pc._hot["d_kv"].raw_history is None
+
+        disk_restores = [0]
+        orig_match_into = pc.match_into_caches
+
+        def counted_match_into(*args, **kwargs):
+            disk_restores[0] += 1
+            return orig_match_into(*args, **kwargs)
+
+        monkeypatch.setattr(pc, "match_into_caches", counted_match_into)
+
+        # Simulate a 2-token BPE split near the end of the assistant turn (divergence at -3).
+        div_idx = len(prompt1) + len(gen1) - 3
+        alt1 = (gen1[-3] + 11) % 240 + 1
+        alt2 = (gen1[-2] + 17) % 240 + 1
+        prompt_late_div = prompt1 + gen1[:-3] + [alt1, alt2, 91, 92]
+
+        ref_late = run_tokens(prompt_late_div, prompt_cache=None, max_tokens=8)
+        st_late: dict = {}
+        got_late = run_tokens(prompt_late_div, prompt_cache=pc, max_tokens=8, stats_out=st_late)
+        assert got_late == ref_late
+        assert disk_restores[0] == 0
+        # Must restore a mid-generation checkpoint strictly past pre-gen rollback and <= divergence point.
+        assert len(prompt1) <= st_late["prompt_cached_tokens"] <= div_idx
+
+        # Earlier divergence (first generated token) still falls back to exact earlier checkpoint / pre-gen.
+        early_alt = (got_late[0] + 5) % 240 + 1
+        prompt_early_div = prompt_late_div + [early_alt, 93]
+        ref_early = run_tokens(prompt_early_div, prompt_cache=None, max_tokens=6)
+        st_early: dict = {}
+        got_early = run_tokens(prompt_early_div, prompt_cache=pc, max_tokens=6, stats_out=st_early)
+        assert got_early == ref_early
+        assert st_early["prompt_cached_tokens"] == len(prompt_late_div) - 1
+        assert disk_restores[0] == 0
+    finally:
+        model.close()
+
+
+def test_qwen4_async_disk_io_stats_finally_fingerprint_and_prefill_cancel(
+    synthetic_qwen4_dirs: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from runtime_mlx.common.capacity import CapacityController, InferenceCancelled
+    from runtime_mlx.qwen4.prompt_cache import _qwen4_disk_fingerprint
+
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    model = Qwen4MLXModel(target_dir, kv_mode="q8_0")
+    try:
+        drafter = load_qwen4_drafter_mlx(mtp_dir, model)
+        # 1. Early close still publishes decode statistics via `finally`.
+        st_early: dict = {}
+        gen = stream_qwen4(
+            model, list(range(5, 25)), max_tokens=16, temp=0.0, eos_ids={-1},
+            drafter=drafter, draft_steps=3, stats_out=st_early,
+        )
+        first = next(gen)
+        second = next(gen)
+        gen.close()
+        assert len(first) == 1 and len(second) >= 1
+        assert "tokens_per_check" in st_early and st_early["decode_tokens"] >= 1
+        assert st_early["rounds_s"] >= 0.0
+
+        # 2. Fingerprint caching avoids re-reading manifest/config and reacts to repack/PLE identity.
+        fp1 = _qwen4_disk_fingerprint(model, drafter)
+        orig_read_bytes = Path.read_bytes
+        reads = [0]
+
+        def counted_read_bytes(self_p: Path):
+            reads[0] += 1
+            return orig_read_bytes(self_p)
+
+        monkeypatch.setattr(Path, "read_bytes", counted_read_bytes)
+        fp2 = _qwen4_disk_fingerprint(model, drafter)
+        assert fp1 == fp2 and reads[0] == 0
+        monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+
+        orig_repack = model._repack_config
+        model._repack_config = (6, 8, 0)
+        fp_repack = _qwen4_disk_fingerprint(model, drafter)
+        assert fp_repack != fp1
+        model._repack_config = orig_repack
+
+        if model.ple_reader is not None:
+            orig_ple_id = model.ple_reader.cache_identity
+            model.ple_reader.cache_identity = ("alt", [(1, 2, 3)])
+            assert _qwen4_disk_fingerprint(model, drafter) != fp1
+            model.ple_reader.cache_identity = orig_ple_id
+
+        # 3. Async background disk persistence + abort_check + no RAM duplication when live hot slot exists.
+        cache_dir = tmp_path / "async_pc"
+        pc = Qwen4PromptCache(max_entries=1, min_tokens=8, cache_dir=cache_dir, defer_disk_save=True)
+        try:
+            p1 = list(range(10, 30))
+            out1 = [t for blk in stream_qwen4(model, p1, max_tokens=8, eos_ids={-1}, drafter=drafter, prompt_cache=pc) for t in blk]
+            # Abort check true -> defers cleanly without writing yet.
+            assert pc.flush_pending_disk(wait=False, abort_check=lambda: True) is False
+            assert list(cache_dir.glob("*.safetensors")) == []
+            # Background write offloads to CPU I/O thread without duplicating live hot into `_entries`.
+            assert pc.flush_pending_disk(wait=False) is True
+            assert len(pc) == 0
+            assert pc.wait_disk_io(timeout=5.0) is True
+            assert len(list(cache_dir.glob("*.safetensors"))) == 1
+
+            # Reload from fresh instance matches exact parity.
+            pc_reload = Qwen4PromptCache(max_entries=0, min_tokens=8, cache_dir=cache_dir)
+            p2 = p1 + out1 + [88, 89]
+            ref2 = [t for blk in stream_qwen4(model, p2, max_tokens=6, eos_ids={-1}, drafter=drafter) for t in blk]
+            st2: dict = {}
+            got2 = [t for blk in stream_qwen4(model, p2, max_tokens=6, eos_ids={-1}, drafter=drafter, prompt_cache=pc_reload, stats_out=st2) for t in blk]
+            assert got2 == ref2
+            assert st2["prompt_cached_tokens"] == len(p1) + len(out1) - 1
+        finally:
+            pc.close()
+
+        # 4. Cancellation between prefill chunks works independently of 100% capacity pacing.
+        calls = [0]
+        orig_call = Qwen4MLXModel.__call__
+
+        def counted_call(self_m, *args, **kwargs):
+            calls[0] += 1
+            return orig_call(self_m, *args, **kwargs)
+
+        monkeypatch.setattr(Qwen4MLXModel, "__call__", counted_call)
+        ctrl = CapacityController(100)
+        cache = model.make_cache(max_seq=64)
+        with ctrl.scope(cancel_check=lambda: calls[0] >= 2):
+            with pytest.raises(InferenceCancelled):
+                model.prefill(list(range(1, 25)), cache, chunk=4)
+        assert calls[0] == 2
+    finally:
+        model.close()

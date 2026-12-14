@@ -83,9 +83,29 @@ def snap_capacity(value: Any, default: int = DEFAULT_CAPACITY) -> int:
     return max(MIN_CAPACITY, min(MAX_CAPACITY, snapped))
 
 
+class InferenceCancelled(Exception):
+    """Raised when an active request's cancellation callback fires mid-prefill."""
+
+
 def current_capacity_controller() -> CapacityController | None:
     """Return the active `CapacityController` bound to the current worker thread, if any."""
     return getattr(_TLS, "controller", None)
+
+
+def current_cancel_check() -> Callable[[], bool] | None:
+    """Return the active request cancellation predicate bound to the current worker thread."""
+    return getattr(_TLS, "cancel_check", None)
+
+
+@contextmanager
+def cancel_scope(cancel_check: Callable[[], bool] | None) -> Iterator[None]:
+    """Bind a request cancellation predicate without altering capacity pacing."""
+    prev_cancel = getattr(_TLS, "cancel_check", None)
+    _TLS.cancel_check = cancel_check
+    try:
+        yield
+    finally:
+        _TLS.cancel_check = prev_cancel
 
 
 class CapacityController:
@@ -187,10 +207,13 @@ __all__ = [
     "CAPACITY_STEP",
     "CapacityController",
     "DEFAULT_CAPACITY",
+    "InferenceCancelled",
     "MAX_CAPACITY",
     "MAX_SINGLE_PAUSE_S",
     "MIN_CAPACITY",
     "VALID_CAPACITIES",
+    "cancel_scope",
+    "current_cancel_check",
     "current_capacity_controller",
     "normalize_capacity",
     "set_thread_qos",

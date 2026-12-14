@@ -246,6 +246,8 @@ class Qwen4OutputParser:
         self.pending: list[int] = []
         self.buf = ""
         self.tool_buf = StringIO()
+        self._tool_tail = ""
+        self._tool_has_close = False
         self.done = False
         self.finish = "stop"
         self.think_start_id = self._special_id("<think>")
@@ -266,9 +268,18 @@ class Qwen4OutputParser:
     def _dec(self, toks: list[int]) -> str:
         return _decode_tokens(self.tok, toks)
 
+    def _write_tool_text(self, text: str) -> None:
+        if not text:
+            return
+        self.tool_buf.write(text)
+        window = self._tool_tail + text
+        if "</tool_call>" in window:
+            self._tool_has_close = True
+        self._tool_tail = window[-11:]
+
     def _append_decoded(self, text: str) -> None:
         if self.state == "tool":
-            self.tool_buf.write(text)
+            self._write_tool_text(text)
         else:
             self.buf += text
 
@@ -367,19 +378,23 @@ class Qwen4OutputParser:
     def _finish_tool(self, body: str, out: list) -> None:
         self._parse_tool_body(body, out)
         self.tool_buf = StringIO()
+        self._tool_tail = ""
+        self._tool_has_close = False
         self.state = "text"
 
     def _drain_tool(self, out: list, *, final: bool) -> bool:
         if self.buf:
-            self.tool_buf.write(self.buf)
+            self._write_tool_text(self.buf)
             self.buf = ""
+        if not self._tool_has_close and not final:
+            return False
         body, end, self.buf = self.tool_buf.getvalue().partition("</tool_call>")
         if end or final:
             self._finish_tool(body, out)
         return bool(end)
 
     def _drain(self, out: list, *, final: bool = False) -> None:
-        while self.buf or (self.state == "tool" and final):
+        while self.buf or (self.state == "tool" and (final or self._tool_has_close)):
             if self.state == "thinking":
                 if not self._drain_thinking(out, final=final):
                     return

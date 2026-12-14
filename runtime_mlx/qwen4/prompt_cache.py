@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Sequence
 from uuid import uuid4
@@ -17,6 +19,7 @@ from ..common.safetensors_stream import (
     atomic_save_mlx as _atomic_save_mlx,
     atomic_save_mlx_streaming as _atomic_save_mlx_streaming,
     atomic_write_json as _atomic_write_json,
+    atomic_write_staged_safetensors as _atomic_write_staged_safetensors,
     best_disk_prefix,
     evict_disk_lru,
     mx_dtype_from_str as _mx_dtype_from_str,
@@ -24,6 +27,7 @@ from ..common.safetensors_stream import (
     prune_superseded_chains,
     read_safetensors_tensor as _read_safetensors_tensor,
     resolve_delta_chain,
+    stage_mlx_streaming as _stage_mlx_streaming,
     sweep_disk_cache_index,
 )
 
@@ -31,22 +35,44 @@ MAX_QWEN4_DELTA_CHAIN = 8
 QWEN4_KV_NAMES = ("k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias")
 QWEN4_FIXED_NAMES = ("qsa_k_raw", "gdn_conv", "gdn_rec", "ple_conv")
 _RESTORE_EVAL_BATCH_BYTES = 64 * 1024 * 1024
+DEFAULT_CHECKPOINT_INTERVAL = 512
+DEFAULT_MAX_CHECKPOINTS = 4
+DEFAULT_ASYNC_STAGE_BYTES = 192 * 1024 * 1024
+
+
+def _common_prefix_len(a: list[int], b: list[int]) -> int:
+    """Return the exact longest common token prefix length using O(log N) slice comparisons."""
+    hi = min(len(a), len(b))
+    if hi == 0 or a[0] != b[0]:
+        return 0
+    if a[:hi] == b[:hi]:
+        return hi
+    lo = 0
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo + 1 if a[lo] == b[lo] else lo
 
 
 def _capture_drafter_state(d_kv: Any | None) -> dict[str, Any] | None:
     """Capture tiny recurrent/anchor metadata for zero-copy live drafter rewind."""
     if d_kv is None:
         return None
+    lh = getattr(d_kv, "last_hidden", None)
+    lh_copy = None if lh is None else mx.array(lh)
     if hasattr(d_kv, "clone_state"):
         return {
             "kind": "native_mtp",
             "state": d_kv.clone_state(),
-            "last_hidden": getattr(d_kv, "last_hidden", None),
+            "last_hidden": lh_copy,
         }
     return {
         "kind": "eagle3",
         "seen": int(d_kv.seen),
-        "last_hidden": getattr(d_kv, "last_hidden", None),
+        "last_hidden": lh_copy,
     }
 
 
@@ -67,35 +93,86 @@ def _restore_drafter_state(d_kv: Any | None, saved: dict[str, Any] | None) -> No
 
 def _qwen4_disk_fingerprint(model: Any, drafter: Any = None) -> str:
     """Stable disk cache key across server restarts for a Qwen4 model + KV mode + optional drafter."""
-    h = hashlib.sha256()
     p = Path(model.packed_dir).resolve()
-    h.update(str(p).encode())
-    for fname in ("manifest.json", "config.json"):
-        fp = p / fname
-        if fp.exists():
-            h.update(fp.read_bytes())
     manifest = getattr(model, "manifest", None)
+    ov_parts: tuple[tuple[str, int, int], ...] = ()
     if isinstance(manifest, dict) and manifest.get("weight_overlay") is not None:
         from .swift_overlay import overlay_fingerprint_parts
 
-        for name, size, mtime_ns in overlay_fingerprint_parts(p, manifest):
-            h.update(f"|ov={name}:{size}:{mtime_ns}".encode())
+        ov_parts = tuple(overlay_fingerprint_parts(p, manifest))
+
     ple_dir = getattr(model, "ple_dir", None)
     ple_tag = str(Path(ple_dir).resolve()) if ple_dir is not None else ""
+    ple_reader = getattr(model, "ple_reader", None)
+    ple_identity = getattr(ple_reader, "cache_identity", None)
+    ple_id_str = json.dumps(ple_identity, separators=(",", ":")) if ple_identity is not None else ""
+    repack_cfg = getattr(model, "_repack_config", None)
+    drafter_key = (
+        (
+            type(drafter).__name__,
+            getattr(drafter, "_prefix_identity", None),
+            str(Path(dp).resolve()) if (dp := getattr(drafter, "packed_dir", None)) is not None else None,
+        )
+        if drafter is not None
+        else None
+    )
+    cache_key = (
+        str(p),
+        model.active_router_mode,
+        model.kv_mode,
+        ple_tag,
+        ple_id_str,
+        repack_cfg,
+        ov_parts,
+        drafter_key,
+    )
+    fp_cache = getattr(model, "_disk_fp_cache", None)
+    if isinstance(fp_cache, dict) and cache_key in fp_cache:
+        return fp_cache[cache_key]
+
+    h = hashlib.sha256()
+    h.update(str(p).encode())
+    static_files = getattr(model, "_disk_fp_files", None)
+    if not isinstance(static_files, dict) or static_files.get("dir") != str(p):
+        blob = bytearray()
+        for fname in ("manifest.json", "config.json"):
+            fp = p / fname
+            if fp.exists():
+                blob.extend(fp.read_bytes())
+        static_files = {"dir": str(p), "blob": bytes(blob)}
+        try:
+            model._disk_fp_files = static_files
+        except Exception:
+            pass
+    h.update(static_files["blob"])
+    for name, size, mtime_ns in ov_parts:
+        h.update(f"|ov={name}:{size}:{mtime_ns}".encode())
     h.update(f"|router={model.active_router_mode}|kv={model.kv_mode}|ple={ple_tag}".encode())
+    if ple_id_str:
+        h.update(f"|ple_id={ple_id_str}".encode())
+    if repack_cfg is not None:
+        h.update(f"|repack={repack_cfg[0]},{repack_cfg[1]},{repack_cfg[2]}".encode())
     if drafter is not None:
         h.update(f"|drafter={type(drafter).__name__}".encode())
         dp = getattr(drafter, "packed_dir", None)
         if dp is not None:
-            dp = Path(dp).resolve()
-            h.update(str(dp).encode())
+            dp_res = Path(dp).resolve()
+            h.update(str(dp_res).encode())
             for fname in ("manifest.json", "config.json", "meta.json"):
-                dfp = dp / fname
+                dfp = dp_res / fname
                 if dfp.exists():
                     h.update(dfp.read_bytes())
     else:
         h.update(b"|drafter=none")
-    return h.hexdigest()[:24]
+    digest = h.hexdigest()[:24]
+    if isinstance(fp_cache, dict):
+        fp_cache[cache_key] = digest
+    else:
+        try:
+            model._disk_fp_cache = {cache_key: digest}
+        except Exception:
+            pass
+    return digest
 
 
 def _append_delta_slice_spec(
@@ -596,7 +673,7 @@ def _stream_restore_qwen4_cache_into(
     target_cache.clear_verify_history()
 
     if "has_raw_history" in leaf_meta:
-        if leaf_meta["has_raw_history"]:
+        if leaf_meta["has_raw_history"] and not getattr(target_cache, "_streaming", False):
             rh = _stream_restore_grow_tensor(
                 chain_part_metas, opened_files, f"{prefix}.raw_history", "delta_rh", 1, cap, leaf_meta.get("empty_rh"),
             )
@@ -661,6 +738,9 @@ class Qwen4PromptCache:
         max_disk_gb: float = 20.0,
         min_disk_grow: int = 1,
         defer_disk_save: bool = False,
+        checkpoint_interval: int = DEFAULT_CHECKPOINT_INTERVAL,
+        max_checkpoints: int = DEFAULT_MAX_CHECKPOINTS,
+        async_stage_bytes: int = DEFAULT_ASYNC_STAGE_BYTES,
     ):
         self.max_entries = int(max_entries)
         self.min_tokens = int(min_tokens)
@@ -670,17 +750,91 @@ class Qwen4PromptCache:
         self.max_disk_bytes = int(max(0.0, float(max_disk_gb)) * (1 << 30))
         self.min_disk_grow = int(max(1, min_disk_grow))
         self.defer_disk_save = bool(defer_disk_save)
+        self.checkpoint_interval = int(max(1, checkpoint_interval))
+        self.max_checkpoints = int(max(1, max_checkpoints))
+        self.async_stage_bytes = int(max(0, async_stage_bytes))
         self._entries: list[dict[str, Any]] = []
         self._clock = 0
         self._disk_index: dict[str, dict[str, Any]] = {}
         self._hot: dict[str, Any] | None = None
         self._pending_disk: dict[str, Any] | None = None
         self._disk_lock = threading.Lock()
+        self._index_lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._io_executor: ThreadPoolExecutor | None = None
+        self._io_futures: list[Future[Any]] = []
+        self._last_taken_checkpoints: list[tuple[list[int], dict[str, Any], dict[str, Any] | None]] = []
         if self.cache_dir is not None:
             self._load_disk_index()
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    def _get_io_executor(self) -> ThreadPoolExecutor:
+        with self._io_lock:
+            if self._io_executor is None:
+                self._io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lamq6-cache-io")
+            return self._io_executor
+
+    def _submit_io(self, fn: Callable[[], None]) -> Future[Any]:
+        ex = self._get_io_executor()
+        with self._io_lock:
+            self._io_futures = [f for f in self._io_futures if not f.done()]
+            fut = ex.submit(fn)
+            self._io_futures.append(fut)
+            return fut
+
+    def wait_disk_io(
+        self,
+        timeout: float | None = None,
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Wait for all queued background CPU disk writes to finish. Returns False if aborted early."""
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        while True:
+            with self._io_lock:
+                pending = [f for f in self._io_futures if not f.done()]
+                if not pending:
+                    self._io_futures.clear()
+                    return True
+            if abort_check is not None and abort_check():
+                return False
+            for fut in pending:
+                if abort_check is not None:
+                    while not fut.done():
+                        if abort_check():
+                            return False
+                        rem = 0.005
+                        if deadline is not None:
+                            left = deadline - time.monotonic()
+                            if left <= 0:
+                                return False
+                            rem = min(rem, left)
+                        try:
+                            fut.result(timeout=rem)
+                        except TimeoutError:
+                            continue
+                        except Exception:
+                            break
+                else:
+                    rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+                    try:
+                        fut.result(timeout=rem)
+                    except TimeoutError:
+                        return False
+                    except Exception:
+                        pass
+
+    def close(self) -> None:
+        """Wait for background disk writes and shut down the dedicated I/O writer thread."""
+        self.wait_disk_io()
+        with self._io_lock:
+            ex = self._io_executor
+            self._io_executor = None
+            self._io_futures.clear()
+        if ex is not None:
+            ex.shutdown(wait=True)
 
     def cancel_pending_disk(self) -> None:
         """Cancel any deferred disk persistence job not yet started."""
@@ -691,11 +845,13 @@ class Qwen4PromptCache:
         """Release the live in-place hot cache and cancel any pending flush for it."""
         self.cancel_pending_disk()
         self._hot = None
+        self._last_taken_checkpoints = []
 
     def clear(self) -> None:
         """Clear all in-memory prefix cache entries and release any live hot cache."""
         self._entries.clear()
         self.release_hot()
+        self.wait_disk_io()
 
     def reset(self) -> None:
         """Alias for `clear()`."""
@@ -791,21 +947,24 @@ class Qwen4PromptCache:
                     mem_best = e
 
         if self.cache_dir is not None:
+            self.wait_disk_io()
             dkey = disk_key if disk_key is not None else model_key
-            disk_meta = self._best_disk_prefix(ids_l, dkey, strict=True)
+            with self._index_lock:
+                disk_meta = self._best_disk_prefix(ids_l, dkey, strict=True)
+                chain = self._resolve_chain(disk_meta["id"]) if disk_meta is not None else None
             if disk_meta is not None and (mem_best is None or len(disk_meta["tokens"]) > len(mem_best["tokens"])):
-                chain = self._resolve_chain(disk_meta["id"])
                 if chain is not None:
                     try:
                         snap = _restore_qwen4_chain(chain)
                     except Exception as e:
                         print(f"[Qwen4PromptCache] failed to restore {disk_meta['id']}: {e}", file=sys.stderr, flush=True)
                     else:
-                        disk_meta["used_at"] = time.time()
-                        try:
-                            _atomic_write_json(self._meta_path(disk_meta["id"]), disk_meta)
-                        except OSError:
-                            pass
+                        with self._index_lock:
+                            disk_meta["used_at"] = time.time()
+                            try:
+                                _atomic_write_json(self._meta_path(disk_meta["id"]), disk_meta)
+                            except OSError:
+                                pass
                         toks = list(disk_meta["tokens"])
                         if self.max_entries > 0:
                             self._clock += 1
@@ -844,15 +1003,18 @@ class Qwen4PromptCache:
 
         if self.cache_dir is None:
             return
+        self.wait_disk_io()
         dkey = disk_key if disk_key is not None else model_key
-        ok, parent_meta, chain_depth = self._select_disk_parent(toks, dkey)
+        with self._index_lock:
+            ok, parent_meta, chain_depth = self._select_disk_parent(toks, dkey)
         if not ok:
             return
         try:
             tensors, extra = _serialize_qwen4_snapshot(state, parent_meta=parent_meta)
             eid = f"qwen4_{int(time.time())}_{uuid4().hex[:8]}"
             n_bytes = _atomic_save_mlx(self._tensor_path(eid), tensors)
-            self._commit_disk_entry(eid, dkey, toks, n_bytes, parent_meta, chain_depth, extra)
+            with self._index_lock:
+                self._commit_disk_entry(eid, dkey, toks, n_bytes, parent_meta, chain_depth, extra)
         except Exception as e:
             print(f"[Qwen4PromptCache] save skipped: {e}", file=sys.stderr, flush=True)
 
@@ -888,11 +1050,13 @@ class Qwen4PromptCache:
         if self.cache_dir is None:
             return self._restore_from_memory(ids, cache, d_kv, model_key=model_key, disk_key=disk_key)
 
+        self.wait_disk_io()
         dkey = disk_key if disk_key is not None else model_key
-        disk_meta = self._best_disk_prefix(list(ids), dkey, strict=True)
-        if disk_meta is None:
-            return 0
-        chain = self._resolve_chain(disk_meta["id"])
+        with self._index_lock:
+            disk_meta = self._best_disk_prefix(list(ids), dkey, strict=True)
+            if disk_meta is None:
+                return 0
+            chain = self._resolve_chain(disk_meta["id"])
         if chain is None:
             return 0
 
@@ -918,38 +1082,103 @@ class Qwen4PromptCache:
             for fh, _, _ in opened:
                 fh.close()
 
-        disk_meta["used_at"] = time.time()
-        try:
-            _atomic_write_json(self._meta_path(disk_meta["id"]), disk_meta)
-        except OSError:
-            pass
+        with self._index_lock:
+            disk_meta["used_at"] = time.time()
+            try:
+                _atomic_write_json(self._meta_path(disk_meta["id"]), disk_meta)
+            except OSError:
+                pass
         return len(disk_meta["tokens"])
 
-    def _persist_hot(self, hot: dict[str, Any], job: dict[str, Any]) -> None:
-        """Persist a live hot cache to disk or `_entries` without allocating an extra live cache."""
+    def _persist_hot(
+        self,
+        hot: dict[str, Any],
+        job: dict[str, Any],
+        *,
+        async_io: bool = False,
+        on_evict: bool = False,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Persist a live hot cache to disk (or RAM `_entries` on eviction) without duplicating active KV."""
         toks = job["tokens"]
         model_key = job["model_key"]
         disk_key = job["disk_key"]
         cache = hot["cache"]
         d_kv = hot["d_kv"]
-        if self.max_entries == 0 and self.cache_dir is not None:
-            self.store_from_caches(toks, cache, d_kv, model_key=model_key, disk_key=disk_key)
-        elif self.max_entries > 0:
+        if self.cache_dir is not None:
+            saved = self.store_from_caches(
+                toks,
+                cache,
+                d_kv,
+                model_key=model_key,
+                disk_key=disk_key,
+                async_io=async_io,
+                abort_check=abort_check,
+            )
+            if not saved:
+                return False
+            # Avoid duplicating full unified-memory KV snapshots while `hot` is live in RAM.
+            # Only copy into `_entries` when evicting a hot slot and `max_entries > 0`.
+            if on_evict and self.max_entries > 0:
+                snap = {
+                    "target": cache.snapshot_cpu(),
+                    "drafter": d_kv.snapshot_cpu() if d_kv is not None else None,
+                }
+                self._store_memory_only(toks, snap, model_key=model_key)
+                del snap
+            return True
+        if self.max_entries > 0 and (on_evict or self.max_entries > 1):
             snap = {
                 "target": cache.snapshot_cpu(),
                 "drafter": d_kv.snapshot_cpu() if d_kv is not None else None,
             }
-            self.store(toks, snap, model_key=model_key, disk_key=disk_key)
+            self._store_memory_only(toks, snap, model_key=model_key)
             del snap
+        return True
 
-    def flush_pending_disk(self) -> bool:
+    def _store_memory_only(self, toks: list[int], state: dict[str, Any], *, model_key: str) -> None:
+        if self.max_entries <= 0 or len(toks) < self.min_tokens:
+            return
+        n = len(toks)
+        self._entries = [
+            e for e in self._entries
+            if not (e["model_key"] == model_key and len(e["tokens"]) <= n and toks[: len(e["tokens"])] == e["tokens"])
+        ]
+        self._clock += 1
+        self._entries.append({"tokens": toks, "state": state, "model_key": model_key, "used": self._clock})
+        self._entries.sort(key=lambda e: e["used"], reverse=True)
+        del self._entries[self.max_entries :]
+
+    def flush_pending_disk(
+        self,
+        *,
+        wait: bool = True,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> bool:
         """Persist any deferred post-generation hot cache snapshot on the MLX worker thread."""
+        if abort_check is not None and abort_check():
+            return False
         with self._disk_lock:
             job = self._pending_disk
             self._pending_disk = None
         if job is None or job["hot"] is not self._hot:
+            if wait:
+                self.wait_disk_io()
             return False
-        self._persist_hot(job["hot"], job)
+        saved = self._persist_hot(
+            job["hot"],
+            job,
+            async_io=not wait,
+            on_evict=False,
+            abort_check=abort_check,
+        )
+        if not saved:
+            with self._disk_lock:
+                if self._pending_disk is None and self._hot is job["hot"]:
+                    self._pending_disk = job
+            return False
+        if wait:
+            self.wait_disk_io()
         return True
 
     def take_hot(
@@ -957,11 +1186,13 @@ class Qwen4PromptCache:
         ids: Sequence[int],
         model_key: str = "",
     ) -> tuple[int, Any, Any | None] | None:
-        """Transfer ownership of the live 1-slot hot cache if it (or its pre-gen rollback) prefixes `ids`.
+        """Transfer ownership of the live 1-slot hot cache if it or an exact checkpoint prefixes `ids`.
 
-        On a miss, persists any unpersisted pending snapshot and drops the old hot cache immediately
-        before the caller allocates a fresh cache so peak unified memory stays at 1.0x.
+        Finds the exact longest common token prefix and restores the latest valid checkpoint at or
+        before the divergence point without ever relabeling token IDs. On a miss, persists any
+        unpersisted pending snapshot and drops the old hot cache immediately before allocation.
         """
+        self._last_taken_checkpoints = []
         hot = self._hot
         self._hot = None
         if hot is None:
@@ -972,25 +1203,58 @@ class Qwen4PromptCache:
             self._pending_disk = None
 
         ids_l = [int(x) for x in ids]
-        if hot["model_key"] == model_key:
+        max_usable = len(ids_l) - 1
+        if hot["model_key"] == model_key and max_usable > 0:
             ht = hot["tokens"]
             cache = hot["cache"]
             d_kv = hot["d_kv"]
-            if len(ht) < len(ids_l) and ids_l[: len(ht)] == ht:
-                cache.prefill_chunk = None
-                cache.clear_verify_history()
-                return len(ht), cache, d_kv
+            lcp = _common_prefix_len(ht, ids_l)
+            candidates: list[tuple[list[int], dict[str, Any], dict[str, Any] | None]] = []
+            for ckpt in hot.get("checkpoints") or ():
+                candidates.append(ckpt)
             rb = hot.get("rollback")
             if rb is not None:
-                rb_toks, rb_target, rb_drafter = rb
-                if len(rb_toks) < len(ids_l) and ids_l[: len(rb_toks)] == rb_toks:
-                    cache.restore_state(rb_target)
-                    cache.prefill_chunk = None
-                    _restore_drafter_state(d_kv, rb_drafter)
-                    return len(rb_toks), cache, d_kv
+                candidates.append(rb)
+
+            if len(ht) <= max_usable and lcp == len(ht):
+                cache.prefill_chunk = None
+                cache.clear_verify_history()
+                self._last_taken_checkpoints = [
+                    c for c in candidates if len(c[0]) <= len(ht) and ids_l[: len(c[0])] == c[0]
+                ]
+                return len(ht), cache, d_kv
+
+            best_ckpt: tuple[list[int], dict[str, Any], dict[str, Any] | None] | None = None
+            best_len = 0
+            limit = min(lcp, max_usable)
+            for ckpt in candidates:
+                c_toks = ckpt[0]
+                clen = len(c_toks)
+                if clen <= best_len or clen > max_usable:
+                    continue
+                if (clen <= limit and ht[:clen] == c_toks) or ids_l[:clen] == c_toks:
+                    best_ckpt = ckpt
+                    best_len = clen
+
+            if best_ckpt is not None:
+                rb_toks, rb_target, rb_drafter = best_ckpt
+                cache.restore_state(rb_target)
+                cache.prefill_chunk = None
+                _restore_drafter_state(d_kv, rb_drafter)
+                self._last_taken_checkpoints = [
+                    c for c in candidates if len(c[0]) <= best_len and ids_l[: len(c[0])] == c[0]
+                ]
+                return len(rb_toks), cache, d_kv
 
         if pending is not None and pending["hot"] is hot:
-            self._persist_hot(hot, pending)
+            self._persist_hot(hot, pending, async_io=self.defer_disk_save, on_evict=True)
+        elif self.max_entries > 0 and self.cache_dir is None and len(hot["tokens"]) >= self.min_tokens:
+            self._persist_hot(
+                hot,
+                {"tokens": hot["tokens"], "model_key": hot["model_key"], "disk_key": hot["disk_key"]},
+                async_io=False,
+                on_evict=True,
+            )
         del hot
         return None
 
@@ -1003,9 +1267,11 @@ class Qwen4PromptCache:
         model_key: str = "",
         disk_key: str | None = None,
         rollback: tuple[list[int], dict[str, Any], dict[str, Any] | None] | None = None,
+        checkpoints: Sequence[tuple[list[int], dict[str, Any], dict[str, Any] | None]] | None = None,
     ) -> None:
         """Park the live `(cache, d_kv)` in the single hot slot and persist now or after stream completion."""
         toks = [int(t) for t in tokens]
+        ckpts = list(checkpoints) if checkpoints is not None else []
         hot = {
             "tokens": toks,
             "cache": cache,
@@ -1013,6 +1279,7 @@ class Qwen4PromptCache:
             "model_key": model_key,
             "disk_key": disk_key,
             "rollback": rollback,
+            "checkpoints": ckpts,
         }
         self._hot = hot
         should_persist = len(toks) >= self.min_tokens and (self.cache_dir is not None or self.max_entries > 0)
@@ -1025,7 +1292,7 @@ class Qwen4PromptCache:
                     "disk_key": disk_key,
                 }
             if not self.defer_disk_save:
-                self.flush_pending_disk()
+                self.flush_pending_disk(wait=True)
         else:
             self.cancel_pending_disk()
 
@@ -1037,22 +1304,61 @@ class Qwen4PromptCache:
         *,
         model_key: str = "",
         disk_key: str | None = None,
-    ) -> None:
-        """Stream-save directly from live `cache` and `d_kv` one tensor at a time."""
+        async_io: bool = False,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Stream-save directly from live `cache` and `d_kv` one tensor at a time.
+
+        When `async_io=True` and the delta payload fits within `async_stage_bytes`, captures immutable
+        host bytes on the MLX owner thread and offloads disk writes + metadata commit onto a dedicated
+        single-threaded CPU I/O writer so subsequent MLX requests never block on storage I/O.
+        """
         toks = [int(t) for t in tokens]
         if self.cache_dir is None or len(toks) < self.min_tokens:
-            return
+            return True
+        if abort_check is not None and abort_check():
+            return False
+        if not self.wait_disk_io(abort_check=abort_check):
+            return False
         dkey = disk_key if disk_key is not None else model_key
-        ok, parent_meta, chain_depth = self._select_disk_parent(toks, dkey)
+        with self._index_lock:
+            ok, parent_meta, chain_depth = self._select_disk_parent(toks, dkey)
         if not ok:
-            return
+            return True
         try:
             specs, extra = _plan_qwen4_pair(cache, d_kv, parent_meta, from_live=True)
             eid = f"qwen4_{int(time.time())}_{uuid4().hex[:8]}"
-            n_bytes = _atomic_save_mlx_streaming(self._tensor_path(eid), specs)
-            self._commit_disk_entry(eid, dkey, toks, n_bytes, parent_meta, chain_depth, extra)
+            tensor_path = self._tensor_path(eid)
+            if async_io and self.async_stage_bytes > 0:
+                staged = _stage_mlx_streaming(
+                    specs,
+                    max_stage_bytes=self.async_stage_bytes,
+                    abort_check=abort_check,
+                )
+                if abort_check is not None and abort_check():
+                    return False
+                if staged is not None:
+                    header_bytes, chunks = staged
+
+                    def _write_and_commit() -> None:
+                        try:
+                            n_bytes = _atomic_write_staged_safetensors(tensor_path, header_bytes, chunks)
+                            with self._index_lock:
+                                self._commit_disk_entry(eid, dkey, toks, n_bytes, parent_meta, chain_depth, extra)
+                        except Exception as exc:
+                            print(f"[Qwen4PromptCache] background save skipped: {exc}", file=sys.stderr, flush=True)
+
+                    self._submit_io(_write_and_commit)
+                    return True
+            n_bytes = _atomic_save_mlx_streaming(tensor_path, specs, abort_check=abort_check)
+            if n_bytes < 0:
+                return False
+            with self._index_lock:
+                self._commit_disk_entry(eid, dkey, toks, n_bytes, parent_meta, chain_depth, extra)
+            return True
         except Exception as e:
             print(f"[Qwen4PromptCache] streaming save skipped: {e}", file=sys.stderr, flush=True)
+            return True
 
 
 __all__ = [

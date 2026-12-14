@@ -310,13 +310,17 @@ def test_local_overlay_e2e_parity_mtp_streamed_tables_and_prompt_cache(tmp_path:
         serial = [t for blk in stream_qwen4(overlay_model, prompt, max_tokens=10, eos_ids={-1}) for t in blk]
         assert [t for blk in stream_qwen4(overlay_model, prompt, max_tokens=10, drafter=drafter, eos_ids={-1}) for t in blk] == serial
 
-        # Distinct prompt-cache disk identity sharing one cache_dir, while base fingerprint is unchanged.
+        # Distinct prompt-cache disk identity sharing one cache_dir, while base fingerprint excludes overlay fields.
         fp_base, fp_ov = _qwen4_disk_fingerprint(base_model), _qwen4_disk_fingerprint(overlay_model)
         assert fp_base != fp_ov
         legacy_h = hashlib.sha256()
         p_base = base_dir.resolve()
         legacy_h.update(str(p_base).encode() + (p_base / "manifest.json").read_bytes() + (p_base / "config.json").read_bytes())
-        legacy_h.update(f"|router={base_model.active_router_mode}|kv={base_model.kv_mode}|ple={p_base}|drafter=none".encode())
+        legacy_h.update(f"|router={base_model.active_router_mode}|kv={base_model.kv_mode}|ple={p_base}".encode())
+        if base_model.ple_reader is not None:
+            legacy_h.update(f"|ple_id={json.dumps(base_model.ple_reader.cache_identity, separators=(',', ':'))}".encode())
+        rc = base_model._repack_config
+        legacy_h.update(f"|repack={rc[0]},{rc[1]},{rc[2]}|drafter=none".encode())
         assert fp_base == legacy_h.hexdigest()[:24]
 
         pc = Qwen4PromptCache(max_entries=0, min_tokens=4, cache_dir=tmp_path / "shared_cache")
