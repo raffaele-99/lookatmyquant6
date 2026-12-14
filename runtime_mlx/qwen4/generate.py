@@ -202,11 +202,7 @@ def stream_qwen4(
         and position_ids_3d is None
         and wide
     )
-    adaptive_depth = (
-        AdaptiveDraftDepth(initial=draft_steps, min_depth=1, max_depth=4)
-        if (auto_depth and drafter is not None and not (sampling and seed is not None))
-        else None
-    )
+    adaptive_depth = None
     reused = 0
     hot_lookup: PromptLookup | None = None
     if image_embeds is not None or position_ids_3d is not None or rope_delta:

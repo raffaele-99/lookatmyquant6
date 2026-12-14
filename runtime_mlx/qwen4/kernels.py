@@ -192,8 +192,8 @@ def _qsa_dense_causal(
     length = int(q.shape[2])
     k, v = (_unpack_kv([a[:, :, :end] for a in parts], bits) for parts in (k_parts, v_parts))
     tiles = []
-    for t in range(0, length, 64):
-        hi = min(t + 64, length)
+    for t in range(0, length, 8):
+        hi = min(t + 8, length)
         tiles.append(
             mx.fast.scaled_dot_product_attention(
                 q[:, :, t:hi],

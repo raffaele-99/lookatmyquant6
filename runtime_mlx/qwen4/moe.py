@@ -83,11 +83,13 @@ class _StreamedMoESide:
 
     def __init__(self, formats, luts, fast_luts, m: int, n: int):
         self.m, self.n = m, n
+        self.fast_luts = fast_luts
         by_id = {FK_FMT_ID[f]: f for f in formats if is_rtr_fmt(f)}
         self.fids = _moe_kernel_fids(by_id, n)
         self.tables = _lut_inputs(fast_luts)
         self.nv_tables = [fast_luts["nvfp4_e2m1"], fast_luts["nvfp4_e4m3"]]
         scalar_fids = _moe_scalar_fids(self.fids)
+        self.scalar_luts: mx.array | None = None
         if scalar_fids:
             empty = mx.zeros(4096, mx.float16)
             self.tables[-1] = mx.concatenate([
@@ -95,6 +97,7 @@ class _StreamedMoESide:
                 for fid in scalar_fids
             ])
             mx.eval(self.tables[-1])
+            self.scalar_luts = self.tables[-1]
 
     def __call__(self, xr: mx.array, fmt: str, weights: dict[str, mx.array], routed_slots: int) -> mx.array:
         # Select the same accumulation order as the whole pack for the original token batch.
@@ -474,22 +477,6 @@ class PackedQwen4MoEMLX:
         k = self.cfg.num_experts_per_tok
         kth = min(k, self.E - 1)  # argpartition needs an in-range index even when routing to every expert.
 
-        if self._split_experts is not None:
-            # Submit router evaluation first so GPU starts routing while host builds the shared-expert graph.
-            part, top_w = _moe_route_c(x, self.router_w, k, kth, self.cfg.norm_topk_prob)
-            mx.async_eval(part)
-            sh_g, sh_u = self.shared_gu_fused(x)
-            sh = self.shared_down(_shared_swiglu_c(sh_g, sh_u))
-            sh = _fa_gate_c(sh, _steering_linear(x, self.shared_gate_w))
-            # A final single-token chunk uses the original T=1 reduction order.
-            block = max(1, _MAX_ROUTED_SLOTS // k)
-            tail = N % block
-            if N > block and 0 < tail * k <= 8:
-                main = self._split_experts(x[:-tail], part[:-tail], top_w[:-tail], sh[:-tail])
-                last = self._split_experts(x[-tail:], part[-tail:], top_w[-tail:], sh[-tail:])
-                return mx.concatenate([main, last]).reshape(B, T, H)
-            return self._split_experts(x, part, top_w, sh).reshape(B, T, H)
-
         sh_g, sh_u = self.shared_gu_fused(x)
         sh = self.shared_down(_shared_swiglu_c(sh_g, sh_u))
         sh = _fa_gate_c(sh, _steering_linear(x, self.shared_gate_w))
@@ -510,6 +497,16 @@ class PackedQwen4MoEMLX:
                 for s in range(0, N, chunk_n)
             ]
             return mx.concatenate(chunks).reshape(B, T, H)
+
+        if self._split_experts is not None:
+            # A final single-token chunk uses the original T=1 reduction order.
+            block = max(1, _MAX_ROUTED_SLOTS // k)
+            tail = N % block
+            if N > block and 0 < tail * k <= 8:
+                main = self._split_experts(x[:-tail], part[:-tail], top_w[:-tail], sh[:-tail])
+                last = self._split_experts(x[-tail:], part[-tail:], top_w[-tail:], sh[-tail:])
+                return mx.concatenate([main, last]).reshape(B, T, H)
+            return self._split_experts(x, part, top_w, sh).reshape(B, T, H)
 
         chunk_n = max(1, _MAX_ROUTED_SLOTS // k) if self._streamed_sides else N
         if N <= chunk_n:

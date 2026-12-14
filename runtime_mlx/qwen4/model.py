@@ -201,7 +201,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             if self.ple_reader is not None:
                 opened.callback(self.ple_reader.close)
 
-            adaptive_cold = cold_cache_mb is None
+            # Keep host-side cold-expert byte cache bounded at 256 MiB by default so macOS's
+            # unified OS page cache stays warm and total RAM stays low (~3.3 GB base).
             init_cold_bytes = (256 if cold_cache_mb is None else int(cold_cache_mb)) * 1024 * 1024
             self.cold_store = (
                 ColdExpertBlobStore(
@@ -209,7 +210,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     layer_metas,
                     max_cache_bytes=init_cold_bytes,
                     cache_by_layer=True,
-                    adaptive=adaptive_cold,
+                    adaptive=False,
                 )
                 if self.is_split
                 else None
@@ -248,8 +249,6 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             super().__init__(self.config, self.config.rope_theta)
             self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
             mx.clear_cache()
-            if self.cold_store is not None and self.cold_store.adaptive:
-                self.cold_store.adapt_budget()
 
             self._close_files = weakref.finalize(self, opened.pop_all().close)
 
@@ -444,11 +443,6 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         with _prefill_buffers(ids.shape[1]), ExitStack() as stack:
             # Grow a resumed cache once for the whole suffix, before processing its first chunk.
             end = cache.seen_tokens + ids.shape[1]
-            if self.cold_store is not None and self.cold_store.adaptive:
-                reserve = cache.pending_kv_bytes(end, ids.shape[0])
-                if d_kv is not None:
-                    reserve += d_kv.pending_kv_bytes(end - 1, ids.shape[0])
-                self.cold_store.adapt_budget(pending_kv_bytes=reserve)
             cache.ensure_capacity(end, batch_size=ids.shape[0])
             if d_kv is not None:
                 d_kv.ensure_capacity(end - 1, batch_size=ids.shape[0])

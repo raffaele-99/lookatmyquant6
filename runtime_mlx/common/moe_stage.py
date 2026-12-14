@@ -1380,6 +1380,56 @@ class UnifiedMoESide:
             self._nv_tuple = ()
             mx.eval(self.codes, self.scales, self.exp_fid, self._kern_fid, self.exp_code_off, self.exp_scale_off)
 
+    @classmethod
+    def from_packed_buffers(
+        cls,
+        *,
+        codes: mx.array,
+        scales: mx.array,
+        exp_fid: mx.array,
+        exp_code_off: mx.array,
+        exp_scale_off: mx.array,
+        m_rows: int,
+        n_cols: int,
+        fids: tuple[int, ...],
+        fast_luts: dict[str, mx.array],
+        scalar_luts: mx.array | None = None,
+    ) -> "UnifiedMoESide":
+        """Bind a UnifiedMoESide directly to pre-packed flat code/scale buffers (zero slab repacking)."""
+        if 7 in fids:
+            raise ValueError("from_packed_buffers does not support NVFP4 slabs")
+        self = cls.__new__(cls)
+        self.m_rows = int(m_rows)
+        self.n_cols = int(n_cols)
+        self.n_experts = int(exp_fid.size)
+        self.n_rg = 1
+        self.has_nvfp4 = False
+        self.codes = codes
+        self.scales = scales
+        self.exp_fid = exp_fid.astype(mx.uint32)
+        self._kern_fid = self.exp_fid
+        self.exp_code_off = exp_code_off.astype(mx.uint32)
+        self.exp_scale_off = exp_scale_off.astype(mx.uint32)
+        self.fids = tuple(fids)
+        ht_bytes = 4096 * sum(fid in self.fids for fid in (0, 1, 2))
+        scalar_fids = _moe_scalar_fids(self.fids)
+        self._periodic = bool(scalar_fids)
+        self._stage_rtr = not self._periodic and _can_stage_rtr(self.fids, ht_bytes + 1024)
+        self._lut_args_mpp = _lut_inputs(fast_luts)
+        self._lut_args_prefill_v2 = _lut_inputs(fast_luts, staged=True)
+        if scalar_fids:
+            if scalar_luts is None:
+                empty = mx.zeros((4096,), dtype=mx.float16)
+                tables = [fast_luts[_RTR_FORMAT[f]].reshape(4096) if _RTR_FORMAT[f] in fast_luts else empty for f in scalar_fids]
+                scalar_luts = mx.concatenate(tables) if len(tables) > 1 else tables[0]
+                mx.eval(scalar_luts)
+            self._lut_args_mpp[-1] = self._lut_args_prefill_v2[-1] = scalar_luts
+        self._lut_args = self._lut_args_prefill_v2 if self._stage_rtr else self._lut_args_mpp
+        self._nv_args = []
+        self._nv_tuple = ()
+        mx.eval(self.codes, self.scales, self.exp_fid, self._kern_fid, self.exp_code_off, self.exp_scale_off)
+        return self
+
     def plan_grouped(self, eids_flat: mx.array) -> mx.array:
         """Group up to four slots per expert. Either projection can consume the plan."""
         n_slots = eids_flat.size

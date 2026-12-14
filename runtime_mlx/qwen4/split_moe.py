@@ -1,6 +1,7 @@
 """Batched resident and disk-backed expert projections for split Qwen4 packs."""
 from __future__ import annotations
 
+import os
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -9,14 +10,14 @@ import numpy as np
 from ..common.dense_stage import FMT_ID, _has_mpp, _is_m4, _u32
 from ..common.format_metadata import rtr_wpr
 from ..common.metal_ops import rht512_kernel, rht2048_kernel
-from ..common.moe_stage import _make_unified_moe_kernel
+from ..common.moe_stage import UnifiedMoESide, _make_moe_plan_only_kernel, _make_unified_moe_kernel
 from ..common.repack import rot_apply_vec
-from .codec import ID_TO_FMT, is_rtr_fmt, unpack_signs_np
+from .codec import ID_TO_FMT, _read_cold_into, is_rtr_fmt, unpack_signs_np
 from .ops import _moe_gather_reduce_c, _moe_reduce_c, _pc_swiglu_c
 
-_MAX_SLOTS = 256  # Kept for legacy 8-bit grouped plan callers/tests.
+_MAX_SLOTS = 256  # The grouped kernel packs each slot into one byte.
 _MAX_COLD = 32  # Bound the number of cold weights in flight independently of the prompt length.
-_MAX_WIDE_SLOTS = 4096  # Wide 32-bit unit plan bounds per-batch FP32 scratch (~56 MiB) across wide prefills.
+_MAX_WIDE_SLOTS = 4096  # Kept for explicit wide-sorted unit tests.
 
 
 class _Weights(NamedTuple):
@@ -89,20 +90,31 @@ def _packed_layout(layer, metadata):
     return layout
 
 
-def _project_t1(stage, weights, x, ids, divisor):
-    rps = 4
+def _project(stage, weights, x, ids, divisor, plan):
+    # Keep the original lane reduction even for a small subset of a verification batch.
+    grouped = plan is not None
+    rps = 2 if grouped and _is_m4() else 4
     if _has_mpp():
         sg = 4
-        rows = sg * rps * 2
+        rows = sg * rps * (4 if grouped else 2)
         groups = max(1, min(1024, (ids.size * stage.m + rows - 1) // rows))
     else:
-        sg, groups = (4, 60) if _is_m4() else (8, 160)
-    kernel = _make_unified_moe_kernel(stage.n, stage.fids, "t1", rps=rps, sg=sg, sentinel_safe=False)
+        sg, groups = (4, 60) if not grouped and _is_m4() else (8, 160)
+    if grouped:
+        route = [plan, _u32(stage.m, divisor, groups, _MAX_SLOTS + 1)]
+        kernel = _make_unified_moe_kernel(stage.n, stage.fids, "grouped", rps=rps, sg=sg)
+    else:
+        route = [ids, _u32(stage.m, ids.size, divisor, groups)]
+        kernel = _make_unified_moe_kernel(stage.n, stage.fids, "t1", rps=rps, sg=sg, sentinel_safe=False)
     return kernel(
-        inputs=[x.reshape(-1), *weights, *stage.tables, ids, _u32(stage.m, ids.size, divisor, groups)],
+        inputs=[x.reshape(-1), *weights, *stage.tables, *route],
         grid=(groups * sg * 32, 1, 1), threadgroup=(sg * 32, 1, 1),
         output_shapes=[(ids.size, stage.m)], output_dtypes=[mx.float32],
     )[0]
+
+
+def _project_t1(stage, weights, x, ids, divisor):
+    return _project(stage, weights, x, ids, divisor, None)
 
 
 def _project_sorted(stage, weights, x, n_slots, units_mx, n_units, slot_tok=None):
@@ -255,67 +267,18 @@ class SplitExpertsMLX:
             bits = raw[sign[:, None] + np.arange(self.dn.n // 8)]
         return gu, dn, mx.array(unpack_signs_np(bits, self.dn.n), mx.float32)
 
-    def _run_t1(self, x, xr, ids, cold_mask, top_w, shared, n, k):
+    def _batches(self, ids, cold_mask):
         hot = np.flatnonzero(~cold_mask)
-        cold = np.flatnonzero(cold_mask)
-        batches = []
-        if len(hot):
-            batches.append((hot, mx.array(self.hot_ids[ids[hot]]), self.hot_gu, self.hot_dn, self.hot_signs))
-        if len(cold):
-            unique, inverse = np.unique(ids[cold], return_inverse=True)
-            batches.append((cold, mx.array(inverse, mx.uint32), *self._cold_weights(unique, update_admission=False)))
-        positions, outputs = [], []
-        pending = None
-        for pos, eids, gu, dn, signs in batches:
-            count = len(pos)
-            ordered = count == ids.size
-            rows = xr if ordered else xr[mx.array(pos // k, mx.uint32)]
-            y = _project_t1(self.gu, gu, rows, eids, k if ordered else 1)
-            # Split packs round the activation in MLX before the down rotation.
-            mid = _pc_swiglu_c(y.astype(x.dtype), self.dn.n)
-            if x.dtype == mx.bfloat16:
-                rotated = rht512_kernel(
-                    inputs=[mid, signs, eids], grid=(count * 256, 1, 1), threadgroup=(256, 1, 1),
-                    output_shapes=[(count, 512)], output_dtypes=[mx.float16],
-                )[0]
-            else:
-                rotated = rot_apply_vec(mid, signs[eids]).astype(mx.float16)
-            out = _project_t1(self.dn, dn, rotated, eids, 1)
-            if ordered:
-                return _moe_reduce_c(out, top_w, shared, n, k, self.dn.m)
-            if pending is not None:
-                mx.eval(pending)
-            mx.async_eval(out)
-            pending = out
-            positions.append(pos)
-            outputs.append(out)
-        pos_all = np.concatenate(positions)
-        inv = np.empty(ids.size, dtype=np.uint32)
-        inv[pos_all] = np.arange(ids.size, dtype=np.uint32)
-        return _moe_gather_reduce_c(mx.concatenate(outputs), mx.array(inv), top_w, shared, n, k, self.dn.m)
+        # Let each four-row projection reuse its expert even across slot batches.
+        if len(hot) > _MAX_SLOTS:
+            hot = hot[np.argsort(ids[hot], kind="stable")]
+        for start in range(0, len(hot), _MAX_SLOTS):
+            pos = hot[start:start + _MAX_SLOTS]
+            yield pos, mx.array(self.hot_ids[ids[pos]]), self.hot_gu, self.hot_dn, self.hot_signs
+        for pos, unique, inverse in _cold_batches(ids, np.flatnonzero(cold_mask)):
+            yield pos, mx.array(inverse, mx.uint32), *self._cold_weights(unique, update_admission=False)
 
-    def __call__(self, x, part, top_w, shared):
-        n, k = part.shape
-        # Build input rotation and submit router + shared expert + rotation before host routing sync.
-        if x.dtype == mx.bfloat16:
-            xr = rht2048_kernel(
-                inputs=[x, self.input_signs], grid=(n * 256, 1, 1), threadgroup=(256, 1, 1),
-                output_shapes=[(n, 2048)], output_dtypes=[mx.float16],
-            )[0]
-        else:
-            xr = rot_apply_vec(x, self.input_signs).astype(mx.float16)
-        mx.async_eval(part)
-        mx.async_eval(top_w, shared, xr)
-
-        ids = np.asarray(part).reshape(-1)
-        cold_mask = self.cold[ids]
-        if cold_mask.any() and hasattr(self.store, "begin_layer"):
-            uniq_cold, counts_cold = np.unique(ids[cold_mask], return_counts=True)
-            self.store.begin_layer(self.index, uniq_cold, counts_cold, is_prefill=(n > 8))
-
-        if ids.size <= 8:
-            return self._run_t1(x, xr, ids, cold_mask, top_w, shared, n, k)
-
+    def _run_wide_prefill(self, x, xr, ids, cold_mask, top_w, shared, n, k):
         hot_pos = np.flatnonzero(~cold_mask)
         cold_pos = np.flatnonzero(cold_mask)
         positions: list[np.ndarray] = []
@@ -329,7 +292,6 @@ class SplitExpertsMLX:
             eids = mx.array(np.repeat(local_uniq, counts).astype(np.uint32))
             slot_tok = mx.array((pos // k).astype(np.uint32))
             y = _project_sorted(self.gu, gu, xr, count, units_mx, n_units, slot_tok=slot_tok)
-            # Split packs round the activation in MLX before the down rotation.
             mid = _pc_swiglu_c(y.astype(x.dtype), self.dn.n)
             if x.dtype == mx.bfloat16:
                 rotated = rht512_kernel(
@@ -351,8 +313,7 @@ class SplitExpertsMLX:
             for pos, run_eids, run_counts in _group_sorted_runs(
                 hot_pos, hot_eids, self.gu_formats, max_experts=len(self.hot_ids), max_slots=_MAX_WIDE_SLOTS,
             ):
-                local_uniq = self.hot_ids[run_eids]
-                _exec_sorted(pos, local_uniq, run_counts, self.hot_gu, self.hot_dn, self.hot_signs)
+                _exec_sorted(pos, self.hot_ids[run_eids], run_counts, self.hot_gu, self.hot_dn, self.hot_signs)
 
         if len(cold_pos):
             cold_eids = ids[cold_pos]
@@ -360,14 +321,71 @@ class SplitExpertsMLX:
                 cold_pos, cold_eids, self.gu_formats, max_experts=_MAX_COLD, max_slots=_MAX_WIDE_SLOTS,
             ):
                 gu, dn, signs = self._cold_weights(run_eids, update_admission=False)
-                local_uniq = np.arange(len(run_eids), dtype=np.uint32)
-                _exec_sorted(pos, local_uniq, run_counts, gu, dn, signs)
+                _exec_sorted(pos, np.arange(len(run_eids), dtype=np.uint32), run_counts, gu, dn, signs)
 
-        # Apply router weights in the exact original slot order without materializing `[order]`.
         pos_all = positions[0] if len(positions) == 1 else np.concatenate(positions)
         out_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs)
         if len(positions) == 1 and pos_all[0] == 0 and np.all(pos_all[1:] == pos_all[:-1] + 1):
             return _moe_reduce_c(out_all, top_w, shared, n, k, self.dn.m)
+        inv = np.empty(ids.size, dtype=np.uint32)
+        inv[pos_all] = np.arange(ids.size, dtype=np.uint32)
+        return _moe_gather_reduce_c(out_all, mx.array(inv), top_w, shared, n, k, self.dn.m)
+
+    def __call__(self, x, part, top_w, shared):
+        n, k = part.shape
+        ids = np.asarray(part).reshape(-1)
+        if x.dtype == mx.bfloat16:
+            xr = rht2048_kernel(
+                inputs=[x, self.input_signs], grid=(n * 256, 1, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(n, 2048)], output_dtypes=[mx.float16],
+            )[0]
+        else:
+            xr = rot_apply_vec(x, self.input_signs).astype(mx.float16)
+
+        cold_mask = self.cold[ids]
+        if cold_mask.any() and hasattr(self.store, "begin_layer"):
+            uniq_cold, counts_cold = np.unique(ids[cold_mask], return_counts=True)
+            self.store.begin_layer(self.index, uniq_cold, counts_cold, is_prefill=(n > 8))
+
+        # Wide 32-bit grouped-sorted batching avoids re-fetching cold experts across 256-slot boundaries during prefill.
+        if ids.size > _MAX_SLOTS:
+            return self._run_wide_prefill(x, xr, ids, cold_mask, top_w, shared, n, k)
+
+        positions, outputs = [], []
+        pending = None
+        for pos, eids, gu, dn, signs in self._batches(ids, cold_mask):
+            count = len(pos)
+            plan = None
+            if ids.size > 8:
+                plan = _make_moe_plan_only_kernel(self.gu.fids, plan_cap=_MAX_SLOTS, n_experts=256)(
+                    inputs=[eids, gu.formats, _u32(count)], grid=(256, 1, 1), threadgroup=(256, 1, 1),
+                    output_shapes=[(1 + 2 * _MAX_SLOTS,)], output_dtypes=[mx.uint32],
+                )[0]
+            ordered = count == ids.size and (count <= _MAX_COLD or np.all(pos[1:] > pos[:-1]))
+            rows = xr if ordered else xr[mx.array(pos // k, mx.uint32)]
+            y = _project(self.gu, gu, rows, eids, k if ordered else 1, plan)
+            # Split packs round the activation in MLX before the down rotation.
+            mid = _pc_swiglu_c(y.astype(x.dtype), self.dn.n)
+            if x.dtype == mx.bfloat16:
+                rotated = rht512_kernel(
+                    inputs=[mid, signs, eids], grid=(count * 256, 1, 1), threadgroup=(256, 1, 1),
+                    output_shapes=[(count, 512)], output_dtypes=[mx.float16],
+                )[0]
+            else:
+                rotated = rot_apply_vec(mid, signs[eids]).astype(mx.float16)
+            out = _project(self.dn, dn, rotated, eids, 1, plan)
+            if ordered:
+                return _moe_reduce_c(out, top_w, shared, n, k, self.dn.m)
+            if pending is not None:
+                mx.eval(pending)
+            mx.async_eval(out)
+            pending = out
+            positions.append(pos)
+            outputs.append(out)
+
+        # Apply router weights in the exact original slot order without materializing `[order]`.
+        pos_all = positions[0] if len(positions) == 1 else np.concatenate(positions)
+        out_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs)
         inv = np.empty(ids.size, dtype=np.uint32)
         inv[pos_all] = np.arange(ids.size, dtype=np.uint32)
         return _moe_gather_reduce_c(out_all, mx.array(inv), top_w, shared, n, k, self.dn.m)
