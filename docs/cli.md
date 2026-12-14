@@ -65,7 +65,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 ### Speculative Decoding
 
-- `--draft-steps N` (default: `3`): Set draft tokens per verification step.
+- `--draft-steps N` (default: auto, `1` to `4`): Fix draft tokens per verification step.
 - `--no-mtp`: Disable the native MTP drafter on whole checkpoints.
 - `--mtp`: Enable the native MTP drafter on disk-streaming splits.
 

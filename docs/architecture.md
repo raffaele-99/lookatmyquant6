@@ -85,7 +85,7 @@ Periodic MoE `GU` projections with `n >= 1024` use 2-weight L1 pair tables (`rtr
 
 During MTP drafting, `DenseStage.matmul_rotated_f16_prefix` scores only the first `N` frequency buckets. The default `N = 10` covers `65,812` rows (~90 MB read instead of ~385 MB).
 
-Target verification scores the full 248,320-token vocabulary. Sampling verification uses sparse top-K rejection sampling.
+Target verification scores the full 248,320-token vocabulary. Sampling verification uses sparse top-K or exact draft-subset rejection sampling.
 
 On Macs with 24 GB RAM or less, streamed BF16 embeddings reuse draft lookups across verification and teacher forcing. This cuts `os.pread` calls per MTP cycle from 9 to 4.
 
@@ -93,7 +93,7 @@ On Macs with 24 GB RAM or less, streamed BF16 embeddings reuse draft lookups acr
 
 #### Dynamic-T Metal GDN Prefill
 
-Each GDN layer processes an entire prefill chunk in one BF16-native Metal kernel launch.
+GDN prefill uses time-tiled pre-convolution and tiled recurrence Metal kernels.
 
 #### Neural Accelerator (MPP) MoE Prefill
 
@@ -111,11 +111,11 @@ A single Metal kernel computes sparse-gather online-softmax attention on `bf16`,
 
 #### Group Selection Scaling
 
-`score_tile` scales down to `4` so temporary buffers stay at or below 16 MiB up to 1M context. Wide rows rank candidate blocks with `common/topk.py`.
+`score_tile` scales down to `4` so temporary buffers stay at or below 16 MiB up to 1M context. Wide multi-query tiles fuse block maxima into the scorer and rank candidates with `common/topk.py`.
 
 ### Streaming Disk Cache Implementation
 
-In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` writes and reads `.safetensors` files one tensor at a time via `mmap`. Tensors transfer directly between disk and live `Qwen4CacheMLX` and `Qwen4NativeMTPCacheMLX` buffers without materialising full snapshot copies.
+In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors` files one tensor at a time. Bounded delta saves stage host bytes and write on a background CPU thread. Tensors transfer directly between disk and live `Qwen4CacheMLX` and `Qwen4NativeMTPCacheMLX` buffers without materialising full snapshot copies.
 
 ## Tests
 

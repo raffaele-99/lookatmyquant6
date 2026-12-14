@@ -36,7 +36,7 @@ Each tier ships in two storage editions with the same runtime memory usage:
 
 ### Disk-Streaming Splits (`qwen4-packed-1-split`)
 
-Split checkpoints keep dense layers, the output head, and hot routed experts in memory. Cold experts stream from storage through a 256 MiB LRU cache.
+Split checkpoints keep dense layers, the output head, and hot routed experts in memory. Cold experts stream from storage through a memory-aware LRU cache.
 
 - `5.3 GB` split: 1,956 hot experts in 4.59 GB memory.
 - `3.5 GB` split: 644 hot experts in 2.79 GB memory.
