@@ -97,7 +97,7 @@ def _project_t1(stage, weights, x, ids, divisor):
         groups = max(1, min(1024, (ids.size * stage.m + rows - 1) // rows))
     else:
         sg, groups = (4, 60) if _is_m4() else (8, 160)
-    kernel = _make_unified_moe_kernel(stage.n, stage.fids, "t1", rps=rps, sg=sg)
+    kernel = _make_unified_moe_kernel(stage.n, stage.fids, "t1", rps=rps, sg=sg, sentinel_safe=False)
     return kernel(
         inputs=[x.reshape(-1), *weights, *stage.tables, ids, _u32(stage.m, ids.size, divisor, groups)],
         grid=(groups * sg * 32, 1, 1), threadgroup=(sg * 32, 1, 1),

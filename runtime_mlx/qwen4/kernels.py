@@ -5,6 +5,7 @@ import mlx.core as mx
 
 from ..common.metal_ops import (
     gdn_pre_dyn_kernel as _q4_gdn_pre_dyn_k,
+    gdn_pre_dyn_tiled_kernel as _q4_gdn_pre_dyn_tiled_k,
     gdn_pre_kernel as _q4_gdn_pre_k,
     gdn_pre_multi_kernel as _q4_gdn_pre_multi_k,
     gdn_rollback_ab_kernel as _q4_gdn_rollback_ab_k,
@@ -18,6 +19,7 @@ from ..common.metal_ops import (
     get_gdn_post_kernel as _get_q4_gdn_post_k,
     make_sparse_gather_sdpa_kernel as _make_qsa_sdpa_kernel,
     qsa_score_kernel as _q4_qsa_score_k,
+    qsa_score_multi_bmax_kernel,
     qsa_score_multi_kernel,
     rht2048_kernel as _q4_rht2048_k,
     rht2048_multi_kernel as _q4_rht2048_multi_k,
@@ -25,7 +27,7 @@ from ..common.metal_ops import (
     swiglu_rht512_kernel as _q4_swiglu_rht512_k,
 )
 from ..common.dense_stage import _u32
-from ..common.topk import block_topk_indices
+from ..common.topk import block_topk_indices, block_topk_width
 
 # Fused Qwen4 HC residual combine + next group-2048 RMSNorm in 1 Metal launch (exact bfloat16 parity)
 _QWEN4_HC_COMBINE_NORM_SRC = """
@@ -110,6 +112,8 @@ def _select_qsa_indices(
         selected = mx.broadcast_to(mx.arange(n_groups), (b, n, keep)).astype(mx.int32)
     else:
         iq_sub = iq if (t == 0 and n == length) else iq[:, t : t + n]
+        bmax = None
+        bmax_bw = None
         if use_fused_score:
             h_idx = int(iq.shape[2])
             d_idx = int(iq.shape[3])
@@ -120,28 +124,45 @@ def _select_qsa_indices(
             if h_idx == 4 and d_idx == 128 and n > 1:
                 # Prefer full vectors. Only odd tiles without a divisor need a tail.
                 rows = next((r for r in (4, 3, 2) if n % r == 0), 4)
-                kernel = qsa_score_multi_kernel
-                template = [("R", rows), ("PARTIAL", bool(n % rows))]
                 threads = 128
                 grid = (((width + 63) // 64) * threads, (n + rows - 1) // rows, 1)
+                bw = block_topk_width(width, keep) if allow_argpartition else None
+                if bw in (4, 8, 16, 32, 64) and (width % bw) == 0:
+                    scores, bmax = qsa_score_multi_bmax_kernel(
+                        inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
+                        template=[("R", rows), ("PARTIAL", bool(n % rows)), ("BW", bw)],
+                        grid=grid, threadgroup=(threads, 1, 1),
+                        output_shapes=[(1, n, width), (1, n, width // bw)],
+                        output_dtypes=[mx.float32, mx.float32],
+                    )
+                    bmax_bw = bw
+                else:
+                    scores = qsa_score_multi_kernel(
+                        inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
+                        template=[("R", rows), ("PARTIAL", bool(n % rows))],
+                        grid=grid, threadgroup=(threads, 1, 1),
+                        output_shapes=[(1, n, width)],
+                        output_dtypes=[mx.float32],
+                    )[0]
             else:
-                kernel = _q4_qsa_score_k
-                template = [("H", h_idx), ("D", d_idx)]
-                threads = 256
-                grid = (((width + 31) // 32) * threads, n, 1)
-            scores = kernel(
-                inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
-                template=template, grid=grid, threadgroup=(threads, 1, 1),
-                output_shapes=[(1, n, width)],
-                output_dtypes=[mx.float32],
-            )[0]
+                scores = _q4_qsa_score_k(
+                    inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
+                    template=[("H", h_idx), ("D", d_idx)],
+                    grid=(((width + 31) // 32) * 256, n, 1), threadgroup=(256, 1, 1),
+                    output_shapes=[(1, n, width)],
+                    output_dtypes=[mx.float32],
+                )[0]
         else:
             assert keys_f32_t is not None
             candidates = mx.arange(n_groups)
             iq_tile = iq_sub.reshape(b, n * iq.shape[2], -1).astype(mx.float32)
             scores = mx.maximum(iq_tile @ keys_f32_t[:, :, :n_groups], 0).reshape(b, n, iq.shape[2], n_groups).sum(axis=2)
             scores = mx.where(candidates < complete, scores, -mx.inf)
-        ranked = block_topk_indices(scores, keep) if allow_argpartition else None
+        ranked = (
+            block_topk_indices(scores, keep, block_maxima=bmax, block_width=bmax_bw)
+            if allow_argpartition
+            else None
+        )
         if ranked is not None:
             selected = ranked.astype(mx.int32)
         elif allow_argpartition and n_groups > 2048:
@@ -171,8 +192,8 @@ def _qsa_dense_causal(
     length = int(q.shape[2])
     k, v = (_unpack_kv([a[:, :, :end] for a in parts], bits) for parts in (k_parts, v_parts))
     tiles = []
-    for t in range(0, length, 8):
-        hi = min(t + 8, length)
+    for t in range(0, length, 64):
+        hi = min(t + 64, length)
         tiles.append(
             mx.fast.scaled_dot_product_attention(
                 q[:, :, t:hi],
@@ -229,7 +250,9 @@ def _qsa_sparse_sdpa_fast(
     h_idx = int(iq.shape[2])
     cap = int(k_parts[0].shape[2])
     n_groups_max = max(1, end // gs)
-    score_tile = max(4, min(64, (16 << 20) // max(1, h_idx * n_groups_max * 4)))
+    # Fused scorer sums indexer heads in registers and writes (1, n, width) FP32 scores.
+    score_row_bytes = n_groups_max * 4 if use_fused_score else (h_idx * n_groups_max * 4)
+    score_tile = max(4, min(64, (16 << 20) // max(1, score_row_bytes)))
     kv_in = [*k_parts, *v_parts]
     outputs = []
     vector = use_fused_score and h_idx == 4 and iq.shape[-1] == 128
@@ -376,6 +399,7 @@ __all__ = [
     "_get_q4_gdn_post_k",
     "_make_qsa_sdpa_kernel",
     "_q4_gdn_pre_dyn_k",
+    "_q4_gdn_pre_dyn_tiled_k",
     "_q4_gdn_pre_k",
     "_q4_gdn_pre_multi_k",
     "_q4_gdn_rollback_ab_k",

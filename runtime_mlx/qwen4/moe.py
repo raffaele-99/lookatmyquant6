@@ -109,7 +109,7 @@ class _StreamedMoESide:
             fids, scales, extra = self.fids, weights["scales"].astype(mx.float16), []
         if routed_slots <= 8:
             sg, ntg = (4, 60) if _is_m4() else (8, 160)
-            kernel = _make_unified_moe_kernel(self.n, fids, "t1", rps=4, sg=sg)
+            kernel = _make_unified_moe_kernel(self.n, fids, "t1", rps=4, sg=sg, sentinel_safe=False)
             route = [mx.zeros(count, mx.uint32), _u32(self.m, count, 1, ntg)]
         else:
             sg, ntg = 8, 160
@@ -412,6 +412,7 @@ class PackedQwen4MoEMLX:
             x_nv = _block16_rht_in_mx(mx.repeat(x, k, axis=0), self._gu_s_blk_all[eids]).astype(mx.float16)
         gu_y = self._gu_side(
             xr_gu, eids, x_div=k if x_nv is None else 1, sorted_cache=sorted_cache, plan=plan, x_raw_f16=x_nv,
+            all_valid=True,
         )
 
         mid_nv = None
@@ -435,7 +436,10 @@ class PackedQwen4MoEMLX:
             xr_dn = _rot_apply_vec(mid, self._dn_s_in_all[eids], transpose=False).astype(mx.float16)
             if self._dn_s_blk_all is not None:
                 mid_nv = _block16_rht_in_mx(mid, self._dn_s_blk_all[eids]).astype(mx.float16)
-        dn_y = self._dn_side(xr_dn, eids, x_div=1, sorted_cache=sorted_cache, plan=plan, x_raw_f16=mid_nv)
+        dn_y = self._dn_side(
+            xr_dn, eids, x_div=1, sorted_cache=sorted_cache, plan=plan, x_raw_f16=mid_nv,
+            all_valid=True,
+        )
         dn_out = _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
 
         return _moe_reduce_c(dn_out, top_w, sh, x.shape[0], k, self.H)

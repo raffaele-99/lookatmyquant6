@@ -3,6 +3,8 @@ import mlx.core as mx
 import pytest
 
 from runtime_mlx.common.metal_ops import (
+    gdn_pre_dyn_kernel,
+    gdn_pre_dyn_tiled_kernel,
     gdn_step_dyn_ab_kernel,
     gdn_step_multi_ab_kernel,
     gdn_step_tiled_ab_kernel,
@@ -58,3 +60,30 @@ def test_gdn_rollback_replays_only_retained_tokens(keep):
     assert not cache.gdn_conv_hist and not cache.gdn_rec_rollback
     assert mx.array_equal(cache.gdn_conv[0], conv[None]).item()
     assert mx.array_equal(cache.gdn_rec[0], expected[None]).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("length", [1, 2, 3, 4, 31, 32, 33, 64, 65, 130, 256])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+def test_tiled_gdn_pre_conv_matches_sequential_bit_exact(length, dtype):
+    mx.random.seed(17 + length)
+    qkv = (mx.random.normal((length, CD)) * 0.25).astype(dtype)
+    cs = (mx.random.normal((3, CD)) * 0.2).astype(dtype)
+    conv_w = (mx.random.normal((4, CD)) * 0.2).astype(mx.float32)
+    t_m = mx.array([length], mx.uint32)
+    ref_x, ref_cs = gdn_pre_dyn_kernel(
+        inputs=[qkv, cs, conv_w, t_m],
+        template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", dtype)],
+        grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
+        output_shapes=[(length, CD), (3, CD)], output_dtypes=[mx.float32, dtype],
+    )
+    tile_t = 32
+    tiled_x, tiled_cs = gdn_pre_dyn_tiled_kernel(
+        inputs=[qkv, cs, conv_w, t_m],
+        template=[("CD", CD), ("HK", HK), ("DK", DK), ("TILE_T", tile_t), ("ACT", dtype)],
+        grid=(CD, (length + tile_t - 1) // tile_t, 1), threadgroup=(DK, 1, 1),
+        output_shapes=[(length, CD), (3, CD)], output_dtypes=[mx.float32, dtype],
+    )
+    mx.eval(ref_x, ref_cs, tiled_x, tiled_cs)
+    assert mx.array_equal(ref_x, tiled_x).item()
+    assert mx.array_equal(ref_cs, tiled_cs).item()

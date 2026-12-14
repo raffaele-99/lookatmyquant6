@@ -4,8 +4,20 @@ import numpy as np
 import pytest
 
 from runtime_mlx.common.dense_stage import _u32
-from runtime_mlx.common.metal_ops import make_sparse_gather_sdpa_kernel, qsa_score_kernel, qsa_score_multi_kernel
-from runtime_mlx.qwen4.kernels import _qsa_score_tiles, _qsa_sparse_sdpa_fast, _select_qsa_indices
+from runtime_mlx.common.metal_ops import (
+    make_sparse_gather_sdpa_kernel,
+    qsa_score_kernel,
+    qsa_score_multi_bmax_kernel,
+    qsa_score_multi_kernel,
+)
+from runtime_mlx.common.topk import block_topk_indices, block_topk_width
+from runtime_mlx.qwen4.kernels import (
+    _qsa_dense_causal,
+    _qsa_score_tiles,
+    _qsa_sparse_sdpa_fast,
+    _select_qsa_indices,
+    _unpack_kv,
+)
 
 
 def test_vector_score_tiles_preserve_split_k_boundaries():
@@ -152,3 +164,95 @@ def test_compact_qsa_gather_matches_expanded_indices(bits, gs, n):
     compact = make_sparse_gather_sdpa_kernel(bits, split, group_size=gs)(inputs=[query, *kv, groups, counts, meta], **launch)
     for before, after in zip(expanded, compact, strict=True):
         assert mx.array_equal(before, after).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_fused_qsa_score_tile_is_64_at_256k(monkeypatch):
+    from runtime_mlx.qwen4 import kernels
+
+    class _Stop(Exception):
+        pass
+
+    seen_tiles: list[tuple[int, bool]] = []
+
+    def spy_tiles(length, tile, vector):
+        seen_tiles.append((tile, vector))
+        raise _Stop()
+
+    monkeypatch.setattr(kernels, "_qsa_score_tiles", spy_tiles)
+    q = mx.zeros((1, 16, 64, 256), dtype=mx.bfloat16)
+    iq = mx.zeros((1, 64, 4, 128), dtype=mx.bfloat16)
+    groups = mx.zeros((1, 65536, 128), dtype=mx.bfloat16)
+    kv = [mx.zeros((1, 2, 16, 256), dtype=mx.bfloat16)]
+    for use_fused in (True, False):
+        with pytest.raises(_Stop):
+            _qsa_sparse_sdpa_fast(
+                q, iq, groups, None, kv, kv,
+                start=262144 - 64, end=262144, gs=4, budget=2048, bits=0, use_fused_score=use_fused,
+            )
+    assert seen_tiles == [(64, True), (16, False)]
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize(("groups", "expected_bw"), [(8192, 4), (16384, 8), (65536, 16)])
+@pytest.mark.parametrize("n", [2, 3, 5, 17])
+def test_fused_qsa_bmax_matches_reference_scores_and_topk(groups, expected_bw, n):
+    rng = np.random.default_rng(700 + groups + n)
+    # Mix continuous values with exact ties to verify deterministic lower-ID tie breaking.
+    q_np = rng.standard_normal((1, n, 4, 128), dtype=np.float32)
+    k_np = rng.standard_normal((1, groups, 128), dtype=np.float32)
+    k_np[:, :64, :] = k_np[:, 0:1, :]
+    query = mx.array(q_np, mx.bfloat16)
+    keys = mx.array(k_np, mx.bfloat16)
+    complete = mx.array(np.linspace(groups - n, groups, n, dtype=np.int32), mx.int32)
+    keep = 512
+    bw = block_topk_width(groups, keep)
+    assert bw == expected_bw
+
+    rows = next((r for r in (4, 3, 2) if n % r == 0), 4)
+    scores_bmax, bmax = qsa_score_multi_bmax_kernel(
+        inputs=[query, keys, complete, _u32(groups, n)],
+        template=[("R", rows), ("PARTIAL", bool(n % rows)), ("BW", bw)],
+        grid=(((groups + 63) // 64) * 128, (n + rows - 1) // rows, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, n, groups), (1, n, groups // bw)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    scores_ref = qsa_score_kernel(
+        inputs=[query, keys, complete, _u32(groups, n)],
+        template=[("H", 4), ("D", 128)],
+        grid=(((groups + 31) // 32) * 256, n, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, n, groups)],
+        output_dtypes=[mx.float32],
+    )[0]
+    bmax_ref = mx.max(scores_ref.reshape(1, n, groups // bw, bw), axis=-1)
+    idx_fused = block_topk_indices(scores_bmax, keep, block_maxima=bmax, block_width=bw)
+    idx_ref = mx.argsort(-scores_ref, axis=-1)[..., :keep]
+    mx.eval(scores_bmax, bmax, scores_ref, bmax_ref, idx_fused, idx_ref)
+    assert mx.array_equal(scores_bmax, scores_ref).item()
+    assert mx.array_equal(bmax, bmax_ref).item()
+    assert mx.array_equal(idx_fused, idx_ref).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("bits", [0, 4, 8])
+@pytest.mark.parametrize(("start", "length"), [(0, 1), (0, 64), (0, 129), (17, 9), (17, 65)])
+def test_qsa_dense_causal_tile_64_matches_reference(bits, start, length):
+    rng = np.random.default_rng(900 + bits * 100 + start + length)
+    end = start + length
+    scale = 256**-0.5
+    q = mx.array(rng.standard_normal((1, 16, length, 256)).astype(np.float32) * 0.2, mx.bfloat16)
+    k_raw = mx.array(rng.standard_normal((1, 2, end, 256)).astype(np.float32) * 0.2, mx.bfloat16)
+    v_raw = mx.array(rng.standard_normal((1, 2, end, 256)).astype(np.float32) * 0.2, mx.bfloat16)
+    k_parts = mx.quantize(k_raw, group_size=32, bits=bits) if bits else [k_raw]
+    v_parts = mx.quantize(v_raw, group_size=32, bits=bits) if bits else [v_raw]
+    actual = _qsa_dense_causal(q, k_parts, v_parts, start=start, end=end, bits=bits, scale=scale)
+    k_ref = _unpack_kv(k_parts, bits)
+    v_ref = _unpack_kv(v_parts, bits)
+    expected = mx.fast.scaled_dot_product_attention(
+        q, k_ref, v_ref, scale=scale, mask="causal" if length > 1 else None,
+    )
+    mx.eval(actual, expected)
+    max_diff = float(mx.max(mx.abs(actual.astype(mx.float32) - expected.astype(mx.float32))).item())
+    assert max_diff <= 1e-2, f"dense causal mismatch bits={bits} start={start} length={length}: {max_diff}"

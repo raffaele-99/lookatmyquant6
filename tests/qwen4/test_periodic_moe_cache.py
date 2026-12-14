@@ -210,3 +210,46 @@ def test_layer_override_changes_only_its_experts():
         np.testing.assert_allclose(updated[slot], weights @ np.array(x[0], dtype=np.float32),
                                    atol=2e-6, rtol=2e-6)
         np.testing.assert_array_equal(updated[slot], -actual[slot] if fmt == override else actual[slot])
+
+
+@pytest.mark.parametrize("mpp", [False, True], ids=["simdgroup", "metal-performance-primitives"])
+def test_t1_all_valid_fast_path_matches_sentinel_safe(mpp, monkeypatch):
+    if mpp and not ds._has_mpp():
+        pytest.skip("requires Metal Performance Primitives")
+    monkeypatch.setattr(ds, "_has_mpp", lambda: mpp)
+    monkeypatch.setattr(ms, "_has_mpp", lambda: mpp)
+    side = ms.UnifiedMoESide(*_side_args(("rtr2p5", "rtr3p5", "rtr4", "nvfp4"), 313))
+    inputs = _inputs(8, side.n_cols, 8)
+    safe = _run(side, inputs, all_valid=False)
+    fast = _run(side, inputs, all_valid=True)
+    np.testing.assert_array_equal(fast.view(np.uint32), safe.view(np.uint32))
+
+
+@pytest.mark.parametrize("n_experts", [10, 32, 64, 128, 256, 300])
+@pytest.mark.parametrize("tile_t", [16, 32])
+def test_parallel_prefill_unit_planner_matches_reference(n_experts, tile_t):
+    rng = np.random.default_rng(500 + n_experts + tile_t)
+    fids = (4, 5, 6, 8)
+    exp_fid_np = rng.choice(fids, size=n_experts).astype(np.uint32)
+    counts = np.where(rng.random(n_experts) < 0.35, 0, rng.integers(1, tile_t * 3 + 5, size=n_experts))
+    offsets_np = np.concatenate([[0], np.cumsum(counts)]).astype(np.uint32)
+    n_slots = int(offsets_np[-1])
+
+    units_mx, ucnt_mx, _ = ms.plan_moe_prefill_units(
+        mx.array(offsets_np), mx.array(exp_fid_np), fids, n_slots, tile_t=tile_t,
+    )
+    mx.eval(units_mx, ucnt_mx)
+    ucnt = int(ucnt_mx.item())
+    actual = np.asarray(units_mx, dtype=np.uint32)[: ucnt * 3].reshape(ucnt, 3)
+
+    expected_rows = []
+    for fid in fids:
+        for e in range(n_experts):
+            if int(exp_fid_np[e]) != fid:
+                continue
+            off0, off1 = int(offsets_np[e]), int(offsets_np[e + 1])
+            for b in range(off0, off1, tile_t):
+                expected_rows.append((e, b, min(tile_t, off1 - b)))
+    expected = np.array(expected_rows, dtype=np.uint32).reshape(-1, 3)
+    assert ucnt == len(expected)
+    np.testing.assert_array_equal(actual, expected)

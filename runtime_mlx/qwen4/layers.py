@@ -30,6 +30,7 @@ from .cache import Qwen4CacheMLX, _write_ring
 from .kernels import (
     _get_q4_gdn_post_k,
     _q4_gdn_pre_dyn_k,
+    _q4_gdn_pre_dyn_tiled_k,
     _q4_gdn_pre_k,
     _q4_gdn_step_ab_k,
     _q4_gdn_step_dyn_ab_k,
@@ -536,12 +537,21 @@ class Qwen4DecoderLayerMLX:
 
         if T > 1:
             t_m = _u32(T)
-            x_gdn, c_st_out = _q4_gdn_pre_dyn_k(
-                inputs=[mixed_qkv[0], c_st_in, self.conv_w, t_m],
-                template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
-                grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
-                output_shapes=[(T, CD), (3, CD)], output_dtypes=[mx.float32, mixed_qkv.dtype],
-            )
+            if T > 32:
+                tile_t = 32
+                x_gdn, c_st_out = _q4_gdn_pre_dyn_tiled_k(
+                    inputs=[mixed_qkv[0], c_st_in, self.conv_w, t_m],
+                    template=[("CD", CD), ("HK", HK), ("DK", DK), ("TILE_T", tile_t), ("ACT", mixed_qkv.dtype)],
+                    grid=(CD, (T + tile_t - 1) // tile_t, 1), threadgroup=(DK, 1, 1),
+                    output_shapes=[(T, CD), (3, CD)], output_dtypes=[mx.float32, mixed_qkv.dtype],
+                )
+            else:
+                x_gdn, c_st_out = _q4_gdn_pre_dyn_k(
+                    inputs=[mixed_qkv[0], c_st_in, self.conv_w, t_m],
+                    template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
+                    grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
+                    output_shapes=[(T, CD), (3, CD)], output_dtypes=[mx.float32, mixed_qkv.dtype],
+                )
             tiled = T >= 32 and DK == DV == 128
             step = _q4_gdn_step_tiled_ab_k if tiled else _q4_gdn_step_dyn_ab_k
             y_gdn, S_out = step(

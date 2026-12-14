@@ -454,6 +454,47 @@ _GDN_PRE_DYN_SRC = """
     lamq_store(cs_out, (ulong)(2 * CD) + c, s2);
 """
 
+# Time-tiled dynamic-T GDN pre-conv (prefill, no history): grid=(CD, ceil(T/TILE_T), 1), threadgroup=(DK, 1, 1).
+# Each tile reads its 3-token input halo from `cs` / preceding `qkv`; only the final tile writes `cs_out`.
+_GDN_PRE_DYN_TILED_SRC = """
+    // Fused time-tiled dynamic-T conv1d(k=4) + SiLU + Q/K L2-norm (bit-exact with sequential pre-conv).
+    // Grid: (CD, ceil(T / TILE_T), 1), Threadgroup: (DK, 1, 1).
+    const uint c = thread_position_in_grid.x;
+    const uint tile = threadgroup_position_in_grid.y;
+    const uint head = c / DK;
+    const bool norm_qk = head < 2u * HK;
+    const uint T_steps = t_meta[0];
+    const uint t0 = tile * TILE_T;
+    if (t0 >= T_steps) return;
+    const uint t_end = min(t0 + TILE_T, T_steps);
+    float s0 = (t0 >= 3u) ? (float)qkv[(ulong)(t0 - 3u) * CD + c] : (float)cs[(ulong)t0 * CD + c];
+    float s1 = (t0 >= 2u) ? (float)qkv[(ulong)(t0 - 2u) * CD + c] : (float)cs[(ulong)(t0 + 1u) * CD + c];
+    float s2 = (t0 >= 1u) ? (float)qkv[(ulong)(t0 - 1u) * CD + c] : (float)cs[(ulong)(t0 + 2u) * CD + c];
+    const float w0 = w[c], w1 = w[CD + c], w2 = w[2 * CD + c], w3 = w[3 * CD + c];
+    threadgroup float red[DK / 32];
+    for (uint t = t0; t < t_end; ++t) {
+        const float s3 = (float)qkv[(ulong)t * CD + c];
+        float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+        v = float(ACT(v / (1.0f + metal::precise::exp(-v))));
+        s0 = s1; s1 = s2; s2 = s3;
+        if (norm_qk) {
+            float ss = simd_sum(v * v);
+            if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ss = 0.0f;
+            for (uint i = 0; i < DK / 32; i++) ss += red[i];
+            v *= metal::precise::rsqrt(ss + 1e-6f) * (head < HK ? metal::precise::rsqrt((float)DK) : 1.0f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        out[(ulong)t * CD + c] = v;
+    }
+    if (t_end == T_steps) {
+        lamq_store(cs_out, c, s0);
+        lamq_store(cs_out, (ulong)CD + c, s1);
+        lamq_store(cs_out, (ulong)(2 * CD) + c, s2);
+    }
+"""
+
 gdn_pre_kernel = mx.fast.metal_kernel(
     name="lamq_gdn_pre",
     input_names=["qkv", "cs", "w"],
@@ -498,6 +539,13 @@ gdn_pre_dyn_kernel = mx.fast.metal_kernel(
     output_names=["out", "cs_out"],
     header=_LAMQ_STORE_HEADER,
     source=_GDN_PRE_DYN_SRC,
+)
+gdn_pre_dyn_tiled_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_pre_dyn_tiled",
+    input_names=["qkv", "cs", "w", "t_meta"],
+    output_names=["out", "cs_out"],
+    header=_LAMQ_STORE_HEADER,
+    source=_GDN_PRE_DYN_TILED_SRC,
 )
 gdn_step_dyn_kernel = mx.fast.metal_kernel(
     name="lamq_gdn_step_dyn",
@@ -668,6 +716,110 @@ qsa_score_multi_kernel = mx.fast.metal_kernel(
                 #pragma unroll
                 for (uint r = 0; r < R; ++r)
                     if (r < count) scores[(row + r) * width + g] = int(g) < int(complete[row + r]) ? total[r] : -INFINITY;
+            }
+        }
+    """,
+)
+
+# Fused multi-query QSA scorer + exact block-maxima emission for block_topk_indices (BW in {4, 8, 16}).
+qsa_score_multi_bmax_kernel = mx.fast.metal_kernel(
+    name="lamq_qsa_score_multi_bmax_f32",
+    input_names=["iq", "groups", "complete", "meta"],
+    output_names=["scores", "bmax"],
+    source="""
+        using Rows = metal::vec<float, R>;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint tg_x = threadgroup_position_in_grid.x;
+        const uint base = tg_x * 64u + sg;
+        const uint row = threadgroup_position_in_grid.y * R;
+        const uint width = meta[0];
+        const uint count = PARTIAL ? min(uint(R), meta[1] - row) : uint(R);
+        const uint n_blocks = width / BW;
+        constexpr uint ITERS_PER_BLK = BW / 4u;
+        constexpr uint BLKS_PER_TG = 64u / BW;
+        int limit = int(complete[row]);
+        float query[R * 16u];
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            const uint t = row + min(r, count - 1u);
+            limit = max(limit, int(complete[t]));
+            #pragma unroll
+            for (uint i = 0; i < 16u; ++i)
+                query[r * 16u + i] = (float)iq[t * 512u + i * 32u + lane];
+        }
+
+        threadgroup float tg_max[R * 4u];
+        for (uint bi = 0; bi < BLKS_PER_TG; ++bi) {
+            float lmax[R];
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) lmax[r] = -INFINITY;
+            for (uint sub = 0; sub < ITERS_PER_BLK; ++sub) {
+                const uint it = bi * ITERS_PER_BLK + sub;
+                const uint g = base + it * 4u;
+                if (g >= width) break;
+                if (int(g) >= limit) {
+                    if (lane == 0u) {
+                        #pragma unroll
+                        for (uint r = 0; r < R; ++r)
+                            if (r < count) scores[(row + r) * width + g] = -INFINITY;
+                    }
+                    continue;
+                }
+                float key[4];
+                #pragma unroll
+                for (uint i = 0; i < 4u; ++i)
+                    key[i] = (float)groups[g * 128u + i * 32u + lane];
+
+                Rows total(0.0f);
+                #pragma unroll
+                for (uint h = 0; h < 4u; ++h) {
+                    Rows acc(0.0f);
+                    #pragma unroll
+                    for (uint i = 0; i < 4u; ++i) {
+                        Rows q;
+                        #pragma unroll
+                        for (uint r = 0; r < R; ++r) q[r] = query[r * 16u + h * 4u + i];
+                        acc = fma(q, Rows(key[i]), acc);
+                    }
+                    const Rows dot = simd_sum(acc);
+                    #pragma unroll
+                    for (uint r = 0; r < R; ++r)
+                        if (lane == 0u && dot[r] > 0.0f) total[r] += dot[r];
+                }
+                if (lane == 0u) {
+                    #pragma unroll
+                    for (uint r = 0; r < R; ++r) {
+                        if (r < count) {
+                            const float sc = int(g) < int(complete[row + r]) ? total[r] : -INFINITY;
+                            scores[(row + r) * width + g] = sc;
+                            lmax[r] = sc > lmax[r] ? sc : lmax[r];
+                        }
+                    }
+                }
+            }
+            const uint b_id = tg_x * BLKS_PER_TG + bi;
+            if (b_id < n_blocks) {
+                if (lane == 0u) {
+                    #pragma unroll
+                    for (uint r = 0; r < R; ++r) tg_max[r * 4u + sg] = lmax[r];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u && lane == 0u) {
+                    #pragma unroll
+                    for (uint r = 0; r < R; ++r) {
+                        if (r < count) {
+                            float m0 = tg_max[r * 4u + 0u];
+                            float m1 = tg_max[r * 4u + 1u];
+                            float m2 = tg_max[r * 4u + 2u];
+                            float m3 = tg_max[r * 4u + 3u];
+                            float m01 = m1 > m0 ? m1 : m0;
+                            float m23 = m3 > m2 ? m3 : m2;
+                            bmax[(row + r) * n_blocks + b_id] = m23 > m01 ? m23 : m01;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     """,

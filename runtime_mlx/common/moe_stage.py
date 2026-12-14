@@ -67,7 +67,17 @@ def _moe_scalar_lut(fids: tuple[int, ...], fid: int) -> str | None:
 # ----------------------------------------------------------------------------- Unified 1-Launch Multi-Format MoE
 
 @lru_cache(maxsize=64)
-def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: int, sg: int, n_rg: int = 1, lpr: int | None = None, stage_rtr: bool = False):
+def _make_unified_moe_kernel(
+    n: int,
+    fids: tuple[int, ...],
+    t_mode: str,
+    rps: int,
+    sg: int,
+    n_rg: int = 1,
+    lpr: int | None = None,
+    stage_rtr: bool = False,
+    sentinel_safe: bool = True,
+):
     """Single-launch MoE kernel for hashed, scalar (including periodic), and NVFP4 slabs.
 
     Modes:
@@ -419,17 +429,23 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
     if has_nv:
         a(f"threadgroup half tg_e2m1[16]; threadgroup half tg_e4m3[256]; if (tid < 16u) tg_e2m1[tid] = lut_e2m1[tid]; for (uint idx = tid; idx < 256u; idx += {sg * 32}u) tg_e4m3[idx] = lut_e4m3[idx];")
     _emit_rtr_bindings(a, fids, "tid", sg * 32, stage_rtr)
-    a("threadgroup uint tg_valid[8], tg_nv;")
-    a("if (tid == 0u) { uint nv = 0u; for (uint s = 0u; s < n_slots; s++) { if (expert_ids[s] != 0xFFFFFFFFu) tg_valid[nv++] = s; } tg_nv = nv; }")
-    a("threadgroup_barrier(mem_flags::mem_threadgroup);")
-    a("const uint blocks_per_u = (m_rows + RPS - 1u) / RPS;")
-    a("const uint total_blocks = tg_nv * blocks_per_u;")
+    if sentinel_safe:
+        a("threadgroup uint tg_valid[8], tg_nv;")
+        a("if (tid == 0u) { uint nv = 0u; for (uint s = 0u; s < n_slots; s++) { if (expert_ids[s] != 0xFFFFFFFFu) tg_valid[nv++] = s; } tg_nv = nv; }")
+        a("threadgroup_barrier(mem_flags::mem_threadgroup);")
+        a("const uint blocks_per_u = (m_rows + RPS - 1u) / RPS;")
+        a("const uint total_blocks = tg_nv * blocks_per_u;")
+    else:
+        if has_ht1 or has_ht2 or has_ht3 or has_nv or stage_rtr:
+            a("threadgroup_barrier(mem_flags::mem_threadgroup);")
+        a("const uint blocks_per_u = (m_rows + RPS - 1u) / RPS;")
+        a("const uint total_blocks = n_slots * blocks_per_u;")
     a(f"const uint blocks_per_tg = SG * {groups_per_simd}u;")
     a("for (uint rb = tg; rb * blocks_per_tg < total_blocks; rb += ntg) {")
     a(f"    const uint gb = rb * blocks_per_tg + simd * {groups_per_simd}u + hw;")
     a("    if (gb >= total_blocks) continue;")
     a("    const uint ui = gb / blocks_per_u;")
-    a("    const uint u = tg_valid[ui];")
+    a("    const uint u = tg_valid[ui];" if sentinel_safe else "    const uint u = ui;")
     a("    const uint r0 = (gb - ui * blocks_per_u) * RPS;")
     a("    const uint eid = expert_ids[u];")
     if n_rg > 1:
@@ -457,8 +473,9 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
     if has_nv:
         in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
     tag = "_".join(str(f) for f in fids)
+    ns_sfx = "" if sentinel_safe else "_ns"
     return mx.fast.metal_kernel(
-        name=f"ink_umoe_t1_n{n}_f{tag}_r{rps}_s{sg}_rg{n_rg}_rtr{int(stage_rtr)}",
+        name=f"ink_umoe_t1_n{n}_f{tag}_r{rps}_s{sg}_rg{n_rg}_rtr{int(stage_rtr)}{ns_sfx}",
         input_names=in_names,
         output_names=["y"],
         header="\n".join(H),
@@ -560,26 +577,62 @@ def _emit_decode_ch16_tg(a, fid: int, n: int, ptr_expr: str, out_expr: str, scal
 
 @lru_cache(maxsize=32)
 def _make_moe_prefill_unit_planner(fids: tuple[int, ...], tile_t: int, n_experts: int):
-    """Single-launch GPU planner producing format-grouped `(eid, base, cnt)` prefill work units."""
-    L = [
-        "const uint tid = thread_position_in_threadgroup.x;",
-        "if (tid != 0u) return;",
-        "uint tot = 0u;",
-    ]
-    for fid in fids:
-        L.append(
-            f"for (uint e = 0u; e < {n_experts}u; e++) {{ "
-            f"if (exp_fid[e] == {fid}u) {{ "
-            f"uint off0 = offsets[e], off1 = offsets[e + 1u]; "
-            f"for (uint b = off0; b < off1; b += {tile_t}u) {{ "
-            f"uint cnt = min({tile_t}u, off1 - b); "
-            f"units[tot * 3u + 0u] = e; units[tot * 3u + 1u] = b; units[tot * 3u + 2u] = cnt; tot++; "
-            f"}} }} }}"
-        )
-    L.append("unit_count[0] = tot;")
+    """Single-launch parallel GPU planner producing format-grouped `(eid, base, cnt)` prefill work units."""
+    if n_experts <= 256:
+        n_tg = max(32, ((n_experts + 31) // 32) * 32)
+        n_simds = n_tg // 32
+        L = [
+            "const uint tid = thread_position_in_threadgroup.x;",
+            "const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;",
+            f"threadgroup uint tg_wsum[{len(fids)}][{n_simds}], tg_fbase[{len(fids)}];",
+            "uint off0 = 0u, off1 = 0u, my_nu = 0u, my_fid = 99u;",
+            f"if (tid < {n_experts}u) {{",
+            "    off0 = offsets[tid]; off1 = offsets[tid + 1u];",
+            f"    if (off1 > off0) {{ my_nu = (off1 - off0 + {tile_t - 1}u) / {tile_t}u; my_fid = exp_fid[tid]; }}",
+            "}",
+        ]
+        a = L.append
+        for fi, fid in enumerate(fids):
+            # All 32 lanes in every simdgroup execute the collectives uniformly; out-of-range lanes contribute 0.
+            a(f"const uint u_f_{fi} = (my_fid == {fid}u) ? my_nu : 0u;")
+            a(f"const uint pfx_{fi} = simd_prefix_exclusive_sum(u_f_{fi});")
+            a(f"const uint ws_{fi} = simd_sum(u_f_{fi});")
+            a(f"if (lane == 0u) tg_wsum[{fi}][simd] = ws_{fi};")
+        a("threadgroup_barrier(mem_flags::mem_threadgroup);")
+        a("if (tid == 0u) { uint acc = 0u;")
+        for fi in range(len(fids)):
+            ws_sum = " + ".join(f"tg_wsum[{fi}][{s}]" for s in range(n_simds))
+            a(f"    tg_fbase[{fi}] = acc; acc += {ws_sum};")
+        a("    unit_count[0] = acc; }")
+        a("threadgroup_barrier(mem_flags::mem_threadgroup);")
+        a(f"if (tid < {n_experts}u && my_nu > 0u) {{ uint dst = 0u;")
+        for fi, fid in enumerate(fids):
+            a(
+                f"    if (my_fid == {fid}u) {{ uint wb = tg_fbase[{fi}]; "
+                f"for (uint w = 0u; w < simd; w++) wb += tg_wsum[{fi}][w]; dst = wb + pfx_{fi}; }}"
+            )
+        a(f"    for (uint b = off0; b < off1; b += {tile_t}u) {{")
+        a(f"        uint cnt = min({tile_t}u, off1 - b);")
+        a("        units[dst * 3u + 0u] = tid; units[dst * 3u + 1u] = b; units[dst * 3u + 2u] = cnt; dst++;")
+        a("    }")
+        a("}")
+    else:
+        L = ["if (thread_position_in_threadgroup.x == 0u) {", "    uint u = 0u;"]
+        for fid in fids:
+            L += [
+                f"    for (uint e = 0u; e < {n_experts}u; e++) {{",
+                f"        if (exp_fid[e] != {fid}u) continue;",
+                "        uint off0 = offsets[e], off1 = offsets[e + 1u];",
+                f"        for (uint b = off0; b < off1; b += {tile_t}u) {{",
+                f"            uint cnt = min({tile_t}u, off1 - b);",
+                "            units[u * 3u + 0u] = e; units[u * 3u + 1u] = b; units[u * 3u + 2u] = cnt; u++;",
+                "        }",
+                "    }",
+            ]
+        L += ["    unit_count[0] = u;", "}"]
     tag = "_".join(str(f) for f in fids)
     return mx.fast.metal_kernel(
-        name=f"ink_moe_plan_prefill_f{tag}_t{tile_t}_e{n_experts}",
+        name=f"ink_moe_plan_prefill_p_f{tag}_t{tile_t}_e{n_experts}",
         input_names=["offsets", "exp_fid"],
         output_names=["units", "unit_count"],
         source="\n".join(L),
@@ -595,11 +648,12 @@ def plan_moe_prefill_units(
 ) -> tuple[mx.array, mx.array, int]:
     """Build format-grouped prefill work-unit list `(units[max_u*3], unit_count[1], max_u)` on GPU in 1 launch."""
     n_experts = int(exp_fid.size)
+    n_tg = max(32, ((n_experts + 31) // 32) * 32) if n_experts <= 256 else 32
     max_u = max(1, min(n_slots, n_experts + n_slots // tile_t))
     units, ucnt = _make_moe_prefill_unit_planner(fids, tile_t, n_experts)(
         inputs=[offsets.astype(mx.uint32), exp_fid.astype(mx.uint32)],
-        grid=(32, 1, 1),
-        threadgroup=(32, 1, 1),
+        grid=(n_tg, 1, 1),
+        threadgroup=(n_tg, 1, 1),
         output_shapes=[(max_u * 3,), (1,)],
         output_dtypes=[mx.uint32, mx.uint32],
     )
@@ -1352,6 +1406,7 @@ class UnifiedMoESide:
         sorted_in: bool = False,
         sorted_out: bool = False,
         x_raw_f16: mx.array | None = None,
+        all_valid: bool = False,
     ) -> mx.array:
         n_slots = int(eids_flat.shape[0])
         nv_tail = [(x_raw_f16 if x_raw_f16 is not None else x_rot_f16).reshape(-1), *self._nv_args] if self.has_nvfp4 else []
@@ -1361,7 +1416,16 @@ class UnifiedMoESide:
             if small_mpp:
                 # Four SIMD groups, two row blocks per group, four rows per block.
                 sg, ntg = 4, (n_slots * self.m_rows + 31) // 32
-            kern = _make_unified_moe_kernel(self.n_cols, self.fids, "t1", rps=4, sg=sg, n_rg=self.n_rg, stage_rtr=self._stage_rtr)
+            kern = _make_unified_moe_kernel(
+                self.n_cols,
+                self.fids,
+                "t1",
+                rps=4,
+                sg=sg,
+                n_rg=self.n_rg,
+                stage_rtr=self._stage_rtr,
+                sentinel_safe=not all_valid,
+            )
             mt = _u32(self.m_rows, n_slots, x_div, ntg)
             return kern(
                 inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self._kern_fid, self.exp_code_off, self.exp_scale_off, *self._lut_args, eids_flat.astype(mx.uint32), mt, *nv_tail],
