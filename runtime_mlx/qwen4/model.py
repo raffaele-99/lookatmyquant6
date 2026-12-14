@@ -102,15 +102,45 @@ def _prefill_ranges(length: int, step: int, block: int, dense_left: int):
 
 
 def _prefill_batches(ids, ranges, layers, cache, pool):
-    """Schedule a single chunk of table reads using the previous chunk's committed context."""
-    for i, stop in ranges:
-        pending = None
-        if pool is not None:
-            pending = {
-                layer.layer_idx: pool.submit(layer.read_ple, ids[:, i:stop], cache.ple_ctx.get(layer.layer_idx))
-                for layer in layers
-            }
-        yield i, stop, pending
+    """Pipeline PLE table reads one chunk ahead using deterministic token-ID contexts."""
+    chunks = list(ranges)
+    if not chunks:
+        return
+    if pool is None or not layers:
+        for i, stop in chunks:
+            yield i, stop, None
+        return
+
+    ctx_len = max(0, int(layers[0].cfg.ngram_size) - 1)
+    eos_id = int(layers[0].cfg.eos_token_id)
+    B = ids.shape[0]
+    ctxs: dict[int, np.ndarray] = {}
+    for layer in layers:
+        prev = cache.ple_ctx.get(layer.layer_idx)
+        ctxs[layer.layer_idx] = (
+            np.asarray(prev, dtype=np.int64)
+            if prev is not None
+            else np.full((B, ctx_len), eos_id, dtype=np.int64)
+        )
+
+    def _submit(i: int, stop: int) -> dict:
+        part = ids[:, i:stop]
+        pending = {
+            layer.layer_idx: pool.submit(layer.read_ple, part, ctxs[layer.layer_idx])
+            for layer in layers
+        }
+        if ctx_len > 0:
+            for layer in layers:
+                li = layer.layer_idx
+                hist = np.concatenate([ctxs[li], part], axis=1)
+                ctxs[li] = hist[:, -ctx_len:].copy()
+        return pending
+
+    cur_pending = _submit(*chunks[0])
+    for idx, (i, stop) in enumerate(chunks):
+        next_pending = _submit(*chunks[idx + 1]) if idx + 1 < len(chunks) else None
+        yield i, stop, cur_pending
+        cur_pending = next_pending
 
 
 def _prefill_drafter(drafter, d_kv, embeddings, h, block, positions):
@@ -245,6 +275,14 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             self.final_mixer = Qwen4GatedResidualMLX(
                 "model.language_model.hyper_connection_mixer", None, None, None, steering, self.luts, self.fast_luts, self.config, use_combine=False,
             )
+            self._ple_layers = [layer for layer in self.layers if layer.has_ple]
+            self._ple_pool = (
+                ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-decode")
+                if self._ple_layers
+                else None
+            )
+            if self._ple_pool is not None:
+                opened.callback(self._ple_pool.shutdown, wait=True)
 
             super().__init__(self.config, self.config.rope_theta)
             self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
@@ -316,6 +354,12 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         B, T = input_ids.shape
         if ids_np is None:
             ids_np = np.array(input_ids, dtype=np.int64)
+        # Overlap Layer-1 PLE n-gram lookup with token embedding + Layer-0 GPU work during decode.
+        if pending_ple is None and self._ple_pool is not None and cache is not None and T <= 32:
+            pending_ple = {
+                layer.layer_idx: self._ple_pool.submit(layer.read_ple, ids_np, cache.ple_ctx.get(layer.layer_idx))
+                for layer in self._ple_layers
+            }
         start_pos = cache.seen_tokens if cache is not None else 0
         end_pos = start_pos + T
         delta = int(rope_delta)

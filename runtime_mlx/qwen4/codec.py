@@ -549,8 +549,24 @@ class PLETableReader:
             self._idx_mm, dtype=np.uint32, count=n_blk * self.n_buckets, offset=self.num_rows
         ).reshape(n_blk, self.n_buckets)
 
-        # Open ple_ngram.bin for direct pread (thread-safe, zero extra RAM copies)
+        # Memory-map ple_ngram.bin read-only (0 private RAM; zero pread syscalls on lookups)
         self._bin_fd = os.open(str(self.dir / "ple_ngram.bin"), os.O_RDONLY)
+        bin_size = os.fstat(self._bin_fd).st_size
+        self._bin_mm: mmap.mmap | None = None
+        self._bin_view: np.ndarray | None = None
+        self._bucket_views: dict[int, np.ndarray] = {}
+        if bin_size > 0:
+            self._bin_mm = mmap.mmap(self._bin_fd, bin_size, access=mmap.ACCESS_READ)
+            self._bin_view = np.frombuffer(self._bin_mm, dtype=np.uint8)
+            for kb, em in enumerate(self.buckets):
+                if em["fmt"] in ("mean", "zero"):
+                    continue
+                rb = int(em.get("row_bytes", 0))
+                bo = int(em.get("byte_offset", 0))
+                rows = int(em.get("rows", 0))
+                nbytes = int(em.get("nbytes", rows * rb))
+                if rb > 0 and nbytes >= rb and bo + nbytes <= bin_size:
+                    self._bucket_views[kb] = self._bin_view[bo : bo + nbytes].reshape(nbytes // rb, rb)
 
         # Optional hot-bucket RAM pinning: preload hottest contiguous prefix b00..bK within ple_ram_mb
         self._pinned_raw: dict[int, bytes] = {}
@@ -590,9 +606,20 @@ class PLETableReader:
             self._row_cache.clear()
         self.bucket_ids = None
         self.block_prefix = None
-        if getattr(self, "_idx_mm", None) is not None:
-            self._idx_mm.close()
-            self._idx_mm = None
+        self._bucket_views = {}
+        self._bin_view = None
+        for attr in ("_bin_mm", "_idx_mm"):
+            mm = getattr(self, attr, None)
+            if mm is not None:
+                setattr(self, attr, None)
+                try:
+                    mm.close()
+                except BufferError:
+                    gc.collect()
+                    try:
+                        mm.close()
+                    except BufferError:
+                        pass
         if getattr(self, "_idx_fd", None) is not None:
             os.close(self._idx_fd)
             self._idx_fd = None
@@ -720,10 +747,13 @@ class PLETableReader:
                 loc = int(block_prefix[bi, kb]) + prev
                 by_bucket.setdefault(kb, []).append((ui, loc, r_id))
 
-        # Pass 1: resolve RAM-pinned buckets immediately; collect ALL cold preads into one parallel wave.
+        # Pass 1: resolve RAM-pinned and mmap-backed buckets directly; fall back to parallel preads otherwise.
+        bucket_mats: dict[int, np.ndarray] = {}
         bucket_raw: dict[int, list[bytes | memoryview]] = {}
         cold_reqs: list[tuple[int, int]] = []
         cold_slices: list[tuple[int, int, int]] = []  # (kb, start_idx, count)
+        pool = self._io_pool
+        mmap_tasks: list[tuple[int, np.ndarray, np.ndarray]] = []
         for kb, triples in by_bucket.items():
             em = self.buckets[kb]
             row_bytes = int(em["row_bytes"])
@@ -731,6 +761,12 @@ class PLETableReader:
             if mv is not None:
                 bucket_raw[kb] = [mv[loc * row_bytes : (loc + 1) * row_bytes] for _, loc, _ in triples]
                 self.ram_hits += len(triples)
+            elif kb in self._bucket_views:
+                locs = np.fromiter((loc for _, loc, _ in triples), dtype=np.int64, count=len(triples))
+                bview = self._bucket_views[kb]
+                mmap_tasks.append((kb, bview, locs))
+                self.disk_reads += len(triples)
+                self.disk_bytes += len(triples) * row_bytes
             else:
                 base_off = int(em["byte_offset"])
                 s0 = len(cold_reqs)
@@ -740,6 +776,15 @@ class PLETableReader:
                 self.disk_reads += len(triples)
                 self.disk_bytes += len(triples) * row_bytes
 
+        if mmap_tasks:
+            total_mm = sum(len(locs) for _, _, locs in mmap_tasks)
+            if pool is not None and total_mm >= 512 and len(mmap_tasks) > 1:
+                for kb, mat in pool.map(lambda t: (t[0], np.ascontiguousarray(t[1][t[2]])), mmap_tasks):
+                    bucket_mats[kb] = mat
+            else:
+                for kb, bview, locs in mmap_tasks:
+                    bucket_mats[kb] = np.ascontiguousarray(bview[locs])
+
         if cold_reqs:
             fetched = self._read_rows(self._pread_one, cold_reqs)
             for kb, s0, cnt in cold_slices:
@@ -747,20 +792,27 @@ class PLETableReader:
 
         # Small decode batches often touch many buckets. Transform their rows together.
         # Keep large prompt transforms bucket-local to bound scratch space.
-        combine = len(uniq) <= 256 and len(bucket_raw) > 1
+        n_active_buckets = len(bucket_mats) + len(bucket_raw)
+        combine = len(uniq) <= 256 and n_active_buckets > 1
         rotated = []
         decoded_for_cache: list[tuple[list[int], list[int]]] = []
-        for kb, raw_list in bucket_raw.items():
+        for kb, triples in by_bucket.items():
             em = self.buckets[kb]
             fmt = em["fmt"]
             row_bytes = int(em["row_bytes"])
-            triples = by_bucket[kb]
             uis = [u for u, _, _ in triples]
-            buf = b"".join(raw_list)
-            if fmt == "fp16":
-                uniq_out[uis] = decode_bf16_bytes_np(buf).reshape(len(uis), self.dim)
-            else:
+            mat = bucket_mats.get(kb)
+            if mat is None:
+                buf = b"".join(bucket_raw[kb])
+                if fmt == "fp16":
+                    uniq_out[uis] = decode_bf16_bytes_np(buf).reshape(len(uis), self.dim)
+                    if self._row_cache_cap > 0 and kb not in self._pinned_mv:
+                        decoded_for_cache.append((uis, [r for _, _, r in triples]))
+                    continue
                 mat = np.frombuffer(buf, dtype=np.uint8).reshape(len(uis), row_bytes)
+            if fmt == "fp16":
+                uniq_out[uis] = decode_bf16_bytes_np(mat.tobytes()).reshape(len(uis), self.dim)
+            else:
                 c_bytes = np.ascontiguousarray(mat[:, :-2])
                 scales = np.ascontiguousarray(mat[:, -2:]).view(np.float16).reshape(len(uis))
                 if is_rtr_fmt(fmt):
@@ -1196,16 +1248,20 @@ class ColdExpertBlobStore:
             slot = None
             dst = np.empty(total, dtype=np.uint8)
 
-        # Use parallel worker copies for larger batches (T>=4 / prefill) or when
-        # recent copy latency indicates cold-NVMe page faults needing QD>1.
+        # Use chunked parallel copies for T>=4 / prefill (n_exp>=8) or cold-NVMe bursts,
+        # and tight serial memcpy on warm T=1 batches to avoid threadpool wakeup overhead.
         use_pool = n_exp >= 8 or (self._cold_io_hint and n_exp >= 2)
         t_cp = time.perf_counter()
         if use_pool:
-            def _copy(job: tuple[int, int, int]) -> None:
-                p, o, n = job
-                dst[p : p + n] = src[o : o + n]
+            n_workers = min(6, n_exp)
+            chunk = (n_exp + n_workers - 1) // n_workers
+            slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
 
-            for _ in self._readers.map(_copy, jobs):
+            def _copy_chunk(sub: list[tuple[int, int, int]]) -> None:
+                for p, o, n in sub:
+                    dst[p : p + n] = src[o : o + n]
+
+            for _ in self._readers.map(_copy_chunk, slices):
                 pass
         else:
             for p, o, n in jobs:

@@ -1,7 +1,9 @@
 """Read untouched Qwen4 embedding rows directly from a packed safetensors file."""
 from __future__ import annotations
 
+import gc
 import json
+import mmap
 import os
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -13,7 +15,7 @@ import numpy as np
 
 from .codec import _pread_exact
 
-_DEFAULT_EMBED_CACHE_BYTES = 32 * 1024 * 1024
+_DEFAULT_EMBED_CACHE_BYTES = 4 * 1024 * 1024
 
 
 _INDEX_DTYPES = {
@@ -34,12 +36,22 @@ class StreamingEmbedding:
     _cache: OrderedDict[int, bytes] = field(default_factory=OrderedDict, init=False, repr=False)
     _lock: Lock = field(default_factory=Lock, init=False, repr=False)
     _max_cache_rows: int = field(default=0, init=False, repr=False)
+    _mm: mmap.mmap | None = field(default=None, init=False, repr=False)
+    _mm_u2: np.ndarray | None = field(default=None, init=False, repr=False)
     cache_hits: int = field(default=0, init=False, repr=False)
     disk_reads: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         row_bytes = max(1, self.dim * 2)
         self._max_cache_rows = max(0, int(self.max_cache_bytes) // row_bytes)
+        fd = self.file.fileno()
+        fsize = os.fstat(fd).st_size
+        end = self.base_offset + self.vocab_size * row_bytes
+        if fsize >= end > self.base_offset:
+            self._mm = mmap.mmap(fd, fsize, access=mmap.ACCESS_READ)
+            self._mm_u2 = np.frombuffer(
+                self._mm, dtype="<u2", count=self.vocab_size * self.dim, offset=self.base_offset,
+            ).reshape(self.vocab_size, self.dim)
 
     @classmethod
     def open_if_dense(cls, path: Path, meta: dict[str, Any]) -> StreamingEmbedding | None:
@@ -126,7 +138,11 @@ class StreamingEmbedding:
                         self._cache.move_to_end(row)
                         self.cache_hits += 1
                         return np.frombuffer(cached, dtype="<u2").reshape(*ids.shape, self.dim)
-            raw = _pread_exact(fd, row_bytes, self.base_offset + row * row_bytes)
+            raw = (
+                self._mm_u2[row].tobytes()
+                if self._mm_u2 is not None
+                else _pread_exact(fd, row_bytes, self.base_offset + row * row_bytes)
+            )
             if cap > 0:
                 with self._lock:
                     self.disk_reads += 1
@@ -145,9 +161,12 @@ class StreamingEmbedding:
         if not rows:
             return np.empty((*ids.shape, self.dim), dtype="<u2")
         if cap <= 0:
-            raw = b"".join(_pread_exact(fd, row_bytes, self.base_offset + row * row_bytes) for row in rows)
             self.disk_reads += len(rows)
-            bits = np.frombuffer(raw, dtype="<u2").reshape(len(rows), self.dim)
+            if self._mm_u2 is not None:
+                bits = np.ascontiguousarray(self._mm_u2[rows])
+            else:
+                raw = b"".join(_pread_exact(fd, row_bytes, self.base_offset + row * row_bytes) for row in rows)
+                bits = np.frombuffer(raw, dtype="<u2").reshape(len(rows), self.dim)
             return bits[inverse].reshape(*ids.shape, self.dim)
 
         chunks: list[bytes | None] = [None] * len(rows)
@@ -163,8 +182,9 @@ class StreamingEmbedding:
             self.cache_hits += len(rows) - len(missing)
 
         fetched: list[tuple[int, int, bytes]] = []
+        mm_u2 = self._mm_u2
         for idx, row in missing:
-            raw = _pread_exact(fd, row_bytes, self.base_offset + row * row_bytes)
+            raw = mm_u2[row].tobytes() if mm_u2 is not None else _pread_exact(fd, row_bytes, self.base_offset + row * row_bytes)
             chunks[idx] = raw
             fetched.append((idx, row, raw))
 
@@ -191,5 +211,17 @@ class StreamingEmbedding:
     def close(self) -> None:
         with self._lock:
             self._cache.clear()
+        self._mm_u2 = None
+        if self._mm is not None:
+            mm = self._mm
+            self._mm = None
+            try:
+                mm.close()
+            except BufferError:
+                gc.collect()
+                try:
+                    mm.close()
+                except BufferError:
+                    pass
         self.file.close()
         self.local_rows = None
