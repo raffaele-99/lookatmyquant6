@@ -10,6 +10,7 @@ import mlx.core as mx
 import numpy as np
 
 from ..common.capacity import current_capacity_controller
+from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from ..common.prompt_lookup import PromptLookup
 from ..common.repack import tile_quantized_projections
 from ..common.speculative import (
@@ -115,6 +116,13 @@ def _draft_block(
     h_d = h_cur
     gpu_embed = model.embed._gpu_dense is not None
     draft_cache = model.get_draft_embed_cache() if (not gpu_embed and use_draft_vocab) else None
+    # Materialize large (>=32K) BF16 drafter KV caches between draft steps so MLX donates
+    # the 64-512 MB buffer in-place instead of copy-on-writing across chained steps.
+    sync_dkv = wide and getattr(d_kv, "cap", 0) >= 32768
+    if sync_dkv:
+        pending_d = [a for a in d_kv.pending_arrays() if a is not None]
+        if pending_d:
+            mx.eval(*pending_d)
     t_d = next_id
     draft_tok_mxs: list[mx.array] = []
     if gpu_embed:
@@ -148,13 +156,20 @@ def _draft_block(
         if gpu_embed:
             draft_tok_mxs.append(tok_d)
             t_d_mx = tok_d.reshape(1, 1).astype(mx.int32)
+            if sync_dkv:
+                mx.eval(tok_d, h_d, *(a for a in d_kv.pending_arrays() if a is not None))
         elif draft_cache is not None:
             assert local_d is not None
             draft_tok_mxs.append(tok_d)
             emb_next = draft_emb_table[local_d].reshape(1, 1, -1)
+            if sync_dkv:
+                mx.eval(tok_d, emb_next, h_d, *(a for a in d_kv.pending_arrays() if a is not None))
         else:
             # Host-backed embeddings need each proposed token ID.
-            mx.eval(tok_d, h_d)
+            if sync_dkv:
+                mx.eval(tok_d, h_d, *(a for a in d_kv.pending_arrays() if a is not None))
+            else:
+                mx.eval(tok_d, h_d)
             t_d = int(tok_d.item())
             draft_ids.append(t_d)
 
@@ -384,8 +399,13 @@ def stream_qwen4(
         new_h_cur = v_h[:, n_keep - 1 : n_keep, :]
         d_kv.last_hidden = new_h_cur
         if wide:
-            # Submit accepted writes before the host consumes the next block.
-            mx.async_eval(*d_kv.pending_arrays())
+            pending_d = [a for a in d_kv.pending_arrays() if a is not None]
+            if getattr(d_kv, "cap", 0) >= 32768:
+                # Finish large (>=32K) drafter KV writes so the next cycle donates in-place.
+                mx.eval(*pending_d)
+            else:
+                # Submit accepted writes before the host consumes the next block.
+                mx.async_eval(*pending_d)
         return new_h_cur
 
     t_dec: float | None = None
@@ -394,8 +414,24 @@ def stream_qwen4(
     lookup_checks = 0
     lookup_matches = 0
     lookup: PromptLookup | None = None
+    prev_cache_limit: int | None = None
+    low_ram = 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES
+
+    def _cap_long_ctx_buffer_cache() -> None:
+        nonlocal prev_cache_limit
+        if not low_ram or prev_cache_limit is not None or cache.cap < 65536:
+            return
+        limit = 256 << 20
+        old = mx.set_cache_limit(limit)
+        if old < limit:
+            mx.set_cache_limit(old)
+        else:
+            prev_cache_limit = old
+            if mx.get_cache_memory() > limit:
+                mx.clear_cache()
 
     try:
+        _cap_long_ctx_buffer_cache()
         yield [next_id]
         if next_id in eos or generated >= max_tokens:
             return
@@ -414,6 +450,7 @@ def stream_qwen4(
             lookup.push([next_id])
 
         while generated < max_tokens:
+            _cap_long_ctx_buffer_cache()
             step_t0 = time.perf_counter()
             cur_draft_steps = adaptive_depth.depth if adaptive_depth is not None else draft_steps
             k_d = min(cur_draft_steps, max_tokens - generated) if drafter is not None else 0
@@ -551,6 +588,8 @@ def stream_qwen4(
                         sync_fn=(lambda: mx.eval(*d_kv.pending_arrays())) if wide else None,
                     )
     finally:
+        if prev_cache_limit is not None:
+            mx.set_cache_limit(prev_cache_limit)
         if stats_out is not None:
             rounds_s = (time.perf_counter() - t_dec) if t_dec is not None else 0.0
             stats_out.update({

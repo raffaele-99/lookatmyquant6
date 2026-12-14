@@ -141,3 +141,46 @@ def test_prefill_buffer_limit_restored_on_error(monkeypatch, memory, length, pre
             assert limit == expected << 20
             raise RuntimeError("cancel")
     assert limit == previous << 20
+
+
+def test_long_context_decode_caps_and_restores_buffer_cache(monkeypatch):
+    from types import SimpleNamespace
+    from runtime_mlx.qwen4 import generate
+
+    limit = 2048 << 20
+    cleared = [0]
+
+    def set_limit(value):
+        nonlocal limit
+        old, limit = limit, value
+        return old
+
+    class DummyCache:
+        cap = 65536
+        seen_tokens = 8
+        prefill_chunk = 256
+
+    class DummyModel:
+        config = SimpleNamespace(eos_token_id=99, vocab_size=128)
+        is_split = False
+
+        def make_cache(self, max_seq=2048):
+            return DummyCache()
+
+        def prefill(self, *args, **kwargs):
+            return mx.zeros((1, 1, 128), dtype=mx.float32), mx.zeros((1, 1, 16), dtype=mx.bfloat16)
+
+        def __call__(self, *args, **kwargs):
+            return mx.zeros((1, 1, 128), dtype=mx.float32)
+
+    monkeypatch.setattr(generate, "apple_silicon_memory_bytes", lambda: 24 << 30)
+    monkeypatch.setattr(mx, "set_cache_limit", set_limit)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 512 << 20)
+    monkeypatch.setattr(mx, "clear_cache", lambda: cleared.__setitem__(0, cleared[0] + 1))
+
+    seen_limits = []
+    for _ in generate.stream_qwen4(DummyModel(), [1, 2, 3, 4], max_tokens=2, temp=0.0):
+        seen_limits.append(limit)
+    assert seen_limits == [256 << 20, 256 << 20]
+    assert cleared[0] == 1
+    assert limit == 2048 << 20
