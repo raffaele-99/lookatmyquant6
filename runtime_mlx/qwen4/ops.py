@@ -6,7 +6,12 @@ import os
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
+from ..common.metal_ops import (
+    HIGH_RAM_BYTES,
+    apple_silicon_memory_bytes,
+    make_router_fp32_256_kernel,
+    router_top8_256_kernel,
+)
 from ..common.repack import nvfp4_luts_mx as _nvfp4_luts_mx
 from ..common.repack import repacked_matmul
 
@@ -198,6 +203,49 @@ def _moe_route_c(x: mx.array, router_w: mx.array, k: int, kth: int, norm_topk: b
     return part, top_w
 
 
+def moe_route(
+    x: mx.array,
+    router_w: mx.array,
+    k: int,
+    kth: int,
+    norm_topk: bool,
+    *,
+    is_gpu: bool | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Top-k softmax router with fused exact-FP32 Metal dispatch for `T=1..8`, `E=256`, `H=2048`."""
+    n = x.shape[0]
+    if is_gpu is None:
+        is_gpu = mx.default_device() == mx.gpu
+    if (
+        is_gpu
+        and 1 <= n <= 8
+        and k == 8
+        and norm_topk
+        and x.shape[1] == 2048
+        and router_w.shape == (256, 2048)
+        and x.dtype == mx.bfloat16
+        and router_w.dtype == mx.float32
+    ):
+        sg = 8 if n == 1 else 4
+        ntg = 256 // sg
+        gemv_k = make_router_fp32_256_kernel(n, sg)
+        logits = gemv_k(
+            inputs=[mx.contiguous(x), router_w],
+            grid=(ntg * sg * 32, 1, 1),
+            threadgroup=(sg * 32, 1, 1),
+            output_shapes=[(n, 256)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return router_top8_256_kernel(
+            inputs=[logits],
+            grid=(n * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n, 8), (n, 8)],
+            output_dtypes=[mx.int32, mx.float32],
+        )
+    return _moe_route_c(x, router_w, k, kth, norm_topk)
+
+
 @mx.compile
 def _moe_reduce_c(dn_out: mx.array, top_w: mx.array, sh: mx.array, N: int, k: int, H: int) -> mx.array:
     """Weighted sum of `dn_out[N*k, H]` by `top_w[N, k]` plus shared expert `sh[N, H]`."""
@@ -277,6 +325,7 @@ __all__ = [
     "_moe_gather_reduce_c",
     "_moe_reduce_c",
     "_moe_route_c",
+    "moe_route",
     "_pc_swiglu_c",
     "_ple_gate_val_c",
     "_shared_swiglu_c",

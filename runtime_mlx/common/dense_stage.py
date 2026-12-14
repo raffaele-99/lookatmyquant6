@@ -1422,7 +1422,7 @@ class DenseStage:
             and _has_mpp()
             and W_cached is None
             and (self.n % 16) == 0
-            and (T == 1 or T >= 9 or (self.total_out >= 32768 and T >= 5))
+            and ((T == 1 and self.total_out < 32768) or T >= 9)
         ):
             return dense_stage_matmul_evolved(
                 x_rot_f16,
@@ -1455,8 +1455,11 @@ class DenseStage:
         return self._matmul_small(x_rot_f16, 1, n_mats_sub, total_out_sub)
 
     def _matmul_small(self, x: mx.array, tokens: int, n_mats: int, rows: int) -> mx.array:
-        if rows >= 32768 and _has_mpp():
-            # Spread vocabulary buckets over more groups. Each pair of rows shares the input loads.
+        if rows >= 65536 and _has_mpp():
+            # 32 simdgroups/TG saturates M5/M6 bandwidth on the 248K lm_head for T=1..8.
+            rps, sg, ntg = 2, 32, 320
+        elif rows >= 16384 and _has_mpp():
+            # Spread draft vocabulary buckets (16K-65K rows) across 640 TGs.
             rps, sg, ntg = 2, 8, 640
         elif tokens > 1:
             rps, sg, ntg = (2, 4, 40) if _is_m4() and rows <= 3072 else (1, 8, 160)

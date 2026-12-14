@@ -1262,3 +1262,46 @@ def test_lm5_dense_stage_and_lm_head_draft_vocab(tmp_path: Path, monkeypatch: py
     y4 = head(x4)
     mx.eval(y4)
     assert y4.shape == (1, 4, V) and not bool(mx.any(mx.isnan(y4)).item())
+
+
+def test_fused_router_fp32_256_exact_and_batch_invariant():
+    """Fused FP32 256-expert router matches FP64 ground truth and is batch-invariant across T=1..8."""
+    from runtime_mlx.qwen4.ops import moe_route
+
+    rng = np.random.default_rng(77)
+    w_np = (rng.standard_normal((256, 2048)) * 0.05).astype(np.float32)
+    x_np = rng.standard_normal((8, 2048)).astype(np.float32)
+    w = mx.array(w_np, dtype=mx.float32)
+    x = mx.array(x_np, dtype=mx.bfloat16)
+    mx.eval(w, x)
+
+    # FP64 reference using exact BF16 input values
+    xf = np.array(x.astype(mx.float32), dtype=np.float64)
+    logits_64 = xf @ w_np.astype(np.float64).T
+    logits_64 -= logits_64.max(axis=-1, keepdims=True)
+    probs_64 = np.exp(logits_64)
+    probs_64 /= probs_64.sum(axis=-1, keepdims=True)
+
+    # T=1 reference per token
+    t1_idx = []
+    t1_w = []
+    for i in range(8):
+        pi, wi = moe_route(x[i : i + 1], w, 8, 8, True)
+        mx.eval(pi, wi)
+        t1_idx.append(np.array(pi)[0])
+        t1_w.append(np.array(wi)[0])
+
+    for n in (1, 2, 4, 5, 6, 8):
+        part, top_w = moe_route(x[:n], w, 8, 8, True)
+        mx.eval(part, top_w)
+        p_np, w_np_got = np.array(part), np.array(top_w)
+        assert p_np.shape == (n, 8) and w_np_got.shape == (n, 8)
+        for row in range(n):
+            ref_top8 = np.argsort(-probs_64[row], kind="stable")[:8]
+            ref_w = probs_64[row, ref_top8]
+            ref_w = ref_w / ref_w.sum()
+            assert np.array_equal(p_np[row], ref_top8)
+            assert np.max(np.abs(w_np_got[row] - ref_w)) < 2e-6
+            # Exact batch invariance vs T=1
+            assert np.array_equal(p_np[row], t1_idx[row])
+            assert np.array_equal(w_np_got[row], t1_w[row])

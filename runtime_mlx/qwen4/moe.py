@@ -48,7 +48,7 @@ from .ops import (
     _block16_rht_in_mx,
     _fa_gate_c,
     _moe_reduce_c,
-    _moe_route_c,
+    moe_route,
     _pc_swiglu_c,
     _shared_swiglu_c,
     _steering_linear,
@@ -155,7 +155,7 @@ class PackedQwen4MoEMLX:
         shared_gate_w = steering[f"{pref}.mlp.shared_expert_gate.weight"]
         self.shared_gate_w = shared_gate_w if pref.startswith("mtp.") else shared_gate_w.astype(mx.bfloat16)
 
-        dense_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "8"))
+        dense_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "6"))
         # Skip throwaway per-linear DenseStage builds; FusedDenseStageMLX / repacking build once.
         self.shared_gate = _make_packed_linear(
             layer_idx, "mlp.shared_expert.gate_proj", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
@@ -481,7 +481,7 @@ class PackedQwen4MoEMLX:
         sh = self.shared_down(_shared_swiglu_c(sh_g, sh_u))
         sh = _fa_gate_c(sh, _steering_linear(x, self.shared_gate_w))
 
-        part, top_w = _moe_route_c(x, self.router_w, k, kth, self.cfg.norm_topk_prob)
+        part, top_w = moe_route(x, self.router_w, k, kth, self.cfg.norm_topk_prob, is_gpu=is_gpu)
 
         if self._fast_moe:
             # The sorted MPP planner uses 32-bit slot indices. Limit the intermediate

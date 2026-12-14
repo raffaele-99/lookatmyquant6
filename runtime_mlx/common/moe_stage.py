@@ -1410,13 +1410,18 @@ class UnifiedMoESide:
     ) -> mx.array:
         n_slots = int(eids_flat.shape[0])
         nv_tail = [(x_raw_f16 if x_raw_f16 is not None else x_rot_f16).reshape(-1), *self._nv_args] if self.has_nvfp4 else []
-        small_mpp = self._periodic and self.n_experts == 256 and 0 < n_slots <= 256 and _has_mpp()
+        small_mpp = (not self.has_nvfp4) and self.n_experts == 256 and 0 < n_slots <= 256 and _has_mpp()
         if n_slots <= 8 and not sorted_in and not sorted_out:
             rps_t1 = 4
             sg, ntg = (4, 60) if _is_m4() else (8, 160)
             if small_mpp:
-                rps_t1 = 2 if (not self.has_nvfp4 and self.n_cols >= 1024) else 4
-                sg = 8
+                if self._periodic:
+                    rps_t1 = 2 if self.n_cols >= 1024 else 4
+                    sg = 8
+                else:
+                    # 32 simdgroups/TG saturates M5/M6 execution on integer trellis packs (rtr2/3/4).
+                    rps_t1 = 4
+                    sg = 32
                 rows_per_tg = sg * rps_t1 * 2
                 ntg = max(1, min(1024, (n_slots * self.m_rows + rows_per_tg - 1) // rows_per_tg))
             kern = _make_unified_moe_kernel(
@@ -1446,9 +1451,10 @@ class UnifiedMoESide:
                 lpr_g = 16 if (self.n_cols == 2304 and n_slots > 32) else 8
                 ntg_g = 120 if (self.n_cols == 2304 and 40 < n_slots <= 56) else 160
             elif small_mpp:
-                # Eight lanes per row; 8/16 simdgroups balance M5/M6 occupancy and tail waves.
-                sg_g = 16 if (not self.has_nvfp4 and n_slots > 8) else 8
-                rps_g, lpr_g = 4, 8
+                # Eight lanes per row; 32 simdgroups/TG saturates M5/M6 occupancy on T=2..8+.
+                sg_g = 32 if n_slots >= 16 else 16
+                rps_g = 2 if n_slots <= 24 else 4
+                lpr_g = 8
                 rows_per_tg = sg_g * rps_g * 4
                 ntg_g = max(1, min(1024, (n_slots * self.m_rows + rows_per_tg - 1) // rows_per_tg))
             else:

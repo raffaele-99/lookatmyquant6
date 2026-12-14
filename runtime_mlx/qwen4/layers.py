@@ -180,7 +180,7 @@ class Qwen4DecoderLayerMLX:
         self.cfg = cfg
         self.layer_type = cfg.layer_types[layer_idx]
         pref = prefix or f"model.language_model.layers.{layer_idx}"
-        dense_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "8"))
+        dense_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "6"))
 
         self.attn_hc = Qwen4GatedResidualMLX(
             f"{pref}.attn_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, fast_luts, cfg, use_combine=True,
@@ -221,7 +221,8 @@ class Qwen4DecoderLayerMLX:
         self.ple_value_proj = _make_packed_linear(
             layer_idx, "ple.value_proj", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
         )
-        rep_ple_k = _maybe_repack_linear_mlx(self.ple_key_proj, bits=dense_bits) if dense_bits in (6, 8) else None
+        # Only one layer carries PLE (~16M params -> +4MB at Q8), keep Q8 for near-zero error.
+        rep_ple_k = _maybe_repack_linear_mlx(self.ple_key_proj, bits=8) if dense_bits in (6, 8) else None
         if rep_ple_k is not None:
             self.ple_key_proj = rep_ple_k
             self.ple_value_proj._ensure_stage()

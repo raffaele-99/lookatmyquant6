@@ -182,7 +182,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         self._disk_fp_cache: dict[tuple, str] = {}
         self._repack_config: tuple[int, int, int] = (
             int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "8")),
-            int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "8")),
+            int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "6")),
             int(os.environ.get("LAMQ_QWEN4_REPACK_HEAD", "0")),
         )
         self.manifest = json.loads((self.packed_dir / "manifest.json").read_text())

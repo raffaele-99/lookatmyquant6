@@ -1066,3 +1066,123 @@ def split_k_sdpa_merge(o_part: mx.array, lse_part: mx.array) -> mx.array:
     w = mx.exp(lse_part - m_max)
     w = w / mx.maximum(mx.sum(w, axis=0, keepdims=True), 1e-30)
     return mx.sum(o_part * mx.expand_dims(w, axis=-1), axis=0, keepdims=True).astype(mx.bfloat16)
+
+
+# ---------------------------------------------------------------------------
+# Fused FP32 256-expert MoE router (zero-SRAM multi-token GEMV + top-8 softmax)
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=16)
+def make_router_fp32_256_kernel(t_static: int, sg: int):
+    """Build exact-FP32 256x2048 router GEMV reading `w` once across `t_static` BF16 tokens."""
+    if not (1 <= t_static <= 8) or sg not in (4, 8, 16):
+        raise ValueError(f"Unsupported router kernel params: t_static={t_static}, sg={sg}")
+    src = f"""
+    constexpr uint SG = {sg}u;
+    constexpr uint TT = {t_static}u;
+    const uint e = threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const device float4* wp = (const device float4*)(w + (ulong)e * 2048u);
+    float acc[TT];
+    #pragma unroll
+    for (uint t = 0u; t < TT; ++t) acc[t] = 0.0f;
+    #pragma unroll 4
+    for (uint it = 0u; it < 16u; ++it) {{
+        const uint c4 = it * 32u + lane;
+        const float4 wv = wp[c4];
+        const uint col = c4 * 4u;
+        #pragma unroll
+        for (uint t = 0u; t < TT; ++t) {{
+            const device bfloat16_t* xp = x + (ulong)t * 2048u + col;
+            const float4 xv = float4((float)xp[0], (float)xp[1], (float)xp[2], (float)xp[3]);
+            acc[t] += dot(wv, xv);
+        }}
+    }}
+    #pragma unroll
+    for (uint t = 0u; t < TT; ++t) {{
+        float s = simd_sum(acc[t]);
+        if (lane == 0u) logits[(ulong)t * 256u + e] = s;
+    }}
+"""
+    return mx.fast.metal_kernel(
+        name=f"lamq_router_fp32_256_sg{sg}_t{t_static}",
+        input_names=["x", "w"],
+        output_names=["logits"],
+        source=src,
+    )
+
+
+router_top8_256_kernel = mx.fast.metal_kernel(
+    name="lamq_router_top8_256",
+    input_names=["logits"],
+    output_names=["part", "top_w"],
+    source="""
+    const uint t = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x; // 0..255
+    const uint sg = simdgroup_index_in_threadgroup;    // 0..7
+    const uint lane = thread_index_in_simdgroup;       // 0..31
+    const float lg = logits[(ulong)t * 256u + tid];
+    threadgroup float tg_max[8];
+    threadgroup float tg_sum[8];
+    threadgroup float tg_v[2][8];
+    threadgroup uint tg_i[2][8];
+
+    const float sm = simd_max(lg);
+    if (lane == 0u) tg_max[sg] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx_lg = tg_max[0];
+    #pragma unroll
+    for (uint i = 1u; i < 8u; ++i) mx_lg = max(mx_lg, tg_max[i]);
+
+    const float ex = metal::precise::exp(lg - mx_lg);
+    const float ss = simd_sum(ex);
+    if (lane == 0u) tg_sum[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum_ex = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) sum_ex += tg_sum[i];
+    const float p = ex / sum_ex;
+
+    bool taken = false;
+    uint win_e[8];
+    float win_p[8];
+    #pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint buf = r & 1u;
+        const float v = taken ? -INFINITY : p;
+        const float vm = simd_max(v);
+        const uint cand = (v == vm) ? tid : 999u;
+        const uint best_sg = simd_min(cand);
+        if (lane == 0u) {
+            tg_v[buf][sg] = vm;
+            tg_i[buf][sg] = best_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gm = tg_v[buf][0];
+        uint best_e = tg_i[buf][0];
+        #pragma unroll
+        for (uint i = 1u; i < 8u; ++i) {
+            const float vi = tg_v[buf][i];
+            const uint ei = tg_i[buf][i];
+            if (vi > gm || (vi == gm && ei < best_e)) {
+                gm = vi;
+                best_e = ei;
+            }
+        }
+        if (tid == best_e) taken = true;
+        win_e[r] = best_e;
+        win_p[r] = gm;
+    }
+    if (tid == 0u) {
+        float wsum = 0.0f;
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) wsum += win_p[r];
+        const float inv = 1.0f / wsum;
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            part[(ulong)t * 8u + r] = (int)win_e[r];
+            top_w[(ulong)t * 8u + r] = win_p[r] * inv;
+        }
+    }
+""",
+)
