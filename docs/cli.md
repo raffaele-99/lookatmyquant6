@@ -90,7 +90,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 ### Kernels and Repacking
 
-- `LAMQ_QWEN4_REPACK_DENSE` (default: `8`): Repack dense `rtr5`, `lm5`, `lm6`, and `lm8` linears to MLX Q8. Set `0` to disable.
+- `LAMQ_QWEN4_REPACK_DENSE` (default: `6`): Repack `rtr5`, `lm5`, and `lm6` linears to MLX Q6. Keep `lm8` at Q8. Set `0` to disable.
 - `LAMQ_QWEN4_REPACK_HC` (default: `8`): Repack hyper-connection linears (including MTP) to MLX Q8. Set `0` to disable.
 - `LAMQ_QWEN4_REPACK_HEAD` (default: `0`): Keep `0` to leave `lm_head` in unpadded `DenseStage`.
 - `LAMQ_QWEN4_FAST_T4` (default: `1`): Skip `T=2..8` to `16` dense padding. Set `0` for the padded path.
@@ -101,6 +101,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 ### Speculative Drafting
 
 - `LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS` (default: `10`): Frequency buckets scored during MTP drafting (`10` equals `65,812` rows). Set `0` for the full head.
+- `LAMQ_QWEN4_DRAFT_GPU_EMBED` (default: `1`): Cache draft-vocabulary embeddings on GPU for whole packs (`257 MiB`). Set `0` to stream via `mmap`.
 
 ## Python API
 

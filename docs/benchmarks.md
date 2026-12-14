@@ -66,6 +66,46 @@ Paired evaluation compares `main` (`8a0880e`) and `codex` (`c864b31`) against Al
 | 16K (16,054 tok) | 0.1385 nats | 0.1250 nats | 86.0% | 87.5% | 99.5% | 93.5% |
 | 32K (32,054 tok) | 0.0667 nats | 0.0473 nats | 96.5% | 96.0% | 100.0% | 99.5% |
 
+## Whole-RAM `11.8 GB` Throughput (`main` `d77f4b2` vs. `whole-ram-opt` `d82fecb`)
+
+Measured on Apple M6 24 GB with `Qwen4-35B-A3B-LookAtMyQuant-11.8GB`, native MTP, and `--global-kv q8_0`. Base active Metal memory drops from `12.55 GB` to `11.70 GB` (`11.45 GB` with `LAMQ_QWEN4_DRAFT_GPU_EMBED=0`).
+
+| Test Case | `main` (`d77f4b2`) | `whole-ram-opt` (`d82fecb`) | Ratio |
+|---|---:|---:|---:|
+| Pure forward `T=1` / `T=4` | 25.32 / 35.15 ms | 24.27 / 30.41 ms | 1.04x / 1.16x |
+| Short code, plain (`--no-mtp`) | 32.75 tok/s | 40.81 tok/s | 1.25x |
+| Short code, MTP-3 (greedy) | 48.38 tok/s | 68.92 tok/s | 1.42x |
+| Short code, MTP-4 (greedy) | 42.85 tok/s | 72.32 tok/s | 1.69x |
+| Short code, MTP-3 (`temp=1.0`, `top_k=20`) | 57.22 tok/s | 69.64–75.50 tok/s | 1.22–1.32x |
+| Short math, plain (`--no-mtp`) | 36.52 tok/s | 40.13 tok/s | 1.10x |
+| Short math, MTP-3 (`temp=1.0`, `top_k=0`) | 69.94 tok/s | 81.43 tok/s | 1.16x |
+| Short math, MTP-3 (`temp=1.0`, `top_k=20`) | 73.33 tok/s | 82.37 tok/s | 1.12x |
+| Short math, MTP-4 (`temp=1.0`, `top_k=20`) | 82.37 tok/s | 89.22 tok/s | 1.08x |
+| Short math, MTP-5 (greedy) | 82.76 tok/s | 89.75 tok/s | 1.08x |
+| 4K uncached prefill (warm) | 672.3 tok/s (6.09 s) | 921.9 tok/s (4.44 s) | 1.37x |
+| 16K uncached prefill (warm) | 763.2 tok/s (21.47 s) | 857.5 tok/s (19.11 s) | 1.12x |
+
+## Whole-RAM `11.8 GB` Long-Context Scaling (`64` to `256K`)
+
+Measured on Apple M6 24 GB (`19.07 GB` working set) with `--global-kv q8_0` and native MTP (`d82fecb`). Peak Metal memory stays `3.07 GB` below the working set at 256K.
+
+| Context | Active Metal | Peak Metal | `T=1` Plain | `T=4` Verify | 3-Step MTP Draft |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 11.90 GB | 12.01 GB | 38.13 tok/s | 30.38 ms | 4.4 ms |
+| 64K (65,536) | 12.76 GB | 12.88 GB | 37.92 tok/s | 33.07 ms | 5.3 ms |
+| 128K (131,072) | 13.78 GB | 13.94 GB | 38.64 tok/s | 34.17 ms | 5.5 ms |
+| 256K (262,144) | 15.70 GB | 16.00 GB | 35.85 tok/s | 34.67 ms | 6.0 ms |
+
+## Whole-RAM `11.8 GB` BF16 Parity (`main` `d77f4b2` vs. `whole-ram-opt` `a8e0d7c`)
+
+Paired evaluation compares `main` (`d77f4b2`) and `whole-ram-opt` (`a8e0d7c`) against Alibaba Cloud BF16 over 200 tokens per depth. Bit-matched `Q6` dense repacking lowers KL divergence at every depth.
+
+| Context | `main` MC KL | `opt` MC KL | KL Delta | `main` Top-1 | `opt` Top-1 | `opt` Top-5 | Peak Metal |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4K (4,055 tok) | 0.1279 nats | 0.1222 nats | -4.5% | 92.0% | 91.5% | 99.5% | 13.41 GB |
+| 16K (16,054 tok) | 0.1426 nats | 0.1291 nats | -9.5% | 87.5% | 85.5% | 99.5% | 13.38 GB |
+| 32K (32,054 tok) | 0.0473 nats | 0.0326 nats | -31.0% | 96.0% | 97.0% | 100.0% | 13.52 GB |
+
 ## Upstream Accuracy and Baseline Speeds (`v0.6.2`, [`c705297`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/c7052976b2e339d11df8c60a36a0f61f44385819))
 
 Suite: 1,419 completions at `xhigh` (`max_tokens=128,000`, `temp=1.0`, `top_p=0.95`, `top_k=20`).

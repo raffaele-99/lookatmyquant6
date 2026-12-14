@@ -48,13 +48,14 @@ The `Qwen4-35B-A3B` engine in `runtime_mlx/qwen4/` imports only shared primitive
 
 #### Native MLX Q8 Dense Repacking and Exact BF16 Fusions
 
-At load time, the runtime repacks dense `rtr5`, `lm5`, `lm6`, and `lm8` matrices into native MLX 8-bit linear layers.
+At load time, the runtime repacks `rtr5`, `lm5`, and `lm6` matrices into native MLX 6-bit linear layers.
+`lm8` matrices, shared experts, `ple.key_proj`, hyper-connections, and native MTP steering projections repack into MLX 8-bit layers.
 
 Repacked layers:
-- Hyper-connection projections and the native MTP layer
-- Shared experts and `ple.key_proj`
-- Gated DeltaNet `qkv+z` and `out_proj`
-- Full-attention `q_proj` and `o_proj`
+- Hyper-connection projections and native MTP layers (`Q8`)
+- Shared experts and `ple.key_proj` (`Q8`)
+- Gated DeltaNet `qkv+z` and `out_proj` (`Q6` on `lm6`)
+- Full-attention `q_proj` and `o_proj` (`Q6` on `lm6`)
 
 Exact BF16 fusions:
 - `in_proj_a` and `in_proj_b` fuse into one `in_proj_ab` projection across all 30 GDN layers.
@@ -75,19 +76,20 @@ Dedicated Metal kernels implement these decode operations:
 - Single-barrier SwiGLU fused with WHT-512 using SIMD register shuffles
 - Cross-layer hyper-connection combine plus group-2048 RMSNorm
 - WHT-2048 and multi-sign WHT-2048 transforms
+- Exact FP32 256-expert MoE router GEMV and parallel top-8 softmax for `T=1..8`
 - Fused FP32 QSA indexer scorer reading BF16 compressed keys directly
 
-#### Periodic MoE Pair Lookup Tables
+#### MoE Pair Lookup Tables and Occupancy
 
-Periodic MoE `GU` projections with `n >= 1024` use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`). Accumulation uses FP32. Apple M5 and M6 GPUs launch 8 to 16 simdgroups per threadgroup to raise MoE occupancy. Cold routed experts unpack bit-packed input signs on GPU via `rht512_bits_kernel`.
+MoE `GU` and `DN` projections use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`) with FP32 accumulation. Apple M5 and M6 GPUs launch up to 32 simdgroups per threadgroup across integer and periodic trellis packs. Cold routed experts unpack bit-packed input signs on GPU via `rht512_bits_kernel`.
 
-#### Draft Vocabulary Pruning, Sparse Verification, and SSD-Embed Reuse
+#### Draft Vocabulary Pruning, Sparse Verification, and Embed Reuse
 
-During MTP drafting, `DenseStage.matmul_rotated_f16_prefix` scores only the first `N` frequency buckets. The default `N = 10` covers `65,812` rows (~90 MB read instead of ~385 MB).
+During MTP drafting, `DenseStage.matmul_rotated_f16_prefix` scores only the first `N` frequency buckets. The default `N = 10` covers `65,812` rows (~90 MB read instead of ~385 MB). Full `lm_head` passes (`T=1..8`) run 32 simdgroups per threadgroup across 320 threadgroups on M5 and M6.
 
 Target verification scores the full 248,320-token vocabulary. Sampling verification uses sparse top-K or exact draft-subset rejection sampling.
 
-Streamed BF16 embeddings read via `mmap` with a 4 MiB row cache on 24 GB Macs. Draft lookups reuse rows across verification and teacher forcing.
+Whole checkpoints cache draft-vocabulary BF16 embeddings on GPU (`257 MiB` at `N = 10`) to remove per-step host syncs. Streamed BF16 embeddings read via `mmap` with a 4 MiB row cache on 24 GB Macs. Above 32K tokens, MTP materialises drafter KV writes between steps so MLX donates buffers in-place. On 24 GB Macs at 64K or longer context, decode caps the MLX buffer cache at `256 MiB`.
 
 #### Split-MoE and N-Gram Table Streaming
 
@@ -99,12 +101,13 @@ The compact n-gram table maps `ple_ngram.bin` into read-only `mmap` for zero-sys
 
 #### Dynamic-T Metal GDN Prefill
 
-GDN prefill uses time-tiled pre-convolution and tiled recurrence Metal kernels.
+GDN prefill uses time-tiled pre-convolution and 8-row tiled recurrence Metal kernels.
 
 #### Neural Accelerator (MPP) MoE Prefill
 
 MoE prefill uses these optimisations on Apple M5 and M6 GPUs:
 - Prefill chunking up to `1024` tokens based on available Metal working set
+- Untiled hyper-connection down projections to avoid 4x weight rereads
 - Shared sorted expert offsets between `GU` and `DN`
 - `rtr2` and `rtr3` pair lookup tables inside `dec_mpp`
 - Streamed 96-expert MPP GEMM waves for split checkpoints using a transient 2-slot staging ring freed after prefill
