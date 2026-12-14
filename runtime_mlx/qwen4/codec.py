@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock
+from threading import Condition, Lock
 from typing import Any
 
 import numpy as np
@@ -442,6 +442,7 @@ class PLETableReader:
         packed_dir: Path | None = None,
         luts_np: dict[str, np.ndarray] | None = None,
         ple_ram_mb: float | None = None,
+        row_cache_mb: float = 0.0,
     ):
         # The keyword-only aliases keep pre-0.6.2 reader callers compatible.
         if table_dir is None:
@@ -454,19 +455,34 @@ class PLETableReader:
         self.dim = int(self.meta["dim"])
         budget = ram_budget_mb if ple_ram_mb is None else ple_ram_mb
         self.ple_ram_budget_bytes = max(0, int(round(float(budget) * 1e6)))
+        self._explicit_row_cache_bytes = max(0, int(round(float(row_cache_mb) * 1e6)))
         self.io_workers = max(1, int(io_workers))
         self._io_pool: ThreadPoolExecutor | None = None
         self._shard_fds: list[int] = []
         self.pinned_buckets: list[int] = []
+        self._const_bucket: np.ndarray | None = None
+        self._row_cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._row_cache_lock = Lock()
+        self._row_cache_cap = 0
         self.pinned_bytes = self.ram_hits = self.disk_reads = self.disk_bytes = 0
         try:
             if self.meta.get("format") == "bf16_sharded":
                 self._open_shards()
                 files = self.meta["shards"]
+                row_budget = max(self._explicit_row_cache_bytes, self.ple_ram_budget_bytes)
+                self._row_cache_cap = row_budget // max(1, self.dim * 4)
             else:
                 self.luts = luts if luts is not None else (luts_np or {})
                 self._open_compact()
                 files = ["ple_ngram.bin", "ple_ngram_index.bin", "ple_ngram_meta.safetensors"]
+                all_pinned = all(
+                    em["fmt"] in ("mean", "zero") or kb in self._pinned_mv
+                    for kb, em in enumerate(self.buckets)
+                )
+                row_budget = self._explicit_row_cache_bytes
+                if not all_pinned and self.ple_ram_budget_bytes > self.pinned_bytes:
+                    row_budget = max(row_budget, self.ple_ram_budget_bytes - self.pinned_bytes)
+                self._row_cache_cap = row_budget // max(1, self.dim * 4)
             # Persistent prompt snapshots include PLE activations. Identify the opened
             # table even when a local pack is replaced in-place, without scanning its data.
             stats = [(self.dir / name).stat() for name in ["ple_ngram_meta.json", *files]]
@@ -503,6 +519,7 @@ class PLETableReader:
         self.block_rows = int(self.meta["block_rows"])
         self.n_buckets = int(self.meta["n_buckets"])
         self.buckets = self.meta["buckets"]
+        self._const_bucket = np.array([em["fmt"] in ("mean", "zero") for em in self.buckets], dtype=bool)
 
         # Load per-bucket signs & mean vectors (~10 KB total) directly via MLX.
         meta_st_path = self.dir / "ple_ngram_meta.safetensors"
@@ -566,6 +583,8 @@ class PLETableReader:
             mv.release()
         self._pinned_mv = {}
         self._pinned_raw = {}
+        with self._row_cache_lock:
+            self._row_cache.clear()
         self.bucket_ids = None
         self.block_prefix = None
         if getattr(self, "_idx_mm", None) is not None:
@@ -618,6 +637,34 @@ class PLETableReader:
             raise IndexError(f"PLE row IDs must be in [0, {self.num_rows})")
         if sharded:
             rows = uniq.tolist()
+            if self._row_cache_cap > 0:
+                uniq_out = np.empty((len(rows), self.dim), dtype=np.float32)
+                miss_uis: list[int] = []
+                miss_rows: list[int] = []
+                with self._row_cache_lock:
+                    for ui, r_id in enumerate(rows):
+                        cached = self._row_cache.get(r_id)
+                        if cached is not None:
+                            self._row_cache.move_to_end(r_id)
+                            uniq_out[ui] = cached
+                            self.ram_hits += 1
+                        else:
+                            miss_uis.append(ui)
+                            miss_rows.append(r_id)
+                if miss_rows:
+                    raw = b"".join(self._read_rows(self._pread_shard_row, miss_rows))
+                    self.disk_reads += len(miss_rows)
+                    self.disk_bytes += len(raw)
+                    dec = decode_bf16_bytes_np(raw).reshape(-1, self.dim)
+                    uniq_out[miss_uis] = dec
+                    with self._row_cache_lock:
+                        cap = self._row_cache_cap
+                        for j, r_id in enumerate(miss_rows):
+                            self._row_cache[r_id] = dec[j].copy()
+                            self._row_cache.move_to_end(r_id)
+                            if len(self._row_cache) > cap:
+                                self._row_cache.popitem(last=False)
+                return uniq_out[inv].reshape(*ids.shape, self.dim)
             raw = b"".join(self._read_rows(self._pread_shard_row, rows))
             self.disk_reads += len(rows)
             self.disk_bytes += len(raw)
@@ -625,42 +672,70 @@ class PLETableReader:
             return decoded[inv].reshape(*ids.shape, self.dim)
         uniq_out = np.empty((len(uniq), self.dim), dtype=np.float32)
 
-        # Group by bucket for batched RHT/dequant
-        by_bucket: dict[int, list[tuple[int, int]]] = {}
-        for ui, r_id in enumerate(uniq.tolist()):
-            bi = r_id // self.block_rows
-            kb = int(self.bucket_ids[r_id])
-            start = bi * self.block_rows
-            prev = int(np.count_nonzero(self.bucket_ids[start:r_id] == kb))
-            loc = int(self.block_prefix[bi, kb]) + prev
-            by_bucket.setdefault(kb, []).append((ui, loc))
+        # Resolve constant mean/zero buckets immediately without per-row rank np.count_nonzero calls.
+        uniq_kbs = self.bucket_ids[uniq]
+        assert self._const_bucket is not None
+        const_mask = self._const_bucket[uniq_kbs]
+        if np.any(const_mask):
+            for kb in np.unique(uniq_kbs[const_mask]).tolist():
+                fmt = self.buckets[kb]["fmt"]
+                k_mask = uniq_kbs == kb
+                if fmt == "mean":
+                    uniq_out[k_mask] = self.bucket_mean[kb]
+                else:
+                    uniq_out[k_mask] = 0.0
 
-        # Pass 1: resolve mean/zero & RAM-pinned buckets immediately; collect ALL cold preads into one parallel wave
+        # Group remaining non-constant rows by bucket (consulting optional decoded-row cache first).
+        by_bucket: dict[int, list[tuple[int, int, int]]] = {}
+        active_uis = np.flatnonzero(~const_mask)
+        if active_uis.size:
+            active_rids = uniq[active_uis].tolist()
+            active_kbs = uniq_kbs[active_uis].tolist()
+            active_ui_list = active_uis.tolist()
+            if self._row_cache_cap > 0:
+                missed_items: list[tuple[int, int, int]] = []
+                with self._row_cache_lock:
+                    for ui, r_id, kb in zip(active_ui_list, active_rids, active_kbs):
+                        if kb not in self._pinned_mv:
+                            cached = self._row_cache.get(r_id)
+                            if cached is not None:
+                                self._row_cache.move_to_end(r_id)
+                                uniq_out[ui] = cached
+                                self.ram_hits += 1
+                                continue
+                        missed_items.append((ui, r_id, kb))
+            else:
+                missed_items = list(zip(active_ui_list, active_rids, active_kbs))
+
+            block_rows = self.block_rows
+            bucket_ids = self.bucket_ids
+            block_prefix = self.block_prefix
+            for ui, r_id, kb in missed_items:
+                bi = r_id // block_rows
+                start = bi * block_rows
+                prev = int(np.count_nonzero(bucket_ids[start:r_id] == kb))
+                loc = int(block_prefix[bi, kb]) + prev
+                by_bucket.setdefault(kb, []).append((ui, loc, r_id))
+
+        # Pass 1: resolve RAM-pinned buckets immediately; collect ALL cold preads into one parallel wave.
         bucket_raw: dict[int, list[bytes | memoryview]] = {}
         cold_reqs: list[tuple[int, int]] = []
         cold_slices: list[tuple[int, int, int]] = []  # (kb, start_idx, count)
-        for kb, pairs in by_bucket.items():
+        for kb, triples in by_bucket.items():
             em = self.buckets[kb]
-            fmt = em["fmt"]
-            if fmt == "mean":
-                uniq_out[[u for u, _ in pairs]] = self.bucket_mean[kb]
-                continue
-            if fmt == "zero":
-                uniq_out[[u for u, _ in pairs]] = 0.0
-                continue
             row_bytes = int(em["row_bytes"])
             mv = self._pinned_mv.get(kb)
             if mv is not None:
-                bucket_raw[kb] = [mv[loc * row_bytes : (loc + 1) * row_bytes] for _, loc in pairs]
-                self.ram_hits += len(pairs)
+                bucket_raw[kb] = [mv[loc * row_bytes : (loc + 1) * row_bytes] for _, loc, _ in triples]
+                self.ram_hits += len(triples)
             else:
                 base_off = int(em["byte_offset"])
                 s0 = len(cold_reqs)
-                for _, loc in pairs:
+                for _, loc, _ in triples:
                     cold_reqs.append((row_bytes, base_off + loc * row_bytes))
-                cold_slices.append((kb, s0, len(pairs)))
-                self.disk_reads += len(pairs)
-                self.disk_bytes += len(pairs) * row_bytes
+                cold_slices.append((kb, s0, len(triples)))
+                self.disk_reads += len(triples)
+                self.disk_bytes += len(triples) * row_bytes
 
         if cold_reqs:
             fetched = self._read_rows(self._pread_one, cold_reqs)
@@ -671,11 +746,13 @@ class PLETableReader:
         # Keep large prompt transforms bucket-local to bound scratch space.
         combine = len(uniq) <= 256 and len(bucket_raw) > 1
         rotated = []
+        decoded_for_cache: list[tuple[list[int], list[int]]] = []
         for kb, raw_list in bucket_raw.items():
             em = self.buckets[kb]
             fmt = em["fmt"]
             row_bytes = int(em["row_bytes"])
-            uis = [u for u, _ in by_bucket[kb]]
+            triples = by_bucket[kb]
+            uis = [u for u, _, _ in triples]
             buf = b"".join(raw_list)
             if fmt == "fp16":
                 uniq_out[uis] = decode_bf16_bytes_np(buf).reshape(len(uis), self.dim)
@@ -693,6 +770,8 @@ class PLETableReader:
                     rotated.append((uis, Q, self.bucket_s_in[kb]))
                 else:
                     uniq_out[uis] = fwht_pow2_np(Q) * self.bucket_s_in[kb]
+            if self._row_cache_cap > 0 and kb not in self._pinned_mv:
+                decoded_for_cache.append((uis, [r for _, _, r in triples]))
         if rotated:
             decoded = fwht_pow2_np(np.concatenate([q for _, q, _ in rotated]))
             start = 0
@@ -700,6 +779,15 @@ class PLETableReader:
                 end = start + len(uis)
                 uniq_out[uis] = decoded[start:end] * signs
                 start = end
+        if decoded_for_cache:
+            with self._row_cache_lock:
+                cap = self._row_cache_cap
+                for uis, rids in decoded_for_cache:
+                    for ui, r_id in zip(uis, rids):
+                        self._row_cache[r_id] = uniq_out[ui].copy()
+                        self._row_cache.move_to_end(r_id)
+                        if len(self._row_cache) > cap:
+                            self._row_cache.popitem(last=False)
 
         return uniq_out[inv].reshape(*ids.shape, self.dim)
 
@@ -771,51 +859,154 @@ def _read_cold_into(fd, target, offset):
         offset += n
 
 
+def adaptive_cold_cache_bytes(
+    *,
+    pending_kv_bytes: int = 0,
+    total_cold_bytes: int = 0,
+    active_bytes: int | None = None,
+    working_set_bytes: int | None = None,
+    scratch_reserve_bytes: int = 768 << 20,
+    system_headroom_bytes: int = 2 << 30,
+    min_bytes: int = 256 << 20,
+    max_bytes: int | None = None,
+) -> int:
+    """Compute a memory-aware cold-expert residency budget from Apple Silicon working-set headroom."""
+    if working_set_bytes is None or active_bytes is None:
+        try:
+            import mlx.core as mx
+
+            info = mx.device_info() or {}
+            if working_set_bytes is None:
+                working_set_bytes = int(info.get("max_recommended_working_set_size", 0) or 0)
+                if working_set_bytes <= 0:
+                    mem_total = int(info.get("memory_size", 0) or 0)
+                    working_set_bytes = int(mem_total * 0.75) if mem_total > 0 else 0
+            if active_bytes is None:
+                active_bytes = int(mx.get_active_memory())
+        except Exception:
+            working_set_bytes = working_set_bytes or 0
+            active_bytes = active_bytes or 0
+    if working_set_bytes <= 0:
+        budget = int(min_bytes)
+    else:
+        cap = int(max_bytes) if max_bytes is not None else ((4 << 30) if working_set_bytes >= (22 << 30) else (2 << 30))
+        available = int(working_set_bytes) - int(active_bytes) - int(pending_kv_bytes) - int(scratch_reserve_bytes) - int(system_headroom_bytes)
+        budget = max(int(min_bytes), min(cap, int(available * 0.5))) if available > 0 else int(min_bytes)
+    if total_cold_bytes > 0:
+        budget = min(budget, int(total_cold_bytes))
+    return max(0, budget)
+
+
 class _LayerAdmission:
-    """Keep frequently routed experts through a full scan of the other layers."""
+    """Keep frequently routed experts per layer, separating decode hotness from prefill scans."""
 
     def __init__(self, layer, entries, limit):
-        self.sizes = {(layer, i): entry["nbytes"] for i, entry in entries.items()}
-        self.limit = limit
-        self.scores = np.zeros(len(entries), dtype=np.float32)
+        self.layer = int(layer)
+        self.sizes = {(layer, i): int(entry["nbytes"]) for i, entry in entries.items()}
+        self.limit = max(0, int(limit))
+        n = len(entries)
+        self.decode_scores = np.zeros(n, dtype=np.float32)
+        self.prefill_scores = np.zeros(n, dtype=np.float32)
+        self.scores = self.decode_scores  # Alias for telemetry/tests.
         self.slots = {key: i for i, key in enumerate(self.sizes)}
-        self.resident = {}
+        sizes_arr = np.array(list(self.sizes.values()), dtype=np.float32) if n else np.ones(1, dtype=np.float32)
+        mean_sz = float(sizes_arr.mean()) if n else 1.0
+        self._norm_inv = mean_sz / np.maximum(sizes_arr, 1.0)
+        self.resident: dict[tuple[int, int], _ColdRecord] = {}
         self.used = 0
 
-    def update(self, records):
-        # Count a routed expert once per batch. Decay keeps the cache responsive
-        # when the topic changes, without discarding uncached experts' scores.
-        self.scores *= 0.625
-        self.scores[[self.slots[key] for key in records]] += 1
-        candidates = self.resident | records
-        keep = {}
+    def _priority(self, key: tuple[int, int]) -> tuple[int, float]:
+        idx = self.slots[key]
+        d = float(self.decode_scores[idx])
+        p = float(self.prefill_scores[idx])
+        scale = float(self._norm_inv[idx])
+        if d > 1e-4:
+            return (1, d * scale)
+        return (0, p * scale)
+
+    def record_routing(self, unique_ids, counts, *, is_prefill: bool) -> None:
+        """Update routing frequency once per layer invocation from actual counts."""
+        layer = self.layer
+        slots = self.slots
+        if is_prefill:
+            self.prefill_scores *= 0.5
+            for eid, cnt in zip(np.asarray(unique_ids).tolist(), np.asarray(counts).tolist()):
+                idx = slots.get((layer, int(eid)))
+                if idx is not None:
+                    self.prefill_scores[idx] += float(cnt)
+        else:
+            self.decode_scores *= 0.625
+            for eid, cnt in zip(np.asarray(unique_ids).tolist(), np.asarray(counts).tolist()):
+                idx = slots.get((layer, int(eid)))
+                if idx is not None:
+                    self.decode_scores[idx] += float(cnt)
+
+    def _rebalance(self, candidates: dict[tuple[int, int], _ColdRecord]) -> int:
+        keep: dict[tuple[int, int], _ColdRecord] = {}
         used = 0
-        for key in sorted(candidates, key=lambda k: self.scores[self.slots[k]], reverse=True):
-            size = self.sizes[key]
-            if used + size <= self.limit:
-                keep[key] = candidates[key].retain()
-                used += size
+        limit = self.limit
+        if limit > 0 and candidates:
+            for key in sorted(candidates, key=self._priority, reverse=True):
+                size = self.sizes[key]
+                if used + size <= limit:
+                    keep[key] = candidates[key].retain()
+                    used += size
         delta = used - self.used
         self.used, self.resident = used, keep
         return delta
 
+    def set_limit(self, new_limit: int) -> int:
+        self.limit = max(0, int(new_limit))
+        if self.used <= self.limit:
+            return 0
+        return self._rebalance(self.resident)
+
+    def update(
+        self,
+        records: dict[tuple[int, int], _ColdRecord],
+        *,
+        update_scores: bool = True,
+        key_counts: dict[tuple[int, int], int] | None = None,
+    ) -> int:
+        if update_scores and records:
+            self.decode_scores *= 0.625
+            if key_counts is not None:
+                for key, cnt in key_counts.items():
+                    idx = self.slots.get(key)
+                    if idx is not None:
+                        self.decode_scores[idx] += float(cnt)
+            else:
+                self.decode_scores[[self.slots[key] for key in records]] += 1.0
+        return self._rebalance(self.resident | records)
+
 
 class ColdExpertBlobStore:
-    """Read aligned expert records concurrently with a bounded host cache."""
+    """Read aligned expert records concurrently outside cache locks with adaptive residency."""
 
     def __init__(
-        self, packed_dir: Path, layer_metas: list[dict[str, Any]], max_cache_bytes: int = 256 * 1024 * 1024,
-        *, cache_by_layer: bool = False,
+        self,
+        packed_dir: Path,
+        layer_metas: list[dict[str, Any]],
+        max_cache_bytes: int = 256 * 1024 * 1024,
+        *,
+        cache_by_layer: bool = False,
+        adaptive: bool = False,
     ):
         self.dir = Path(packed_dir)
-        self.max_cache_bytes = int(max_cache_bytes)
+        self.max_cache_bytes = max(0, int(max_cache_bytes))
+        self.cache_by_layer = bool(cache_by_layer)
+        self.adaptive = bool(adaptive)
         self._lock = Lock()
+        self._cond = Condition(self._lock)
+        self._active_reads = 0
+        self._closed = False
         self._readers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="cold-expert")
         self.cur_bytes = 0
         self._cache: OrderedDict[tuple[int, int], _ColdRecord] = OrderedDict()
         self._fds: dict[int, int] = {}
         self._index: dict[int, dict[int, dict[str, Any]]] = {}
         self._admission: dict[int, _LayerAdmission] = {}
+        self._total_cold_bytes = 0
         self.hits = 0
         self.misses = 0
         self.bytes_read = 0
@@ -826,7 +1017,9 @@ class ColdExpertBlobStore:
                 cfile = exp.get("cold_file")
                 if cfile:
                     self._fds[li] = os.open(str(self.dir / cfile), os.O_RDONLY)
-                    self._index[li] = {int(k): v for k, v in exp.get("cold_index", {}).items()}
+                    idx = {int(k): v for k, v in exp.get("cold_index", {}).items()}
+                    self._index[li] = idx
+                    self._total_cold_bytes += sum(int(v["nbytes"]) for v in idx.values())
             if cache_by_layer and self.max_cache_bytes > 0 and self._index:
                 share = self.max_cache_bytes // len(self._index)
                 self._admission = {li: _LayerAdmission(li, index, share) for li, index in self._index.items()}
@@ -834,32 +1027,89 @@ class ColdExpertBlobStore:
             self.close()
             raise
 
+    def set_max_cache_bytes(self, max_cache_bytes: int) -> None:
+        """Resize the cold-expert cache budget dynamically, trimming over-limit experts immediately."""
+        limit = max(0, int(max_cache_bytes))
+        with self._lock:
+            self.max_cache_bytes = limit
+            if self.cache_by_layer and self._index:
+                if limit <= 0:
+                    self._admission.clear()
+                    self.cur_bytes = 0
+                    return
+                share = limit // len(self._index)
+                if not self._admission:
+                    self._admission = {li: _LayerAdmission(li, index, share) for li, index in self._index.items()}
+                else:
+                    for adm in self._admission.values():
+                        self.cur_bytes += adm.set_limit(share)
+            else:
+                while self.cur_bytes > limit and self._cache:
+                    (layer, expert), _ = self._cache.popitem(last=False)
+                    self.cur_bytes -= self._index[layer][expert]["nbytes"]
+
+    def adapt_budget(
+        self,
+        *,
+        pending_kv_bytes: int = 0,
+        active_bytes: int | None = None,
+        working_set_bytes: int | None = None,
+    ) -> int:
+        """Recompute and apply the adaptive cold-expert cache budget for current memory headroom."""
+        target = adaptive_cold_cache_bytes(
+            pending_kv_bytes=pending_kv_bytes,
+            total_cold_bytes=self._total_cold_bytes,
+            active_bytes=active_bytes,
+            working_set_bytes=working_set_bytes,
+        )
+        # Always shrink promptly when pressure rises; grow when headroom increases meaningfully.
+        if target < self.max_cache_bytes or (target - self.max_cache_bytes) >= (64 << 20):
+            self.set_max_cache_bytes(target)
+        return self.max_cache_bytes
+
+    def begin_layer(self, layer_idx: int, unique_ids, counts, *, is_prefill: bool) -> None:
+        """Record full-layer routing counts once per layer invocation before batch reads."""
+        with self._lock:
+            adm = self._admission.get(layer_idx)
+            if adm is not None:
+                adm.record_routing(unique_ids, counts, is_prefill=is_prefill)
+
     def close(self) -> None:
         with self._lock:
-            self._readers.shutdown(wait=True)
-            for fd in self._fds.values():
-                os.close(fd)
+            self._closed = True
+            while self._active_reads > 0:
+                self._cond.wait()
+            readers = self._readers
+            fds = list(self._fds.values())
             self._fds.clear()
             self._cache.clear()
             self._admission.clear()
             self.cur_bytes = 0
+        readers.shutdown(wait=True)
+        for fd in fds:
+            os.close(fd)
 
     def get_expert_raw(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
         """Return a parsed NumPy record for one cold expert."""
         return self.get_experts_raw(layer_idx, [expert_id])[0]
 
-    def get_experts_raw(self, layer_idx: int, expert_ids) -> list[dict[str, Any]]:
-        """Read independent misses concurrently and return records in router order."""
+    def get_experts_raw(self, layer_idx: int, expert_ids, *, update_admission: bool = True) -> list[dict[str, Any]]:
+        """Read independent misses concurrently outside cache locks and return records in router order."""
         keys = [(layer_idx, int(e)) for e in expert_ids]
-        with self._lock:
-            records = self._fetch(layer_idx, keys)
-            for key, record in records.items():
-                if record.parsed is None:
-                    record.parsed = self._parse(self._index[layer_idx][key[1]], record.raw)
-            return [records[key].parsed for key in keys]
+        records = self._fetch(layer_idx, keys, update_admission=update_admission)
+        for key, record in records.items():
+            if record.parsed is None:
+                record.parsed = self._parse(self._index[layer_idx][key[1]], record.raw)
+        return [records[key].parsed for key in keys]
 
-    def get_experts_packed(self, layer_idx: int, unique_ids) -> tuple[np.ndarray, np.ndarray]:
-        """Read distinct experts into one contiguous byte buffer and return their start offsets."""
+    def get_experts_packed(
+        self,
+        layer_idx: int,
+        unique_ids,
+        *,
+        update_admission: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Read distinct experts into one contiguous byte buffer outside cache locks."""
         keys = [(layer_idx, int(e)) for e in unique_ids]
         if len(set(keys)) != len(keys):
             raise ValueError("Packed expert IDs must be unique")
@@ -868,51 +1118,88 @@ class ColdExpertBlobStore:
         batch = np.empty(int(offsets[-1]), dtype=np.uint8)
         data = memoryview(batch)
         targets = {key: data[offsets[i]:offsets[i + 1]] for i, key in enumerate(keys)}
-        with self._lock:
-            self._fetch(layer_idx, keys, targets)
+        self._fetch(layer_idx, keys, targets, update_admission=update_admission)
         return batch, offsets[:-1]
 
-    def _fetch(self, layer_idx, keys, targets=None):
-        admission = self._admission.get(layer_idx)
-        cached = admission.resident if admission is not None else self._cache
-        records = {key: cached.get(key) for key in keys}
-        missing = [key for key, record in records.items() if record is None]
+    def _fetch(self, layer_idx, keys, targets=None, *, update_admission: bool = True):
+        key_counts: dict[tuple[int, int], int] = {}
+        unique_keys: list[tuple[int, int]] = []
+        for k in keys:
+            if k in key_counts:
+                key_counts[k] += 1
+            else:
+                key_counts[k] = 1
+                unique_keys.append(k)
 
-        def read(key):
-            layer, expert = key
-            entry = self._index[layer][expert]
-            if targets is None:
-                return _pread_exact(self._fds[layer], entry["nbytes"], entry["offset"])
-            _read_cold_into(self._fds[layer], targets[key], entry["offset"])
-            return targets[key]
+        # Phase 1: check cache hits and pin active read count under lock (no storage I/O held under lock).
+        with self._lock:
+            if self._closed or layer_idx not in self._fds:
+                raise OSError(f"ColdExpertBlobStore is closed for layer {layer_idx}")
+            fd = self._fds[layer_idx]
+            index = self._index[layer_idx]
+            admission = self._admission.get(layer_idx)
+            cached = admission.resident if admission is not None else self._cache
+            records: dict[tuple[int, int], _ColdRecord | None] = {key: cached.get(key) for key in unique_keys}
+            missing = [(key, index[key[1]]) for key in unique_keys if records[key] is None]
+            self._active_reads += 1
 
-        # Copy hits while the workers fill the other regions. Only the caller touches the cache.
-        buffers = map(read, missing) if len(missing) <= 1 else self._readers.map(read, missing)
-        if targets is not None:
-            for key, record in records.items():
-                if record is not None:
-                    targets[key][:] = record.raw
-        for key, raw in zip(missing, buffers, strict=True):
-            self.bytes_read += len(raw)
-            records[key] = _ColdRecord(raw)
-        self.misses += len(missing)
-        self.hits += len(keys) - len(missing)
-        if records and admission is not None:
-            self.cur_bytes += admission.update(records)
+        # Phase 2: perform all pread/preadv storage I/O and memcpy completely outside self._lock.
+        fetched_pairs: list[tuple[tuple[int, int], bytes | memoryview]] = []
+        try:
+            def read(item):
+                key, entry = item
+                if targets is None:
+                    return _pread_exact(fd, entry["nbytes"], entry["offset"])
+                _read_cold_into(fd, targets[key], entry["offset"])
+                return targets[key]
+
+            buffers = map(read, missing) if len(missing) <= 1 else self._readers.map(read, missing)
+            if targets is not None:
+                for key, record in records.items():
+                    if record is not None:
+                        targets[key][:] = record.raw
+            for (key, _), raw in zip(missing, buffers, strict=True):
+                fetched_pairs.append((key, raw))
+        finally:
+            with self._lock:
+                self._active_reads -= 1
+                if self._active_reads == 0 and self._closed:
+                    self._cond.notify_all()
+
+        # Phase 3: update stats and admission/LRU metadata under lock.
+        with self._lock:
+            for key, raw in fetched_pairs:
+                self.bytes_read += len(raw)
+                records[key] = _ColdRecord(raw)
+            n_miss = len(fetched_pairs)
+            self.misses += n_miss
+            self.hits += len(keys) - n_miss
+            if self._closed:
+                return records
+            admission = self._admission.get(layer_idx)
+            if records and admission is not None:
+                self.cur_bytes += admission.update(
+                    records,
+                    update_scores=update_admission,
+                    key_counts=key_counts,
+                )
+                return records
+            if self.max_cache_bytes > 0:
+                for key in keys:
+                    if key in self._cache:
+                        self._cache.move_to_end(key)
+                        continue
+                    size = self._index[layer_idx][key[1]]["nbytes"]
+                    if size > self.max_cache_bytes:
+                        continue
+                    rec = records[key]
+                    assert rec is not None
+                    self._cache[key] = rec.retain()
+                    self.cur_bytes += size
+                    while self.cur_bytes > self.max_cache_bytes:
+                        (layer, expert), _ = self._cache.popitem(last=False)
+                        self.cur_bytes -= self._index[layer][expert]["nbytes"]
             return records
-        for key in keys:
-            if key in self._cache:
-                self._cache.move_to_end(key)
-                continue
-            size = self._index[layer_idx][key[1]]["nbytes"]
-            if size > self.max_cache_bytes:
-                continue
-            self._cache[key] = records[key].retain()
-            self.cur_bytes += size
-            while self.cur_bytes > self.max_cache_bytes:
-                (layer, expert), _ = self._cache.popitem(last=False)
-                self.cur_bytes -= self._index[layer][expert]["nbytes"]
-        return records
 
     @staticmethod
     def _parse(entry, raw):

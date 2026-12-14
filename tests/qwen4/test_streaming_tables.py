@@ -120,3 +120,94 @@ def test_ngram_hashes_respect_eos_and_signed_wraparound(order):
     tail, resumed = compute_qwen4_ngram_ids_np(ids[:, 3:], prefix, *args)
     np.testing.assert_array_equal(np.concatenate([first, tail], axis=1), expected)
     np.testing.assert_array_equal(resumed, new)
+
+
+def test_streamed_embedding_cpu_row_cache_hits_and_evicts_exact(tmp_path):
+    rng = np.random.default_rng(77)
+    size, dim = 24, 64
+    dense = mx.array(rng.normal(size=(size, dim)).astype(np.float32), dtype=mx.bfloat16)
+    meta = {"shape": [size, dim], "buckets": [{"bucket": 0, "fmt": "fp16", "rows": size}]}
+    (tmp_path / "embed_meta.json").write_text(json.dumps(meta))
+    mx.save_safetensors(str(tmp_path / "embed_packed.safetensors"), {"b0.dense": dense})
+
+    streamed = PackedQwen4EmbedMLX(tmp_path, {}, gpu_resident=False)
+    try:
+        st = streamed._stream
+        assert st is not None
+        # Limit cache to 4 rows to verify both hits and LRU eviction.
+        st._max_cache_rows = 4
+        r1 = streamed.lookup_np(np.array([[3, 5, 3]], dtype=np.int64))
+        assert st.disk_reads == 2 and st.cache_hits == 0
+        r2 = streamed.lookup_np(np.array([[3]], dtype=np.int64))
+        r3 = streamed.lookup_np(np.array([[5, 3]], dtype=np.int64))
+        assert st.disk_reads == 2 and st.cache_hits == 3
+        assert mx.array_equal(r2, dense[mx.array([[3]])]).item()
+        assert mx.array_equal(r1[:, :1], r2).item()
+        assert mx.array_equal(r3[:, 1:], r2).item()
+        # Inserting 4 new rows evicts earlier entries cleanly.
+        streamed.lookup_np(np.array([[10, 11, 12, 13]], dtype=np.int64))
+        assert len(st._cache) == 4
+        assert st.disk_reads == 6
+    finally:
+        streamed.close()
+
+
+def test_ple_skips_const_bucket_ranks_and_uses_bounded_row_cache(tmp_path, monkeypatch):
+    rng = np.random.default_rng(101)
+    block, dim = 64, 32
+    bucket_ids = np.array([2, 3] * 128 + [0] * 128 + [1] * 128, dtype=np.uint8)
+    offsets = np.array([np.bincount(bucket_ids[:i], minlength=4) for i in range(0, 512, block)], dtype="<u4")
+    (tmp_path / "ple_ngram_index.bin").write_bytes(bucket_ids.tobytes() + offsets.tobytes())
+    rows = np.zeros((len(bucket_ids), dim), dtype=np.float32)
+    buckets, tensors = [], {}
+    data = bytearray()
+    lut = np.linspace(-1, 1, 16, dtype=np.float32)
+    for index, fmt in enumerate(["lm4", "lm4", "mean", "zero"]):
+        mask = bucket_ids == index
+        count = int(mask.sum())
+        entry = {"fmt": fmt, "rows": count, "byte_offset": len(data)}
+        if fmt == "lm4":
+            entry["row_bytes"] = dim // 2 + 2
+            codes = rng.integers(0, 16, size=(count, dim), dtype=np.uint8)
+            scales = rng.uniform(0.1, 0.4, size=(count, 1)).astype("<f2")
+            signs = rng.choice([-1, 1], size=dim).astype(np.float32)
+            tensors[f"b{index}.s_in"] = mx.array(signs)
+            packed = codes[:, ::2] | (codes[:, 1::2] << 4)
+            data.extend(np.concatenate([packed, scales.view(np.uint8)], axis=1).tobytes())
+            rows[mask] = fwht_pow2_np(lut[codes] * scales) * signs
+        elif fmt == "mean":
+            mean = rng.normal(size=dim).astype(np.float32)
+            tensors[f"b{index}.mean"] = mx.array(mean)
+            rows[mask] = mean
+        buckets.append(entry)
+    meta = {"num_rows": len(rows), "dim": dim, "block_rows": block, "n_buckets": len(buckets), "buckets": buckets}
+    (tmp_path / "ple_ngram_meta.json").write_text(json.dumps(meta))
+    (tmp_path / "ple_ngram.bin").write_bytes(data)
+    mx.save_safetensors(str(tmp_path / "ple_ngram_meta.safetensors"), tensors)
+
+    reader = PLETableReader(tmp_path, {"lm4": lut}, 0.0, io_workers=2, row_cache_mb=0.01)
+    try:
+        # Query ONLY mean/zero rows -> np.count_nonzero must never be called!
+        orig_cnz = np.count_nonzero
+        calls = [0]
+
+        def tracked_cnz(*a, **kw):
+            calls[0] += 1
+            return orig_cnz(*a, **kw)
+
+        monkeypatch.setattr(np, "count_nonzero", tracked_cnz)
+        const_ids = np.arange(0, 256, dtype=np.int64).reshape(2, 128)
+        np.testing.assert_array_equal(reader.lookup_rows(const_ids), rows[const_ids])
+        assert calls[0] == 0
+        monkeypatch.setattr(np, "count_nonzero", orig_cnz)
+
+        # Query non-const rows twice -> second lookup served from bounded decoded-row cache (0 extra disk reads).
+        hot_ids = np.arange(256, 280, dtype=np.int64).reshape(1, 24)
+        np.testing.assert_array_equal(reader.lookup_rows(hot_ids), rows[hot_ids])
+        reads_after_first = reader.disk_reads
+        assert reads_after_first == 24
+        np.testing.assert_array_equal(reader.lookup_rows(hot_ids), rows[hot_ids])
+        assert reader.disk_reads == reads_after_first
+        assert reader.ram_hits == 24
+    finally:
+        reader.close()

@@ -75,7 +75,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
       - `grouped`: T=2..8 (up to 64 slots, pre-compacted plan, low-reg c3/c4, lpr=8 RPS=4 SG=8 -> 12.6ms!)
     """
     if lpr is None:
-        lpr = 8 if (t_mode == "grouped" or n == 1152) else 16
+        lpr = 8 if (t_mode in ("grouped", "grouped_sorted", "grouped_sorted_tok") or n == 1152) else 16
     assert n % 16 == 0
     lpr = math.gcd(n // 16, lpr)
     iters = n // (lpr * 16)
@@ -87,25 +87,36 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
     has_ht3 = 2 in fids
     has_nv = 7 in fids
 
-    if t_mode == "grouped":
+    if t_mode in ("grouped", "grouped_sorted", "grouped_sorted_tok"):
         # Pre-planned lean half-warp mc=4 with low-register 2-pass c3/c4 and zero compaction inside MoE!
+        is_sorted = t_mode != "grouped"
+        has_tok_map = t_mode == "grouped_sorted_tok"
         H = [f"#define SG {sg}u\n#define RPS {rps}u\n"]
         ha = H.append
+        slot_param = "uint base" if is_sorted else "uint x_div, uint packed"
         for fid in fids:
             for c_val in (1, 2, 3, 4):
                 inner_rps = (rps // 2) if (c_val >= 3 and rps >= 4) else rps
                 n_passes = rps // inner_rps
+                tok_param = ("".join(f"uint xr{b}, " for b in range(c_val))) if has_tok_map else ""
                 if fid == 7:
                     wpr_nv, spr_nv = n // 8, n // 16
                     ha(
                         f"inline void umoe_pp7_c{c_val}("
                         "const device half* x_raw, const device uint* ecodes, const device uchar* env_scales, float eouter, "
                         "const threadgroup half2* tg_e2m1p, const threadgroup half* tg_e4m3, "
-                        "device float* y, uint r0, uint m_rows, uint y_stride, uint x_div, uint packed, uint hl) {"
+                        f"device float* y, {tok_param}uint r0, uint m_rows, uint y_stride, {slot_param}, uint hl) {{"
                     )
                     for b in range(c_val):
-                        ha(f"    const uint s{b} = (packed >> {b * 8}u) & 0xFFu;")
-                        ha(f"    const device half* xp{b} = x_raw + (ulong)((x_div == 1u) ? s{b} : ((x_div == 8u) ? (s{b} >> 3) : (s{b} / x_div))) * {n}u;")
+                        if has_tok_map:
+                            ha(f"    const uint s{b} = base + {b}u;")
+                            ha(f"    const device half* xp{b} = x_raw + (ulong)xr{b} * {n}u;")
+                        elif is_sorted:
+                            ha(f"    const uint s{b} = base + {b}u;")
+                            ha(f"    const device half* xp{b} = x_raw + (ulong)s{b} * {n}u;")
+                        else:
+                            ha(f"    const uint s{b} = (packed >> {b * 8}u) & 0xFFu;")
+                            ha(f"    const device half* xp{b} = x_raw + (ulong)((x_div == 1u) ? s{b} : ((x_div == 8u) ? (s{b} >> 3) : (s{b} / x_div))) * {n}u;")
                     if n_passes > 1:
                         ha(f"    for (uint pp = 0; pp < {n_passes}u; pp++) {{ const uint rb0 = r0 + pp * {inner_rps}u;")
                     else:
@@ -147,11 +158,18 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
                     "const device half* x, const device uint* ecodes, const device half* escales, "
                     "const threadgroup half4* tg_ht1, const threadgroup half4* tg_ht2, const threadgroup half2* tg_ht3, "
                     f"{_rtr_params(stage_rtr)}const device half* scalar_luts, "
-                    "device float* y, uint r0, uint m_rows, uint y_stride, uint x_div, uint packed, uint hl) {"
+                    f"device float* y, {tok_param}uint r0, uint m_rows, uint y_stride, {slot_param}, uint hl) {{"
                 )
                 for b in range(c_val):
-                    ha(f"    const uint s{b} = (packed >> {b * 8}u) & 0xFFu;")
-                    ha(f"    const device half* xp{b} = x + (ulong)(s{b} / x_div) * {n}u;")
+                    if has_tok_map:
+                        ha(f"    const uint s{b} = base + {b}u;")
+                        ha(f"    const device half* xp{b} = x + (ulong)xr{b} * {n}u;")
+                    elif is_sorted:
+                        ha(f"    const uint s{b} = base + {b}u;")
+                        ha(f"    const device half* xp{b} = x + (ulong)s{b} * {n}u;")
+                    else:
+                        ha(f"    const uint s{b} = (packed >> {b * 8}u) & 0xFFu;")
+                        ha(f"    const device half* xp{b} = x + (ulong)(s{b} / x_div) * {n}u;")
                 if n_passes > 1:
                     ha(f"    for (uint pp = 0; pp < {n_passes}u; pp++) {{ const uint rb0 = r0 + pp * {inner_rps}u;")
                 else:
@@ -221,7 +239,7 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
         _emit_rtr_bindings(a, fids, "tid", sg * 32, stage_rtr)
         if has_ht1 or has_ht2 or has_ht3 or has_nv or stage_rtr:
             a("threadgroup_barrier(mem_flags::mem_threadgroup);")
-        a("const uint n_act = plan[0];")
+        a("const uint n_act = meta[3];" if is_sorted else "const uint n_act = plan[0];")
         a("const uint blocks_per_u = (m_rows + RPS - 1u) / RPS;")
         a("const uint total_blocks = n_act * blocks_per_u;")
         a(f"const uint blocks_per_tg = SG * {groups_per_simd}u;")
@@ -229,7 +247,15 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
         a(f"    const uint gb = rb_i * blocks_per_tg + simd * {groups_per_simd}u + hw;")
         a("    if (gb >= total_blocks) continue;")
         a("    const uint u = gb / blocks_per_u, r0 = (gb - u * blocks_per_u) * RPS;")
-        a("    const uint ec = plan[1u + u], eid = ec & 0xFFu, cnt = ec >> 8u, p0 = plan[meta[3] + u];")
+        if is_sorted:
+            a("    const uint eid = plan[u * 3u + 0u], p0 = plan[u * 3u + 1u], cnt = plan[u * 3u + 2u];")
+        else:
+            a("    const uint ec = plan[1u + u], eid = ec & 0xFFu, cnt = ec >> 8u, p0 = plan[meta[3] + u];")
+        if has_tok_map:
+            a("    const uint rx0 = slot_tok[p0];")
+            a("    const uint rx1 = (cnt > 1u) ? slot_tok[p0 + 1u] : 0u;")
+            a("    const uint rx2 = (cnt > 2u) ? slot_tok[p0 + 2u] : 0u;")
+            a("    const uint rx3 = (cnt > 3u) ? slot_tok[p0 + 3u] : 0u;")
         if n_rg > 1:
             a(f"    const uint rg = r0 / rg_sz, r_loc = r0 - rg * rg_sz, idx_rg = eid * {n_rg}u + rg;")
             a("    const uint fid = exp_fid[idx_rg], m_grp = rg_sz;")
@@ -242,30 +268,36 @@ def _make_unified_moe_kernel(n: int, fids: tuple[int, ...], t_mode: str, rps: in
             a("    const device uint* ecodes = codes + exp_code_off[eid];")
             a("    const device half* escales = scales + exp_scale_off[eid];")
             a("    device float* y_ptr = y;")
+        slot_arg = "p0" if is_sorted else "x_div, p0"
+        def _targs(c_val: int) -> str:
+            return ("".join(f"rx{b}, " for b in range(c_val))) if has_tok_map else ""
         a("    switch (fid) {")
         for fid in fids:
             a(f"        case {fid}u:")
             if fid == 7:
                 a("            { const device uchar* env_s = nv_scales + exp_nv_scale_off[eid]; const float eout = nv_outer[eid];")
-                a("              if (cnt == 1u) umoe_pp7_c1(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a("              else if (cnt == 2u) umoe_pp7_c2(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a("              else if (cnt == 3u) umoe_pp7_c3(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a("              else umoe_pp7_c4(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl); }")
+                a(f"              if (cnt == 1u) umoe_pp7_c1(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, {_targs(1)}r_loc, m_grp, m_rows, {slot_arg}, hl);")
+                a(f"              else if (cnt == 2u) umoe_pp7_c2(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, {_targs(2)}r_loc, m_grp, m_rows, {slot_arg}, hl);")
+                a(f"              else if (cnt == 3u) umoe_pp7_c3(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, {_targs(3)}r_loc, m_grp, m_rows, {slot_arg}, hl);")
+                a(f"              else umoe_pp7_c4(x_raw, ecodes, env_s, eout, tg_e2m1p, tg_e4m3, y_ptr, {_targs(4)}r_loc, m_grp, m_rows, {slot_arg}, hl); }}")
             else:
-                a(f"            if (cnt == 1u) umoe_pp{fid}_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a(f"            else if (cnt == 2u) umoe_pp{fid}_c2(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a(f"            else if (cnt == 3u) umoe_pp{fid}_c3(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
-                a(f"            else umoe_pp{fid}_c4(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, r_loc, m_grp, m_rows, x_div, p0, hl);")
+                a(f"            if (cnt == 1u) umoe_pp{fid}_c1(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, {_targs(1)}r_loc, m_grp, m_rows, {slot_arg}, hl);")
+                a(f"            else if (cnt == 2u) umoe_pp{fid}_c2(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, {_targs(2)}r_loc, m_grp, m_rows, {slot_arg}, hl);")
+                a(f"            else if (cnt == 3u) umoe_pp{fid}_c3(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, {_targs(3)}r_loc, m_grp, m_rows, {slot_arg}, hl);")
+                a(f"            else umoe_pp{fid}_c4(x, ecodes, escales, tg_ht1, tg_ht2, tg_ht3, tv_rtr1, tv_rtr2, tv_rtr3, scalar_luts, y_ptr, {_targs(4)}r_loc, m_grp, m_rows, {slot_arg}, hl);")
             a("            break;")
         a("    }")
         a("}")
         in_names = ["x", "codes", "scales", "exp_fid", "exp_code_off", "exp_scale_off", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "scalar_luts", "plan", "meta"]
+        if has_tok_map:
+            in_names.append("slot_tok")
         if has_nv:
             in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
         tag = "_".join(str(f) for f in fids)
         nv_sfx = "_nvp2" if has_nv else ""
+        mode_sfx = {"grouped": "", "grouped_sorted": "_gs", "grouped_sorted_tok": "_gst"}[t_mode]
         return mx.fast.metal_kernel(
-            name=f"ink_umoe_pp_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{nv_sfx}",
+            name=f"ink_umoe_pp{mode_sfx}_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{nv_sfx}",
             input_names=in_names,
             output_names=["y"],
             header="\n".join(H),

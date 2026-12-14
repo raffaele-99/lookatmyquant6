@@ -206,6 +206,15 @@ def _moe_reduce_c(dn_out: mx.array, top_w: mx.array, sh: mx.array, N: int, k: in
 
 
 @mx.compile
+def _moe_gather_reduce_c(
+    dn_out: mx.array, order: mx.array, top_w: mx.array, sh: mx.array, N: int, k: int, H: int
+) -> mx.array:
+    """Fused inverse-permutation gather + router-order weighted sum + shared residual."""
+    routed = mx.sum(dn_out[order].reshape(N, k, H) * mx.expand_dims(top_w, axis=-1), axis=1).astype(sh.dtype)
+    return routed + sh
+
+
+@mx.compile
 def _rope_single_c(q: mx.array, cos: mx.array, sin: mx.array, axis: int) -> mx.array:
     c = mx.expand_dims(cos, axis=axis)
     s = mx.expand_dims(sin, axis=axis)
@@ -265,6 +274,7 @@ __all__ = [
     "_hc_mix_c",
     "_hc_q_body_c",
     "_hc_silu_div_c",
+    "_moe_gather_reduce_c",
     "_moe_reduce_c",
     "_moe_route_c",
     "_pc_swiglu_c",

@@ -470,13 +470,13 @@ class PackedQwen4MoEMLX:
         k = self.cfg.num_experts_per_tok
         kth = min(k, self.E - 1)  # argpartition needs an in-range index even when routing to every expert.
 
-        sh_g, sh_u = self.shared_gu_fused(x)
-        sh = self.shared_down(_shared_swiglu_c(sh_g, sh_u))
-        sh = _fa_gate_c(sh, _steering_linear(x, self.shared_gate_w))
-
-        part, top_w = _moe_route_c(x, self.router_w, k, kth, self.cfg.norm_topk_prob)
-
         if self._split_experts is not None:
+            # Submit router evaluation first so GPU starts routing while host builds the shared-expert graph.
+            part, top_w = _moe_route_c(x, self.router_w, k, kth, self.cfg.norm_topk_prob)
+            mx.async_eval(part)
+            sh_g, sh_u = self.shared_gu_fused(x)
+            sh = self.shared_down(_shared_swiglu_c(sh_g, sh_u))
+            sh = _fa_gate_c(sh, _steering_linear(x, self.shared_gate_w))
             # A final single-token chunk uses the original T=1 reduction order.
             block = max(1, _MAX_ROUTED_SLOTS // k)
             tail = N % block
@@ -485,6 +485,12 @@ class PackedQwen4MoEMLX:
                 last = self._split_experts(x[-tail:], part[-tail:], top_w[-tail:], sh[-tail:])
                 return mx.concatenate([main, last]).reshape(B, T, H)
             return self._split_experts(x, part, top_w, sh).reshape(B, T, H)
+
+        sh_g, sh_u = self.shared_gu_fused(x)
+        sh = self.shared_down(_shared_swiglu_c(sh_g, sh_u))
+        sh = _fa_gate_c(sh, _steering_linear(x, self.shared_gate_w))
+
+        part, top_w = _moe_route_c(x, self.router_w, k, kth, self.cfg.norm_topk_prob)
 
         if self._fast_moe:
             # The sorted MPP planner uses 32-bit slot indices. Limit the intermediate

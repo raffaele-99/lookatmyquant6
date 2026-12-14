@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any, BinaryIO
 
 import numpy as np
 
 from .codec import _pread_exact
+
+_DEFAULT_EMBED_CACHE_BYTES = 32 * 1024 * 1024
 
 
 _INDEX_DTYPES = {
@@ -26,6 +30,16 @@ class StreamingEmbedding:
     base_offset: int
     dtype: str
     local_rows: np.ndarray | None
+    max_cache_bytes: int = _DEFAULT_EMBED_CACHE_BYTES
+    _cache: OrderedDict[int, bytes] = field(default_factory=OrderedDict, init=False, repr=False)
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _max_cache_rows: int = field(default=0, init=False, repr=False)
+    cache_hits: int = field(default=0, init=False, repr=False)
+    disk_reads: int = field(default=0, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        row_bytes = max(1, self.dim * 2)
+        self._max_cache_rows = max(0, int(self.max_cache_bytes) // row_bytes)
 
     @classmethod
     def open_if_dense(cls, path: Path, meta: dict[str, Any]) -> StreamingEmbedding | None:
@@ -99,20 +113,72 @@ class StreamingEmbedding:
         if ids.dtype.kind not in "iu":
             raise IndexError("Embedding token ID outside vocabulary")
         row_bytes = self.dim * 2
+        cap = self._max_cache_rows
         if ids.size == 1:
             token = int(ids.item())
             if not 0 <= token < self.vocab_size:
                 raise IndexError("Embedding token ID outside vocabulary")
             row = token if self.local_rows is None else int(self.local_rows[token])
+            if cap > 0:
+                with self._lock:
+                    cached = self._cache.get(row)
+                    if cached is not None:
+                        self._cache.move_to_end(row)
+                        self.cache_hits += 1
+                        return np.frombuffer(cached, dtype="<u2").reshape(*ids.shape, self.dim)
             raw = _pread_exact(fd, row_bytes, self.base_offset + row * row_bytes)
+            if cap > 0:
+                with self._lock:
+                    self.disk_reads += 1
+                    self._cache[row] = raw
+                    self._cache.move_to_end(row)
+                    if len(self._cache) > cap:
+                        self._cache.popitem(last=False)
+            else:
+                self.disk_reads += 1
             return np.frombuffer(raw, dtype="<u2").reshape(*ids.shape, self.dim)
 
         tokens, inverse = np.unique(ids.reshape(-1), return_inverse=True)
         if tokens.size and (tokens[0] < 0 or tokens[-1] >= self.vocab_size):
             raise IndexError("Embedding token ID outside vocabulary")
-        rows = tokens if self.local_rows is None else self.local_rows[tokens]
-        raw = b"".join(_pread_exact(fd, row_bytes, self.base_offset + row * row_bytes) for row in rows.tolist())
-        bits = np.frombuffer(raw, dtype="<u2").reshape(len(rows), self.dim)
+        rows = (tokens if self.local_rows is None else self.local_rows[tokens]).tolist()
+        if not rows:
+            return np.empty((*ids.shape, self.dim), dtype="<u2")
+        if cap <= 0:
+            raw = b"".join(_pread_exact(fd, row_bytes, self.base_offset + row * row_bytes) for row in rows)
+            self.disk_reads += len(rows)
+            bits = np.frombuffer(raw, dtype="<u2").reshape(len(rows), self.dim)
+            return bits[inverse].reshape(*ids.shape, self.dim)
+
+        chunks: list[bytes | None] = [None] * len(rows)
+        missing: list[tuple[int, int]] = []
+        with self._lock:
+            for idx, row in enumerate(rows):
+                cached = self._cache.get(row)
+                if cached is not None:
+                    self._cache.move_to_end(row)
+                    chunks[idx] = cached
+                else:
+                    missing.append((idx, row))
+            self.cache_hits += len(rows) - len(missing)
+
+        fetched: list[tuple[int, int, bytes]] = []
+        for idx, row in missing:
+            raw = _pread_exact(fd, row_bytes, self.base_offset + row * row_bytes)
+            chunks[idx] = raw
+            fetched.append((idx, row, raw))
+
+        if fetched:
+            with self._lock:
+                self.disk_reads += len(fetched)
+                for _, row, raw in fetched:
+                    self._cache[row] = raw
+                    self._cache.move_to_end(row)
+                    if len(self._cache) > cap:
+                        self._cache.popitem(last=False)
+
+        raw_all = b"".join(c for c in chunks if c is not None)
+        bits = np.frombuffer(raw_all, dtype="<u2").reshape(len(rows), self.dim)
         return bits[inverse].reshape(*ids.shape, self.dim)
 
     def lookup(self, ids: np.ndarray) -> np.ndarray:
@@ -123,5 +189,7 @@ class StreamingEmbedding:
         return bits.view("<f2").astype(np.float32)
 
     def close(self) -> None:
+        with self._lock:
+            self._cache.clear()
         self.file.close()
         self.local_rows = None
