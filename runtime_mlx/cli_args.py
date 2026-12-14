@@ -67,8 +67,18 @@ def validate_draft_args(args: argparse.Namespace) -> None:
 
 
 def add_qwen4_args(parser: argparse.ArgumentParser) -> None:
-    """Register Qwen4 split-router and PLE n-gram table CLI options."""
+    """Register Qwen4 split-router, GPU expert cache, and PLE n-gram table CLI options."""
     parser.add_argument("--router-mode", help="split Qwen4 router mode (see available modes in lamq6 info)")
+    parser.add_argument(
+        "--gpu-expert-cache-mb",
+        type=int,
+        default=None,
+        metavar="MB",
+        help=(
+            "dynamic GPU LRU expert cache budget in MiB for split Qwen4 checkpoints "
+            "(default: LAMQ_QWEN4_GPU_EXPERT_CACHE_MB or 0)"
+        ),
+    )
     parser.add_argument(
         "--ple-ram-mb",
         type=float,
@@ -89,6 +99,13 @@ def add_qwen4_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="apply the Swift-Qwen4-35B-A3B BF16 attention overlay (whole checkpoints only)",
     )
+
+
+def validate_qwen4_args(args: argparse.Namespace) -> None:
+    """Reject invalid Qwen4 CLI options."""
+    cache_mb = getattr(args, "gpu_expert_cache_mb", None)
+    if cache_mb is not None and cache_mb < 0:
+        raise ValueError("--gpu-expert-cache-mb must be nonnegative")
 
 
 def add_vision_args(parser: argparse.ArgumentParser) -> None:
@@ -116,6 +133,8 @@ def qwen4_load_kwargs(args: argparse.Namespace) -> dict:
     options: dict = {}
     if getattr(args, "router_mode", None) is not None:
         options["router_mode"] = args.router_mode
+    if getattr(args, "gpu_expert_cache_mb", None) is not None:
+        options["gpu_expert_cache_mb"] = int(args.gpu_expert_cache_mb)
     if getattr(args, "ple_ram_mb", 0.0):
         options["ple_ram_mb"] = args.ple_ram_mb
     if getattr(args, "ple_table", None) is not None:
@@ -243,6 +262,7 @@ def benchmark_result(args: argparse.Namespace) -> dict:
     """Validate benchmark options and run the Apple Silicon MLX benchmark."""
     validate_mlx_device(args.device)
     validate_draft_args(args)
+    validate_qwen4_args(args)
     if not 0 <= args.top_p <= 1 or args.top_k < 0:
         raise ValueError("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):

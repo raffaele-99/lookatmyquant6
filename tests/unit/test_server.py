@@ -887,8 +887,8 @@ def test_qwen4_serve_args_and_engine_wiring() -> None:
         (d / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1-split", "router_modes": ["stock", "fast"]}))
         (d / "config.json").write_text(json.dumps({"text_config": {"eos_token_id": 248044}}))
         (d / "generation_config.json").write_text(json.dumps({"eos_token_id": [248046, 248044]}))
-        sargs = p.parse_args([str(d), "--router-mode", "fast", "--ple-ram-mb", "64", "--reasoning-effort", "medium",
-                              "--global-kv", "q8_0", "--prefill-chunk", "13", "--prompt-cache", "1"])
+        sargs = p.parse_args([str(d), "--router-mode", "fast", "--ple-ram-mb", "64", "--gpu-expert-cache-mb", "4096",
+                              "--reasoning-effort", "medium", "--global-kv", "q8_0", "--prefill-chunk", "13", "--prompt-cache", "1"])
         with (
             patch("runtime_mlx.runtime.Runtime.load", return_value=fake_rt) as mock_load,
             patch("runtime_mlx.qwen4.stream_qwen4", side_effect=fake_stream_qwen4),
@@ -901,6 +901,7 @@ def test_qwen4_serve_args_and_engine_wiring() -> None:
                 mock_load.assert_called_once()
                 _, kw = mock_load.call_args
                 assert kw["router_mode"] == "fast" and kw["ple_ram_mb"] == 64.0
+                assert kw["gpu_expert_cache_mb"] == 4096
                 assert kw["global_kv"] == "q8_0"
 
                 srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(eng, "qwen4-3.5-10.6gb"))
@@ -1731,6 +1732,40 @@ def test_pressure_aware_post_request_cleanup_and_flush_preemption() -> None:
     assert len(flushed) == 1 and flushed[0]["wait"] is False
 
 
+def test_gpu_expert_cache_status_telemetry() -> None:
+    from runtime_mlx.server import ServerState
+
+    stats = {
+        "budget_mb": 4096,
+        "allocated_bytes": 4_000_000_000,
+        "slots": 5120,
+        "resident": 2400,
+        "hits": 950,
+        "misses": 50,
+        "evictions": 12,
+        "hit_rate": 0.95,
+    }
+    eng_active = SimpleNamespace(
+        m=SimpleNamespace(gpu_expert_cache_mb=4096, gpu_expert_cache_stats=lambda: dict(stats)),
+        args=SimpleNamespace(context=262144),
+        fmt="qwen4-packed-1",
+        drafter=None,
+        prompt_cache=None,
+    )
+    st_active = ServerState(model="split", model_id="split", engine=eng_active)
+    assert st_active.snapshot()["gpu_expert_cache"] == stats
+
+    eng_off = SimpleNamespace(
+        m=SimpleNamespace(gpu_expert_cache_mb=0, gpu_expert_cache_stats=lambda: {"budget_mb": 0}),
+        args=SimpleNamespace(context=262144),
+        fmt="qwen4-packed-1",
+        drafter=None,
+        prompt_cache=None,
+    )
+    st_off = ServerState(model="split", model_id="split", engine=eng_off)
+    assert st_off.snapshot()["gpu_expert_cache"] is None
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()
@@ -1754,6 +1789,7 @@ def main() -> None:
     test_serve_sigterm_closes_engine_cleanly()
     test_hf_progress_tqdm_compatibility_and_no_double_count()
     test_sse_keepalive_during_prefill_and_silent_tool_buffering()
+    test_gpu_expert_cache_status_telemetry()
     print("ALL LAMQ6 SERVE TESTS PASSED!", flush=True)
 
 

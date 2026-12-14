@@ -24,6 +24,7 @@ from .cli_args import (
     qwen4_load_kwargs,
     validate_draft_args,
     validate_mlx_device,
+    validate_qwen4_args,
 )
 from .qwen4.codec import PLETableResolutionError
 from .runtime import Chunk, Runtime, inspect_model
@@ -424,6 +425,7 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
     try:
         validate_mlx_device(args.device)
         validate_draft_args(args)
+        validate_qwen4_args(args)
     except ValueError as exc:
         parser.error(str(exc))
     if not 0 <= args.top_p <= 1 or args.top_k < 0:

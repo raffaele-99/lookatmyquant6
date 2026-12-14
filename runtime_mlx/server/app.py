@@ -20,6 +20,7 @@ from ..cli_args import (
     add_vision_args,
     validate_draft_args,
     validate_mlx_device,
+    validate_qwen4_args,
 )
 from ..common.capacity import DEFAULT_CAPACITY, VALID_CAPACITIES, CapacityController, normalize_capacity
 from ..qwen4.codec import PLETableResolutionError
@@ -54,6 +55,25 @@ def _mlx_telemetry() -> tuple[str | None, dict[str, int]]:
             "system_total_bytes": 0,
             "recommended_working_set_bytes": 0,
         }
+
+
+def _gpu_expert_cache_telemetry(model_obj: Any) -> dict[str, Any] | None:
+    """Return dynamic GPU LRU expert cache telemetry when enabled on a split Qwen4 model."""
+    if model_obj is None:
+        return None
+    stats_fn = getattr(model_obj, "gpu_expert_cache_stats", None)
+    if not callable(stats_fn):
+        return None
+    try:
+        stats = stats_fn()
+    except Exception:
+        return None
+    if not isinstance(stats, dict):
+        return None
+    budget_mb = int(stats.get("budget_mb", getattr(model_obj, "gpu_expert_cache_mb", 0)) or 0)
+    if budget_mb <= 0:
+        return None
+    return stats
 
 
 def _prompt_cache_telemetry(engine: Any) -> dict[str, Any]:
@@ -341,6 +361,7 @@ class ServerState:
             "last_generation_tps": last_tps,
             "memory": mem,
             "prompt_cache": _prompt_cache_telemetry(engine),
+            "gpu_expert_cache": _gpu_expert_cache_telemetry(model_obj),
             "download": dl,
         }
 
@@ -613,6 +634,7 @@ def _resolve_engine_class(args: argparse.Namespace) -> type:
 def serve(args: argparse.Namespace) -> int:
     """Validate arguments, bind the HTTP server early, load the model, and serve until shutdown."""
     validate_draft_args(args)
+    validate_qwen4_args(args)
     api_key = os.environ.get("LAMQ_API_KEY")
     loopback = _is_loopback(args.host)
     if not loopback and not api_key:

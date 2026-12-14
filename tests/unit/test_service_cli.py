@@ -402,3 +402,67 @@ def test_swift_catalog_recommendations_overlay_scan_and_service_install(tmp_path
                 "--model", "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB",
                 "--swift",
             ])
+
+
+def test_gpu_expert_cache_mb_service_config_argv_and_cli(tmp_path: Path) -> None:
+    import pytest
+
+    # Default is 0 (disabled) and omitted from LaunchAgent / serve argv.
+    cfg = ServiceConfig.default_for_hardware(ram_gb=24.0)
+    assert cfg.gpu_expert_cache_mb == 0
+    assert "--gpu-expert-cache-mb" not in build_serve_argv(cfg)
+
+    # Negative values also omit --gpu-expert-cache-mb and clamp to 0 on decode.
+    cfg.gpu_expert_cache_mb = -512
+    assert "--gpu-expert-cache-mb" not in build_serve_argv(cfg)
+
+    cfg_path = tmp_path / "config.json"
+    cfg.gpu_expert_cache_mb = 4096
+    save_config(cfg, cfg_path)
+    loaded = load_config(cfg_path, ram_gb=24.0)
+    assert loaded.gpu_expert_cache_mb == 4096
+
+    argv = build_serve_argv(loaded)
+    idx = argv.index("--gpu-expert-cache-mb")
+    assert argv[idx + 1] == "4096"
+
+    # Older/partial configs without gpu_expert_cache_mb or with negative/null values decode to 0.
+    cfg_path.write_text(json.dumps({"port": 5267}), encoding="utf-8")
+    assert load_config(cfg_path, ram_gb=24.0).gpu_expert_cache_mb == 0
+    cfg_path.write_text(json.dumps({"gpu_expert_cache_mb": -128}), encoding="utf-8")
+    assert load_config(cfg_path, ram_gb=24.0).gpu_expert_cache_mb == 0
+    cfg_path.write_text(json.dumps({"gpu_expert_cache_mb": None}), encoding="utf-8")
+    assert load_config(cfg_path, ram_gb=24.0).gpu_expert_cache_mb == 0
+
+    env = {
+        "LAMQ_CONFIG_DIR": str(tmp_path / "svc_cfg"),
+        "LAMQ_LOG_DIR": str(tmp_path / "svc_logs"),
+        "LAMQ_LAUNCH_AGENTS_DIR": str(tmp_path / "svc_agents"),
+    }
+    with (
+        patch.dict(os.environ, env, clear=False),
+        patch("runtime_mlx.service.platform.system", return_value="Darwin"),
+    ):
+        assert cli_main([
+            "service", "install",
+            "--model", "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB",
+            "--gpu-expert-cache-mb", "4096",
+        ]) == 0
+        svc_cfg_path = tmp_path / "svc_cfg" / "config.json"
+        saved = json.loads(svc_cfg_path.read_text(encoding="utf-8"))
+        assert saved["gpu_expert_cache_mb"] == 4096
+        assert "--gpu-expert-cache-mb" in build_serve_argv(load_config(svc_cfg_path))
+
+        # Setting 0 disables the flag again and omits it from argv.
+        assert cli_main([
+            "service", "install",
+            "--gpu-expert-cache-mb", "0",
+        ]) == 0
+        saved_zero = json.loads(svc_cfg_path.read_text(encoding="utf-8"))
+        assert saved_zero["gpu_expert_cache_mb"] == 0
+        assert "--gpu-expert-cache-mb" not in build_serve_argv(load_config(svc_cfg_path))
+
+        # Negative values are rejected as a CLI error.
+        with pytest.raises(SystemExit) as exc:
+            cli_main(["service", "install", "--gpu-expert-cache-mb", "-1"])
+        assert exc.value.code == 2
