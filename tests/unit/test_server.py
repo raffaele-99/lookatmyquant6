@@ -1434,6 +1434,50 @@ def test_hf_progress_tqdm_compatibility_and_no_double_count() -> None:
     assert snap["completed_bytes"] == 1024, f"expected 1024 (no double counting), got {snap['completed_bytes']}"
 
 
+def test_sse_keepalive_during_prefill_and_silent_tool_buffering() -> None:
+    import io
+    import time
+    from runtime_mlx.server.sse import SSEWriter, stream_chat_completion
+
+    class _FakeHandler:
+        def __init__(self) -> None:
+            self.wfile = io.BytesIO()
+            self.headers_sent: list[tuple[str, str]] = []
+            self.status: int | None = None
+            self.close_connection = False
+
+        def send_response(self, code: int) -> None:
+            self.status = code
+
+        def send_header(self, k: str, v: str) -> None:
+            self.headers_sent.append((k, v))
+
+        def end_headers(self) -> None:
+            pass
+
+        def _gone(self) -> bool:
+            return False
+
+    class _SlowToolEngine:
+        def run(self, job, emit, gone):
+            # Simulate prefill pause before first token -> expect ": prefilling"
+            time.sleep(0.12)
+            emit("reasoning", "planning")
+            # Simulate long silent tool_call buffering AFTER first token -> expect ": keepalive"
+            time.sleep(0.14)
+            emit("tool", {"id": "call_1", "type": "function", "function": {"name": "write", "arguments": "{}"}})
+            return {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, "tool_calls"
+
+    h = _FakeHandler()
+    writer = SSEWriter(h, keepalive_interval=0.04)
+    stream_chat_completion(writer, _SlowToolEngine(), "Qwen4", {}, {"ids": [1, 2]})
+    wire = h.wfile.getvalue().decode("utf-8")
+    assert ": prefilling\n\n" in wire, wire
+    assert ": keepalive\n\n" in wire, wire
+    assert wire.endswith("data: [DONE]\n\n\r\n0\r\n\r\n"), repr(wire[-40:])
+    assert wire.index(": prefilling\n\n") < wire.index("planning") < wire.index(": keepalive\n\n") < wire.index("call_1")
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()
@@ -1456,6 +1500,7 @@ def main() -> None:
     test_status_lifecycle_and_cache_clear()
     test_serve_sigterm_closes_engine_cleanly()
     test_hf_progress_tqdm_compatibility_and_no_double_count()
+    test_sse_keepalive_during_prefill_and_silent_tool_buffering()
     print("ALL LAMQ6 SERVE TESTS PASSED!", flush=True)
 
 

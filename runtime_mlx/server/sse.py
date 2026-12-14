@@ -13,13 +13,18 @@ from .protocols import ClientGone, server_log
 
 
 class SSEWriter:
-    """Thread-safe chunked HTTP SSE transport with prefill keepalive comments."""
+    """Thread-safe chunked HTTP SSE transport with prefill and silent-period keepalive comments."""
 
-    def __init__(self, handler: Any) -> None:
+    KEEPALIVE_INTERVAL = 10.0
+
+    def __init__(self, handler: Any, *, keepalive_interval: float | None = None) -> None:
         self._handler = handler
         self._wlock = threading.Lock()
         self.started = threading.Event()
+        self._done = threading.Event()
         self.broken = threading.Event()
+        self._keepalive_interval = self.KEEPALIVE_INTERVAL if keepalive_interval is None else float(keepalive_interval)
+        self._last_write = time.monotonic()
         self._keepalive = threading.Thread(target=self._keepalive_loop, daemon=True)
         handler.send_response(200)
         for key, val in (
@@ -37,6 +42,7 @@ class SSEWriter:
             try:
                 self._handler.wfile.write(b"%x\r\n%s\r\n" % (len(raw), raw))
                 self._handler.wfile.flush()
+                self._last_write = time.monotonic()
             except OSError:
                 self.broken.set()
                 raise ClientGone()
@@ -46,12 +52,34 @@ class SSEWriter:
         raw = f"event: {event_name}\ndata: ".encode() + json.dumps(payload, ensure_ascii=False).encode() + b"\n\n"
         self.write(raw)
 
+    def _stop_keepalive(self) -> None:
+        self._done.set()
+        if self._keepalive.ident is not None:
+            self._keepalive.join()
+
     def _keepalive_loop(self) -> None:
-        while not self.started.wait(10.0):
-            try:
-                self.write(b": prefilling\n\n")
-            except ClientGone:
+        interval = self._keepalive_interval
+        if interval <= 0:
+            return
+        while True:
+            with self._wlock:
+                elapsed = time.monotonic() - self._last_write
+            wait_s = max(0.01, interval - elapsed)
+            if self._done.wait(wait_s):
                 return
+            with self._wlock:
+                if self._done.is_set():
+                    return
+                if time.monotonic() - self._last_write < interval:
+                    continue
+                comment = b": keepalive\n\n" if self.started.is_set() else b": prefilling\n\n"
+                try:
+                    self._handler.wfile.write(b"%x\r\n%s\r\n" % (len(comment), comment))
+                    self._handler.wfile.flush()
+                    self._last_write = time.monotonic()
+                except OSError:
+                    self.broken.set()
+                    return
 
     def run(
         self,
@@ -69,21 +97,21 @@ class SSEWriter:
             self._keepalive.start()
             usage, finish = eng.run(job, emit, lambda: self.broken.is_set() or self._handler._gone())
             self.started.set()
-            self._keepalive.join()
+            self._stop_keepalive()
             on_finish(usage, finish)
         except ClientGone:
             server_log("client disconnected; generation stopped")
             self._handler.close_connection = True
         except Exception:
             traceback.print_exc()
+            self._stop_keepalive()
             try:
                 on_error()
             except ClientGone:
                 pass
         finally:
             self.started.set()
-            if self._keepalive.ident is not None:
-                self._keepalive.join()
+            self._stop_keepalive()
             flush_fn = getattr(eng, "schedule_cache_flush", None)
             if callable(flush_fn):
                 flush_fn()
