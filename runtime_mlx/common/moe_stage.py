@@ -1462,15 +1462,18 @@ class UnifiedMoESide:
         nv_tail = [(x_raw_f16 if x_raw_f16 is not None else x_rot_f16).reshape(-1), *self._nv_args] if self.has_nvfp4 else []
         small_mpp = self._periodic and self.n_experts == 256 and 0 < n_slots <= 256 and _has_mpp()
         if n_slots <= 8 and not sorted_in and not sorted_out:
+            rps_t1 = 4
             sg, ntg = (4, 60) if _is_m4() else (8, 160)
             if small_mpp:
-                # Four SIMD groups, two row blocks per group, four rows per block.
-                sg, ntg = 4, (n_slots * self.m_rows + 31) // 32
+                rps_t1 = 2 if (not self.has_nvfp4 and self.n_cols >= 1024) else 4
+                sg = 8
+                rows_per_tg = sg * rps_t1 * 2
+                ntg = max(1, min(1024, (n_slots * self.m_rows + rows_per_tg - 1) // rows_per_tg))
             kern = _make_unified_moe_kernel(
                 self.n_cols,
                 self.fids,
                 "t1",
-                rps=4,
+                rps=rps_t1,
                 sg=sg,
                 n_rg=self.n_rg,
                 stage_rtr=self._stage_rtr,
@@ -1493,9 +1496,11 @@ class UnifiedMoESide:
                 lpr_g = 16 if (self.n_cols == 2304 and n_slots > 32) else 8
                 ntg_g = 120 if (self.n_cols == 2304 and 40 < n_slots <= 56) else 160
             elif small_mpp:
-                # Eight lanes per row double the coverage of the single-token grid.
-                sg_g, rps_g, lpr_g = 4, 4, 8
-                ntg_g = min(1024, (n_slots * self.m_rows + 63) // 64)
+                # Eight lanes per row; 8/16 simdgroups balance M5/M6 occupancy and tail waves.
+                sg_g = 16 if (not self.has_nvfp4 and n_slots > 8) else 8
+                rps_g, lpr_g = 4, 8
+                rows_per_tg = sg_g * rps_g * 4
+                ntg_g = max(1, min(1024, (n_slots * self.m_rows + rows_per_tg - 1) // rows_per_tg))
             else:
                 sg_g, rps_g, ntg_g, lpr_g = 8, 4, 160, 8
             kern = _make_unified_moe_kernel(self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g, n_rg=self.n_rg, stage_rtr=self._stage_rtr)

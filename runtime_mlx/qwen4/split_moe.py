@@ -93,12 +93,17 @@ def _packed_layout(layer, metadata):
 def _project(stage, weights, x, ids, divisor, plan):
     # Keep the original lane reduction even for a small subset of a verification batch.
     grouped = plan is not None
-    rps = 2 if grouped and _is_m4() else 4
     if _has_mpp():
-        sg = 4
+        if grouped:
+            rps = 4
+            sg = 16 if ids.size > 8 else 8
+        else:
+            rps = 2 if stage.n >= 1024 else 4
+            sg = 8
         rows = sg * rps * (4 if grouped else 2)
         groups = max(1, min(1024, (ids.size * stage.m + rows - 1) // rows))
     else:
+        rps = 2 if grouped and _is_m4() else 4
         sg, groups = (4, 60) if not grouped and _is_m4() else (8, 160)
     if grouped:
         route = [plan, _u32(stage.m, divisor, groups, _MAX_SLOTS + 1)]
@@ -121,8 +126,8 @@ def _project_sorted(stage, weights, x, n_slots, units_mx, n_units, slot_tok=None
     """Run wide format-grouped expert projection using 32-bit `(eid, base, cnt)` units."""
     rps = 2 if _is_m4() else 4
     if _has_mpp():
-        sg = 4
         blocks_per_u = (stage.m + rps - 1) // rps
+        sg = 32 if (n_units * blocks_per_u) >= 2048 else 16
         blocks_per_tg = sg * 4
         groups = max(1, min(1024, (n_units * blocks_per_u + blocks_per_tg - 1) // blocks_per_tg))
     else:
