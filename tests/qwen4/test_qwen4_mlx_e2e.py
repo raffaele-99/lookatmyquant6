@@ -752,11 +752,18 @@ def test_lookup_verification_replays_the_anchor_after_full_and_partial_matches(
             assert calls == [(1, 3), (5, 3), (9, budget - 9)]
 
         def unexpected(*args):
-            pytest.fail("Sampling and fixed draft lengths must bypass prompt lookup")
+            pytest.fail("Sampling and non-default fixed draft lengths must bypass prompt lookup")
 
         monkeypatch.setattr(PromptLookup, "propose", unexpected)
-        for options in ({"temp": 0.8, "top_k": 20, "seed": 33}, {"draft_steps": 3}):
+        for options in ({"temp": 0.8, "top_k": 20, "seed": 33}, {"draft_steps": 2}):
             list(stream_qwen4(model, prompt, drafter=draft, max_tokens=6, eos_ids={-1}, **options))
+
+        # Explicit default learned depth (draft_steps == default_draft_steps) retains automatic prompt lookup.
+        calls.clear()
+        monkeypatch.setattr(PromptLookup, "propose", exact)
+        blocks_def = list(stream_qwen4(model, prompt, drafter=draft, draft_steps=draft.default_draft_steps, max_tokens=10, eos_ids={-1}))
+        assert [i for block in blocks_def for i in block] == greedy[:10]
+        assert len(calls) > 0
     finally:
         model.close()
 
@@ -1157,5 +1164,99 @@ def test_qwen4_async_disk_io_stats_finally_fingerprint_and_prefill_cancel(
             with pytest.raises(InferenceCancelled):
                 model.prefill(list(range(1, 25)), cache, chunk=4)
         assert calls[0] == 2
+    finally:
+        model.close()
+
+
+def test_incremental_lookup_adaptive_depth_and_subset_sampling_e2e(
+    synthetic_qwen4_dirs: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify §2.6A/C (incremental PromptLookup + adaptive depth) and §3.10 (top_k=0 draft-subset sampling)."""
+    from runtime_mlx.common.prompt_lookup import PromptLookup
+
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    monkeypatch.setenv("LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS", "2")
+    model = Qwen4MLXModel(target_dir, kv_mode="q8_0")
+    try:
+        drafter = load_qwen4_drafter_mlx(mtp_dir, model)
+        assert model.lm_head.can_draft_vocab is True
+
+        # 1. Incremental PromptLookup retained across hot-cache turns and checkpoint rollback (§2.6C).
+        pc = Qwen4PromptCache(max_entries=1, min_tokens=8, checkpoint_interval=4, max_checkpoints=4)
+        init_calls = [0]
+        pushed_lens: list[int] = []
+        orig_init = PromptLookup.__init__
+        orig_push = PromptLookup.push
+
+        def tracked_init(self_l, prompt, budget):
+            init_calls[0] += 1
+            return orig_init(self_l, prompt, budget)
+
+        def tracked_push(self_l, tokens):
+            pushed_lens.append(len(tokens))
+            return orig_push(self_l, tokens)
+
+        monkeypatch.setattr(PromptLookup, "__init__", tracked_init)
+        monkeypatch.setattr(PromptLookup, "push", tracked_push)
+
+        p1 = list(range(10, 40))
+        out1 = [t for blk in stream_qwen4(model, p1, max_tokens=10, eos_ids={-1}, drafter=drafter, prompt_cache=pc) for t in blk]
+        assert init_calls[0] == 1
+
+        # Turn 2 extends Turn 1: reuses hot PromptLookup without calling __init__, only pushing the new suffix.
+        pushed_lens.clear()
+        p2 = p1 + out1 + [70, 71, 72]
+        ref2 = [t for blk in stream_qwen4(model, p2, max_tokens=8, eos_ids={-1}) for t in blk]
+        st2: dict = {}
+        out2 = [t for blk in stream_qwen4(model, p2, max_tokens=8, eos_ids={-1}, drafter=drafter, prompt_cache=pc, stats_out=st2) for t in blk]
+        assert out2 == ref2
+        assert init_calls[0] == 1  # zero full rebuild on hot hit
+        assert max(pushed_lens) <= 6  # only the 4-token suffix + decode blocks, never the 40-token prefix
+
+        # Turn 3 diverges near the end -> checkpoint rollback still reuses hot PromptLookup incrementally.
+        pushed_lens.clear()
+        p3 = p2 + out2[:-2] + [(out2[-2] + 5) % 250 + 1, 91]
+        ref3 = [t for blk in stream_qwen4(model, p3, max_tokens=6, eos_ids={-1}) for t in blk]
+        out3 = [t for blk in stream_qwen4(model, p3, max_tokens=6, eos_ids={-1}, drafter=drafter, prompt_cache=pc) for t in blk]
+        assert out3 == ref3
+        assert init_calls[0] == 1
+
+        # 2. Adaptive depth in auto mode preserves exact greedy parity (§2.6A).
+        plain = [t for blk in stream_qwen4(model, p1, max_tokens=20, eos_ids={-1}) for t in blk]
+        st_auto: dict = {}
+        auto = [t for blk in stream_qwen4(model, p1, max_tokens=20, eos_ids={-1}, drafter=drafter, stats_out=st_auto) for t in blk]
+        assert auto == plain
+        assert 1 <= st_auto["draft_steps"] <= 4
+
+        # 3. top_k == 0 sampled generation uses draft_logits subset proposal + exact rejection (§3.10).
+        draft_head_calls = [0]
+        orig_draft_logits = model.lm_head.draft_logits
+
+        def counted_draft_logits(x):
+            draft_head_calls[0] += 1
+            return orig_draft_logits(x)
+
+        monkeypatch.setattr(model.lm_head, "draft_logits", counted_draft_logits)
+        s_a = [
+            t
+            for blk in stream_qwen4(
+                model, p1, max_tokens=10, temp=0.8, top_p=0.95, top_k=0, seed=123, eos_ids={-1},
+                drafter=drafter, draft_steps=3,
+            )
+            for t in blk
+        ]
+        assert draft_head_calls[0] > 0
+        s_b = [
+            t
+            for blk in stream_qwen4(
+                model, p1, max_tokens=10, temp=0.8, top_p=0.95, top_k=0, seed=123, eos_ids={-1},
+                drafter=drafter, draft_steps=3,
+            )
+            for t in blk
+        ]
+        assert s_a == s_b
+        assert len(s_a) == 10
+        assert all(0 <= t < model.config.vocab_size for t in s_a)
     finally:
         model.close()

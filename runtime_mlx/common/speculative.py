@@ -92,6 +92,184 @@ def verify_sampled(
     return proposals.tolist()[:n] + [int(final_token.item())], n
 
 
+def verify_sampled_subset(
+    proposals: mx.array,
+    draft_prop_probs: mx.array,
+    draft_sub_probs: mx.array,
+    draft_vocab_ids: mx.array,
+    target_probs: mx.array,
+    *,
+    key: mx.array | None = None,
+) -> tuple[list[int], int]:
+    """Lossless rejection-sampling verification when draft proposals are supported on `draft_vocab_ids`.
+
+    The proposal distribution `q` equals `draft_sub_probs` on `draft_vocab_ids` and `0` everywhere else,
+    so every out-of-subset token retains its full target probability `p(x)` in the rejection residual.
+    """
+    k = int(proposals.shape[0])
+    if k == 0:
+        return [int(draw_token(verification_weights(target_probs[0]), key).item())], 0
+    accept_key, final_key = (None, None) if key is None else mx.random.split(key)
+    rows = mx.arange(k)
+    p = verification_weights(target_probs[rows, proposals])
+    q = verification_weights(draft_prop_probs)
+    uniforms = mx.random.uniform(shape=(k,), key=accept_key)
+    accept = (q > 0) & ((p >= q) | (uniforms * q < p))
+    matches = mx.sum(mx.cumprod(accept.astype(mx.int32), axis=0)).astype(mx.int32)
+
+    p_row = verification_weights(target_probs[matches])
+    q_sub_row = verification_weights(draft_sub_probs[mx.minimum(matches, k - 1)])
+    q_row = mx.put_along_axis(mx.zeros_like(p_row), draft_vocab_ids, q_sub_row, axis=-1)
+    residual = mx.maximum(p_row - q_row, 0.0)
+    weights = mx.where((matches == k) | ~mx.any(residual > 0), p_row, residual)
+    final_token = draw_token(weights, final_key)
+    mx.eval(matches, final_token, proposals)
+    n = int(matches.item())
+    return proposals.tolist()[:n] + [int(final_token.item())], n
+
+
+class AdaptiveDraftDepth:
+    """Adapt learned MTP draft depth (1..4) from rolling cycle throughput with hysteresis."""
+
+    def __init__(
+        self,
+        initial: int = 3,
+        *,
+        min_depth: int = 1,
+        max_depth: int = 4,
+        prefer_depth: int = 3,
+        hold_steps: int = 4,
+        reprobe_interval: int = 24,
+        hysteresis: float = 0.06,
+        alpha: float = 0.25,
+    ) -> None:
+        self.min_depth = max(1, int(min_depth))
+        self.max_depth = max(self.min_depth, int(max_depth))
+        self.prefer_depth = max(self.min_depth, min(self.max_depth, int(prefer_depth)))
+        self.hold_steps = max(1, int(hold_steps))
+        self.reprobe_interval = max(self.hold_steps, int(reprobe_interval))
+        self.hysteresis = float(hysteresis)
+        self.alpha = float(alpha)
+
+        self.depth = max(self.min_depth, min(self.max_depth, int(initial)))
+        self._ema_emit: dict[int, float] = {}
+        self._ema_time: dict[int, float] = {}
+        self._ema_acc: dict[int, float] = {}
+        self._samples: dict[int, int] = {}
+        self._last_seen: dict[int, int] = {}
+        self._failed_acc: dict[int, float] = {}
+        self._total_steps = 0
+        self._steps_at_depth = 0
+        self._probe_from: int | None = None
+
+    def throughput(self, depth: int) -> float | None:
+        if self._samples.get(depth, 0) <= 0:
+            return None
+        return self._ema_emit[depth] / max(self._ema_time[depth], 1e-9)
+
+    def _switch_margin(self, src: int, dst: int) -> float:
+        if src == self.prefer_depth and dst != self.prefer_depth:
+            return self.hysteresis + 0.02
+        if dst == self.prefer_depth and src != self.prefer_depth:
+            return max(0.02, self.hysteresis - 0.02)
+        return self.hysteresis
+
+    def _start_probe(self, cand: int) -> None:
+        self._probe_from = self.depth
+        # Reset stale measurement on re-probe so a regime shift is evaluated cleanly.
+        self._samples[cand] = 0
+        self.depth = cand
+        self._steps_at_depth = 0
+
+    def record(self, depth: int, n_match: int, emitted: int, cycle_s: float) -> int:
+        """Record one completed learned-drafter cycle and return the next depth."""
+        d = int(depth)
+        if d != self.depth or d < self.min_depth or d > self.max_depth:
+            return self.depth
+        dt = max(float(cycle_s), 1e-6)
+        acc = max(0.0, min(1.0, float(n_match) / float(d)))
+        em = float(max(1, emitted))
+
+        self._total_steps += 1
+        self._steps_at_depth += 1
+        self._last_seen[d] = self._total_steps
+        prev_n = self._samples.get(d, 0)
+        if prev_n == 0:
+            self._ema_emit[d] = em
+            self._ema_time[d] = dt
+            self._ema_acc[d] = acc
+        else:
+            a = self.alpha
+            self._ema_emit[d] = (1.0 - a) * self._ema_emit[d] + a * em
+            self._ema_time[d] = (1.0 - a) * self._ema_time[d] + a * dt
+            self._ema_acc[d] = (1.0 - a) * self._ema_acc[d] + a * acc
+        self._samples[d] = prev_n + 1
+
+        if self._steps_at_depth < self.hold_steps:
+            return self.depth
+
+        cur_tps = self.throughput(d)
+        assert cur_tps is not None
+        cur_acc = self._ema_acc[d]
+
+        # Finish an active probe: keep candidate only if it beats the prior depth by margin.
+        if self._probe_from is not None:
+            origin = self._probe_from
+            self._probe_from = None
+            origin_tps = self.throughput(origin)
+            if origin_tps is not None and cur_tps < origin_tps * (1.0 + self._switch_margin(origin, d)):
+                self._failed_acc[d] = self._ema_acc.get(origin, cur_acc)
+                self.depth = origin
+                self._steps_at_depth = 0
+                return self.depth
+            self._failed_acc.pop(d, None)
+
+        # Downward pressure on low acceptance (avoids wasted draft + verification rows).
+        if d > self.min_depth and cur_acc < 0.35:
+            cand = d - 1
+            cand_tps = self.throughput(cand)
+            failed_at = self._failed_acc.get(cand)
+            regime_shifted = failed_at is None or (failed_at - cur_acc) >= 0.25
+            cooldown = self.hold_steps * 2 if (cur_acc < 0.20 and regime_shifted) else self.reprobe_interval
+            stale = (self._total_steps - self._last_seen.get(cand, -self.reprobe_interval)) >= cooldown
+            if cand_tps is None or stale:
+                self._start_probe(cand)
+                return self.depth
+            if cand_tps > cur_tps * (1.0 + self._switch_margin(d, cand)):
+                self.depth = cand
+                self._steps_at_depth = 0
+                return self.depth
+
+        # Upward pressure on high acceptance (captures longer repetitive runs).
+        if d < self.max_depth and cur_acc >= 0.78:
+            cand = d + 1
+            cand_tps = self.throughput(cand)
+            failed_at = self._failed_acc.get(cand)
+            regime_shifted = failed_at is None or (cur_acc - failed_at) >= 0.25
+            cooldown = self.hold_steps * 2 if (cur_acc >= 0.85 and regime_shifted) else self.reprobe_interval
+            stale = (self._total_steps - self._last_seen.get(cand, -self.reprobe_interval)) >= cooldown
+            if cand_tps is None or stale:
+                self._start_probe(cand)
+                return self.depth
+            if cand_tps > cur_tps * (1.0 + self._switch_margin(d, cand)):
+                self.depth = cand
+                self._steps_at_depth = 0
+                return self.depth
+
+        # Opportunistic switch to a fresh neighbor with clearly higher measured throughput.
+        for cand in (d - 1, d + 1):
+            if cand < self.min_depth or cand > self.max_depth:
+                continue
+            cand_tps = self.throughput(cand)
+            if cand_tps is not None and (self._total_steps - self._last_seen.get(cand, 0)) < self.reprobe_interval:
+                if cand_tps > cur_tps * (1.0 + self._switch_margin(d, cand)):
+                    self.depth = cand
+                    self._steps_at_depth = 0
+                    return self.depth
+
+        return self.depth
+
+
 def sparse_topk_probs(logits: mx.array, temp: float, top_p: float, top_k: int) -> tuple[mx.array, mx.array]:
     """Return sparse `(top_idx[..., K], top_probs[..., K])` without allocating a full-vocab array."""
     logits = logits.astype(mx.float32)

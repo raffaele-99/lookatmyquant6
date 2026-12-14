@@ -13,12 +13,14 @@ from ..common.capacity import current_capacity_controller
 from ..common.prompt_lookup import PromptLookup
 from ..common.repack import tile_quantized_projections
 from ..common.speculative import (
+    AdaptiveDraftDepth,
     draw_token as _draw_token,
     sample_next_mx as _sample_next_mx,
     sampling_probs as _sampling_probs,
     sparse_topk_probs as _sparse_topk_probs,
     verify_sampled as _verify_sampled,
     verify_sampled_sparse as _verify_sampled_sparse,
+    verify_sampled_subset as _verify_sampled_subset,
 )
 from ..vision_common import IMAGE_TOKEN_ID
 from .prompt_cache import (
@@ -44,6 +46,7 @@ def _draft_one_step(
     wide: bool,
     use_draft_vocab: bool,
     use_sparse_samp: bool,
+    use_subset_samp: bool,
     sampling: bool,
     temp: float,
     top_p: float,
@@ -51,8 +54,9 @@ def _draft_one_step(
     next_key: Callable[[], mx.array | None],
     draft_q_idxs: list[mx.array],
     draft_probs: list[mx.array],
-) -> tuple[mx.array, mx.array]:
-    """Execute one speculative draft step and return `(proposed_token_mx, next_hidden)`."""
+) -> tuple[mx.array, mx.array, mx.array | None]:
+    """Execute one speculative draft step and return `(proposed_token_mx, next_hidden, draft_vocab_ids)`."""
+    d_vids: mx.array | None = None
     if use_draft_vocab:
         if wide:
             mixed_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv, logits=None)
@@ -66,6 +70,12 @@ def _draft_one_step(
             draft_q_idxs.append(qi)
             draft_probs.append(qp)
             tok_d = qi[_draw_token(qp, next_key())]
+        elif use_subset_samp:
+            q_sub = _sampling_probs(lg_d[0, 0], temp, top_p, top_k)
+            local_d = _draw_token(q_sub, next_key())
+            draft_probs.append(q_sub)
+            draft_q_idxs.append(q_sub[local_d])
+            tok_d = d_vids[local_d]
         else:
             tok_d = d_vids[mx.argmax(lg_d[0, 0])]
     else:
@@ -85,18 +95,19 @@ def _draft_one_step(
             tok_d = _draw_token(q, next_key())
         else:
             tok_d = mx.argmax(lg_d[0, 0])
-    return tok_d, h_d
+    return tok_d, h_d, d_vids
 
 
 def _draft_block(
-    model, drafter, d_kv, next_id, h_cur, k_d, *, wide, sampling, use_sparse_samp, temp, top_p, top_k, next_key,
+    model, drafter, d_kv, next_id, h_cur, k_d, *, wide, sampling, use_sparse_samp, use_subset_samp, temp, top_p, top_k, next_key,
 ):
     """Run the learned drafter and reuse its embeddings during target verification."""
     draft_ids: list[int] = []
     draft_probs: list[mx.array] = []
     draft_q_idxs: list[mx.array] = []
     draft_embs: list[mx.array] = []
-    use_draft_vocab = model.lm_head.can_draft_vocab and (not sampling or use_sparse_samp)
+    draft_vids: mx.array | None = None
+    use_draft_vocab = model.lm_head.can_draft_vocab and (not sampling or use_sparse_samp or use_subset_samp)
     h_d = h_cur
     gpu_embed = model.embed._gpu_dense is not None
     t_d = next_id
@@ -109,12 +120,14 @@ def _draft_block(
         else:
             emb_d = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
         draft_embs.append(emb_d)
-        tok_d, h_d = _draft_one_step(
+        tok_d, h_d, d_vids = _draft_one_step(
             model, drafter, d_kv, emb_d, h_d,
             wide=wide, use_draft_vocab=use_draft_vocab, use_sparse_samp=use_sparse_samp,
-            sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
+            use_subset_samp=use_subset_samp, sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
             next_key=next_key, draft_q_idxs=draft_q_idxs, draft_probs=draft_probs,
         )
+        if d_vids is not None:
+            draft_vids = d_vids
         if wide and j == 0 and k_d > 1:
             d_kv.mark_anchor()
         if gpu_embed:
@@ -136,7 +149,7 @@ def _draft_block(
         emb_last = model.embed.lookup_np(np.array([[t_d]], dtype=np.int64))
 
     verify_embs = mx.concatenate([*draft_embs, emb_last], axis=1)
-    return draft_ids, verify_embs, draft_q_idxs, draft_probs
+    return draft_ids, verify_embs, draft_q_idxs, draft_probs, draft_vids
 
 
 def stream_qwen4(
@@ -175,12 +188,27 @@ def stream_qwen4(
     t0 = time.perf_counter()
     n = len(prompt_ids)
     max_seq = min(n + max_tokens + 64, max(2048, n + 1024))
-    automatic = draft_steps is None and not sampling and image_embeds is None and position_ids_3d is None
+    auto_depth = draft_steps is None
+    default_steps = drafter.default_draft_steps if drafter is not None else 0
     if draft_steps is None:
-        draft_steps = drafter.default_draft_steps if drafter is not None else 0
+        draft_steps = default_steps
     drafter = drafter if draft_steps > 0 else None
     wide = drafter is not None and drafter.needs_wide_hidden
+    # Retain automatic prompt lookup when auto mode or explicit default learned depth is active.
+    use_prompt_lookup = (
+        (auto_depth or (drafter is not None and draft_steps == default_steps))
+        and not sampling
+        and image_embeds is None
+        and position_ids_3d is None
+        and wide
+    )
+    adaptive_depth = (
+        AdaptiveDraftDepth(initial=draft_steps, min_depth=1, max_depth=4)
+        if (auto_depth and drafter is not None and not (sampling and seed is not None))
+        else None
+    )
     reused = 0
+    hot_lookup: PromptLookup | None = None
     if image_embeds is not None or position_ids_3d is not None or rope_delta:
         if prompt_cache is not None:
             prompt_cache.release_hot()
@@ -210,6 +238,9 @@ def stream_qwen4(
         if hot_hit is not None:
             reused, cache, d_kv = hot_hit
             retained_checkpoints = list(getattr(prompt_cache, "_last_taken_checkpoints", ()))
+            taken_lookup = getattr(prompt_cache, "_last_taken_lookup", None)
+            if isinstance(taken_lookup, PromptLookup):
+                hot_lookup = taken_lookup
             if wide and d_kv is not None:
                 d_kv.start_streaming()
         else:
@@ -341,6 +372,7 @@ def stream_qwen4(
     verify_calls = 0
     lookup_checks = 0
     lookup_matches = 0
+    lookup: PromptLookup | None = None
 
     try:
         yield [next_id]
@@ -349,14 +381,21 @@ def stream_qwen4(
 
         t_dec = time.perf_counter()
         use_sparse_samp = sampling and 0 < top_k < model.config.vocab_size and (2.0**-126 <= temp <= 2.0**126)
-        lookup = PromptLookup(prompt_ids, max_tokens) if automatic and wide else None
+        use_subset_samp = sampling and not use_sparse_samp and model.lm_head.can_draft_vocab
+        if use_prompt_lookup:
+            if hot_lookup is not None and reused > 0 and len(hot_lookup) >= reused:
+                hot_lookup.sync_prefix(prompt_ids, reused, max_tokens)
+                lookup = hot_lookup
+            else:
+                lookup = PromptLookup(prompt_ids, max_tokens)
         lookup_steps = draft_steps
         if lookup:
             lookup.push([next_id])
 
         while generated < max_tokens:
             step_t0 = time.perf_counter()
-            k_d = min(draft_steps, max_tokens - generated) if drafter is not None else 0
+            cur_draft_steps = adaptive_depth.depth if adaptive_depth is not None else draft_steps
+            k_d = min(cur_draft_steps, max_tokens - generated) if drafter is not None else 0
             if k_d <= 0:
                 prev_tok = next_id
                 step_np = np.array([[prev_tok]], dtype=np.int64)
@@ -381,15 +420,17 @@ def stream_qwen4(
                 limit = lookup_steps if max_tokens - generated >= lookup_steps else k_d
                 draft_ids = lookup.propose(limit) if lookup else []
                 from_history = bool(draft_ids)
+                draft_vids: mx.array | None = None
                 if from_history:
                     k_d = len(draft_ids)
                     lookup_checks += 1
                 else:
                     lookup_steps = draft_steps
-                    draft_ids, verify_embs, draft_q_idxs, draft_probs = _draft_block(
+                    draft_ids, verify_embs, draft_q_idxs, draft_probs, draft_vids = _draft_block(
                         model, drafter, d_kv, next_id, h_cur, k_d,
                         wide=wide, sampling=sampling, use_sparse_samp=use_sparse_samp,
-                        temp=temp, top_p=top_p, top_k=top_k, next_key=next_key,
+                        use_subset_samp=use_subset_samp, temp=temp, top_p=top_p, top_k=top_k,
+                        next_key=next_key,
                     )
                 start_pos = cache.seen_tokens
                 verify_ids = [next_id] + draft_ids
@@ -413,6 +454,11 @@ def stream_qwen4(
                     pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)
                     accepted, n_match = _verify_sampled_sparse(
                         v_in[0, 1:], mx.stack(draft_q_idxs), mx.stack(draft_probs), pi, pp, key=next_key(),
+                    )
+                elif use_subset_samp and draft_vids is not None:
+                    p = _sampling_probs(v_logits[0], temp, top_p, top_k)
+                    accepted, n_match = _verify_sampled_subset(
+                        v_in[0, 1:], mx.stack(draft_q_idxs), mx.stack(draft_probs), draft_vids, p, key=next_key(),
                     )
                 elif sampling:
                     p = _sampling_probs(v_logits[0], temp, top_p, top_k)
@@ -467,6 +513,8 @@ def stream_qwen4(
                     n_keep, start_pos, verify_ids, verify_embs, v_h,
                     from_history=from_history, d_base=d_base, prev_h_cur=h_cur,
                 )
+                if adaptive_depth is not None and not from_history and k_d == cur_draft_steps:
+                    adaptive_depth.record(cur_draft_steps, n_match, len(emit), time.perf_counter() - step_t0)
                 if cache_active:
                     cached_tokens.extend(verify_ids[:n_keep])
                     cache_sync_ok = True
@@ -490,6 +538,7 @@ def stream_qwen4(
                 "lookup_matches": lookup_matches,
                 "decode_tokens": decode_tokens,
                 "tokens_per_check": (decode_tokens / verify_calls) if verify_calls > 0 else 1.0,
+                "draft_steps": adaptive_depth.depth if adaptive_depth is not None else draft_steps,
             })
         if cache_active and cache_sync_ok and prompt_cache is not None:
             if len(cached_tokens) == n and rollback is not None:
@@ -527,6 +576,17 @@ def stream_qwen4(
                 and cache.seen_tokens == len(save_tokens)
                 and (d_kv is None or d_kv.seen == len(save_tokens) - 1)
             ):
+                save_lookup: PromptLookup | None = None
+                if lookup is not None:
+                    if len(lookup) > len(save_tokens):
+                        lookup.truncate(len(save_tokens))
+                    elif len(lookup) < len(save_tokens):
+                        lookup.push(save_tokens[len(lookup) :])
+                    lookup.reset_cursor()
+                    save_lookup = lookup
+                elif hot_lookup is not None and reused > 0 and len(hot_lookup) >= reused:
+                    hot_lookup.sync_prefix(save_tokens, min(reused, len(save_tokens)), 0)
+                    save_lookup = hot_lookup
                 cache.materialize()
                 if d_kv is not None:
                     mx.eval(*d_kv.pending_arrays())
@@ -538,6 +598,7 @@ def stream_qwen4(
                     disk_key=dkey,
                     rollback=save_rollback,
                     checkpoints=save_checkpoints,
+                    lookup=save_lookup,
                 )
 
 

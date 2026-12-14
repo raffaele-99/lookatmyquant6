@@ -764,6 +764,7 @@ class Qwen4PromptCache:
         self._io_executor: ThreadPoolExecutor | None = None
         self._io_futures: list[Future[Any]] = []
         self._last_taken_checkpoints: list[tuple[list[int], dict[str, Any], dict[str, Any] | None]] = []
+        self._last_taken_lookup: Any = None
         if self.cache_dir is not None:
             self._load_disk_index()
 
@@ -846,6 +847,7 @@ class Qwen4PromptCache:
         self.cancel_pending_disk()
         self._hot = None
         self._last_taken_checkpoints = []
+        self._last_taken_lookup = None
 
     def clear(self) -> None:
         """Clear all in-memory prefix cache entries and release any live hot cache."""
@@ -1193,6 +1195,7 @@ class Qwen4PromptCache:
         unpersisted pending snapshot and drops the old hot cache immediately before allocation.
         """
         self._last_taken_checkpoints = []
+        self._last_taken_lookup = None
         hot = self._hot
         self._hot = None
         if hot is None:
@@ -1222,6 +1225,7 @@ class Qwen4PromptCache:
                 self._last_taken_checkpoints = [
                     c for c in candidates if len(c[0]) <= len(ht) and ids_l[: len(c[0])] == c[0]
                 ]
+                self._last_taken_lookup = hot.get("lookup")
                 return len(ht), cache, d_kv
 
             best_ckpt: tuple[list[int], dict[str, Any], dict[str, Any] | None] | None = None
@@ -1244,6 +1248,7 @@ class Qwen4PromptCache:
                 self._last_taken_checkpoints = [
                     c for c in candidates if len(c[0]) <= best_len and ids_l[: len(c[0])] == c[0]
                 ]
+                self._last_taken_lookup = hot.get("lookup")
                 return len(rb_toks), cache, d_kv
 
         if pending is not None and pending["hot"] is hot:
@@ -1268,6 +1273,7 @@ class Qwen4PromptCache:
         disk_key: str | None = None,
         rollback: tuple[list[int], dict[str, Any], dict[str, Any] | None] | None = None,
         checkpoints: Sequence[tuple[list[int], dict[str, Any], dict[str, Any] | None]] | None = None,
+        lookup: Any = None,
     ) -> None:
         """Park the live `(cache, d_kv)` in the single hot slot and persist now or after stream completion."""
         toks = [int(t) for t in tokens]
@@ -1280,6 +1286,7 @@ class Qwen4PromptCache:
             "disk_key": disk_key,
             "rollback": rollback,
             "checkpoints": ckpts,
+            "lookup": lookup,
         }
         self._hot = hot
         should_persist = len(toks) >= self.min_tokens and (self.cache_dir is not None or self.max_entries > 0)

@@ -39,3 +39,36 @@ def test_full_window_near_the_end_of_the_prompt():
     lookup.push(prompt[-32:-20])
     assert lookup.propose(7) == prompt[-20:-13]
     assert len(lookup._positions) * lookup._positions.itemsize <= 2 << 20
+
+
+def test_incremental_sync_prefix_truncate_and_capacity_growth():
+    passage_a = list(range(100, 160))
+    passage_b = list(range(300, 340))
+    prompt1 = passage_a + [999] + passage_b
+    lookup = PromptLookup(prompt1, 32)
+    assert len(lookup) == len(prompt1)
+
+    # Incremental append reuses the existing index and finds matches across old + new suffix.
+    prompt2 = prompt1 + [888] + passage_a[:12]
+    lookup.sync_prefix(prompt2, len(prompt1), 32)
+    assert len(lookup) == len(prompt2)
+    assert lookup.propose(5) == passage_a[12:17]
+
+    # Truncate back to a checkpoint before passage_b and branch with new tokens:
+    # stale tail matches from passage_b must disappear cleanly without false proposals.
+    cut = len(passage_a) + 1
+    branch = prompt1[:cut] + [777] + passage_b[:12]
+    lookup.sync_prefix(branch, cut, 32)
+    assert len(lookup) == len(branch)
+    assert lookup.propose(5) == []
+    # Matches strictly inside the retained prefix remain valid.
+    lookup.push([666] + passage_a[:12])
+    assert lookup.propose(4) == passage_a[12:16]
+
+    # Growing past the initial power-of-two table bucket expands and re-indexes cleanly.
+    small = PromptLookup(list(range(20)), 8)
+    orig_size = len(small._positions)
+    big_suffix = list(range(20, 4000)) + list(range(20, 32))
+    small.sync_prefix(list(range(20)) + big_suffix, 20, 64)
+    assert len(small._positions) > orig_size
+    assert small.propose(6) == list(range(32, 38))

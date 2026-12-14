@@ -65,11 +65,13 @@ from runtime_mlx.common.safetensors_stream import (
     sweep_disk_cache_index,
 )
 from runtime_mlx.common.speculative import (
+    AdaptiveDraftDepth,
     sample_next_mx,
     sampling_probs,
     sparse_topk_probs,
     verify_sampled,
     verify_sampled_sparse,
+    verify_sampled_subset,
 )
 from runtime_mlx.common.dense_stage import DenseStage, _u32, build_fast_luts
 from runtime_mlx.qwen4.cache import Qwen4CacheMLX, Qwen4DrafterCacheMLX
@@ -971,6 +973,95 @@ def test_speculative_sampling_and_sparse_verification() -> None:
     t_sparse = sample_next_mx(row_logits, temp=0.8, top_p=0.95, top_k=20, key=mx.random.key(1))
     t_dense = sample_next_mx(row_logits, temp=0.8, top_p=0.95, top_k=0, key=mx.random.key(1))
     assert 0 <= t_sparse < V_sm and 0 <= t_dense < V_sm
+
+
+def test_verify_sampled_subset_exact_parity_and_distribution() -> None:
+    rng = np.random.default_rng(77)
+    vocab = 64
+    sub_v = 16
+    draft_vids = mx.array(rng.choice(vocab, size=sub_v, replace=False).astype(np.int32))
+    k = 3
+    q_sub_logits = mx.array(rng.standard_normal((k, sub_v)).astype(np.float32) * 1.5)
+    p_logits = mx.array(rng.standard_normal((k + 1, vocab)).astype(np.float32) * 1.5)
+
+    q_sub = sampling_probs(q_sub_logits, temp=0.9, top_p=0.95, top_k=0)
+    p_dense = sampling_probs(p_logits, temp=0.9, top_p=0.95, top_k=0)
+    # Build exact full-vocab zero-padded q matching q(x) = 0 outside draft_vids.
+    q_full_rows = [
+        mx.put_along_axis(mx.zeros((vocab,), dtype=mx.float32), draft_vids, q_sub[j], axis=-1)
+        for j in range(k)
+    ]
+    q_full = mx.stack(q_full_rows, axis=0)
+    local_idx = mx.array([0, 3, 7], dtype=mx.int32)
+    proposals = draft_vids[local_idx]
+    q_at_prop = q_sub[mx.arange(k), local_idx]
+
+    # Bit-exact parity with full verify_sampled across 40 seeds (identical key -> identical result).
+    for seed in range(40):
+        k_key = mx.random.key(300 + seed)
+        acc_ref, nm_ref = verify_sampled(proposals, q_full, p_dense, key=k_key)
+        acc_sub, nm_sub = verify_sampled_subset(proposals, q_at_prop, q_sub, draft_vids, p_dense, key=k_key)
+        assert nm_sub == nm_ref and acc_sub == acc_ref
+
+    # Exact marginal distribution identity for k=1 including tokens strictly outside draft_vids:
+    # P(emitted[0] == x) == p(x) for every x in [0, vocab).
+    p1 = mx.array([[0.30, 0.25, 0.10, 0.05, 0.20, 0.10], [0.5, 0.5, 0.0, 0.0, 0.0, 0.0]], dtype=mx.float32)
+    d_vids_s = mx.array([0, 1, 2], dtype=mx.int32)  # tokens 3, 4, 5 are strictly outside draft subset
+    q_sub_s = mx.array([[0.50, 0.20, 0.30]], dtype=mx.float32)
+    # Analytical check of rejection-sampling identity:
+    p_np = np.asarray(p1[0], dtype=np.float64)
+    q_np = np.zeros(6, dtype=np.float64)
+    q_np[np.asarray(d_vids_s)] = np.asarray(q_sub_s[0], dtype=np.float64)
+    exact_marginal = np.minimum(p_np, q_np) + np.maximum(p_np - q_np, 0.0)
+    np.testing.assert_allclose(exact_marginal, p_np, atol=1e-12)
+
+    # Empirical check over 2,000 draws confirming out-of-subset tokens (4, 5) match target p(x).
+    counts = np.zeros(6, dtype=np.int64)
+    q_cdf = np.cumsum(np.asarray(q_sub_s[0], dtype=np.float64))
+    for i in range(2000):
+        loc = int(np.searchsorted(q_cdf, rng.random(), side="right"))
+        loc = min(loc, 2)
+        prop = d_vids_s[loc : loc + 1]
+        qp = q_sub_s[0, loc : loc + 1]
+        acc, _ = verify_sampled_subset(prop, qp, q_sub_s, d_vids_s, p1, key=mx.random.key(5000 + i))
+        counts[acc[0]] += 1
+    emp = counts / counts.sum()
+    np.testing.assert_allclose(emp, p_np, atol=0.035)
+
+
+def test_adaptive_draft_depth_hysteresis_and_regime_shift() -> None:
+    # 1. Low acceptance steps down from 3 -> 2 -> 1 when shallower depths are faster.
+    ctrl = AdaptiveDraftDepth(initial=3, min_depth=1, max_depth=4, hold_steps=4, reprobe_interval=16)
+    lat = {1: 0.040, 2: 0.055, 3: 0.085, 4: 0.120}
+    for _ in range(20):
+        d = ctrl.depth
+        # Very low acceptance: ~0 matches -> emitted=1.
+        ctrl.record(d, 0, 1, lat[d])
+    assert ctrl.depth == 1
+
+    # 2. Regime shift to high acceptance (all proposals accepted) climbs smoothly 1 -> 2 -> 3 -> 4.
+    lat_fast = {1: 0.040, 2: 0.045, 3: 0.050, 4: 0.055}
+    for _ in range(40):
+        d = ctrl.depth
+        ctrl.record(d, d, d + 1, lat_fast[d])
+    assert ctrl.depth == 4
+
+    # 3. Hysteresis prevents sticking at depth 4 when a 5-row verification cliff slows depth 4 down.
+    ctrl_cliff = AdaptiveDraftDepth(initial=3, min_depth=1, max_depth=4, hold_steps=4, reprobe_interval=24)
+    lat_cliff = {3: 0.050, 4: 0.095}
+    depths_seen = []
+    for _ in range(20):
+        d = ctrl_cliff.depth
+        depths_seen.append(d)
+        ctrl_cliff.record(d, d, d + 1, lat_cliff[d])
+    assert 4 in depths_seen  # probed once
+    assert ctrl_cliff.depth == 3  # reverted and held at 3 without thrashing
+    assert depths_seen[-8:] == [3] * 8
+
+    # 4. Moderate acceptance at preferred depth 3 stays locked at 3 with zero wasted probes.
+    ctrl_mid = AdaptiveDraftDepth(initial=3, min_depth=1, max_depth=4, hold_steps=4)
+    for _ in range(30):
+        assert ctrl_mid.record(ctrl_mid.depth, 2, 3, 0.050) == 3
 
 
 def test_lm_head_repack_draft_cfg_and_drafter_cache_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

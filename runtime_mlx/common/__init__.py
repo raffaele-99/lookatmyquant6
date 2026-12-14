@@ -87,6 +87,7 @@ from .safetensors_stream import (
     sweep_disk_cache_index,
 )
 from .speculative import (
+    AdaptiveDraftDepth,
     draw_token,
     sample_next_mx,
     sampling_probs,
@@ -94,6 +95,7 @@ from .speculative import (
     verification_weights,
     verify_sampled,
     verify_sampled_sparse,
+    verify_sampled_subset,
 )
 from .trellis_dense import (
     HASH_MULT_HEX,
@@ -105,6 +107,7 @@ from .trellis_dense import (
 )
 
 __all__ = [
+    "AdaptiveDraftDepth",
     "CACHE_FORMAT_VERSION",
     "CAPACITY_STEP",
     "CapacityController",
@@ -191,4 +194,5 @@ __all__ = [
     "verification_weights",
     "verify_sampled",
     "verify_sampled_sparse",
+    "verify_sampled_subset",
 ]
