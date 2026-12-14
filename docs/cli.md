@@ -20,7 +20,7 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 
 | Parameter | < 28 GiB RAM (24 GB Mac) | >= 28 GiB RAM (32 GB+ Mac) | Override |
 |---|---|---|---|
-| BF16 embeddings (1.02 GB) | Streamed (`os.pread`) | GPU-resident | `LAMQ_QWEN4_GPU_EMBED` |
+| BF16 embeddings (1.02 GB) | Streamed (`mmap`) | GPU-resident | `LAMQ_QWEN4_GPU_EMBED` |
 | Prefill chunk size | Auto (`256`–`1024`) | Auto (`256`–`1024`) | `--prefill-chunk N` |
 | KV cache format | `q8_0` | `q8_0` | `--global-kv` |
 | Native MTP (whole / split) | Enabled / Disabled | Enabled / Disabled | `--no-mtp`, `--mtp`, `--draft-steps` |
@@ -65,7 +65,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 ### Speculative Decoding
 
-- `--draft-steps N` (default: auto, `1` to `4`): Fix draft tokens per verification step.
+- `--draft-steps N` (default: `3`): Set draft tokens per verification step.
 - `--no-mtp`: Disable the native MTP drafter on whole checkpoints.
 - `--mtp`: Enable the native MTP drafter on disk-streaming splits.
 
@@ -85,7 +85,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 ### Memory and KV
 
-- `LAMQ_QWEN4_GPU_EMBED` (default: auto): Set `1` for GPU-resident embeddings (+1.02 GB). Set `0` to stream via `os.pread`.
+- `LAMQ_QWEN4_GPU_EMBED` (default: auto): Set `1` for GPU-resident embeddings (+1.02 GB). Set `0` to stream via `mmap`.
 - `LAMQ_GLOBAL_KV` (default: `q8_0`): Set the default KV format when `--global-kv` is omitted (`q8_0`, `bf16`, or `q4_0`).
 
 ### Kernels and Repacking

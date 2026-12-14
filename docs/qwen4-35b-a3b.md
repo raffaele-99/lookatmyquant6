@@ -21,7 +21,7 @@ For throughput and accuracy measurements, see [Benchmarks](benchmarks.md).
 
 Each tier ships in two storage editions with the same runtime memory usage:
 
-- **Compact (default):** Bundles a 6.88 GB compressed n-gram table streamed via `os.pread`.
+- **Compact (default):** Bundles a 6.88 GB compressed n-gram table streamed via `mmap`.
 - **FullTable:** Uses the shared 40.96 GB BF16 n-gram table ([`Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16)). Enable with a `-FullTable` repo or `--full-table`. Lowers held-out PopQA and SimpleQA factual KL by 5.6% to 27.1%.
 
 | Checkpoint | Peak Memory (GB) | Compact Disk (GB) | FullTable Disk (GB) | Format |
@@ -36,7 +36,7 @@ Each tier ships in two storage editions with the same runtime memory usage:
 
 ### Disk-Streaming Splits (`qwen4-packed-1-split`)
 
-Split checkpoints keep dense layers, the output head, and hot routed experts in memory. Cold experts stream from storage through a memory-aware LRU cache.
+Split checkpoints keep dense layers, the output head, and hot routed experts in memory. Cold experts stream from read-only `mmap` files through a reusable staging ring. The host LRU cache defaults to `0 MiB`.
 
 - `5.3 GB` split: 1,956 hot experts in 4.59 GB memory.
 - `3.5 GB` split: 644 hot experts in 2.79 GB memory.

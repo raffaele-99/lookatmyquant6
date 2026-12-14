@@ -79,7 +79,7 @@ Dedicated Metal kernels implement these decode operations:
 
 #### Periodic MoE Pair Lookup Tables
 
-Periodic MoE `GU` projections with `n >= 1024` use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`). Accumulation uses FP32.
+Periodic MoE `GU` projections with `n >= 1024` use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`). Accumulation uses FP32. Apple M5 and M6 GPUs launch 8 to 16 simdgroups per threadgroup to raise MoE occupancy. Cold routed experts unpack bit-packed input signs on GPU via `rht512_bits_kernel`.
 
 #### Draft Vocabulary Pruning, Sparse Verification, and SSD-Embed Reuse
 
@@ -87,7 +87,13 @@ During MTP drafting, `DenseStage.matmul_rotated_f16_prefix` scores only the firs
 
 Target verification scores the full 248,320-token vocabulary. Sampling verification uses sparse top-K or exact draft-subset rejection sampling.
 
-On Macs with 24 GB RAM or less, streamed BF16 embeddings reuse draft lookups across verification and teacher forcing. This cuts `os.pread` calls per MTP cycle from 9 to 4.
+Streamed BF16 embeddings read via `mmap` with a 4 MiB row cache on 24 GB Macs. Draft lookups reuse rows across verification and teacher forcing.
+
+#### Split-MoE and N-Gram Table Streaming
+
+Cold routed experts stream from read-only `mmap` files into a 2-slot reusable staging ring. The default host LRU cache is `0 MiB`.
+
+The compact n-gram table maps `ple_ngram.bin` into read-only `mmap` for zero-syscall bucket gathers. A background worker prefetches Layer 1 n-gram lookups during decode. Chunked prefill computes the next chunk's n-gram rows one chunk ahead.
 
 ### Prefill and Long-Context Path
 
@@ -97,10 +103,11 @@ GDN prefill uses time-tiled pre-convolution and tiled recurrence Metal kernels.
 
 #### Neural Accelerator (MPP) MoE Prefill
 
-Whole-RAM MoE prefill uses these optimisations:
+MoE prefill uses these optimisations on Apple M5 and M6 GPUs:
 - Prefill chunking up to `1024` tokens based on available Metal working set
 - Shared sorted expert offsets between `GU` and `DN`
 - `rtr2` and `rtr3` pair lookup tables inside `dec_mpp`
+- Streamed 96-expert MPP GEMM waves for split checkpoints using a transient 2-slot staging ring freed after prefill
 
 #### Fused Sparse-Gather QSA SDPA and Indexer Scoring
 
