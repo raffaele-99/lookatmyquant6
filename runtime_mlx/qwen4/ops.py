@@ -131,7 +131,7 @@ def _hc_q_body_c(
 ) -> tuple[mx.array, mx.array]:
     """Fused Q8/Q6 hyper-connection down+inject and up projections -> `(mixed[B,T,H], inj[B,T,HC])`."""
     # Pass tile_rows explicitly so the compiled graph key includes the reduction width.
-    dn_all = _project_blocks(h_norm, lambda x: repacked_matmul(x, wq_d, sc_d, bi_d, bits, tile_rows))
+    dn_all = repacked_matmul(h_norm, wq_d, sc_d, bi_d, bits, tile_rows)
     mix_w = nn.silu(dn_all[..., :down_m] * inv_hc)
     up_out = repacked_matmul(mix_w, wq_u, sc_u, bi_u, bits, tile_rows)
     w = mx.sigmoid(up_out).reshape(*h_norm.shape[:-1], hc_count, hidden_size)

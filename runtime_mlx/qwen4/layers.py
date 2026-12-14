@@ -558,8 +558,8 @@ class Qwen4DecoderLayerMLX:
             y_gdn, S_out = step(
                 inputs=[x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, S_in, t_m],
                 template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
-                grid=(32, DV // 4 if tiled else DV, HV),
-                threadgroup=(32, 8, 1),
+                grid=(32, DV // 8 if tiled else DV, HV),
+                threadgroup=(32, 4 if tiled else 8, 1),
                 output_shapes=[(T, HV * DV), (HV, DV, DK)], output_dtypes=[mx.float32, mx.float32],
             )
             if record_hist:

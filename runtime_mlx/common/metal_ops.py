@@ -601,7 +601,7 @@ gdn_step_tiled_ab_kernel = mx.fast.metal_kernel(
     name="lamq_gdn_step_tiled_ab",
     input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in", "t_meta"],
     output_names=["y", "state_out"],
-    source=_build_gdn_step_src(mode="dyn", fused_ab=True, rows=4),
+    source=_build_gdn_step_src(mode="dyn", fused_ab=True, rows=8),
 )
 gdn_rollback_ab_kernel = mx.fast.metal_kernel(
     name="lamq_gdn_rollback_ab",

@@ -31,9 +31,9 @@ def _inputs(length):
 def test_tiled_gdn_matches_single_row_recurrence(length):
     inputs = _inputs(length) + [mx.array([length], mx.uint32)]
     outputs = []
-    for kernel, rows in [(gdn_step_dyn_ab_kernel, 1), (gdn_step_tiled_ab_kernel, 4)]:
+    for kernel, rows, tg_y in [(gdn_step_dyn_ab_kernel, 1, 8), (gdn_step_tiled_ab_kernel, 8, 4)]:
         outputs.append(kernel(
-            inputs=inputs, template=HEADS, grid=(32, DV // rows, HV), threadgroup=(32, 8, 1),
+            inputs=inputs, template=HEADS, grid=(32, DV // rows, HV), threadgroup=(32, tg_y, 1),
             output_shapes=[(length, HV * DV), (HV, DV, DK)],
             output_dtypes=[mx.float32, mx.float32],
         ))

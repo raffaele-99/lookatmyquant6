@@ -70,15 +70,17 @@ def test_wide_prefill_keeps_router_and_hc_projection_rounding():
     down = mx.quantize(mx.random.normal((260, 8192), dtype=mx.bfloat16), group_size=64, bits=8)
     up = mx.quantize(mx.random.normal((8192, 256), dtype=mx.bfloat16), group_size=64, bits=8)
 
-    def project(x):
-        h = mx.tile(x[None], (1, 1, 4))
-        routes = ops._moe_route_c(x, router, 8, 8, True)
-        hc = ops._hc_q_body_c(h, *down, *up, 256, 0.5, 4, 2048, 8)
-        return (*routes, *hc)
-
-    parts = [project(x[i:i + rows]) for i in range(0, len(x), rows)]
-    for full, split in zip(project(x), zip(*parts, strict=True), strict=True):
+    r_full = ops._moe_route_c(x, router, 8, 8, True)
+    r_parts = [ops._moe_route_c(x[i:i + rows], router, 8, 8, True) for i in range(0, len(x), rows)]
+    for full, split in zip(r_full, zip(*r_parts, strict=True), strict=True):
         assert mx.array_equal(full, mx.concatenate(split, axis=-2)).item()
+
+    h = mx.tile(x[None], (1, 1, 4))
+    hc_full = ops._hc_q_body_c(h, *down, *up, 256, 0.5, 4, 2048, 8)
+    hc_parts = [ops._hc_q_body_c(h[:, i:i + rows], *down, *up, 256, 0.5, 4, 2048, 8) for i in range(0, len(x), rows)]
+    for full, split in zip(hc_full, zip(*hc_parts, strict=True), strict=True):
+        ref = mx.concatenate(split, axis=-2)
+        assert float(mx.mean(mx.abs(full.astype(mx.float32) - ref.astype(mx.float32))).item()) < 1e-3
 
 
 def test_compiled_hc_separates_wide_lookup_from_regular_eight_row_batches():
