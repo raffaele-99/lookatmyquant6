@@ -1072,6 +1072,7 @@ class ColdExpertBlobStore:
         self._index: dict[int, dict[int, dict[str, Any]]] = {}
         self._admission: dict[int, _LayerAdmission] = {}
         self._total_cold_bytes = 0
+        self.gpu_expert_cache_per_layer_bytes = 0
         self.hits = 0
         self.misses = 0
         self.bytes_read = 0
@@ -1271,6 +1272,55 @@ class ColdExpertBlobStore:
         self.misses += n_exp
         self.bytes_read += total
         return dst, offsets, slot
+
+    def read_experts_into(
+        self,
+        layer_idx: int,
+        requests: list[tuple[int, np.ndarray]],
+    ) -> None:
+        """Copy distinct cold experts directly from read-only mmap into caller-provided uint8 slices."""
+        if not requests:
+            return
+        src = self._mm_views.get(layer_idx)
+        offs_map = self._mm_offsets.get(layer_idx)
+        if src is None or offs_map is None:
+            eids = [int(e) for e, _ in requests]
+            raw, offsets = self.get_experts_packed(layer_idx, eids, update_admission=False)
+            index = self._index[layer_idx]
+            for i, (e, dst) in enumerate(requests):
+                nb = int(index[int(e)]["nbytes"])
+                o = int(offsets[i])
+                dst[:nb] = raw[o : o + nb]
+            return
+
+        n_exp = len(requests)
+        jobs: list[tuple[np.ndarray, int, int]] = []
+        total = 0
+        for e, dst in requests:
+            off, nb = offs_map[int(e)]
+            jobs.append((dst, off, nb))
+            total += nb
+
+        use_pool = n_exp >= 8 or (self._cold_io_hint and n_exp >= 2)
+        t_cp = time.perf_counter()
+        if use_pool:
+            n_workers = min(6, n_exp)
+            chunk = (n_exp + n_workers - 1) // n_workers
+            slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
+
+            def _copy_chunk(sub: list[tuple[np.ndarray, int, int]]) -> None:
+                for dst, o, n in sub:
+                    dst[:n] = src[o : o + n]
+
+            for _ in self._readers.map(_copy_chunk, slices):
+                pass
+        else:
+            for dst, o, n in jobs:
+                dst[:n] = src[o : o + n]
+        self._cold_io_hint = (time.perf_counter() - t_cp) > 0.0005
+
+        self.misses += n_exp
+        self.bytes_read += total
 
     def get_expert_raw(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
         """Return a parsed NumPy record for one cold expert."""

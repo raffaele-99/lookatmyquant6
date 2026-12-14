@@ -89,6 +89,7 @@ class _StreamedMoESide:
         self.tables = _lut_inputs(fast_luts)
         self.nv_tables = [fast_luts["nvfp4_e2m1"], fast_luts["nvfp4_e4m3"]]
         scalar_fids = _moe_scalar_fids(self.fids)
+        self.periodic = bool(scalar_fids)
         self.scalar_luts: mx.array | None = None
         if scalar_fids:
             empty = mx.zeros(4096, mx.float16)
@@ -143,6 +144,7 @@ class PackedQwen4MoEMLX:
         cold_store: ColdExpertBlobStore | None = None,
         *,
         prefix: str | None = None,
+        gpu_cache_bytes: int | None = None,
     ):
         self.layer_idx = layer_idx
         self.cfg = cfg
@@ -264,7 +266,7 @@ class PackedQwen4MoEMLX:
         elif self.is_split:
             mx.eval(self.gu_slabs, self.dn_slabs, self.gu_s_in, self.router_w)
             if self._streamed_sides and SplitExpertsMLX.supports(self, em):
-                self._split_experts = SplitExpertsMLX(self, em)
+                self._split_experts = SplitExpertsMLX(self, em, gpu_cache_bytes=gpu_cache_bytes)
                 self.gu_slabs.clear()
                 self.dn_slabs.clear()
 

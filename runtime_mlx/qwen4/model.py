@@ -175,6 +175,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         ple_ram_mb: float = 0.0,
         kv_mode: str | None = None,
         ple_table: str | Path | None = None,
+        gpu_expert_cache_mb: int | None = None,
     ):
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
         self.packed_dir = Path(packed_dir)
@@ -191,6 +192,12 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         cfg = json.loads((self.packed_dir / "config.json").read_text())
         self.config = Qwen4Config.from_dict(cfg)
         self.is_split = str(self.manifest.get("format", "")).endswith("-split")
+        if gpu_expert_cache_mb is None:
+            raw_gpu_cache = os.environ.get("LAMQ_QWEN4_GPU_EXPERT_CACHE_MB", "0").strip() or "0"
+            resolved_gpu_cache_mb = int(raw_gpu_cache)
+        else:
+            resolved_gpu_cache_mb = int(gpu_expert_cache_mb)
+        self.gpu_expert_cache_mb = max(0, resolved_gpu_cache_mb) if self.is_split else 0
         if not self.is_split and router_mode is not None:
             self.set_router_mode(router_mode)
 
@@ -249,6 +256,11 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             )
             if self.cold_store is not None:
                 opened.callback(self.cold_store.close)
+                if self.gpu_expert_cache_mb > 0:
+                    n_split_layers = max(1, len(self.cold_store._index))
+                    self.cold_store.gpu_expert_cache_per_layer_bytes = (
+                        self.gpu_expert_cache_mb * 1024 * 1024
+                    ) // n_split_layers
 
             self.layers: list[Qwen4DecoderLayerMLX] = []
             for i in range(self.config.num_hidden_layers):
@@ -305,6 +317,52 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         self._draft_embed_cache = None
         self._draft_embed_checked = False
         self._close_files()
+
+    def gpu_expert_cache_stats(self) -> dict[str, int | float]:
+        """Return aggregated dynamic GPU expert cache stats across all split MoE layers."""
+        allocated = slots = resident = hits = misses = evictions = 0
+        for layer in self.layers:
+            split = getattr(layer.mlp, "_split_experts", None)
+            if split is not None:
+                st = split.gpu_cache_stats()
+                allocated += int(st["allocated_bytes"])
+                slots += int(st["slots"])
+                resident += int(st["resident"])
+                hits += int(st["hits"])
+                misses += int(st["misses"])
+                evictions += int(st["evictions"])
+        total = hits + misses
+        return {
+            "budget_mb": self.gpu_expert_cache_mb,
+            "allocated_bytes": allocated,
+            "slots": slots,
+            "resident": resident,
+            "hits": hits,
+            "misses": misses,
+            "evictions": evictions,
+            "hit_rate": (hits / total) if total > 0 else 0.0,
+        }
+
+    @contextmanager
+    def _gpu_cache_prefill_scope(self):
+        splits = [
+            layer.mlp._split_experts
+            for layer in self.layers
+            if getattr(layer.mlp, "_split_experts", None) is not None
+            and layer.mlp._split_experts.has_gpu_cache
+        ]
+        if not splits:
+            yield
+            return
+        for sp in splits:
+            sp.begin_prefill()
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            for sp in splits:
+                sp.end_prefill(commit=completed)
 
     def get_draft_embed_cache(self) -> tuple[mx.array, dict[int, int]] | None:
         """Lazily cache draft-vocab BF16 embeddings on GPU for whole-RAM packs (zero per-step host syncs)."""
@@ -515,7 +573,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             step = self.prefill_chunk_size(cache, d_kv, ids.shape[1], ids.shape[0])
             block = min(step, _projection_rows(apple_silicon_memory_bytes()))
         cache.prefill_chunk = step
-        with _prefill_buffers(ids.shape[1]), ExitStack() as stack:
+        with _prefill_buffers(ids.shape[1]), self._gpu_cache_prefill_scope(), ExitStack() as stack:
             if self.cold_store is not None and ids.shape[1] >= 128:
                 stack.enter_context(self.cold_store.prefill_staging(max_bytes=128 << 20, wait_fn=mx.eval))
             # Grow a resumed cache once for the whole suffix, before processing its first chunk.
@@ -596,6 +654,7 @@ def load_qwen4(
     ple_ram_mb: float = 0.0,
     kv_mode: str | None = None,
     ple_table: str | Path | None = None,
+    gpu_expert_cache_mb: int | None = None,
 ):
     from transformers import AutoTokenizer
 
@@ -606,6 +665,7 @@ def load_qwen4(
         ple_ram_mb=ple_ram_mb,
         kv_mode=kv_mode,
         ple_table=ple_table,
+        gpu_expert_cache_mb=gpu_expert_cache_mb,
     )
     tok = AutoTokenizer.from_pretrained(p, local_files_only=True)
     return model, tok

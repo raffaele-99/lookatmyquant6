@@ -365,3 +365,519 @@ def test_split_wide_prefill_exceeding_256_slots_bit_exact_and_single_stage(tmp_p
         assert layer.cold_store.misses == n_distinct_cold
     finally:
         layer.cold_store.close()
+
+
+def _make_mixed_split_layer(
+    tmp_path,
+    *,
+    seed: int = 2026,
+    n_hot: int = 8,
+    n_distinct_cold: int = 24,
+    pair_cycle: tuple[tuple[str, str], ...] = (("rtr2", "rtr2"), ("rtr2", "rtr3"), ("rtr3", "rtr3"), ("rtr4", "rtr4")),
+):
+    """Build a synthetic 256-expert split layer with distinct cold weights across mixed formats."""
+    mx = pytest.importorskip("mlx.core")
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+
+    from runtime_mlx.common.dense_stage import build_fast_luts
+    from runtime_mlx.common.format_metadata import rtr_wpr
+    from runtime_mlx.qwen4.moe import PackedQwen4MoEMLX, _StreamedMoESide
+
+    rng = np.random.default_rng(seed)
+    layer = PackedQwen4MoEMLX.__new__(PackedQwen4MoEMLX)
+    layer.layer_idx, layer.H, layer.I, layer.E = 0, 2048, 512, 256
+    layer.gu_s_in = mx.array(rng.choice([-1, 1], layer.H), mx.float32)
+    layer._disabled_out_rot = {"gu": set(), "dn": set()}
+    layer.gu_slabs, layer.dn_slabs = {}, {}
+    layer._streamed_sides = {}
+
+    fmts_used = tuple(sorted({f for pair in pair_cycle for f in pair}))
+    tables = {f: mx.array(rng.normal(size=4096), mx.float16) for f in fmts_used}
+    layer.gu_luts = layer.dn_luts = tables
+    fast = build_fast_luts(tables)
+
+    # Assign formats across hot and cold IDs.
+    gu_fmt = np.empty(256, dtype=np.uint8)
+    dn_fmt = np.empty(256, dtype=np.uint8)
+    for e in range(256):
+        gf, df = pair_cycle[e % len(pair_cycle)]
+        gu_fmt[e] = codec.FMT_TO_ID[gf]
+        dn_fmt[e] = codec.FMT_TO_ID[df]
+    layer.gu_fmt = gu_fmt
+    layer.dn_fmt = dn_fmt
+
+    gu_slot = np.full(256, -1, dtype=np.int32)
+    dn_slot = np.full(256, -1, dtype=np.int32)
+    hot_eids = list(range(0, 2 * n_hot, 2))
+    # Build per-format resident hot slabs (with reversed dn slot order to test mismatched local slots).
+    hot_by_gu: dict[str, list[int]] = {}
+    hot_by_dn: dict[str, list[int]] = {}
+    for e in hot_eids:
+        hot_by_gu.setdefault(codec.ID_TO_FMT[int(gu_fmt[e])], []).append(e)
+        hot_by_dn.setdefault(codec.ID_TO_FMT[int(dn_fmt[e])], []).append(e)
+
+    for fmt, eids in hot_by_gu.items():
+        wpr = rtr_wpr(layer.H, fmt)
+        for loc, e in enumerate(eids):
+            gu_slot[e] = loc
+        layer.gu_slabs[fmt] = {
+            "codes": mx.array(rng.integers(2**32, size=(len(eids), 2 * layer.I, wpr), dtype=np.uint32)),
+            "scales": mx.array(rng.uniform(0.005, 0.02, (len(eids), 2 * layer.I)).astype(np.float16)),
+        }
+    for fmt, eids in hot_by_dn.items():
+        wpr = rtr_wpr(layer.I, fmt)
+        for loc, e in enumerate(reversed(eids)):
+            dn_slot[e] = loc
+        bits = rng.integers(256, size=(len(eids), layer.I // 8), dtype=np.uint8)
+        layer.dn_slabs[fmt] = {
+            "codes": mx.array(rng.integers(2**32, size=(len(eids), layer.H, wpr), dtype=np.uint32)),
+            "scales": mx.array(rng.uniform(0.005, 0.02, (len(eids), layer.H)).astype(np.float16)),
+            "s_in": mx.array(codec.unpack_signs_np(bits, layer.I), mx.float32),
+        }
+    layer.gu_slot = gu_slot
+    layer.dn_slot = dn_slot
+    layer._streamed_sides["gu"] = _StreamedMoESide(list(fmts_used), tables, fast, 2 * layer.I, layer.H)
+    layer._streamed_sides["dn"] = _StreamedMoESide(list(fmts_used), tables, fast, layer.H, layer.I)
+
+    # Generate distinct cold records for the first `n_distinct_cold` cold experts (cycled for the rest
+    # of 256 so the disk file stays compact while every actively tested cold expert has unique weights).
+    cold_eids = np.flatnonzero(gu_slot < 0).tolist()
+    data = bytearray()
+    distinct_records: dict[tuple[str, str], list[dict]] = {}
+    for idx in range(min(n_distinct_cold, len(cold_eids))):
+        e = cold_eids[idx]
+        gf = codec.ID_TO_FMT[int(gu_fmt[e])]
+        df = codec.ID_TO_FMT[int(dn_fmt[e])]
+        gu_wpr = rtr_wpr(layer.H, gf)
+        dn_wpr = rtr_wpr(layer.I, df)
+        off = len(data)
+        gu_codes = rng.integers(2**32, size=(2 * layer.I, gu_wpr), dtype=np.uint32)
+        gu_scales = rng.uniform(0.005, 0.02, (2 * layer.I,)).astype(np.float16)
+        dn_codes = rng.integers(2**32, size=(layer.H, dn_wpr), dtype=np.uint32)
+        dn_scales = rng.uniform(0.005, 0.02, (layer.H,)).astype(np.float16)
+        dn_sbits = rng.integers(256, size=(layer.I // 8,), dtype=np.uint8)
+        parts = []
+        for side, name, arr in (
+            ("gu", "codes", gu_codes),
+            ("gu", "scales", gu_scales),
+            ("dn", "codes", dn_codes),
+            ("dn", "scales", dn_scales),
+            ("dn", "s_in_bits", dn_sbits),
+        ):
+            parts.append({"side": side, "name": name, "nbytes": arr.nbytes, "shape": list(arr.shape), "dtype": str(arr.dtype)})
+            data.extend(arr.tobytes())
+        rec = {"gu_fmt": gf, "dn_fmt": df, "offset": off, "nbytes": len(data) - off, "parts": parts}
+        distinct_records.setdefault((gf, df), []).append(rec)
+
+    cold_index = {}
+    for pos, e in enumerate(cold_eids):
+        gf = codec.ID_TO_FMT[int(gu_fmt[e])]
+        df = codec.ID_TO_FMT[int(dn_fmt[e])]
+        recs = distinct_records[(gf, df)]
+        cold_index[str(e)] = recs[(pos // len(pair_cycle)) % len(recs)]
+
+    (tmp_path / "cold_mixed.bin").write_bytes(data)
+    meta = {"cold_file": "cold_mixed.bin", "cold_index": cold_index}
+    layer.cold_store = ColdExpertBlobStore(tmp_path, [{"experts": meta}], max_cache_bytes=0)
+    return layer, meta, cold_eids, rng
+
+
+def test_allocate_dynamic_buckets_budget_and_caps():
+    from runtime_mlx.qwen4.split_moe import _allocate_dynamic_buckets
+
+    # Zero / tiny budget produces no slots.
+    assert _allocate_dynamic_buckets({800_000: 100}, 0) == {}
+    assert _allocate_dynamic_buckets({800_000: 100}, -10) == {}
+    assert _allocate_dynamic_buckets({800_000: 100}, 500_000) == {}
+
+    # Never over-allocates beyond n_cold when budget exceeds total cold bytes.
+    counts = {792_640: 120, 923_712: 60, 1_579_072: 50}
+    assert _allocate_dynamic_buckets(counts, 500 << 20) == counts
+
+    # Proportional allocation stays within budget and covers every format when budget allows.
+    budget = 100 << 20
+    alloc = _allocate_dynamic_buckets(counts, budget)
+    assert set(alloc) == set(counts)
+    assert all(1 <= alloc[sz] <= counts[sz] for sz in counts)
+    assert sum(sz * n for sz, n in alloc.items()) <= budget
+
+    # Tight budget prioritizes largest format first so all formats fit via upward spillover.
+    tight = _allocate_dynamic_buckets(counts, 1_700_000)
+    assert tight == {1_579_072: 1}
+
+
+def test_dynamic_gpu_cache_bit_exact_parity_across_decode_mtp_overflow_and_prefill(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    from runtime_mlx.common.dense_stage import _has_mpp
+    from runtime_mlx.qwen4.split_moe import SplitExpertsMLX
+
+    layer, meta, cold_eids, rng = _make_mixed_split_layer(tmp_path, seed=4242, n_hot=8, n_distinct_cold=24)
+    hot_eids = np.flatnonzero(layer.gu_slot >= 0)
+    active_cold = np.array(cold_eids[:24], dtype=np.uint32)
+    try:
+        uncached = SplitExpertsMLX(layer, meta, gpu_cache_bytes=0)
+        assert not uncached.has_gpu_cache
+        assert uncached._dyn_pool is None
+        assert uncached.gpu_cache_stats()["allocated_bytes"] == 0
+
+        # Negative budget also clamps cleanly to 0.
+        clamped = SplitExpertsMLX(layer, meta, gpu_cache_bytes=-4096)
+        assert not clamped.has_gpu_cache
+
+        # 1) Normal budget (~16 MiB -> ~14 slots across all 4 mixed formats, exercising hits, misses & evictions).
+        cached = SplitExpertsMLX(layer, meta, gpu_cache_bytes=16 << 20)
+        assert cached.has_gpu_cache
+        assert cached.gpu_cache_stats()["allocated_bytes"] <= (16 << 20)
+        assert cached.gpu_cache_stats()["slots"] >= 10
+
+        # 2) Tiny overflow budget (~3 MiB -> 2 slots, forcing overflow cold batching alongside pool hits).
+        tiny = SplitExpertsMLX(layer, meta, gpu_cache_bytes=3 << 20)
+        assert tiny.has_gpu_cache
+        assert 1 <= tiny.gpu_cache_stats()["slots"] <= 3
+
+        # Test T=1, T=4 (MTP-3), T=5 (MTP-4), T=6 (MTP-5), and T=36 (wide prefill > 256 slots).
+        for step, (t, n_cold_per_tok) in enumerate([
+            (1, 0), (1, 4), (1, 8), (1, 8),
+            (4, 3), (4, 6), (4, 6),
+            (5, 5), (6, 4),
+            (36, 4),
+        ]):
+            ids = np.tile(hot_eids[:8].astype(np.uint32), (t, 1))
+            if n_cold_per_tok > 0:
+                pool_slice = active_cold[:12] if step % 2 == 0 else active_cold[8:24]
+                ids[:, :n_cold_per_tok] = rng.choice(pool_slice, size=(t, n_cold_per_tok))
+            rng.permuted(ids, axis=1, out=ids)
+            args = (
+                mx.array(rng.normal(size=(t, 2048)), mx.bfloat16),
+                mx.array(ids),
+                mx.array(rng.uniform(size=(t, 8)), mx.float32),
+                mx.array(rng.normal(size=(t, 2048)), mx.bfloat16),
+            )
+            ref = uncached(*args)
+            got = cached(*args)
+            got_tiny = tiny(*args)
+            mx.eval(ref, got, got_tiny)
+            assert mx.array_equal(got, ref).item(), f"Bit-exact mismatch on cached at step={step} T={t}"
+            assert mx.array_equal(got_tiny, ref).item(), f"Bit-exact mismatch on tiny overflow at step={step} T={t}"
+
+        # Verify non-bfloat16 fallback (float16 input) is also bit-exact.
+        ids_f16 = np.concatenate([hot_eids[:4], active_cold[:4]]).astype(np.uint32).reshape(1, 8)
+        args_f16 = (
+            mx.array(rng.normal(size=(1, 2048)), mx.float16),
+            mx.array(ids_f16),
+            mx.array(rng.uniform(size=(1, 8)), mx.float32),
+            mx.array(rng.normal(size=(1, 2048)), mx.float16),
+        )
+        assert mx.array_equal(cached(*args_f16), uncached(*args_f16)).item()
+
+        # Verify back-to-back lazy calls (no intervening mx.eval) remain bit-exact even under eviction!
+        lazy_calls = []
+        for idx in range(4):
+            sub_ids = active_cold[idx * 6 : idx * 6 + 8]
+            if len(sub_ids) < 8:
+                sub_ids = np.resize(active_cold, 8)
+            args_lazy = (
+                mx.array(rng.normal(size=(1, 2048)), mx.bfloat16),
+                mx.array(sub_ids.reshape(1, 8)),
+                mx.array(rng.uniform(size=(1, 8)), mx.float32),
+                mx.array(rng.normal(size=(1, 2048)), mx.bfloat16),
+            )
+            lazy_calls.append((uncached(*args_lazy), tiny(*args_lazy)))
+        mx.eval(*[arr for pair in lazy_calls for arr in pair])
+        for i, (r, g) in enumerate(lazy_calls):
+            assert mx.array_equal(g, r).item(), f"Lazy fence mismatch at call {i}"
+
+        # Test MPP prefill (T=128 -> 1,024 slots) parity + pre-seeding!
+        prefill_cached = SplitExpertsMLX(layer, meta, gpu_cache_bytes=20 << 20)
+        t_pre = 128
+        ids_pre = np.tile(hot_eids[:8].astype(np.uint32), (t_pre, 1))
+        # Concentrate traffic on active_cold[:10] so pre-seeding keeps them hot.
+        ids_pre[:, :4] = rng.choice(active_cold[:10], size=(t_pre, 4))
+        ids_pre[::8, 4:6] = rng.choice(active_cold[10:20], size=(t_pre // 8, 2))
+        rng.permuted(ids_pre, axis=1, out=ids_pre)
+        args_pre = (
+            mx.array(rng.normal(size=(t_pre, 2048)), mx.bfloat16),
+            mx.array(ids_pre),
+            mx.array(rng.uniform(size=(t_pre, 8)), mx.float32),
+            mx.array(rng.normal(size=(t_pre, 2048)), mx.bfloat16),
+        )
+        ref_pre = uncached(*args_pre)
+        layer.cold_store.misses = 0
+        got_pre = prefill_cached(*args_pre)
+        mx.eval(ref_pre, got_pre)
+        if _has_mpp():
+            a_np = np.array(got_pre.astype(mx.float32))
+            r_np = np.array(ref_pre.astype(mx.float32))
+            cos = float(np.dot(a_np.ravel(), r_np.ravel()) / (np.linalg.norm(a_np) * np.linalg.norm(r_np)))
+            assert cos > 0.999999
+            np.testing.assert_allclose(a_np, r_np, atol=2e-2, rtol=1e-2)
+        else:
+            assert mx.array_equal(got_pre, ref_pre).item()
+        # Every distinct cold expert in chunk 1 was fetched at most once (zero double read!).
+        n_distinct = len(np.unique(ids_pre[layer.gu_slot[ids_pre] < 0]))
+        assert layer.cold_store.misses == n_distinct
+        # Decode token #1 using top-K cold experts from prefill must achieve 100% cache hit (0 misses)!
+        decode_after_pre = (
+            mx.array(rng.normal(size=(1, 2048)), mx.bfloat16),
+            mx.array(active_cold[:8].reshape(1, 8)),
+            mx.array(rng.uniform(size=(1, 8)), mx.float32),
+            mx.array(rng.normal(size=(1, 2048)), mx.bfloat16),
+        )
+        layer.cold_store.misses = 0
+        out_dec = prefill_cached(*decode_after_pre)
+        mx.eval(out_dec)
+        st_pre = prefill_cached.gpu_cache_stats()
+        assert st_pre["misses"] == 0 and st_pre["hits"] == 8 and layer.cold_store.misses == 0
+        assert mx.array_equal(out_dec, uncached(*decode_after_pre)).item()
+
+        # Verify multi-chunk begin_prefill / end_prefill does not thrash mid-chunk and reconciles tail counts.
+        prefill_cached.begin_prefill()
+        ids_chunk2 = np.tile(hot_eids[:8].astype(np.uint32), (t_pre, 1))
+        ids_chunk2[:, :4] = rng.choice(active_cold[12:20], size=(t_pre, 4))
+        rng.permuted(ids_chunk2, axis=1, out=ids_chunk2)
+        args_c2 = (
+            mx.array(rng.normal(size=(t_pre, 2048)), mx.bfloat16),
+            mx.array(ids_chunk2),
+            mx.array(rng.uniform(size=(t_pre, 8)), mx.float32),
+            mx.array(rng.normal(size=(t_pre, 2048)), mx.bfloat16),
+        )
+        ev_before = prefill_cached.gpu_cache_stats()["evictions"]
+        out_c2 = prefill_cached(*args_c2)
+        mx.eval(out_c2)
+        assert prefill_cached.gpu_cache_stats()["evictions"] == ev_before
+        prefill_cached.end_prefill(commit=True)
+        # Tail experts active_cold[12:20] are now seeded in the pool for decode token #1.
+        decode_tail = (
+            mx.array(rng.normal(size=(1, 2048)), mx.bfloat16),
+            mx.array(active_cold[12:20].reshape(1, 8)),
+            mx.array(rng.uniform(size=(1, 8)), mx.float32),
+            mx.array(rng.normal(size=(1, 2048)), mx.bfloat16),
+        )
+        layer.cold_store.misses = 0
+        out_tail = prefill_cached(*decode_tail)
+        mx.eval(out_tail)
+        assert layer.cold_store.misses == 0
+        assert mx.array_equal(out_tail, uncached(*decode_tail)).item()
+    finally:
+        layer.cold_store.close()
+
+
+def test_dynamic_gpu_cache_lru_eviction_upward_spillover_and_hit_rate(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    from runtime_mlx.qwen4.split_moe import SplitExpertsMLX
+
+    # Two-format layer: 2/3 small (rtr2/rtr2) and 1/3 large (rtr4/rtr4) so exact budget gives 2 small + 1 large slots.
+    layer, meta, cold_eids, rng = _make_mixed_split_layer(
+        tmp_path,
+        seed=777,
+        n_hot=8,
+        n_distinct_cold=24,
+        pair_cycle=(("rtr2", "rtr2"), ("rtr2", "rtr2"), ("rtr4", "rtr4")),
+    )
+    small_cold = [e for e in cold_eids if e % 3 != 2]
+    large_cold = [e for e in cold_eids if e % 3 == 2]
+    hot = np.flatnonzero(layer.gu_slot >= 0).astype(np.uint32)
+    try:
+        nb_small = int(meta["cold_index"][str(small_cold[0])]["nbytes"])
+        nb_large = int(meta["cold_index"][str(large_cold[0])]["nbytes"])
+        budget = nb_large + 2 * nb_small
+        split = SplitExpertsMLX(layer, meta, gpu_cache_bytes=budget)
+        assert split.has_gpu_cache
+        pool = split._dyn_pool
+        assert pool is not None
+        assert pool.n_slots == 3
+
+        def _step(cold_list):
+            eids = np.concatenate([np.array(cold_list, dtype=np.uint32), hot[: 8 - len(cold_list)]]).reshape(1, 8)
+            out = split(
+                mx.array(rng.normal(size=(1, 2048)), mx.bfloat16),
+                mx.array(eids),
+                mx.array(rng.uniform(size=(1, 8)), mx.float32),
+                mx.array(rng.normal(size=(1, 2048)), mx.bfloat16),
+            )
+            mx.eval(out)
+            return out
+
+        # Warm up 2 small + 1 large expert (fills all slots with 0 evictions).
+        _step([small_cold[0], small_cold[1], large_cold[0]])
+        st = split.gpu_cache_stats()
+        assert (st["hits"], st["misses"], st["evictions"], st["resident"]) == (0, 3, 0, 3)
+
+        # Touch small_cold[0] and small_cold[1] repeatedly -> large_cold[0] becomes globally LRU!
+        for _ in range(3):
+            _step([small_cold[0], small_cold[1]])
+        st = split.gpu_cache_stats()
+        assert st["hits"] == 6 and st["misses"] == 3 and st["evictions"] == 0
+
+        # Miss on small_cold[2]: upward spillover evicts the colder large_cold[0] instead of hot small_cold[0..1]!
+        _step([small_cold[2]])
+        assert pool.resident_mask[small_cold[0]] and pool.resident_mask[small_cold[1]] and pool.resident_mask[small_cold[2]]
+        assert not pool.resident_mask[large_cold[0]]
+        assert split.gpu_cache_stats()["evictions"] == 1
+
+        # Miss on large_cold[1]: can ONLY use the large slot, so it reclaims small_cold[2]'s large slot!
+        _step([large_cold[1]])
+        assert pool.resident_mask[large_cold[1]]
+        assert pool.resident_mask[small_cold[0]] and pool.resident_mask[small_cold[1]]
+        assert not pool.resident_mask[small_cold[2]]
+        assert split.gpu_cache_stats()["evictions"] == 2
+
+        # Touch small_cold[0] so small_cold[1] is strictly LRU among small slots, then miss on small_cold[3].
+        _step([small_cold[0], large_cold[1]])
+        _step([small_cold[3]])
+        assert pool.resident_mask[small_cold[0]] and pool.resident_mask[small_cold[3]] and pool.resident_mask[large_cold[1]]
+        assert not pool.resident_mask[small_cold[1]]
+        final_st = split.gpu_cache_stats()
+        assert final_st["hit_rate"] == pytest.approx(final_st["hits"] / (final_st["hits"] + final_st["misses"]))
+    finally:
+        layer.cold_store.close()
+
+
+def test_dynamic_gpu_cache_inplace_update_zero_copy_memory_spike(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    from runtime_mlx.qwen4.split_moe import SplitExpertsMLX
+
+    layer, meta, cold_eids, rng = _make_mixed_split_layer(tmp_path, seed=9999, n_hot=8, n_distinct_cold=24)
+    try:
+        # Allocate a 64 MiB dynamic GPU pool (~58 slots) for this layer.
+        pool_budget = 64 << 20
+        split = SplitExpertsMLX(layer, meta, gpu_cache_bytes=pool_budget)
+        assert split.has_gpu_cache
+        alloc_bytes = split.gpu_cache_stats()["allocated_bytes"]
+        assert alloc_bytes >= (56 << 20)
+
+        # Warm up Metal shader compilation once, then reset peak memory.
+        x = mx.array(rng.normal(size=(4, 2048)), mx.bfloat16)
+        w = mx.array(rng.uniform(size=(4, 8)), mx.float32)
+        sh = mx.array(rng.normal(size=(4, 2048)), mx.bfloat16)
+        warm_ids = mx.array(np.array(cold_eids[:32], dtype=np.uint32).reshape(4, 8))
+        mx.eval(split(x, warm_ids, w, sh))
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        base_active = mx.get_active_memory()
+
+        # Run 25 T=4 steps forcing continuous misses and LRU evictions across all 248 cold experts.
+        for step in range(25):
+            start = (step * 8) % (len(cold_eids) - 32)
+            ids = mx.array(np.array(cold_eids[start : start + 32], dtype=np.uint32).reshape(4, 8))
+            out = split(x, ids, w, sh)
+            mx.eval(out)
+
+        after_active = mx.get_active_memory()
+        peak = mx.get_peak_memory()
+        assert split.gpu_cache_stats()["evictions"] > 0
+        # Active memory must stay completely flat and peak must NEVER copy the ~64 MiB pool buffer!
+        assert (after_active - base_active) < (4 << 20), f"Active grew by {(after_active - base_active) / 1048576:.2f} MiB"
+        assert (peak - base_active) < (16 << 20), f"Peak spiked by {(peak - base_active) / 1048576:.2f} MiB (expected in-place, not 64 MiB copy)"
+    finally:
+        layer.cold_store.close()
+
+
+def test_split_project_m5_m6_occupancy_and_model_contract(monkeypatch):
+    import inspect
+    from runtime_mlx.qwen4 import model as qwen4_model
+    from runtime_mlx.qwen4 import split_moe
+
+    # Verify M5/M6 occupancy parameters in _project match whole-RAM moe_stage.py.
+    recorded: list[tuple] = []
+
+    def fake_kernel(n, fids, t_mode, *, rps, sg, sentinel_safe=True):
+        recorded.append((t_mode, rps, sg))
+        return lambda **kw: [np.zeros((1,), dtype=np.float32)]
+
+    class FakeStage:
+        def __init__(self, m, n, periodic):
+            self.m, self.n, self.fids = m, n, (4, 5)
+            self.tables = []
+            self.periodic = periodic
+            self.scalar_luts = object() if periodic else None
+
+    class FakeArray:
+        def __init__(self, size):
+            self.size = size
+        def reshape(self, *a):
+            return self
+
+    monkeypatch.setattr(split_moe, "_has_mpp", lambda: True)
+    monkeypatch.setattr(split_moe, "_make_unified_moe_kernel", fake_kernel)
+    monkeypatch.setattr(split_moe, "_u32", lambda *a: a)
+
+    # Non-periodic integer trellis t1 -> sg=32, rps=4.
+    split_moe._project(FakeStage(1024, 2048, False), (), FakeArray(1), FakeArray(8), 8, None)
+    # Periodic trellis t1 (n=2048) -> sg=8, rps=2; (n=512) -> sg=8, rps=4.
+    split_moe._project(FakeStage(1024, 2048, True), (), FakeArray(1), FakeArray(8), 8, None)
+    split_moe._project(FakeStage(2048, 512, True), (), FakeArray(1), FakeArray(8), 1, None)
+    # Grouped <=24 slots (16 slots) -> sg=32, rps=2; >24 slots (32 slots) -> sg=32, rps=4.
+    split_moe._project(FakeStage(1024, 2048, False), (), FakeArray(2), FakeArray(16), 8, object())
+    split_moe._project(FakeStage(1024, 2048, False), (), FakeArray(4), FakeArray(32), 8, object())
+    assert recorded == [
+        ("t1", 4, 32),
+        ("t1", 2, 8),
+        ("t1", 4, 8),
+        ("grouped", 2, 32),
+        ("grouped", 4, 32),
+    ]
+
+    # Verify Qwen4MLXModel.__init__ and load_qwen4 expose gpu_expert_cache_mb: int | None = None.
+    sig_init = inspect.signature(qwen4_model.Qwen4MLXModel.__init__)
+    sig_load = inspect.signature(qwen4_model.load_qwen4)
+    assert "gpu_expert_cache_mb" in sig_init.parameters and sig_init.parameters["gpu_expert_cache_mb"].default is None
+    assert "gpu_expert_cache_mb" in sig_load.parameters and sig_load.parameters["gpu_expert_cache_mb"].default is None
+
+    # Verify gpu_expert_cache_stats() schema on a stub model with zero cache.
+    stub = qwen4_model.Qwen4MLXModel.__new__(qwen4_model.Qwen4MLXModel)
+    stub.gpu_expert_cache_mb = 0
+    stub.layers = []
+    assert stub.gpu_expert_cache_stats() == {
+        "budget_mb": 0,
+        "allocated_bytes": 0,
+        "slots": 0,
+        "resident": 0,
+        "hits": 0,
+        "misses": 0,
+        "evictions": 0,
+        "hit_rate": 0.0,
+    }
+
+
+def test_dynamic_gpu_cache_periodic_formats_and_fallback_read_into(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    from runtime_mlx.qwen4.split_moe import SplitExpertsMLX
+
+    periodic_pairs = (
+        ("rtr1p5", "rtr2p25"),
+        ("rtr2", "rtr2p5"),
+        ("rtr2p75", "rtr3p5"),
+        ("rtr4", "rtr3p5"),
+    )
+    layer, meta, cold_eids, rng = _make_mixed_split_layer(
+        tmp_path, seed=5317, n_hot=8, n_distinct_cold=16, pair_cycle=periodic_pairs,
+    )
+    hot_eids = np.flatnonzero(layer.gu_slot >= 0).astype(np.uint32)
+    active_cold = np.array(cold_eids[:16], dtype=np.uint32)
+    try:
+        assert layer._streamed_sides["gu"].periodic is True
+        assert layer._streamed_sides["dn"].periodic is True
+        uncached = SplitExpertsMLX(layer, meta, gpu_cache_bytes=0)
+        cached = SplitExpertsMLX(layer, meta, gpu_cache_bytes=12 << 20)
+        assert cached.has_gpu_cache
+
+        for t in (1, 4):
+            ids = np.tile(hot_eids[:8], (t, 1))
+            ids[:, :5] = rng.choice(active_cold, size=(t, 5))
+            rng.permuted(ids, axis=1, out=ids)
+            args = (
+                mx.array(rng.normal(size=(t, 2048)), mx.bfloat16),
+                mx.array(ids),
+                mx.array(rng.uniform(size=(t, 8)), mx.float32),
+                mx.array(rng.normal(size=(t, 2048)), mx.bfloat16),
+            )
+            assert mx.array_equal(cached(*args), uncached(*args)).item()
+
+        # Verify read_experts_into fallback when mmap view is absent.
+        layer.cold_store._mm_views.clear()
+        fresh_cached = SplitExpertsMLX(layer, meta, gpu_cache_bytes=12 << 20)
+        assert mx.array_equal(fresh_cached(*args), uncached(*args)).item()
+    finally:
+        layer.cold_store.close()

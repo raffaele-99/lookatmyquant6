@@ -107,11 +107,16 @@ def _project(stage, weights, x, ids, divisor, plan):
     grouped = plan is not None
     if _has_mpp():
         if grouped:
-            rps = 4
-            sg = 16 if ids.size > 8 else 8
+            rps = 2 if ids.size <= 24 else 4
+            sg = 32 if ids.size >= 16 else (16 if ids.size > 8 else 8)
         else:
-            rps = 2 if stage.n >= 1024 else 4
-            sg = 8
+            periodic = getattr(stage, "periodic", stage.scalar_luts is not None)
+            if periodic:
+                rps = 2 if stage.n >= 1024 else 4
+                sg = 8
+            else:
+                rps = 4
+                sg = 32
         rows = sg * rps * (4 if grouped else 2)
         groups = max(1, min(1024, (ids.size * stage.m + rows - 1) // rows))
     else:
@@ -246,6 +251,418 @@ def _group_sorted_runs(pos: np.ndarray, eids: np.ndarray, fmts: np.ndarray, *, m
             yield s_pos[slot_start:slot_end], run_eids[r_start:r], run_counts[r_start:r]
 
 
+def _allocate_dynamic_buckets(size_counts: dict[int, int], budget_bytes: int) -> dict[int, int]:
+    """Partition per-layer dynamic GPU budget across cold expert byte sizes without over-allocating."""
+    if budget_bytes <= 0 or not size_counts:
+        return {}
+    total = sum(sz * cnt for sz, cnt in size_counts.items())
+    if total <= budget_bytes:
+        return dict(size_counts)
+    sizes = sorted(size_counts)
+    if budget_bytes < sizes[0]:
+        return {}
+    scale = budget_bytes / total
+    alloc = {sz: min(size_counts[sz], int(size_counts[sz] * scale)) for sz in sizes}
+    used = sum(sz * a for sz, a in alloc.items())
+    # Ensure at least 1 slot per present cold size class when budget allows, largest first
+    # because larger formats cannot spill downward into smaller slots.
+    for sz in reversed(sizes):
+        if alloc[sz] == 0 and used + sz <= budget_bytes:
+            alloc[sz] = 1
+            used += sz
+    if sum(sizes) <= budget_bytes:
+        for sz in reversed(sizes):
+            while alloc[sz] == 0:
+                if budget_bytes - used >= sz:
+                    alloc[sz] = 1
+                    used += sz
+                    break
+                donors = [s for s in sizes if alloc[s] > 1]
+                if not donors:
+                    break
+                d = max(donors, key=lambda s: (alloc[s] / size_counts[s], s))
+                alloc[d] -= 1
+                used -= d
+    while True:
+        rem = budget_bytes - used
+        cand = [sz for sz in sizes if alloc[sz] < size_counts[sz] and sz <= rem]
+        if not cand:
+            break
+        best = min(cand, key=lambda sz: (alloc[sz] / size_counts[sz], sz))
+        alloc[best] += 1
+        used += best
+    return {sz: a for sz, a in alloc.items() if a > 0}
+
+
+class _DynamicExpertPool:
+    """Unified Metal buffer holding permanent hot experts plus fixed-budget dynamic LRU cold slots.
+
+    Updates evicted slots directly in unified memory with zero whole-buffer copies and zero
+    per-miss Metal buffer allocations, indexed by global expert ID (0..E-1) so hot and
+    dynamically cached experts run in one unified GPU pass.
+    """
+
+    @classmethod
+    def build(
+        cls,
+        layer,
+        metadata: dict,
+        layout: np.ndarray,
+        cold: np.ndarray,
+        gu_formats: np.ndarray,
+        dn_formats: np.ndarray,
+        gu_width: int,
+        dn_width: int,
+        budget_bytes: int,
+    ) -> _DynamicExpertPool | None:
+        if budget_bytes <= 0 or layout is None or not cold.any():
+            return None
+        cold_index = metadata.get("cold_index", {})
+        cold_nbytes = np.zeros(layer.E, dtype=np.int64)
+        size_counts: dict[int, int] = {}
+        cold_eids = np.flatnonzero(cold).tolist()
+        for e in cold_eids:
+            entry = cold_index.get(str(e))
+            if entry is None:
+                entry = cold_index.get(e)
+            if entry is None:
+                return None
+            nb = int(entry["nbytes"])
+            if nb <= 0 or nb % 4:
+                return None
+            cold_nbytes[e] = nb
+            size_counts[nb] = size_counts.get(nb, 0) + 1
+        buckets = _allocate_dynamic_buckets(size_counts, budget_bytes)
+        if not buckets:
+            return None
+        return cls(
+            layer, layout, cold, cold_eids, cold_nbytes, buckets,
+            gu_formats, dn_formats, gu_width, dn_width,
+        )
+
+    def __init__(
+        self,
+        layer,
+        layout: np.ndarray,
+        cold: np.ndarray,
+        cold_eids: list[int],
+        cold_nbytes: np.ndarray,
+        buckets: dict[int, int],
+        gu_formats: np.ndarray,
+        dn_formats: np.ndarray,
+        gu_width: int,
+        dn_width: int,
+    ):
+        e_count = layer.E
+        self._layout = layout
+        self._cold_eids = cold_eids
+        self._expert_nbytes = cold_nbytes.tolist()
+
+        # Prepare host views of permanent hot slabs once per format.
+        hot = np.flatnonzero(~cold).tolist()
+        gu_slab_np: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for fmt, slab in layer.gu_slabs.items():
+            sc = slab["scales"]
+            sc_f16 = sc if sc.dtype == mx.float16 else sc.astype(mx.float16)
+            gu_slab_np[fmt] = (np.asarray(slab["codes"]).view(np.uint32), np.asarray(sc_f16))
+        dn_slab_np: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        for fmt, slab in layer.dn_slabs.items():
+            sc = slab["scales"]
+            sc_f16 = sc if sc.dtype == mx.float16 else sc.astype(mx.float16)
+            s_bits = np.packbits((np.asarray(slab["s_in"]) > 0).astype(np.uint8), axis=-1, bitorder="little")
+            dn_slab_np[fmt] = (np.asarray(slab["codes"]).view(np.uint32), np.asarray(sc_f16), s_bits)
+
+        gu_s_bytes = 2 * gu_width
+        dn_s_bytes = 2 * dn_width
+        sign_bytes = layer.I // 8
+        hot_specs: list[tuple[int, str, int, str, int, int, int]] = []
+        cursor = 0
+        for e in hot:
+            gf = ID_TO_FMT[int(layer.gu_fmt[e])]
+            df = ID_TO_FMT[int(layer.dn_fmt[e])]
+            gl = int(layer.gu_slot[e])
+            dl = int(layer.dn_slot[e])
+            gc_b = int(gu_slab_np[gf][0][gl].nbytes)
+            dc_b = int(dn_slab_np[df][0][dl].nbytes)
+            hot_specs.append((e, gf, gl, df, dl, gc_b, dc_b))
+            cursor += gc_b + gu_s_bytes + dc_b + dn_s_bytes + sign_bytes
+        hot_total_bytes = cursor
+
+        # Partition dynamic slots in ascending capacity order for upward spillover.
+        bucket_sizes: list[int] = []
+        bucket_starts: list[int] = []
+        free_by_bucket: list[list[int]] = []
+        slot_byte_off: list[int] = []
+        slot_cap: list[int] = []
+        for sz in sorted(buckets):
+            bucket_sizes.append(sz)
+            bucket_starts.append(len(slot_byte_off))
+            free_slots: list[int] = []
+            for _ in range(buckets[sz]):
+                s = len(slot_byte_off)
+                slot_byte_off.append(cursor)
+                slot_cap.append(sz)
+                free_slots.append(s)
+                cursor += sz
+            free_slots.reverse()
+            free_by_bucket.append(free_slots)
+
+        self.allocated_bytes = cursor - hot_total_bytes
+        self.n_slots = len(slot_byte_off)
+        self._bucket_sizes = bucket_sizes
+        self._bucket_starts = bucket_starts
+        self._free_by_bucket = free_by_bucket
+        self._slot_byte_off = slot_byte_off
+        self._slot_cap = slot_cap
+
+        # Allocate one unified Metal uint32 buffer (+4 tail words padding) and metadata tables.
+        total_words = (cursor // 4) + 4
+        self.words = mx.zeros((total_words,), dtype=mx.uint32)
+        mx.eval(self.words)
+        self.scales = self.words.view(mx.float16)
+        mx.eval(self.scales)
+        pool_u32 = np.asarray(self.words)
+        if not pool_u32.flags.writeable:
+            raise RuntimeError("Unified dynamic GPU expert pool requires writeable shared memory")
+        self._pool_u8 = pool_u32.view(np.uint8)
+
+        self._gu_fmt = mx.array(gu_formats, dtype=mx.uint32)
+        self._dn_fmt = mx.array(dn_formats, dtype=mx.uint32)
+        self._gu_coff = mx.zeros((e_count,), dtype=mx.uint32)
+        self._gu_soff = mx.zeros((e_count,), dtype=mx.uint32)
+        self._dn_coff = mx.zeros((e_count,), dtype=mx.uint32)
+        self._dn_soff = mx.zeros((e_count,), dtype=mx.uint32)
+        self._sign_off = mx.zeros((e_count,), dtype=mx.uint32)
+        mx.eval(
+            self._gu_fmt, self._dn_fmt,
+            self._gu_coff, self._gu_soff, self._dn_coff, self._dn_soff, self._sign_off,
+        )
+        self._gu_coff_np = np.asarray(self._gu_coff)
+        self._gu_soff_np = np.asarray(self._gu_soff)
+        self._dn_coff_np = np.asarray(self._dn_coff)
+        self._dn_soff_np = np.asarray(self._dn_soff)
+        self._sign_off_np = np.asarray(self._sign_off)
+
+        # Populate permanent hot experts once into [0 .. hot_total_bytes).
+        pos = 0
+        u8 = self._pool_u8
+        for e, gf, gl, df, dl, gc_b, dc_b in hot_specs:
+            gc_arr, gs_arr = gu_slab_np[gf]
+            dc_arr, ds_arr, sb_arr = dn_slab_np[df]
+            self._gu_coff_np[e] = pos >> 2
+            u8[pos : pos + gc_b] = np.ascontiguousarray(gc_arr[gl]).view(np.uint8).reshape(-1)
+            pos += gc_b
+            self._gu_soff_np[e] = pos >> 1
+            u8[pos : pos + gu_s_bytes] = np.ascontiguousarray(gs_arr[gl]).view(np.uint8).reshape(-1)
+            pos += gu_s_bytes
+            self._dn_coff_np[e] = pos >> 2
+            u8[pos : pos + dc_b] = np.ascontiguousarray(dc_arr[dl]).view(np.uint8).reshape(-1)
+            pos += dc_b
+            self._dn_soff_np[e] = pos >> 1
+            u8[pos : pos + dn_s_bytes] = np.ascontiguousarray(ds_arr[dl]).view(np.uint8).reshape(-1)
+            pos += dn_s_bytes
+            self._sign_off_np[e] = pos >> 2
+            u8[pos : pos + sign_bytes] = np.ascontiguousarray(sb_arr[dl]).reshape(-1)
+            pos += sign_bytes
+
+        self.gu = _Weights(self.words, self.scales, self._gu_fmt, self._gu_coff, self._gu_soff)
+        self.dn = _Weights(self.words, self.scales, self._dn_fmt, self._dn_coff, self._dn_soff)
+        self.signs = (self.words, self._sign_off)
+
+        # Precompute minimum eligible bucket index for each expert ID.
+        min_bucket = [-1] * e_count
+        for e in cold_eids:
+            nb = self._expert_nbytes[e]
+            for bi, bsz in enumerate(bucket_sizes):
+                if bsz >= nb:
+                    min_bucket[e] = bi
+                    break
+        self._min_bucket = min_bucket
+
+        self._slot_experts = [-1] * self.n_slots
+        self._slot_ticks = [0] * self.n_slots
+        # -2 = permanent hot expert, -1 = uncached cold expert, >=0 = dynamic slot index.
+        resident_slot = [-2] * e_count
+        for e in cold_eids:
+            resident_slot[e] = -1
+        self._resident_slot = resident_slot
+        self.resident_mask = np.zeros(e_count, dtype=bool)
+        self.resident_count = 0
+        self._tick = 0
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+
+    def _acquire_slot(self, b0: int, pinned: set[int]) -> int:
+        # Prefer best-fit empty slot first so smaller formats do not consume large empty slots.
+        free_by_b = self._free_by_bucket
+        for bi in range(b0, len(free_by_b)):
+            fl = free_by_b[bi]
+            if fl:
+                return fl.pop()
+        # Otherwise evict the globally least-recently-used unpinned slot with capacity >= expert size.
+        start = self._bucket_starts[b0]
+        ticks = self._slot_ticks
+        best_s = -1
+        best_t = 1 << 62
+        for s in range(start, self.n_slots):
+            if s in pinned:
+                continue
+            t = ticks[s]
+            if t < best_t:
+                best_t = t
+                best_s = s
+        return best_s
+
+    def resolve_decode(self, ids_list: list[int]) -> tuple[list[tuple[int, int]], list[int]]:
+        """Update LRU metadata directly from routed expert IDs; return `(to_load[(eid, slot)], overflow_eids)`."""
+        resident_slot = self._resident_slot
+        slot_ticks = self._slot_ticks
+        slot_experts = self._slot_experts
+        pinned: set[int] = set()
+        miss_seen: set[int] = set()
+        misses: list[int] = []
+        tick = self._tick
+        hits = 0
+
+        for e in ids_list:
+            s = resident_slot[e]
+            if s >= 0:
+                if s not in pinned:
+                    tick += 1
+                    slot_ticks[s] = tick
+                    pinned.add(s)
+                    hits += 1
+            elif s == -1 and e not in miss_seen:
+                miss_seen.add(e)
+                misses.append(e)
+
+        self._tick = tick
+        self.hits += hits
+        if not misses:
+            return [], []
+
+        # Allocate largest misses first so they take priority on large-capacity slots.
+        if len(misses) > 1:
+            nbytes = self._expert_nbytes
+            misses.sort(key=lambda e: nbytes[e], reverse=True)
+
+        to_load: list[tuple[int, int]] = []
+        overflow: list[int] = []
+        min_bucket = self._min_bucket
+        res_mask = self.resident_mask
+        for e in misses:
+            self.misses += 1
+            b0 = min_bucket[e]
+            if b0 < 0:
+                overflow.append(e)
+                continue
+            slot = self._acquire_slot(b0, pinned)
+            if slot < 0:
+                overflow.append(e)
+                continue
+            old_e = slot_experts[slot]
+            if old_e >= 0:
+                resident_slot[old_e] = -1
+                res_mask[old_e] = False
+                self.evictions += 1
+            else:
+                self.resident_count += 1
+            slot_experts[slot] = e
+            resident_slot[e] = slot
+            res_mask[e] = True
+            self._tick += 1
+            slot_ticks[slot] = self._tick
+            pinned.add(slot)
+            to_load.append((e, slot))
+
+        return to_load, overflow
+
+    def load_slots(self, layer_idx: int, store, to_load: list[tuple[int, int]]) -> None:
+        """Copy missing cold experts directly into assigned unified-memory slots and patch offsets."""
+        if not to_load:
+            return
+        u8 = self._pool_u8
+        slot_offs = self._slot_byte_off
+        nbytes = self._expert_nbytes
+        requests = [(e, u8[slot_offs[s] : slot_offs[s] + nbytes[e]]) for e, s in to_load]
+        if hasattr(store, "read_experts_into"):
+            store.read_experts_into(layer_idx, requests)
+        else:
+            raw, offsets = store.get_experts_packed(layer_idx, [e for e, _ in to_load], update_admission=False)
+            for i, (e, dst) in enumerate(requests):
+                o = int(offsets[i])
+                dst[:] = raw[o : o + nbytes[e]]
+
+        layout = self._layout
+        gu_c = self._gu_coff_np
+        gu_s = self._gu_soff_np
+        dn_c = self._dn_coff_np
+        dn_s = self._dn_soff_np
+        sg_o = self._sign_off_np
+        for e, s in to_load:
+            base = slot_offs[s]
+            lay = layout[e]
+            gu_c[e] = (base + int(lay[0])) >> 2
+            gu_s[e] = (base + int(lay[1])) >> 1
+            dn_c[e] = (base + int(lay[2])) >> 2
+            dn_s[e] = (base + int(lay[3])) >> 1
+            sg_o[e] = (base + int(lay[4])) >> 2
+
+    def seed_from_counts(self, layer_idx: int, store, counts: np.ndarray) -> int:
+        """Seed or refresh dynamic slots with the top-K highest-count cold experts from prefill."""
+        candidates = [e for e in self._cold_eids if float(counts[e]) > 0.0]
+        if not candidates:
+            return 0
+        candidates.sort(key=lambda e: (float(counts[e]), -e), reverse=True)
+
+        resident_slot = self._resident_slot
+        slot_experts = self._slot_experts
+        min_bucket = self._min_bucket
+        res_mask = self.resident_mask
+        pinned: set[int] = set()
+        selected_rank: list[int] = []
+        to_load: list[tuple[int, int]] = []
+
+        for e in candidates:
+            if len(pinned) >= self.n_slots:
+                break
+            s = resident_slot[e]
+            if s >= 0:
+                if s not in pinned:
+                    pinned.add(s)
+                    selected_rank.append(s)
+                continue
+            b0 = min_bucket[e]
+            if b0 < 0:
+                continue
+            s = self._acquire_slot(b0, pinned)
+            if s < 0:
+                continue
+            old_e = slot_experts[s]
+            if old_e >= 0:
+                resident_slot[old_e] = -1
+                res_mask[old_e] = False
+            else:
+                self.resident_count += 1
+            slot_experts[s] = e
+            resident_slot[e] = s
+            res_mask[e] = True
+            pinned.add(s)
+            selected_rank.append(s)
+            to_load.append((e, s))
+
+        # Assign ticks in reverse rank order so the hottest prompt expert is MRU.
+        slot_ticks = self._slot_ticks
+        for s in reversed(selected_rank):
+            self._tick += 1
+            slot_ticks[s] = self._tick
+
+        if to_load:
+            self.load_slots(layer_idx, store, to_load)
+        return len(to_load)
+
+
 class SplitExpertsMLX:
     """Keep hot experts on Metal and overlap their execution with bounded cold batches."""
 
@@ -263,7 +680,7 @@ class SplitExpertsMLX:
         return all(part["name"] != "s_out_bits" for entry in metadata.get("cold_index", {}).values()
                    for part in entry["parts"])
 
-    def __init__(self, layer, metadata):
+    def __init__(self, layer, metadata, *, gpu_cache_bytes: int | None = None):
         self.index = layer.layer_idx
         self.store = layer.cold_store
         self.gu, self.dn = layer._streamed_sides["gu"], layer._streamed_sides["dn"]
@@ -274,13 +691,92 @@ class SplitExpertsMLX:
             np.array([FMT_ID[ID_TO_FMT[int(f)]] for f in side], dtype=np.uint32)
             for side in (layer.gu_fmt, layer.dn_fmt)
         )
+        budget = (
+            int(getattr(self.store, "gpu_expert_cache_per_layer_bytes", 0) or 0)
+            if gpu_cache_bytes is None
+            else max(0, int(gpu_cache_bytes))
+        )
+        self._dyn_pool = _DynamicExpertPool.build(
+            layer, metadata, self.layout, self.cold,
+            self.gu_formats, self.dn_formats, self.gu.m, self.dn.m, budget,
+        )
+        self._pool_fences: list[mx.array] = []
+        self._in_prefill = False
+        self._prefill_counts: np.ndarray | None = None
+        self._prefill_chunks = 0
+        self._prefill_seeded_fresh = False
+
         hot = np.flatnonzero(~self.cold)
         self.hot_ids = np.zeros(layer.E, np.uint32)
         self.hot_ids[hot] = np.arange(len(hot), dtype=np.uint32)
-        signs = np.empty((len(hot), layer.I), np.float32)
-        self.hot_gu = _resident(layer.gu_slabs, self.gu_formats[hot], layer.gu_slot[hot], self.gu.m)
-        self.hot_dn = _resident(layer.dn_slabs, self.dn_formats[hot], layer.dn_slot[hot], self.dn.m, signs)
-        self.hot_signs = mx.array(signs)
+        if self._dyn_pool is None:
+            signs = np.empty((len(hot), layer.I), np.float32)
+            self.hot_gu = _resident(layer.gu_slabs, self.gu_formats[hot], layer.gu_slot[hot], self.gu.m)
+            self.hot_dn = _resident(layer.dn_slabs, self.dn_formats[hot], layer.dn_slot[hot], self.dn.m, signs)
+            self.hot_signs = mx.array(signs)
+        else:
+            self.hot_gu = None
+            self.hot_dn = None
+            self.hot_signs = None
+
+    @property
+    def has_gpu_cache(self) -> bool:
+        return self._dyn_pool is not None
+
+    def gpu_cache_stats(self) -> dict[str, int | float]:
+        pool = self._dyn_pool
+        if pool is None:
+            return {
+                "allocated_bytes": 0,
+                "slots": 0,
+                "resident": 0,
+                "hits": 0,
+                "misses": 0,
+                "evictions": 0,
+                "hit_rate": 0.0,
+            }
+        total = pool.hits + pool.misses
+        return {
+            "allocated_bytes": pool.allocated_bytes,
+            "slots": pool.n_slots,
+            "resident": pool.resident_count,
+            "hits": pool.hits,
+            "misses": pool.misses,
+            "evictions": pool.evictions,
+            "hit_rate": (pool.hits / total) if total > 0 else 0.0,
+        }
+
+    def begin_prefill(self) -> None:
+        self._in_prefill = True
+        self._prefill_counts = None
+        self._prefill_chunks = 0
+        self._prefill_seeded_fresh = False
+
+    def end_prefill(self, *, commit: bool = True) -> None:
+        counts = self._prefill_counts
+        chunks = self._prefill_chunks
+        fresh = self._prefill_seeded_fresh
+        self._in_prefill = False
+        self._prefill_counts = None
+        self._prefill_chunks = 0
+        self._prefill_seeded_fresh = False
+        if not commit or self._dyn_pool is None or counts is None:
+            return
+        if fresh and chunks <= 1:
+            return
+        self._sync_pool_fences()
+        self._dyn_pool.seed_from_counts(self.index, self.store, counts)
+
+    def _sync_pool_fences(self) -> None:
+        if self._pool_fences:
+            mx.eval(*self._pool_fences)
+            self._pool_fences.clear()
+
+    def _record_pool_fence(self, out: mx.array) -> None:
+        if len(self._pool_fences) >= 2:
+            mx.eval(*self._pool_fences)
+            self._pool_fences.clear()
+        self._pool_fences.append(out)
 
     def _cold_weights(self, unique, *, update_admission: bool = True, bit_signs: bool = True):
         if self.layout is None:
@@ -318,6 +814,12 @@ class SplitExpertsMLX:
                 inputs=[mid, signs, eids], grid=(count * 256, 1, 1), threadgroup=(256, 1, 1),
                 output_shapes=[(count, 512)], output_dtypes=[mx.float16],
             )[0]
+        if isinstance(signs, tuple):
+            s_bits, sign_offs = signs
+            offs = np.asarray(sign_offs)[np.asarray(eids)] * 4
+            raw_u8 = np.asarray(s_bits).view(np.uint8)
+            bits = raw_u8[offs[:, None] + np.arange(self.dn.n // 8)]
+            return rot_apply_vec(mid, mx.array(unpack_signs_np(bits, self.dn.n), mx.float32)).astype(mx.float16)
         return rot_apply_vec(mid, signs[eids]).astype(mx.float16)
 
     def _batches(self, ids, cold_mask, *, bit_signs: bool = True):
@@ -335,9 +837,37 @@ class SplitExpertsMLX:
                     unique, update_admission=False, bit_signs=bit_signs,
                 )
 
+    def _prepare_prefill_pool(self, ids: np.ndarray, cold_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        """Partition prefill slots into resident (hot + cached) vs cold without mid-wave LRU thrashing."""
+        pool = self._dyn_pool
+        if pool is None:
+            return np.flatnonzero(~cold_mask), np.flatnonzero(cold_mask), None
+        standalone_counts: np.ndarray | None = None
+        cold_all = np.flatnonzero(cold_mask)
+        if len(cold_all):
+            chunk_counts = np.bincount(ids[cold_all], minlength=len(self.cold)).astype(np.float32)
+            if pool.resident_count == 0:
+                # Pre-seed an empty pool before waves so top-K cold experts are read once.
+                self._sync_pool_fences()
+                pool.seed_from_counts(self.index, self.store, chunk_counts)
+                if self._in_prefill:
+                    self._prefill_counts = chunk_counts
+                    self._prefill_chunks = 1
+                    self._prefill_seeded_fresh = True
+            elif self._in_prefill:
+                self._prefill_counts = (
+                    chunk_counts if self._prefill_counts is None else self._prefill_counts * 0.5 + chunk_counts
+                )
+                self._prefill_chunks += 1
+            else:
+                standalone_counts = chunk_counts
+        res_mask = (~self.cold) | pool.resident_mask
+        in_pool = res_mask[ids]
+        return np.flatnonzero(in_pool), np.flatnonzero(~in_pool), standalone_counts
+
     def _run_wide_prefill(self, x, xr, ids, cold_mask, top_w, shared, n, k):
-        hot_pos = np.flatnonzero(~cold_mask)
-        cold_pos = np.flatnonzero(cold_mask)
+        pool = self._dyn_pool
+        hot_pos, cold_pos, standalone_counts = self._prepare_prefill_pool(ids, cold_mask)
         positions: list[np.ndarray] = []
         outputs: list[mx.array] = []
         pending: mx.array | None = None
@@ -364,10 +894,12 @@ class SplitExpertsMLX:
 
         if len(hot_pos):
             hot_eids = ids[hot_pos]
+            res_gu, res_dn, res_signs = (pool.gu, pool.dn, pool.signs) if pool is not None else (self.hot_gu, self.hot_dn, self.hot_signs)
             for pos, run_eids, run_counts in _group_sorted_runs(
                 hot_pos, hot_eids, self.gu_formats, max_experts=len(self.hot_ids), max_slots=_MAX_WIDE_SLOTS,
             ):
-                _exec_sorted(pos, self.hot_ids[run_eids], run_counts, self.hot_gu, self.hot_dn, self.hot_signs, None)
+                local_uniq = run_eids.astype(np.uint32) if pool is not None else self.hot_ids[run_eids]
+                _exec_sorted(pos, local_uniq, run_counts, res_gu, res_dn, res_signs, None)
 
         if len(cold_pos):
             cold_eids = ids[cold_pos]
@@ -376,6 +908,13 @@ class SplitExpertsMLX:
             ):
                 gu, dn, signs, slot = self._cold_weights(run_eids, update_admission=False, bit_signs=bit_signs)
                 _exec_sorted(pos, np.arange(len(run_eids), dtype=np.uint32), run_counts, gu, dn, signs, slot)
+
+        if pool is not None:
+            if len(hot_pos) and len(cold_pos) == 0 and pending is not None:
+                mx.eval(pending)
+            if standalone_counts is not None:
+                self._sync_pool_fences()
+                pool.seed_from_counts(self.index, self.store, standalone_counts)
 
         pos_all = positions[0] if len(positions) == 1 else np.concatenate(positions)
         out_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs)
@@ -387,8 +926,8 @@ class SplitExpertsMLX:
 
     def _run_mpp_prefill(self, xr, ids, cold_mask, top_w, shared, n, k):
         """Stream 64-expert waves through M5/M6 MPP `matmul2d` with ~60 MiB transient buffers."""
-        hot_pos = np.flatnonzero(~cold_mask)
-        cold_pos = np.flatnonzero(cold_mask)
+        pool = self._dyn_pool
+        hot_pos, cold_pos, standalone_counts = self._prepare_prefill_pool(ids, cold_mask)
         positions: list[np.ndarray] = []
         outputs: list[mx.array] = []
         pending: mx.array | None = None
@@ -427,10 +966,12 @@ class SplitExpertsMLX:
 
         if len(hot_pos):
             hot_eids = ids[hot_pos]
+            res_gu, res_dn, res_signs = (pool.gu, pool.dn, pool.signs) if pool is not None else (self.hot_gu, self.hot_dn, self.hot_signs)
             for pos, run_eids, run_counts in _group_sorted_runs(
                 hot_pos, hot_eids, self.gu_formats, max_experts=len(self.hot_ids), max_slots=_MAX_MPP_SLOTS,
             ):
-                _exec_wave(pos, self.hot_ids[run_eids], run_counts, self.hot_gu, self.hot_dn, self.hot_signs, None)
+                local_uniq = run_eids.astype(np.uint32) if pool is not None else self.hot_ids[run_eids]
+                _exec_wave(pos, local_uniq, run_counts, res_gu, res_dn, res_signs, None)
 
         if len(cold_pos):
             cold_eids = ids[cold_pos]
@@ -440,6 +981,13 @@ class SplitExpertsMLX:
                 gu, dn, signs, slot = self._cold_weights(run_eids, update_admission=False, bit_signs=True)
                 _exec_wave(pos, np.arange(len(run_eids), dtype=np.uint32), run_counts, gu, dn, signs, slot)
 
+        if pool is not None:
+            if len(hot_pos) and len(cold_pos) == 0 and pending is not None:
+                mx.eval(pending)
+            if standalone_counts is not None:
+                self._sync_pool_fences()
+                pool.seed_from_counts(self.index, self.store, standalone_counts)
+
         pos_all = positions[0] if len(positions) == 1 else np.concatenate(positions)
         out_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs)
         if len(positions) == 1 and pos_all[0] == 0 and np.all(pos_all[1:] == pos_all[:-1] + 1):
@@ -447,6 +995,76 @@ class SplitExpertsMLX:
         inv = np.empty(ids.size, dtype=np.uint32)
         inv[pos_all] = np.arange(ids.size, dtype=np.uint32)
         return _moe_gather_reduce_c(out_all, mx.array(inv), top_w, shared, n, k, self.dn.m)
+
+    def _run_decode_cached(self, x, xr, part, ids, top_w, shared, n, k):
+        """Run decode/verify step using the unified hot + dynamic LRU GPU expert pool."""
+        pool = self._dyn_pool
+        assert pool is not None
+        to_load, overflow = pool.resolve_decode(ids.tolist())
+        if to_load:
+            self._sync_pool_fences()
+            pool.load_slots(self.index, self.store, to_load)
+
+        count = ids.size
+        if not overflow:
+            # All routed slots (hot + cached + newly promoted misses) live in one unified GPU buffer.
+            eids = part.reshape(-1).astype(mx.uint32)
+            plan = None
+            if count > 8:
+                plan = _make_moe_plan_only_kernel(self.gu.fids, plan_cap=_MAX_SLOTS, n_experts=256)(
+                    inputs=[eids, pool.gu.formats, _u32(count)], grid=(256, 1, 1), threadgroup=(256, 1, 1),
+                    output_shapes=[(1 + 2 * _MAX_SLOTS,)], output_dtypes=[mx.uint32],
+                )[0]
+            y = _project(self.gu, pool.gu, xr, eids, k, plan)
+            mid = _pc_swiglu_c(y.astype(x.dtype), self.dn.n)
+            rotated = self._rotate_down(mid, pool.signs, eids, count, x.dtype)
+            out = _project(self.dn, pool.dn, rotated, eids, 1, plan)
+            res = _moe_reduce_c(out, top_w, shared, n, k, self.dn.m)
+            self._record_pool_fence(res)
+            return res
+
+        # Overflow path (tiny dynamic budget with more unique cold experts than slots):
+        # run resident hot + cached slots in one pass and stream overflow misses cleanly.
+        ov_lut = np.zeros(len(self.cold), dtype=bool)
+        ov_lut[overflow] = True
+        ov_mask = ov_lut[ids]
+        res_pos = np.flatnonzero(~ov_mask)
+        ov_pos = np.flatnonzero(ov_mask)
+        bit_signs = x.dtype == mx.bfloat16
+        positions, outputs = [], []
+
+        def _exec_subset(pos, eids_mx, gu, dn, signs, slot):
+            sub_count = len(pos)
+            plan = None
+            if count > 8:
+                plan = _make_moe_plan_only_kernel(self.gu.fids, plan_cap=_MAX_SLOTS, n_experts=256)(
+                    inputs=[eids_mx, gu.formats, _u32(sub_count)], grid=(256, 1, 1), threadgroup=(256, 1, 1),
+                    output_shapes=[(1 + 2 * _MAX_SLOTS,)], output_dtypes=[mx.uint32],
+                )[0]
+            rows = xr[mx.array(pos // k, mx.uint32)]
+            y = _project(self.gu, gu, rows, eids_mx, 1, plan)
+            mid = _pc_swiglu_c(y.astype(x.dtype), self.dn.n)
+            rotated = self._rotate_down(mid, signs, eids_mx, sub_count, x.dtype)
+            out = _project(self.dn, dn, rotated, eids_mx, 1, plan)
+            if slot is not None and hasattr(self.store, "set_stage_fence"):
+                self.store.set_stage_fence(slot, out)
+            positions.append(pos)
+            outputs.append(out)
+
+        if len(res_pos):
+            _exec_subset(res_pos, mx.array(ids[res_pos], mx.uint32), pool.gu, pool.dn, pool.signs, None)
+        for pos, unique, inverse in _cold_batches(ids, ov_pos):
+            gu, dn, signs, slot = self._cold_weights(unique, update_admission=False, bit_signs=bit_signs)
+            _exec_subset(pos, mx.array(inverse, mx.uint32), gu, dn, signs, slot)
+
+        pos_all = positions[0] if len(positions) == 1 else np.concatenate(positions)
+        out_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs)
+        inv = np.empty(count, dtype=np.uint32)
+        inv[pos_all] = np.arange(count, dtype=np.uint32)
+        res = _moe_gather_reduce_c(out_all, mx.array(inv), top_w, shared, n, k, self.dn.m)
+        if len(res_pos):
+            self._record_pool_fence(res)
+        return res
 
     def __call__(self, x, part, top_w, shared):
         n, k = part.shape
@@ -458,6 +1076,14 @@ class SplitExpertsMLX:
             )[0]
         else:
             xr = rot_apply_vec(x, self.input_signs).astype(mx.float16)
+
+        if self._dyn_pool is not None and ids.size <= _MAX_SLOTS:
+            if getattr(self.store, "_admission", None):
+                cold_mask = self.cold[ids]
+                if cold_mask.any():
+                    uniq_cold, counts_cold = np.unique(ids[cold_mask], return_counts=True)
+                    self.store.begin_layer(self.index, uniq_cold, counts_cold, is_prefill=(n > 8))
+            return self._run_decode_cached(x, xr, part, ids, top_w, shared, n, k)
 
         cold_mask = self.cold[ids]
         if cold_mask.any() and getattr(self.store, "_admission", None):
