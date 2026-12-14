@@ -197,11 +197,48 @@ swiglu_rht512_kernel = mx.fast.metal_kernel(
     output_names=["y"],
     source=_RHT512_HEADER + _SWIGLU_RHT512_INPUT + _RHT512_BODY,
 )
+_RHT512_BITS_HEADER = """
+    const uint slot = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint base = tid * 2u;
+    const uint eid = eids[slot];
+    const uint sw = s_bits[sign_offs[eid] + (base >> 5u)];
+    const float s0 = ((sw >> (base & 31u)) & 1u) ? 1.0f : -1.0f;
+    const float s1 = ((sw >> ((base + 1u) & 31u)) & 1u) ? 1.0f : -1.0f;
+"""
+_RHT512_BITS_INPUT = """
+    const device bfloat16_t* mp = mid + (ulong)slot * 512u;
+    float v0 = (float)mp[base] * s0;
+    float v1 = (float)mp[base + 1u] * s1;
+"""
+_SWIGLU_RHT512_BITS_INPUT = """
+    const device float* gp = gu + (ulong)slot * 1024u;
+    const device float* up = gp + 512u;
+    const float g0 = (float)(bfloat16_t)gp[base];
+    const float u0 = (float)(bfloat16_t)up[base];
+    float v0 = (float)(bfloat16_t)((g0 / (1.0f + metal::precise::exp(-g0))) * u0) * s0;
+    const float g1 = (float)(bfloat16_t)gp[base + 1u];
+    const float u1 = (float)(bfloat16_t)up[base + 1u];
+    float v1 = (float)(bfloat16_t)((g1 / (1.0f + metal::precise::exp(-g1))) * u1) * s1;
+"""
 rht512_kernel = mx.fast.metal_kernel(
     name="lamq_rht512_f16",
     input_names=["mid", "s_dn", "eids"],
     output_names=["y"],
     source=_RHT512_HEADER + _RHT512_INPUT + _RHT512_BODY,
+)
+rht512_bits_kernel = mx.fast.metal_kernel(
+    name="lamq_rht512_bits_f16",
+    input_names=["mid", "s_bits", "sign_offs", "eids"],
+    output_names=["y"],
+    source=_RHT512_BITS_HEADER + _RHT512_BITS_INPUT + _RHT512_BODY,
+)
+swiglu_rht512_bits_kernel = mx.fast.metal_kernel(
+    name="lamq_swiglu_rht512_bits_f16",
+    input_names=["gu", "s_bits", "sign_offs", "eids"],
+    output_names=["y"],
+    source=_RHT512_BITS_HEADER + _SWIGLU_RHT512_BITS_INPUT + _RHT512_BODY,
 )
 
 

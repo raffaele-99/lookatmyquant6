@@ -4,11 +4,13 @@ Pure Python + NumPy (plus MLX loader for compact PLE metadata) for Apple Silicon
 """
 from __future__ import annotations
 
+import gc
 import json
 import math
 import mmap
 import os
 import sys
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -1004,6 +1006,15 @@ class ColdExpertBlobStore:
         self.cur_bytes = 0
         self._cache: OrderedDict[tuple[int, int], _ColdRecord] = OrderedDict()
         self._fds: dict[int, int] = {}
+        self._mmaps: dict[int, mmap.mmap] = {}
+        self._mm_views: dict[int, np.ndarray] = {}
+        self._mm_sizes: dict[int, int] = {}
+        self._mm_offsets: dict[int, dict[int, tuple[int, int]]] = {}
+        self._page_mask = max(4096, mmap.PAGESIZE) - 1
+        self._stage_bufs: list[np.ndarray | None] = [None, None]
+        self._stage_fences: list[Any] = [None, None]
+        self._stage_idx = 0
+        self._cold_io_hint = False
         self._index: dict[int, dict[int, dict[str, Any]]] = {}
         self._admission: dict[int, _LayerAdmission] = {}
         self._total_cold_bytes = 0
@@ -1016,10 +1027,18 @@ class ColdExpertBlobStore:
                 exp = m.get("experts", {})
                 cfile = exp.get("cold_file")
                 if cfile:
-                    self._fds[li] = os.open(str(self.dir / cfile), os.O_RDONLY)
+                    fd = os.open(str(self.dir / cfile), os.O_RDONLY)
+                    self._fds[li] = fd
                     idx = {int(k): v for k, v in exp.get("cold_index", {}).items()}
                     self._index[li] = idx
+                    self._mm_offsets[li] = {e: (int(v["offset"]), int(v["nbytes"])) for e, v in idx.items()}
                     self._total_cold_bytes += sum(int(v["nbytes"]) for v in idx.values())
+                    st_size = os.fstat(fd).st_size
+                    if st_size > 0:
+                        mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+                        self._mmaps[li] = mm
+                        self._mm_views[li] = np.frombuffer(mm, dtype=np.uint8)
+                        self._mm_sizes[li] = st_size
             if cache_by_layer and self.max_cache_bytes > 0 and self._index:
                 share = self.max_cache_bytes // len(self._index)
                 self._admission = {li: _LayerAdmission(li, index, share) for li, index in self._index.items()}
@@ -1080,14 +1099,97 @@ class ColdExpertBlobStore:
             while self._active_reads > 0:
                 self._cond.wait()
             readers = self._readers
+            mmaps = list(self._mmaps.values())
             fds = list(self._fds.values())
+            self._mmaps.clear()
+            self._mm_views.clear()
+            self._mm_sizes.clear()
+            self._mm_offsets.clear()
+            self._stage_fences = [None, None]
+            self._stage_bufs = [None, None]
             self._fds.clear()
             self._cache.clear()
             self._admission.clear()
             self.cur_bytes = 0
         readers.shutdown(wait=True)
+        for mm in mmaps:
+            try:
+                mm.close()
+            except BufferError:
+                gc.collect()
+                mm.close()
         for fd in fds:
             os.close(fd)
+
+    def set_stage_fence(self, slot: int | None, fence: Any) -> None:
+        """Record the MLX output array that must finish before `slot` is overwritten."""
+        if slot is not None:
+            self._stage_fences[slot] = fence
+
+    def read_experts_staged(
+        self,
+        layer_idx: int,
+        unique_ids,
+        *,
+        wait_fn: Callable[[Any], None] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, int | None]:
+        """Copy distinct cold experts from read-only mmap into a reusable low-RAM staging ring."""
+        src = self._mm_views.get(layer_idx)
+        mm = self._mmaps.get(layer_idx)
+        if src is None or mm is None:
+            raw, offsets = self.get_experts_packed(layer_idx, unique_ids, update_admission=False)
+            return raw, offsets, None
+
+        eids = [int(e) for e in unique_ids]
+        n_exp = len(eids)
+        offs_map = self._mm_offsets[layer_idx]
+        offsets = np.empty(n_exp, dtype=np.int64)
+        jobs: list[tuple[int, int, int]] = []
+        pos = 0
+        for i, e in enumerate(eids):
+            off, nb = offs_map[e]
+            offsets[i] = pos
+            jobs.append((pos, off, nb))
+            pos += nb
+
+        total = pos
+        if total <= (28 << 20):
+            slot = self._stage_idx
+            self._stage_idx ^= 1
+            fence = self._stage_fences[slot]
+            if fence is not None:
+                if wait_fn is not None:
+                    wait_fn(fence)
+                self._stage_fences[slot] = None
+            buf = self._stage_bufs[slot]
+            if buf is None or buf.size < total:
+                alloc = ((total + (4 << 20) - 1) // (4 << 20)) * (4 << 20)
+                buf = np.empty(max(alloc, 4 << 20), dtype=np.uint8)
+                self._stage_bufs[slot] = buf
+            dst = buf[:total]
+        else:
+            slot = None
+            dst = np.empty(total, dtype=np.uint8)
+
+        # Use parallel worker copies for larger batches (T>=4 / prefill) or when
+        # recent copy latency indicates cold-NVMe page faults needing QD>1.
+        use_pool = n_exp >= 8 or (self._cold_io_hint and n_exp >= 2)
+        t_cp = time.perf_counter()
+        if use_pool:
+            def _copy(job: tuple[int, int, int]) -> None:
+                p, o, n = job
+                dst[p : p + n] = src[o : o + n]
+
+            for _ in self._readers.map(_copy, jobs):
+                pass
+        else:
+            for p, o, n in jobs:
+                dst[p : p + n] = src[o : o + n]
+        self._cold_io_hint = (time.perf_counter() - t_cp) > 0.0005
+
+        self.misses += n_exp
+        self.bytes_read += total
+        return dst, offsets, slot
 
     def get_expert_raw(self, layer_idx: int, expert_id: int) -> dict[str, Any]:
         """Return a parsed NumPy record for one cold expert."""

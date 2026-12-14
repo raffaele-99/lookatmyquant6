@@ -201,9 +201,9 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             if self.ple_reader is not None:
                 opened.callback(self.ple_reader.close)
 
-            # Keep host-side cold-expert byte cache bounded at 256 MiB by default so macOS's
-            # unified OS page cache stays warm and total RAM stays low (~3.3 GB base).
-            init_cold_bytes = (256 if cold_cache_mb is None else int(cold_cache_mb)) * 1024 * 1024
+            # Stream cold experts from read-only mmap + macOS unified page cache by default
+            # (zero extra Python heap cache; explicit cold_cache_mb still enables host caching).
+            init_cold_bytes = (0 if cold_cache_mb is None else int(cold_cache_mb)) * 1024 * 1024
             self.cold_store = (
                 ColdExpertBlobStore(
                     self.packed_dir,

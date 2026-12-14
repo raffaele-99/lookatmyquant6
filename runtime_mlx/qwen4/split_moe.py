@@ -9,7 +9,7 @@ import numpy as np
 
 from ..common.dense_stage import FMT_ID, _has_mpp, _is_m4, _u32
 from ..common.format_metadata import rtr_wpr
-from ..common.metal_ops import rht512_kernel, rht2048_kernel
+from ..common.metal_ops import rht512_bits_kernel, rht512_kernel, rht2048_kernel
 from ..common.moe_stage import UnifiedMoESide, _make_moe_plan_only_kernel, _make_unified_moe_kernel
 from ..common.repack import rot_apply_vec
 from .codec import ID_TO_FMT, _read_cold_into, is_rtr_fmt, unpack_signs_np
@@ -254,34 +254,58 @@ class SplitExpertsMLX:
         self.hot_dn = _resident(layer.dn_slabs, self.dn_formats[hot], layer.dn_slot[hot], self.dn.m, signs)
         self.hot_signs = mx.array(signs)
 
-    def _cold_weights(self, unique, *, update_admission: bool = True):
+    def _cold_weights(self, unique, *, update_admission: bool = True, bit_signs: bool = True):
         if self.layout is None:
             records = self.store.get_experts_raw(self.index, unique, update_admission=update_admission)
             gu = _streamed(records, "gu", self.gu_formats[unique], self.gu.m)
             dn = _streamed(records, "dn", self.dn_formats[unique], self.dn.m)
             bits = np.stack([r["dn"]["s_in_bits"] for r in records])
+            return gu, dn, mx.array(unpack_signs_np(bits, self.dn.n), mx.float32), None
+        if hasattr(self.store, "read_experts_staged"):
+            raw, offsets, slot = self.store.read_experts_staged(self.index, unique, wait_fn=mx.eval)
         else:
             raw, offsets = self.store.get_experts_packed(self.index, unique, update_admission=update_admission)
-            positions = self.layout[unique] + offsets[:, None].astype(np.uint32)
-            gc, gs, dc, ds, sign = positions.T
-            # The two projections can address the same allocation as words or halves.
-            words = getattr(mx, "from_dlpack", mx.array)(raw.view(np.uint32))
-            scales = words.view(mx.float16)
-            gu = _Weights(words, scales, mx.array(self.gu_formats[unique]), mx.array(gc // 4), mx.array(gs // 2))
-            dn = _Weights(words, scales, mx.array(self.dn_formats[unique]), mx.array(dc // 4), mx.array(ds // 2))
-            bits = raw[sign[:, None] + np.arange(self.dn.n // 8)]
-        return gu, dn, mx.array(unpack_signs_np(bits, self.dn.n), mx.float32)
+            slot = None
+        positions = self.layout[unique] + offsets[:, None].astype(np.uint32)
+        gc, gs, dc, ds, sign = positions.T
+        # The two projections can address the same allocation as words or halves.
+        words = getattr(mx, "from_dlpack", mx.array)(raw.view(np.uint32))
+        scales = words.view(mx.float16)
+        gu = _Weights(words, scales, mx.array(self.gu_formats[unique]), mx.array(gc // 4), mx.array(gs // 2))
+        dn = _Weights(words, scales, mx.array(self.dn_formats[unique]), mx.array(dc // 4), mx.array(ds // 2))
+        if bit_signs:
+            return gu, dn, (words, mx.array(sign // 4, mx.uint32)), slot
+        bits = raw[sign[:, None] + np.arange(self.dn.n // 8)]
+        return gu, dn, mx.array(unpack_signs_np(bits, self.dn.n), mx.float32), slot
 
-    def _batches(self, ids, cold_mask):
+    def _rotate_down(self, mid, signs, eids, count, x_dtype):
+        if x_dtype == mx.bfloat16:
+            if isinstance(signs, tuple):
+                s_bits, sign_offs = signs
+                return rht512_bits_kernel(
+                    inputs=[mid, s_bits, sign_offs, eids], grid=(count * 256, 1, 1), threadgroup=(256, 1, 1),
+                    output_shapes=[(count, 512)], output_dtypes=[mx.float16],
+                )[0]
+            return rht512_kernel(
+                inputs=[mid, signs, eids], grid=(count * 256, 1, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(count, 512)], output_dtypes=[mx.float16],
+            )[0]
+        return rot_apply_vec(mid, signs[eids]).astype(mx.float16)
+
+    def _batches(self, ids, cold_mask, *, bit_signs: bool = True):
         hot = np.flatnonzero(~cold_mask)
         # Let each four-row projection reuse its expert even across slot batches.
         if len(hot) > _MAX_SLOTS:
             hot = hot[np.argsort(ids[hot], kind="stable")]
         for start in range(0, len(hot), _MAX_SLOTS):
             pos = hot[start:start + _MAX_SLOTS]
-            yield pos, mx.array(self.hot_ids[ids[pos]]), self.hot_gu, self.hot_dn, self.hot_signs
-        for pos, unique, inverse in _cold_batches(ids, np.flatnonzero(cold_mask)):
-            yield pos, mx.array(inverse, mx.uint32), *self._cold_weights(unique, update_admission=False)
+            yield pos, mx.array(self.hot_ids[ids[pos]]), self.hot_gu, self.hot_dn, self.hot_signs, None
+        cold = np.flatnonzero(cold_mask)
+        if len(cold):
+            for pos, unique, inverse in _cold_batches(ids, cold):
+                yield pos, mx.array(inverse, mx.uint32), *self._cold_weights(
+                    unique, update_admission=False, bit_signs=bit_signs,
+                )
 
     def _run_wide_prefill(self, x, xr, ids, cold_mask, top_w, shared, n, k):
         hot_pos = np.flatnonzero(~cold_mask)
@@ -289,8 +313,9 @@ class SplitExpertsMLX:
         positions: list[np.ndarray] = []
         outputs: list[mx.array] = []
         pending: mx.array | None = None
+        bit_signs = x.dtype == mx.bfloat16
 
-        def _exec_sorted(pos, local_uniq, counts, gu, dn, signs):
+        def _exec_sorted(pos, local_uniq, counts, gu, dn, signs, slot):
             nonlocal pending
             count = len(pos)
             units_mx, n_units = _build_sorted_units(local_uniq, counts)
@@ -298,14 +323,10 @@ class SplitExpertsMLX:
             slot_tok = mx.array((pos // k).astype(np.uint32))
             y = _project_sorted(self.gu, gu, xr, count, units_mx, n_units, slot_tok=slot_tok)
             mid = _pc_swiglu_c(y.astype(x.dtype), self.dn.n)
-            if x.dtype == mx.bfloat16:
-                rotated = rht512_kernel(
-                    inputs=[mid, signs, eids], grid=(count * 256, 1, 1), threadgroup=(256, 1, 1),
-                    output_shapes=[(count, 512)], output_dtypes=[mx.float16],
-                )[0]
-            else:
-                rotated = rot_apply_vec(mid, signs[eids]).astype(mx.float16)
+            rotated = self._rotate_down(mid, signs, eids, count, x.dtype)
             out = _project_sorted(self.dn, dn, rotated, count, units_mx, n_units)
+            if slot is not None and hasattr(self.store, "set_stage_fence"):
+                self.store.set_stage_fence(slot, out)
             if pending is not None:
                 mx.eval(pending)
             mx.async_eval(out)
@@ -318,15 +339,15 @@ class SplitExpertsMLX:
             for pos, run_eids, run_counts in _group_sorted_runs(
                 hot_pos, hot_eids, self.gu_formats, max_experts=len(self.hot_ids), max_slots=_MAX_WIDE_SLOTS,
             ):
-                _exec_sorted(pos, self.hot_ids[run_eids], run_counts, self.hot_gu, self.hot_dn, self.hot_signs)
+                _exec_sorted(pos, self.hot_ids[run_eids], run_counts, self.hot_gu, self.hot_dn, self.hot_signs, None)
 
         if len(cold_pos):
             cold_eids = ids[cold_pos]
             for pos, run_eids, run_counts in _group_sorted_runs(
                 cold_pos, cold_eids, self.gu_formats, max_experts=_MAX_COLD, max_slots=_MAX_WIDE_SLOTS,
             ):
-                gu, dn, signs = self._cold_weights(run_eids, update_admission=False)
-                _exec_sorted(pos, np.arange(len(run_eids), dtype=np.uint32), run_counts, gu, dn, signs)
+                gu, dn, signs, slot = self._cold_weights(run_eids, update_admission=False, bit_signs=bit_signs)
+                _exec_sorted(pos, np.arange(len(run_eids), dtype=np.uint32), run_counts, gu, dn, signs, slot)
 
         pos_all = positions[0] if len(positions) == 1 else np.concatenate(positions)
         out_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs)
@@ -348,7 +369,7 @@ class SplitExpertsMLX:
             xr = rot_apply_vec(x, self.input_signs).astype(mx.float16)
 
         cold_mask = self.cold[ids]
-        if cold_mask.any() and hasattr(self.store, "begin_layer"):
+        if cold_mask.any() and getattr(self.store, "_admission", None):
             uniq_cold, counts_cold = np.unique(ids[cold_mask], return_counts=True)
             self.store.begin_layer(self.index, uniq_cold, counts_cold, is_prefill=(n > 8))
 
@@ -357,8 +378,10 @@ class SplitExpertsMLX:
             return self._run_wide_prefill(x, xr, ids, cold_mask, top_w, shared, n, k)
 
         positions, outputs = [], []
-        pending = None
-        for pos, eids, gu, dn, signs in self._batches(ids, cold_mask):
+        bit_signs = x.dtype == mx.bfloat16
+
+        # Keep hot + cold + reduce in a single Metal command buffer per layer (only one host sync at next layer's router).
+        for pos, eids, gu, dn, signs, slot in self._batches(ids, cold_mask, bit_signs=bit_signs):
             count = len(pos)
             plan = None
             if ids.size > 8:
@@ -371,20 +394,12 @@ class SplitExpertsMLX:
             y = _project(self.gu, gu, rows, eids, k if ordered else 1, plan)
             # Split packs round the activation in MLX before the down rotation.
             mid = _pc_swiglu_c(y.astype(x.dtype), self.dn.n)
-            if x.dtype == mx.bfloat16:
-                rotated = rht512_kernel(
-                    inputs=[mid, signs, eids], grid=(count * 256, 1, 1), threadgroup=(256, 1, 1),
-                    output_shapes=[(count, 512)], output_dtypes=[mx.float16],
-                )[0]
-            else:
-                rotated = rot_apply_vec(mid, signs[eids]).astype(mx.float16)
+            rotated = self._rotate_down(mid, signs, eids, count, x.dtype)
             out = _project(self.dn, dn, rotated, eids, 1, plan)
+            if slot is not None and hasattr(self.store, "set_stage_fence"):
+                self.store.set_stage_fence(slot, out)
             if ordered:
                 return _moe_reduce_c(out, top_w, shared, n, k, self.dn.m)
-            if pending is not None:
-                mx.eval(pending)
-            mx.async_eval(out)
-            pending = out
             positions.append(pos)
             outputs.append(out)
 
