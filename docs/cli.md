@@ -63,7 +63,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `--global-kv MODE` (default: `q8_0`): Set the KV cache format to `q8_0`, `bf16`, or `q4_0`.
 - `--prefill-chunk N` (default: auto): Set prompt tokens processed per chunk (`256`, `512`, or `1024` automatically).
 - `--router-mode MODE`: Select `stock`, `balanced`, or `fast` routing for disk-streaming splits.
-- `--gpu-expert-cache-mb MB` (default: `0`): Set the dynamic GPU LRU expert cache budget in MiB for split checkpoints.
+- `--gpu-expert-cache-mb MB` (default: `0`): Set the dynamic GPU LRU expert cache budget in MiB for split checkpoints. Values above `0` also enable native MTP automatically.
 - `--full-table`: Use the 40.96 GB BF16 n-gram table instead of the 6.88 GB compact table.
 - `--ple-table PATH_OR_REPO`: Override the n-gram table directory or Hugging Face repository.
 - `--swift`: Apply the [Swift-Qwen4 BF16 attention overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay) to a whole checkpoint.
@@ -71,8 +71,8 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 ### Speculative Decoding
 
 - `--draft-steps N` (default: auto): Lock a fixed draft length instead of adaptive confidence-gated MTP (`1` to `6`).
-- `--no-mtp`: Disable the native MTP drafter on whole checkpoints.
-- `--mtp`: Enable the native MTP drafter on disk-streaming splits.
+- `--no-mtp`: Disable the native MTP drafter.
+- `--mtp`: Enable the native MTP drafter on uncached disk-streaming splits.
 
 ### Vision
 

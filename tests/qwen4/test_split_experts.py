@@ -1054,3 +1054,22 @@ def test_dynamic_gpu_cache_same_layer_overlap_bit_exact_and_race_free(tmp_path, 
         assert stage_calls["n"] >= 3, "Expected T>=4 cold misses to exercise disjoint hit-pass staging overlap"
     finally:
         layer.cold_store.close()
+
+
+def test_qwen4_drafter_source_auto_enables_mtp_with_gpu_expert_cache(tmp_path):
+    from types import SimpleNamespace
+
+    mtp_repo = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp"
+    base = dict(is_split=True, packed_dir=tmp_path, manifest={"mtp_repo": mtp_repo})
+
+    uncached = SimpleNamespace(gpu_expert_cache_mb=0, **base)
+    assert codec.qwen4_drafter_source(None, uncached) is None
+    assert codec.qwen4_drafter_source("mtp", uncached) == mtp_repo
+
+    cached = SimpleNamespace(gpu_expert_cache_mb=4096, **base)
+    assert codec.qwen4_drafter_source(None, cached) == mtp_repo
+    assert codec.qwen4_drafter_source("none", cached) is None
+    assert codec.qwen4_drafter_source(False, cached) is None
+
+    no_manifest_mtp = SimpleNamespace(is_split=True, packed_dir=tmp_path, manifest={}, gpu_expert_cache_mb=4096)
+    assert codec.qwen4_drafter_source(None, no_manifest_mtp) is None

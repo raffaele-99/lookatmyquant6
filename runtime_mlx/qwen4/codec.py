@@ -45,10 +45,11 @@ QWEN4_MTP_REPO = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp"
 
 
 def qwen4_drafter_source(spec, target):
-    """Only whole models with a declared companion opt in implicitly."""
+    """Only whole models or GPU-cached splits with a declared companion opt in implicitly."""
     if spec is False or spec == "none":
         return None
-    if spec is None and (target.is_split or "mtp_repo" not in target.manifest):
+    has_gpu_expert_cache = int(getattr(target, "gpu_expert_cache_mb", 0) or 0) > 0
+    if spec is None and ((target.is_split and not has_gpu_expert_cache) or "mtp_repo" not in target.manifest):
         return None
     if spec is None or spec in ("auto", "mtp"):
         source = target.manifest.get("mtp_repo") or QWEN4_MTP_REPO
