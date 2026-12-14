@@ -176,6 +176,7 @@ public struct ServerStatus: Codable, Equatable, Sendable {
     public let embedMode: String?
     public let prefillChunk: Int?
     public let mtpEnabled: Bool?
+    public let capacity: Int?
     public let busy: Bool
     public let activeRequests: Int
     public let requestsServed: Int
@@ -204,6 +205,7 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         embedMode: String? = nil,
         prefillChunk: Int? = nil,
         mtpEnabled: Bool? = nil,
+        capacity: Int? = nil,
         busy: Bool = false,
         activeRequests: Int = 0,
         requestsServed: Int = 0,
@@ -231,6 +233,7 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         self.embedMode = embedMode
         self.prefillChunk = prefillChunk
         self.mtpEnabled = mtpEnabled
+        self.capacity = capacity
         self.busy = busy
         self.activeRequests = activeRequests
         self.requestsServed = requestsServed
@@ -260,6 +263,7 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         case embedMode = "embed_mode"
         case prefillChunk = "prefill_chunk"
         case mtpEnabled = "mtp_enabled"
+        case capacity
         case busy
         case activeRequests = "active_requests"
         case requestsServed = "requests_served"
@@ -295,6 +299,7 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         self.embedMode = try c.decodeIfPresent(String.self, forKey: .embedMode)
         self.prefillChunk = try c.decodeIfPresent(Int.self, forKey: .prefillChunk)
         self.mtpEnabled = try c.decodeIfPresent(Bool.self, forKey: .mtpEnabled)
+        self.capacity = try c.decodeIfPresent(Int.self, forKey: .capacity)
         self.busy = try c.decodeIfPresent(Bool.self, forKey: .busy) ?? false
         self.activeRequests = try c.decodeIfPresent(Int.self, forKey: .activeRequests) ?? 0
         self.requestsServed = try c.decodeIfPresent(Int.self, forKey: .requestsServed) ?? 0
@@ -324,5 +329,14 @@ public struct CacheClearResponse: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.clearedBytes = try c.decodeIfPresent(Int64.self, forKey: .clearedBytes) ?? 0
         self.removedFiles = try c.decodeIfPresent(Int.self, forKey: .removedFiles) ?? 0
+    }
+}
+
+/// Decoded payload from `GET`/`POST http://<host>:<port>/v1/capacity`.
+public struct CapacityResponse: Codable, Equatable, Sendable {
+    public let capacity: Int
+
+    public init(capacity: Int) {
+        self.capacity = capacity
     }
 }

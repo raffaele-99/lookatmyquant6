@@ -88,6 +88,7 @@ The popover displays live model controls and telemetry:
 - **Active model card:** Displays model name, context limit, KV precision, MTP badge, and recent generation speed.
 - **Unified memory bar:** Shows `Unloaded` at zero model RAM, or active MLX memory against total unified memory.
 - **Disk prompt cache row:** Shows used space, snapshot count, and a quick clear button when enabled.
+- **Capacity slider:** Adjust inference duty cycle live from `20%` to `100%` in `10%` steps without reloading the model.
 - **Quick actions:** Open the browser chat page, copy the `/v1` API URL, or switch between Stock, Swift, and checkpoint sizes.
 
 ### Settings Window
@@ -152,6 +153,7 @@ lamq6 service install \
 - `--router-mode MODE`: Select `stock`, `balanced`, or `fast` for split checkpoints.
 - `--full-table` / `--no-full-table`: Enable or disable the 40.96 GB BF16 n-gram table.
 - `--swift` / `--no-swift`: Enable or disable the Swift BF16 attention overlay on whole checkpoints.
+- `--capacity N`: Set inference duty-cycle capacity (`20` to `100` in `10%` steps). The default is `100`.
 - `--hf-home PATH`: Set the Hugging Face download directory.
 - `--prompt-cache-dir PATH`: Opt in to a disk prompt cache directory. Disabled by default.
 - `--prompt-cache-gb N`: Set the disk prompt cache budget in GiB. The default is `20.0`.
@@ -177,7 +179,8 @@ The LaunchAgent runs with `KeepAlive` set to `SuccessfulExit: false`. Crashes re
 `lamq6 serve` binds its HTTP listener before model download and weight loading begin. This design lets clients and the menu bar app monitor startup progress live.
 
 - `GET /health`: Returns HTTP 503 with the current startup phase while loading. Returns HTTP 200 with `{"status": "ok"}` once ready.
-- `GET /v1/status`: Returns JSON with lifecycle phase, download byte progress, and model settings. Also reports active MLX memory, generation speed, and prompt cache usage.
+- `GET /v1/status`: Returns JSON with lifecycle phase, download byte progress, and model settings. Also reports active MLX memory, generation speed, capacity, and prompt cache usage.
+- `GET` / `POST /v1/capacity`: Reads or updates live inference capacity (`20` to `100` in `10%` steps). Loopback only.
 - `POST /v1/cache/clear`: Deletes saved disk prompt cache snapshots and resets the cache index. Loopback only. Returns HTTP 409 when a generation request is active.
 
 See [HTTP Server](server.md#resource-limits-and-security) for authentication and loopback security rules.

@@ -19,6 +19,11 @@ final class AppConfigTests: XCTestCase {
         XCTAssertNil(config.routerMode)
         XCTAssertFalse(config.fullTable)
         XCTAssertFalse(config.swiftOverlay)
+        XCTAssertEqual(config.capacity, 100)
+        XCTAssertEqual(AppConfig.minCapacity, 20)
+        XCTAssertEqual(AppConfig.maxCapacity, 100)
+        XCTAssertEqual(AppConfig.capacityStep, 10)
+        XCTAssertEqual(config.capacityURL.absoluteString, "http://127.0.0.1:5267/v1/capacity")
         XCTAssertNil(config.hfHome)
         XCTAssertNil(config.promptCacheDir, "prompt_cache_dir must default to nil (OFF)")
         XCTAssertEqual(config.promptCacheGb, 20.0, accuracy: 0.001)
@@ -41,6 +46,7 @@ final class AppConfigTests: XCTestCase {
         original.onboardingCompleted = true
         original.model = ModelCatalog.tier18_6.repoId
         original.swiftOverlay = true
+        original.capacity = 60
         original.port = 9090
         original.globalKv = "q4_0"
         original.reasoningEffort = "high"
@@ -74,6 +80,7 @@ final class AppConfigTests: XCTestCase {
             "router_mode",
             "full_table",
             "swift_overlay",
+            "capacity",
             "temp",
             "top_p",
             "top_k",
@@ -108,7 +115,18 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(decoded.globalKv, "q8_0")
         XCTAssertNil(decoded.promptCacheDir)
         XCTAssertFalse(decoded.swiftOverlay)
+        XCTAssertEqual(decoded.capacity, 100)
         XCTAssertFalse(decoded.autoStartServer)
+
+        XCTAssertEqual(AppConfig.normalizedCapacity(5), 20)
+        XCTAssertEqual(AppConfig.normalizedCapacity(24), 20)
+        XCTAssertEqual(AppConfig.normalizedCapacity(26), 30)
+        XCTAssertEqual(AppConfig.normalizedCapacity(70), 70)
+        XCTAssertEqual(AppConfig.normalizedCapacity(150), 100)
+
+        let outOfRangeJSON = #"{"capacity": 13}"#
+        let snapped = try JSONDecoder().decode(AppConfig.self, from: Data(outOfRangeJSON.utf8))
+        XCTAssertEqual(snapped.capacity, 20)
     }
 
     func testMissingAndCorruptConfigFilesFallbackSafely() throws {
@@ -130,6 +148,7 @@ final class AppConfigTests: XCTestCase {
         let argsWithoutCache = config.buildServeArguments()
         XCTAssertFalse(argsWithoutCache.contains("--prompt-cache-dir"))
         XCTAssertFalse(argsWithoutCache.contains("--swift"))
+        XCTAssertFalse(argsWithoutCache.contains("--capacity"))
         XCTAssertTrue(argsWithoutCache.contains("--ui"))
         XCTAssertTrue(argsWithoutCache.contains("q8_0"))
         XCTAssertEqual(config.effectiveServedModelId, "Qwen4-35B-A3B-LookAtMyQuant-14.0GB")
@@ -138,12 +157,15 @@ final class AppConfigTests: XCTestCase {
         config.promptCacheGb = 25.0
         config.fullTable = true
         config.swiftOverlay = true
+        config.capacity = 40
         config.routerMode = "balanced"
         let argsWithCache = config.buildServeArguments()
         XCTAssertTrue(argsWithCache.contains("--prompt-cache-dir"))
         XCTAssertTrue(argsWithCache.contains("/Volumes/SampleSSD/cache"))
         XCTAssertTrue(argsWithCache.contains("--full-table"))
         XCTAssertTrue(argsWithCache.contains("--swift"))
+        XCTAssertTrue(argsWithCache.contains("--capacity"))
+        XCTAssertTrue(argsWithCache.contains("40"))
         XCTAssertTrue(argsWithCache.contains("--router-mode"))
         XCTAssertEqual(config.effectiveServedModelId, "Swift-Qwen4-35B-A3B-LookAtMyQuant-14.0GB")
 

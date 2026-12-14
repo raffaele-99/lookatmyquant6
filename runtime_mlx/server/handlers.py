@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from ..common.capacity import normalize_capacity
 from .protocols import (
     EFFORTS,
     ClientGone,
@@ -27,6 +28,7 @@ from .protocols import (
     format_chat_completion,
     format_responses_object,
     responses_to_openai,
+    server_log,
 )
 from .sse import SSEWriter, stream_anthropic_message, stream_chat_completion, stream_responses_api
 
@@ -253,6 +255,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._json(503, body)
         elif path in ("/v1/status", "/status"):
             self._json(200, state.snapshot())
+        elif path in ("/v1/capacity", "/capacity"):
+            self._json(200, {"capacity": state.capacity})
         elif path in ("/v1/models", "/models"):
             if not state.is_ready or state.engine is None:
                 self._error(503, "model is loading", "server_loading")
@@ -299,6 +303,26 @@ class RequestHandler(BaseHTTPRequestHandler):
             sem.release()
         self._json(200, result)
 
+    def _handle_capacity(self) -> None:
+        if not self.ctx.loopback:
+            self._error(403, "capacity management is available on loopback only")
+            return
+        req = self._read_json_body(4096)
+        if req is None:
+            return
+        self._deadline.cancel()
+        if "capacity" not in req:
+            self._error(400, "missing required field: capacity")
+            return
+        try:
+            cap = normalize_capacity(req["capacity"])
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        applied = self.ctx.state.set_capacity(cap)
+        server_log(f"capacity set to {applied}%")
+        self._json(200, {"capacity": applied})
+
     def _read_json_body(self, max_bytes: int) -> dict[str, Any] | None:
         lengths = self.headers.get_all("Content-Length", [])
         if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
@@ -338,6 +362,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         if path in ("/v1/cache/clear", "/cache/clear"):
             self._deadline.cancel()
             self._handle_cache_clear()
+            return
+        if path in ("/v1/capacity", "/capacity"):
+            self._handle_capacity()
             return
 
         utility = _UTILITY_ROUTES.get(path)
@@ -401,6 +428,26 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(500, "server error", "server_error")
         else:
             self._json(200, result)
+
+    def _handle_capacity(self) -> None:
+        if not self.ctx.loopback:
+            self._error(403, "capacity management is available on loopback only")
+            return
+        req = self._read_json_body(4096)
+        if req is None:
+            return
+        self._deadline.cancel()
+        if "capacity" not in req:
+            self._error(400, "missing required field: capacity")
+            return
+        try:
+            cap = normalize_capacity(req["capacity"])
+        except ValueError as exc:
+            self._error(400, str(exc))
+            return
+        applied = self.ctx.state.set_capacity(cap)
+        server_log(f"capacity set to {applied}%")
+        self._json(200, {"capacity": applied})
 
     def _generate(self, eng: Any, req: dict[str, Any], api_kind: str, model_id: str) -> None:
         try:

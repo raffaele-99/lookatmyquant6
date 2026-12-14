@@ -7,6 +7,7 @@ on top of the cohesive submodules in `runtime_mlx/qwen4/{cache,layers,kernels,dr
 from __future__ import annotations
 
 import json
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -33,6 +34,7 @@ from ..common.speculative import (
     sampling_probs as _sampling_probs,
     verify_sampled as _verify_sampled,
 )
+from ..common.capacity import current_capacity_controller
 from ..common.dense_stage import build_fast_luts
 from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from ..vision_common import IMAGE_TOKEN_ID
@@ -440,6 +442,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             batches = _prefill_batches(ids, ranges, ple_layers, cache, pool)
             batch = next(batches)
             while batch is not None:
+                chunk_t0 = time.perf_counter()
                 i, stop, pending_ple = batch
                 part = ids[:, i:stop]
                 embeddings = None
@@ -477,6 +480,9 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                         d_kv.last_hidden = h_cur
                 pending = d_kv.pending_arrays() if d_kv is not None else ()
                 cache.materialize(logits, h_cur, *pending)
+                cap_ctrl = current_capacity_controller()
+                if cap_ctrl is not None:
+                    cap_ctrl.pace(time.perf_counter() - chunk_t0)
         return logits, h_cur
 
 

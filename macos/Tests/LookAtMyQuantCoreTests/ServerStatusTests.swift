@@ -25,6 +25,7 @@ final class ServerStatusTests: XCTestCase {
           "embed_mode": "stream",
           "prefill_chunk": 256,
           "mtp_enabled": true,
+          "capacity": 70,
           "busy": false,
           "active_requests": 0,
           "requests_served": 14,
@@ -63,6 +64,7 @@ final class ServerStatusTests: XCTestCase {
         XCTAssertEqual(status.contextLength, 262_144)
         XCTAssertEqual(status.kvMode, "q8_0")
         XCTAssertEqual(status.mtpEnabled, true)
+        XCTAssertEqual(status.capacity, 70)
         XCTAssertFalse(status.busy)
         XCTAssertEqual(status.requestsServed, 14)
         XCTAssertEqual(status.lastGenerationTps ?? 0, 47.2, accuracy: 0.01)
@@ -117,5 +119,11 @@ final class ServerStatusTests: XCTestCase {
         let response = try JSONDecoder().decode(CacheClearResponse.self, from: Data(json.utf8))
         XCTAssertEqual(response.clearedBytes, 4_120_000_000)
         XCTAssertEqual(response.removedFiles, 6)
+    }
+
+    func testDecodesCapacityResponse() throws {
+        let json = #"{"capacity": 60}"#
+        let response = try JSONDecoder().decode(CapacityResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(response.capacity, 60)
     }
 }

@@ -6,6 +6,17 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 1
     public static let defaultModel = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB"
     public static let defaultPort = 5267
+    public static let minCapacity = 20
+    public static let maxCapacity = 100
+    public static let capacityStep = 10
+    public static let defaultCapacity = 100
+
+    /// Clamps a capacity percentage to `20...100` and snaps it to the nearest `10%` step.
+    public static func normalizedCapacity(_ value: Int) -> Int {
+        let clamped = min(maxCapacity, max(minCapacity, value))
+        let snapped = Int((Double(clamped) / Double(capacityStep)).rounded()) * capacityStep
+        return min(maxCapacity, max(minCapacity, snapped))
+    }
 
     public var schemaVersion: Int
     public var onboardingCompleted: Bool
@@ -20,6 +31,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var routerMode: String?
     public var fullTable: Bool
     public var swiftOverlay: Bool
+    public var capacity: Int
     public var temp: Double?
     public var topP: Double?
     public var topK: Int?
@@ -47,6 +59,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         routerMode: String? = nil,
         fullTable: Bool = false,
         swiftOverlay: Bool = false,
+        capacity: Int = AppConfig.defaultCapacity,
         temp: Double? = nil,
         topP: Double? = nil,
         topK: Int? = nil,
@@ -72,6 +85,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.routerMode = routerMode
         self.fullTable = fullTable
         self.swiftOverlay = swiftOverlay
+        self.capacity = Self.normalizedCapacity(capacity)
         self.temp = temp
         self.topP = topP
         self.topK = topK
@@ -99,6 +113,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case routerMode = "router_mode"
         case fullTable = "full_table"
         case swiftOverlay = "swift_overlay"
+        case capacity
         case temp
         case topP = "top_p"
         case topK = "top_k"
@@ -129,6 +144,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.routerMode = try c.decodeIfPresent(String.self, forKey: .routerMode)
         self.fullTable = try c.decodeIfPresent(Bool.self, forKey: .fullTable) ?? defaults.fullTable
         self.swiftOverlay = try c.decodeIfPresent(Bool.self, forKey: .swiftOverlay) ?? defaults.swiftOverlay
+        self.capacity = Self.normalizedCapacity(try c.decodeIfPresent(Int.self, forKey: .capacity) ?? defaults.capacity)
         self.temp = try c.decodeIfPresent(Double.self, forKey: .temp)
         self.topP = try c.decodeIfPresent(Double.self, forKey: .topP)
         self.topK = try c.decodeIfPresent(Int.self, forKey: .topK)
@@ -158,6 +174,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         try c.encode(routerMode, forKey: .routerMode)
         try c.encode(fullTable, forKey: .fullTable)
         try c.encode(swiftOverlay, forKey: .swiftOverlay)
+        try c.encode(Self.normalizedCapacity(capacity), forKey: .capacity)
         try c.encode(temp, forKey: .temp)
         try c.encode(topP, forKey: .topP)
         try c.encode(topK, forKey: .topK)
@@ -214,6 +231,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         localBaseURL.appendingPathComponent("v1/cache/clear")
     }
 
+    public var capacityURL: URL {
+        localBaseURL.appendingPathComponent("v1/capacity")
+    }
+
     /// Effective display model ID served over `/v1/models` when `modelId` is not overridden.
     public var effectiveServedModelId: String {
         if let modelId, !modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -262,6 +283,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         }
         if swiftOverlay {
             args.append("--swift")
+        }
+        let normalizedCap = Self.normalizedCapacity(capacity)
+        if normalizedCap != AppConfig.defaultCapacity {
+            args.append(contentsOf: ["--capacity", String(normalizedCap)])
         }
         if let temp {
             args.append(contentsOf: ["--temp", String(temp)])

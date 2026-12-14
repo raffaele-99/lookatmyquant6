@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator
 import mlx.core as mx
 import numpy as np
 
+from ..common.capacity import current_capacity_controller
 from ..common.prompt_lookup import PromptLookup
 from ..common.repack import tile_quantized_projections
 from ..common.speculative import (
@@ -308,6 +309,7 @@ def stream_qwen4(
             lookup.push([next_id])
 
         while generated < max_tokens:
+            step_t0 = time.perf_counter()
             k_d = min(draft_steps, max_tokens - generated) if drafter is not None else 0
             if k_d <= 0:
                 prev_tok = next_id
@@ -322,6 +324,9 @@ def stream_qwen4(
                 yield [next_id]
                 if next_id in eos:
                     break
+                cap_ctrl = current_capacity_controller()
+                if cap_ctrl is not None and generated < max_tokens:
+                    cap_ctrl.pace(time.perf_counter() - step_t0)
             else:
                 assert drafter is not None and d_kv is not None
                 d_base = d_kv.seen
@@ -422,6 +427,12 @@ def stream_qwen4(
                     lookup.push(emit)
 
                 yield emit
+                cap_ctrl = current_capacity_controller()
+                if cap_ctrl is not None and generated < max_tokens:
+                    cap_ctrl.pace(
+                        time.perf_counter() - step_t0,
+                        sync_fn=(lambda: mx.eval(*d_kv.pending_arrays())) if wide else None,
+                    )
 
         rounds_s = time.perf_counter() - t_dec
         if stats_out is not None:

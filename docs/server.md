@@ -62,7 +62,9 @@ Tool calling supports `"tool_choice": "auto"` and `"none"`. Forced tool selectio
 
 - `GET /v1/models`: Return the active model ID and the `Qwen4` alias with `context_length` and reasoning metadata.
 - `GET /health`: Return HTTP 503 while loading and HTTP 200 with `{"status": "ok"}` when ready.
-- `GET /v1/status`: Return JSON with startup phase, download progress, active MLX memory, speed, and prompt cache usage.
+- `GET /v1/status`: Return JSON with startup phase, download progress, active MLX memory, speed, capacity, and prompt cache usage.
+- `GET /v1/capacity`: Return the active inference duty-cycle capacity percentage (`20` to `100` in `10%` steps).
+- `POST /v1/capacity`: Update inference capacity live on loopback using `{"capacity": N}`. Lower values pace load without changing output.
 - `POST /v1/cache/clear`: Clear saved disk prompt cache snapshots on loopback. Returns HTTP 409 when busy.
 - `POST /apply-template`: Render chat messages with the model chat template.
 - `POST /tokenize`: Convert input text to token IDs.
@@ -113,6 +115,7 @@ Prompt caching disables automatically when `LAMQ_API_KEY` is set or when `--host
 
 - `--reasoning-effort LEVEL` (default: `medium`): Accepts `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. `medium` maps to `high`. `xhigh` and `max` map to `xhigh`.
 - `--no-repeat-guard`: Disable the tool-loop repetition guard (also controlled by `LAMQ_REPEAT_GUARD=0`).
+- `--capacity N` (default: `100`): Set inference duty-cycle capacity (`20` to `100` in `10%` steps). Values below `100` pace GPU steps and lower thread QoS.
 - `--no-warmup`: Skip startup kernel warmup.
 - `--ui`: Enable the browser chat page at `/`.
 

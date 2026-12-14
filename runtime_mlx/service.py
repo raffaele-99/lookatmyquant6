@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import detect_hardware, list_external_volumes, lookup_variant, recommend_qwen4, scan_local_models
+from .common.capacity import DEFAULT_CAPACITY, VALID_CAPACITIES, normalize_capacity, snap_capacity
 
 APP_NAME = "LookAtMyQuant-6"
 LAUNCH_AGENT_LABEL = "com.lookatmyquant.lamq6"
@@ -65,6 +66,7 @@ class ServiceConfig:
     router_mode: str | None = None
     full_table: bool = False
     swift_overlay: bool = False
+    capacity: int = DEFAULT_CAPACITY
     temp: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -95,6 +97,7 @@ class ServiceConfig:
         fields["port"] = int(fields["port"])
         fields["full_table"] = bool(fields["full_table"])
         fields["swift_overlay"] = bool(fields["swift_overlay"])
+        fields["capacity"] = snap_capacity(fields["capacity"])
         fields["prompt_cache_gb"] = float(fields["prompt_cache_gb"])
         if fields["context"] is not None:
             fields["context"] = int(fields["context"])
@@ -234,6 +237,8 @@ def build_serve_argv(cfg: ServiceConfig) -> list[str]:
         argv.append("--full-table")
     if cfg.swift_overlay:
         argv.append("--swift")
+    if cfg.capacity != DEFAULT_CAPACITY:
+        argv.extend(["--capacity", str(snap_capacity(cfg.capacity))])
     if cfg.temp is not None:
         argv.extend(["--temp", str(cfg.temp)])
     if cfg.top_p is not None:
@@ -436,6 +441,8 @@ def _cmd_service_install(args: argparse.Namespace) -> int:
         cfg.full_table = bool(args.full_table)
     if args.swift is not None:
         cfg.swift_overlay = bool(args.swift)
+    if args.capacity is not None:
+        cfg.capacity = normalize_capacity(int(args.capacity))
     selected_variant = lookup_variant(cfg.model)
     if selected_variant is not None and selected_variant.is_split and cfg.swift_overlay:
         if args.swift is True:
@@ -617,6 +624,10 @@ def _cmd_service_status(args: argparse.Namespace) -> int:
     print(f"Model:        {(live or {}).get('model_id') or cfg.model}")
     swift_active = bool((live or {}).get("swift_overlay")) if isinstance(live, dict) else bool(cfg.swift_overlay)
     print(f"Variant:      {'Swift (BF16 attention)' if swift_active else 'Stock'}")
+    cap_active = (live or {}).get("capacity") if isinstance(live, dict) else None
+    if cap_active is None:
+        cap_active = cfg.capacity
+    print(f"Capacity:     {int(cap_active)}%")
     if isinstance(live, dict):
         mem = live.get("memory") or {}
         active_gb = (mem.get("active_bytes") or 0) / 1e9
@@ -809,6 +820,13 @@ def add_service_command(sub: argparse._SubParsersAction) -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="enable the Swift-Qwen4-35B-A3B BF16 attention overlay (whole checkpoints only)",
+    )
+    p_inst.add_argument(
+        "--capacity",
+        type=int,
+        default=None,
+        choices=VALID_CAPACITIES,
+        help="inference duty-cycle capacity percentage (20-100 in 10%% steps, default 100)",
     )
     p_inst.add_argument("--hf-home", default=None, help="directory for Hugging Face model downloads (e.g. external SSD)")
     p_inst.add_argument("--prompt-cache-dir", default=None, help="opt-in directory for disk prompt cache (off by default)")

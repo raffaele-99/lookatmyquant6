@@ -1,6 +1,19 @@
 """Shared Apple Silicon MLX primitives reusable across LookAtMyQuant model runtimes."""
 from __future__ import annotations
 
+from .capacity import (
+    CAPACITY_STEP,
+    DEFAULT_CAPACITY,
+    MAX_CAPACITY,
+    MAX_SINGLE_PAUSE_S,
+    MIN_CAPACITY,
+    VALID_CAPACITIES,
+    CapacityController,
+    current_capacity_controller,
+    normalize_capacity,
+    set_thread_qos,
+    snap_capacity,
+)
 from .dense_stage import (
     FMT_ID,
     DenseStage,
@@ -90,15 +103,22 @@ from .trellis_dense import (
 
 __all__ = [
     "CACHE_FORMAT_VERSION",
+    "CAPACITY_STEP",
+    "CapacityController",
+    "DEFAULT_CAPACITY",
     "DenseStage",
     "FMT_ID",
     "HASH_MULT_HEX",
     "HIGH_RAM_BYTES",
+    "MAX_CAPACITY",
+    "MAX_SINGLE_PAUSE_S",
+    "MIN_CAPACITY",
     "ST_DTYPE_MAP",
     "ST_STR_TO_MX",
     "RepackedQFusedMLX",
     "RepackedQLinearMLX",
     "UnifiedMoESide",
+    "VALID_CAPACITIES",
     "_TrellisWindow",
     "_has_mpp",
     "_is_m4",
@@ -116,6 +136,7 @@ __all__ = [
     "build_fast_luts",
     "can_repack_linear_mlx",
     "compute_moe_sorted_offsets",
+    "current_capacity_controller",
     "decode_packed_linear_bf16",
     "dense_stage_matmul_evolved",
     "draw_token",
@@ -137,6 +158,7 @@ __all__ = [
     "maybe_repack_fused_mlx",
     "maybe_repack_linear_mlx",
     "mx_dtype_from_str",
+    "normalize_capacity",
     "nvfp4_luts_mx",
     "open_safetensors_header",
     "plan_moe_prefill_units",
@@ -151,6 +173,8 @@ __all__ = [
     "rot_apply_vec",
     "sample_next_mx",
     "sampling_probs",
+    "set_thread_qos",
+    "snap_capacity",
     "sparse_topk_probs",
     "split_k_sdpa_merge",
     "sweep_disk_cache_index",

@@ -120,6 +120,8 @@ public final class ServerManager: ObservableObject {
     var intentionalStop = false
     var pollingTask: Task<Void, Never>?
     var noticeTask: Task<Void, Never>?
+    var capacityUpdateTask: Task<Void, Never>?
+    var isEditingCapacity = false
     var serviceRunSupportCache: [String: Bool] = [:]
     var launchGraceDeadline: Date?
 

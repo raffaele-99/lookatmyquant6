@@ -312,6 +312,7 @@ struct PopoverView: View {
             ?? serverManager.config.promptCacheGb
         let cacheBudgetBytes = Int64(max(1.0, cacheBudgetGB) * 1_073_741_824.0)
         let cacheFraction = min(1.0, max(0.0, Double(cacheUsedBytes) / Double(cacheBudgetBytes)))
+        let displayedCapacity = AppConfig.normalizedCapacity(serverManager.config.capacity)
 
         return VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
@@ -361,6 +362,35 @@ struct PopoverView: View {
                         .progressViewStyle(.linear)
                         .tint(.secondary)
                 }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Capacity")
+                        .font(.subheadline)
+                    Spacer()
+                    Text("\(displayedCapacity)%")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(displayedCapacity < AppConfig.maxCapacity ? .orange : .secondary)
+                }
+                Slider(
+                    value: Binding(
+                        get: { Double(AppConfig.normalizedCapacity(serverManager.config.capacity)) },
+                        set: { newValue in
+                            serverManager.updateCapacity(Int(newValue.rounded()), commit: false)
+                        }
+                    ),
+                    in: Double(AppConfig.minCapacity)...Double(AppConfig.maxCapacity),
+                    step: Double(AppConfig.capacityStep),
+                    onEditingChanged: { editing in
+                        serverManager.isEditingCapacity = editing
+                        if !editing {
+                            serverManager.updateCapacity(serverManager.config.capacity, commit: true)
+                        }
+                    }
+                )
+                .controlSize(.small)
+                .help("Limit GPU and CPU duty cycle (20%–100%) for quieter background inference without changing output quality.")
             }
         }
     }

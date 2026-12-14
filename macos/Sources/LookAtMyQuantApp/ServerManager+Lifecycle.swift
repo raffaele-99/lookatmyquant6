@@ -251,6 +251,56 @@ extension ServerManager {
         }
     }
 
+    /// Updates inference capacity (`20...100` in `10%` steps), persisting to `config.json` and applying live when running.
+    public func updateCapacity(_ value: Int, commit: Bool = false) {
+        let normalized = AppConfig.normalizedCapacity(value)
+        config.capacity = normalized
+        capacityUpdateTask?.cancel()
+        capacityUpdateTask = Task { [weak self] in
+            if !commit {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.applyCapacity(normalized)
+            if !Task.isCancelled {
+                self.capacityUpdateTask = nil
+            }
+        }
+    }
+
+    public func applyCapacity(_ value: Int) async {
+        let normalized = AppConfig.normalizedCapacity(value)
+        config.capacity = normalized
+        saveConfig()
+
+        guard serverStatus != nil || uiState.isRunningOrTransitioning else {
+            return
+        }
+
+        var request = URLRequest(url: config.capacityURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 3.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(CapacityResponse(capacity: normalized))
+
+        do {
+            let (data, response) = try await urlSession.data(for: request)
+            let httpCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(httpCode) {
+                if let decoded = try? JSONDecoder().decode(CapacityResponse.self, from: data) {
+                    config.capacity = AppConfig.normalizedCapacity(decoded.capacity)
+                }
+                await pollStatusOnce()
+            } else if httpCode == 404 {
+                showNotice("Capacity saved (\(normalized)%) — reload server to apply live.")
+            } else {
+                showNotice("Capacity update returned HTTP \(httpCode).")
+            }
+        } catch {
+            showNotice("Could not update capacity: \(error.localizedDescription)")
+        }
+    }
+
     /// Clears the disk prompt cache via `POST /v1/cache/clear` when running, or safe local file deletion when stopped.
     public func clearPromptCache() async {
         if serverStatus != nil {
@@ -308,6 +358,8 @@ extension ServerManager {
         pollingTask = nil
         noticeTask?.cancel()
         noticeTask = nil
+        capacityUpdateTask?.cancel()
+        capacityUpdateTask = nil
 
         guard !config.keepRunningInBackground, let proc = managedProcess else {
             return

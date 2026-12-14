@@ -28,6 +28,12 @@ extension ServerManager {
             }
             let decoded = try JSONDecoder().decode(ServerStatus.self, from: data)
             serverStatus = decoded
+            if let liveCapacity = decoded.capacity, !isEditingCapacity, capacityUpdateTask == nil {
+                let normalized = AppConfig.normalizedCapacity(liveCapacity)
+                if config.capacity != normalized {
+                    config.capacity = normalized
+                }
+            }
             launchGraceDeadline = nil
             updateUIState(deriveUIState(from: decoded))
         } catch {

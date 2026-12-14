@@ -21,6 +21,7 @@ from ..cli_args import (
     validate_draft_args,
     validate_mlx_device,
 )
+from ..common.capacity import DEFAULT_CAPACITY, VALID_CAPACITIES, CapacityController, normalize_capacity
 from ..qwen4.codec import PLETableResolutionError
 
 from .engine import Engine
@@ -157,6 +158,7 @@ class ServerState:
         port: int = 0,
         ui_enabled: bool = False,
         swift_overlay: bool = False,
+        capacity: int = DEFAULT_CAPACITY,
         phase: str = "ready",
         engine: Any = None,
     ) -> None:
@@ -171,6 +173,18 @@ class ServerState:
         self.phase = phase
         self.error: str | None = None
         self.engine = engine
+        eng_ctrl = getattr(engine, "capacity_controller", None) if engine is not None else None
+        if isinstance(eng_ctrl, CapacityController):
+            self.capacity_controller = eng_ctrl
+            if capacity != DEFAULT_CAPACITY:
+                self.capacity_controller.set_capacity(capacity)
+        else:
+            self.capacity_controller = CapacityController(capacity)
+            if engine is not None:
+                try:
+                    engine.capacity_controller = self.capacity_controller
+                except Exception:
+                    pass
         self.active_requests = 0
         self.requests_served = 0
         self.last_generation_tps: float | None = None
@@ -225,6 +239,24 @@ class ServerState:
     def attach_engine(self, engine: Any) -> None:
         with self._lock:
             self.engine = engine
+            try:
+                engine.capacity_controller = self.capacity_controller
+            except Exception:
+                pass
+
+    @property
+    def capacity(self) -> int:
+        return self.capacity_controller.capacity
+
+    def set_capacity(self, value: int) -> int:
+        cap = self.capacity_controller.set_capacity(value)
+        with self._lock:
+            eng = self.engine
+        if eng is not None:
+            eng_ctrl = getattr(eng, "capacity_controller", None)
+            if isinstance(eng_ctrl, CapacityController) and eng_ctrl is not self.capacity_controller:
+                eng_ctrl.set_capacity(cap)
+        return cap
 
     def begin_request(self) -> None:
         with self._lock:
@@ -300,6 +332,7 @@ class ServerState:
             "embed_mode": embed_mode,
             "prefill_chunk": prefill_chunk,
             "mtp_enabled": getattr(engine, "drafter", None) is not None if engine is not None else False,
+            "capacity": self.capacity_controller.capacity,
             "busy": active_reqs > 0,
             "active_requests": active_reqs,
             "requests_served": served,
@@ -522,6 +555,13 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-prefix-cache", action="store_true", help="disable automatic zero-copy shared-prefix KV reuse in batched mode")
     p.add_argument("--no-verify", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-warmup", action="store_true")
+    p.add_argument(
+        "--capacity",
+        type=int,
+        default=DEFAULT_CAPACITY,
+        choices=VALID_CAPACITIES,
+        help="inference duty-cycle capacity percentage (20-100 in 10%% steps, default 100)",
+    )
     p.add_argument("--ui", action="store_true", help="serve a browser chat page at / and accept that page's same-origin requests")
 
 
@@ -578,6 +618,10 @@ def serve(args: argparse.Namespace) -> int:
     max_batch = getattr(args, "max_batch", 32)
     prefill_step = getattr(args, "prefill_step", 512)
     dspark_max_batch = getattr(args, "dspark_max_batch", 4)
+    try:
+        capacity = normalize_capacity(getattr(args, "capacity", DEFAULT_CAPACITY))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if not (
         0 <= args.prompt_cache <= 8
         and (args.context is None or args.context >= 2)
@@ -617,6 +661,7 @@ def serve(args: argparse.Namespace) -> int:
         port=args.port,
         ui_enabled=bool(args.ui),
         swift_overlay=swift_enabled,
+        capacity=capacity,
         phase="starting",
     )
     handler = make_handler(None, model_id, api_key=api_key, loopback=loopback, ui=args.ui, state=state)
@@ -667,9 +712,10 @@ def serve(args: argparse.Namespace) -> int:
                     return
                 state.set_phase("ready")
                 batch_note = f", max_batch {args.max_batch}" if getattr(eng, "scheduler", None) is not None else ""
+                cap_note = f", capacity {state.capacity}%" if state.capacity < DEFAULT_CAPACITY else ""
                 server_log(
                     f"serving {model_id!r} on http://{address}:{srv.server_port}/v1 (context {args.context}, "
-                    f"reasoning_effort {args.reasoning_effort}, temp {args.temp}{batch_note})"
+                    f"reasoning_effort {args.reasoning_effort}, temp {args.temp}{batch_note}{cap_note})"
                 )
                 if args.ui and loopback:
                     server_log(f"chat page on http://{address}:{srv.server_port}/")

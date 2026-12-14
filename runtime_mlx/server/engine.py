@@ -8,10 +8,12 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
 from ..cli_args import qwen4_load_kwargs
+from ..common.capacity import DEFAULT_CAPACITY, CapacityController, normalize_capacity
 
 from .parsers import OutputParser, Qwen4OutputParser, SPECIAL
 from .protocols import (
@@ -63,6 +65,9 @@ class Engine:
         self.max_concurrent = 1
         self.last_generation_tps: float | None = None
         self.effective_prefill_chunk: int | None = None
+        self.capacity_controller = CapacityController(
+            normalize_capacity(getattr(args, "capacity", DEFAULT_CAPACITY))
+        )
         self._prev_wired_limit: int | None = None
         self._sched_future = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lamq6-mlx")
@@ -73,6 +78,10 @@ class Engine:
         except BaseException:
             self.close()
             raise
+
+    def set_capacity(self, value: int) -> int:
+        """Update live inference duty-cycle capacity (20-100 in 10% steps)."""
+        return self.capacity_controller.set_capacity(value)
 
     def _flush_prompt_cache(self) -> None:
         pc = getattr(self, "prompt_cache", None)
@@ -491,86 +500,89 @@ class Engine:
         stats: dict[str, Any] = {}
         mx.reset_peak_memory()
         t0 = time.perf_counter()
-        if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
-            from ..qwen4 import stream_qwen4
+        cap_ctrl = None if job.get("bypass_capacity") else getattr(self, "capacity_controller", None)
+        cap_ctx = cap_ctrl.scope(cancel_check=gone) if cap_ctrl is not None else nullcontext()
+        with cap_ctx:
+            if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
+                from ..qwen4 import stream_qwen4
 
-            if not job["use_cache"] and self.prompt_cache is not None and hasattr(self.prompt_cache, "release_hot"):
-                self.prompt_cache.release_hot()
-            visual = self.rt.vision.encode(job["vision"]) if job.get("vision") is not None else {}
-            gen = stream_qwen4(
-                self.m,
-                ids,
-                max_tokens=job["max_tokens"],
-                temp=job["temp"],
-                top_p=job["top_p"],
-                top_k=job["top_k"],
-                seed=job.get("seed"),
-                eos_ids=self.eos_ids,
-                drafter=self.drafter,
-                stats_out=stats,
-                prefill_chunk=self.args.prefill_chunk,
-                draft_steps=getattr(self.args, "draft_block_size", None),
-                prompt_cache=self.prompt_cache if job["use_cache"] else None,
-                **visual,
-            )
-            del visual
-            parser: Any = Qwen4OutputParser(
-                self.hf, self.eos_ids, job["tool_names"], starts_in_think=(job["effort"] != "off")
-            )
-        else:
-            from ..legacy.inkling import stream_dspark, stream_serial
+                if not job["use_cache"] and self.prompt_cache is not None and hasattr(self.prompt_cache, "release_hot"):
+                    self.prompt_cache.release_hot()
+                visual = self.rt.vision.encode(job["vision"]) if job.get("vision") is not None else {}
+                gen = stream_qwen4(
+                    self.m,
+                    ids,
+                    max_tokens=job["max_tokens"],
+                    temp=job["temp"],
+                    top_p=job["top_p"],
+                    top_k=job["top_k"],
+                    seed=job.get("seed"),
+                    eos_ids=self.eos_ids,
+                    drafter=self.drafter,
+                    stats_out=stats,
+                    prefill_chunk=self.args.prefill_chunk,
+                    draft_steps=getattr(self.args, "draft_block_size", None),
+                    prompt_cache=self.prompt_cache if job["use_cache"] else None,
+                    **visual,
+                )
+                del visual
+                parser: Any = Qwen4OutputParser(
+                    self.hf, self.eos_ids, job["tool_names"], starts_in_think=(job["effort"] != "off")
+                )
+            else:
+                from ..legacy.inkling import stream_dspark, stream_serial
 
-            common = dict(
-                max_tokens=job["max_tokens"],
-                eos_ids={self.ids["eos"]},
-                temp=job["temp"],
-                top_p=job["top_p"],
-                top_k=job["top_k"],
-                stats_out=stats,
-                prefill_chunk=self.args.prefill_chunk,
-                prompt_cache=self.prompt_cache if job["use_cache"] else None,
-            )
-            gen = stream_dspark(self.m, self.drafter, ids, **common) if self.drafter is not None else stream_serial(self.m, ids, **common)
-            parser = OutputParser(self.hf, self.ids, job["tool_names"])
+                common = dict(
+                    max_tokens=job["max_tokens"],
+                    eos_ids={self.ids["eos"]},
+                    temp=job["temp"],
+                    top_p=job["top_p"],
+                    top_k=job["top_k"],
+                    stats_out=stats,
+                    prefill_chunk=self.args.prefill_chunk,
+                    prompt_cache=self.prompt_cache if job["use_cache"] else None,
+                )
+                gen = stream_dspark(self.m, self.drafter, ids, **common) if self.drafter is not None else stream_serial(self.m, ids, **common)
+                parser = OutputParser(self.hf, self.ids, job["tool_names"])
 
-        n_gen, finish, last_check = 0, None, time.perf_counter()
-        try:
-            for chunk in gen:
-                for tok_id in chunk:
-                    n_gen += 1
-                    for ev in parser.feed(int(tok_id)):
-                        emit(*ev)
+            n_gen, finish, last_check = 0, None, time.perf_counter()
+            try:
+                for chunk in gen:
+                    for tok_id in chunk:
+                        n_gen += 1
+                        for ev in parser.feed(int(tok_id)):
+                            emit(*ev)
+                        if parser.done or n_gen >= job["max_tokens"]:
+                            break
                     if parser.done or n_gen >= job["max_tokens"]:
                         break
-                if parser.done or n_gen >= job["max_tokens"]:
-                    break
-                if time.perf_counter() - last_check > 2.0:
-                    last_check = time.perf_counter()
-                    if gone():
-                        raise ClientGone()
-            for ev in parser.close():
-                emit(*ev)
-            finish = parser.finish if parser.done else "length"
-        finally:
-            gen.close()
-            elapsed = time.perf_counter() - t0
-            if "prefill_chunk" in stats:
-                self.effective_prefill_chunk = int(stats["prefill_chunk"])
-            reused = int(stats.get("prompt_cached_tokens", 0) or 0)
-            prompt_s = float(stats.get("prompt_s", 0.0) or 0.0)
-            gen_tps = n_gen / max(elapsed - prompt_s, 1e-9)
-            if n_gen > 0:
-                self.last_generation_tps = gen_tps
-            server_log(
-                f"prompt {len(ids)} tok (cached {reused}, prefill {prompt_s:.1f}s) | gen {n_gen} tok "
-                f"({gen_tps:.1f} tok/s) | effort {job['effort']} temp {job['temp']} | "
-                f"{finish or 'aborted'} | peak {mx.get_peak_memory() / 1e9:.2f} GB"
-            )
-            if len(ids) >= 8192:
-                import gc
+                    if time.perf_counter() - last_check > 2.0:
+                        last_check = time.perf_counter()
+                        if gone():
+                            raise ClientGone()
+                for ev in parser.close():
+                    emit(*ev)
+                finish = parser.finish if parser.done else "length"
+            finally:
+                gen.close()
+                elapsed = time.perf_counter() - t0
+                if "prefill_chunk" in stats:
+                    self.effective_prefill_chunk = int(stats["prefill_chunk"])
+                reused = int(stats.get("prompt_cached_tokens", 0) or 0)
+                prompt_s = float(stats.get("prompt_s", 0.0) or 0.0)
+                gen_tps = n_gen / max(elapsed - prompt_s, 1e-9)
+                if n_gen > 0:
+                    self.last_generation_tps = gen_tps
+                server_log(
+                    f"prompt {len(ids)} tok (cached {reused}, prefill {prompt_s:.1f}s) | gen {n_gen} tok "
+                    f"({gen_tps:.1f} tok/s) | effort {job['effort']} temp {job['temp']} | "
+                    f"{finish or 'aborted'} | peak {mx.get_peak_memory() / 1e9:.2f} GB"
+                )
+                if len(ids) >= 8192:
+                    import gc
 
-                gc.collect()
-                mx.clear_cache()
+                    gc.collect()
+                    mx.clear_cache()
         usage = {
             "prompt_tokens": len(ids),
             "completion_tokens": n_gen,
@@ -603,5 +615,6 @@ class Engine:
         for req in passes:
             job = self.prepare(req)
             job["use_cache"] = False
+            job["bypass_capacity"] = True
             self.run(job, lambda *a: None, lambda: False)
         server_log(f"warmup {time.perf_counter() - t0:.1f}s")
