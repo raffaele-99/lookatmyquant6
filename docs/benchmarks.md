@@ -106,6 +106,35 @@ Paired evaluation compares `main` (`d77f4b2`) and `whole-ram-opt` (`a8e0d7c`) ag
 | 16K (16,054 tok) | 0.1426 nats | 0.1291 nats | -9.5% | 87.5% | 85.5% | 99.5% | 13.38 GB |
 | 32K (32,054 tok) | 0.0473 nats | 0.0326 nats | -31.0% | 96.0% | 97.0% | 100.0% | 13.52 GB |
 
+## Dynamic GPU Expert Cache (`3d8f27c`, Split `router=stock`)
+
+Measured on Apple M6 24 GB with `--router-mode stock` and `--global-kv q8_0`. Bit-exact greedy parity holds across 64 plain and 64 MTP-3 tokens (`0.0` max logit difference).
+
+| Checkpoint and Config | Active / Peak Metal | Code Plain | Code MTP-3 | Math Plain | Math MTP-3 | 256K Live MTP-3 |
+|---|---:|---:|---:|---:|---:|---:|
+| `3.5+17.1 GB`, `mb=0` | 3.25 / 3.47 GB | 12.35 tok/s | 20.67 tok/s | 13.88 tok/s | 42.49 tok/s | 17.95 tok/s |
+| `3.5+17.1 GB`, `mb=3072` | 6.46 / 6.63 GB | 15.17 tok/s | 34.75 tok/s | 21.24 tok/s | 51.86 tok/s | 16.00 tok/s |
+| `3.5+17.1 GB`, `mb=4096` | 7.53 / 7.71 GB | 19.22 tok/s | 39.83 tok/s | 22.51 tok/s | 54.62 tok/s | 15.53 tok/s |
+| `5.3+17.5 GB`, `mb=0` | 5.23 / 5.44 GB | 10.38 tok/s | 26.45 tok/s | 18.33 tok/s | 41.47 tok/s | — |
+| `5.3+17.5 GB`, `mb=4096` | 9.51 / 9.68 GB | 13.31 tok/s | 32.69 tok/s | 19.96 tok/s | 42.38 tok/s | 15.21 tok/s |
+
+At 256K context, `mb=4096` peaks at `11.66 GB` on `3.5+17.1 GB` and `13.63 GB` on `5.3+17.5 GB`. The 256K `mb=4096` live column reflects cold external NVMe misses right after prefill. Warm OS page cache runs reach `47.6 tok/s` on `3.5+17.1 GB`.
+
+## Speculative Decoding Upgrades (`a207f37` vs. `e72df76`)
+
+Measured on Apple M6 24 GB over 160 tokens with `--global-kv q8_0`. Runs enable sampled `PromptLookup`, short-suffix gating, and 2-stage adaptive MTP. Sampling uses `temp=1.0`, `top_p=0.95`, and `top_k=20`.
+
+| Checkpoint and Workload | Mode | Base (`a207f37`) | Upgraded (`e72df76`) | Gain | Peak Metal |
+|---|---|---:|---:|---:|---:|
+| `11.8 GB`, code edit | Sampled | 90.07 tok/s | 166.62 tok/s | +85.0% | 13.55 GB |
+| `11.8 GB`, code edit | Greedy | 114.99 tok/s | 140.89 tok/s | +22.5% | 13.51 GB |
+| `11.8 GB`, math | Sampled | 80.41 tok/s | 89.94 tok/s | +11.9% | 12.90 GB |
+| `11.8 GB`, code generation (3-seed mean) | Sampled | 59.16 tok/s | 61.31 tok/s | +3.6% | 12.90 GB |
+| `3.5+17.1 GB` (`mb=4096`), code edit | Sampled | 72.53 tok/s | 124.71 tok/s | +71.9% | 8.20 GB |
+| `3.5+17.1 GB` (`mb=4096`), code edit | Greedy | 70.65 tok/s | 105.96 tok/s | +50.0% | 8.12 GB |
+| `3.5+17.1 GB` (`mb=4096`), math | Sampled | 56.81 tok/s | 67.41 tok/s | +18.7% | 7.72 GB |
+| `3.5+17.1 GB` (`mb=4096`), code generation (3-seed mean) | Sampled | 32.10 tok/s | 37.04 tok/s | +15.4% | 7.72 GB |
+
 ## Upstream Accuracy and Baseline Speeds (`v0.6.2`, [`c705297`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/c7052976b2e339d11df8c60a36a0f61f44385819))
 
 Suite: 1,419 completions at `xhigh` (`max_tokens=128,000`, `temp=1.0`, `top_p=0.95`, `top_k=20`).
