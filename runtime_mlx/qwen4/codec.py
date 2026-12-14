@@ -14,6 +14,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -1014,6 +1015,7 @@ class ColdExpertBlobStore:
         self._stage_bufs: list[np.ndarray | None] = [None, None]
         self._stage_fences: list[Any] = [None, None]
         self._stage_idx = 0
+        self._stage_max_bytes = 28 << 20
         self._cold_io_hint = False
         self._index: dict[int, dict[int, dict[str, Any]]] = {}
         self._admission: dict[int, _LayerAdmission] = {}
@@ -1117,9 +1119,31 @@ class ColdExpertBlobStore:
                 mm.close()
             except BufferError:
                 gc.collect()
-                mm.close()
+                try:
+                    mm.close()
+                except BufferError:
+                    pass
         for fd in fds:
             os.close(fd)
+
+    @contextmanager
+    def prefill_staging(self, max_bytes: int = 128 << 20, wait_fn: Callable[[Any], None] | None = None):
+        """Temporarily allow 2-slot reusable staging up to `max_bytes` during prefill, then release."""
+        prev = self._stage_max_bytes
+        self._stage_max_bytes = max(prev, int(max_bytes))
+        try:
+            yield
+        finally:
+            for i in range(len(self._stage_bufs)):
+                fence = self._stage_fences[i]
+                if fence is not None:
+                    if wait_fn is not None:
+                        wait_fn(fence)
+                    self._stage_fences[i] = None
+                buf = self._stage_bufs[i]
+                if buf is not None and buf.size > prev:
+                    self._stage_bufs[i] = None
+            self._stage_max_bytes = prev
 
     def set_stage_fence(self, slot: int | None, fence: Any) -> None:
         """Record the MLX output array that must finish before `slot` is overwritten."""
@@ -1153,7 +1177,7 @@ class ColdExpertBlobStore:
             pos += nb
 
         total = pos
-        if total <= (28 << 20):
+        if total <= self._stage_max_bytes:
             slot = self._stage_idx
             self._stage_idx ^= 1
             fence = self._stage_fences[slot]
@@ -1163,8 +1187,9 @@ class ColdExpertBlobStore:
                 self._stage_fences[slot] = None
             buf = self._stage_bufs[slot]
             if buf is None or buf.size < total:
-                alloc = ((total + (4 << 20) - 1) // (4 << 20)) * (4 << 20)
-                buf = np.empty(max(alloc, 4 << 20), dtype=np.uint8)
+                gran = (16 << 20) if total > (28 << 20) else (4 << 20)
+                alloc = min(self._stage_max_bytes, ((total + gran - 1) // gran) * gran)
+                buf = np.empty(max(alloc, total, 4 << 20), dtype=np.uint8)
                 self._stage_bufs[slot] = buf
             dst = buf[:total]
         else:

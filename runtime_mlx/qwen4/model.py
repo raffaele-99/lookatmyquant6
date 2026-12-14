@@ -441,6 +441,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             block = min(step, _projection_rows(apple_silicon_memory_bytes()))
         cache.prefill_chunk = step
         with _prefill_buffers(ids.shape[1]), ExitStack() as stack:
+            if self.cold_store is not None and ids.shape[1] >= 128:
+                stack.enter_context(self.cold_store.prefill_staging(max_bytes=128 << 20, wait_fn=mx.eval))
             # Grow a resumed cache once for the whole suffix, before processing its first chunk.
             end = cache.seen_tokens + ids.shape[1]
             cache.ensure_capacity(end, batch_size=ids.shape[0])
