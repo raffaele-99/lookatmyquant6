@@ -91,6 +91,12 @@ Target verification scores the full 248,320-token vocabulary. Sampling verificat
 
 Whole checkpoints cache draft-vocabulary BF16 embeddings on GPU (`257 MiB` at `N = 10`) to remove per-step host syncs. Streamed BF16 embeddings read via `mmap` with a 4 MiB row cache on 24 GB Macs. Above 32K tokens, MTP materialises drafter KV writes between steps so MLX donates buffers in-place. On 24 GB Macs at 64K or longer context, decode caps the MLX buffer cache at `256 MiB`.
 
+#### Speculative Prompt Lookup and Confidence-Gated MTP
+
+`PromptLookup` indexes exact 12-token suffixes and bounded 8-token and 5-token tables within 3 MiB. Long matches propose directly with zero MTP compute. After two full 7-token matches, copy streaks ramp proposal lengths to 11 and 15 tokens. Shorter 5-to-11-token suffixes run one MTP step and verify 5 to 7 tokens when step zero confirms the proposal. Sampled runs verify deterministic lookup proposals with exact Leviathan rejection sampling on sparse top-K or dense target distributions.
+
+In automatic mode (`--draft-steps` omitted), MTP adapts draft depth between 1 and 6 tokens from drafter confidence. Below 32K tokens on whole checkpoints, Stage 1 chains 3 draft steps with zero per-step host syncs. Stage 2 chains 2 or 3 extra steps only when Stage 1 cumulative confidence exceeds the threshold. At 32K or longer context and on split checkpoints, per-step sync enables early exit at 1 or 2 tokens. Passing `--draft-steps N` locks a fixed draft length.
+
 #### Split-MoE and N-Gram Table Streaming
 
 Cold routed experts stream from read-only `mmap` files into a 2-slot reusable staging ring. The default host LRU cache is `0 MiB`.

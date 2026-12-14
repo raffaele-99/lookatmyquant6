@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from contextlib import nullcontext
+from dataclasses import dataclass
 
 import mlx.core as mx
 import numpy as np
@@ -126,6 +127,101 @@ def verify_sampled_subset(
     mx.eval(matches, final_token, proposals)
     n = int(matches.item())
     return proposals.tolist()[:n] + [int(final_token.item())], n
+
+
+def verify_deterministic(
+    proposals: mx.array,
+    target_probs: mx.array,
+    *,
+    key: mx.array | None = None,
+) -> tuple[list[int], int]:
+    """Exact Leviathan et al. rejection sampling for deterministic proposals (`q(d_j) = 1`)."""
+    k = int(proposals.shape[0])
+    if k == 0:
+        return [int(draw_token(verification_weights(target_probs[0]), key).item())], 0
+    accept_key, final_key = (None, None) if key is None else mx.random.split(key)
+    rows = mx.arange(k)
+    p_w = verification_weights(target_probs[rows, proposals])
+    one_w = mx.array(2.0**32, dtype=mx.float32)
+    uniforms = mx.random.uniform(shape=(k,), key=accept_key)
+    accept = (p_w >= one_w) | (uniforms * one_w < p_w)
+    matches = mx.sum(mx.cumprod(accept.astype(mx.int32), axis=0)).astype(mx.int32)
+
+    p_row = verification_weights(target_probs[matches])
+    rej_tok = proposals[mx.minimum(matches, k - 1)]
+    mask = mx.arange(p_row.shape[-1], dtype=rej_tok.dtype) == rej_tok
+    residual = mx.where(mask, mx.array(0.0, dtype=mx.float32), p_row)
+    weights = mx.where((matches == k) | ~mx.any(residual > 0), p_row, residual)
+    final_token = draw_token(weights, final_key)
+    mx.eval(matches, final_token, proposals)
+    n = int(matches.item())
+    return proposals.tolist()[:n] + [int(final_token.item())], n
+
+
+@dataclass(frozen=True)
+class DraftConfidencePolicy:
+    """Two-stage confidence gating for adaptive linear MTP draft depth (`K=1..6`)."""
+
+    base_steps: int = 3
+    max_steps: int = 6
+    extend_cum_threshold: float = 0.72
+    extend_high_threshold: float = 0.85
+    extend_step_threshold: float = 0.75
+    extend_extra_low: int = 2
+    extend_extra_high: int = 3
+    early_exit_step_threshold: float = 0.25
+    early_exit_cum_threshold: float = 0.20
+
+    def extra_steps_for_chained(self, cum_conf: float, base_done: int, remaining: int) -> int:
+        """Return extra zero-sync Stage-2 steps from Stage-1 cumulative confidence."""
+        if base_done < self.base_steps or remaining <= base_done:
+            return 0
+        cap = min(self.max_steps, remaining) - base_done
+        if cap <= 0 or cum_conf <= self.extend_cum_threshold:
+            return 0
+        extra = self.extend_extra_high if cum_conf >= self.extend_high_threshold else self.extend_extra_low
+        return max(0, min(cap, extra))
+
+    def should_continue_step(self, step_done: int, step_conf: float, cum_conf: float, remaining: int) -> bool:
+        """Decide whether to draft another step when per-step host sync is already active."""
+        if step_done >= min(self.max_steps, remaining):
+            return False
+        if step_done < self.base_steps:
+            return step_conf >= self.early_exit_step_threshold and cum_conf >= self.early_exit_cum_threshold
+        return cum_conf > self.extend_cum_threshold and step_conf >= self.extend_step_threshold
+
+
+@mx.compile
+def greedy_top1_and_prob(logits_1d: mx.array) -> tuple[mx.array, mx.array]:
+    """Return `(argmax_idx, top1_softmax_prob)` for a 1D logit vector without materialising softmax."""
+    lg = logits_1d.astype(mx.float32)
+    idx = mx.argmax(lg)
+    m = lg[idx]
+    lse = mx.logsumexp(lg)
+    return idx, mx.exp(m - lse)
+
+
+def short_match_gate(
+    logits_1d: mx.array,
+    cand_idx: int,
+    *,
+    temp: float = 0.0,
+    top_r: int = 3,
+    prob_threshold: float = 0.25,
+) -> mx.array:
+    """Deterministic MTP-1 gate: accept `cand_idx` if it is top-1 or top-`top_r` with prob >= `prob_threshold`."""
+    lg = logits_1d.astype(mx.float32)
+    top1 = mx.argmax(lg)
+    c_idx = mx.array(cand_idx, dtype=top1.dtype)
+    is_top1 = top1 == c_idx
+    if top_r <= 1:
+        return is_top1
+    inv_t = (1.0 / float(temp)) if (temp > 0.0 and 2.0**-126 <= temp <= 2.0**126) else 1.0
+    scaled = lg * inv_t if inv_t != 1.0 else lg
+    cand_val = scaled[cand_idx]
+    rank_gt = mx.sum((scaled > cand_val).astype(mx.int32))
+    cand_prob = mx.exp(cand_val - mx.logsumexp(scaled))
+    return is_top1 | ((rank_gt < top_r) & (cand_prob >= prob_threshold))
 
 
 class AdaptiveDraftDepth:
@@ -342,6 +438,55 @@ def verify_sampled_sparse(
             if qr_v > 0.0:
                 q_map[int(idx_v)] = q_map.get(int(idx_v), 0.0) + float(qr_v)
         res = {tid: pv - q_map.get(tid, 0.0) for tid, pv in p_map.items() if pv > q_map.get(tid, 0.0)}
+        cand = res if res else p_map
+    else:
+        cand = p_map
+    if not cand:
+        cand = {int(pi_np[n, 0]): 1.0}
+    ids_c = sorted(cand.keys())
+    w_c = np.array([cand[tid] for tid in ids_c], dtype=np.float64)
+    w_c /= w_c.sum()
+    pick = int(np.searchsorted(np.cumsum(w_c), u_final, side="right"))
+    pick = min(pick, len(ids_c) - 1)
+    return props[:n] + [ids_c[pick]], n
+
+
+def verify_deterministic_sparse(
+    proposals: mx.array,
+    p_idxs: mx.array,
+    p_probs: mx.array,
+    *,
+    key: mx.array | None = None,
+) -> tuple[list[int], int]:
+    """Exact rejection-sampling verification for deterministic proposals on sparse top-K distributions."""
+    k = int(proposals.shape[0])
+    accept_key, final_key = (None, None) if key is None else mx.random.split(key)
+    u_arr = mx.random.uniform(shape=(k,), key=accept_key) if k > 0 else mx.zeros((0,), dtype=mx.float32)
+    u_final_mx = mx.random.uniform(shape=(), key=final_key)
+    mx.eval(proposals, p_idxs, p_probs, u_arr, u_final_mx)
+    props = [int(x) for x in proposals.tolist()]
+    pi_np = np.asarray(p_idxs, dtype=np.int64)
+    pp_np = np.asarray(p_probs, dtype=np.float64)
+    us = np.asarray(u_arr, dtype=np.float64)
+    u_final = float(u_final_mx.item())
+
+    n = 0
+    for j in range(k):
+        tok = props[j]
+        row_sum = float(pp_np[j].sum())
+        pm = pp_np[j, pi_np[j] == tok]
+        pv = (float(pm.sum()) / row_sum) if (pm.size and row_sum > 0.0) else 0.0
+        if pv > 0.0 and (pv >= 1.0 or us[j] < pv):
+            n += 1
+        else:
+            break
+
+    p_map: dict[int, float] = {}
+    for idx_v, pr_v in zip(pi_np[n], pp_np[n]):
+        if pr_v > 0.0:
+            p_map[int(idx_v)] = p_map.get(int(idx_v), 0.0) + float(pr_v)
+    if n < k:
+        res = {tid: pv for tid, pv in p_map.items() if tid != props[n]}
         cand = res if res else p_map
     else:
         cand = p_map

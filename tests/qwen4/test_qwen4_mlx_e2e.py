@@ -752,11 +752,28 @@ def test_lookup_verification_replays_the_anchor_after_full_and_partial_matches(
             assert calls == [(1, 3), (5, 3), (9, budget - 9)]
 
         def unexpected(*args):
-            pytest.fail("Sampling and non-default fixed draft lengths must bypass prompt lookup")
+            pytest.fail("Non-default fixed draft lengths must bypass prompt lookup")
 
         monkeypatch.setattr(PromptLookup, "propose", unexpected)
-        for options in ({"temp": 0.8, "top_k": 20, "seed": 33}, {"draft_steps": 2}):
-            list(stream_qwen4(model, prompt, drafter=draft, max_tokens=6, eos_ids={-1}, **options))
+        list(stream_qwen4(model, prompt, drafter=draft, max_tokens=6, eos_ids={-1}, draft_steps=2))
+
+        # Sampled generation uses lossless PromptLookup and remains strictly seeded-reproducible.
+        sampled_calls = []
+
+        def sampled_propose(lookup, limit):
+            pos = len(lookup._ids) - len(prompt)
+            sampled_calls.append((pos, limit))
+            return greedy[pos : pos + limit]
+
+        monkeypatch.setattr(PromptLookup, "propose", sampled_propose)
+        for s_opts in ({"temp": 0.8, "top_k": 20, "seed": 33}, {"temp": 0.8, "top_p": 0.95, "top_k": 0, "seed": 33}):
+            sampled_calls.clear()
+            st_s = {}
+            out_a = [t for b in stream_qwen4(model, prompt, drafter=draft, max_tokens=10, eos_ids={-1}, stats_out=st_s, **s_opts) for t in b]
+            out_b = [t for b in stream_qwen4(model, prompt, drafter=draft, max_tokens=10, eos_ids={-1}, **s_opts) for t in b]
+            assert out_a == out_b
+            assert len(out_a) == 10
+            assert len(sampled_calls) > 0 and st_s["lookup_checks"] > 0
 
         # Explicit default learned depth (draft_steps == default_draft_steps) retains automatic prompt lookup.
         calls.clear()
@@ -1302,5 +1319,163 @@ def test_draft_vocab_gpu_embed_cache_whole_ram_only_and_exact(
         model._draft_embed_cache = None
         model._draft_embed_checked = False
         assert model.get_draft_embed_cache() is None
+    finally:
+        model.close()
+
+
+def test_lookup_streak_ramp_short_gate_and_confidence_mtp_e2e(
+    synthetic_qwen4_dirs: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify K=3->7->11->15 copy-streak ramp, MTP-1-gated short lookup, and 2-stage confidence MTP."""
+    from runtime_mlx.common.prompt_lookup import PromptLookup
+    from runtime_mlx.common.speculative import DraftConfidencePolicy
+    from runtime_mlx.qwen4 import generate as gen_mod
+
+    target_dir, mtp_dir = synthetic_qwen4_dirs
+    monkeypatch.setenv("LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS", "2")
+    monkeypatch.setenv("LAMQ_QWEN4_GPU_EMBED", "1")
+    model = Qwen4MLXModel(target_dir, kv_mode="q8_0")
+    try:
+        drafter = load_qwen4_drafter_mlx(mtp_dir, model)
+        prompt = list(range(3, 27))
+        plain64 = [t for blk in stream_qwen4(model, prompt, max_tokens=64, temp=0.0, eos_ids={-1}) for t in blk]
+        assert len(plain64) == 64
+
+        # 1. Copy-streak ramp: K=3 -> 7 -> 7 -> 11 -> 15 with partial mismatch rollback at K=15.
+        ramp_calls: list[int] = []
+
+        def ramp_propose(self_lk, limit):
+            pos = len(self_lk._ids) - len(prompt)
+            ramp_calls.append(limit)
+            cand = list(plain64[pos : pos + limit])
+            # Inject a mismatch mid-block on the first K=15 call to test T=16 rollback exactness.
+            if limit == 15 and ramp_calls.count(15) == 1 and len(cand) > 5:
+                cand[5] = (cand[5] + 1) % model.config.vocab_size
+            return cand
+
+        with monkeypatch.context() as mp:
+            mp.setattr(PromptLookup, "propose", ramp_propose)
+            st_ramp: dict[str, Any] = {}
+            out_ramp = [
+                t
+                for blk in stream_qwen4(model, prompt, max_tokens=64, temp=0.0, eos_ids={-1}, drafter=drafter, stats_out=st_ramp)
+                for t in blk
+            ]
+        assert out_ramp == plain64
+        assert ramp_calls[:6] == [3, 7, 7, 11, 15, 3]
+        assert st_ramp["lookup_checks"] >= 6
+
+        # 2. MTP-1-gated short lookup (accept path + reject path + multi-turn cache d_kv alignment).
+        pc = Qwen4PromptCache(max_entries=1, min_tokens=8)
+        with monkeypatch.context() as mp:
+            mp.setattr(PromptLookup, "propose", lambda self_lk, limit: [])
+            short_hits = [0]
+
+            def fake_propose_short(self_lk, limit):
+                pos = len(self_lk._ids) - len(prompt)
+                short_hits[0] += 1
+                self_lk._pending_short_end = max(5, pos)
+                self_lk._pending_short_len = 8 if short_hits[0] == 1 else 6
+                return list(plain64[pos : pos + limit])
+
+            mp.setattr(PromptLookup, "propose_short", fake_propose_short)
+            # First call passes MTP-1 gate, second rejects to exercise both paths cleanly.
+            gate_calls = [0]
+
+            def fake_gate(*args, **kwargs):
+                gate_calls[0] += 1
+                return mx.array(gate_calls[0] == 1)
+
+            mp.setattr(gen_mod, "_short_match_gate", fake_gate)
+            st_short: dict[str, Any] = {}
+            out_short = [
+                t
+                for blk in stream_qwen4(
+                    model, prompt, max_tokens=20, temp=0.0, eos_ids={-1}, drafter=drafter, prompt_cache=pc, stats_out=st_short,
+                )
+                for t in blk
+            ]
+        assert out_short == plain64[:20]
+        assert st_short["short_lookup_checks"] >= 1
+        # Verify Turn 2 hot-cache continuation matches normal cached Turn 2 and d_kv stayed 100% aligned.
+        assert pc._hot is not None
+        assert pc._hot["d_kv"].seen == pc._hot["cache"].seen_tokens - 1
+        pc_norm = Qwen4PromptCache(max_entries=1, min_tokens=8)
+        out_norm = [
+            t
+            for blk in stream_qwen4(
+                model, prompt, max_tokens=20, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3, prompt_cache=pc_norm,
+            )
+            for t in blk
+        ]
+        assert out_norm == out_short
+        prompt2 = prompt + out_short + [71, 72]
+        ref2 = [t for blk in stream_qwen4(model, prompt2, max_tokens=8, temp=0.0, eos_ids={-1}, drafter=drafter, draft_steps=3, prompt_cache=pc_norm) for t in blk]
+        st2: dict[str, Any] = {}
+        got2 = [t for blk in stream_qwen4(model, prompt2, max_tokens=8, temp=0.0, eos_ids={-1}, drafter=drafter, prompt_cache=pc, stats_out=st2) for t in blk]
+        assert got2 == ref2
+        assert st2["prompt_cached_tokens"] == len(prompt) + len(out_short) - 1
+
+        # 3. 2-Stage confidence-gated adaptive MTP (chained extension on short ctx AND early exit + extension on per-step sync).
+        with monkeypatch.context() as mp:
+            # Force chained Stage-2 extension on short ctx (gpu_embed=True, zero per-step sync).
+            mp.setattr(
+                gen_mod,
+                "DraftConfidencePolicy",
+                lambda **kw: DraftConfidencePolicy(
+                    base_steps=3, max_steps=6, extend_cum_threshold=0.0, extend_high_threshold=0.0,
+                ),
+            )
+            st_ext: dict[str, Any] = {}
+            out_ext = [
+                t
+                for blk in stream_qwen4(model, prompt, max_tokens=24, temp=0.0, eos_ids={-1}, drafter=drafter, stats_out=st_ext)
+                for t in blk
+            ]
+            assert out_ext == plain64[:24]
+            assert st_ext["mtp_extended_blocks"] > 0
+
+        # Force per-step sync path (host-backed embeddings) with high early-exit threshold -> triggers early exits.
+        with monkeypatch.context() as mp:
+            mp.setenv("LAMQ_QWEN4_GPU_EMBED", "0")
+            mp.setenv("LAMQ_QWEN4_DRAFT_GPU_EMBED", "0")
+            model_host = Qwen4MLXModel(target_dir, kv_mode="q8_0")
+            try:
+                drafter_host = load_qwen4_drafter_mlx(mtp_dir, model_host)
+                mp.setattr(
+                    gen_mod,
+                    "DraftConfidencePolicy",
+                    lambda **kw: DraftConfidencePolicy(
+                        base_steps=3, max_steps=6, early_exit_step_threshold=0.999999, early_exit_cum_threshold=0.999999,
+                    ),
+                )
+                st_early: dict[str, Any] = {}
+                out_early = [
+                    t
+                    for blk in stream_qwen4(model_host, prompt, max_tokens=16, temp=0.0, eos_ids={-1}, drafter=drafter_host, stats_out=st_early)
+                    for t in blk
+                ]
+                assert out_early == plain64[:16]
+                assert st_early["mtp_early_exits"] > 0
+
+                # Sampled per-step sync early-exit remains strictly seeded-reproducible.
+                s1 = [
+                    t
+                    for blk in stream_qwen4(
+                        model_host, prompt, max_tokens=12, temp=0.8, top_p=0.95, top_k=20, seed=77, eos_ids={-1}, drafter=drafter_host,
+                    )
+                    for t in blk
+                ]
+                s2 = [
+                    t
+                    for blk in stream_qwen4(
+                        model_host, prompt, max_tokens=12, temp=0.8, top_p=0.95, top_k=20, seed=77, eos_ids={-1}, drafter=drafter_host,
+                    )
+                    for t in blk
+                ]
+                assert s1 == s2 and len(s1) == 12
+            finally:
+                model_host.close()
     finally:
         model.close()

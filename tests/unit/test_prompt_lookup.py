@@ -72,3 +72,55 @@ def test_incremental_sync_prefix_truncate_and_capacity_growth():
     small.sync_prefix(list(range(20)) + big_suffix, 20, 64)
     assert len(small._positions) > orig_size
     assert small.propose(6) == list(range(32, 38))
+
+
+def test_short_suffix_lookup_confirm_backoff_and_memory_cap():
+    passage = list(range(100, 140))
+    # 6-token suffix match (no 12-token match)
+    lookup = PromptLookup(passage + [999] + passage[:6], 64)
+    assert lookup.propose(5) == []
+    assert lookup.propose_short(5) == passage[6:11]
+    assert lookup.last_short_match_len == 6
+
+    # Rejecting a short probe backs off only short probes (2 steps), leaving long probes active.
+    lookup.reject_short()
+    assert lookup.propose_short(5) == []
+    assert lookup.propose_short(5) == []
+    assert lookup.propose_short(5) == passage[6:11]
+
+    # Confirming promotes `_source`; pushing matching tokens transitions straight into long `propose()`.
+    lookup.confirm_short()
+    lookup.push(passage[6:13])  # total matched suffix now 13 >= 12
+    assert lookup.propose(7) == passage[13:20]
+
+    # Medium (n=8..11) table takes priority over short (n=5..7) when both exist.
+    med = list(range(500, 530))
+    other = list(range(600, 610))
+    # Place 9-token match earlier, then only its 5-token tail later with different continuation.
+    lk2 = PromptLookup(med[:20] + [777] + other[:3] + med[4:9] + [888, 889] + med[:9], 32)
+    assert lk2.propose(5) == []
+    assert lk2.propose_short(6) == med[9:15]
+    assert lk2.last_short_match_len == 9
+
+    # Truncation clears stale short/medium tail slots cleanly without false proposals.
+    cut = 21
+    lk2.sync_prefix(med[:20] + [777, 778] + other[:3] + med[4:9], cut, 32)
+    assert lk2.propose_short(3) == []
+    # Matches strictly inside the retained prefix that were not overwritten remain valid.
+    lk2.push([901] + med[10:15])
+    assert lk2.propose_short(3) == med[15:18]
+
+    # Short hash collision never substitutes an unrelated suffix.
+    lk_col = PromptLookup([], 40)
+    lk_col._sub_mask = 0
+    lk_col.push(list(range(40)))
+    assert lk_col.propose_short(5) == []
+
+    # Full-window memory across all three tables stays <= 3 MiB.
+    big = PromptLookup(list(range(262080)), 64)
+    total_bytes = (
+        len(big._positions) * big._positions.itemsize
+        + len(big._med_positions) * big._med_positions.itemsize
+        + len(big._short_positions) * big._short_positions.itemsize
+    )
+    assert total_bytes <= 3 << 20

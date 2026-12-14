@@ -66,9 +66,14 @@ from runtime_mlx.common.safetensors_stream import (
 )
 from runtime_mlx.common.speculative import (
     AdaptiveDraftDepth,
+    DraftConfidencePolicy,
+    greedy_top1_and_prob,
     sample_next_mx,
     sampling_probs,
+    short_match_gate,
     sparse_topk_probs,
+    verify_deterministic,
+    verify_deterministic_sparse,
     verify_sampled,
     verify_sampled_sparse,
     verify_sampled_subset,
@@ -1062,6 +1067,146 @@ def test_adaptive_draft_depth_hysteresis_and_regime_shift() -> None:
     ctrl_mid = AdaptiveDraftDepth(initial=3, min_depth=1, max_depth=4, hold_steps=4)
     for _ in range(30):
         assert ctrl_mid.record(ctrl_mid.depth, 2, 3, 0.050) == 3
+
+
+def test_verify_deterministic_lossless_distribution_and_edge_cases() -> None:
+    """Prove sampled PromptLookup matches exact target sampling (TV distance & chi-square)."""
+    rng = np.random.default_rng(2026)
+    vocab = 32
+    k = 3
+    logits = mx.array(rng.standard_normal((k + 1, vocab)).astype(np.float32) * 1.4)
+    p_dense = sampling_probs(logits, temp=1.0, top_p=0.95, top_k=12)
+    pi, pp = sparse_topk_probs(logits, temp=1.0, top_p=0.95, top_k=12)
+    mx.eval(p_dense, pi, pp)
+
+    # 1. Bit-exact parity between verify_deterministic and verify_sampled with one-hot q across 40 seeds.
+    props_list = [int(pi[0, 0].item()), int(pi[1, 1].item()), int(pi[2, 2].item())]
+    proposals = mx.array(props_list, dtype=mx.int32)
+    q_onehot = mx.stack(
+        [mx.put_along_axis(mx.zeros((vocab,), dtype=mx.float32), mx.array([tok], dtype=mx.int32), mx.array([1.0]), axis=-1)
+         for tok in props_list],
+        axis=0,
+    )
+    for seed in range(40):
+        k_key = mx.random.key(900 + seed)
+        acc_ref, nm_ref = verify_sampled(proposals, q_onehot, p_dense, key=k_key)
+        acc_det, nm_det = verify_deterministic(proposals, p_dense, key=k_key)
+        assert nm_det == nm_ref and acc_det == acc_ref
+
+    # 2. Statistical distribution proof (TV distance + chi-square) for BOTH dense & sparse deterministic verify.
+    # Use a 10-token support so every cell has large expected count across N=20,000 draws.
+    v_stat = 10
+    p0_logits = mx.array([[2.2, 1.8, 1.3, 0.9, 0.5, 0.2, -0.1, -0.4, -0.8, -1.2],
+                          [1.0, 0.8, 0.6, 0.4, 0.2, 0.0, -0.2, -0.4, -0.6, -0.8]], dtype=mx.float32)
+    p_stat = sampling_probs(p0_logits, temp=1.0, top_p=0.95, top_k=8)
+    pi_stat, pp_stat = sparse_topk_probs(p0_logits, temp=1.0, top_p=0.95, top_k=8)
+    mx.eval(p_stat, pi_stat, pp_stat)
+    p_true = np.asarray(p_stat[0], dtype=np.float64)
+    p_true /= p_true.sum()
+    active = np.flatnonzero(p_true > 0)
+    # Test both an in-support proposal (token 1, ~23% prob) and a high-prob proposal (token 0).
+    n_draws = 16000
+    for prop_tok in (0, 1):
+        prop_mx = mx.array([prop_tok], dtype=mx.int32)
+        cnt_dense = np.zeros(v_stat, dtype=np.int64)
+        cnt_sparse = np.zeros(v_stat, dtype=np.int64)
+        for i in range(n_draws):
+            k_key = mx.random.key(100000 * (prop_tok + 1) + i)
+            ad, _ = verify_deterministic(prop_mx, p_stat, key=k_key)
+            as_, _ = verify_deterministic_sparse(prop_mx, pi_stat, pp_stat, key=k_key)
+            cnt_dense[ad[0]] += 1
+            cnt_sparse[as_[0]] += 1
+        for name, cnt in (("dense", cnt_dense), ("sparse", cnt_sparse)):
+            # Zero-probability tokens must never be sampled.
+            assert cnt[p_true == 0].sum() == 0, f"{name} sampled zero-prob token"
+            emp = cnt / cnt.sum()
+            tv = 0.5 * float(np.abs(emp - p_true).sum())
+            expected = p_true[active] * n_draws
+            chi2 = float(np.sum((cnt[active] - expected) ** 2 / expected))
+            df = len(active) - 1
+            # For df<=7, chi2 < 35 corresponds to p > 1e-5; TV < 0.018 is well inside sampling noise.
+            assert tv < 0.018, f"{name} prop={prop_tok} TV={tv:.4f}"
+            assert chi2 < max(35.0, df * 5.0), f"{name} prop={prop_tok} chi2={chi2:.2f} (df={df})"
+
+    # 3. Edge cases: P(d)==1.0, P(d)==1.0-1e-7 (sole support), P(d)==0.0 (out of support), and k==0.
+    p_one = mx.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=mx.float32)
+    pi_one = mx.array([[0, 1], [1, 0]], dtype=mx.int32)
+    pp_one = mx.array([[1.0, 0.0], [1.0, 0.0]], dtype=mx.float32)
+    for seed in range(20):
+        k_key = mx.random.key(seed)
+        ad, nmd = verify_deterministic(mx.array([0], dtype=mx.int32), p_one, key=k_key)
+        as_, nms = verify_deterministic_sparse(mx.array([0], dtype=mx.int32), pi_one, pp_one, key=k_key)
+        assert nmd == 1 and ad == [0, 1]
+        assert nms == 1 and as_ == [0, 1]
+
+    # Near-1.0 sole-support FP32 rounding case must not crash or emit out-of-support tokens.
+    p_near = mx.array([[1.0 - 1e-7, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=mx.float32)
+    pp_near = mx.array([[1.0 - 1e-7, 0.0], [1.0, 0.0]], dtype=mx.float32)
+    for seed in range(20):
+        k_key = mx.random.key(500 + seed)
+        ad, _ = verify_deterministic(mx.array([0], dtype=mx.int32), p_near, key=k_key)
+        as_, nms = verify_deterministic_sparse(mx.array([0], dtype=mx.int32), pi_one, pp_near, key=k_key)
+        assert ad[0] == 0 and nms == 1 and as_ == [0, 1]
+
+    # Out-of-support proposal (P(d) == 0.0) always rejects at 0 and draws inside support.
+    for seed in range(20):
+        k_key = mx.random.key(800 + seed)
+        ad, nmd = verify_deterministic(mx.array([3], dtype=mx.int32), p_one, key=k_key)
+        as_, nms = verify_deterministic_sparse(mx.array([3], dtype=mx.int32), pi_one, pp_one, key=k_key)
+        assert nmd == 0 and ad == [0]
+        assert nms == 0 and as_ == [0]
+
+    # k == 0 edge case.
+    ad0, nmd0 = verify_deterministic(mx.zeros((0,), dtype=mx.int32), p_one[:1], key=mx.random.key(1))
+    as0, nms0 = verify_deterministic_sparse(mx.zeros((0,), dtype=mx.int32), pi_one[:1], pp_one[:1], key=mx.random.key(1))
+    assert nmd0 == 0 and ad0 == [0] and nms0 == 0 and as0 == [0]
+
+
+def test_draft_confidence_policy_and_short_match_gate() -> None:
+    policy = DraftConfidencePolicy(
+        base_steps=3,
+        max_steps=6,
+        extend_cum_threshold=0.72,
+        extend_high_threshold=0.85,
+        extend_step_threshold=0.75,
+        extend_extra_low=2,
+        extend_extra_high=3,
+        early_exit_step_threshold=0.25,
+        early_exit_cum_threshold=0.20,
+    )
+    # Chained Stage-2 decisions.
+    assert policy.extra_steps_for_chained(0.50, 3, 20) == 0
+    assert policy.extra_steps_for_chained(0.72, 3, 20) == 0
+    assert policy.extra_steps_for_chained(0.78, 3, 20) == 2
+    assert policy.extra_steps_for_chained(0.90, 3, 20) == 3
+    assert policy.extra_steps_for_chained(0.90, 3, 4) == 1  # respects remaining cap
+    assert policy.extra_steps_for_chained(0.90, 2, 20) == 0  # base incomplete
+
+    # Per-step sync decisions: early exit at K=1/2, continue at moderate, extend at high up to K=6.
+    assert policy.should_continue_step(1, 0.20, 0.20, 20) is False
+    assert policy.should_continue_step(1, 0.60, 0.60, 20) is True
+    assert policy.should_continue_step(2, 0.30, 0.18, 20) is False
+    assert policy.should_continue_step(2, 0.50, 0.35, 20) is True
+    assert policy.should_continue_step(3, 0.60, 0.40, 20) is False
+    assert policy.should_continue_step(3, 0.90, 0.80, 20) is True
+    assert policy.should_continue_step(5, 0.92, 0.75, 20) is True
+    assert policy.should_continue_step(6, 0.99, 0.90, 20) is False
+    assert policy.should_continue_step(4, 0.95, 0.85, 4) is False
+
+    # greedy_top1_and_prob exact parity against softmax.
+    lg = mx.array([0.5, 3.0, 2.2, 1.5, -1.0, -2.0], dtype=mx.float32)
+    idx, prob = greedy_top1_and_prob(lg)
+    sm = mx.softmax(lg)
+    mx.eval(idx, prob, sm)
+    assert int(idx.item()) == 1
+    assert abs(float(prob.item()) - float(sm[1].item())) < 1e-6
+
+    # short_match_gate: top-1 always passes; rank 2/3 pass iff prob >= threshold; rank >= 4 fails.
+    assert bool(short_match_gate(lg, 1, prob_threshold=0.99).item()) is True
+    assert bool(short_match_gate(lg, 2, prob_threshold=0.20).item()) is True
+    assert bool(short_match_gate(lg, 2, prob_threshold=0.50).item()) is False
+    assert bool(short_match_gate(lg, 3, prob_threshold=0.10).item()) is True
+    assert bool(short_match_gate(lg, 4, prob_threshold=0.001).item()) is False
 
 
 def test_lm_head_repack_draft_cfg_and_drafter_cache_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
