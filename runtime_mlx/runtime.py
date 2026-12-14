@@ -215,6 +215,7 @@ def load(
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
     ple_table: str | Path | None = None,
+    gpu_expert_cache_mb: int | None = None,
     swift: bool = False,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
@@ -245,12 +246,14 @@ def load(
     if fmt == "qwen4-packed-1":
         from .qwen4 import load_qwen4
 
+        extra = {} if gpu_expert_cache_mb is None else {"gpu_expert_cache_mb": int(gpu_expert_cache_mb)}
         return load_qwen4(
             directory,
             kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "q8_0"),
             router_mode=router_mode,
             ple_ram_mb=float(ple_ram_mb or 0.0),
             ple_table=ple_table,
+            **extra,
         )
 
     from .legacy import model as lamq_model
@@ -537,6 +540,7 @@ class Runtime:
         router_mode: str | None = None,
         ple_ram_mb: float = 0.0,
         ple_table: str | Path | None = None,
+        gpu_expert_cache_mb: int | None = None,
         vision: str | Path | None = None,
         vision_mode: str = "auto",
         swift: bool = False,
@@ -571,12 +575,14 @@ class Runtime:
         if fmt == "qwen4-packed-1":
             from .qwen4 import load_qwen4, load_qwen4_drafter_mlx
 
+            extra = {} if gpu_expert_cache_mb is None else {"gpu_expert_cache_mb": int(gpu_expert_cache_mb)}
             m, tok = load_qwen4(
                 model_path,
                 kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "q8_0"),
                 router_mode=router_mode,
                 ple_ram_mb=float(ple_ram_mb or 0.0),
                 ple_table=ple_table,
+                **extra,
             )
             try:
                 source = qwen4_drafter_source(drafter, m)
@@ -610,6 +616,7 @@ class Runtime:
                 router_mode=router_mode,
                 ple_ram_mb=ple_ram_mb,
                 ple_table=ple_table,
+                gpu_expert_cache_mb=gpu_expert_cache_mb,
             )
             return cls(m, tok, model_path=model_path, format_name=fmt, vision=vision, vision_mode=vision_mode)
 

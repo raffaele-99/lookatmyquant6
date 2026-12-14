@@ -64,6 +64,7 @@ class ServiceConfig:
     global_kv: str = "q8_0"
     reasoning_effort: str = "medium"
     router_mode: str | None = None
+    gpu_expert_cache_mb: int = 0
     full_table: bool = False
     swift_overlay: bool = False
     capacity: int = DEFAULT_CAPACITY
@@ -95,6 +96,8 @@ class ServiceConfig:
             fields["model"] = base.model
         fields["schema_version"] = SCHEMA_VERSION
         fields["port"] = int(fields["port"])
+        raw_expert_cache = fields.get("gpu_expert_cache_mb")
+        fields["gpu_expert_cache_mb"] = max(0, int(raw_expert_cache)) if raw_expert_cache is not None else 0
         fields["full_table"] = bool(fields["full_table"])
         fields["swift_overlay"] = bool(fields["swift_overlay"])
         fields["capacity"] = snap_capacity(fields["capacity"])
@@ -233,6 +236,8 @@ def build_serve_argv(cfg: ServiceConfig) -> list[str]:
         argv.extend(["--context", str(cfg.context)])
     if cfg.router_mode:
         argv.extend(["--router-mode", cfg.router_mode])
+    if cfg.gpu_expert_cache_mb > 0:
+        argv.extend(["--gpu-expert-cache-mb", str(int(cfg.gpu_expert_cache_mb))])
     if cfg.full_table:
         argv.append("--full-table")
     if cfg.swift_overlay:
@@ -437,6 +442,10 @@ def _cmd_service_install(args: argparse.Namespace) -> int:
         cfg.reasoning_effort = args.reasoning_effort
     if args.router_mode is not None:
         cfg.router_mode = args.router_mode
+    if args.gpu_expert_cache_mb is not None:
+        if int(args.gpu_expert_cache_mb) < 0:
+            raise ValueError("--gpu-expert-cache-mb must be nonnegative")
+        cfg.gpu_expert_cache_mb = int(args.gpu_expert_cache_mb)
     if args.full_table is not None:
         cfg.full_table = bool(args.full_table)
     if args.swift is not None:
@@ -480,6 +489,8 @@ def _cmd_service_install(args: argparse.Namespace) -> int:
     print(f"Logs:                  {log_path}")
     print(f"Model:                 {cfg.model}")
     print(f"Variant:               {'Swift (BF16 attention)' if cfg.swift_overlay else 'Stock'}")
+    if cfg.gpu_expert_cache_mb > 0:
+        print(f"GPU expert cache:      {cfg.gpu_expert_cache_mb} MiB")
     print(f"Start on login:        {'yes' if cfg.start_on_login else 'no'}")
     if args.start:
         return _service_start(cfg_path, plist_path, wait_seconds=args.wait)
@@ -637,6 +648,12 @@ def _cmd_service_status(args: argparse.Namespace) -> int:
             print(f"Memory:       {active_gb:.2f} GB active{ws_note}")
         if live.get("last_generation_tps"):
             print(f"Speed:        {live['last_generation_tps']:.1f} tok/s")
+    expert_cache = live.get("gpu_expert_cache") if isinstance(live, dict) else None
+    if isinstance(expert_cache, dict) and int(expert_cache.get("budget_mb") or 0) > 0:
+        hit_pct = float(expert_cache.get("hit_rate") or 0.0) * 100.0
+        print(f"Expert cache: {int(expert_cache['budget_mb'])} MiB ({hit_pct:.1f}% hit)")
+    elif cfg.gpu_expert_cache_mb > 0:
+        print(f"Expert cache: {cfg.gpu_expert_cache_mb} MiB")
     if cache_info and cache_info.get("enabled"):
         used_gb = (cache_info.get("used_bytes") or 0) / 1e9
         cnt = cache_info.get("snapshot_count") or 0
@@ -814,6 +831,13 @@ def add_service_command(sub: argparse._SubParsersAction) -> None:
     p_inst.add_argument("--global-kv", default=None, choices=("q8_0", "q4_0", "bf16"), help="KV cache format")
     p_inst.add_argument("--reasoning-effort", default=None, choices=("off", "low", "medium", "high", "xhigh"))
     p_inst.add_argument("--router-mode", default=None, choices=("stock", "balanced", "fast"))
+    p_inst.add_argument(
+        "--gpu-expert-cache-mb",
+        type=int,
+        default=None,
+        metavar="MB",
+        help="dynamic GPU LRU expert cache budget in MiB for split checkpoints (default 0, disabled)",
+    )
     p_inst.add_argument("--full-table", action=argparse.BooleanOptionalAction, default=None)
     p_inst.add_argument(
         "--swift",

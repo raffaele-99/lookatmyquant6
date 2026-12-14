@@ -95,6 +95,8 @@ Whole checkpoints cache draft-vocabulary BF16 embeddings on GPU (`257 MiB` at `N
 
 Cold routed experts stream from read-only `mmap` files into a 2-slot reusable staging ring. The default host LRU cache is `0 MiB`.
 
+When `--gpu-expert-cache-mb` is positive, `SplitExpertsMLX` allocates a per-layer dynamic GPU LRU expert pool across all 40 layers. The pool divides the MiB budget evenly across layers. Each layer caps its dynamic slot count at its cold expert count. Cache hits run hot and cached experts on GPU with zero disk reads. Cache misses fetch only missing experts from `ColdExpertBlobStore`. In-place MLX buffer donation overwrites evicted slots without copying full layer buffers. Dynamic caching preserves numerical parity with uncached execution under `stock` routing. Setting the budget to `0` allocates zero dynamic GPU cache memory.
+
 The compact n-gram table maps `ple_ngram.bin` into read-only `mmap` for zero-syscall bucket gathers. A background worker prefetches Layer 1 n-gram lookups during decode. Chunked prefill computes the next chunk's n-gram rows one chunk ahead.
 
 ### Prefill and Long-Context Path

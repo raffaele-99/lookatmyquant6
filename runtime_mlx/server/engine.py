@@ -267,6 +267,8 @@ class Engine:
             pass
 
         mode_note = f", router={self.m.active_router_mode}" if getattr(self.m, "is_split", False) else ""
+        cache_mb = int(getattr(self.m, "gpu_expert_cache_mb", 0) or 0)
+        expert_cache_note = f", gpu_expert_cache={cache_mb} MiB" if cache_mb > 0 else ""
         kv_val = getattr(self.m, "kv_mode", None)
         kv_note = f", kv={kv_val}" if kv_val else ""
         embed_obj = getattr(self.m, "embed", None)
@@ -282,7 +284,7 @@ class Engine:
         disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
         server_log(
             f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}"
-            f"{mode_note}{kv_note}{embed_note}, prefill_chunk={chunk_eff}{disk_note}, single-stream) in "
+            f"{mode_note}{expert_cache_note}{kv_note}{embed_note}, prefill_chunk={chunk_eff}{disk_note}, single-stream) in "
             f"{time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB"
         )
 

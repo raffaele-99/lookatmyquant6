@@ -62,7 +62,7 @@ Tool calling supports `"tool_choice": "auto"` and `"none"`. Forced tool selectio
 
 - `GET /v1/models`: Return the active model ID and the `Qwen4` alias with `context_length` and reasoning metadata.
 - `GET /health`: Return HTTP 503 while loading and HTTP 200 with `{"status": "ok"}` when ready.
-- `GET /v1/status`: Return JSON with startup phase, download progress, active MLX memory, speed, capacity, and prompt cache usage.
+- `GET /v1/status`: Return JSON with startup phase, download progress, active MLX memory, speed, capacity, and prompt cache usage. Split checkpoints also report GPU expert cache statistics when enabled.
 - `GET /v1/capacity`: Return the active inference duty-cycle capacity percentage (`20` to `100` in `10%` steps).
 - `POST /v1/capacity`: Update inference capacity live on loopback using `{"capacity": N}`. Lower values pace load without changing output.
 - `POST /v1/cache/clear`: Clear saved disk prompt cache snapshots on loopback. Returns HTTP 409 when busy.
@@ -120,6 +120,7 @@ Prompt caching disables automatically when `LAMQ_API_KEY` is set or when `--host
 - `--ui`: Enable the browser chat page at `/`.
 
 See [CLI Reference](cli.md#common-cli-options) for shared model, KV, speculative decoding, and sampling options.
+Use [`--gpu-expert-cache-mb`](cli.md#model-and-memory) on split checkpoints to cache cold routed experts in unified memory.
 
 ## Resource Limits and Security
 

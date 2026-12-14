@@ -45,6 +45,10 @@ lamq6 generate "$MODEL" --full-table -p "What is 17 times 23? Show the steps." -
 lamq6 generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB \
     --router-mode fast -p "What is 17 times 23? Show the steps." --stats
 
+# Disk-streaming split with a 4096 MiB dynamic GPU LRU expert cache
+lamq6 generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB \
+    --router-mode stock --gpu-expert-cache-mb 4096 -p "What is 17 times 23? Show the steps." --stats
+
 # Interactive chat and checkpoint inspection
 lamq6 chat "$MODEL"
 lamq6 info "$MODEL"
@@ -59,6 +63,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `--global-kv MODE` (default: `q8_0`): Set the KV cache format to `q8_0`, `bf16`, or `q4_0`.
 - `--prefill-chunk N` (default: auto): Set prompt tokens processed per chunk (`256`, `512`, or `1024` automatically).
 - `--router-mode MODE`: Select `stock`, `balanced`, or `fast` routing for disk-streaming splits.
+- `--gpu-expert-cache-mb MB` (default: `0`): Set the dynamic GPU LRU expert cache budget in MiB for split checkpoints.
 - `--full-table`: Use the 40.96 GB BF16 n-gram table instead of the 6.88 GB compact table.
 - `--ple-table PATH_OR_REPO`: Override the n-gram table directory or Hugging Face repository.
 - `--swift`: Apply the [Swift-Qwen4 BF16 attention overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay) to a whole checkpoint.
@@ -86,6 +91,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 ### Memory and KV
 
 - `LAMQ_QWEN4_GPU_EMBED` (default: auto): Set `1` for GPU-resident embeddings (+1.02 GB). Set `0` to stream via `mmap`.
+- `LAMQ_QWEN4_GPU_EXPERT_CACHE_MB` (default: `0`): Set the default dynamic GPU LRU expert cache budget in MiB for split checkpoints. Whole checkpoints ignore this variable.
 - `LAMQ_GLOBAL_KV` (default: `q8_0`): Set the default KV format when `--global-kv` is omitted (`q8_0`, `bf16`, or `q4_0`).
 
 ### Kernels and Repacking
@@ -116,4 +122,5 @@ for chunk in rt.stream("Solve 3x + 4y = 31 and 5x - 2y = 17.", max_tokens=1536):
 ```
 
 Pass `global_kv="bf16"` or `global_kv="q4_0"` to `Runtime.load` to override the `q8_0` default.
+Pass `gpu_expert_cache_mb=4096` to `Runtime.load` to cache cold split experts on GPU.
 Pass `swift=True` to enable the Swift BF16 attention overlay on whole checkpoints.

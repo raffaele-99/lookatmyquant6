@@ -96,6 +96,86 @@ class CLITests(unittest.TestCase):
         self.assertEqual(captured["ple_ram_mb"], 128.0)
         self.assertEqual((captured["global_kv"], captured["prefill_chunk"]), ("q4_0", 13))
 
+    def test_gpu_expert_cache_mb_cli_forwarding_and_validation(self):
+        captured: dict = {}
+
+        class FakeRuntime:
+            model = None
+
+            def stream(self, prompt, **kwargs):
+                yield Chunk(text="ok", prompt_tokens=1, generation_tokens=1, finish_reason="stop")
+
+        def fake_load(model, **kwargs):
+            captured.clear()
+            captured.update(kwargs)
+            return FakeRuntime()
+
+        with patch("runtime_mlx.cli.Runtime.load", side_effect=fake_load):
+            # Omitted flag does not pass gpu_expert_cache_mb (falls back to env/default).
+            code, _, err = self.invoke("generate", "qwen4-split", "-p", "hi", "--json")
+            self.assertEqual((code, err), (0, ""))
+            self.assertNotIn("gpu_expert_cache_mb", captured)
+
+            # Positive value forwards integer MiB budget.
+            code, _, err = self.invoke(
+                "generate", "qwen4-split", "--gpu-expert-cache-mb", "4096", "-p", "hi", "--json"
+            )
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(captured["gpu_expert_cache_mb"], 4096)
+
+            # Explicit 0 forwards 0 so CLI can override LAMQ_QWEN4_GPU_EXPERT_CACHE_MB.
+            code, _, err = self.invoke(
+                "generate", "qwen4-split", "--gpu-expert-cache-mb", "0", "-p", "hi", "--json"
+            )
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(captured["gpu_expert_cache_mb"], 0)
+
+        for bad_cmd in (
+            ("generate", "qwen4-split", "--gpu-expert-cache-mb", "-1", "-p", "hi"),
+            ("chat", "qwen4-split", "--gpu-expert-cache-mb", "-1"),
+            ("benchmark", "qwen4-split", "--tokens", "1", "--gpu-expert-cache-mb", "-1"),
+            ("serve", "qwen4-split", "--gpu-expert-cache-mb", "-1"),
+        ):
+            with self.subTest(cmd=bad_cmd):
+                code, _, err = self.invoke(*bad_cmd)
+                self.assertEqual(code, 2)
+                self.assertIn("--gpu-expert-cache-mb", err)
+
+    def test_runtime_load_forwards_gpu_expert_cache_mb_only_when_set(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from runtime_mlx.runtime import Runtime, load
+
+        calls: list[dict] = []
+
+        def fake_load_qwen4(directory, **kwargs):
+            calls.append(dict(kwargs))
+            return SimpleNamespace(close=lambda: None, is_split=True), SimpleNamespace()
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1-split"}))
+            with (
+                patch("runtime_mlx.qwen4.load_qwen4", side_effect=fake_load_qwen4),
+                patch("runtime_mlx.qwen4.codec.qwen4_drafter_source", return_value=None),
+                patch("runtime_mlx.qwen4.codec.load_qwen4_companion", return_value=(None, None)),
+            ):
+                load(d)
+                self.assertNotIn("gpu_expert_cache_mb", calls[-1])
+
+                load(d, gpu_expert_cache_mb=4096)
+                self.assertEqual(calls[-1]["gpu_expert_cache_mb"], 4096)
+
+                Runtime.load(d, drafter=False)
+                self.assertNotIn("gpu_expert_cache_mb", calls[-1])
+
+                Runtime.load(d, drafter=False, gpu_expert_cache_mb=3072)
+                self.assertEqual(calls[-1]["gpu_expert_cache_mb"], 3072)
+
+                Runtime.load(d, drafter=False, gpu_expert_cache_mb=0)
+                self.assertEqual(calls[-1]["gpu_expert_cache_mb"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
