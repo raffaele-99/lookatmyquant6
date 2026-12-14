@@ -931,12 +931,13 @@ def test_cold_store_adaptive_io_pressure_guard_tiers_nocache_and_prefill_madvise
         # Enable dynamic GPU expert cache.
         store.gpu_expert_cache_per_layer_bytes = 100 << 20
 
-        # Tier 0 (3.5-17.1GB short: 7.5 + 9.0 = 16.5 GB <= 18.1 GB): warm mmap path, nocache OFF.
-        mem_state["active"] = 7_500_000_000
+        # Tier 0 (3.5-17.1GB short: 7.5 + 9.0 = 16.5 GB; 5.3 short: 9.5 + 9.5 = 19.0 GB <= 1.02*ws): warm mmap, nocache OFF.
+        mem_state["active"] = 9_500_000_000
         store._cold_io_hint = False
         dst0 = np.empty(64, dtype=np.uint8)
         store.read_experts_into(0, [(2, dst0)])
         assert store._io_pressure_tier == 0 and not store._nocache_active
+        assert not store.is_cold_io_likely()
         assert preadv_calls["n"] == 0
         np.testing.assert_array_equal(dst0.view(np.int32), expected[2])
 
@@ -949,12 +950,15 @@ def test_cold_store_adaptive_io_pressure_guard_tiers_nocache_and_prefill_madvise
         np.testing.assert_array_equal(b0.view(np.int32), expected[1])
         np.testing.assert_array_equal(b1.view(np.int32), expected[4])
 
-        # Tier 1 (5.3 short: 9.5 + 9.0 = 18.5 GB > 0.95 * ws; or 3.5 256K: 11.5 + 8.6): preadv ON, nocache OFF.
-        mem_state["active"] = 9_500_000_000
+        # Tier 1 (3.5 256K: 11.54 GB active + 9.19 GB cold = 20.73 GB, active <= 0.65 * ws):
+        # MUST NOT trigger F_NOCACHE; keeps warm OS page cache with parallel preadv!
+        mem_state["active"] = 11_540_000_000
+        store._total_cold_bytes = 9_190_000_000
         preadv_calls["n"] = 0
         dst1 = np.empty(64, dtype=np.uint8)
         store.read_experts_into(0, [(5, dst1)])
         assert store._io_pressure_tier == 1 and not store._nocache_active
+        assert not store.is_cold_io_likely()
         assert preadv_calls["n"] == 1
         np.testing.assert_array_equal(dst1.view(np.int32), expected[5])
 
@@ -964,17 +968,22 @@ def test_cold_store_adaptive_io_pressure_guard_tiers_nocache_and_prefill_madvise
             pass
         assert madvise_count["n"] == madvise_before + 1
 
-        # Tier 2 (5.3 256K: 13.5 + 9.0 = 22.5 GB > 1.08 * ws and active > 0.65 * ws): F_NOCACHE + MADV_DONTNEED + preadv!
-        mem_state["active"] = 13_500_000_000
+        # Tier 2 (5.3 256K: active 12.52 GB > 0.65 * ws = 12.40 GB): F_NOCACHE + MADV_DONTNEED + preadv!
+        mem_state["active"] = 12_520_000_000
         preadv_calls["n"] = 0
         madvise_before = madvise_count["n"]
         d2a, d2b = np.empty(64, dtype=np.uint8), np.empty(64, dtype=np.uint8)
         store.read_experts_into(0, [(6, d2a), (7, d2b)])
         assert store._io_pressure_tier == 2 and store._nocache_active
+        assert not store.is_cold_io_likely()  # Warm RAM read (<0.5 ms EMA) skips overlap split.
+        store._io_ema_ms = 1.2
+        assert store.is_cold_io_likely()  # Slow storage EMA (>0.5 ms) activates GPU/NVMe overlap.
+        store._io_ema_ms = 0.0
         assert preadv_calls["n"] == 2
         assert madvise_count["n"] == madvise_before + 1
         if codec.fcntl is not None:
-            assert any(arg == 1 for _, _, arg in nocache_calls)
+            assert any(cmd == 48 and arg == 1 for _, cmd, arg in nocache_calls)
+            assert any(cmd == 45 and arg == 0 for _, cmd, arg in nocache_calls)
         np.testing.assert_array_equal(d2a.view(np.int32), expected[6])
         np.testing.assert_array_equal(d2b.view(np.int32), expected[7])
 
@@ -985,7 +994,10 @@ def test_cold_store_adaptive_io_pressure_guard_tiers_nocache_and_prefill_madvise
         np.testing.assert_array_equal(raw_st[offs_st[0] : offs_st[0] + 64].view(np.int32), expected[0])
         np.testing.assert_array_equal(raw_st[offs_st[1] : offs_st[1] + 64].view(np.int32), expected[3])
 
-        # Hysteresis release: dropping active back to 7.5 GB cleanly disables F_NOCACHE back to Tier 0.
+        # Hysteresis holds Tier 2 above 0.60 * ws (11.44 GB), then releases cleanly at 11.4 GB.
+        mem_state["active"] = 11_600_000_000
+        assert store._update_io_pressure() == 2 and store._nocache_active
+
         mem_state["active"] = 7_500_000_000
         store._cold_io_hint = False
         dst_back = np.empty(64, dtype=np.uint8)
@@ -996,3 +1008,49 @@ def test_cold_store_adaptive_io_pressure_guard_tiers_nocache_and_prefill_madvise
         np.testing.assert_array_equal(dst_back.view(np.int32), expected[0])
     finally:
         store.close()
+
+
+def test_dynamic_gpu_cache_same_layer_overlap_bit_exact_and_race_free(tmp_path, monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    from runtime_mlx.qwen4.split_moe import SplitExpertsMLX
+
+    layer, meta, cold_eids, rng = _make_mixed_split_layer(tmp_path, seed=8888, n_hot=8, n_distinct_cold=24)
+    hot_eids = np.flatnonzero(layer.gu_slot >= 0).astype(np.uint32)
+    active_cold = np.array(cold_eids[:24], dtype=np.uint32)
+    try:
+        uncached = SplitExpertsMLX(layer, meta, gpu_cache_bytes=0)
+        cached = SplitExpertsMLX(layer, meta, gpu_cache_bytes=16 << 20)
+        assert cached.has_gpu_cache
+
+        # Force Tier 2 cold-I/O overlap mode on the cold store and verify stage_slots is used on T=4.
+        monkeypatch.setattr(layer.cold_store, "is_cold_io_likely", lambda: True)
+        stage_calls = {"n": 0}
+        orig_stage = cached._dyn_pool.stage_slots
+
+        def spy_stage(li, store, to_load):
+            stage_calls["n"] += 1
+            return orig_stage(li, store, to_load)
+
+        monkeypatch.setattr(cached._dyn_pool, "stage_slots", spy_stage)
+
+        # Exercise T=1 (lightweight shared+xr overlap) and T=4/T=5 (full hit-pass + disjoint staging overlap)
+        # across hits, misses, and evictions — including back-to-back lazy calls!
+        lazy_pairs = []
+        for step, (t, n_cold) in enumerate([(1, 4), (4, 3), (4, 5), (5, 4), (4, 6), (1, 6)]):
+            ids = np.tile(hot_eids[:8], (t, 1))
+            pool_slice = active_cold[:12] if step % 2 == 0 else active_cold[10:24]
+            ids[:, :n_cold] = rng.choice(pool_slice, size=(t, n_cold))
+            rng.permuted(ids, axis=1, out=ids)
+            args = (
+                mx.array(rng.normal(size=(t, 2048)), mx.bfloat16),
+                mx.array(ids),
+                mx.array(rng.uniform(size=(t, 8)), mx.float32),
+                mx.array(rng.normal(size=(t, 2048)), mx.bfloat16),
+            )
+            lazy_pairs.append((uncached(*args), cached(*args), step, t))
+        mx.eval(*[arr for r, g, _, _ in lazy_pairs for arr in (r, g)])
+        for ref, got, step, t in lazy_pairs:
+            assert mx.array_equal(got, ref).item(), f"Overlap bit-exact mismatch at step={step} T={t}"
+        assert stage_calls["n"] >= 3, "Expected T>=4 cold misses to exercise disjoint hit-pass staging overlap"
+    finally:
+        layer.cold_store.close()

@@ -1073,6 +1073,8 @@ class ColdExpertBlobStore:
         self._stage_idx = 0
         self._stage_max_bytes = 28 << 20
         self._cold_io_hint = False
+        self._io_ema_ms = 0.0
+        self._rdahead_disabled = False
         self._index: dict[int, dict[int, dict[str, Any]]] = {}
         self._admission: dict[int, _LayerAdmission] = {}
         self._total_cold_bytes = 0
@@ -1080,6 +1082,7 @@ class ColdExpertBlobStore:
         self._working_set_bytes: int | None = None
         self._io_pressure_tier = 0
         self._nocache_active = False
+        self._miss_stage_buf: np.ndarray | None = None
         self.hits = 0
         self.misses = 0
         self.bytes_read = 0
@@ -1169,12 +1172,15 @@ class ColdExpertBlobStore:
             self._mm_offsets.clear()
             self._stage_fences = [None, None]
             self._stage_bufs = [None, None]
+            self._miss_stage_buf = None
             self._fds.clear()
             self._cache.clear()
             self._admission.clear()
             self.cur_bytes = 0
             self._io_pressure_tier = 0
             self._nocache_active = False
+            self._rdahead_disabled = False
+            self._io_ema_ms = 0.0
         readers.shutdown(wait=True)
         for mm in mmaps:
             try:
@@ -1232,6 +1238,19 @@ class ColdExpertBlobStore:
         if enable:
             self._release_mmap_pages()
 
+    def _disable_fd_rdahead(self) -> None:
+        """Disable Darwin speculative kernel read-ahead on random-access cold expert files once."""
+        if self._rdahead_disabled:
+            return
+        self._rdahead_disabled = True
+        f_rdahead = getattr(fcntl, "F_RDAHEAD", 45 if sys.platform == "darwin" else None) if fcntl is not None else None
+        if f_rdahead is not None:
+            for fd in self._fds.values():
+                try:
+                    fcntl.fcntl(fd, f_rdahead, 0)
+                except OSError:
+                    pass
+
     def _update_io_pressure(self) -> int:
         """Classify unified-memory pressure for dynamic GPU caches (0=low, 1=moderate, 2=high/nocache)."""
         if self.gpu_expert_cache_per_layer_bytes <= 0 or self._total_cold_bytes <= 0:
@@ -1239,26 +1258,44 @@ class ColdExpertBlobStore:
                 self._set_fd_nocache(False)
             self._io_pressure_tier = 0
             return 0
+        self._disable_fd_rdahead()
         active, ws = self._memory_pressure_bytes()
         if ws <= 0:
             if self._nocache_active:
                 self._set_fd_nocache(False)
             self._io_pressure_tier = 0
             return 0
-        combined = active + self._total_cold_bytes
+        # Gate Tier 2 (F_NOCACHE + MADV_DONTNEED) strictly on real Metal pressure so
+        # mid-pressure workloads (e.g. 3.5-17.1GB @ 256K at ~11.5 GB) keep warm OS cache.
         if self._nocache_active:
-            high = active > int(ws * 0.60) or combined > int(ws * 1.03)
+            high = active > int(ws * 0.60)
         else:
-            high = active > int(ws * 0.65) or combined > int(ws * 1.08)
+            high = active > int(ws * 0.65)
         if high:
             tier = 2
-        elif combined > int(ws * 0.95):
+        elif active > int(ws * 0.55) or (active + self._total_cold_bytes) > int(ws * 1.02):
             tier = 1
         else:
             tier = 0
         self._set_fd_nocache(tier == 2)
         self._io_pressure_tier = tier
         return tier
+
+    def is_cold_io_likely(self) -> bool:
+        """Return True when recent cold expert reads are hitting slow storage rather than warm RAM."""
+        if self.gpu_expert_cache_per_layer_bytes <= 0:
+            return False
+        self._update_io_pressure()
+        return self._io_ema_ms > 0.5
+
+    def get_miss_stage_buffer(self, nbytes: int) -> np.ndarray:
+        """Return a reusable CPU-only scratch buffer for overlapping NVMe reads with Metal GPU work."""
+        buf = self._miss_stage_buf
+        if buf is None or buf.size < nbytes:
+            alloc = max(int(nbytes), 4 << 20)
+            buf = np.empty(alloc, dtype=np.uint8)
+            self._miss_stage_buf = buf
+        return buf[:nbytes]
 
     @contextmanager
     def prefill_staging(self, max_bytes: int = 128 << 20, wait_fn: Callable[[Any], None] | None = None):
@@ -1371,7 +1408,9 @@ class ColdExpertBlobStore:
             else:
                 for p, o, n in jobs:
                     dst[p : p + n] = src[o : o + n]
-        self._cold_io_hint = (time.perf_counter() - t_cp) > 0.0005
+        dt_ms = (time.perf_counter() - t_cp) * 1000.0
+        self._cold_io_hint = dt_ms > 0.5
+        self._io_ema_ms = 0.5 * self._io_ema_ms + 0.5 * dt_ms
 
         self.misses += n_exp
         self.bytes_read += total
@@ -1444,7 +1483,9 @@ class ColdExpertBlobStore:
             else:
                 for dst, o, n in jobs:
                     dst[:n] = src[o : o + n]
-        self._cold_io_hint = (time.perf_counter() - t_cp) > 0.0005
+        dt_ms = (time.perf_counter() - t_cp) * 1000.0
+        self._cold_io_hint = dt_ms > 0.5
+        self._io_ema_ms = 0.5 * self._io_ema_ms + 0.5 * dt_ms
 
         self.misses += n_exp
         self.bytes_read += total

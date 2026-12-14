@@ -578,6 +578,23 @@ class _DynamicExpertPool:
 
         return to_load, overflow
 
+    def _patch_slot_offsets(self, to_load: list[tuple[int, int]]) -> None:
+        layout = self._layout
+        gu_c = self._gu_coff_np
+        gu_s = self._gu_soff_np
+        dn_c = self._dn_coff_np
+        dn_s = self._dn_soff_np
+        sg_o = self._sign_off_np
+        slot_offs = self._slot_byte_off
+        for e, s in to_load:
+            base = slot_offs[s]
+            lay = layout[e]
+            gu_c[e] = (base + int(lay[0])) >> 2
+            gu_s[e] = (base + int(lay[1])) >> 1
+            dn_c[e] = (base + int(lay[2])) >> 2
+            dn_s[e] = (base + int(lay[3])) >> 1
+            sg_o[e] = (base + int(lay[4])) >> 2
+
     def load_slots(self, layer_idx: int, store, to_load: list[tuple[int, int]]) -> None:
         """Copy missing cold experts directly into assigned unified-memory slots and patch offsets."""
         if not to_load:
@@ -593,21 +610,48 @@ class _DynamicExpertPool:
             for i, (e, dst) in enumerate(requests):
                 o = int(offsets[i])
                 dst[:] = raw[o : o + nbytes[e]]
+        self._patch_slot_offsets(to_load)
 
-        layout = self._layout
-        gu_c = self._gu_coff_np
-        gu_s = self._gu_soff_np
-        dn_c = self._dn_coff_np
-        dn_s = self._dn_soff_np
-        sg_o = self._sign_off_np
+    def stage_slots(self, layer_idx: int, store, to_load: list[tuple[int, int]]) -> list[tuple[int, int, np.ndarray]]:
+        """Read missing cold experts into a disjoint CPU scratch buffer without touching the GPU pool."""
+        if not to_load:
+            return []
+        nbytes = self._expert_nbytes
+        total = sum(nbytes[e] for e, _ in to_load)
+        if hasattr(store, "get_miss_stage_buffer"):
+            buf = store.get_miss_stage_buffer(total)
+        else:
+            buf = np.empty(total, dtype=np.uint8)
+        requests: list[tuple[int, np.ndarray]] = []
+        staged: list[tuple[int, int, np.ndarray]] = []
+        pos = 0
         for e, s in to_load:
+            nb = nbytes[e]
+            sl = buf[pos : pos + nb]
+            requests.append((e, sl))
+            staged.append((e, s, sl))
+            pos += nb
+        if hasattr(store, "read_experts_into"):
+            store.read_experts_into(layer_idx, requests)
+        else:
+            raw, offsets = store.get_experts_packed(layer_idx, [e for e, _ in to_load], update_admission=False)
+            for i, (e, dst) in enumerate(requests):
+                o = int(offsets[i])
+                dst[:] = raw[o : o + nbytes[e]]
+        return staged
+
+    def commit_staged_slots(self, staged: list[tuple[int, int, np.ndarray]]) -> None:
+        """Copy disjoint staged experts into the GPU pool and patch offsets after GPU hits finish."""
+        if not staged:
+            return
+        u8 = self._pool_u8
+        slot_offs = self._slot_byte_off
+        to_load: list[tuple[int, int]] = []
+        for e, s, sl in staged:
             base = slot_offs[s]
-            lay = layout[e]
-            gu_c[e] = (base + int(lay[0])) >> 2
-            gu_s[e] = (base + int(lay[1])) >> 1
-            dn_c[e] = (base + int(lay[2])) >> 2
-            dn_s[e] = (base + int(lay[3])) >> 1
-            sg_o[e] = (base + int(lay[4])) >> 2
+            u8[base : base + sl.size] = sl
+            to_load.append((e, s))
+        self._patch_slot_offsets(to_load)
 
     def seed_from_counts(self, layer_idx: int, store, counts: np.ndarray) -> int:
         """Seed or refresh dynamic slots with the top-K highest-count cold experts from prefill."""
@@ -1001,11 +1045,73 @@ class SplitExpertsMLX:
         pool = self._dyn_pool
         assert pool is not None
         to_load, overflow = pool.resolve_decode(ids.tolist())
-        if to_load:
+        count = ids.size
+
+        def _exec_subset(pos, eids_mx, gu, dn, signs, slot):
+            sub_count = len(pos)
+            plan = None
+            if count > 8:
+                plan = _make_moe_plan_only_kernel(self.gu.fids, plan_cap=_MAX_SLOTS, n_experts=256)(
+                    inputs=[eids_mx, gu.formats, _u32(sub_count)], grid=(256, 1, 1), threadgroup=(256, 1, 1),
+                    output_shapes=[(1 + 2 * _MAX_SLOTS,)], output_dtypes=[mx.uint32],
+                )[0]
+            rows = xr[mx.array(pos // k, mx.uint32)]
+            y = _project(self.gu, gu, rows, eids_mx, 1, plan)
+            mid = _pc_swiglu_c(y.astype(x.dtype), self.dn.n)
+            rotated = self._rotate_down(mid, signs, eids_mx, sub_count, x.dtype)
+            out = _project(self.dn, dn, rotated, eids_mx, 1, plan)
+            if slot is not None and hasattr(self.store, "set_stage_fence"):
+                self.store.set_stage_fence(slot, out)
+            return out
+
+        # When recent cold expert reads hit slow storage (EMA > 0.5 ms):
+        # - On T>=2 verification batches (count > 8) with >=8 hit slots, run shared + xr + hit routed
+        #   slots on Metal concurrently while CPU reads misses into a disjoint host scratch buffer.
+        # - On T=1 decode (count <= 8) or few hits, overlap independent GPU work (xr, shared, top_w)
+        #   behind the storage read while keeping a single unified MoE pass.
+        cold_io = bool(to_load) and hasattr(self.store, "is_cold_io_likely") and self.store.is_cold_io_likely()
+        if cold_io and not overflow:
+            if count > 8:
+                miss_lut = np.zeros(len(self.cold), dtype=bool)
+                miss_lut[[e for e, _ in to_load]] = True
+                miss_mask = miss_lut[ids]
+                hit_pos = np.flatnonzero(~miss_mask)
+                miss_pos = np.flatnonzero(miss_mask)
+            else:
+                hit_pos = np.empty(0, dtype=np.intp)
+                miss_pos = hit_pos
+            if len(hit_pos) >= 8:
+                # 1) Launch Metal asynchronously on shared + xr + top_w + all hit routed slots (pool untouched).
+                hit_out = _exec_subset(hit_pos, mx.array(ids[hit_pos], mx.uint32), pool.gu, pool.dn, pool.signs, None)
+                mx.async_eval(hit_out, shared, top_w, xr)
+                # 2) Read missing experts from storage into disjoint CPU scratch while Metal runs hits.
+                staged = pool.stage_slots(self.index, self.store, to_load)
+                # 3) Wait for Metal hit pass (plus any prior pool fences) before mutating pool in-place.
+                if self._pool_fences:
+                    mx.eval(hit_out, *self._pool_fences)
+                    self._pool_fences.clear()
+                else:
+                    mx.eval(hit_out)
+                pool.commit_staged_slots(staged)
+                # 4) Run only the small miss subset and reduce in exact original router slot order.
+                miss_out = _exec_subset(miss_pos, mx.array(ids[miss_pos], mx.uint32), pool.gu, pool.dn, pool.signs, None)
+                pos_all = np.concatenate([hit_pos, miss_pos])
+                out_all = mx.concatenate([hit_out, miss_out])
+                inv = np.empty(count, dtype=np.uint32)
+                inv[pos_all] = np.arange(count, dtype=np.uint32)
+                res = _moe_gather_reduce_c(out_all, mx.array(inv), top_w, shared, n, k, self.dn.m)
+                self._record_pool_fence(res)
+                return res
+            # T=1 or few hits: overlap shared + xr + top_w while loading missing slots directly.
             self._sync_pool_fences()
+            mx.async_eval(xr, shared, top_w)
+            pool.load_slots(self.index, self.store, to_load)
+        elif to_load:
+            self._sync_pool_fences()
+            if cold_io:
+                mx.async_eval(xr, shared, top_w)
             pool.load_slots(self.index, self.store, to_load)
 
-        count = ids.size
         if not overflow:
             # All routed slots (hot + cached + newly promoted misses) live in one unified GPU buffer.
             eids = part.reshape(-1).astype(mx.uint32)
@@ -1033,29 +1139,13 @@ class SplitExpertsMLX:
         bit_signs = x.dtype == mx.bfloat16
         positions, outputs = [], []
 
-        def _exec_subset(pos, eids_mx, gu, dn, signs, slot):
-            sub_count = len(pos)
-            plan = None
-            if count > 8:
-                plan = _make_moe_plan_only_kernel(self.gu.fids, plan_cap=_MAX_SLOTS, n_experts=256)(
-                    inputs=[eids_mx, gu.formats, _u32(sub_count)], grid=(256, 1, 1), threadgroup=(256, 1, 1),
-                    output_shapes=[(1 + 2 * _MAX_SLOTS,)], output_dtypes=[mx.uint32],
-                )[0]
-            rows = xr[mx.array(pos // k, mx.uint32)]
-            y = _project(self.gu, gu, rows, eids_mx, 1, plan)
-            mid = _pc_swiglu_c(y.astype(x.dtype), self.dn.n)
-            rotated = self._rotate_down(mid, signs, eids_mx, sub_count, x.dtype)
-            out = _project(self.dn, dn, rotated, eids_mx, 1, plan)
-            if slot is not None and hasattr(self.store, "set_stage_fence"):
-                self.store.set_stage_fence(slot, out)
-            positions.append(pos)
-            outputs.append(out)
-
         if len(res_pos):
-            _exec_subset(res_pos, mx.array(ids[res_pos], mx.uint32), pool.gu, pool.dn, pool.signs, None)
+            positions.append(res_pos)
+            outputs.append(_exec_subset(res_pos, mx.array(ids[res_pos], mx.uint32), pool.gu, pool.dn, pool.signs, None))
         for pos, unique, inverse in _cold_batches(ids, ov_pos):
             gu, dn, signs, slot = self._cold_weights(unique, update_admission=False, bit_signs=bit_signs)
-            _exec_subset(pos, mx.array(inverse, mx.uint32), gu, dn, signs, slot)
+            positions.append(pos)
+            outputs.append(_exec_subset(pos, mx.array(inverse, mx.uint32), gu, dn, signs, slot))
 
         pos_all = positions[0] if len(positions) == 1 else np.concatenate(positions)
         out_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs)
