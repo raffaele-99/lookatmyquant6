@@ -881,3 +881,118 @@ def test_dynamic_gpu_cache_periodic_formats_and_fallback_read_into(tmp_path):
         assert mx.array_equal(fresh_cached(*args), uncached(*args)).item()
     finally:
         layer.cold_store.close()
+
+
+def test_cold_store_adaptive_io_pressure_guard_tiers_nocache_and_prefill_madvise(tmp_path, monkeypatch):
+    store = _store(tmp_path, 0)
+    ws = 19_070_000_000  # 24 GB Mac working set (~19.07 GB)
+    store._total_cold_bytes = 9_000_000_000  # ~9.0 GB cold files
+    mem_state = {"active": 7_500_000_000}
+    monkeypatch.setattr(store, "_memory_pressure_bytes", lambda: (mem_state["active"], ws))
+
+    nocache_calls: list[tuple[int, int, int]] = []
+    if codec.fcntl is not None:
+        orig_fcntl = codec.fcntl.fcntl
+
+        def spy_fcntl(fd, cmd, arg=0):
+            nocache_calls.append((fd, cmd, arg))
+            return orig_fcntl(fd, cmd, arg)
+
+        monkeypatch.setattr(codec.fcntl, "fcntl", spy_fcntl)
+
+    madvise_count = {"n": 0}
+    orig_release = store._release_mmap_pages
+
+    def spy_release():
+        madvise_count["n"] += 1
+        orig_release()
+
+    monkeypatch.setattr(store, "_release_mmap_pages", spy_release)
+
+    preadv_calls = {"n": 0}
+    orig_read_cold_into = codec._read_cold_into
+
+    def spy_read_cold_into(fd, target, offset):
+        preadv_calls["n"] += 1
+        return orig_read_cold_into(fd, target, offset)
+
+    monkeypatch.setattr(codec, "_read_cold_into", spy_read_cold_into)
+
+    expected = np.arange(128, dtype=np.int32).reshape(8, 16)
+    try:
+        # With gpu_expert_cache disabled (0), pressure guard stays off even at high active memory.
+        mem_state["active"] = 14_000_000_000
+        dst = np.empty(64, dtype=np.uint8)
+        store.read_experts_into(0, [(3, dst)])
+        assert store._io_pressure_tier == 0 and not store._nocache_active
+        assert preadv_calls["n"] == 0 and madvise_count["n"] == 0
+        np.testing.assert_array_equal(dst.view(np.int32), expected[3])
+
+        # Enable dynamic GPU expert cache.
+        store.gpu_expert_cache_per_layer_bytes = 100 << 20
+
+        # Tier 0 (3.5-17.1GB short: 7.5 + 9.0 = 16.5 GB <= 18.1 GB): warm mmap path, nocache OFF.
+        mem_state["active"] = 7_500_000_000
+        store._cold_io_hint = False
+        dst0 = np.empty(64, dtype=np.uint8)
+        store.read_experts_into(0, [(2, dst0)])
+        assert store._io_pressure_tier == 0 and not store._nocache_active
+        assert preadv_calls["n"] == 0
+        np.testing.assert_array_equal(dst0.view(np.int32), expected[2])
+
+        # Tier 0 cold burst (n_exp >= 2 with _cold_io_hint=True): uses parallel preadv without F_NOCACHE.
+        store._cold_io_hint = True
+        b0, b1 = np.empty(64, dtype=np.uint8), np.empty(64, dtype=np.uint8)
+        store.read_experts_into(0, [(1, b0), (4, b1)])
+        assert store._io_pressure_tier == 0 and not store._nocache_active
+        assert preadv_calls["n"] == 2
+        np.testing.assert_array_equal(b0.view(np.int32), expected[1])
+        np.testing.assert_array_equal(b1.view(np.int32), expected[4])
+
+        # Tier 1 (5.3 short: 9.5 + 9.0 = 18.5 GB > 0.95 * ws; or 3.5 256K: 11.5 + 8.6): preadv ON, nocache OFF.
+        mem_state["active"] = 9_500_000_000
+        preadv_calls["n"] = 0
+        dst1 = np.empty(64, dtype=np.uint8)
+        store.read_experts_into(0, [(5, dst1)])
+        assert store._io_pressure_tier == 1 and not store._nocache_active
+        assert preadv_calls["n"] == 1
+        np.testing.assert_array_equal(dst1.view(np.int32), expected[5])
+
+        # prefill_staging exit under Tier 1 triggers MADV_DONTNEED release of stale prefill mmap pages.
+        madvise_before = madvise_count["n"]
+        with store.prefill_staging(max_bytes=4096):
+            pass
+        assert madvise_count["n"] == madvise_before + 1
+
+        # Tier 2 (5.3 256K: 13.5 + 9.0 = 22.5 GB > 1.08 * ws and active > 0.65 * ws): F_NOCACHE + MADV_DONTNEED + preadv!
+        mem_state["active"] = 13_500_000_000
+        preadv_calls["n"] = 0
+        madvise_before = madvise_count["n"]
+        d2a, d2b = np.empty(64, dtype=np.uint8), np.empty(64, dtype=np.uint8)
+        store.read_experts_into(0, [(6, d2a), (7, d2b)])
+        assert store._io_pressure_tier == 2 and store._nocache_active
+        assert preadv_calls["n"] == 2
+        assert madvise_count["n"] == madvise_before + 1
+        if codec.fcntl is not None:
+            assert any(arg == 1 for _, _, arg in nocache_calls)
+        np.testing.assert_array_equal(d2a.view(np.int32), expected[6])
+        np.testing.assert_array_equal(d2b.view(np.int32), expected[7])
+
+        # Tier 2 read_experts_staged also routes via preadv (zero mmap faulting!).
+        preadv_calls["n"] = 0
+        raw_st, offs_st, _ = store.read_experts_staged(0, [0, 3])
+        assert preadv_calls["n"] == 2
+        np.testing.assert_array_equal(raw_st[offs_st[0] : offs_st[0] + 64].view(np.int32), expected[0])
+        np.testing.assert_array_equal(raw_st[offs_st[1] : offs_st[1] + 64].view(np.int32), expected[3])
+
+        # Hysteresis release: dropping active back to 7.5 GB cleanly disables F_NOCACHE back to Tier 0.
+        mem_state["active"] = 7_500_000_000
+        store._cold_io_hint = False
+        dst_back = np.empty(64, dtype=np.uint8)
+        store.read_experts_into(0, [(0, dst_back)])
+        assert store._io_pressure_tier == 0 and not store._nocache_active
+        if codec.fcntl is not None:
+            assert nocache_calls[-1][2] == 0
+        np.testing.assert_array_equal(dst_back.view(np.int32), expected[0])
+    finally:
+        store.close()

@@ -11,6 +11,10 @@ import mmap
 import os
 import sys
 import time
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -1073,6 +1077,9 @@ class ColdExpertBlobStore:
         self._admission: dict[int, _LayerAdmission] = {}
         self._total_cold_bytes = 0
         self.gpu_expert_cache_per_layer_bytes = 0
+        self._working_set_bytes: int | None = None
+        self._io_pressure_tier = 0
+        self._nocache_active = False
         self.hits = 0
         self.misses = 0
         self.bytes_read = 0
@@ -1166,6 +1173,8 @@ class ColdExpertBlobStore:
             self._cache.clear()
             self._admission.clear()
             self.cur_bytes = 0
+            self._io_pressure_tier = 0
+            self._nocache_active = False
         readers.shutdown(wait=True)
         for mm in mmaps:
             try:
@@ -1178,6 +1187,78 @@ class ColdExpertBlobStore:
                     pass
         for fd in fds:
             os.close(fd)
+
+    def _memory_pressure_bytes(self) -> tuple[int, int]:
+        """Return `(active_metal_bytes, working_set_bytes)` for adaptive cold-I/O pressure checks."""
+        try:
+            import mlx.core as mx
+
+            if self._working_set_bytes is None:
+                info = mx.device_info() or {}
+                ws = int(info.get("max_recommended_working_set_size", 0) or 0)
+                if ws <= 0:
+                    mem_total = int(info.get("memory_size", 0) or 0)
+                    ws = int(mem_total * 0.75) if mem_total > 0 else 0
+                self._working_set_bytes = ws
+            return int(mx.get_active_memory()), int(self._working_set_bytes)
+        except Exception:
+            return 0, 0
+
+    def _release_mmap_pages(self) -> None:
+        """Advise the OS kernel that resident cold-file mmap pages can be reclaimed."""
+        advice = getattr(mmap, "MADV_DONTNEED", None)
+        if advice is None:
+            return
+        for mm in self._mmaps.values():
+            if hasattr(mm, "madvise"):
+                try:
+                    mm.madvise(advice)
+                except OSError:
+                    pass
+
+    def _set_fd_nocache(self, enable: bool) -> None:
+        """Toggle Darwin `F_NOCACHE` on cold file descriptors and reclaim mmap pages on activation."""
+        if enable == self._nocache_active:
+            return
+        f_nocache = getattr(fcntl, "F_NOCACHE", 48 if sys.platform == "darwin" else None) if fcntl is not None else None
+        if f_nocache is not None:
+            flag = 1 if enable else 0
+            for fd in self._fds.values():
+                try:
+                    fcntl.fcntl(fd, f_nocache, flag)
+                except OSError:
+                    pass
+        self._nocache_active = enable
+        if enable:
+            self._release_mmap_pages()
+
+    def _update_io_pressure(self) -> int:
+        """Classify unified-memory pressure for dynamic GPU caches (0=low, 1=moderate, 2=high/nocache)."""
+        if self.gpu_expert_cache_per_layer_bytes <= 0 or self._total_cold_bytes <= 0:
+            if self._nocache_active:
+                self._set_fd_nocache(False)
+            self._io_pressure_tier = 0
+            return 0
+        active, ws = self._memory_pressure_bytes()
+        if ws <= 0:
+            if self._nocache_active:
+                self._set_fd_nocache(False)
+            self._io_pressure_tier = 0
+            return 0
+        combined = active + self._total_cold_bytes
+        if self._nocache_active:
+            high = active > int(ws * 0.60) or combined > int(ws * 1.03)
+        else:
+            high = active > int(ws * 0.65) or combined > int(ws * 1.08)
+        if high:
+            tier = 2
+        elif combined > int(ws * 0.95):
+            tier = 1
+        else:
+            tier = 0
+        self._set_fd_nocache(tier == 2)
+        self._io_pressure_tier = tier
+        return tier
 
     @contextmanager
     def prefill_staging(self, max_bytes: int = 128 << 20, wait_fn: Callable[[Any], None] | None = None):
@@ -1197,6 +1278,9 @@ class ColdExpertBlobStore:
                 if buf is not None and buf.size > prev:
                     self._stage_bufs[i] = None
             self._stage_max_bytes = prev
+            if self.gpu_expert_cache_per_layer_bytes > 0:
+                if self._update_io_pressure() >= 1:
+                    self._release_mmap_pages()
 
     def set_stage_fence(self, slot: int | None, fence: Any) -> None:
         """Record the MLX output array that must finish before `slot` is overwritten."""
@@ -1251,22 +1335,42 @@ class ColdExpertBlobStore:
 
         # Use chunked parallel copies for T>=4 / prefill (n_exp>=8) or cold-NVMe bursts,
         # and tight serial memcpy on warm T=1 batches to avoid threadpool wakeup overhead.
-        use_pool = n_exp >= 8 or (self._cold_io_hint and n_exp >= 2)
+        tier = self._update_io_pressure() if self.gpu_expert_cache_per_layer_bytes > 0 else 0
+        fd = self._fds.get(layer_idx)
         t_cp = time.perf_counter()
-        if use_pool:
-            n_workers = min(6, n_exp)
-            chunk = (n_exp + n_workers - 1) // n_workers
-            slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
+        if tier >= 2 and fd is not None and hasattr(os, "preadv"):
+            mv = memoryview(dst)
+            if n_exp >= 2:
+                n_workers = min(6, n_exp)
+                chunk = (n_exp + n_workers - 1) // n_workers
+                slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
 
-            def _copy_chunk(sub: list[tuple[int, int, int]]) -> None:
-                for p, o, n in sub:
-                    dst[p : p + n] = src[o : o + n]
+                def _pread_chunk(sub: list[tuple[int, int, int]]) -> None:
+                    for p, o, n in sub:
+                        _read_cold_into(fd, mv[p : p + n], o)
 
-            for _ in self._readers.map(_copy_chunk, slices):
-                pass
+                for _ in self._readers.map(_pread_chunk, slices):
+                    pass
+            else:
+                p, o, n = jobs[0]
+                _read_cold_into(fd, mv[p : p + n], o)
+            mv.release()
         else:
-            for p, o, n in jobs:
-                dst[p : p + n] = src[o : o + n]
+            use_pool = n_exp >= 8 or (self._cold_io_hint and n_exp >= 2)
+            if use_pool:
+                n_workers = min(6, n_exp)
+                chunk = (n_exp + n_workers - 1) // n_workers
+                slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
+
+                def _copy_chunk(sub: list[tuple[int, int, int]]) -> None:
+                    for p, o, n in sub:
+                        dst[p : p + n] = src[o : o + n]
+
+                for _ in self._readers.map(_copy_chunk, slices):
+                    pass
+            else:
+                for p, o, n in jobs:
+                    dst[p : p + n] = src[o : o + n]
         self._cold_io_hint = (time.perf_counter() - t_cp) > 0.0005
 
         self.misses += n_exp
@@ -1278,7 +1382,7 @@ class ColdExpertBlobStore:
         layer_idx: int,
         requests: list[tuple[int, np.ndarray]],
     ) -> None:
-        """Copy distinct cold experts directly from read-only mmap into caller-provided uint8 slices."""
+        """Copy distinct cold experts directly from read-only mmap or preadv into caller-provided uint8 slices."""
         if not requests:
             return
         src = self._mm_views.get(layer_idx)
@@ -1301,22 +1405,45 @@ class ColdExpertBlobStore:
             jobs.append((dst, off, nb))
             total += nb
 
-        use_pool = n_exp >= 8 or (self._cold_io_hint and n_exp >= 2)
+        tier = self._update_io_pressure()
+        fd = self._fds.get(layer_idx)
+        use_preadv = (
+            fd is not None
+            and hasattr(os, "preadv")
+            and (tier >= 1 or (self._cold_io_hint and n_exp >= 2))
+        )
         t_cp = time.perf_counter()
-        if use_pool:
-            n_workers = min(6, n_exp)
-            chunk = (n_exp + n_workers - 1) // n_workers
-            slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
+        if use_preadv:
+            if n_exp >= 2:
+                n_workers = min(6, n_exp)
+                chunk = (n_exp + n_workers - 1) // n_workers
+                slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
 
-            def _copy_chunk(sub: list[tuple[np.ndarray, int, int]]) -> None:
-                for dst, o, n in sub:
-                    dst[:n] = src[o : o + n]
+                def _pread_chunk(sub: list[tuple[np.ndarray, int, int]]) -> None:
+                    for dst, o, n in sub:
+                        _read_cold_into(fd, memoryview(dst)[:n], o)
 
-            for _ in self._readers.map(_copy_chunk, slices):
-                pass
+                for _ in self._readers.map(_pread_chunk, slices):
+                    pass
+            else:
+                dst, o, n = jobs[0]
+                _read_cold_into(fd, memoryview(dst)[:n], o)
         else:
-            for dst, o, n in jobs:
-                dst[:n] = src[o : o + n]
+            use_pool = n_exp >= 8 or (self._cold_io_hint and n_exp >= 2)
+            if use_pool:
+                n_workers = min(6, n_exp)
+                chunk = (n_exp + n_workers - 1) // n_workers
+                slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
+
+                def _copy_chunk(sub: list[tuple[np.ndarray, int, int]]) -> None:
+                    for dst, o, n in sub:
+                        dst[:n] = src[o : o + n]
+
+                for _ in self._readers.map(_copy_chunk, slices):
+                    pass
+            else:
+                for dst, o, n in jobs:
+                    dst[:n] = src[o : o + n]
         self._cold_io_hint = (time.perf_counter() - t_cp) > 0.0005
 
         self.misses += n_exp
