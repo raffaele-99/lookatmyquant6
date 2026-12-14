@@ -738,8 +738,8 @@ class Engine:
             except InferenceCancelled:
                 raise ClientGone()
             finally:
-                gen.close()
                 elapsed = time.perf_counter() - t0
+                gen.close()
                 if "prefill_chunk" in stats:
                     self.effective_prefill_chunk = int(stats["prefill_chunk"])
                 reused = int(stats.get("prompt_cached_tokens", 0) or 0)

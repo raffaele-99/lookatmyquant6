@@ -82,7 +82,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 ### Sampling and Output
 
-- `--temp`, `--top-p`, `--top-k`, `--seed`: Control sampling (`--temp 0` is greedy).
+- `--temp`, `--top-p`, `--top-k`, `--seed`: Control sampling (`--temp 0` is greedy). Sampled runs default to `top_p=0.95` and `top_k=20`.
 - `--thinking`, `--raw`, `--system TEXT`: Control chat template rendering and system prompts.
 - `--stats`, `--json`: Print throughput statistics or emit JSON output.
 

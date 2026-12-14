@@ -55,10 +55,10 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
     parser.add_argument(
         "--top-p",
         type=float,
-        default=1.0,
-        help="nucleus sampling probability when --temp > 0",
+        default=0.95,
+        help="nucleus sampling probability when --temp > 0 (default 0.95)",
     )
-    parser.add_argument("--top-k", type=int, default=0, help="Qwen4 sampling vocabulary limit (0 uses all tokens)")
+    parser.add_argument("--top-k", type=int, default=20, help="Qwen4 sampling vocabulary limit (default 20; 0 uses all tokens)")
     parser.add_argument("--prefill-chunk", type=int, help=PREFILL_CHUNK_HELP)
     parser.add_argument(
         "--global-kv",

@@ -1766,6 +1766,55 @@ def test_gpu_expert_cache_status_telemetry() -> None:
     assert st_off.snapshot()["gpu_expert_cache"] is None
 
 
+def test_engine_gen_tps_excludes_gen_close_snapshot_save():
+    import time as _time
+    from unittest.mock import patch
+    import mlx.core as mx
+    from runtime_mlx.server.engine import Engine
+
+    eng = Engine.__new__(Engine)
+    eng.fmt = "qwen4-packed-1"
+    eng.args = SimpleNamespace(prefill_chunk=-1, draft_block_size=None)
+    eng.m = SimpleNamespace()
+    eng.drafter = None
+    eng.eos_ids = {2}
+    eng.hf = SimpleNamespace(convert_tokens_to_ids=lambda _s: -1, decode=lambda ids, **_kw: "ok")
+    eng.prompt_cache = None
+    eng.capacity_controller = None
+    eng._working_set_bytes = 16 * (1 << 30)
+    eng._waiting_lock = threading.Lock()
+    eng._waiting_requests = 0
+
+    def slow_close_gen(*_a, stats_out=None, **_kw):
+        try:
+            stats_out.update(prompt_s=0.0, prompt_cached_tokens=0, prefill_chunk=256)
+            yield [10, 11, 12, 2]
+        finally:
+            _time.sleep(0.15)
+
+    job = {
+        "ids": [1, 2, 3],
+        "effort": "off",
+        "tool_names": set(),
+        "max_tokens": 8,
+        "temp": 0.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "seed": None,
+        "use_cache": False,
+        "vision": None,
+        "bypass_capacity": True,
+    }
+    with (
+        patch("runtime_mlx.qwen4.stream_qwen4", side_effect=slow_close_gen),
+        patch.object(mx, "get_cache_memory", return_value=0),
+        patch.object(mx, "get_active_memory", return_value=0),
+    ):
+        eng._run(job, lambda *_a: None, lambda: False)
+    # 4 tokens generated well before the 0.15s close delay -> >> 4 / 0.15 = 26.7 tok/s.
+    assert eng.last_generation_tps > 80.0, eng.last_generation_tps
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()

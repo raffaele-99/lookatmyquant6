@@ -176,6 +176,23 @@ class CLITests(unittest.TestCase):
                 Runtime.load(d, drafter=False, gpu_expert_cache_mb=0)
                 self.assertEqual(calls[-1]["gpu_expert_cache_mb"], 0)
 
+    def test_sampling_defaults_top_p_and_top_k(self):
+        from runtime_mlx import cli
+
+        parser = cli.build_parser()
+        for argv in (
+            ["generate", "m", "-p", "hi"],
+            ["chat", "m"],
+            ["benchmark", "m", "--tokens", "1"],
+            ["serve", "m"],
+        ):
+            args = parser.parse_args(argv)
+            self.assertAlmostEqual(args.top_p, 0.95)
+            self.assertEqual(args.top_k, 20)
+        args_override = parser.parse_args(["serve", "m", "--top-p", "1.0", "--top-k", "0"])
+        self.assertAlmostEqual(args_override.top_p, 1.0)
+        self.assertEqual(args_override.top_k, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
