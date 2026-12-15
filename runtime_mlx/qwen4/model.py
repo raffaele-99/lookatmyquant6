@@ -437,6 +437,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         image_token_id: int = IMAGE_TOKEN_ID,
         position_ids_3d: np.ndarray | None = None,
         rope_delta: int = 0,
+        aux_layer_ids: tuple[int, ...] | None = None,
     ):
         if logits_mode not in ("all", "last", "none"):
             raise ValueError("logits_mode must be 'all', 'last', or 'none'")
@@ -472,9 +473,13 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         custom_rope = position_ids_3d is not None or delta != 0
         h_norm_carry: mx.array | None = None
         n_layers = len(self.layers)
-        need_final_norm = (logits_mode != "none") or (return_hidden and not return_wide_hidden)
+        aux_capture_layers = frozenset(lid + 1 for lid in aux_layer_ids) if aux_layer_ids else frozenset()
+        capture_final_aux = n_layers in aux_capture_layers
+        aux_captured: list[mx.array] = []
+        need_final_norm = (logits_mode != "none") or (return_hidden and not return_wide_hidden) or capture_final_aux
         pipeline = is_gpu and not self.is_split and n_layers > 4
         for li, layer in enumerate(self.layers):
+            cap = aux_captured if li in aux_capture_layers else None
             if li + 1 < n_layers:
                 nxt = self.layers[li + 1]
                 nxt_w = nxt.attn_hc.hc_norm if not nxt.has_ple else None
@@ -486,12 +491,14 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope,
                     h_norm_in=h_norm_carry, next_norm_w=nxt_w, is_gpu=is_gpu, pending_ple=pending_ple,
                     norm_tail=final_norm_rows if li + 1 == n_layers and return_wide_hidden and logits_mode == "last" else 0,
+                    capture_aux=cap,
                 )
             else:
                 h = layer.forward_pass1(
                     h, ids_np, cos, sin, self.cos_table, self.sin_table, cache,
                     start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope,
                     h_norm_in=h_norm_carry, is_gpu=is_gpu, pending_ple=pending_ple,
+                    capture_aux=cap,
                 )
                 h_norm_carry = None
             # Start the GPU before the n-gram reads, then submit each group of
@@ -501,6 +508,18 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         if cache is not None:
             cache.seen_tokens += T
             cache.rope_delta = delta
+        if aux_layer_ids is not None:
+            if capture_final_aux:
+                h_final = self.final_mixer(h, h_norm=h_norm_carry)
+                aux_captured.append(h_final)
+                logits = None if logits_mode == "none" else self.lm_head(h_final[:, -1:] if logits_mode == "last" else h_final)
+            elif logits_mode != "none":
+                h_final = self.final_mixer(h, h_norm=h_norm_carry)
+                logits = self.lm_head(h_final[:, -1:] if logits_mode == "last" else h_final)
+            else:
+                logits = None
+            aux_hidden = mx.concatenate(aux_captured, axis=-1)
+            return logits, aux_hidden
         # Native MTP consumes the residual before the final mixer. For its prompt
         # chunks only the last token requiring logits needs the target mixer.
         if return_wide_hidden:
@@ -556,11 +575,16 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             raise ValueError("Qwen4 prefill requires a nonempty prompt")
         if (drafter is None) != (d_kv is None):
             raise ValueError("Pass both drafter and d_kv for incremental drafter prefill")
-        if d_kv is not None and (
-            d_kv.seen != max(0, cache.seen_tokens - 1)
-            or (cache.seen_tokens and d_kv.last_hidden is None)
-        ):
-            raise ValueError("Target and drafter prefill must resume at the same prefix")
+        is_dflash2 = bool(getattr(drafter, "is_dflash2", False))
+        if d_kv is not None:
+            if is_dflash2:
+                if d_kv.seen != cache.seen_tokens:
+                    raise ValueError("Target and DFlash2 prefill must resume at the same prefix")
+            elif (
+                d_kv.seen != max(0, cache.seen_tokens - 1)
+                or (cache.seen_tokens and d_kv.last_hidden is None)
+            ):
+                raise ValueError("Target and drafter prefill must resume at the same prefix")
         if inputs_embeds is not None:
             inputs_embeds = self._checked_inputs_embeds(ids, inputs_embeds, image_embeds)
         if image_embeds is not None:
@@ -580,8 +604,9 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             end = cache.seen_tokens + ids.shape[1]
             cache.ensure_capacity(end, batch_size=ids.shape[0])
             if d_kv is not None:
-                d_kv.ensure_capacity(end - 1, batch_size=ids.shape[0])
+                d_kv.ensure_capacity(end if is_dflash2 else end - 1, batch_size=ids.shape[0])
             wide = drafter is not None and drafter.needs_wide_hidden
+            dflash_window_start = max(0, end - d_kv.ring_cap) if (is_dflash2 and d_kv is not None) else 0
             logits = h_cur = None
             dense_left = self.config.indexer_budget - cache.seen_tokens
             ranges = _prefill_ranges(ids.shape[1], step, block, dense_left)
@@ -600,16 +625,19 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                 chunk_t0 = time.perf_counter()
                 i, stop, pending_ple = batch
                 part = ids[:, i:stop]
+                chunk_start_pos = cache.seen_tokens
+                chunk_end_pos = chunk_start_pos + part.shape[1]
                 embeddings = None
                 if image_embeds is not None:
                     embeddings = self._embed_image_rows(part, images, rows[:, i:stop])
                 elif inputs_embeds is not None:
                     embeddings = inputs_embeds[:, i:stop]
-                elif drafter is not None:
+                elif drafter is not None and not is_dflash2:
                     embeddings = self.embed.lookup_np(part)
                 positions = None if position_ids_3d is None else position_ids_3d[:, i:stop]
                 last = stop == ids.shape[1]
-                need_hidden = drafter is not None or (last and output_head)
+                capture_dflash_chunk = is_dflash2 and (chunk_end_pos > dflash_window_start)
+                need_hidden = (not is_dflash2 and drafter is not None) or (not is_dflash2 and last and output_head)
                 result = self(
                     mx.array(part, dtype=mx.int32),
                     cache,
@@ -622,12 +650,29 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     position_ids_3d=positions,
                     rope_delta=rope_delta,
                     return_wide_hidden=wide,
+                    aux_layer_ids=drafter.target_layer_ids if capture_dflash_chunk else None,
                 )
                 if active_cancel is not None and active_cancel():
                     raise InferenceCancelled()
                 # The CPU context is ready. Read ahead while Metal finishes this chunk.
                 batch = next(batches, None)
-                if need_hidden:
+                if is_dflash2:
+                    assert d_kv is not None
+                    d_kv.rope_delta = cache.rope_delta
+                    if capture_dflash_chunk:
+                        logits, aux_h = result
+                        # Trim tokens before the sliding window so we only project retained context.
+                        if chunk_start_pos < dflash_window_start:
+                            drop = dflash_window_start - chunk_start_pos
+                            aux_h = aux_h[:, drop:, :]
+                            d_kv.seen = dflash_window_start
+                            drafter.append_target_hidden(aux_h, d_kv, start_pos=dflash_window_start)
+                        else:
+                            drafter.append_target_hidden(aux_h, d_kv, start_pos=chunk_start_pos)
+                    else:
+                        logits = result
+                        d_kv.seen = chunk_end_pos
+                elif need_hidden:
                     logits, h = result
                     h_cur = mx.array(h[:, -1:])
                     if d_kv is not None:

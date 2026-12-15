@@ -152,6 +152,7 @@ lamq6 service install \
 - `--reasoning-effort LEVEL`: Select `off`, `low`, `medium`, `high`, or `xhigh`.
 - `--router-mode MODE`: Select `stock`, `balanced`, or `fast` for split checkpoints.
 - `--gpu-expert-cache-mb MB`: Set the dynamic GPU LRU expert cache budget in MiB for split checkpoints. The default is `0`.
+- `--drafter MODE`: Select the speculative drafter (`auto`, `mtp`, `dflash2`, `none`, path, or repo).
 - `--full-table` / `--no-full-table`: Enable or disable the 40.96 GB BF16 n-gram table.
 - `--swift` / `--no-swift`: Enable or disable the Swift BF16 attention overlay on whole checkpoints.
 - `--capacity N`: Set inference duty-cycle capacity (`20` to `100` in `10%` steps). The default is `100`.

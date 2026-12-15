@@ -271,6 +271,10 @@ def load_qwen4_drafter_mlx(directory, target):
     fmt = qwen4_drafter_format(directory)
     if fmt == "qwen4-mtp-1":
         return Qwen4NativeMTPMLX(directory, target)
+    if fmt == "qwen4-dflash2-1":
+        from .dflash2 import Qwen4DFlash2MLX
+
+        return Qwen4DFlash2MLX(directory, target)
     if fmt == "qwen4-drafter-nvfp4r-1":
         return Qwen4DrafterMLX(directory)
     raise ValueError(f"Unsupported Qwen4 drafter format {fmt!r}")

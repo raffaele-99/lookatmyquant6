@@ -855,6 +855,7 @@ class Qwen4DecoderLayerMLX:
         norm_tail: int = 0,
         pending_ple=None,
         is_gpu: bool | None = None,
+        capture_aux: list[mx.array] | None = None,
     ):
         """Run one decoder layer on wide hyper-connection state `[B, T, HC*H]` with optional fused next-layer norm."""
         if is_gpu is None:
@@ -874,6 +875,8 @@ class Qwen4DecoderLayerMLX:
             and is_gpu
         )
         h_in, hyper_in, inj = self.attn_hc(hidden_states, h_norm=h_norm_in)
+        if capture_aux is not None:
+            capture_aux.append(h_in)
         if self.layer_type == "linear_attention":
             a_out = self._run_gdn(h_in, cache, record_hist=record_hist, is_gpu=is_gpu)
         else:

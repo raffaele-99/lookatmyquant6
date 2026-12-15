@@ -520,6 +520,12 @@ class Runtime:
     def vision_stats(self):
         return self.vision.vision_stats if self.vision is not None else {}
 
+    def close(self) -> None:
+        for obj in (self.drafter, self.model):
+            fn = getattr(obj, "close", None)
+            if callable(fn):
+                fn()
+
     @classmethod
     def load(
         cls,
@@ -551,10 +557,10 @@ class Runtime:
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
         model_path = _apply_swift_overlay_if_requested(model_path, fmt, swift=swift)
-        from .qwen4.codec import QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
+        from .qwen4.codec import QWEN4_DFLASH2_REPO, QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
 
-        if drafter in ("mtp", QWEN4_MTP_REPO) and fmt != "qwen4-packed-1":
-            raise ValueError("Native Qwen4 MTP requires a packed Qwen4 text model")
+        if drafter in ("mtp", QWEN4_MTP_REPO, "dflash2", QWEN4_DFLASH2_REPO) and fmt != "qwen4-packed-1":
+            raise ValueError("Qwen4 MTP and DFlash2 drafters require a packed Qwen4 text model")
         if fmt != "qwen4-packed-1" and (vision not in (None, "auto") or vision_mode != "auto"):
             raise ValueError("Vision requires a Qwen4 packed text model")
         if fmt == "turbo4-packed-1":

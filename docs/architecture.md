@@ -23,7 +23,7 @@ Top-level modules in `runtime_mlx/` handle CLI dispatch, runtime loading, hardwa
 Subpackages under `runtime_mlx/`:
 
 - `runtime_mlx/common/`: Shared Metal kernels, packed dense and MoE stages, streaming `.safetensors` I/O, repacking, speculative verification, metadata, and downloads.
-- `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model orchestration, layers, Metal kernels, KV and disk prompt caches, MTP drafter, codec, and vision encoder.
+- `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model orchestration, layers, Metal kernels, KV and disk prompt caches, MTP and `DFlash2` drafters, codec, and vision encoder.
 - `runtime_mlx/server/`: Modular HTTP server package and built-in browser chat page (`chat.html`).
 - `runtime_mlx/legacy/`: Upstream non-Qwen4 MLX backends for Inkling, Qwen3.5, Turbo4, Gemma 4, and Sentinel.
 
@@ -97,6 +97,10 @@ Whole checkpoints cache draft-vocabulary BF16 embeddings on GPU (`257 MiB` at `N
 
 In automatic mode (`--draft-steps` omitted), MTP adapts draft depth between 1 and 6 tokens from drafter confidence. Below 32K tokens on whole checkpoints, Stage 1 chains 3 draft steps with zero per-step host syncs. Stage 2 chains 2 or 3 extra steps only when Stage 1 cumulative confidence exceeds the threshold. At 32K or longer context and on split checkpoints, per-step sync enables early exit at 1 or 2 tokens. Passing `--draft-steps N` locks a fixed draft length.
 
+#### DFlash2 Parallel Block-Diffusion Drafting
+
+Passing `--dflash2` loads a 5-layer parallel block-diffusion drafter (`runtime_mlx/qwen4/dflash2.py`). Target passes capture five intermediate hyper-connection hidden states (`layers 20, 24, 28, 32, 36`). The drafter keeps a bounded `2048`-token sliding-window ring KV cache (`<= 10.6 MB` at 256K). Each cycle proposes up to seven tokens in one parallel forward pass using grouped convolutions and a bilinear candidate selector. Greedy verification matches the target model. Sampled runs use lossless Leviathan rejection sampling on sparse top-K or dense target distributions.
+
 #### Split-MoE and N-Gram Table Streaming
 
 Cold routed experts stream from read-only `mmap` files into a 2-slot reusable staging ring. The default host LRU cache is `0 MiB`.
@@ -133,7 +137,7 @@ A single Metal kernel computes sparse-gather online-softmax attention on `bf16`,
 
 ### Streaming Disk Cache Implementation
 
-In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors` files one tensor at a time. Bounded delta saves stage host bytes and write on a background CPU thread. Tensors transfer directly between disk and live `Qwen4CacheMLX` and `Qwen4NativeMTPCacheMLX` buffers without materialising full snapshot copies.
+In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors` files one tensor at a time. Bounded delta saves stage host bytes and write on a background CPU thread. Tensors transfer directly between disk and live target, MTP, and `DFlash2` cache buffers without materialising full snapshot copies.
 
 ## Tests
 

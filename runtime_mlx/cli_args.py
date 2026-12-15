@@ -33,7 +33,7 @@ def add_drafter_args(parser: argparse.ArgumentParser) -> None:
     source.add_argument(
         "--drafter",
         metavar="PATH_OR_REPO",
-        help="speculative drafter path or repository (auto selects the Qwen4 model's native MTP)",
+        help="speculative drafter path, repository, or preset (auto, mtp, dflash2, none)",
     )
     source.add_argument(
         "--mtp",
@@ -41,6 +41,13 @@ def add_drafter_args(parser: argparse.ArgumentParser) -> None:
         action="store_const",
         const="mtp",
         help="use the native MTP companion, including on Qwen4 split models",
+    )
+    source.add_argument(
+        "--dflash2",
+        dest="drafter",
+        action="store_const",
+        const="dflash2",
+        help="use the DFlash2 parallel block-diffusion drafter on Qwen4",
     )
     source.add_argument(
         "--no-mtp",

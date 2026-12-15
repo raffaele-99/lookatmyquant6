@@ -61,6 +61,11 @@ def _capture_drafter_state(d_kv: Any | None) -> dict[str, Any] | None:
     """Capture tiny recurrent/anchor metadata for zero-copy live drafter rewind."""
     if d_kv is None:
         return None
+    if getattr(d_kv, "is_dflash2_cache", False):
+        return {
+            "kind": "dflash2",
+            "snap": d_kv.snapshot_cpu(),
+        }
     lh = getattr(d_kv, "last_hidden", None)
     lh_copy = None if lh is None else mx.array(lh)
     if hasattr(d_kv, "clone_state"):
@@ -80,7 +85,9 @@ def _restore_drafter_state(d_kv: Any | None, saved: dict[str, Any] | None) -> No
     """Restore recurrent/anchor metadata on a live drafter cache during in-place rewind."""
     if d_kv is None or saved is None:
         return
-    if saved["kind"] == "native_mtp":
+    if saved["kind"] == "dflash2":
+        d_kv.restore_from_snapshot(saved["snap"])
+    elif saved["kind"] == "native_mtp":
         d_kv.restore_state(saved["state"])
         d_kv.last_hidden = saved["last_hidden"]
         d_kv._streaming = True
@@ -154,6 +161,8 @@ def _qwen4_disk_fingerprint(model: Any, drafter: Any = None) -> str:
         h.update(f"|repack={repack_cfg[0]},{repack_cfg[1]},{repack_cfg[2]}".encode())
     if drafter is not None:
         h.update(f"|drafter={type(drafter).__name__}".encode())
+        if getattr(drafter, "is_dflash2", False):
+            h.update(f"|dflash2_bits={getattr(drafter, 'bits', 8)}".encode())
         dp = getattr(drafter, "packed_dir", None)
         if dp is not None:
             dp_res = Path(dp).resolve()
@@ -363,6 +372,44 @@ def _plan_eagle3_part(
     return specs, d_meta
 
 
+def _plan_dflash2_part(
+    d_src: Any,
+    *,
+    from_live: bool,
+) -> tuple[list[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]], dict[str, Any]]:
+    """Build lazy tensor specs + metadata for a bounded sliding-window DFlash2 drafter cache."""
+    if from_live:
+        d_seen = int(d_src.seen)
+        rope_delta = int(getattr(d_src, "rope_delta", 0))
+        window = int(getattr(d_src, "window", 2048))
+        ks, vs = d_src._chronological_slices()
+    else:
+        d_seen = int(d_src["seen"])
+        rope_delta = int(d_src.get("rope_delta", 0))
+        window = int(d_src.get("window", 2048))
+        ks = d_src["k"]
+        vs = d_src["v"]
+    n_layers = len(ks)
+    specs: list[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]] = []
+    empty_kv: dict[str, list[Any]] = {}
+    for i in range(n_layers):
+        for tag, arr in (("k", ks[i]), ("v", vs[i])):
+            if int(arr.shape[2]) > 0:
+                specs.append((f"d.{tag}.{i}", tuple(int(x) for x in arr.shape), arr.dtype, lambda a=arr: a))
+            else:
+                empty_kv[f"{tag}.{i}"] = [[int(x) for x in arr.shape], str(arr.dtype)]
+    d_meta: dict[str, Any] = {
+        "kind": "dflash2",
+        "seen": d_seen,
+        "rope_delta": rope_delta,
+        "window": window,
+        "n_layers": n_layers,
+    }
+    if empty_kv:
+        d_meta["empty_kv"] = empty_kv
+    return specs, d_meta
+
+
 def _plan_qwen4_pair(
     target_src: Any,
     drafter_src: Any | None,
@@ -374,8 +421,16 @@ def _plan_qwen4_pair(
     specs, t_meta = _plan_qwen4_cache_part("t", target_src, parent_meta=p_target, from_live=from_live)
     d_meta: dict[str, Any] | None = None
     if drafter_src is not None:
+        is_dflash2 = (
+            bool(getattr(drafter_src, "is_dflash2_cache", False))
+            if from_live
+            else (drafter_src.get("kind") == "dflash2")
+        )
         is_native = hasattr(drafter_src, "kv_mode") if from_live else ("kv_mode" in drafter_src)
-        if is_native:
+        if is_dflash2:
+            d_specs, d_meta = _plan_dflash2_part(drafter_src, from_live=from_live)
+            specs.extend(d_specs)
+        elif is_native:
             p_drafter = (
                 parent_meta.get("drafter")
                 if (parent_meta is not None and (parent_meta.get("drafter") or {}).get("kind") == "native_mtp")
@@ -510,7 +565,30 @@ def _restore_qwen4_chain(chain: list[tuple[dict[str, Any], Path]]) -> dict[str, 
     leaf_d = chain[-1][0].get("drafter")
     d_snap: dict[str, Any] | None = None
     if leaf_d is not None:
-        if leaf_d.get("kind") == "native_mtp":
+        if leaf_d.get("kind") == "dflash2":
+            n_layers = int(leaf_d["n_layers"])
+            empty_kv = leaf_d.get("empty_kv") or {}
+            leaf_ts = loaded[-1]
+            ks, vs = [], []
+            for i in range(n_layers):
+                for tag, out_list in (("k", ks), ("v", vs)):
+                    tk = f"d.{tag}.{i}"
+                    if tk in leaf_ts:
+                        out_list.append(leaf_ts[tk])
+                    elif f"{tag}.{i}" in empty_kv:
+                        shp, dt = empty_kv[f"{tag}.{i}"]
+                        out_list.append(mx.zeros(tuple(shp), dtype=_mx_dtype_from_str(dt)))
+                    else:
+                        raise KeyError(f"Missing DFlash2 KV tensor {tk} in disk prompt cache")
+            d_snap = {
+                "kind": "dflash2",
+                "seen": int(leaf_d["seen"]),
+                "rope_delta": int(leaf_d.get("rope_delta", 0)),
+                "window": int(leaf_d.get("window", 2048)),
+                "k": ks,
+                "v": vs,
+            }
+        elif leaf_d.get("kind") == "native_mtp":
             d_snap = _restore_qwen4_cache_part("d", [m["drafter"] for m, _ in chain], loaded)
         elif leaf_d.get("kind") == "eagle3":
             n_layers = int(leaf_d["n_layers"])
@@ -691,6 +769,38 @@ def _stream_restore_qwen4_cache_into(
     if pending_eval:
         mx.eval(*pending_eval)
         pending_eval.clear()
+
+
+def _stream_restore_dflash2_into(
+    d_kv: Any,
+    opened: list[tuple[Any, dict[str, Any], int]],
+    leaf_d: dict[str, Any],
+) -> None:
+    """Stream-restore a bounded sliding-window DFlash2 drafter KV snapshot directly into `d_kv`."""
+    lfh, lhdr, ldbase = opened[-1]
+    n_layers = int(leaf_d["n_layers"])
+    empty_kv = leaf_d.get("empty_kv") or {}
+    ks: list[mx.array] = []
+    vs: list[mx.array] = []
+    for i in range(n_layers):
+        for tag, out_list in (("k", ks), ("v", vs)):
+            tk = f"d.{tag}.{i}"
+            if tk in lhdr:
+                out_list.append(_read_safetensors_tensor(lfh, lhdr, ldbase, tk))
+            elif f"{tag}.{i}" in empty_kv:
+                shp, dt = empty_kv[f"{tag}.{i}"]
+                out_list.append(mx.zeros(tuple(shp), dtype=_mx_dtype_from_str(dt)))
+            else:
+                raise KeyError(f"Missing DFlash2 KV tensor {tk} in disk prompt cache")
+    d_kv.restore_from_snapshot({
+        "kind": "dflash2",
+        "seen": int(leaf_d["seen"]),
+        "rope_delta": int(leaf_d.get("rope_delta", 0)),
+        "window": int(leaf_d.get("window", 2048)),
+        "k": ks,
+        "v": vs,
+    })
+    mx.eval(*d_kv.pending_arrays())
 
 
 def _stream_restore_eagle3_into(
@@ -1070,7 +1180,9 @@ class Qwen4PromptCache:
             leaf_d = chain[-1][0].get("drafter")
             if d_kv is not None and leaf_d is not None:
                 kind = leaf_d.get("kind")
-                if kind == "native_mtp":
+                if kind == "dflash2":
+                    _stream_restore_dflash2_into(d_kv, opened, leaf_d)
+                elif kind == "native_mtp":
                     _stream_restore_qwen4_cache_into("d", d_kv, [m["drafter"] for m, _ in chain], opened)
                 elif kind == "eagle3":
                     _stream_restore_eagle3_into(d_kv, chain, opened, leaf_d)

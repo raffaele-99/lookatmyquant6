@@ -1450,9 +1450,15 @@ class DenseStage:
         parts = [x3[idx] @ W[lo:hi].T for idx, (lo, hi) in enumerate(self.slices)]
         return mx.concatenate(parts, axis=-1).astype(mx.float32)
 
-    def matmul_rotated_f16_prefix(self, x_rot_f16: mx.array, n_mats_sub: int, total_out_sub: int) -> mx.array:
-        """T=1 prefix matmul over the first `n_mats_sub` matrices (`total_out_sub` rows), zero extra weight RAM."""
-        return self._matmul_small(x_rot_f16, 1, n_mats_sub, total_out_sub)
+    def matmul_rotated_f16_prefix(
+        self,
+        x_rot_f16: mx.array,
+        n_mats_sub: int,
+        total_out_sub: int,
+        tokens: int = 1,
+    ) -> mx.array:
+        """Small-T (`T=1..8`) prefix matmul over the first `n_mats_sub` matrices (`total_out_sub` rows), zero extra weight RAM."""
+        return self._matmul_small(x_rot_f16, tokens, n_mats_sub, total_out_sub)
 
     def _matmul_small(self, x: mx.array, tokens: int, n_mats: int, rows: int) -> mx.array:
         if rows >= 131072 and _has_mpp():

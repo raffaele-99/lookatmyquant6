@@ -27,6 +27,7 @@ from ..common.speculative import (
     verify_deterministic_sparse as _verify_deterministic_sparse,
     verify_sampled as _verify_sampled,
     verify_sampled_sparse as _verify_sampled_sparse,
+    verify_sampled_sparse_q as _verify_sampled_sparse_q,
     verify_sampled_subset as _verify_sampled_subset,
 )
 from ..vision_common import IMAGE_TOKEN_ID
@@ -38,6 +39,7 @@ from .prompt_cache import (
 )
 
 if TYPE_CHECKING:
+    from .dflash2 import Qwen4DFlash2MLX
     from .drafter import Qwen4DrafterMLX
     from .model import Qwen4MLXModel
     from .mtp import Qwen4NativeMTPMLX
@@ -435,7 +437,7 @@ def stream_qwen4(
     top_k: int = 0,
     seed: int | None = None,
     eos_ids: set[int] | None = None,
-    drafter: "Qwen4DrafterMLX | Qwen4NativeMTPMLX | None" = None,
+    drafter: "Qwen4DrafterMLX | Qwen4NativeMTPMLX | Qwen4DFlash2MLX | None" = None,
     draft_steps: int | None = None,
     prefill_chunk: int | None = None,
     prompt_cache: Qwen4PromptCache | None = None,
@@ -466,13 +468,14 @@ def stream_qwen4(
     if draft_steps is None:
         draft_steps = default_steps
     drafter = drafter if draft_steps > 0 else None
+    is_dflash2 = bool(getattr(drafter, "is_dflash2", False))
     wide = drafter is not None and drafter.needs_wide_hidden
     # Retain automatic prompt lookup when auto mode or explicit default learned depth is active.
     use_prompt_lookup = (
         (auto_depth or (drafter is not None and draft_steps == default_steps))
         and image_embeds is None
         and position_ids_3d is None
-        and wide
+        and (wide or is_dflash2)
     )
     confidence_policy = (
         DraftConfidencePolicy(
@@ -589,7 +592,8 @@ def stream_qwen4(
         cur_len = len(cached_tokens)
         if cur_len - last_ckpt_len < ckpt_interval or cur_len < max(1, prompt_cache.min_tokens):
             return
-        if cache.seen_tokens != cur_len or (d_kv is not None and d_kv.seen != cur_len - 1):
+        d_expected = cur_len if is_dflash2 else cur_len - 1
+        if cache.seen_tokens != cur_len or (d_kv is not None and d_kv.seen != d_expected):
             return
         t_state = cache.clone_state()
         d_state = _capture_drafter_state(d_kv)
@@ -624,12 +628,18 @@ def stream_qwen4(
         *,
         from_history: bool,
         d_base: int,
-        prev_h_cur: mx.array,
-    ) -> mx.array:
+        prev_h_cur: mx.array | None,
+    ) -> mx.array | None:
         if n_keep < len(verify_ids):
             cache.rollback_verify(n_keep, start_pos)
         else:
             cache.clear_verify_history()
+        if is_dflash2:
+            assert drafter is not None and d_kv is not None
+            drafter.append_target_hidden(v_h[:, :n_keep, :], d_kv, start_pos=start_pos)
+            d_kv.last_hidden = None
+            mx.async_eval(*d_kv.pending_arrays())
+            return None
         if from_history:
             previous = prev_h_cur if n_keep == 1 else mx.concatenate([prev_h_cur, v_h[:, : n_keep - 1]], axis=1)
             drafter.update_cache(verify_embs[:, :n_keep], previous, kv_cache=d_kv)
@@ -740,9 +750,31 @@ def stream_qwen4(
                 from_history = bool(draft_ids)
                 from_short_history = False
                 draft_vids: mx.array | None = None
+                dflash_q_idxs: mx.array | None = None
+                dflash_q_probs: mx.array | None = None
                 if from_history:
                     k_d = len(draft_ids)
                     lookup_checks += 1
+                elif is_dflash2:
+                    lookup_steps = draft_steps
+                    lookup_k7_streak = 0
+                    anc_np = np.array([[next_id]], dtype=np.int64)
+                    anc_emb = (
+                        model.embed.lookup_gpu(mx.array(anc_np, dtype=mx.int32))
+                        if model.embed._gpu_dense is not None
+                        else model.embed.lookup_np(anc_np)
+                    )
+                    draft_ids, dflash_q_idxs, dflash_q_probs = drafter.propose_block(
+                        next_id,
+                        anc_emb,
+                        d_kv,
+                        model,
+                        sampling=sampling,
+                        temp=temp,
+                        key=next_key(),
+                        max_draft=min(k_d, remaining),
+                    )
+                    k_d = len(draft_ids)
                 else:
                     lookup_steps = draft_steps
                     lookup_k7_streak = 0
@@ -781,20 +813,34 @@ def stream_qwen4(
                 verify_ids = [next_id] + draft_ids
                 v_np = np.array([verify_ids], dtype=np.int64)
                 v_in = mx.array(v_np, dtype=mx.int32)
-                if from_history:
-                    verify_embs = model.embed.lookup_np(v_np)
-                cache_sync_ok = False
-                # Preserve 4-row greedy rounding on wide lookup tiles; sampled runs skip redundant tiling.
-                with tile_quantized_projections(draft_steps + 1) if (not sampling and k_d > draft_steps) else nullcontext():
-                    v_logits, v_h = model(
-                        v_in,
-                        cache=cache,
-                        return_hidden=True,
-                        ids_np=v_np,
-                        record_hist=True,
-                        return_wide_hidden=wide,
-                        inputs_embeds=verify_embs,
+                if from_history or is_dflash2:
+                    verify_embs = (
+                        model.embed.lookup_gpu(v_in)
+                        if model.embed._gpu_dense is not None
+                        else model.embed.lookup_np(v_np)
                     )
+                cache_sync_ok = False
+                # Preserve 4-row greedy rounding on wide lookup tiles; sampled & DFlash2 runs skip redundant tiling.
+                with tile_quantized_projections(draft_steps + 1) if (not sampling and not is_dflash2 and k_d > draft_steps) else nullcontext():
+                    if is_dflash2:
+                        v_logits, v_h = model(
+                            v_in,
+                            cache=cache,
+                            ids_np=v_np,
+                            record_hist=True,
+                            aux_layer_ids=drafter.target_layer_ids,
+                            inputs_embeds=verify_embs,
+                        )
+                    else:
+                        v_logits, v_h = model(
+                            v_in,
+                            cache=cache,
+                            return_hidden=True,
+                            ids_np=v_np,
+                            record_hist=True,
+                            return_wide_hidden=wide,
+                            inputs_embeds=verify_embs,
+                        )
                 verify_calls += 1
                 if is_lookup_proposal and sampling:
                     if use_sparse_samp:
@@ -803,6 +849,18 @@ def stream_qwen4(
                     else:
                         p = _sampling_probs(v_logits[0], temp, top_p, top_k)
                         accepted, n_match = _verify_deterministic(v_in[0, 1:], p, key=next_key())
+                elif is_dflash2 and sampling:
+                    assert dflash_q_idxs is not None and dflash_q_probs is not None
+                    if use_sparse_samp:
+                        pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)
+                        accepted, n_match = _verify_sampled_sparse(
+                            v_in[0, 1:], dflash_q_idxs, dflash_q_probs, pi, pp, key=next_key(),
+                        )
+                    else:
+                        p = _sampling_probs(v_logits[0], temp, top_p, top_k)
+                        accepted, n_match = _verify_sampled_sparse_q(
+                            v_in[0, 1:], dflash_q_idxs, dflash_q_probs, p, key=next_key(),
+                        )
                 elif use_sparse_samp:
                     pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)
                     accepted, n_match = _verify_sampled_sparse(
@@ -904,7 +962,7 @@ def stream_qwen4(
                 if cap_ctrl is not None and generated < max_tokens:
                     cap_ctrl.pace(
                         time.perf_counter() - step_t0,
-                        sync_fn=(lambda: mx.eval(*d_kv.pending_arrays())) if wide else None,
+                        sync_fn=(lambda: mx.eval(*d_kv.pending_arrays())) if (wide or is_dflash2) else None,
                     )
     finally:
         if prev_cache_limit is not None:
@@ -954,10 +1012,11 @@ def stream_qwen4(
                     save_checkpoints = sorted(pinned + (others[-keep_n:] if keep_n else []), key=lambda c: len(c[0]))
                 else:
                     save_checkpoints = ordered
+            d_save_expected = len(save_tokens) if is_dflash2 else len(save_tokens) - 1
             if (
                 len(save_tokens) >= max(1, prompt_cache.min_tokens)
                 and cache.seen_tokens == len(save_tokens)
-                and (d_kv is None or d_kv.seen == len(save_tokens) - 1)
+                and (d_kv is None or d_kv.seen == d_save_expected)
             ):
                 save_lookup: PromptLookup | None = None
                 if lookup is not None:

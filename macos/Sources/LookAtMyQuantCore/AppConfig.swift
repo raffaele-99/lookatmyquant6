@@ -30,6 +30,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var reasoningEffort: String
     public var routerMode: String?
     public var gpuExpertCacheMb: Int
+    public var drafter: String?
     public var fullTable: Bool
     public var swiftOverlay: Bool
     public var capacity: Int
@@ -59,6 +60,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         reasoningEffort: String = "medium",
         routerMode: String? = nil,
         gpuExpertCacheMb: Int = 0,
+        drafter: String? = nil,
         fullTable: Bool = false,
         swiftOverlay: Bool = false,
         capacity: Int = AppConfig.defaultCapacity,
@@ -86,6 +88,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.reasoningEffort = reasoningEffort
         self.routerMode = routerMode
         self.gpuExpertCacheMb = max(0, gpuExpertCacheMb)
+        self.drafter = Self.normalizedOptionalPath(drafter)
         self.fullTable = fullTable
         self.swiftOverlay = swiftOverlay
         self.capacity = Self.normalizedCapacity(capacity)
@@ -115,6 +118,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case reasoningEffort = "reasoning_effort"
         case routerMode = "router_mode"
         case gpuExpertCacheMb = "gpu_expert_cache_mb"
+        case drafter
         case fullTable = "full_table"
         case swiftOverlay = "swift_overlay"
         case capacity
@@ -147,6 +151,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? defaults.reasoningEffort
         self.routerMode = try c.decodeIfPresent(String.self, forKey: .routerMode)
         self.gpuExpertCacheMb = max(0, try c.decodeIfPresent(Int.self, forKey: .gpuExpertCacheMb) ?? defaults.gpuExpertCacheMb)
+        self.drafter = Self.normalizedOptionalPath(try c.decodeIfPresent(String.self, forKey: .drafter))
         self.fullTable = try c.decodeIfPresent(Bool.self, forKey: .fullTable) ?? defaults.fullTable
         self.swiftOverlay = try c.decodeIfPresent(Bool.self, forKey: .swiftOverlay) ?? defaults.swiftOverlay
         self.capacity = Self.normalizedCapacity(try c.decodeIfPresent(Int.self, forKey: .capacity) ?? defaults.capacity)
@@ -178,6 +183,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         try c.encode(reasoningEffort, forKey: .reasoningEffort)
         try c.encode(routerMode, forKey: .routerMode)
         try c.encode(max(0, gpuExpertCacheMb), forKey: .gpuExpertCacheMb)
+        try c.encode(Self.normalizedOptionalPath(drafter), forKey: .drafter)
         try c.encode(fullTable, forKey: .fullTable)
         try c.encode(swiftOverlay, forKey: .swiftOverlay)
         try c.encode(Self.normalizedCapacity(capacity), forKey: .capacity)
@@ -286,6 +292,13 @@ public struct AppConfig: Codable, Equatable, Sendable {
         }
         if gpuExpertCacheMb > 0 {
             args.append(contentsOf: ["--gpu-expert-cache-mb", String(gpuExpertCacheMb)])
+        }
+        if let drafter = Self.normalizedOptionalPath(drafter) {
+            if drafter == "none" {
+                args.append("--no-mtp")
+            } else {
+                args.append(contentsOf: ["--drafter", drafter])
+            }
         }
         if fullTable {
             args.append("--full-table")

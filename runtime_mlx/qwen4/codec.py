@@ -42,12 +42,15 @@ from ..common.format_metadata import (
 
 QWEN4_FULL_TABLE_REPO = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16"
 QWEN4_MTP_REPO = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp"
+QWEN4_DFLASH2_REPO = "incoai/Qwen4-35B-A3B-DFlash2"
 
 
 def qwen4_drafter_source(spec, target):
     """Only whole models or GPU-cached splits with a declared companion opt in implicitly."""
     if spec is False or spec == "none":
         return None
+    if spec in ("dflash2", QWEN4_DFLASH2_REPO):
+        return QWEN4_DFLASH2_REPO
     has_gpu_expert_cache = int(getattr(target, "gpu_expert_cache_mb", 0) or 0) > 0
     if spec is None and ((target.is_split and not has_gpu_expert_cache) or "mtp_repo" not in target.manifest):
         return None
@@ -60,15 +63,27 @@ def qwen4_drafter_source(spec, target):
 
 def qwen4_drafter_format(directory):
     directory = Path(directory)
-    bundle = json.loads((directory / "manifest.json").read_text())
-    fmt = bundle.get("format")
-    if fmt == "qwen4-mtp-1":
-        # The Hub can return a metadata-only snapshot offline. Check its
-        # inventory before either backend starts allocating the layer.
-        for name in bundle.get("files", ()):
-            if not (directory / name).is_file():
-                raise FileNotFoundError(directory / name)
-    return fmt
+    manifest_path = directory / "manifest.json"
+    if manifest_path.is_file():
+        bundle = json.loads(manifest_path.read_text())
+        fmt = bundle.get("format")
+        if fmt == "qwen4-mtp-1":
+            # The Hub can return a metadata-only snapshot offline. Check its
+            # inventory before either backend starts allocating the layer.
+            for name in bundle.get("files", ()):
+                if not (directory / name).is_file():
+                    raise FileNotFoundError(directory / name)
+        return fmt
+    cfg_path = directory / "config.json"
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text())
+        archs = cfg.get("architectures") or ()
+        if "DFlash2DraftModel" in archs:
+            weights = directory / "model.safetensors"
+            if not weights.is_file():
+                raise FileNotFoundError(weights)
+            return "qwen4-dflash2-1"
+    raise FileNotFoundError(manifest_path)
 
 
 def load_qwen4_companion(target, source, resolve, load, *, optional=False, revision=None):

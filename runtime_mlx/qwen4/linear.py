@@ -536,12 +536,13 @@ class PackedQwen4LMHeadMLX:
         return self._draft_ids_np if self.can_draft_vocab else None
 
     def draft_logits(self, x: mx.array) -> tuple[mx.array, mx.array]:
-        """Fast T=1 draft-only logits over the top frequency buckets (zero inv_perm, zero extra weight RAM)."""
+        """Fast small-T (`T=1..8`) draft-only logits over the top frequency buckets (zero inv_perm, zero extra weight RAM)."""
         assert self._draft_cfg is not None
         stage_mats, stage_rows, d_ids = self._draft_cfg
         orig = x.shape[:-1]
         x2 = x.reshape(-1, self.D)
-        assert x2.shape[0] == 1
+        T = int(x2.shape[0])
+        assert 1 <= T <= 8
         bk0 = self._fast_groups[0]["bucket"]
         y0 = _packed_matvec_mx(
             x2, bk0["fmt"], bk0["dense"] if bk0["fmt"] == "fp16" else bk0["codes"],
@@ -552,16 +553,16 @@ class PackedQwen4LMHeadMLX:
         s_sub = g1["s_in"][:stage_mats]
         if self.D == 2048 and x2.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
             xr = _q4_rht2048_multi_k(
-                inputs=[x2, s_sub, _u32(1)],
-                grid=(stage_mats * 256, 1, 1),
+                inputs=[x2, s_sub, _u32(T)],
+                grid=(stage_mats * T * 256, 1, 1),
                 threadgroup=(256, 1, 1),
-                output_shapes=[(stage_mats, 1, 2048)],
+                output_shapes=[(stage_mats, T, 2048)],
                 output_dtypes=[mx.float16],
             )[0]
         else:
-            x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (1, stage_mats, self.D))
+            x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (T, stage_mats, self.D))
             xr = _rot_apply_vec(x_tnm, s_sub, transpose=False).transpose(1, 0, 2).astype(mx.float16)
-        y1 = g1["stage"].matmul_rotated_f16_prefix(xr, stage_mats, stage_rows)
+        y1 = g1["stage"].matmul_rotated_f16_prefix(xr, stage_mats, stage_rows, tokens=T)
         y = mx.concatenate([y0.astype(mx.float32), y1], axis=-1)
         return y.reshape(*orig, y.shape[-1]), d_ids
 

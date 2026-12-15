@@ -172,6 +172,12 @@ class Engine:
                 pc.close()
             except Exception:
                 pass
+        d = getattr(self, "drafter", None)
+        if d is not None and hasattr(d, "close"):
+            try:
+                d.close()
+            except Exception:
+                pass
         m = getattr(self, "m", None)
         if m is not None and hasattr(m, "close"):
             try:
@@ -282,8 +288,14 @@ class Engine:
         )
         self.effective_prefill_chunk = int(chunk_eff)
         disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
+        if self.drafter is None:
+            draft_label = "serial"
+        elif getattr(self.drafter, "is_dflash2", False):
+            draft_label = f"with dflash2 (Q{self.drafter.bits}, block={self.drafter.block_size})"
+        else:
+            draft_label = "with drafter"
         server_log(
-            f"loaded {args.model} ({'with drafter' if self.drafter is not None else 'serial'}"
+            f"loaded {args.model} ({draft_label}"
             f"{mode_note}{expert_cache_note}{kv_note}{embed_note}, prefill_chunk={chunk_eff}{disk_note}, single-stream) in "
             f"{time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB"
         )

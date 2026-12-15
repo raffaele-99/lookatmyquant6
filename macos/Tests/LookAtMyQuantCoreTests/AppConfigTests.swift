@@ -18,6 +18,7 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(config.reasoningEffort, "medium")
         XCTAssertNil(config.routerMode)
         XCTAssertEqual(config.gpuExpertCacheMb, 0)
+        XCTAssertNil(config.drafter)
         XCTAssertFalse(config.fullTable)
         XCTAssertFalse(config.swiftOverlay)
         XCTAssertEqual(config.capacity, 100)
@@ -47,6 +48,7 @@ final class AppConfigTests: XCTestCase {
         original.onboardingCompleted = true
         original.model = ModelCatalog.tier18_6.repoId
         original.gpuExpertCacheMb = 4096
+        original.drafter = "dflash2"
         original.swiftOverlay = true
         original.capacity = 60
         original.port = 9090
@@ -81,6 +83,7 @@ final class AppConfigTests: XCTestCase {
             "reasoning_effort",
             "router_mode",
             "gpu_expert_cache_mb",
+            "drafter",
             "full_table",
             "swift_overlay",
             "capacity",
@@ -119,6 +122,7 @@ final class AppConfigTests: XCTestCase {
         XCTAssertNil(decoded.promptCacheDir)
         XCTAssertFalse(decoded.swiftOverlay)
         XCTAssertEqual(decoded.gpuExpertCacheMb, 0)
+        XCTAssertNil(decoded.drafter)
         XCTAssertEqual(decoded.capacity, 100)
         XCTAssertFalse(decoded.autoStartServer)
 
@@ -154,6 +158,7 @@ final class AppConfigTests: XCTestCase {
         XCTAssertFalse(argsWithoutCache.contains("--prompt-cache-dir"))
         XCTAssertFalse(argsWithoutCache.contains("--swift"))
         XCTAssertFalse(argsWithoutCache.contains("--gpu-expert-cache-mb"))
+        XCTAssertFalse(argsWithoutCache.contains("--drafter"))
         XCTAssertFalse(argsWithoutCache.contains("--capacity"))
         XCTAssertTrue(argsWithoutCache.contains("--ui"))
         XCTAssertTrue(argsWithoutCache.contains("q8_0"))
@@ -166,6 +171,7 @@ final class AppConfigTests: XCTestCase {
         config.capacity = 40
         config.routerMode = "balanced"
         config.gpuExpertCacheMb = 4096
+        config.drafter = "dflash2"
         let argsWithCache = config.buildServeArguments()
         XCTAssertTrue(argsWithCache.contains("--prompt-cache-dir"))
         XCTAssertTrue(argsWithCache.contains("/Volumes/SampleSSD/cache"))
@@ -176,6 +182,8 @@ final class AppConfigTests: XCTestCase {
         XCTAssertTrue(argsWithCache.contains("--router-mode"))
         XCTAssertTrue(argsWithCache.contains("--gpu-expert-cache-mb"))
         XCTAssertTrue(argsWithCache.contains("4096"))
+        XCTAssertTrue(argsWithCache.contains("--drafter"))
+        XCTAssertTrue(argsWithCache.contains("dflash2"))
         XCTAssertEqual(config.effectiveServedModelId, "Swift-Qwen4-35B-A3B-LookAtMyQuant-14.0GB")
 
         config.modelId = "custom-id"

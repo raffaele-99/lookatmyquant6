@@ -451,6 +451,50 @@ def verify_sampled_sparse(
     return props[:n] + [ids_c[pick]], n
 
 
+def verify_sampled_sparse_q(
+    proposals: mx.array,
+    q_idxs: mx.array,
+    q_probs: mx.array,
+    p_dense: mx.array,
+    *,
+    key: mx.array | None = None,
+) -> tuple[list[int], int]:
+    """Exact rejection-sampling verification with sparse proposal `q` (`[K, top_k]`) and dense target `p` (`[K+1, V]`)."""
+    k = int(proposals.shape[0])
+    accept_key, final_key = (None, None) if key is None else mx.random.split(key)
+    u_arr = mx.random.uniform(shape=(k,), key=accept_key) if k > 0 else mx.zeros((0,), dtype=mx.float32)
+    p_at = mx.take_along_axis(p_dense[:k], proposals[:, None], axis=-1).squeeze(-1) if k > 0 else mx.zeros((0,), dtype=mx.float32)
+    mx.eval(proposals, q_idxs, q_probs, p_at, u_arr)
+    props = [int(x) for x in proposals.tolist()]
+    qi_np = np.asarray(q_idxs, dtype=np.int64)
+    qp_np = np.asarray(q_probs, dtype=np.float64)
+    pa_np = np.asarray(p_at, dtype=np.float64)
+    us = np.asarray(u_arr, dtype=np.float64)
+
+    n = 0
+    for j in range(k):
+        tok = props[j]
+        qm = qp_np[j, qi_np[j] == tok]
+        qv = float(qm.sum()) if qm.size else 0.0
+        pv = float(pa_np[j])
+        if qv > 0.0 and (pv >= qv or us[j] * qv < pv):
+            n += 1
+        else:
+            break
+
+    p_row = p_dense[n].astype(mx.float32)
+    if n < k:
+        q_row = mx.zeros_like(p_row)
+        q_row = mx.put_along_axis(q_row, q_idxs[n].astype(mx.int32), q_probs[n].astype(mx.float32), axis=-1)
+        res = mx.maximum(p_row - q_row, 0.0)
+        z = mx.sum(res)
+        bonus_probs = mx.where(z > 0.0, res / mx.maximum(z, 1e-30), p_row)
+    else:
+        bonus_probs = p_row
+    bonus = int(draw_token(bonus_probs, final_key).item())
+    return props[:n] + [bonus], n
+
+
 def verify_deterministic_sparse(
     proposals: mx.array,
     p_idxs: mx.array,

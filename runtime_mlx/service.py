@@ -65,6 +65,7 @@ class ServiceConfig:
     reasoning_effort: str = "medium"
     router_mode: str | None = None
     gpu_expert_cache_mb: int = 0
+    drafter: str | None = None
     full_table: bool = False
     swift_overlay: bool = False
     capacity: int = DEFAULT_CAPACITY
@@ -98,6 +99,8 @@ class ServiceConfig:
         fields["port"] = int(fields["port"])
         raw_expert_cache = fields.get("gpu_expert_cache_mb")
         fields["gpu_expert_cache_mb"] = max(0, int(raw_expert_cache)) if raw_expert_cache is not None else 0
+        raw_drafter = fields.get("drafter")
+        fields["drafter"] = (str(raw_drafter).strip() or None) if raw_drafter is not None else None
         fields["full_table"] = bool(fields["full_table"])
         fields["swift_overlay"] = bool(fields["swift_overlay"])
         fields["capacity"] = snap_capacity(fields["capacity"])
@@ -238,6 +241,11 @@ def build_serve_argv(cfg: ServiceConfig) -> list[str]:
         argv.extend(["--router-mode", cfg.router_mode])
     if cfg.gpu_expert_cache_mb > 0:
         argv.extend(["--gpu-expert-cache-mb", str(int(cfg.gpu_expert_cache_mb))])
+    if cfg.drafter:
+        if cfg.drafter == "none":
+            argv.append("--no-mtp")
+        else:
+            argv.extend(["--drafter", cfg.drafter])
     if cfg.full_table:
         argv.append("--full-table")
     if cfg.swift_overlay:
@@ -446,6 +454,9 @@ def _cmd_service_install(args: argparse.Namespace) -> int:
         if int(args.gpu_expert_cache_mb) < 0:
             raise ValueError("--gpu-expert-cache-mb must be nonnegative")
         cfg.gpu_expert_cache_mb = int(args.gpu_expert_cache_mb)
+    if args.drafter is not None:
+        raw_d = str(args.drafter).strip()
+        cfg.drafter = None if raw_d in ("", "auto") else raw_d
     if args.full_table is not None:
         cfg.full_table = bool(args.full_table)
     if args.swift is not None:
@@ -491,6 +502,8 @@ def _cmd_service_install(args: argparse.Namespace) -> int:
     print(f"Variant:               {'Swift (BF16 attention)' if cfg.swift_overlay else 'Stock'}")
     if cfg.gpu_expert_cache_mb > 0:
         print(f"GPU expert cache:      {cfg.gpu_expert_cache_mb} MiB")
+    if cfg.drafter:
+        print(f"Drafter:               {cfg.drafter}")
     print(f"Start on login:        {'yes' if cfg.start_on_login else 'no'}")
     if args.start:
         return _service_start(cfg_path, plist_path, wait_seconds=args.wait)
@@ -838,6 +851,16 @@ def add_service_command(sub: argparse._SubParsersAction) -> None:
         metavar="MB",
         help="dynamic GPU LRU expert cache budget in MiB for split checkpoints (default 0, disabled)",
     )
+    p_inst_draft = p_inst.add_mutually_exclusive_group()
+    p_inst_draft.add_argument(
+        "--drafter",
+        default=None,
+        metavar="PATH_OR_REPO",
+        help="speculative drafter preset, path, or repo (auto, mtp, dflash2, none)",
+    )
+    p_inst_draft.add_argument("--dflash2", dest="drafter", action="store_const", const="dflash2")
+    p_inst_draft.add_argument("--mtp", dest="drafter", action="store_const", const="mtp")
+    p_inst_draft.add_argument("--no-mtp", dest="drafter", action="store_const", const="none")
     p_inst.add_argument("--full-table", action=argparse.BooleanOptionalAction, default=None)
     p_inst.add_argument(
         "--swift",
