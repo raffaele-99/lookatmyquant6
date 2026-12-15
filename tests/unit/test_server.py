@@ -1815,6 +1815,42 @@ def test_engine_gen_tps_excludes_gen_close_snapshot_save():
     assert eng.last_generation_tps > 80.0, eng.last_generation_tps
 
 
+def test_prepare_omitted_max_tokens_defaults_to_remaining_context() -> None:
+    import argparse
+    from runtime_mlx.server import add_serve_args
+
+    parser = argparse.ArgumentParser()
+    add_serve_args(parser)
+    parsed = parser.parse_args(["fake-model"])
+    assert parsed.max_tokens is None
+
+    eng = Engine.__new__(Engine)
+    eng.fmt = "qwen4-packed-1"
+    eng.args = SimpleNamespace(
+        context=262144,
+        max_tokens=None,
+        reasoning_effort="high",
+        temp=0.0,
+        top_p=0.95,
+        top_k=20,
+        seed=None,
+        no_repeat_guard=True,
+    )
+    eng.m = SimpleNamespace(config=SimpleNamespace(vocab_size=248320))
+    eng.rt = SimpleNamespace(vision=None)
+    eng.tok = SimpleNamespace(apply_chat_template=lambda *a, **kw: [1, 2, 3, 4])
+
+    job_auto = eng.prepare({"messages": [{"role": "user", "content": "hi"}]})
+    assert job_auto["max_tokens"] == 262144 - 4
+
+    job_req = eng.prepare({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 512})
+    assert job_req["max_tokens"] == 512
+
+    eng.args.max_tokens = 1024
+    job_srv = eng.prepare({"messages": [{"role": "user", "content": "hi"}]})
+    assert job_srv["max_tokens"] == 1024
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()

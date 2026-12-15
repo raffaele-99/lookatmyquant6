@@ -555,9 +555,12 @@ class Engine:
                 f"(prompt {len(ids)} tokens, context {ctx})",
                 "exceed_context_size_error",
             )
+        remaining = ctx - len(ids)
         max_tokens = _number(req, "max_completion_tokens", None, low=1, integer=True)
         if max_tokens is None:
             max_tokens = _number(req, "max_tokens", self.args.max_tokens, low=1, integer=True)
+        if max_tokens is None:
+            max_tokens = remaining
         vocab_size = (
             self.m.config.vocab_size
             if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1"
@@ -567,7 +570,7 @@ class Engine:
             "ids": ids,
             "effort": effort,
             "tool_names": tool_names,
-            "max_tokens": min(max_tokens, ctx - len(ids)),
+            "max_tokens": min(max_tokens, remaining),
             "temp": _number(req, "temperature", self.args.temp, low=0, high=2),
             "top_p": _number(req, "top_p", self.args.top_p, low=0, high=1),
             "top_k": min(_number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True), vocab_size),
