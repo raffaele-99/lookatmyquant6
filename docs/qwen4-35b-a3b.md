@@ -13,7 +13,7 @@ Base model: [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
 | Total BF16 size | 111.04 GB |
 | Recurrent layers | 30 Gated DeltaNet (GDN) layers |
 | Full-attention layers | 10 Qwen Sparse Attention (QSA) layers (2 KV heads, head dim 256) |
-| MTP layer | 1 `bf16` attention layer |
+| MTP layer | 1 attention layer (`q8_0` KV default) |
 
 For throughput and accuracy measurements, see [Benchmarks](benchmarks.md).
 
@@ -41,16 +41,26 @@ Split checkpoints keep dense layers, the output head, and hot routed experts in 
 - `5.3 GB` split: 1,956 hot experts in 4.59 GB memory.
 - `3.5 GB` split: 644 hot experts in 2.79 GB memory.
 
-Select routing behaviour with `--router-mode stock|balanced|fast`.
+Select routing behaviour with `--router-mode stock|balanced|fast`. Pass `--gpu-expert-cache-mb MB` to keep hot cold experts in a dynamic GPU LRU pool.
 
 ### Native MTP Drafter
 
 Repository: [`Qwen4-35B-A3B-LookAtMyQuant-mtp`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp) (373.6 MB, 3-bit `rtr3`).
 
-- Loads automatically on whole checkpoints.
+- Loads automatically on whole checkpoints and GPU-cached split checkpoints.
+- Uses `q8_0` drafter KV cache by default (override with `LAMQ_QWEN4_MTP_KV`).
 - Pass `--no-mtp` to disable.
-- Pass `--mtp` to enable on disk-streaming splits.
-- Default draft depth is `--draft-steps 3`.
+- Pass `--mtp` to enable on uncached disk-streaming splits.
+- Adapts draft depth between 1 and 6 tokens automatically. Pass `--draft-steps N` to fix the length.
+
+### DFlash2 Drafter
+
+Repository: [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) (5-layer parallel block-diffusion drafter).
+
+- Enable with `--dflash2` or `--drafter dflash2`.
+- Uses a bounded 2,048-token sliding-window ring KV cache (`<= 10.6 MB` at 256K).
+- Lets `14.0 GB` reach 256K context on a 24 GB Mac.
+- Outperforms native MTP on short context and on disk-streaming split checkpoints.
 
 ### Vision Encoder
 
@@ -100,6 +110,6 @@ Approximate KV cache size by context length:
 | 131,072 (128K) | 1.82 GB | 1.19 GB |
 | 262,144 (256K) | 3.78 GB | 2.45 GB |
 
-A 24 GB Mac has a 19.07 GB default Metal working set. Base memory (`14.70 GB`) plus 256K `q8_0` KV (`3.78 GB`) fits inside unified memory without swap.
+A 24 GB Mac has a 19.07 GB default Metal working set. On 24 GB unified memory, `11.8 GB` reaches 256K with native MTP (`16.84 GB` peak). `14.0 GB` reaches 128K with native MTP (`17.36 GB` peak) and reaches 256K with `DFlash2` (`18.42 GB` peak). `3.5+17.1 GB` with a 4 GB GPU expert cache reaches 256K at `11.23 GB` base peak.
 
 For CLI flags and server setup, see [CLI Reference](cli.md) and [HTTP Server](server.md).

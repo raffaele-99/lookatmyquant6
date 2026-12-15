@@ -8,6 +8,7 @@ The repository root contains nine entries:
 - `LICENSE`: MIT licence.
 - `README.md`: Concise project overview, quickstart, and documentation index.
 - `pyproject.toml`: Package metadata, `lamq6` CLI entry point, and `ruff` configuration.
+- `benchmarks/`: Reproducible 4K to 256K speed, Alibaba API accuracy, and `/goal` harness.
 - `docs/`: Canonical guides for [CLI](cli.md), [Server](server.md), [macOS App](macos-app.md), [Qwen4-35B-A3B](qwen4-35b-a3b.md), and [Benchmarks](benchmarks.md).
 - `macos/`: Native Swift 6 menu bar application (`LookAtMyQuant-6.app`) and bundle packager.
 - `runtime_mlx/`: Pure Apple Silicon MLX runtime organised into four subpackages.
@@ -81,15 +82,15 @@ Dedicated Metal kernels implement these decode operations:
 
 #### MoE Pair Lookup Tables and Occupancy
 
-MoE `GU` and `DN` projections use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`) with FP32 accumulation. Apple M5 and M6 GPUs launch up to 32 simdgroups per threadgroup across integer and periodic trellis packs. Cold routed experts unpack bit-packed input signs on GPU via `rht512_bits_kernel`.
+MoE `GU` and `DN` projections use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`) with FP32 accumulation. On Apple M5 and M6 GPUs, grouped MoE `GU` projections with at least 2,048 columns run 16 simdgroups per threadgroup. Other integer and periodic trellis packs launch up to 32 simdgroups per threadgroup. Cold routed experts unpack bit-packed input signs on GPU via `rht512_bits_kernel`.
 
 #### Draft Vocabulary Pruning, Sparse Verification, and Embed Reuse
 
-During MTP drafting, `DenseStage.matmul_rotated_f16_prefix` scores only the first `N` frequency buckets. The default `N = 10` covers `65,812` rows (~90 MB read instead of ~385 MB). Full `lm_head` passes (`T=1..8`) run 32 simdgroups per threadgroup across 320 threadgroups on M5 and M6.
+During MTP drafting, `DenseStage.matmul_rotated_f16_prefix` scores only the first `N` frequency buckets. The default `N = 10` covers `65,812` rows (~90 MB read instead of ~385 MB). On M5 and M6, full `lm_head` passes run 32 simdgroups per threadgroup. They launch 320 threadgroups for `T=1..6` and 640 threadgroups for `T>=7`.
 
 Target verification scores the full 248,320-token vocabulary. Sampling verification uses sparse top-K or exact draft-subset rejection sampling.
 
-Whole checkpoints cache draft-vocabulary BF16 embeddings on GPU (`257 MiB` at `N = 10`) to remove per-step host syncs. Streamed BF16 embeddings read via `mmap` with a 4 MiB row cache on 24 GB Macs. Above 32K tokens, MTP materialises drafter KV writes between steps so MLX donates buffers in-place. On 24 GB Macs at 64K or longer context, decode caps the MLX buffer cache at `256 MiB`.
+Whole checkpoints cache draft-vocabulary BF16 embeddings on GPU (`257 MiB` at `N = 10`) to remove per-step host syncs. Streamed BF16 embeddings read via `mmap` with a 4 MiB row cache on 24 GB Macs. Native MTP stores its drafter KV cache in `q8_0` by default (`LAMQ_QWEN4_MTP_KV`). Above 32K tokens, MTP materialises KV data, scales, and biases between steps so MLX donates buffers in-place. On 24 GB Macs at 64K or longer context, decode caps the MLX buffer cache at `256 MiB`.
 
 #### Speculative Prompt Lookup and Confidence-Gated MTP
 
@@ -99,7 +100,7 @@ In automatic mode (`--draft-steps` omitted), MTP adapts draft depth between 1 an
 
 #### DFlash2 Parallel Block-Diffusion Drafting
 
-Passing `--dflash2` loads a 5-layer parallel block-diffusion drafter (`runtime_mlx/qwen4/dflash2.py`). Target passes capture five intermediate hyper-connection hidden states (`layers 20, 24, 28, 32, 36`). The drafter keeps a bounded `2048`-token sliding-window ring KV cache (`<= 10.6 MB` at 256K). Selector codebooks quantise to `Q4` on GPU under 28 GiB (`72 MB`) and `Q8` at 28 GiB or more (`135 MB`). Each cycle proposes up to seven tokens in one parallel pass using grouped convolutions and a bilinear selector. In automatic mode, selector confidence truncates the verified prefix (`2` to `7` tokens) to maximise expected tokens per millisecond. Greedy verification matches the target model. Sampled runs align proposal `top_p` and `top_k` support and verify with lossless Leviathan rejection sampling.
+Passing `--dflash2` loads a 5-layer parallel block-diffusion drafter (`runtime_mlx/qwen4/dflash2.py`). Target passes capture five intermediate hyper-connection hidden states (`layers 20, 24, 28, 32, 36`). The drafter keeps a bounded `2048`-token sliding-window ring KV cache (`<= 10.6 MB` at 256K). Candidate generation scores the `131,348`-row shortlist (`11` buckets) by default. Selector codebooks quantise on GPU to `Q4` (`72 MB`) under 28 GiB and `Q8` (`135 MB`) at 28 GiB or more. Each cycle proposes up to seven tokens in one parallel pass using grouped convolutions and a bilinear selector. Short 5-to-11-token prompt-lookup suffixes gate on slot-zero selector probability. In automatic mode, selector confidence truncates the verified prefix (`2` to `7` tokens) using whole-RAM or split-specific verify cost profiles. Greedy verification matches the target model. Sampled runs align proposal `top_p` and `top_k` support and verify with lossless Leviathan rejection sampling.
 
 #### Split-MoE and N-Gram Table Streaming
 

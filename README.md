@@ -1,24 +1,23 @@
 # LookAtMyQuant-6 
 
-[ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant) is a quantisation compiler and runtime for trellis-quantised LLMs, native speculative decoding, and Sentinel monitors. 
+`lamq6` is an MLX-focused fork of [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant). 
 
-LookAtMyQuant-6 (or `lamq6`) is a fork focused on MLX performance.
-
-(Upstream offers MLX support, but its attention is divided.)
+*(Upstream offers MLX support, but its attention is divided.)*
 
 > [!NOTE]
 > This fork is only optimised for Qwen4-35B-A3B.
 
 ## Performance
 
-On a baseline M6 with 24GB memory, you can expect about **400tps prefill** and **50tps decode** for Qwen4-35B. This is with MTP enabled at 3.
+Measured on a 24 GB Apple M6 Mac mini across 4K to 256K context (`q8_0` KV):
 
-As you travel towards longer contexts, **decode speed gradually declines**.
+| Checkpoint | 4K Decode (MTP / DFlash2) | 128K Decode (MTP / DFlash2) | 256K Decode (MTP / DFlash2) | Peak RAM (4K–256K) |
+|---|---:|---:|---:|---:|
+| `14.0 GB` whole | 55.0 / 51.1 tok/s | 56.9 / 38.8 tok/s | OOM / 39.5 tok/s | 15.55–18.48 GB |
+| `11.8 GB` whole | 64.6 / 71.7 tok/s | 56.0 / 47.6 tok/s | 49.0 / 44.6 tok/s | 13.25–16.43 GB |
+| `3.5+17.1 GB` split (`4 GB` cache) | 36.7 / 38.5 tok/s | 19.6 / 23.7 tok/s | 13.7 / 13.6 tok/s | 7.93–11.23 GB |
 
-- At **128k context**, my decode drops to **35tps**.
-- At **256k context**, it sits at **30tps**.
-
-I haven't run it further than that.
+Prefill reaches 611–746 tok/s on `11.8 GB` and 437–738 tok/s on `14.0 GB`. Full tables and Alibaba API accuracy live in [Benchmarks](docs/benchmarks.md).
 
 ### Offloading
 
@@ -111,7 +110,7 @@ Upstream had a lot of technical documentation inside the README. I've not follow
 | [HTTP Server (`lamq6 serve`)](docs/server.md) | OpenAI/Anthropic/Responses endpoints, external SSD setup, streaming disk prompt cache, options, and security |
 | [macOS App & Service](docs/macos-app.md) | `LookAtMyQuant-6.app` menu bar UI, onboarding, Start on Login, and `lamq6 service` |
 | [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md) | Checkpoints, companion packages, KV memory budgets, and usage |
-| [Benchmarks](docs/benchmarks.md) | Apple M6 `lamq6` Qwen4 throughput, numerical parity, and upstream evaluations |
+| [Benchmarks](docs/benchmarks.md) | Apple M6 `lamq6` speed, Alibaba API accuracy, and peak RAM across 4K to 256K |
 | [Architecture & Tests](docs/architecture.md) | Repository layout, MLX engine internals, test commands, and upstream credits |
 
 ---

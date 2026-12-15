@@ -23,6 +23,8 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 | BF16 embeddings (1.02 GB) | Streamed (`mmap`) | GPU-resident | `LAMQ_QWEN4_GPU_EMBED` |
 | Prefill chunk size | Auto (`256`–`1024`) | Auto (`256`–`1024`) | `--prefill-chunk N` |
 | KV cache format | `q8_0` | `q8_0` | `--global-kv` |
+| Native MTP KV format | `q8_0` | `q8_0` | `LAMQ_QWEN4_MTP_KV` |
+| `DFlash2` codebooks | `Q4` (`72 MB`) | `Q8` (`135 MB`) | `LAMQ_QWEN4_DFLASH2_CODEBOOK_BITS` |
 | Native MTP (whole / split) | Enabled / Disabled | Enabled / Disabled | `--no-mtp`, `--mtp`, `--draft-steps` |
 | Server context limit | `262144` tokens | `262144` tokens | `--context N` |
 
