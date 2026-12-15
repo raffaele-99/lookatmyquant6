@@ -1,3 +1,14 @@
+<p align="center">
+  <img src="docs/assets/lamq6.svg" width="320" alt="LamQ6">
+</p>
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mobile-dark.png">
+  <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mobile.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.png">
+  <img src="docs/assets/benchmarks.png" alt="LamQ6 vs upstream on M6 with Qwen4-35B-A3B 11.8 GB. At 256K, LamQ6 prefilled 11.55× faster. LamQ6 decoded 48.96 tokens/s at 256K. The upstream run crashed during decode.">
+</picture>
+
 # LookAtMyQuant-6 
 
 `lamq6` is an MLX-focused fork of [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant). 
@@ -7,14 +18,7 @@
 > [!NOTE]
 > This fork is only optimised for Qwen4-35B-A3B.
 
-## Performance <img align="right" width="120" src="docs/assets/lamq6.svg" alt="LamQ6">
-
-<picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mobile-dark.png">
-  <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mobile.png">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.png">
-  <img src="docs/assets/benchmarks.png" alt="LamQ6 vs upstream on M6 with Qwen4-35B-A3B 11.8 GB. At 256K, LamQ6 prefilled 11.55× faster. LamQ6 decoded 48.96 tokens/s at 256K. The upstream run crashed during decode.">
-</picture>
+## Performance
 
 Full prefill, decode, Alibaba API accuracy, and peak RAM tables live in [Benchmarks](docs/benchmarks.md).
 
