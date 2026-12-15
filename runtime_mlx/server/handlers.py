@@ -171,7 +171,17 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(403, "a valid Host is required")
             return False
         local_host = _is_loopback(hostname or "")
-        if self.ctx.loopback and not local_host:
+        client_ip = (self.client_address[0] if getattr(self, "client_address", None) else "") or ""
+        tailscale_forwarded = (
+            bool(hostname)
+            and hostname.endswith(".ts.net")
+            and _is_loopback(client_ip)
+            and (
+                bool((self.headers.get("Tailscale-User-Login") or "").strip())
+                or (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+            )
+        )
+        if self.ctx.loopback and not (local_host or tailscale_forwarded):
             self._error(403, "local requests require a loopback Host")
             return False
         if not origins:

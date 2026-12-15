@@ -89,6 +89,7 @@ The popover displays live model controls and telemetry:
 - **Unified memory bar:** Shows `Unloaded` at zero model RAM, or active MLX memory against total unified memory.
 - **Disk prompt cache row:** Shows used space, snapshot count, and a quick clear button when enabled.
 - **Capacity slider:** Adjust inference duty cycle live from `20%` to `100%` in `10%` steps without reloading the model.
+- **Tailscale toggle:** Expose the local server over private HTTPS with `tailscale serve` and copy the tailnet `/v1` URL.
 - **Quick actions:** Open the browser chat page, copy the `/v1` API URL, or switch between Stock, Swift, and checkpoint sizes.
 
 ### Settings Window

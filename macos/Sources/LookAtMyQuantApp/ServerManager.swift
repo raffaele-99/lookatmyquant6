@@ -104,6 +104,8 @@ public final class ServerManager: ObservableObject {
     @Published public private(set) var hasReusableSwiftOverlay = false
     @Published public private(set) var offlinePromptCacheStats = DiskPromptCacheStats(usedBytes: 0, snapshotCount: 0)
     @Published public private(set) var isLaunchAgentLoaded = false
+    @Published public internal(set) var tailscaleState = TailscaleServeState.unavailable
+    @Published public internal(set) var isTailscaleActionInFlight = false
     @Published public internal(set) var isActionInFlight = false
     @Published public internal(set) var transientNotice: String?
     @Published public internal(set) var logLines: [String] = []
@@ -152,6 +154,7 @@ public final class ServerManager: ObservableObject {
         Task {
             await pollStatusOnce()
             await refreshLaunchAgentState()
+            await refreshTailscaleState()
             if config.onboardingCompleted && config.autoStartServer && !uiState.isRunningOrTransitioning {
                 if storageGuard.isOK && discoveredExecutable != nil {
                     await loadModel()

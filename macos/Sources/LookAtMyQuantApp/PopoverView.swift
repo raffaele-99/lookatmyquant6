@@ -7,6 +7,7 @@ struct PopoverView: View {
     let quitApp: () -> Void
 
     @State private var copiedAPI = false
+    @State private var copiedTailscaleURL = false
     @State private var confirmClearCache = false
 
     private var isCustomLocalOverlay: Bool {
@@ -75,6 +76,9 @@ struct PopoverView: View {
         }
         .padding(14)
         .frame(width: 324)
+        .onAppear {
+            Task { await serverManager.refreshTailscaleState() }
+        }
         .confirmationDialog(
             "Clear Disk Prompt Cache?",
             isPresented: $confirmClearCache,
@@ -391,6 +395,49 @@ struct PopoverView: View {
                 )
                 .controlSize(.small)
                 .help("Limit GPU and CPU duty cycle (20%–100%) for quieter background inference without changing output quality.")
+            }
+
+            if serverManager.tailscaleState.installed && serverManager.tailscaleState.running {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Tailscale")
+                            .font(.subheadline)
+                        Spacer()
+                        Toggle(
+                            "Serve over Tailscale",
+                            isOn: Binding(
+                                get: { serverManager.tailscaleState.isServing },
+                                set: { enabled in
+                                    Task { await serverManager.toggleTailscaleServe(enabled) }
+                                }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .disabled(serverManager.isTailscaleActionInFlight)
+                        .help("Expose this server privately over HTTPS to your Tailscale tailnet while keeping prompt caching enabled.")
+                    }
+
+                    if serverManager.tailscaleState.isServing, let apiURL = serverManager.tailscaleState.apiBaseURL {
+                        HStack(spacing: 6) {
+                            Text(apiURL)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Button(copiedTailscaleURL ? "Copied" : "Copy") {
+                                serverManager.copyTailscaleAPIURL()
+                                copiedTailscaleURL = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                                    copiedTailscaleURL = false
+                                }
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                }
             }
         }
     }

@@ -130,3 +130,4 @@ Use [`--gpu-expert-cache-mb`](cli.md#model-and-memory) on split checkpoints to c
 - Under memory pressure or after large cold prefills, the server runs `gc.collect()` and `mx.clear_cache()`.
 - Set `LAMQ_API_KEY` to require `Authorization: Bearer <key>` or `x-api-key: <key>` auth.
 - Terminate TLS with a reverse proxy when exposing the server on a network.
+- Loopback servers accept `*.ts.net` requests proxied by `tailscale serve` while keeping prompt caching enabled.
