@@ -58,3 +58,16 @@ We measure accuracy by comparing `lamq6` against Alibaba Cloud's official `/comp
 | 64K | 506 tok/s | 11.4 tok/s | 25.4 tok/s | 30.4 tok/s | 92.8% | 100.0% | 8.70 GB |
 | 128K | 485 tok/s | 11.3 tok/s | 19.6 tok/s | 23.7 tok/s | 94.0% | 100.0% | 9.54 GB |
 | 256K | 347 tok/s | 8.8 tok/s | 13.7 tok/s | 13.6 tok/s | 91.0% | 100.0% | 11.23 GB |
+
+### Upstream Baseline
+
+Stock upstream (`aa7247b`) runs the `11.8 GB` checkpoint with default settings on the same machine. Upstream does not support DFlash2. At 256K, upstream stalls in SSD swap during decode.
+
+| Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Top-1 | Top-5 | Peak RAM |
+|---|---:|---:|---:|---:|---:|---:|
+| 4K | 515 tok/s | 30.2 tok/s | 45.0 tok/s | 93.5% | 100.0% | 13.49 GB |
+| 16K | 486 tok/s | 29.9 tok/s | 48.4 tok/s | 95.2% | 99.5% | 13.79 GB |
+| 32K | 478 tok/s | 29.4 tok/s | 47.1 tok/s | 92.5% | 99.8% | 14.18 GB |
+| 64K | 451 tok/s | 28.5 tok/s | 44.1 tok/s | 93.8% | 100.0% | 14.96 GB |
+| 128K | 401 tok/s | 27.1 tok/s | 43.3 tok/s | 95.2% | 100.0% | 16.58 GB |
+| 256K | 50.5 tok/s | Swap | Swap | — | — | 18.67+ GB |
