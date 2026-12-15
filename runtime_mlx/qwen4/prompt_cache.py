@@ -163,6 +163,9 @@ def _qwen4_disk_fingerprint(model: Any, drafter: Any = None) -> str:
         h.update(f"|drafter={type(drafter).__name__}".encode())
         if getattr(drafter, "is_dflash2", False):
             h.update(f"|dflash2_bits={getattr(drafter, 'bits', 8)}".encode())
+        mtp_kv = getattr(drafter, "kv_mode", None)
+        if mtp_kv:
+            h.update(f"|mtp_kv={mtp_kv}".encode())
         dp = getattr(drafter, "packed_dir", None)
         if dp is not None:
             dp_res = Path(dp).resolve()

@@ -759,12 +759,22 @@ def stream_qwen4(
                 elif is_dflash2:
                     lookup_steps = draft_steps
                     lookup_k7_streak = 0
+                    short_cand: list[int] | None = None
+                    short_gate_prob = 0.25
+                    if lookup is not None and not was_cooling and remaining >= 4:
+                        short_cand = lookup.propose_short(min(7, remaining))
+                        if short_cand:
+                            if lookup.last_short_match_len >= 8:
+                                short_gate_prob = 0.15
+                            else:
+                                short_cand = short_cand[:5]
                     anc_np = np.array([[next_id]], dtype=np.int64)
                     dflash_anc_emb = (
                         model.embed.lookup_gpu(mx.array(anc_np, dtype=mx.int32))
                         if model.embed._gpu_dense is not None
                         else model.embed.lookup_np(anc_np)
                     )
+                    df_meta: dict[str, Any] = {}
                     draft_ids, dflash_q_idxs, dflash_q_probs = drafter.propose_block(
                         next_id,
                         dflash_anc_emb,
@@ -777,7 +787,18 @@ def stream_qwen4(
                         key=next_key(),
                         max_draft=min(k_d, remaining),
                         adaptive=auto_depth,
+                        short_cand=short_cand,
+                        short_gate_prob=short_gate_prob,
+                        meta_out=df_meta,
                     )
+                    if df_meta.get("short_accepted"):
+                        assert lookup is not None
+                        lookup.confirm_short()
+                        from_short_history = True
+                        short_lookup_checks += 1
+                        lookup_checks += 1
+                    elif df_meta.get("short_rejected") and lookup is not None:
+                        lookup.reject_short()
                     k_d = len(draft_ids)
                 else:
                     lookup_steps = draft_steps

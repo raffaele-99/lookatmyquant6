@@ -43,11 +43,20 @@ def _mtp_pre_fc_q8_c(
     return (pe[:, :, None] + ph).reshape(h_wide.shape)
 
 
+def _default_mtp_kv_mode(cfg, kv_mode: str | None = None) -> str:
+    """Resolve KV cache mode for native MTP (defaults to q8_0 when head_dim supports 32-wide groups)."""
+    raw = kv_mode if kv_mode is not None else os.environ.get("LAMQ_QWEN4_MTP_KV", "").strip().lower()
+    mode = raw if raw in ("bf16", "q8_0", "q4_0") else "q8_0"
+    if mode != "bf16" and (cfg.head_dim % 32) != 0:
+        return "bf16"
+    return mode
+
+
 class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
     """One full-attention layer. Slot zero holds the second prompt token."""
 
-    def __init__(self, cfg, max_seq=2048):
-        super().__init__(cfg, max_seq=max_seq, kv_mode="bf16")
+    def __init__(self, cfg, max_seq=2048, kv_mode: str | None = None):
+        super().__init__(cfg, max_seq=max_seq, kv_mode=_default_mtp_kv_mode(cfg, kv_mode))
 
     def clear(self):
         super().clear()
@@ -117,7 +126,17 @@ class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
         self.last_hidden = None
 
     def pending_arrays(self):
-        return self.k_cache, self.v_cache, self.qsa_k_cmp, self.qsa_k_raw, self.raw_history
+        return (
+            self.k_cache,
+            self.k_scale,
+            self.k_bias,
+            self.v_cache,
+            self.v_scale,
+            self.v_bias,
+            self.qsa_k_cmp,
+            self.qsa_k_raw,
+            self.raw_history,
+        )
 
     def snapshot_cpu(self, n_tokens=None):
         snap = super().snapshot_cpu(n_tokens)
@@ -194,11 +213,12 @@ class Qwen4NativeMTPMLX:
                 fm._fast_q8 = True
                 fm._down_w = None
                 fm._up_w = None
+        self.kv_mode = _default_mtp_kv_mode(self.config)
         if hasattr(target, "get_draft_embed_cache"):
             target.get_draft_embed_cache()
 
-    def make_cache(self, max_seq=2048):
-        return Qwen4NativeMTPCacheMLX(self.config, max_seq)
+    def make_cache(self, max_seq=2048, kv_mode: str | None = None):
+        return Qwen4NativeMTPCacheMLX(self.config, max_seq, kv_mode=kv_mode or self.kv_mode)
 
     def step(self, tok_emb, h_wide, kv_cache=None, *, logits=True, position=None, position_ids_3d=None,
              rope_delta=None):

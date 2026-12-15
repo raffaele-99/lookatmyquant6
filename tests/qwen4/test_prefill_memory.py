@@ -42,9 +42,13 @@ def test_pending_cache_reservation(mode, row_bytes):
         assert stored + cache.qsa_k_cmp[li].nbytes == layer_bytes
     assert cache.pending_kv_bytes(1024) == 0
     assert cache.pending_kv_bytes(1025) == 2 * layer_bytes
-    draft = Qwen4NativeMTPCacheMLX(replace(cfg, layer_types=("full_attention",)), max_seq=1024)
-    assert draft.pending_kv_bytes(1024) == 1024 * (2048 + 64 + 512)
-    assert draft.pending_kv_bytes(1025) == 2048 * (2048 + 64 + 512)
+    draft_default = Qwen4NativeMTPCacheMLX(replace(cfg, layer_types=("full_attention",)), max_seq=1024)
+    assert draft_default.kv_mode == "q8_0"
+    assert draft_default.pending_kv_bytes(1024) == 1024 * (1152 + 64 + 512)
+    assert draft_default.pending_kv_bytes(1025) == 2048 * (1152 + 64 + 512)
+    draft = Qwen4NativeMTPCacheMLX(replace(cfg, layer_types=("full_attention",)), max_seq=1024, kv_mode=mode)
+    assert draft.pending_kv_bytes(1024) == 1024 * (row_bytes + 64 + 512)
+    assert draft.pending_kv_bytes(1025) == 2048 * (row_bytes + 64 + 512)
 
 
 def test_preallocated_drafter_counts_only_growth():

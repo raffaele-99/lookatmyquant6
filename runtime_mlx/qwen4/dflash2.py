@@ -893,6 +893,9 @@ class Qwen4DFlash2MLX:
         key: mx.array | None = None,
         max_draft: int | None = None,
         adaptive: bool = False,
+        short_cand: list[int] | None = None,
+        short_gate_prob: float = 0.25,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[list[int], mx.array | None, mx.array | None]:
         """Run one parallel DFlash2 block pass and walk the candidate path selector.
 
@@ -917,6 +920,25 @@ class Qwen4DFlash2MLX:
         )
         do_adapt = bool(adaptive and self.adaptive_verify and gamma > 2)
         is_split = bool(getattr(target, "is_split", False))
+
+        # Optional short-suffix prompt-lookup gate (n=5..11) using DFlash2 slot-0 probabilities.
+        if short_cand:
+            s0 = int(short_cand[0])
+            hits = np.nonzero(cand_np[0] == s0)[0]
+            accepted_short = False
+            if hits.size > 0:
+                r0 = scores_np[0, 0].astype(np.float64)
+                t_gate = max(float(temp), 1.0) if sampling else 1.0
+                r0 = (r0 - np.max(r0)) / t_gate
+                p0_vec = np.exp(r0)
+                p0_vec /= p0_vec.sum()
+                if float(p0_vec[int(hits[0])]) >= short_gate_prob:
+                    accepted_short = True
+            if meta_out is not None:
+                meta_out["short_accepted"] = accepted_short
+                meta_out["short_rejected"] = not accepted_short
+            if accepted_short:
+                return list(short_cand), None, None
 
         if not sampling:
             path = np.empty(gamma, dtype=np.int64)
