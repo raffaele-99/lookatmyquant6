@@ -99,7 +99,7 @@ In automatic mode (`--draft-steps` omitted), MTP adapts draft depth between 1 an
 
 #### DFlash2 Parallel Block-Diffusion Drafting
 
-Passing `--dflash2` loads a 5-layer parallel block-diffusion drafter (`runtime_mlx/qwen4/dflash2.py`). Target passes capture five intermediate hyper-connection hidden states (`layers 20, 24, 28, 32, 36`). The drafter keeps a bounded `2048`-token sliding-window ring KV cache (`<= 10.6 MB` at 256K). Each cycle proposes up to seven tokens in one parallel forward pass using grouped convolutions and a bilinear candidate selector. Greedy verification matches the target model. Sampled runs use lossless Leviathan rejection sampling on sparse top-K or dense target distributions.
+Passing `--dflash2` loads a 5-layer parallel block-diffusion drafter (`runtime_mlx/qwen4/dflash2.py`). Target passes capture five intermediate hyper-connection hidden states (`layers 20, 24, 28, 32, 36`). The drafter keeps a bounded `2048`-token sliding-window ring KV cache (`<= 10.6 MB` at 256K). Selector codebooks quantise to `Q4` on GPU under 28 GiB (`72 MB`) and `Q8` at 28 GiB or more (`135 MB`). Each cycle proposes up to seven tokens in one parallel pass using grouped convolutions and a bilinear selector. In automatic mode, selector confidence truncates the verified prefix (`2` to `7` tokens) to maximise expected tokens per millisecond. Greedy verification matches the target model. Sampled runs align proposal `top_p` and `top_k` support and verify with lossless Leviathan rejection sampling.
 
 #### Split-MoE and N-Gram Table Streaming
 

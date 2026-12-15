@@ -772,8 +772,11 @@ def stream_qwen4(
                         model,
                         sampling=sampling,
                         temp=temp,
+                        top_p=top_p,
+                        top_k=top_k,
                         key=next_key(),
                         max_draft=min(k_d, remaining),
+                        adaptive=auto_depth,
                     )
                     k_d = len(draft_ids)
                 else:

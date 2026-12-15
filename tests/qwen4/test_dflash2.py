@@ -15,7 +15,9 @@ from runtime_mlx.qwen4.dflash2 import (
     QWEN4_DFLASH2_REPO,
     Qwen4DFlash2CacheMLX,
     Qwen4DFlash2MLX,
+    _apply_nucleus_topk_np,
     _grouped_conv,
+    _select_optimal_verify_len,
 )
 from runtime_mlx.service import ServiceConfig, build_serve_argv
 
@@ -308,6 +310,32 @@ def test_dflash2_cli_and_service_config_wiring():
     cfg_none = ServiceConfig.from_dict({"model": "m", "drafter": "none"})
     argv_none = build_serve_argv(cfg_none)
     assert "--no-mtp" in argv_none
+
+
+def test_dflash2_adaptive_verify_selector_and_nucleus_matching():
+    # High confidence across all 7 slots picks full verify block k=7.
+    high = np.array([0.98, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92], dtype=np.float64)
+    assert _select_optimal_verify_len(high) == 7
+
+    # Uncertain sequence truncates to short verify block k=2.
+    low = np.array([0.35, 0.30, 0.25, 0.20, 0.20, 0.20, 0.20], dtype=np.float64)
+    assert _select_optimal_verify_len(low) == 2
+
+    # High prefix followed by confidence cliff stops near the cliff (before paying T=8 cost).
+    cliff = np.array([0.96, 0.95, 0.94, 0.25, 0.20, 0.20, 0.20], dtype=np.float64)
+    k_cliff = _select_optimal_verify_len(cliff)
+    assert 3 <= k_cliff <= 4
+
+    # Nucleus + top-k truncation produces a valid normalized probability vector with expected support.
+    raw = np.array([0.50, 0.25, 0.15, 0.05, 0.03, 0.02], dtype=np.float64)
+    q_p = _apply_nucleus_topk_np(raw, top_p=0.80, top_k=0)
+    assert np.isclose(q_p.sum(), 1.0)
+    assert np.count_nonzero(q_p > 0.0) == 3  # 0.50 + 0.25 + 0.15 (cumulative before 3rd is 0.75 <= 0.80)
+
+    q_k = _apply_nucleus_topk_np(raw, top_p=1.0, top_k=2)
+    assert np.isclose(q_k.sum(), 1.0)
+    assert np.count_nonzero(q_k > 0.0) == 2
+    assert q_k[0] > q_k[1] > 0.0
 
 
 def test_dflash2_stream_qwen4_e2e_parity_sampling_and_disk_prompt_cache(tmp_path, monkeypatch):

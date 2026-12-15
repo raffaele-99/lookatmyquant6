@@ -19,6 +19,60 @@ from .cache import _grown_capacity, _pad_capacity
 
 QWEN4_DFLASH2_REPO = "incoai/Qwen4-35B-A3B-DFlash2"
 _RING_ROLLBACK_SLACK = 16
+# Measured M6 cycle cost profile (draft + target verify) for verify lengths k=1..7 (T=2..8).
+_DFLASH2_CYCLE_COST_MS = np.array([33.0, 35.5, 38.5, 42.0, 46.0, 49.5, 50.5], dtype=np.float64)
+
+
+def _use_adaptive_verify() -> bool:
+    return os.environ.get("LAMQ_QWEN4_DFLASH2_ADAPTIVE_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _verify_cost_profile(gamma: int) -> np.ndarray:
+    if gamma <= _DFLASH2_CYCLE_COST_MS.shape[0]:
+        return _DFLASH2_CYCLE_COST_MS[:gamma]
+    extra = np.arange(1, gamma - _DFLASH2_CYCLE_COST_MS.shape[0] + 1, dtype=np.float64) * 3.5
+    return np.concatenate([_DFLASH2_CYCLE_COST_MS, _DFLASH2_CYCLE_COST_MS[-1] + extra])
+
+
+def _select_optimal_verify_len(
+    step_probs: np.ndarray,
+    *,
+    min_k: int = 2,
+    alpha: float = 1.4,
+) -> int:
+    """Pick verify length `k* in [min_k..gamma]` maximising expected tokens/ms under measured verify costs."""
+    gamma = int(step_probs.shape[0])
+    if gamma <= min_k:
+        return gamma
+    surv = np.cumprod(np.power(np.clip(step_probs, 1e-6, 1.0), alpha))
+    exp_toks = 1.0 + np.cumsum(surv)
+    rates = exp_toks / _verify_cost_profile(gamma)
+    return int(np.argmax(rates[min_k - 1 :])) + min_k
+
+
+def _apply_nucleus_topk_np(probs: np.ndarray, *, top_p: float = 1.0, top_k: int = 0) -> np.ndarray:
+    """Apply lossless top-k and nucleus (top-p) truncation to a 1D proposal distribution."""
+    k_len = int(probs.shape[0])
+    need_k = 0 < top_k < k_len
+    need_p = 0.0 < top_p < 1.0
+    if not need_k and not need_p:
+        return probs
+    order = np.argsort(-probs, kind="stable")
+    sp = probs[order]
+    if need_k:
+        sp = np.where(np.arange(k_len) < top_k, sp, 0.0)
+        s = float(sp.sum())
+        if s > 0.0:
+            sp = sp / s
+    if need_p:
+        cs = np.cumsum(sp) - sp
+        sp = np.where(cs <= top_p, sp, 0.0)
+        s = float(sp.sum())
+        if s > 0.0:
+            sp = sp / s
+    out = np.zeros_like(probs)
+    out[order] = sp
+    return out
 
 
 def _parse_dflash2_bits() -> int:
@@ -408,6 +462,7 @@ class Qwen4DFlash2MLX:
 
         self.bits = _parse_dflash2_bits()
         self.use_draft_vocab_candidates = _use_draft_vocab_candidates()
+        self.adaptive_verify = _use_adaptive_verify()
         self.codebook_bits = _parse_codebook_bits(self.selector_rank)
         self._gpu_codebooks = self.codebook_bits > 0
         self._mmap_tables: list[_MmapBF16Table] = []
@@ -818,13 +873,17 @@ class Qwen4DFlash2MLX:
         *,
         sampling: bool = False,
         temp: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
         key: mx.array | None = None,
         max_draft: int | None = None,
+        adaptive: bool = False,
     ) -> tuple[list[int], mx.array | None, mx.array | None]:
         """Run one parallel DFlash2 block pass and walk the candidate path selector.
 
         Returns `(draft_ids, cand_ids_mx, q_rows_mx)`. When `sampling=False`, `cand_ids_mx`
-        and `q_rows_mx` are `None`.
+        and `q_rows_mx` are `None`. When `adaptive=True`, truncates the verify slice to
+        the throughput-optimal prefix length `k* in [2..gamma]` using selector confidence.
         """
         blk_len = self.block_size
         if max_draft is not None and max_draft < blk_len - 1:
@@ -841,15 +900,22 @@ class Qwen4DFlash2MLX:
         cand_np, scores_np = self._score_lattice(
             pred_hidden, cand_ids, unary_vals, anchor_id, extra_eval=extra_eval
         )
+        do_adapt = bool(adaptive and self.adaptive_verify and gamma > 2)
 
         if not sampling:
             path = np.empty(gamma, dtype=np.int64)
-            idx = int(np.argmax(scores_np[0, 0]))
-            path[0] = idx
-            for e in range(1, gamma):
-                idx = int(np.argmax(scores_np[e, idx]))
+            step_p = np.empty(gamma, dtype=np.float64) if do_adapt else None
+            idx = 0
+            for e in range(gamma):
+                row = scores_np[e, 0 if e == 0 else idx]
+                idx = int(np.argmax(row))
                 path[e] = idx
-            draft_ids = [int(cand_np[e, path[e]]) for e in range(gamma)]
+                if step_p is not None:
+                    r64 = row.astype(np.float64)
+                    ex = np.exp(r64 - r64[idx])
+                    step_p[e] = 1.0 / float(ex.sum())
+            k_out = _select_optimal_verify_len(step_p) if step_p is not None else gamma
+            draft_ids = [int(cand_np[e, path[e]]) for e in range(k_out)]
             return draft_ids, None, None
 
         t_safe = max(float(temp), 1e-5)
@@ -858,16 +924,30 @@ class Qwen4DFlash2MLX:
 
         q_rows = np.empty((gamma, self.selector_top_k), dtype=np.float32)
         path = np.empty(gamma, dtype=np.int64)
+        step_p = np.empty(gamma, dtype=np.float64) if do_adapt else None
+        conf_temp = max(t_safe, 1.0)
         for e in range(gamma):
-            row = scores_np[e, 0 if e == 0 else int(path[e - 1])].astype(np.float64) / t_safe
+            raw = scores_np[e, 0 if e == 0 else int(path[e - 1])].astype(np.float64)
+            row = raw / t_safe
             row = row - np.max(row)
             probs = np.exp(row)
             probs /= probs.sum()
+            probs = _apply_nucleus_topk_np(probs, top_p=top_p, top_k=top_k)
             q_rows[e] = probs.astype(np.float32)
             pick = int(np.searchsorted(np.cumsum(probs), u_np[e], side="right"))
             path[e] = min(pick, self.selector_top_k - 1)
-        draft_ids = [int(cand_np[e, path[e]]) for e in range(gamma)]
-        return draft_ids, mx.array(cand_np, dtype=mx.int32), mx.array(q_rows, dtype=mx.float32)
+            if step_p is not None:
+                c_row = raw / conf_temp
+                c_row = c_row - np.max(c_row)
+                cp = np.exp(c_row)
+                step_p[e] = 1.0 / float(cp.sum())
+        k_out = _select_optimal_verify_len(step_p) if step_p is not None else gamma
+        draft_ids = [int(cand_np[e, path[e]]) for e in range(k_out)]
+        return (
+            draft_ids,
+            mx.array(cand_np[:k_out], dtype=mx.int32),
+            mx.array(q_rows[:k_out], dtype=mx.float32),
+        )
 
 
 __all__ = [
