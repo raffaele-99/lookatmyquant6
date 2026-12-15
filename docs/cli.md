@@ -111,7 +111,8 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS` (default: `10`): Frequency buckets scored during MTP drafting (`10` equals `65,812` rows). Set `0` for the full head.
 - `LAMQ_QWEN4_DRAFT_GPU_EMBED` (default: `1`): Cache draft-vocabulary embeddings on GPU for whole packs (`257 MiB`). Set `0` to stream via `mmap`.
 - `LAMQ_QWEN4_DFLASH2_BITS` (default: `6`): Set `DFlash2` linear weight quantisation (`4`, `6`, `8`, or `16`).
-- `LAMQ_QWEN4_DFLASH2_GPU_CODEBOOKS` (default: auto): Set `1` to keep `DFlash2` selector codebooks on GPU. Set `0` to stream via `mmap`.
+- `LAMQ_QWEN4_DFLASH2_CODEBOOK_BITS` (default: `4` or `8`): Set `DFlash2` selector codebook precision (`0` for `mmap`, `4`, `8`, or `16`). Uses `4` under 28 GiB and `8` at 28 GiB or more.
+- `LAMQ_QWEN4_DFLASH2_GPU_CODEBOOKS` (default: auto): Legacy toggle (`0` for `mmap`, `1` for BF16 GPU codebooks).
 - `LAMQ_QWEN4_DFLASH2_BLOCK_SIZE` (default: checkpoint `8`): Override the `DFlash2` parallel block length (`2` to `8`).
 - `LAMQ_QWEN4_DFLASH2_DRAFT_VOCAB` (default: `0`): Set `1` to score `DFlash2` candidates with the pruned draft vocabulary.
 

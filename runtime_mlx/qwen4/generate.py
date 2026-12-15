@@ -752,6 +752,7 @@ def stream_qwen4(
                 draft_vids: mx.array | None = None
                 dflash_q_idxs: mx.array | None = None
                 dflash_q_probs: mx.array | None = None
+                dflash_anc_emb: mx.array | None = None
                 if from_history:
                     k_d = len(draft_ids)
                     lookup_checks += 1
@@ -759,14 +760,14 @@ def stream_qwen4(
                     lookup_steps = draft_steps
                     lookup_k7_streak = 0
                     anc_np = np.array([[next_id]], dtype=np.int64)
-                    anc_emb = (
+                    dflash_anc_emb = (
                         model.embed.lookup_gpu(mx.array(anc_np, dtype=mx.int32))
                         if model.embed._gpu_dense is not None
                         else model.embed.lookup_np(anc_np)
                     )
                     draft_ids, dflash_q_idxs, dflash_q_probs = drafter.propose_block(
                         next_id,
-                        anc_emb,
+                        dflash_anc_emb,
                         d_kv,
                         model,
                         sampling=sampling,
@@ -813,12 +814,23 @@ def stream_qwen4(
                 verify_ids = [next_id] + draft_ids
                 v_np = np.array([verify_ids], dtype=np.int64)
                 v_in = mx.array(v_np, dtype=mx.int32)
-                if from_history or is_dflash2:
+                if from_history:
                     verify_embs = (
                         model.embed.lookup_gpu(v_in)
                         if model.embed._gpu_dense is not None
                         else model.embed.lookup_np(v_np)
                     )
+                elif is_dflash2:
+                    assert dflash_anc_emb is not None
+                    if draft_ids:
+                        d_embs = (
+                            model.embed.lookup_gpu(v_in[:, 1:])
+                            if model.embed._gpu_dense is not None
+                            else model.embed.lookup_np(v_np[:, 1:])
+                        )
+                        verify_embs = mx.concatenate([dflash_anc_emb, d_embs], axis=1)
+                    else:
+                        verify_embs = dflash_anc_emb
                 cache_sync_ok = False
                 # Preserve 4-row greedy rounding on wide lookup tiles; sampled & DFlash2 runs skip redundant tiling.
                 with tile_quantized_projections(draft_steps + 1) if (not sampling and not is_dflash2 and k_d > draft_steps) else nullcontext():

@@ -235,15 +235,20 @@ def test_dflash2_mmap_vs_gpu_codebook_parity_and_quant_modes(tmp_path, monkeypat
         assert mx.array_equal(ci_gpu, ci_mmap).item()
         np.testing.assert_allclose(np.asarray(q_gpu), np.asarray(q_mmap), atol=1e-4)
 
-        # Quantized Q8 and Q4 modes load cleanly and run valid proposals.
-        for bits in ("8", "4"):
+        # Quantized Q8 and Q4 modes (both linears and Q4/Q8 GPU codebooks) load cleanly and run valid proposals.
+        d64 = _write_synthetic_dflash2_dir(tmp_path / "r64", selector_rank=64)
+        for bits, cb_bits in (("6", "4"), ("8", "8"), ("4", "0")):
             monkeypatch.setenv("LAMQ_QWEN4_DFLASH2_BITS", bits)
-            dq = Qwen4DFlash2MLX(d, target)
+            monkeypatch.setenv("LAMQ_QWEN4_DFLASH2_CODEBOOK_BITS", cb_bits)
+            dq = Qwen4DFlash2MLX(d64, target)
             try:
+                assert dq.codebook_bits == (int(cb_bits) if (cb_bits == "0" or mx.default_device() == mx.gpu) else 16)
                 cq = dq.make_cache(max_seq=32)
                 dq.append_target_hidden(aux, cq, start_pos=0)
                 q_ids, _, _ = dq.propose_block(5, anc_emb, cq, target, sampling=False)
                 assert len(q_ids) == 3
+                s_ids, ci, qr = dq.propose_block(5, anc_emb, cq, target, sampling=True, temp=1.0, key=mx.random.key(3))
+                assert len(s_ids) == 3 and ci is not None and qr is not None
             finally:
                 dq.close()
     finally:

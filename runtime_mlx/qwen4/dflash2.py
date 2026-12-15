@@ -29,14 +29,25 @@ def _parse_dflash2_bits() -> int:
     return bits
 
 
-def _use_gpu_codebooks() -> bool:
-    raw = os.environ.get("LAMQ_QWEN4_DFLASH2_GPU_CODEBOOKS", "").strip().lower()
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    mem = apple_silicon_memory_bytes()
-    return mem >= HIGH_RAM_BYTES
+def _parse_codebook_bits(selector_rank: int) -> int:
+    """Resolve selector codebook storage: `0` (mmap), `4` (Q4 GPU), `8` (Q8 GPU), or `16` (BF16 GPU)."""
+    raw_bits = os.environ.get("LAMQ_QWEN4_DFLASH2_CODEBOOK_BITS", "").strip()
+    if raw_bits:
+        bits = int(raw_bits)
+        if bits not in (0, 4, 8, 16):
+            raise ValueError(f"LAMQ_QWEN4_DFLASH2_CODEBOOK_BITS must be 0, 4, 8, or 16, got {raw_bits!r}")
+    else:
+        raw_gpu = os.environ.get("LAMQ_QWEN4_DFLASH2_GPU_CODEBOOKS", "").strip().lower()
+        if raw_gpu in ("0", "false", "no", "off"):
+            return 0
+        if raw_gpu in ("1", "true", "yes", "on"):
+            bits = 16
+        else:
+            mem = apple_silicon_memory_bytes()
+            bits = 8 if mem >= HIGH_RAM_BYTES else 4
+    if bits in (4, 8) and (mx.default_device() != mx.gpu or selector_rank % 64 != 0):
+        return 16
+    return bits
 
 
 def _use_draft_vocab_candidates() -> bool:
@@ -397,12 +408,15 @@ class Qwen4DFlash2MLX:
 
         self.bits = _parse_dflash2_bits()
         self.use_draft_vocab_candidates = _use_draft_vocab_candidates()
-        self._gpu_codebooks = _use_gpu_codebooks()
+        self.codebook_bits = _parse_codebook_bits(self.selector_rank)
+        self._gpu_codebooks = self.codebook_bits > 0
         self._mmap_tables: list[_MmapBF16Table] = []
         self._pred_table_mmap: _MmapBF16Table | None = None
         self._succ_table_mmap: _MmapBF16Table | None = None
         self._pred_table_gpu: mx.array | None = None
         self._succ_table_gpu: mx.array | None = None
+        self._pred_table_q: tuple[mx.array, mx.array, mx.array, int] | None = None
+        self._succ_table_q: tuple[mx.array, mx.array, mx.array, int] | None = None
 
         st_path = p / "model.safetensors"
         if not st_path.is_file():
@@ -494,7 +508,13 @@ class Qwen4DFlash2MLX:
 
         pred_key = _resolve_key("candidate_selector.predecessor_codebook")
         succ_key = _resolve_key("candidate_selector.successor_codebook")
-        if self._gpu_codebooks:
+        if self.codebook_bits in (4, 8):
+            pq = mx.quantize(all_weights[pred_key].astype(mx.bfloat16), group_size=64, bits=self.codebook_bits)
+            sq = mx.quantize(all_weights[succ_key].astype(mx.bfloat16), group_size=64, bits=self.codebook_bits)
+            self._pred_table_q = (*pq, self.codebook_bits)
+            self._succ_table_q = (*sq, self.codebook_bits)
+            to_eval.extend([*pq, *sq])
+        elif self.codebook_bits == 16:
             self._pred_table_gpu = all_weights[pred_key].astype(mx.bfloat16)
             self._succ_table_gpu = all_weights[succ_key].astype(mx.bfloat16)
             to_eval.extend([self._pred_table_gpu, self._succ_table_gpu])
@@ -727,31 +747,44 @@ class Qwen4DFlash2MLX:
             vals_f32 = mx.tanh(vals_f32 / sc) * sc
         return cand_ids.astype(mx.int32), vals_f32
 
+    def _gather_codebook_gpu(
+        self,
+        ids: mx.array,
+        dense: mx.array | None,
+        quant: tuple[mx.array, mx.array, mx.array, int] | None,
+    ) -> mx.array:
+        if quant is not None:
+            wq, sc, bi, bits = quant
+            return mx.dequantize(wq[ids], sc[ids], bi[ids], group_size=64, bits=bits)
+        assert dense is not None
+        return dense[ids]
+
     def _score_lattice(
         self,
         pred_hidden: mx.array,
         cand_ids: mx.array,
         unary_vals: mx.array,
         anchor_id: int,
+        *,
+        extra_eval: tuple[mx.array, ...] = (),
     ) -> tuple[np.ndarray, np.ndarray]:
         """Build `[gamma, K, K]` bilinear transition scores and return `(cand_ids_np, scores_np)`."""
         gamma, k = int(cand_ids.shape[0]), int(cand_ids.shape[1])
         h_sel = (pred_hidden[0] @ self.sel_hidden_proj.T).astype(mx.bfloat16)  # [gamma, R]
 
         if self._gpu_codebooks:
-            assert self._pred_table_gpu is not None and self._succ_table_gpu is not None
-            keys = self._succ_table_gpu[cand_ids]  # [gamma, K, R]
+            keys = self._gather_codebook_gpu(cand_ids, self._succ_table_gpu, self._succ_table_q)  # [gamma, K, R]
             anchor_row = mx.full((1, k), int(anchor_id), dtype=mx.int32)
             pred_ids = mx.concatenate([anchor_row, cand_ids[:-1]], axis=0) if gamma > 1 else anchor_row
-            preds = self._pred_table_gpu[pred_ids]  # [gamma, K, R]
+            preds = self._gather_codebook_gpu(pred_ids, self._pred_table_gpu, self._pred_table_q)  # [gamma, K, R]
             inter = preds * h_sel[:, None, :]
             trans = (inter @ keys.swapaxes(-1, -2)).astype(mx.float32)
             scores = unary_vals[:, None, :] + trans
-            mx.eval(cand_ids, scores)
+            mx.eval(cand_ids, scores, *extra_eval)
             return np.asarray(cand_ids, dtype=np.int64), np.asarray(scores, dtype=np.float32)
 
         assert self._pred_table_mmap is not None and self._succ_table_mmap is not None
-        mx.eval(cand_ids, unary_vals, h_sel)
+        mx.eval(cand_ids, unary_vals, h_sel, *extra_eval)
         cand_np = np.asarray(cand_ids, dtype=np.int64)
         unary_np = np.asarray(unary_vals, dtype=np.float32)
         h_sel_np = np.asarray(h_sel.astype(mx.float32), dtype=np.float32)  # [gamma, R]
@@ -803,7 +836,11 @@ class Qwen4DFlash2MLX:
         h_draft = self.forward_block(anchor_emb, kv_cache, target=target, block_size=blk_len)
         pred_hidden = h_draft[:, 1:, :]  # [1, gamma, H]
         cand_ids, unary_vals = self._topk_candidates(pred_hidden, target)
-        cand_np, scores_np = self._score_lattice(pred_hidden, cand_ids, unary_vals, anchor_id)
+        u_mx = mx.random.uniform(shape=(gamma,), key=key) if sampling else None
+        extra_eval = (u_mx,) if u_mx is not None else ()
+        cand_np, scores_np = self._score_lattice(
+            pred_hidden, cand_ids, unary_vals, anchor_id, extra_eval=extra_eval
+        )
 
         if not sampling:
             path = np.empty(gamma, dtype=np.int64)
@@ -816,8 +853,7 @@ class Qwen4DFlash2MLX:
             return draft_ids, None, None
 
         t_safe = max(float(temp), 1e-5)
-        u_mx = mx.random.uniform(shape=(gamma,), key=key)
-        mx.eval(u_mx)
+        assert u_mx is not None
         u_np = np.asarray(u_mx, dtype=np.float64)
 
         q_rows = np.empty((gamma, self.selector_top_k), dtype=np.float32)
