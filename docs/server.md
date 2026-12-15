@@ -106,7 +106,7 @@ Prompt caching disables automatically when `LAMQ_API_KEY` is set or when `--host
 ### Context and Prompt Cache
 
 - `--context N` (default: `262144`): Set maximum prompt plus completion tokens. Overflow returns HTTP 400.
-- `--max-tokens N` (default: `8192`): Set the completion limit when a request omits `max_tokens`.
+- `--max-tokens N` (default: `32768`): Set the completion limit when a request omits `max_tokens`.
 - `--prompt-cache N` (default: `0`): Set in-memory prompt snapshots to retain (`0` to `8`).
 - `--prompt-cache-dir PATH` (default: disabled): Set the disk prompt cache directory (loopback only).
 - `--prompt-cache-gb N` (default: `20.0`): Set the maximum disk budget in GiB for `--prompt-cache-dir`.

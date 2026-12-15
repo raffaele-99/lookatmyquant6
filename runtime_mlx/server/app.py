@@ -556,7 +556,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"TCP listen port (default {DEFAULT_PORT})")
     p.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: the model's name)")
     p.add_argument("--context", type=int, default=None, help="prompt + completion token limit (default 262144 for Qwen4 MLX, 32768 otherwise)")
-    p.add_argument("--max-tokens", type=int, default=8192, help="completion tokens when a request sets none")
+    p.add_argument("--max-tokens", type=int, default=32768, help="completion tokens when a request sets none (default 32768)")
     p.add_argument("--reasoning-effort", default="medium", choices=EFFORTS, help="default chat template reasoning effort")
     p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
     p.add_argument("--top-p", type=float, default=0.95, help="top-p when a request sets none (default 0.95)")
