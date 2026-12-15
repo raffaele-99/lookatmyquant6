@@ -1451,8 +1451,8 @@ class UnifiedMoESide:
                 lpr_g = 16 if (self.n_cols == 2304 and n_slots > 32) else 8
                 ntg_g = 120 if (self.n_cols == 2304 and 40 < n_slots <= 56) else 160
             elif small_mpp:
-                # Eight lanes per row; 32 simdgroups/TG saturates M5/M6 occupancy on T=2..8+.
-                sg_g = 32 if n_slots >= 16 else 16
+                # 16 simdgroups/TG balances GU (n_cols>=2048) wave tails across M5/M6 cores; DN stays at 32.
+                sg_g = 16 if (self.n_cols >= 2048 or n_slots < 16) else 32
                 rps_g = 2 if n_slots <= 24 else 4
                 lpr_g = 8
                 rows_per_tg = sg_g * rps_g * 4
