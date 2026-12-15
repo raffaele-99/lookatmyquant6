@@ -26,16 +26,20 @@ We measure accuracy by comparing `lamq6` against Alibaba Cloud's official `/comp
 
 ## Results
 
-### `14.0 GB` (Whole Checkpoint)
+### `14.0 GB` (Whole Checkpoint, `2d79ffe`)
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Avg Decode (DFlash2) | Top-1 | Top-5 | Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 4K | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 16K | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 32K | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 64K | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 128K | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 256K | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| 4K | 658 tok/s | 33.3 tok/s | 55.0 tok/s | 51.1 tok/s | 94.5% | 100.0% | 15.55 GB |
+| 16K | 738 tok/s | 32.5 tok/s | 42.1 tok/s | 51.3 tok/s | 94.8% | 100.0% | 15.72 GB |
+| 32K | 733 tok/s | 32.0 tok/s | 49.7 tok/s | 41.8 tok/s | 93.0% | 99.8% | 15.92 GB |
+| 64K | 724 tok/s | 31.7 tok/s | 54.8 tok/s | 45.6 tok/s | 93.0% | 100.0% | 16.33 GB |
+| 128K | 682 tok/s | 29.6 tok/s | 56.9 tok/s | 38.8 tok/s | 96.8% | 100.0% | 17.14 GB |
+| 256K | 437 tok/s | 29.3 tok/s | OOM | 39.5 tok/s | 92.2% | 100.0% | 18.48 GB |
+
+Peak RAM shows base unified memory across prefill and decode. Native MTP fits up to 128K on 24 GB RAM and hits Metal OOM at 256K. DFlash2 reaches 256K at 18.42 GB peak RAM.
+
+The `/goal` check with native MTP passed 5/5 objectives across 6 turns and 4,863 generated tokens. It averaged 64.1 tok/s decode with zero invalid tool calls and 16.28 GB peak RAM.
 
 ### `11.8 GB` (Whole Checkpoint, `ab4e537`)
 
