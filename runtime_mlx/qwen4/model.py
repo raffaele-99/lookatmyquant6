@@ -6,6 +6,7 @@ on top of the cohesive submodules in `runtime_mlx/qwen4/{cache,layers,kernels,dr
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -176,10 +177,13 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         kv_mode: str | None = None,
         ple_table: str | Path | None = None,
         gpu_expert_cache_mb: int | None = None,
+        abliterate: str | Path | None = None,
     ):
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
         self.packed_dir = Path(packed_dir)
         self._prefix_identity = uuid4().hex
+        self._abliterate_path: str | None = None
+        self._abliterate_digest: str | None = None
         self._disk_fp_cache: dict[tuple, str] = {}
         self._draft_embed_cache: tuple[mx.array, dict[int, int]] | None = None
         self._draft_embed_checked: bool = False
@@ -303,6 +307,64 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             mx.clear_cache()
 
             self._close_files = weakref.finalize(self, opened.pop_all().close)
+
+        resolved_ablit = abliterate if abliterate is not None else (os.environ.get("LAMQ_ABLITERATE") or "").strip() or None
+        if resolved_ablit is not None:
+            self.apply_abliteration(resolved_ablit)
+
+    def apply_abliteration(self, path: str | Path | None) -> int:
+        """Attach or clear a Heretic-style output-space abliteration overlay (`.safetensors`).
+
+        Each layer key pair `layer.{i}.{a|m}.u` (`[H, K]`) and `layer.{i}.{a|m}.v` (`[K, H]`)
+        applies `y <- y - (y @ u) @ v`, which is mathematically identical to orthogonalising
+        every output weight matrix (`o_proj`, `out_proj`, `down_proj`) against the refusal subspace.
+        """
+        for layer in self.layers:
+            layer._ablit_a_u = None
+            layer._ablit_a_v = None
+            layer._ablit_m_u = None
+            layer._ablit_m_v = None
+        self._abliterate_path = None
+        self._abliterate_digest = None
+        self._disk_fp_cache.clear()
+        self._prefix_identity = uuid4().hex
+        if path is None:
+            return 0
+        p = Path(path).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Abliteration overlay not found: {p}")
+        tensors = mx.load(str(p))
+        hidden = int(self.config.hidden_size)
+        attached = 0
+        for i, layer in enumerate(self.layers):
+            for side in ("a", "m"):
+                uk = f"layer.{i}.{side}.u"
+                vk = f"layer.{i}.{side}.v"
+                if uk not in tensors and vk not in tensors:
+                    continue
+                if uk not in tensors or vk not in tensors:
+                    raise ValueError(f"Incomplete abliteration pair for layer {i} ({side}) in {p}")
+                u = tensors[uk].astype(mx.bfloat16)
+                v = tensors[vk].astype(mx.bfloat16)
+                if u.ndim == 1:
+                    u = u.reshape(hidden, 1)
+                if v.ndim == 1:
+                    v = v.reshape(1, hidden)
+                if u.ndim != 2 or v.ndim != 2 or u.shape[0] != hidden or v.shape[1] != hidden or u.shape[1] != v.shape[0]:
+                    raise ValueError(
+                        f"Invalid abliteration shapes for layer {i} ({side}): u={tuple(u.shape)}, v={tuple(v.shape)}, hidden={hidden}"
+                    )
+                if side == "a":
+                    layer._ablit_a_u, layer._ablit_a_v = u, v
+                else:
+                    layer._ablit_m_u, layer._ablit_m_v = u, v
+                attached += 1
+        if attached == 0:
+            raise ValueError(f"Abliteration overlay {p} contained no matching layer.<i>.{{a,m}}.{{u,v}} tensors")
+        self._abliterate_path = str(p)
+        self._abliterate_digest = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+        self._prefix_identity = f"{uuid4().hex}:ablit={self._abliterate_digest}"
+        return attached
 
     def set_router_mode(self, mode: str) -> None:
         if not self.is_split:
@@ -700,6 +762,7 @@ def load_qwen4(
     kv_mode: str | None = None,
     ple_table: str | Path | None = None,
     gpu_expert_cache_mb: int | None = None,
+    abliterate: str | Path | None = None,
 ):
     from transformers import AutoTokenizer
 
@@ -711,6 +774,7 @@ def load_qwen4(
         kv_mode=kv_mode,
         ple_table=ple_table,
         gpu_expert_cache_mb=gpu_expert_cache_mb,
+        abliterate=abliterate,
     )
     tok = AutoTokenizer.from_pretrained(p, local_files_only=True)
     return model, tok

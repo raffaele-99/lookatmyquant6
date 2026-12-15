@@ -69,6 +69,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `--full-table`: Use the 40.96 GB BF16 n-gram table instead of the 6.88 GB compact table.
 - `--ple-table PATH_OR_REPO`: Override the n-gram table directory or Hugging Face repository.
 - `--swift`: Apply the [Swift-Qwen4 BF16 attention overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay) to a whole checkpoint.
+- `--abliterate PATH`: Apply a Qwen4 output-space abliteration overlay (`.safetensors`).
 
 ### Speculative Decoding
 
@@ -98,6 +99,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_GPU_EXPERT_CACHE_MB` (default: `0`): Set the default dynamic GPU LRU expert cache budget in MiB for split checkpoints. Whole checkpoints ignore this variable.
 - `LAMQ_GLOBAL_KV` (default: `q8_0`): Set the default KV format when `--global-kv` is omitted (`q8_0`, `bf16`, or `q4_0`).
 - `LAMQ_QWEN4_MTP_KV` (default: `q8_0`): Set native MTP drafter KV quantisation (`q8_0`, `q4_0`, or `bf16`).
+- `LAMQ_ABLITERATE` (default: unset): Set the default path to a Qwen4 abliteration overlay (`.safetensors`).
 
 ### Kernels and Repacking
 
