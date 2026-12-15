@@ -9,15 +9,9 @@
 
 ## Performance
 
-Measured on a 24 GB Apple M6 Mac mini across 4K to 256K context (`q8_0` KV):
+![Qwen4-35B-A3B Decode Speed by Context Length](docs/assets/benchmarks.png)
 
-| Checkpoint | 4K Decode (MTP / DFlash2) | 128K Decode (MTP / DFlash2) | 256K Decode (MTP / DFlash2) | Peak RAM (4K–256K) |
-|---|---:|---:|---:|---:|
-| `14.0 GB` whole | 55.0 / 51.1 tok/s | 56.9 / 38.8 tok/s | OOM / 39.5 tok/s | 15.55–18.48 GB |
-| `11.8 GB` whole | 64.6 / 71.7 tok/s | 56.0 / 47.6 tok/s | 49.0 / 44.6 tok/s | 13.25–16.43 GB |
-| `3.5+17.1 GB` split (`4 GB` cache) | 36.7 / 38.5 tok/s | 19.6 / 23.7 tok/s | 13.7 / 13.6 tok/s | 7.93–11.23 GB |
-
-Prefill reaches 611–746 tok/s on `11.8 GB` and 437–738 tok/s on `14.0 GB`. Full tables and Alibaba API accuracy live in [Benchmarks](docs/benchmarks.md).
+Full prefill, decode, Alibaba API accuracy, and peak RAM tables live in [Benchmarks](docs/benchmarks.md).
 
 ### Offloading
 
