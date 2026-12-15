@@ -146,13 +146,13 @@ def _run_prefill_and_decode_pass(
 ) -> dict[str, dict[str, Any]]:
     """Progressively prefill 0 -> max_depth once and measure decode + peak RAM at every depth."""
     eos = {tok.eos_token_id} if tok.eos_token_id is not None else set()
-    max_seq = entries[-1]["total_prompt_tokens"] + decode_tokens + 64
+    init_seq = entries[0]["total_prompt_tokens"] + decode_tokens + 64
     is_dflash2 = bool(getattr(drafter, "is_dflash2", False))
     wide = bool(drafter is not None and getattr(drafter, "needs_wide_hidden", False))
 
     pc = Qwen4PromptCache(max_entries=1, min_tokens=4)
-    cache = model.make_cache(max_seq=max_seq)
-    d_kv = drafter.make_cache(max_seq=max_seq) if drafter is not None else None
+    cache = model.make_cache(max_seq=init_seq)
+    d_kv = drafter.make_cache(max_seq=init_seq) if drafter is not None else None
     if wide and d_kv is not None:
         d_kv.start_streaming()
 
@@ -556,8 +556,8 @@ def run_accuracy_part(
     rows: dict[str, dict[str, Any]] = {}
 
     try:
-        max_len = max(len(ref_map[lbl]["prompt_ids"]) + len(ref_map[lbl]["lp_content"]) for lbl, _ in avail) + 64
-        cache = model.make_cache(max_seq=max_len)
+        init_len = len(ref_map[avail[0][0]]["prompt_ids"]) + len(ref_map[avail[0][0]]["lp_content"]) + 64
+        cache = model.make_cache(max_seq=init_len)
         prev_pids: list[int] = []
         prefix_snaps: dict[int, dict[str, Any]] = {}
 
@@ -597,6 +597,7 @@ def run_accuracy_part(
             else:
                 cache.clear()
                 reuse = 0
+            prefix_snaps.clear()
 
             # Capture 4-aligned boundary right before the non-shared suffix for the next depth!
             suffix_tail = pids[reuse:]
@@ -607,6 +608,7 @@ def run_accuracy_part(
                 next_pids = [int(x) for x in ref_map[avail[next_idx][0]]["prompt_ids"]]
                 snap_cut = _lcp_4aligned(pids, next_pids)
 
+            mx.reset_peak_memory()
             t0 = time.perf_counter()
             if snap_cut > reuse:
                 model.prefill(pids[reuse:snap_cut], cache, output_head=False)
@@ -645,6 +647,7 @@ def run_accuracy_part(
             prev_pids = pids
             t1_pct = 100.0 * top1_hits / n_eval
             t5_pct = 100.0 * top5_hits / n_eval
+            peak_gb = mx.get_peak_memory() / 1e9
             rows[lbl] = {
                 "prompt_tokens": len(pids),
                 "prompt_token_delta": sl.get("prompt_token_delta"),
@@ -652,11 +655,12 @@ def run_accuracy_part(
                 "unresolved_bytes": unresolved,
                 "top1_pct": round(t1_pct, 1),
                 "top5_pct": round(t5_pct, 1),
+                "plain_peak_metal_gb": round(peak_gb, 2),
                 "eval_s": round(dt, 1),
             }
             print(
                 f"  [accuracy] {lbl:4s} ({len(pids):6d} tok, n={n_eval}, delta={sl.get('prompt_token_delta')}) | "
-                f"Top-1={t1_pct:5.1f}% | Top-5={t5_pct:5.1f}% ({dt:.1f}s)",
+                f"Top-1={t1_pct:5.1f}% | Top-5={t5_pct:5.1f}% | peak={peak_gb:.2f}GB ({dt:.1f}s)",
                 flush=True,
             )
     finally:
