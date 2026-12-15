@@ -56,13 +56,15 @@ Peak RAM shows base unified memory across prefill and decode. Native MTP adds up
 
 The `/goal` check with DFlash2 passed 5/5 objectives across 17 turns and 20,516 generated tokens. It averaged 94.5 tok/s decode with zero invalid tool calls and 13.75 GB peak RAM.
 
-### `3.5+17.1 GB` Split (`stock` Routing, `4 GB` GPU Expert Cache)
+### `3.5+17.1 GB` Split (`stock` Routing, `4 GB` GPU Expert Cache, `2d79ffe`)
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Avg Decode (DFlash2) | Top-1 | Top-5 | Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 4K | TBD | TBD | TBD | TBD | 92.5% | 99.5% | TBD |
-| 16K | TBD | TBD | TBD | TBD | 87.5% | 99.5% | TBD |
-| 32K | TBD | TBD | TBD | TBD | 96.0% | 100.0% | TBD |
-| 64K | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 128K | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| 256K | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| 4K | 302 tok/s | 17.0 tok/s | 36.7 tok/s | 38.5 tok/s | 93.8% | 100.0% | 7.93 GB |
+| 16K | 452 tok/s | 12.5 tok/s | 22.9 tok/s | 28.7 tok/s | 95.2% | 99.5% | 8.08 GB |
+| 32K | 475 tok/s | 12.7 tok/s | 26.6 tok/s | 28.7 tok/s | 92.0% | 99.8% | 8.28 GB |
+| 64K | 506 tok/s | 11.4 tok/s | 25.4 tok/s | 30.4 tok/s | 92.8% | 100.0% | 8.70 GB |
+| 128K | 485 tok/s | 11.3 tok/s | 19.6 tok/s | 23.7 tok/s | 94.0% | 100.0% | 9.54 GB |
+| 256K | 347 tok/s | 8.8 tok/s | 13.7 tok/s | 13.6 tok/s | 91.0% | 100.0% | 11.23 GB |
+
+Peak RAM shows base unified memory across prefill and decode. Native MTP reaches 11.53 GB at 256K and slows 256K prefill to 116 tok/s.
