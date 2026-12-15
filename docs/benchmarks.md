@@ -4,8 +4,6 @@
 
 This document records numerical parity and upstream accuracy measurements for `Qwen4-35B-A3B`. Checkpoint links and memory budgets live in [qwen4-35b-a3b.md](qwen4-35b-a3b.md).
 
-Synthetic short-prompt throughput tables are excluded from this repository. Measure real-world speed with an extended one-shot agent run that reads a real file and completes all objectives in it.
-
 ## Numerical Parity vs. Upstream
 
 Measured against upstream [`42cd339`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/42cd33945fe88e9908b16f2dfe5f41d025f16cb0) (`v0.7.0`) on `Qwen4-35B-A3B-LookAtMyQuant-14.0GB`.
