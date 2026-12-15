@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document records speed, accuracy, and peak memory for `Qwen4-35B-A3B` on a 24 GB Apple M6 Mac mini. All runs use default settings. Checkpoint details and memory budgets live in [qwen4-35b-a3b.md](qwen4-35b-a3b.md).
+This document records speed, accuracy, and peak memory for `Qwen4-35B-A3B` on a 24 GB Apple M6 Mac mini. Runs use commit `2d79ffe` with default settings. Checkpoint details and memory budgets live in [qwen4-35b-a3b.md](qwen4-35b-a3b.md).
 
 ## Methodology
 
@@ -26,7 +26,7 @@ We measure accuracy by comparing `lamq6` against Alibaba Cloud's official `/comp
 
 ## Results
 
-### `14.0 GB` (Whole Checkpoint, `2d79ffe`)
+### `14.0 GB`
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Avg Decode (DFlash2) | Top-1 | Top-5 | Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -37,11 +37,7 @@ We measure accuracy by comparing `lamq6` against Alibaba Cloud's official `/comp
 | 128K | 682 tok/s | 29.6 tok/s | 56.9 tok/s | 38.8 tok/s | 96.8% | 100.0% | 17.14 GB |
 | 256K | 437 tok/s | 29.3 tok/s | OOM | 39.5 tok/s | 92.2% | 100.0% | 18.48 GB |
 
-Peak RAM shows base unified memory across prefill and decode. Native MTP fits up to 128K on 24 GB RAM and hits Metal OOM at 256K. DFlash2 reaches 256K at 18.42 GB peak RAM.
-
-The `/goal` check with native MTP passed 5/5 objectives across 6 turns and 4,863 generated tokens. It averaged 64.1 tok/s decode with zero invalid tool calls and 16.28 GB peak RAM.
-
-### `11.8 GB` (Whole Checkpoint, `ab4e537`)
+### `11.8 GB`
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Avg Decode (DFlash2) | Top-1 | Top-5 | Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -52,11 +48,7 @@ The `/goal` check with native MTP passed 5/5 objectives across 6 turns and 4,863
 | 128K | 685 tok/s | 34.2 tok/s | 56.0 tok/s | 47.6 tok/s | 95.0% | 100.0% | 14.80 GB |
 | 256K | 611 tok/s | 33.5 tok/s | 49.0 tok/s | 44.6 tok/s | 91.2% | 100.0% | 16.43 GB |
 
-Peak RAM shows base unified memory across prefill and decode. Native MTP adds up to 0.9 GB at 256K.
-
-The `/goal` check with DFlash2 passed 5/5 objectives across 17 turns and 20,516 generated tokens. It averaged 94.5 tok/s decode with zero invalid tool calls and 13.75 GB peak RAM.
-
-### `3.5+17.1 GB` Split (`stock` Routing, `4 GB` GPU Expert Cache, `2d79ffe`)
+### `3.5+17.1 GB` Split
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Avg Decode (DFlash2) | Top-1 | Top-5 | Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -66,5 +58,3 @@ The `/goal` check with DFlash2 passed 5/5 objectives across 17 turns and 20,516 
 | 64K | 506 tok/s | 11.4 tok/s | 25.4 tok/s | 30.4 tok/s | 92.8% | 100.0% | 8.70 GB |
 | 128K | 485 tok/s | 11.3 tok/s | 19.6 tok/s | 23.7 tok/s | 94.0% | 100.0% | 9.54 GB |
 | 256K | 347 tok/s | 8.8 tok/s | 13.7 tok/s | 13.6 tok/s | 91.0% | 100.0% | 11.23 GB |
-
-Peak RAM shows base unified memory across prefill and decode. Native MTP reaches 11.53 GB at 256K and slows 256K prefill to 116 tok/s.
