@@ -326,6 +326,10 @@ def test_dflash2_adaptive_verify_selector_and_nucleus_matching():
     k_cliff = _select_optimal_verify_len(cliff)
     assert 3 <= k_cliff <= 4
 
+    # Split checkpoints use a steeper verify cost curve and prefer shorter blocks under uncertainty.
+    mid = np.array([0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68], dtype=np.float64)
+    assert _select_optimal_verify_len(mid, is_split=True) <= _select_optimal_verify_len(mid, is_split=False)
+
     # Nucleus + top-k truncation produces a valid normalized probability vector with expected support.
     raw = np.array([0.50, 0.25, 0.15, 0.05, 0.03, 0.02], dtype=np.float64)
     q_p = _apply_nucleus_topk_np(raw, top_p=0.80, top_k=0)

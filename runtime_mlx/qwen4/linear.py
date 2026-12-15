@@ -508,37 +508,57 @@ class PackedQwen4LMHeadMLX:
         _flush()
         mx.eval(self.inv_perm)
 
-        # Lossless draft-only frequency-bucket pruning (0 extra weight RAM!):
-        # Buckets 0..9 hold the 65,812 hottest tokens (~98-100% coverage) in ~90 MB vs 385 MB full head!
-        n_draft_bk = int(os.environ.get("LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS", "10"))
-        if (
-            n_draft_bk >= 2
-            and len(self._fast_groups) == 2
-            and self._fast_groups[0]["kind"] == "single"
-            and self._fast_groups[1]["kind"] == "stage"
-            and n_draft_bk < len(self.buckets)
-        ):
-            stage_mats = n_draft_bk - 1
+        def _build_draft_cfg(n_bk: int) -> tuple[int, int, mx.array, np.ndarray] | None:
+            if not (
+                n_bk >= 2
+                and len(self._fast_groups) == 2
+                and self._fast_groups[0]["kind"] == "single"
+                and self._fast_groups[1]["kind"] == "stage"
+                and n_bk < len(self.buckets)
+            ):
+                return None
+            stage_mats = n_bk - 1
             stage_rows = sum(self._fast_groups[1]["bucket_rows"][:stage_mats])
             total_draft = int(self._fast_groups[0]["bucket"]["m"]) + stage_rows
             draft_ids_np = full_order[:total_draft].copy()
             d_ids = mx.array(draft_ids_np, dtype=mx.int32)
             mx.eval(d_ids)
-            self._draft_cfg = (stage_mats, stage_rows, d_ids)
-            self._draft_ids_np = draft_ids_np
+            return stage_mats, stage_rows, d_ids, draft_ids_np
+
+        # Lossless draft-only frequency-bucket pruning (0 extra weight RAM!):
+        # MTP defaults to 10 buckets (65,812 rows); DFlash2 defaults to 11 buckets (131,348 rows, 0.00 AL loss).
+        n_draft_bk = int(os.environ.get("LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS", "10"))
+        cfg_std = _build_draft_cfg(n_draft_bk)
+        if cfg_std is not None:
+            self._draft_cfg = cfg_std[:3]
+            self._draft_ids_np = cfg_std[3]
+
+        n_wide_bk = int(os.environ.get("LAMQ_QWEN4_DFLASH2_VOCAB_BUCKETS", "11"))
+        self._wide_draft_cfg: tuple[int, int, mx.array] | None = None
+        if n_wide_bk == n_draft_bk:
+            self._wide_draft_cfg = self._draft_cfg
+        else:
+            cfg_wide = _build_draft_cfg(n_wide_bk)
+            if cfg_wide is not None:
+                self._wide_draft_cfg = cfg_wide[:3]
 
     @property
     def can_draft_vocab(self) -> bool:
         return self._draft_cfg is not None and self._repacked_q is None
 
     @property
+    def can_wide_draft_vocab(self) -> bool:
+        return self._wide_draft_cfg is not None and self._repacked_q is None
+
+    @property
     def draft_vocab_ids_np(self) -> np.ndarray | None:
         return self._draft_ids_np if self.can_draft_vocab else None
 
-    def draft_logits(self, x: mx.array) -> tuple[mx.array, mx.array]:
+    def draft_logits(self, x: mx.array, *, wide: bool = False) -> tuple[mx.array, mx.array]:
         """Fast small-T (`T=1..8`) draft-only logits over the top frequency buckets (zero inv_perm, zero extra weight RAM)."""
-        assert self._draft_cfg is not None
-        stage_mats, stage_rows, d_ids = self._draft_cfg
+        cfg = self._wide_draft_cfg if (wide and self._wide_draft_cfg is not None) else self._draft_cfg
+        assert cfg is not None
+        stage_mats, stage_rows, d_ids = cfg
         orig = x.shape[:-1]
         x2 = x.reshape(-1, self.D)
         T = int(x2.shape[0])

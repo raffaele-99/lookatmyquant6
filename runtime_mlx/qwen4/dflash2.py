@@ -19,19 +19,22 @@ from .cache import _grown_capacity, _pad_capacity
 
 QWEN4_DFLASH2_REPO = "incoai/Qwen4-35B-A3B-DFlash2"
 _RING_ROLLBACK_SLACK = 16
-# Measured M6 cycle cost profile (draft + target verify) for verify lengths k=1..7 (T=2..8).
+# Measured M6 cycle cost profiles (draft + target verify) for verify lengths k=1..7 (T=2..8).
 _DFLASH2_CYCLE_COST_MS = np.array([33.0, 35.5, 38.5, 42.0, 46.0, 49.5, 50.5], dtype=np.float64)
+_DFLASH2_SPLIT_CYCLE_COST_MS = np.array([72.0, 92.0, 112.0, 134.0, 158.0, 182.0, 206.0], dtype=np.float64)
 
 
 def _use_adaptive_verify() -> bool:
     return os.environ.get("LAMQ_QWEN4_DFLASH2_ADAPTIVE_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-def _verify_cost_profile(gamma: int) -> np.ndarray:
-    if gamma <= _DFLASH2_CYCLE_COST_MS.shape[0]:
-        return _DFLASH2_CYCLE_COST_MS[:gamma]
-    extra = np.arange(1, gamma - _DFLASH2_CYCLE_COST_MS.shape[0] + 1, dtype=np.float64) * 3.5
-    return np.concatenate([_DFLASH2_CYCLE_COST_MS, _DFLASH2_CYCLE_COST_MS[-1] + extra])
+def _verify_cost_profile(gamma: int, *, is_split: bool = False) -> np.ndarray:
+    base = _DFLASH2_SPLIT_CYCLE_COST_MS if is_split else _DFLASH2_CYCLE_COST_MS
+    if gamma <= base.shape[0]:
+        return base[:gamma]
+    step = 24.0 if is_split else 3.5
+    extra = np.arange(1, gamma - base.shape[0] + 1, dtype=np.float64) * step
+    return np.concatenate([base, base[-1] + extra])
 
 
 def _select_optimal_verify_len(
@@ -39,6 +42,7 @@ def _select_optimal_verify_len(
     *,
     min_k: int = 2,
     alpha: float = 1.4,
+    is_split: bool = False,
 ) -> int:
     """Pick verify length `k* in [min_k..gamma]` maximising expected tokens/ms under measured verify costs."""
     gamma = int(step_probs.shape[0])
@@ -46,7 +50,7 @@ def _select_optimal_verify_len(
         return gamma
     surv = np.cumprod(np.power(np.clip(step_probs, 1e-6, 1.0), alpha))
     exp_toks = 1.0 + np.cumsum(surv)
-    rates = exp_toks / _verify_cost_profile(gamma)
+    rates = exp_toks / _verify_cost_profile(gamma, is_split=is_split)
     return int(np.argmax(rates[min_k - 1 :])) + min_k
 
 
@@ -104,8 +108,14 @@ def _parse_codebook_bits(selector_rank: int) -> int:
     return bits
 
 
-def _use_draft_vocab_candidates() -> bool:
-    return os.environ.get("LAMQ_QWEN4_DFLASH2_DRAFT_VOCAB", "0").strip().lower() in ("1", "true", "yes", "on")
+def _use_draft_vocab_candidates() -> str:
+    """Return `'wide'` (default, 11-bucket 131K), `'std'` (explicit `1`), or `'full'` (`0`)."""
+    raw = os.environ.get("LAMQ_QWEN4_DFLASH2_DRAFT_VOCAB", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return "full"
+    if raw in ("1", "true", "yes", "on"):
+        return "std"
+    return "wide"
 
 
 def _quantize_linear(weight_bf16: mx.array, bits: int) -> tuple[Any, ...]:
@@ -779,8 +789,13 @@ class Qwen4DFlash2MLX:
     def _topk_candidates(self, pred_hidden: mx.array, target: Any) -> tuple[mx.array, mx.array]:
         """Project `[1, gamma, H]` through target `lm_head` -> `(cand_ids [gamma, K], unary_vals [gamma, K])`."""
         k = self.selector_top_k
-        if self.use_draft_vocab_candidates and getattr(target.lm_head, "can_draft_vocab", False):
-            logits_3d, d_ids = target.lm_head.draft_logits(pred_hidden)
+        head = target.lm_head
+        use_wide = self.use_draft_vocab_candidates == "wide" and getattr(head, "can_wide_draft_vocab", False)
+        use_std = self.use_draft_vocab_candidates == "std" and (
+            getattr(head, "can_wide_draft_vocab", False) or getattr(head, "can_draft_vocab", False)
+        )
+        if use_wide or use_std:
+            logits_3d, d_ids = head.draft_logits(pred_hidden, wide=True)
             logits = logits_3d[0]
             local_ids = block_topk_indices(logits, k)
             if local_ids is None:
@@ -788,7 +803,7 @@ class Qwen4DFlash2MLX:
             vals = mx.take_along_axis(logits, local_ids, axis=-1)
             cand_ids = d_ids[local_ids]
         else:
-            logits = target.lm_head(pred_hidden)[0]
+            logits = head(pred_hidden)[0]
             cand_ids = block_topk_indices(logits, k)
             if cand_ids is None:
                 cand_ids = mx.argpartition(-logits, k, axis=-1)[:, :k]
@@ -901,6 +916,7 @@ class Qwen4DFlash2MLX:
             pred_hidden, cand_ids, unary_vals, anchor_id, extra_eval=extra_eval
         )
         do_adapt = bool(adaptive and self.adaptive_verify and gamma > 2)
+        is_split = bool(getattr(target, "is_split", False))
 
         if not sampling:
             path = np.empty(gamma, dtype=np.int64)
@@ -914,7 +930,7 @@ class Qwen4DFlash2MLX:
                     r64 = row.astype(np.float64)
                     ex = np.exp(r64 - r64[idx])
                     step_p[e] = 1.0 / float(ex.sum())
-            k_out = _select_optimal_verify_len(step_p) if step_p is not None else gamma
+            k_out = _select_optimal_verify_len(step_p, is_split=is_split) if step_p is not None else gamma
             draft_ids = [int(cand_np[e, path[e]]) for e in range(k_out)]
             return draft_ids, None, None
 
@@ -941,7 +957,7 @@ class Qwen4DFlash2MLX:
                 c_row = c_row - np.max(c_row)
                 cp = np.exp(c_row)
                 step_p[e] = 1.0 / float(cp.sum())
-        k_out = _select_optimal_verify_len(step_p) if step_p is not None else gamma
+        k_out = _select_optimal_verify_len(step_p, is_split=is_split) if step_p is not None else gamma
         draft_ids = [int(cand_np[e, path[e]]) for e in range(k_out)]
         return (
             draft_ids,

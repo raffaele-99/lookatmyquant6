@@ -135,6 +135,24 @@ Measured on Apple M6 24 GB over 160 tokens with `--global-kv q8_0`. Runs enable 
 | `3.5+17.1 GB` (`mb=4096`), math | Sampled | 56.81 tok/s | 67.41 tok/s | +18.7% | 7.72 GB |
 | `3.5+17.1 GB` (`mb=4096`), code generation (3-seed mean) | Sampled | 32.10 tok/s | 37.04 tok/s | +15.4% | 7.72 GB |
 
+## DFlash2 Parallel Block-Diffusion Drafting (`fcf19af` / `394b6c8`, `11.8 GB`)
+
+Measured on Apple M6 24 GB with `Qwen4-35B-A3B-LookAtMyQuant-11.8GB`, `--global-kv q8_0`, and `incoai/Qwen4-35B-A3B-DFlash2`. Defaults use `Q6` linears, `Q4` GPU codebooks (`72 MB`), adaptive verification (`2` to `7`), and an 11-bucket (`131K`) shortlist. Sampled runs use `temp=1.0`, `top_p=0.95`, and `top_k=20`.
+
+| Workload | Mode | Native Adaptive MTP | `DFlash2` | Gain | `DFlash2` Active / Peak Metal |
+|---|---|---:|---:|---:|---:|
+| Short math (160 tok) | Greedy | 98.9 tok/s | 119.6–135.5 tok/s | +20.9–37.0% | 12.34 / 12.59 GB |
+| Short math (160 tok) | Sampled | 84.1 tok/s | 112.2–126.1 tok/s | +33.4–49.9% | 12.34 / 12.59 GB |
+| Short code gen (3-seed) | Sampled | 76.0 tok/s | 85.3 tok/s | +12.2% | 12.34 / 12.59 GB |
+| Short code edit (`PromptLookup`) | Greedy | 155.1 tok/s | 192.5 tok/s | +24.1% | 12.34 / 12.82 GB |
+| Short code edit (`PromptLookup`) | Sampled | 189.6 tok/s | 192.3 tok/s | +1.4% | 12.34 / 12.82 GB |
+| Short QA (160 tok) | Greedy | 51.8 tok/s | 63.6 tok/s | +22.8% | 12.34 / 12.82 GB |
+| Short QA (160 tok) | Sampled | 51.3 tok/s | 54.7–56.5 tok/s | +6.6–10.1% | 12.34 / 12.82 GB |
+| 16K real context (16,127 tok) | Sampled | 53.4 tok/s (14.08 GB) | 66.4 tok/s (13.71 GB) | +24.3% | -370 MB peak |
+| 256K live KV (262,144 tok) | Draft / RAM | 17.87 ms (3 tok), 16.63 GB | 6.09 ms (7 tok), 15.60 GB | -1.03 GB RAM | 15.60 / 16.01 GB |
+
+`DFlash2` saves `340 MB` active RAM at short context (`12.34 GB` vs. `12.68 GB`) and `1.03 GB` at 256K.
+
 ## Upstream Accuracy and Baseline Speeds (`v0.6.2`, [`c705297`](https://github.com/ShinMegamiBoson/lookatmyquant/commit/c7052976b2e339d11df8c60a36a0f61f44385819))
 
 Suite: 1,419 completions at `xhigh` (`max_tokens=128,000`, `temp=1.0`, `top_p=0.95`, `top_k=20`).

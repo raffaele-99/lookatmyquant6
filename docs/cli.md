@@ -115,7 +115,8 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_DFLASH2_GPU_CODEBOOKS` (default: auto): Legacy toggle (`0` for `mmap`, `1` for BF16 GPU codebooks).
 - `LAMQ_QWEN4_DFLASH2_BLOCK_SIZE` (default: checkpoint `8`): Override the `DFlash2` parallel block length (`2` to `8`).
 - `LAMQ_QWEN4_DFLASH2_ADAPTIVE_VERIFY` (default: `1`): Truncate `DFlash2` verification length from selector confidence (`2` to `7`). Set `0` to disable.
-- `LAMQ_QWEN4_DFLASH2_DRAFT_VOCAB` (default: `0`): Set `1` to score `DFlash2` candidates with the pruned draft vocabulary.
+- `LAMQ_QWEN4_DFLASH2_DRAFT_VOCAB` (default: `1`): Score `DFlash2` candidates with the `131,348`-row shortlist (`11` buckets). Set `0` for the full head.
+- `LAMQ_QWEN4_DFLASH2_VOCAB_BUCKETS` (default: `11`): Frequency buckets scored by `DFlash2` (`11` equals `131,348` rows).
 
 ## Python API
 
