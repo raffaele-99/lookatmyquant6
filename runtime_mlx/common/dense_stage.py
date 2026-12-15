@@ -1462,8 +1462,8 @@ class DenseStage:
 
     def _matmul_small(self, x: mx.array, tokens: int, n_mats: int, rows: int) -> mx.array:
         if rows >= 131072 and _has_mpp():
-            # 32 simdgroups/TG saturates M5/M6 bandwidth on the 248K lm_head for T=1..8.
-            rps, sg, ntg = 2, 32, 320
+            # T>=7 spills registers at rps=2; rps=1 x 640 TGs cuts T=7/T=8 lm_head latency ~20%.
+            rps, sg, ntg = (1, 32, 640) if tokens >= 7 else (2, 32, 320)
         elif rows >= 65536 and _has_mpp():
             # 16 simdgroups x 640 TGs minimizes 65K draft_logits latency on M5/M6.
             rps, sg, ntg = 2, 16, 640
