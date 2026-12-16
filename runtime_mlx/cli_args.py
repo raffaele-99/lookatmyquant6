@@ -106,12 +106,6 @@ def add_qwen4_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="apply the Swift-Qwen4-35B-A3B BF16 attention overlay (whole checkpoints only)",
     )
-    parser.add_argument(
-        "--abliterate",
-        metavar="PATH",
-        default=None,
-        help="path to a Qwen4 output-space abliteration overlay (.safetensors) (default: LAMQ_ABLITERATE or off)",
-    )
 
 
 def validate_qwen4_args(args: argparse.Namespace) -> None:
@@ -158,8 +152,6 @@ def qwen4_load_kwargs(args: argparse.Namespace) -> dict:
         options["vision_mode"] = args.vision_mode
     if getattr(args, "swift", False):
         options["swift"] = True
-    if getattr(args, "abliterate", None) is not None:
-        options["abliterate"] = args.abliterate
     return options
 
 

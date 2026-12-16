@@ -217,7 +217,6 @@ def load(
     ple_table: str | Path | None = None,
     gpu_expert_cache_mb: int | None = None,
     swift: bool = False,
-    abliterate: str | Path | None = None,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
     if swift:
@@ -248,8 +247,6 @@ def load(
         from .qwen4 import load_qwen4
 
         extra = {} if gpu_expert_cache_mb is None else {"gpu_expert_cache_mb": int(gpu_expert_cache_mb)}
-        if abliterate is not None:
-            extra["abliterate"] = abliterate
         return load_qwen4(
             directory,
             kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "q8_0"),
@@ -553,7 +550,6 @@ class Runtime:
         vision: str | Path | None = None,
         vision_mode: str = "auto",
         swift: bool = False,
-        abliterate: str | Path | None = None,
     ) -> Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
         if swift:
@@ -586,8 +582,6 @@ class Runtime:
             from .qwen4 import load_qwen4, load_qwen4_drafter_mlx
 
             extra = {} if gpu_expert_cache_mb is None else {"gpu_expert_cache_mb": int(gpu_expert_cache_mb)}
-            if abliterate is not None:
-                extra["abliterate"] = abliterate
             m, tok = load_qwen4(
                 model_path,
                 kv_mode=global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV", "q8_0"),

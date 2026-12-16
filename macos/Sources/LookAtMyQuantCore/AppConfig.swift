@@ -33,7 +33,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var drafter: String?
     public var fullTable: Bool
     public var swiftOverlay: Bool
-    public var abliterate: String?
     public var capacity: Int
     public var temp: Double?
     public var topP: Double?
@@ -64,7 +63,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         drafter: String? = nil,
         fullTable: Bool = false,
         swiftOverlay: Bool = false,
-        abliterate: String? = nil,
         capacity: Int = AppConfig.defaultCapacity,
         temp: Double? = nil,
         topP: Double? = nil,
@@ -93,7 +91,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.drafter = Self.normalizedOptionalPath(drafter)
         self.fullTable = fullTable
         self.swiftOverlay = swiftOverlay
-        self.abliterate = Self.normalizedOptionalPath(abliterate)
         self.capacity = Self.normalizedCapacity(capacity)
         self.temp = temp
         self.topP = topP
@@ -124,7 +121,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case drafter
         case fullTable = "full_table"
         case swiftOverlay = "swift_overlay"
-        case abliterate
         case capacity
         case temp
         case topP = "top_p"
@@ -158,7 +154,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.drafter = Self.normalizedOptionalPath(try c.decodeIfPresent(String.self, forKey: .drafter))
         self.fullTable = try c.decodeIfPresent(Bool.self, forKey: .fullTable) ?? defaults.fullTable
         self.swiftOverlay = try c.decodeIfPresent(Bool.self, forKey: .swiftOverlay) ?? defaults.swiftOverlay
-        self.abliterate = Self.normalizedOptionalPath(try c.decodeIfPresent(String.self, forKey: .abliterate))
         self.capacity = Self.normalizedCapacity(try c.decodeIfPresent(Int.self, forKey: .capacity) ?? defaults.capacity)
         self.temp = try c.decodeIfPresent(Double.self, forKey: .temp)
         self.topP = try c.decodeIfPresent(Double.self, forKey: .topP)

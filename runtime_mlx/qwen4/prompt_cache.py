@@ -114,7 +114,6 @@ def _qwen4_disk_fingerprint(model: Any, drafter: Any = None) -> str:
     ple_identity = getattr(ple_reader, "cache_identity", None)
     ple_id_str = json.dumps(ple_identity, separators=(",", ":")) if ple_identity is not None else ""
     repack_cfg = getattr(model, "_repack_config", None)
-    ablit_digest = getattr(model, "_abliterate_digest", None)
     drafter_key = (
         (
             type(drafter).__name__,
@@ -132,7 +131,6 @@ def _qwen4_disk_fingerprint(model: Any, drafter: Any = None) -> str:
         ple_id_str,
         repack_cfg,
         ov_parts,
-        ablit_digest,
         drafter_key,
     )
     fp_cache = getattr(model, "_disk_fp_cache", None)
@@ -159,8 +157,6 @@ def _qwen4_disk_fingerprint(model: Any, drafter: Any = None) -> str:
     h.update(f"|router={model.active_router_mode}|kv={model.kv_mode}|ple={ple_tag}".encode())
     if ple_id_str:
         h.update(f"|ple_id={ple_id_str}".encode())
-    if ablit_digest:
-        h.update(f"|ablit={ablit_digest}".encode())
     if repack_cfg is not None:
         h.update(f"|repack={repack_cfg[0]},{repack_cfg[1]},{repack_cfg[2]}".encode())
     if drafter is not None:

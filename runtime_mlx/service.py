@@ -68,7 +68,6 @@ class ServiceConfig:
     drafter: str | None = None
     full_table: bool = False
     swift_overlay: bool = False
-    abliterate: str | None = None
     capacity: int = DEFAULT_CAPACITY
     temp: float | None = None
     top_p: float | None = None
@@ -104,8 +103,6 @@ class ServiceConfig:
         fields["drafter"] = (str(raw_drafter).strip() or None) if raw_drafter is not None else None
         fields["full_table"] = bool(fields["full_table"])
         fields["swift_overlay"] = bool(fields["swift_overlay"])
-        raw_ablit = fields.get("abliterate")
-        fields["abliterate"] = (str(raw_ablit).strip() or None) if raw_ablit is not None else None
         fields["capacity"] = snap_capacity(fields["capacity"])
         fields["prompt_cache_gb"] = float(fields["prompt_cache_gb"])
         if fields["context"] is not None:
@@ -253,8 +250,6 @@ def build_serve_argv(cfg: ServiceConfig) -> list[str]:
         argv.append("--full-table")
     if cfg.swift_overlay:
         argv.append("--swift")
-    if cfg.abliterate:
-        argv.extend(["--abliterate", str(Path(cfg.abliterate).expanduser())])
     if cfg.capacity != DEFAULT_CAPACITY:
         argv.extend(["--capacity", str(snap_capacity(cfg.capacity))])
     if cfg.temp is not None:

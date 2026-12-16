@@ -179,10 +179,6 @@ class Qwen4DecoderLayerMLX:
         self.layer_idx = layer_idx
         self.cfg = cfg
         self.layer_type = cfg.layer_types[layer_idx]
-        self._ablit_a_u: mx.array | None = None
-        self._ablit_a_v: mx.array | None = None
-        self._ablit_m_u: mx.array | None = None
-        self._ablit_m_v: mx.array | None = None
         pref = prefix or f"model.language_model.layers.{layer_idx}"
         dense_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "6"))
 
@@ -888,8 +884,6 @@ class Qwen4DecoderLayerMLX:
                 h_in, cos, sin, cos_table, sin_table, cache=cache, start_pos=start_pos, record_hist=record_hist,
                 custom_rope=custom_rope,
             )
-        if self._ablit_a_u is not None:
-            a_out = a_out - (a_out @ self._ablit_a_u) @ self._ablit_a_v
         if can_fuse_cn and self.mlp_hc.hc_norm.dtype == mx.bfloat16:
             bt = hyper_in.shape[0] * hyper_in.shape[1]
             hidden_states, mlp_h_norm = _q4_hc_combine_norm_k(
@@ -905,8 +899,6 @@ class Qwen4DecoderLayerMLX:
 
         h_in, hyper_in, inj = self.mlp_hc(hidden_states, h_norm=mlp_h_norm)
         m_out = self.mlp(h_in, is_gpu=is_gpu)
-        if self._ablit_m_u is not None:
-            m_out = m_out - (m_out @ self._ablit_m_u) @ self._ablit_m_v
         if next_norm_w is not None:
             if can_fuse_cn and next_norm_w.dtype == mx.bfloat16:
                 # MTP reads every residual, but only the final prompt block used the
