@@ -9,20 +9,22 @@
   <img src="docs/assets/benchmarks.png" alt="LamQ6 vs upstream on M6 with Qwen4-35B-A3B 11.8 GB. At 256K, LamQ6 prefilled 11.55× faster. LamQ6 decoded 48.96 tokens/s at 256K. The upstream run crashed during decode.">
 </picture>
 
-# LookAtMyQuant-6 
+## LamQ6
 
-`lamq6` is an MLX-focused fork of [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant). 
+**LamQ6** is a specialised fork of [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant).
 
-*(Upstream offers MLX support, but its attention is divided.)*
+It focuses solely on optimising Qwen4's performance on a baseline M6.
 
 > [!NOTE]
-> This fork is only optimised for Qwen4-35B-A3B.
+> If you want pure speed and don't care about quality, you shouldn't use this fork.
+>
+> This is because I don't push changes that degrade LamQ6's Top-K adherence. This keeps output quality identical to upstream, but leaves considerable speed gains on the table.
 
 ## Performance
 
-Full prefill, decode, Alibaba API accuracy, and peak RAM tables live in [Benchmarks](docs/benchmarks.md).
+Detailed performance numbers are in [Benchmarks](docs/benchmarks.md).
 
-### Offloading
+## Offloading
 
 Since these memory-saving methods rely on SSD offloading, I would recommend running everything off of an external SSD to prevent wearing down your internal drive. An external drive is easier to replace than an internal one.
 
@@ -48,11 +50,13 @@ uv pip install -e .
 
 ## Usage 
 
-Installation carries a `lamq6` binary, which is used to generate locally and to serve a model over HTTP.
+Installation carries a `lamq6` binary. You can use this to both generate locally and to serve a model over HTTP.
 
-You'll need to pick a model. Valid `<model>` strings are listed [upstream](https://github.com/ShinMegamiBoson/lookatmyquant).
-
-Also, unless you specify otherwise, the binary will check your Mac's hardware to auto-adjust some settings at runtime. See [CLI & Python API](docs/cli.md#hardware-aware-defaults) for all defaults and options.
+Some things:
+- You'll need to pick a model. Valid `<model>` strings are listed [upstream](https://github.com/ShinMegamiBoson/lookatmyquant).
+- By default, the binary will check your Mac's hardware to auto-adjust some settings at runtime.
+  - See [CLI & Python API](docs/cli.md#hardware-aware-defaults) for all defaults and options.
+- You can also install the optional [macOS menu bar app](#macos-menu-bar-app) to manage the server outside of the CLI.
 
 ### Generating 
 
@@ -71,24 +75,24 @@ The CLI offers a server with both OpenAI and Anthropic endpoints.
 lamq6 serve <model>
 ```
 
-You can enable prompt caching by passing your desired cache location. **I strongly recommend doing this**.
+You can enable prompt caching by passing your desired cache location. 
 
 ```sh
 lamq6 serve <model> --prompt-cache-dir /path/to/prompt-cache
 ```
 
-You will lose a lot of performance without prompt caching. 
+**I strongly recommend doing this**. You will lose a lot of performance without prompt caching. 
 
 
 ### macOS Menu Bar App
 
-Build and install the native macOS menu bar app (`LookAtMyQuant-6.app`):
+After installing the CLI, you can build and install the native macOS menu bar app (`LookAtMyQuant-6.app`) with:
 
 ```sh
 lamq6 app --build --install
 ```
 
-See [macOS App & Service](docs/macos-app.md) for onboarding, Start on Login, and `lamq6 service`.
+See [macOS App & Service](docs/macos-app.md) for further details.
 
 
 ### Python API
