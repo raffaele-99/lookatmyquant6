@@ -77,6 +77,7 @@ struct PopoverView: View {
         .padding(14)
         .frame(width: 324)
         .onAppear {
+            serverManager.syncConfigIfChangedExternally()
             Task { await serverManager.refreshTailscaleState() }
         }
         .confirmationDialog(

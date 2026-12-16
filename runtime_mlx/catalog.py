@@ -240,6 +240,34 @@ def lookup_variant(repo_id: str) -> Qwen4Variant | None:
     return _BY_REPO.get(repo_id) or _BY_FULL_REPO.get(repo_id)
 
 
+def resolve_variant_shorthand(spec: str) -> Qwen4Variant | None:
+    """Resolve a friendly checkpoint shorthand (`18.6gb`, `14gb`, `11.8gb`, `5.3gb`, `3.5gb`) or repo ID."""
+    direct = lookup_variant(spec)
+    if direct is not None:
+        return direct
+    key = spec.strip().lower().replace(" ", "").replace("_", "-")
+    if not key:
+        return None
+    aliases: dict[str, str] = {
+        "18.6": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB",
+        "18.6gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB",
+        "14": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
+        "14.0": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
+        "14gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
+        "14.0gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
+        "11.8": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB",
+        "11.8gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB",
+        "5.3": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB",
+        "5.3gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB",
+        "5.3-17.5gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-5.3-17.5GB",
+        "3.5": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB",
+        "3.5gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB",
+        "3.5-17.1gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB",
+    }
+    repo = aliases.get(key)
+    return _BY_REPO.get(repo) if repo else None
+
+
 def hf_home_dir(hf_home: str | Path | None = None) -> Path:
     """Resolve the Hugging Face root directory without mutating environment state."""
     if hf_home:

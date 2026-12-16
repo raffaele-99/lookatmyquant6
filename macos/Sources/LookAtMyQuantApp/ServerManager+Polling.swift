@@ -16,6 +16,7 @@ extension ServerManager {
     }
 
     public func pollStatusOnce() async {
+        syncConfigIfChangedExternally()
         var request = URLRequest(url: config.statusURL)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.timeoutInterval = 1.2

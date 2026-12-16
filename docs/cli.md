@@ -9,7 +9,8 @@
 - `lamq6 generate <model>`: Generate a single completion from `-p` or stdin.
 - `lamq6 chat <model>`: Run an interactive multi-turn terminal session.
 - `lamq6 serve <model>`: Start the HTTP server (see [HTTP Server](server.md)).
-- `lamq6 service <action>`: Manage the macOS LaunchAgent background server (see [macOS App and Service](macos-app.md)).
+- `lamq6 status`: Show live status of the menu bar app or background server.
+- `lamq6 service <action>`: Control the menu bar app or background server (see [macOS App and Service](macos-app.md)).
 - `lamq6 app`: Build, install, or launch the native macOS menu bar app (see [macOS App and Service](macos-app.md)).
 - `lamq6 benchmark <model>`: Measure prefill and decode throughput for a prompt.
 - `lamq6 info <model>`: Print checkpoint metadata without loading weights.

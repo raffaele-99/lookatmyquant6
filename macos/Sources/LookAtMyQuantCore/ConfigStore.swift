@@ -66,4 +66,12 @@ public final class ConfigStore: Sendable {
     public func exists() -> Bool {
         FileManager.default.fileExists(atPath: fileURL.path)
     }
+
+    /// Returns the filesystem modification date of `config.json` for external-edit detection.
+    public func modificationDate() -> Date? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path) else {
+            return nil
+        }
+        return attrs[.modificationDate] as? Date
+    }
 }

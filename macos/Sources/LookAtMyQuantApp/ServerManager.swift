@@ -124,6 +124,7 @@ public final class ServerManager: ObservableObject {
     var noticeTask: Task<Void, Never>?
     var capacityUpdateTask: Task<Void, Never>?
     var isEditingCapacity = false
+    var lastConfigModDate: Date?
     var serviceRunSupportCache: [String: Bool] = [:]
     var launchGraceDeadline: Date?
 
@@ -135,6 +136,7 @@ public final class ServerManager: ObservableObject {
         let swiftRec = ModelCatalog.recommend(for: detectedHardware, swiftOverlay: true)
 
         self.config = loadedConfig
+        self.lastConfigModDate = configStore.modificationDate()
         self.hardware = detectedHardware
         self.recommendation = rec
         self.swiftRecommendation = swiftRec
@@ -168,6 +170,7 @@ public final class ServerManager: ObservableObject {
     public func saveConfig() {
         do {
             try configStore.save(config)
+            lastConfigModDate = configStore.modificationDate()
         } catch {
             logger.error("Failed to save config.json: \(error.localizedDescription, privacy: .public)")
             showNotice("Could not save config: \(error.localizedDescription)")
@@ -179,7 +182,25 @@ public final class ServerManager: ObservableObject {
 
     public func reloadConfigFromDisk() {
         config = configStore.load()
+        lastConfigModDate = configStore.modificationDate()
         refreshEnvironment()
+    }
+
+    /// Reloads `config.json` if an external CLI command updated it on disk.
+    public func syncConfigIfChangedExternally() {
+        guard !isEditingCapacity, !isActionInFlight, capacityUpdateTask == nil else {
+            return
+        }
+        guard let diskDate = configStore.modificationDate() else { return }
+        if lastConfigModDate == nil || diskDate > lastConfigModDate! {
+            let loaded = configStore.load()
+            lastConfigModDate = diskDate
+            if loaded != config {
+                config = loaded
+                evaluateStorageGuard()
+                refreshOfflineCacheAndDownloads()
+            }
+        }
     }
 
     public func refreshEnvironment() {

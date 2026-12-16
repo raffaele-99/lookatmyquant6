@@ -408,12 +408,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.set_defaults(func=_cmd_audit)
 
     from .server import add_serve_args
-    from .service import add_app_command, add_service_command
+    from .service import add_app_command, add_service_command, add_status_command
 
     p_serve = sub.add_parser("serve", help="OpenAI- and Anthropic-compatible HTTP server")
     add_serve_args(p_serve)
     p_serve.set_defaults(func=_cmd_serve)
 
+    add_status_command(sub)
     add_service_command(sub)
     add_app_command(sub)
     add_benchmark_command(sub)

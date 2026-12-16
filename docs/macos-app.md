@@ -7,7 +7,7 @@ LookAtMyQuant-6 provides two macOS management layers on top of `lamq6 serve`.
 - **Menu Bar App (`LookAtMyQuant-6.app`):** A native SwiftUI and AppKit application for starting, stopping, and monitoring local `Qwen4-35B-A3B` serving.
 - **Background Service (`lamq6 service`):** A user `launchd` LaunchAgent manager for headless background serving and start-on-login.
 
-Both layers share one JSON configuration file and one log file. Changes made in the app apply to `lamq6 service` immediately.
+Both layers share one JSON configuration file and one log file. Changes made in either the app or the CLI sync automatically.
 
 See [HTTP Server](server.md) for API routes and [Qwen4-35B-A3B](qwen4-35b-a3b.md) for checkpoint details.
 
@@ -132,19 +132,23 @@ lamq6 service install \
 
 ### Subcommands
 
+- `lamq6 status`: Shortcut for `lamq6 service status`. Pass `-w` to live-watch or `--json` for machine output.
+- `lamq6 service status`: Show server state, manager, memory, speed, Tailscale status, and prompt cache usage.
+- `lamq6 service start` (`load`): Start the server via LaunchAgent if installed, or detached in the background.
+- `lamq6 service stop` (`unload`): Stop the running server cleanly, whether managed by the menu bar app, LaunchAgent, or CLI.
+- `lamq6 service restart` (`reload`): Stop and restart the active server cleanly.
+- `lamq6 service config` (`set`): View or update shared settings without installing a LaunchAgent. Pass `--reload` to restart.
+- `lamq6 service capacity [N]`: View or live-update inference capacity (`20` to `100`) without reloading the model.
+- `lamq6 service tailscale [status|on|off]`: View or toggle private Tailscale Serve HTTPS proxying without restarting the server.
 - `lamq6 service install`: Save shared configuration and install the user LaunchAgent plist.
 - `lamq6 service uninstall`: Stop the service and delete the LaunchAgent plist. Downloaded models and configuration remain intact.
-- `lamq6 service start`: Validate external drives, bootstrap or kickstart the LaunchAgent, and poll startup status.
-- `lamq6 service stop`: Boot out the LaunchAgent and send `SIGTERM` for clean shutdown.
-- `lamq6 service restart`: Stop and start the LaunchAgent.
-- `lamq6 service status`: Print service state, active memory, speed, and prompt cache usage. Pass `--json` for machine output.
 - `lamq6 service logs`: Print recent log lines. Pass `-f` to follow new lines or `-n N` to set line count.
 - `lamq6 service cache-clean`: Delete saved disk prompt cache snapshots via HTTP when running or directly when stopped.
 - `lamq6 service hardware`: Emit JSON with detected chip, unified memory, recommended checkpoint, mounted volumes, and local downloads.
 
-### Install Options
+### Config and Install Options
 
-- `--model MODEL`: Set the Hugging Face repository ID or local model directory.
+- `--model MODEL`: Set a tier shorthand (`18.6gb`, `14gb`, `11.8gb`, `5.3gb`, `3.5gb`), Hugging Face repo, or local path.
 - `--model-id ID`: Set the API model identifier returned by `/v1/models`.
 - `--host ADDR`: Set the bind address. The default is `127.0.0.1`.
 - `--port PORT`: Set the listen port. The default is `5267`.
