@@ -197,36 +197,52 @@ extension ServerManager {
         to modelRef: String,
         routerMode: String? = nil,
         fullTable: Bool? = nil,
-        swiftOverlay: Bool? = nil
+        swiftOverlay: Bool? = nil,
+        preset: String?? = nil
     ) async {
-        let targetFullTable = fullTable ?? config.fullTable
         let matchedTier = ModelCatalog.tier(matching: modelRef)
+        let isNano = matchedTier?.family == .mistral5 || ModelCatalog.isMistral5Model(modelRef)
+        let targetFullTable = isNano ? false : (fullTable ?? config.fullTable)
         let resolvedModelRef = matchedTier?.effectiveRepoId(fullTable: targetFullTable) ?? modelRef
         let resolvedRouterMode: String?
-        if let matchedTier {
+        if isNano {
+            resolvedRouterMode = nil
+        } else if let matchedTier {
             resolvedRouterMode = routerMode ?? matchedTier.recommendedRouterMode(for: hardware)
         } else {
             resolvedRouterMode = routerMode ?? config.routerMode
         }
         let requestedSwift = swiftOverlay ?? config.swiftOverlay
         let resolvedSwift: Bool
-        if let matchedTier {
+        if isNano {
+            resolvedSwift = false
+        } else if let matchedTier {
             resolvedSwift = matchedTier.effectiveSwiftOverlay(requestedSwift)
         } else if ModelCatalog.isLocalOverlayDirectory(resolvedModelRef) {
             resolvedSwift = false
         } else {
             resolvedSwift = requestedSwift
         }
+        let resolvedPreset: String? = if let explicitPreset = preset {
+            explicitPreset
+        } else {
+            config.preset
+        }
+        let resolvedDrafter = (isNano && config.drafter == "dflash2") ? nil : config.drafter
 
         let changed = config.model != resolvedModelRef
             || config.routerMode != resolvedRouterMode
             || config.fullTable != targetFullTable
             || config.swiftOverlay != resolvedSwift
+            || config.preset != resolvedPreset
+            || config.drafter != resolvedDrafter
 
         config.model = resolvedModelRef
         config.routerMode = resolvedRouterMode
         config.fullTable = targetFullTable
         config.swiftOverlay = resolvedSwift
+        config.preset = resolvedPreset
+        config.drafter = resolvedDrafter
         saveConfig()
 
         if changed && uiState.isRunningOrTransitioning {
@@ -234,7 +250,21 @@ extension ServerManager {
         }
     }
 
+    public func setPreset(_ preset: String?) async {
+        let trimmed = preset?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized: String? = (trimmed == nil || trimmed!.isEmpty || trimmed == "auto") ? nil : trimmed
+        let changed = config.preset != normalized
+        config.preset = normalized
+        saveConfig()
+        if changed && uiState.isRunningOrTransitioning {
+            await restartServer()
+        }
+    }
+
     public func setSwiftOverlay(_ enabled: Bool) async {
+        guard !ModelCatalog.isMistral5Model(config.model) else {
+            return
+        }
         if enabled {
             if let currentTier = ModelCatalog.tier(matching: config.model), !currentTier.supportsSwiftOverlay {
                 let targetTier = swiftRecommendation.primaryTier

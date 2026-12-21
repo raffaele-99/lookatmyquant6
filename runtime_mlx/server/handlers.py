@@ -17,6 +17,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from ..common.capacity import normalize_capacity
+from ..mistral5 import FORMATS as NANO_FORMATS
 from .protocols import (
     EFFORTS,
     ClientGone,
@@ -36,6 +37,7 @@ MAX_REQUEST_BYTES = 1 << 20
 MAX_CONNECTIONS = 8
 REQUEST_TIMEOUT = 15
 MODEL_ALIAS = "Qwen4"
+NANO_MODEL_ALIAS = "Mistral5-Nano"
 UI_PAGE = Path(__file__).with_name("chat.html")
 UI_HEADERS = {
     "Content-Security-Policy": (
@@ -87,7 +89,9 @@ class ServerContext:
     @property
     def model_ids(self) -> tuple[str, ...]:
         """Keep the primary ID first for clients that track checkpoint changes."""
-        return (self.model_id,) if self.model_id == MODEL_ALIAS else (self.model_id, MODEL_ALIAS)
+        eng = getattr(self.state, "engine", None)
+        alias = NANO_MODEL_ALIAS if getattr(eng, "fmt", None) in NANO_FORMATS else MODEL_ALIAS
+        return (self.model_id,) if self.model_id == alias else (self.model_id, alias)
 
     def get_semaphore(self) -> threading.BoundedSemaphore:
         """Return the generation concurrency semaphore sized to the attached engine."""
@@ -101,7 +105,8 @@ class ServerContext:
     @staticmethod
     def max_body_for(eng: Any) -> int:
         max_body = MAX_REQUEST_BYTES
-        if eng is not None and (getattr(eng, "is_qwen4", False) or getattr(eng, "fmt", None) == "qwen4-packed-1"):
+        fmt = getattr(eng, "fmt", None) if eng is not None else None
+        if eng is not None and (getattr(eng, "is_qwen4", False) or fmt == "qwen4-packed-1" or fmt in NANO_FORMATS):
             from ..vision_common import MAX_IMAGE_BYTES
 
             max_body += 4 * ((MAX_IMAGE_BYTES + 2) // 3)
@@ -278,11 +283,25 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "owned_by": "lamq6",
                 "context_length": eng.args.context,
             }
-            if getattr(eng, "fmt", None) == "qwen4-packed-1":
+            eng_fmt = getattr(eng, "fmt", None)
+            if eng_fmt == "qwen4-packed-1":
                 info.update(
                     reasoning=True,
                     reasoning_efforts=list(dict.fromkeys(map(_qwen4_effort, EFFORTS))),
                     default_reasoning_effort=_qwen4_effort(getattr(eng.args, "reasoning_effort", "medium")),
+                )
+            elif eng_fmt in NANO_FORMATS:
+                from ..mistral5.tokenizer import normalize_effort
+
+                raw_eff = getattr(eng.args, "reasoning_effort", "medium")
+                try:
+                    def_eff = normalize_effort(raw_eff)
+                except ValueError:
+                    def_eff = "high"
+                info.update(
+                    reasoning=True,
+                    reasoning_efforts=["low", "high", "max"],
+                    default_reasoning_effort=def_eff,
                 )
             models = [{"id": name, **info} for name in self.ctx.model_ids]
             self._json(200, {"object": "list", "data": models})
@@ -438,26 +457,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(500, "server error", "server_error")
         else:
             self._json(200, result)
-
-    def _handle_capacity(self) -> None:
-        if not self.ctx.loopback:
-            self._error(403, "capacity management is available on loopback only")
-            return
-        req = self._read_json_body(4096)
-        if req is None:
-            return
-        self._deadline.cancel()
-        if "capacity" not in req:
-            self._error(400, "missing required field: capacity")
-            return
-        try:
-            cap = normalize_capacity(req["capacity"])
-        except ValueError as exc:
-            self._error(400, str(exc))
-            return
-        applied = self.ctx.state.set_capacity(cap)
-        server_log(f"capacity set to {applied}%")
-        self._json(200, {"capacity": applied})
 
     def _generate(self, eng: Any, req: dict[str, Any], api_kind: str, model_id: str) -> None:
         try:

@@ -16,13 +16,16 @@ from typing import Any
 from ..cli_args import (
     PREFILL_CHUNK_HELP,
     add_drafter_args,
+    add_mistral5_args,
     add_qwen4_args,
     add_vision_args,
     validate_draft_args,
+    validate_mistral5_args,
     validate_mlx_device,
     validate_qwen4_args,
 )
 from ..common.capacity import DEFAULT_CAPACITY, VALID_CAPACITIES, CapacityController, normalize_capacity
+from ..mistral5 import FORMATS as NANO_FORMATS
 from ..qwen4.codec import PLETableResolutionError
 
 from .engine import Engine
@@ -58,22 +61,41 @@ def _mlx_telemetry() -> tuple[str | None, dict[str, int]]:
 
 
 def _gpu_expert_cache_telemetry(model_obj: Any) -> dict[str, Any] | None:
-    """Return dynamic GPU LRU expert cache telemetry when enabled on a split Qwen4 model."""
+    """Return dynamic GPU LRU expert cache telemetry for split Qwen4 or streaming Mistral 5 Nano."""
     if model_obj is None:
         return None
     stats_fn = getattr(model_obj, "gpu_expert_cache_stats", None)
-    if not callable(stats_fn):
+    if callable(stats_fn):
+        try:
+            stats = stats_fn()
+        except Exception:
+            return None
+        if not isinstance(stats, dict):
+            return None
+        budget_mb = int(stats.get("budget_mb", getattr(model_obj, "gpu_expert_cache_mb", 0)) or 0)
+        if budget_mb <= 0:
+            return None
+        return stats
+    arena = getattr(model_obj, "cache", None)
+    arena_stats_fn = getattr(arena, "stats", None) if arena is not None else None
+    if not callable(arena_stats_fn):
         return None
     try:
-        stats = stats_fn()
+        st = arena_stats_fn()
     except Exception:
         return None
-    if not isinstance(stats, dict):
+    if not isinstance(st, dict):
         return None
-    budget_mb = int(stats.get("budget_mb", getattr(model_obj, "gpu_expert_cache_mb", 0)) or 0)
-    if budget_mb <= 0:
-        return None
-    return stats
+    hits = int(st.get("hits", 0) or 0)
+    misses = int(st.get("misses", 0) or 0)
+    total = hits + misses
+    cap_bytes = int(st.get("capacity_bytes", 0) or 0)
+    return {
+        **st,
+        "budget_mb": cap_bytes // (1 << 20),
+        "allocated_bytes": int(st.get("slab_bytes", 0) or 0),
+        "hit_rate": round(hits / total, 4) if total > 0 else 0.0,
+    }
 
 
 def _prompt_cache_telemetry(engine: Any) -> dict[str, Any]:
@@ -318,21 +340,52 @@ class ServerState:
         manifest = getattr(model_obj, "manifest", None) if model_obj is not None else None
         if isinstance(manifest, dict) and manifest.get("weight_overlay") is not None:
             swift_overlay = True
+        fmt = getattr(engine, "fmt", None) if engine is not None else None
+        is_nano = fmt in NANO_FORMATS
         packed_dir = getattr(model_obj, "packed_dir", None) if model_obj is not None else None
+        if packed_dir is None and is_nano and model_obj is not None:
+            cpaths = getattr(model_obj, "cache_paths", None)
+            if cpaths:
+                packed_dir = cpaths[0]
         embed_obj = getattr(model_obj, "embed", None) if model_obj is not None else None
         embed_mode = None
-        if embed_obj is not None:
+        if is_nano:
+            embed_mode = "stream"
+        elif embed_obj is not None:
             embed_mode = "gpu" if getattr(embed_obj, "_gpu_dense", None) is not None else "stream"
 
         kv_mode = getattr(model_obj, "kv_mode", None)
         if kv_mode is None and model_obj is not None:
-            kv_mode = getattr(getattr(model_obj, "cfg", None), "global_kv_mode", None)
+            if is_nano:
+                kv_mode = "fp8"
+            else:
+                kv_mode = getattr(getattr(model_obj, "cfg", None), "global_kv_mode", None)
 
         prefill_chunk = getattr(engine, "effective_prefill_chunk", None)
         if prefill_chunk is None and args is not None:
             raw_chunk = getattr(args, "prefill_chunk", None)
             if isinstance(raw_chunk, int) and raw_chunk > 0:
                 prefill_chunk = raw_chunk
+
+        preset_name = getattr(engine, "effective_preset", None) if is_nano else None
+        if preset_name is None and is_nano and args is not None:
+            preset_name = getattr(args, "preset", None)
+
+        drafter_name: str | None = None
+        if engine is not None:
+            eng_drafter = getattr(engine, "drafter", None)
+            if eng_drafter is None:
+                drafter_name = "none"
+            elif getattr(eng_drafter, "is_dflash2", False):
+                drafter_name = "dflash2"
+            elif is_nano:
+                raw_d = getattr(args, "drafter", None) if args is not None else None
+                if raw_d in ("mtp_rtr2", "mtp_stock"):
+                    drafter_name = str(raw_d)
+                else:
+                    drafter_name = str(getattr(args, "mtp_variant", "mtp_rtr2") or "mtp_rtr2")
+            else:
+                drafter_name = "mtp"
 
         return {
             "status": "ready" if phase == "ready" else ("error" if phase == "error" else "loading"),
@@ -343,8 +396,10 @@ class ServerState:
             "model": model_spec,
             "model_id": model_id,
             "model_path": str(packed_dir) if packed_dir is not None else None,
-            "format": getattr(engine, "fmt", None) if engine is not None else None,
+            "format": fmt,
             "swift_overlay": swift_overlay,
+            "preset": preset_name,
+            "drafter": drafter_name,
             "device_name": dev_name,
             "host": host,
             "port": port,
@@ -541,7 +596,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
 
 def add_serve_args(p: argparse.ArgumentParser) -> None:
     """Register CLI flags for `lamq6 serve`."""
-    p.add_argument("model", help="packed Inkling-2-Mini or Qwen4 directory or Hugging Face repo ID")
+    p.add_argument("model", help="packed Inkling-2-Mini, Qwen4, or Mistral 5 Nano directory or Hugging Face repo ID")
     p.add_argument("--device", default="mlx", help="Apple Silicon MLX device (mlx)")
     add_drafter_args(p)
     p.add_argument(
@@ -551,11 +606,17 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
         help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
     )
     add_qwen4_args(p)
+    add_mistral5_args(p)
     add_vision_args(p)
     p.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, network listening requires LAMQ_API_KEY)")
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"TCP listen port (default {DEFAULT_PORT})")
     p.add_argument("--model-id", default=None, help="model id reported by /v1/models (default: the model's name)")
-    p.add_argument("--context", type=int, default=None, help="prompt + completion token limit (default 262144 for Qwen4 MLX, 32768 otherwise)")
+    p.add_argument(
+        "--context",
+        type=int,
+        default=None,
+        help="prompt + completion token limit (default 262144 for Qwen4 MLX, 131072 for Mistral 5 Nano, 32768 otherwise)",
+    )
     p.add_argument("--max-tokens", type=int, default=None, help="completion tokens when a request sets none (default: remaining context)")
     p.add_argument("--reasoning-effort", default="medium", choices=EFFORTS, help="default chat template reasoning effort")
     p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
@@ -635,6 +696,7 @@ def serve(args: argparse.Namespace) -> int:
     """Validate arguments, bind the HTTP server early, load the model, and serve until shutdown."""
     validate_draft_args(args)
     validate_qwen4_args(args)
+    validate_mistral5_args(args)
     api_key = os.environ.get("LAMQ_API_KEY")
     loopback = _is_loopback(args.host)
     if not loopback and not api_key:

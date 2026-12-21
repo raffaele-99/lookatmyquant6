@@ -10,12 +10,28 @@ struct PopoverView: View {
     @State private var copiedTailscaleURL = false
     @State private var confirmClearCache = false
 
+    private var isMistral5: Bool {
+        if let fmt = serverManager.serverStatus?.format,
+           ModelCatalog.mistral5ManifestFormats.contains(fmt) || fmt.hasPrefix("mistral5-nano-lamq-")
+        {
+            return true
+        }
+        if let statusModel = serverManager.serverStatus?.model {
+            return ModelCatalog.isMistral5Model(statusModel)
+        }
+        return ModelCatalog.isMistral5Model(serverManager.config.model)
+    }
+
     private var isCustomLocalOverlay: Bool {
-        ModelCatalog.tier(matching: serverManager.config.model) == nil
+        !isMistral5
+            && ModelCatalog.tier(matching: serverManager.config.model) == nil
             && ModelCatalog.isLocalOverlayDirectory(serverManager.config.model)
     }
 
     private var activeSwiftOverlay: Bool {
+        if isMistral5 {
+            return false
+        }
         if let status = serverManager.serverStatus {
             return status.swiftOverlay
         }
@@ -45,8 +61,16 @@ struct PopoverView: View {
         }
         let ctx = serverManager.serverStatus?.contextLength ?? serverManager.config.context
         parts.append("\(Formatting.contextLength(ctx)) ctx")
-        let kv = (serverManager.serverStatus?.kvMode ?? serverManager.config.globalKv).uppercased()
-        parts.append(kv == "Q8_0" ? "Q8" : (kv == "Q4_0" ? "Q4" : kv))
+        if isMistral5 {
+            let kv = (serverManager.serverStatus?.kvMode ?? "fp8").uppercased()
+            parts.append(kv)
+            if let presetRaw = serverManager.serverStatus?.preset ?? serverManager.config.preset {
+                parts.append(presetRaw == "all" ? "Resident" : presetRaw)
+            }
+        } else {
+            let kv = (serverManager.serverStatus?.kvMode ?? serverManager.config.globalKv).uppercased()
+            parts.append(kv == "Q8_0" ? "Q8" : (kv == "Q4_0" ? "Q4" : kv))
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -194,6 +218,7 @@ struct PopoverView: View {
     private var modelAndControlsSection: some View {
         let useSwift = serverManager.config.swiftOverlay
         let activeRec = serverManager.recommendation(swiftOverlay: useSwift)
+        let m5Rec = serverManager.mistral5Recommendation
 
         return VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
@@ -204,35 +229,63 @@ struct PopoverView: View {
                         .truncationMode(.middle)
                     Spacer(minLength: 6)
                     Menu("Model") {
-                        ForEach(ModelCatalog.allTiers) { tier in
-                            let isCurrent = ModelCatalog.tier(matching: serverManager.config.model)?.repoId == tier.repoId
-                            let isRecommended = activeRec.primaryTier.repoId == tier.repoId
-                                && (!useSwift || tier.supportsSwiftOverlay)
-                            let suffix: String = {
-                                if useSwift && !tier.supportsSwiftOverlay {
-                                    return " (Stock)"
-                                }
-                                return isRecommended ? " (Recommended)" : ""
-                            }()
-                            let title = "\(tier.shortName)\(suffix)"
-                            Button {
-                                Task {
-                                    let router = tier.recommendedRouterMode(for: serverManager.hardware)
-                                    let targetSwift = tier.effectiveSwiftOverlay(useSwift)
-                                    await serverManager.switchModel(
-                                        to: tier.effectiveRepoId(fullTable: serverManager.config.fullTable),
-                                        routerMode: router,
-                                        swiftOverlay: targetSwift
-                                    )
-                                }
-                            } label: {
-                                if isCurrent {
-                                    Label(title, systemImage: "checkmark")
-                                } else {
-                                    Text(title)
+                        Section("Qwen4-35B-A3B") {
+                            ForEach(ModelCatalog.allTiers) { tier in
+                                let isCurrent = ModelCatalog.tier(matching: serverManager.config.model)?.repoId == tier.repoId
+                                let isRecommended = activeRec.primaryTier.repoId == tier.repoId
+                                    && (!useSwift || tier.supportsSwiftOverlay)
+                                let suffix: String = {
+                                    if useSwift && !tier.supportsSwiftOverlay {
+                                        return " (Stock)"
+                                    }
+                                    return isRecommended ? " (Recommended)" : ""
+                                }()
+                                let title = "\(tier.shortName)\(suffix)"
+                                Button {
+                                    Task {
+                                        let router = tier.recommendedRouterMode(for: serverManager.hardware)
+                                        let targetSwift = tier.effectiveSwiftOverlay(useSwift)
+                                        await serverManager.switchModel(
+                                            to: tier.effectiveRepoId(fullTable: serverManager.config.fullTable),
+                                            routerMode: router,
+                                            swiftOverlay: targetSwift
+                                        )
+                                    }
+                                } label: {
+                                    if isCurrent {
+                                        Label(title, systemImage: "checkmark")
+                                    } else {
+                                        Text(title)
+                                    }
                                 }
                             }
                         }
+
+                        Section("Mistral 5 Nano (95B)") {
+                            ForEach(ModelCatalog.mistral5Tiers) { tier in
+                                let isCurrent = ModelCatalog.tier(matching: serverManager.config.model)?.repoId == tier.repoId
+                                let isRecommended = m5Rec.primaryTier.repoId == tier.repoId
+                                    && m5Rec.fit(for: tier) == .ideal
+                                let title = "\(tier.shortName)\(isRecommended ? " (Recommended)" : "")"
+                                Button {
+                                    Task {
+                                        await serverManager.switchModel(
+                                            to: tier.repoId,
+                                            routerMode: nil,
+                                            fullTable: false,
+                                            swiftOverlay: false
+                                        )
+                                    }
+                                } label: {
+                                    if isCurrent {
+                                        Label(title, systemImage: "checkmark")
+                                    } else {
+                                        Text(title)
+                                    }
+                                }
+                            }
+                        }
+
                         Divider()
                         Button("Model Settings…") {
                             openSettings(.models)
@@ -249,7 +302,40 @@ struct PopoverView: View {
                 }
             }
 
-            if !isCustomLocalOverlay {
+            if isMistral5 {
+                let activeTier = ModelCatalog.tier(matching: serverManager.config.model) ?? ModelCatalog.nano24
+                let effectiveRam = activeTier.effectiveRamGB(
+                    for: serverManager.hardware,
+                    preset: serverManager.config.preset
+                )
+                let effectiveLabel = activeTier.effectivePresetLabel(
+                    for: serverManager.hardware,
+                    preset: serverManager.config.preset
+                ) ?? "Auto"
+                HStack(spacing: 6) {
+                    Text("Residency · \(effectiveLabel) (\(Formatting.gigabytes(effectiveRam)))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Picker("Residency", selection: Binding(
+                        get: { Mistral5Preset.fromConfig(serverManager.config.preset) },
+                        set: { newPreset in
+                            Task { await serverManager.setPreset(newPreset.configValue) }
+                        }
+                    )) {
+                        ForEach(Mistral5Preset.allCases) { p in
+                            Text(p.shortLabel).tag(p)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(serverManager.isActionInFlight)
+                    .help("Choose Mistral 5 Nano streaming residency preset (Auto selects from unified memory).")
+                }
+            } else if !isCustomLocalOverlay {
                 Picker("Variant", selection: Binding(
                     get: { serverManager.config.swiftOverlay },
                     set: { enabled in

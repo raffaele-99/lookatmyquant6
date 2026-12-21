@@ -1,5 +1,71 @@
 import Foundation
 
+public enum ModelFamily: String, Codable, CaseIterable, Identifiable, Sendable {
+    case qwen4
+    case mistral5
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .qwen4: return "Qwen4-35B-A3B"
+        case .mistral5: return "Mistral 5 Nano (95B)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .qwen4: return "Qwen4 35B"
+        case .mistral5: return "Mistral 5 Nano"
+        }
+    }
+}
+
+public enum Mistral5Preset: String, CaseIterable, Identifiable, Sendable {
+    case auto
+    case all
+    case mac24GB = "24gb_mac"
+    case gb16 = "16gb"
+    case gb12 = "12gb"
+
+    public var id: String { rawValue }
+
+    /// Config value persisted in `config.json` (`nil` for `auto`).
+    public var configValue: String? {
+        self == .auto ? nil : rawValue
+    }
+
+    public static func fromConfig(_ raw: String?) -> Mistral5Preset {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != "auto"
+        else {
+            return .auto
+        }
+        return Mistral5Preset(rawValue: trimmed) ?? .auto
+    }
+
+    public var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .all: return "Resident (all)"
+        case .mac24GB: return "24gb_mac (10.8 GB RAM)"
+        case .gb16: return "16gb (13.3 GB RAM)"
+        case .gb12: return "12gb (10.3 GB RAM)"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .auto: return "Auto"
+        case .all: return "Resident"
+        case .mac24GB: return "24gb_mac"
+        case .gb16: return "16gb"
+        case .gb12: return "12gb"
+        }
+    }
+}
+
 public enum ModelDistributionKind: String, Codable, Sendable {
     case whole
     case split
@@ -36,6 +102,7 @@ public enum HardwareFit: String, Codable, Sendable, Comparable {
 
 public struct ModelTier: Identifiable, Equatable, Sendable {
     public let id: String
+    public let family: ModelFamily
     public let repoId: String
     public let fullTableRepoId: String
     public let shortName: String
@@ -47,6 +114,9 @@ public struct ModelTier: Identifiable, Equatable, Sendable {
     public let fullTableDiskGB: Double
     public let kind: ModelDistributionKind
     public let defaultRouterMode: String?
+    public let streaming24GBRamGB: Double?
+    public let streaming16GBRamGB: Double?
+    public let streaming12GBRamGB: Double?
 
     public init(
         repoId: String,
@@ -59,9 +129,14 @@ public struct ModelTier: Identifiable, Equatable, Sendable {
         compactDiskGB: Double,
         fullTableDiskGB: Double,
         kind: ModelDistributionKind,
-        defaultRouterMode: String?
+        defaultRouterMode: String?,
+        family: ModelFamily = .qwen4,
+        streaming24GBRamGB: Double? = nil,
+        streaming16GBRamGB: Double? = nil,
+        streaming12GBRamGB: Double? = nil
     ) {
         self.id = repoId
+        self.family = family
         self.repoId = repoId
         self.fullTableRepoId = fullTableRepoId
         self.shortName = shortName
@@ -73,10 +148,17 @@ public struct ModelTier: Identifiable, Equatable, Sendable {
         self.fullTableDiskGB = fullTableDiskGB
         self.kind = kind
         self.defaultRouterMode = defaultRouterMode
+        self.streaming24GBRamGB = streaming24GBRamGB
+        self.streaming16GBRamGB = streaming16GBRamGB
+        self.streaming12GBRamGB = streaming12GBRamGB
     }
 
     public var supportsSwiftOverlay: Bool {
-        kind == .whole
+        family == .qwen4 && kind == .whole
+    }
+
+    public var supportsFullTable: Bool {
+        family == .qwen4
     }
 
     public func effectiveSwiftOverlay(_ requested: Bool) -> Bool {
@@ -84,14 +166,14 @@ public struct ModelTier: Identifiable, Equatable, Sendable {
     }
 
     public func ramGB(swiftOverlay: Bool) -> Double {
-        if swiftOverlay, let swiftRamGB {
+        if family == .qwen4, swiftOverlay, let swiftRamGB {
             return swiftRamGB
         }
         return ramGB
     }
 
     public func diskGB(fullTable: Bool, swiftOverlay: Bool = false) -> Double {
-        let base = fullTable ? fullTableDiskGB : compactDiskGB
+        let base = (supportsFullTable && fullTable) ? fullTableDiskGB : compactDiskGB
         return base + (effectiveSwiftOverlay(swiftOverlay) ? ModelCatalog.swiftOverlayDiskGB : 0.0)
     }
 
@@ -103,15 +185,78 @@ public struct ModelTier: Identifiable, Equatable, Sendable {
     }
 
     public func effectiveRepoId(fullTable: Bool) -> String {
-        fullTable ? fullTableRepoId : repoId
+        (supportsFullTable && fullTable) ? fullTableRepoId : repoId
     }
 
     public func recommendedRouterMode(for hardware: HardwareProfile) -> String? {
-        guard kind == .split else { return nil }
+        guard family == .qwen4, kind == .split else { return nil }
         if repoId.hasSuffix("-3.5-17.1GB") {
             return hardware.memoryGB >= 15.0 ? "balanced" : "fast"
         }
         return defaultRouterMode ?? "balanced"
+    }
+
+    public func recommendedPreset(for hardware: HardwareProfile) -> String? {
+        guard family == .mistral5 else { return nil }
+        if hardware.memoryGB >= ramGB + 8.0 {
+            return "all"
+        }
+        if hardware.memoryGB >= 22.0 {
+            return "24gb_mac"
+        }
+        if hardware.memoryGB >= 15.0 {
+            return "16gb"
+        }
+        return "12gb"
+    }
+
+    public func effectiveRamGB(
+        for hardware: HardwareProfile,
+        preset: String? = nil,
+        swiftOverlay: Bool = false
+    ) -> Double {
+        guard family == .mistral5 else {
+            return ramGB(swiftOverlay: swiftOverlay)
+        }
+        let resolved: String
+        if let preset = preset?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preset.isEmpty,
+           preset != "auto"
+        {
+            resolved = preset
+        } else {
+            resolved = recommendedPreset(for: hardware) ?? "all"
+        }
+        switch resolved {
+        case "all":
+            return ramGB
+        case "24gb_mac":
+            return streaming24GBRamGB ?? 10.8
+        case "16gb":
+            return streaming16GBRamGB ?? 13.3
+        case "12gb":
+            return streaming12GBRamGB ?? 10.3
+        case "24gb":
+            return min(ramGB, 20.5)
+        case "32gb_5090":
+            return min(ramGB, 26.5)
+        default:
+            return ramGB
+        }
+    }
+
+    public func effectivePresetLabel(for hardware: HardwareProfile, preset: String? = nil) -> String? {
+        guard family == .mistral5 else { return nil }
+        let resolved: String
+        if let preset = preset?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preset.isEmpty,
+           preset != "auto"
+        {
+            resolved = preset
+        } else {
+            resolved = recommendedPreset(for: hardware) ?? "all"
+        }
+        return resolved == "all" ? "Resident" : resolved
     }
 }
 
@@ -227,10 +372,83 @@ public enum ModelCatalog {
         tier3_5,
     ]
 
+    public static let qwen4Tiers: [ModelTier] = allTiers
+
+    public static let nano38 = ModelTier(
+        repoId: "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        fullTableRepoId: "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        shortName: "Nano 38 GB",
+        displayName: "Mistral 5 Nano · 38 GB",
+        tagline: "95B-A7B checkpoint (48 GB+ resident, streams at 10.8 GB on 24 GB Mac)",
+        ramGB: 38.4,
+        compactDiskGB: 40.0,
+        fullTableDiskGB: 40.0,
+        kind: .whole,
+        defaultRouterMode: nil,
+        family: .mistral5,
+        streaming24GBRamGB: 10.8,
+        streaming16GBRamGB: 13.3,
+        streaming12GBRamGB: 10.3
+    )
+
+    public static let nano32 = ModelTier(
+        repoId: "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        fullTableRepoId: "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        shortName: "Nano 32 GB",
+        displayName: "Mistral 5 Nano · 32 GB",
+        tagline: "95B-A7B checkpoint (48 GB+ resident, streams at 10.8 GB on 24 GB Mac)",
+        ramGB: 32.5,
+        compactDiskGB: 34.1,
+        fullTableDiskGB: 34.1,
+        kind: .whole,
+        defaultRouterMode: nil,
+        family: .mistral5,
+        streaming24GBRamGB: 10.8,
+        streaming16GBRamGB: 13.3,
+        streaming12GBRamGB: 10.3
+    )
+
+    public static let nano24 = ModelTier(
+        repoId: "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        fullTableRepoId: "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        shortName: "Nano 24 GB",
+        displayName: "Mistral 5 Nano · 24 GB",
+        tagline: "95B-A7B checkpoint (32 GB+ resident, streams down to 10.3 GB)",
+        ramGB: 24.0,
+        compactDiskGB: 25.7,
+        fullTableDiskGB: 25.7,
+        kind: .whole,
+        defaultRouterMode: nil,
+        family: .mistral5,
+        streaming24GBRamGB: 10.8,
+        streaming16GBRamGB: 13.3,
+        streaming12GBRamGB: 10.3
+    )
+
+    public static let mistral5Tiers: [ModelTier] = [
+        nano38,
+        nano32,
+        nano24,
+    ]
+
+    public static let allCatalogTiers: [ModelTier] = allTiers + mistral5Tiers
+
+    public static func tiers(for family: ModelFamily) -> [ModelTier] {
+        switch family {
+        case .qwen4: return allTiers
+        case .mistral5: return mistral5Tiers
+        }
+    }
+
+    public static let mistral5ManifestFormats: Set<String> = [
+        "mistral5-nano-lamq-v1",
+        "mistral5-nano-lamq-mixed-v1",
+    ]
+
     public static func tier(matching modelRef: String) -> ModelTier? {
         let normalized = modelRef.trimmingCharacters(in: .whitespacesAndNewlines)
         let unwrapped = normalized.hasPrefix("Swift-") ? String(normalized.dropFirst("Swift-".count)) : normalized
-        return allTiers.first { tier in
+        return allCatalogTiers.first { tier in
             let repoLeaf = String(tier.repoId.split(separator: "/").last ?? "")
             let fullLeaf = String(tier.fullTableRepoId.split(separator: "/").last ?? "")
             return tier.repoId == normalized
@@ -242,12 +460,41 @@ public enum ModelCatalog {
         }
     }
 
+    /// Detects whether `modelRef` is a Mistral 5 Nano (NemoChonk) checkpoint by catalog match, local manifest, or repo name.
+    public static func isMistral5Model(_ modelRef: String) -> Bool {
+        let trimmed = modelRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if tier(matching: trimmed)?.family == .mistral5 {
+            return true
+        }
+        let expanded = AppPaths.expandPath(trimmed)
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix(".") || FileManager.default.fileExists(atPath: expanded) {
+            let manifestURL = URL(fileURLWithPath: expanded, isDirectory: true)
+                .appendingPathComponent("manifest.json")
+            if let data = try? Data(contentsOf: manifestURL),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let format = obj["format"] as? String
+            {
+                return mistral5ManifestFormats.contains(format) || format.hasPrefix("mistral5-nano-lamq-")
+            }
+        }
+        let lowered = trimmed.lowercased()
+        return lowered.contains("mistral-5-nano")
+            || lowered.contains("mistral5-nano")
+            || lowered.contains("nemochonk")
+    }
+
+    public static func family(for modelRef: String) -> ModelFamily {
+        isMistral5Model(modelRef) ? .mistral5 : .qwen4
+    }
+
     public static func displayName(for modelRef: String, swiftOverlay: Bool = false) -> String {
-        let isPrefixedSwift = modelRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isNano = isMistral5Model(modelRef)
+        let isPrefixedSwift = !isNano && (modelRef.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(separator: "/")
             .last
-            .map { $0.lowercased().hasPrefix("swift-") } ?? false
-        let effectiveSwift = swiftOverlay || isPrefixedSwift
+            .map { $0.lowercased().hasPrefix("swift-") } ?? false)
+        let effectiveSwift = !isNano && (swiftOverlay || isPrefixedSwift)
         if let tier = tier(matching: modelRef) {
             return tier.displayName(swiftOverlay: effectiveSwift)
         }
@@ -372,8 +619,105 @@ public enum ModelCatalog {
         )
     }
 
+    /// Recommends the best Mistral 5 Nano (95B-A7B) edition and classifies all 3 editions for the given Mac hardware.
+    public static func recommendMistral5(for hardware: HardwareProfile) -> ModelRecommendation {
+        let ramGB = hardware.memoryGB
+
+        if ramGB >= 46.5 {
+            return ModelRecommendation(
+                primaryTier: nano38,
+                recommendedRouterMode: nil,
+                reason: "Runs fully resident in \(hardware.memoryRoundedGB) GB RAM.",
+                fitsByRepoId: [
+                    nano38.repoId: .ideal,
+                    nano32.repoId: .ideal,
+                    nano24.repoId: .fits,
+                ]
+            )
+        }
+
+        if ramGB >= 40.5 {
+            return ModelRecommendation(
+                primaryTier: nano32,
+                recommendedRouterMode: nil,
+                reason: "Runs fully resident in \(hardware.memoryRoundedGB) GB RAM.",
+                fitsByRepoId: [
+                    nano38.repoId: .fits,
+                    nano32.repoId: .ideal,
+                    nano24.repoId: .ideal,
+                ]
+            )
+        }
+
+        if ramGB >= 32.0 {
+            return ModelRecommendation(
+                primaryTier: nano24,
+                recommendedRouterMode: nil,
+                reason: "Runs fully resident in \(hardware.memoryRoundedGB) GB RAM.",
+                fitsByRepoId: [
+                    nano38.repoId: .fits,
+                    nano32.repoId: .fits,
+                    nano24.repoId: .ideal,
+                ]
+            )
+        }
+
+        if ramGB >= 22.0 {
+            return ModelRecommendation(
+                primaryTier: nano24,
+                recommendedRouterMode: nil,
+                reason: "Streams at 10.8 GB peak RAM via 24gb_mac preset.",
+                fitsByRepoId: [
+                    nano38.repoId: .fits,
+                    nano32.repoId: .fits,
+                    nano24.repoId: .ideal,
+                ]
+            )
+        }
+
+        if ramGB >= 15.0 {
+            return ModelRecommendation(
+                primaryTier: nano24,
+                recommendedRouterMode: nil,
+                reason: "Streams at 13.3 GB peak RAM via 16gb preset.",
+                fitsByRepoId: [
+                    nano38.repoId: .tight,
+                    nano32.repoId: .tight,
+                    nano24.repoId: .ideal,
+                ]
+            )
+        }
+
+        if ramGB >= 11.0 {
+            return ModelRecommendation(
+                primaryTier: nano24,
+                recommendedRouterMode: nil,
+                reason: "Streams at 10.3 GB peak RAM via 12gb preset.",
+                fitsByRepoId: [
+                    nano38.repoId: .tooLarge,
+                    nano32.repoId: .tooLarge,
+                    nano24.repoId: .tight,
+                ]
+            )
+        }
+
+        return ModelRecommendation(
+            primaryTier: nano24,
+            recommendedRouterMode: nil,
+            reason: "Mistral 5 Nano requires at least 12 GB unified memory.",
+            fitsByRepoId: [
+                nano38.repoId: .tooLarge,
+                nano32.repoId: .tooLarge,
+                nano24.repoId: .tooLarge,
+            ]
+        )
+    }
+
     public static func fit(for tier: ModelTier, hardware: HardwareProfile, swiftOverlay: Bool = false) -> HardwareFit {
-        recommend(for: hardware, swiftOverlay: swiftOverlay).fit(for: tier)
+        if tier.family == .mistral5 {
+            return recommendMistral5(for: hardware).fit(for: tier)
+        }
+        return recommend(for: hardware, swiftOverlay: swiftOverlay).fit(for: tier)
     }
 
     /// Directory inside `hfHome` where auto-built Swift overlays are stored.

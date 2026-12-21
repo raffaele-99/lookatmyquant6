@@ -19,11 +19,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from runtime_mlx.catalog import (  # noqa: E402
+    MISTRAL5_CATALOG,
     QWEN4_CATALOG,
     fit_rating,
     hf_hub_dir,
+    is_mistral5_model,
     list_external_volumes,
+    lookup_mistral5_variant,
+    mistral5_fit_rating,
+    recommend_mistral5,
     recommend_qwen4,
+    resolve_variant_shorthand,
     scan_local_models,
 )
 from runtime_mlx.cli import main as cli_main  # noqa: E402
@@ -466,3 +472,207 @@ def test_gpu_expert_cache_mb_service_config_argv_and_cli(tmp_path: Path) -> None
         with pytest.raises(SystemExit) as exc:
             cli_main(["service", "install", "--gpu-expert-cache-mb", "-1"])
         assert exc.value.code == 2
+
+
+def test_mistral5_catalog_recommendations_detection_and_scan(tmp_path: Path) -> None:
+    assert len(MISTRAL5_CATALOG) == 3
+    by_repo = {v.repo_id: v for v in MISTRAL5_CATALOG}
+    v38 = by_repo["shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB"]
+    v32 = by_repo["shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB"]
+    v24 = by_repo["shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB"]
+
+    assert v38.family == "mistral5"
+    assert v38.resident_memory_gb == 38.4 and v38.disk_gb == 40.0
+    assert v32.resident_memory_gb == 32.5 and v32.disk_gb == 34.1
+    assert v24.resident_memory_gb == 24.0 and v24.disk_gb == 25.7
+    assert v24.effective_memory_gb(preset="all") == 24.0
+    assert v24.effective_memory_gb(preset="24gb_mac") == 10.8
+    assert v24.effective_memory_gb(preset="16gb") == 13.3
+    assert v24.effective_memory_gb(preset="12gb") == 10.3
+
+    # Hardware-aware recommendations across Mac RAM tiers
+    rec64, p64 = recommend_mistral5(64.0)
+    assert rec64 == v38 and p64 == "all"
+    rec48, p48 = recommend_mistral5(48.0)
+    assert rec48 == v38 and p48 == "all"
+    rec32, p32 = recommend_mistral5(32.0)
+    assert rec32 == v24 and p32 == "all"
+    rec24, p24 = recommend_mistral5(24.0)
+    assert rec24 == v24 and p24 == "24gb_mac"
+    rec16, p16 = recommend_mistral5(16.0)
+    assert rec16 == v24 and p16 == "16gb"
+    rec12, p12 = recommend_mistral5(12.0)
+    assert rec12 == v24 and p12 == "12gb"
+
+    assert mistral5_fit_rating(v38, 64.0) == "ideal"
+    assert mistral5_fit_rating(v32, 48.0) == "ideal"
+    assert mistral5_fit_rating(v24, 32.0) == "ideal"
+    assert mistral5_fit_rating(v38, 24.0) == "fits"
+    assert mistral5_fit_rating(v24, 24.0) == "ideal"
+    assert mistral5_fit_rating(v24, 16.0) == "ideal"
+    assert mistral5_fit_rating(v38, 16.0) == "tight"
+    assert mistral5_fit_rating(v24, 12.0) == "tight"
+    assert mistral5_fit_rating(v38, 12.0) == "too_large"
+    assert mistral5_fit_rating(v24, 8.0) == "too_large"
+
+    # Lookup and model family detection (HF repos, NemoChonk names, local manifests)
+    assert lookup_mistral5_variant(v24.repo_id) == v24
+    assert lookup_mistral5_variant("Mistral-5-Nano-LookAtMyQuant-32GB") == v32
+    assert is_mistral5_model(v38.repo_id) is True
+    assert is_mistral5_model("custom-org/NemoChonk-Nano-95B-A7B") is True
+    assert is_mistral5_model("shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB") is False
+
+    local_nano = tmp_path / "my-local-model"
+    local_nano.mkdir()
+    (local_nano / "manifest.json").write_text('{"format": "mistral5-nano-lamq-v1"}', encoding="utf-8")
+    assert is_mistral5_model(str(local_nano)) is True
+
+    local_mixed = tmp_path / "my-mixed-model"
+    local_mixed.mkdir()
+    (local_mixed / "manifest.json").write_text('{"format": "mistral5-nano-lamq-mixed-v1"}', encoding="utf-8")
+    assert is_mistral5_model(str(local_mixed)) is True
+
+    local_qwen = tmp_path / "my-qwen-model"
+    local_qwen.mkdir()
+    (local_qwen / "manifest.json").write_text('{"format": "qwen4-packed-1"}', encoding="utf-8")
+    assert is_mistral5_model(str(local_qwen)) is False
+
+    # scan_local_models detects Mistral 5 Nano snapshots in HF cache
+    hf_root = tmp_path / "hf"
+    hub = hf_hub_dir(hf_root)
+    repo_dir = hub / "models--shinmegamiboson--Mistral-5-Nano-LookAtMyQuant-24GB"
+    snap = repo_dir / "snapshots" / "deadbeef"
+    blobs = repo_dir / "blobs"
+    snap.mkdir(parents=True)
+    blobs.mkdir(parents=True)
+    (snap / "manifest.json").write_text('{"format": "mistral5-nano-lamq-v1"}', encoding="utf-8")
+    (blobs / "experts").write_bytes(b"z" * 4096)
+    (blobs / "tmp.incomplete").write_bytes(b"q" * 1024)
+
+    scanned = scan_local_models(hf_root)
+    entry = scanned["shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB"]
+    assert entry["downloaded"] is True
+    assert entry["size_bytes"] == 4096
+    assert entry["snapshot_path"] == str(snap)
+    assert scanned["shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB"]["downloaded"] is False
+
+
+def test_mistral5_service_config_argv_and_cli(tmp_path: Path) -> None:
+    import pytest
+
+    # Config round-trip and defensive decoding for preset and cache_gb
+    cfg_path = tmp_path / "config.json"
+    cfg = ServiceConfig(
+        model="shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        model_id="nano-24",
+        host="127.0.0.1",
+        port=5267,
+        ui=True,
+        context=131072,
+        global_kv="q4_0",
+        reasoning_effort="high",
+        router_mode="balanced",
+        gpu_expert_cache_mb=4096,
+        drafter="mtp_rtr2",
+        full_table=True,
+        swift_overlay=True,
+        preset=None,
+        cache_gb=None,
+        capacity=80,
+        temp=0.2,
+        top_p=0.9,
+        top_k=40,
+        prompt_cache_dir="/Volumes/FastSSD/cache",
+        prompt_cache_gb=25.0,
+    )
+    save_config(cfg, cfg_path)
+    loaded = load_config(cfg_path, ram_gb=24.0)
+    assert loaded.preset is None and loaded.cache_gb is None
+
+    # Auto preset omits --preset; Qwen4-only flags are NEVER emitted for Mistral 5 Nano
+    argv_auto = build_serve_argv(loaded)
+    assert argv_auto[0] == "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB"
+    for forbidden in ("--global-kv", "--full-table", "--swift", "--router-mode", "--gpu-expert-cache-mb", "--preset", "--cache-gb"):
+        assert forbidden not in argv_auto, f"{forbidden} must not appear in Mistral 5 Nano argv: {argv_auto}"
+    assert "--host" in argv_auto and "--port" in argv_auto
+    assert "--model-id" in argv_auto and "nano-24" in argv_auto
+    assert "--context" in argv_auto and "131072" in argv_auto
+    assert "--reasoning-effort" in argv_auto and "high" in argv_auto
+    assert "--drafter" in argv_auto and "mtp_rtr2" in argv_auto
+    assert "--capacity" in argv_auto and "80" in argv_auto
+    assert "--temp" in argv_auto and "0.2" in argv_auto
+    assert "--top-p" in argv_auto and "0.9" in argv_auto
+    assert "--top-k" in argv_auto and "40" in argv_auto
+    assert "--prompt-cache" in argv_auto and "--prompt-cache-dir" in argv_auto and "--prompt-cache-gb" in argv_auto
+    assert "--ui" in argv_auto
+
+    # Explicit preset, cache_gb, and --no-mtp
+    loaded.preset = "24gb_mac"
+    loaded.cache_gb = 11.5
+    loaded.drafter = "none"
+    loaded.prompt_cache_dir = None
+    save_config(loaded, cfg_path)
+    reloaded = load_config(cfg_path, ram_gb=24.0)
+    assert reloaded.preset == "24gb_mac" and reloaded.cache_gb == 11.5
+
+    argv_explicit = build_serve_argv(reloaded)
+    assert argv_explicit[argv_explicit.index("--preset") + 1] == "24gb_mac"
+    assert argv_explicit[argv_explicit.index("--cache-gb") + 1] == "11.5"
+    assert "--no-mtp" in argv_explicit and "--drafter" not in argv_explicit
+    assert "--prompt-cache-dir" not in argv_explicit
+
+    # Local directory detected via manifest.json also omits Qwen4-only flags
+    local_dir = tmp_path / "local-checkpoint"
+    local_dir.mkdir()
+    (local_dir / "manifest.json").write_text('{"format": "mistral5-nano-lamq-v1"}', encoding="utf-8")
+    local_cfg = ServiceConfig(model=str(local_dir), full_table=True, swift_overlay=True, router_mode="fast", gpu_expert_cache_mb=2048)
+    local_argv = build_serve_argv(local_cfg)
+    for forbidden in ("--global-kv", "--full-table", "--swift", "--router-mode", "--gpu-expert-cache-mb"):
+        assert forbidden not in local_argv
+
+    # Defensive decoding normalizes "auto" preset and negative cache_gb to None
+    cfg_path.write_text(json.dumps({"preset": "auto", "cache_gb": -2.0}), encoding="utf-8")
+    normalized = load_config(cfg_path, ram_gb=24.0)
+    assert normalized.preset is None and normalized.cache_gb is None
+
+    # CLI install/config with Mistral 5 Nano shorthands, preset, cache-gb, and swift rejection
+    env = {
+        "LAMQ_CONFIG_DIR": str(tmp_path / "m5_cfg"),
+        "LAMQ_LOG_DIR": str(tmp_path / "m5_logs"),
+        "LAMQ_LAUNCH_AGENTS_DIR": str(tmp_path / "m5_agents"),
+    }
+    with (
+        patch.dict(os.environ, env, clear=False),
+        patch("runtime_mlx.service.platform.system", return_value="Darwin"),
+    ):
+        # First set Qwen4 with swift + dflash2 + full_table
+        assert cli_main([
+            "service", "install",
+            "--model", "14gb",
+            "--swift",
+            "--full-table",
+            "--dflash2",
+        ]) == 0
+        # Switch to Mistral 5 Nano shorthand -> automatically clears Qwen4-only settings
+        assert cli_main([
+            "service", "install",
+            "--model", "nano-24gb",
+            "--preset", "24gb_mac",
+            "--cache-gb", "11.5",
+        ]) == 0
+        saved = json.loads((tmp_path / "m5_cfg" / "config.json").read_text(encoding="utf-8"))
+        assert saved["model"] == "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB"
+        assert saved["preset"] == "24gb_mac"
+        assert saved["cache_gb"] == 11.5
+        assert saved["swift_overlay"] is False
+        assert saved["full_table"] is False
+        assert saved["router_mode"] is None
+        assert saved["drafter"] is None
+
+        # Explicitly requesting --swift on Mistral 5 Nano raises CLI error
+        with pytest.raises(SystemExit):
+            cli_main(["service", "install", "--model", "nano-32gb", "--swift"])
+
+        # Negative --cache-gb raises CLI error
+        with pytest.raises(SystemExit):
+            cli_main(["service", "install", "--cache-gb", "-1"])

@@ -1,7 +1,8 @@
-"""Hardware-aware Qwen4-35B-A3B model catalog and macOS storage inspection."""
+"""Hardware-aware Qwen4-35B-A3B and Mistral 5 Nano model catalog and macOS storage inspection."""
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import shutil
@@ -14,6 +15,13 @@ from typing import Any
 SWIFT_OVERLAY_DISK_GB = 2.56
 SWIFT_OVERLAY_REVISION = "b4be5d497ee6c2ac6312aa32f88fdfead364422e"
 SWIFT_OVERLAY_REVISION_PREFIX = SWIFT_OVERLAY_REVISION[:12]
+
+MISTRAL5_MANIFEST_FORMATS: frozenset[str] = frozenset({
+    "mistral5-nano-lamq-v1",
+    "mistral5-nano-lamq-mixed-v1",
+})
+MISTRAL5_PRESETS: tuple[str, ...] = ("all", "32gb_5090", "24gb", "24gb_mac", "16gb", "12gb")
+MISTRAL5_AUTO_PRESETS: tuple[str, ...] = ("auto", *MISTRAL5_PRESETS)
 
 
 @dataclass(frozen=True)
@@ -31,6 +39,10 @@ class Qwen4Variant:
     default_router_mode: str | None
     summary: str
     swift_peak_memory_gb: float | None = None
+
+    @property
+    def family(self) -> str:
+        return "qwen4"
 
     @property
     def supports_swift(self) -> bool:
@@ -117,6 +129,107 @@ QWEN4_CATALOG: tuple[Qwen4Variant, ...] = (
 
 _BY_REPO = {v.repo_id: v for v in QWEN4_CATALOG}
 _BY_FULL_REPO = {v.full_table_repo_id: v for v in QWEN4_CATALOG}
+
+
+@dataclass(frozen=True)
+class Mistral5Variant:
+    """One published Mistral 5 Nano (NemoChonk-Nano-95B-A7B) LookAtMyQuant checkpoint edition."""
+
+    repo_id: str
+    short_name: str
+    display_name: str
+    resident_memory_gb: float
+    disk_gb: float
+    streaming_24gb_memory_gb: float
+    streaming_16gb_memory_gb: float
+    streaming_12gb_memory_gb: float
+    summary: str
+    family: str = "mistral5"
+
+    @property
+    def peak_memory_gb(self) -> float:
+        return self.resident_memory_gb
+
+    @property
+    def is_split(self) -> bool:
+        return False
+
+    @property
+    def supports_swift(self) -> bool:
+        return False
+
+    @property
+    def full_table_repo_id(self) -> str:
+        return self.repo_id
+
+    @property
+    def default_router_mode(self) -> str | None:
+        return None
+
+    def effective_memory_gb(self, *, preset: str | None = None, ram_gb: float | None = None) -> float:
+        """Return estimated peak unified memory in GB for a residency preset or Mac RAM size."""
+        chosen = preset
+        if chosen in (None, "", "auto"):
+            if ram_gb is not None:
+                chosen = recommend_mistral5_preset(self, ram_gb)
+            else:
+                return self.resident_memory_gb
+        if chosen == "all":
+            return self.resident_memory_gb
+        if chosen == "24gb_mac":
+            return self.streaming_24gb_memory_gb
+        if chosen == "16gb":
+            return self.streaming_16gb_memory_gb
+        if chosen == "12gb":
+            return self.streaming_12gb_memory_gb
+        if chosen == "24gb":
+            return min(self.resident_memory_gb, 20.5)
+        if chosen == "32gb_5090":
+            return min(self.resident_memory_gb, 26.5)
+        return self.resident_memory_gb
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+MISTRAL5_CATALOG: tuple[Mistral5Variant, ...] = (
+    Mistral5Variant(
+        repo_id="shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        short_name="Nano 38 GB",
+        display_name="Mistral 5 Nano (38 GB Edition)",
+        resident_memory_gb=38.4,
+        disk_gb=40.0,
+        streaming_24gb_memory_gb=10.8,
+        streaming_16gb_memory_gb=13.3,
+        streaming_12gb_memory_gb=10.3,
+        summary="Highest quality 95B-A7B checkpoint. Runs resident on 48 GB+ Macs or streams at 10.8 GB on 24 GB Macs.",
+    ),
+    Mistral5Variant(
+        repo_id="shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        short_name="Nano 32 GB",
+        display_name="Mistral 5 Nano (32 GB Edition)",
+        resident_memory_gb=32.5,
+        disk_gb=34.1,
+        streaming_24gb_memory_gb=10.8,
+        streaming_16gb_memory_gb=13.3,
+        streaming_12gb_memory_gb=10.3,
+        summary="Balanced 95B-A7B checkpoint. Runs resident on 48 GB+ Macs or streams at 10.8 GB on 24 GB Macs.",
+    ),
+    Mistral5Variant(
+        repo_id="shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        short_name="Nano 24 GB",
+        display_name="Mistral 5 Nano (24 GB Edition)",
+        resident_memory_gb=24.0,
+        disk_gb=25.7,
+        streaming_24gb_memory_gb=10.8,
+        streaming_16gb_memory_gb=13.3,
+        streaming_12gb_memory_gb=10.3,
+        summary="Compact 95B-A7B checkpoint. Resident on 32 GB+ Macs; streams at 10.8 GB on 24 GB Macs and 13.3 GB on 16 GB Macs.",
+    ),
+)
+
+_MISTRAL5_BY_REPO = {v.repo_id: v for v in MISTRAL5_CATALOG}
+_MISTRAL5_BY_LEAF = {v.repo_id.rsplit("/", 1)[-1]: v for v in MISTRAL5_CATALOG}
 
 
 @dataclass(frozen=True)
@@ -240,15 +353,89 @@ def lookup_variant(repo_id: str) -> Qwen4Variant | None:
     return _BY_REPO.get(repo_id) or _BY_FULL_REPO.get(repo_id)
 
 
-def resolve_variant_shorthand(spec: str) -> Qwen4Variant | None:
-    """Resolve a friendly checkpoint shorthand (`18.6gb`, `14gb`, `11.8gb`, `5.3gb`, `3.5gb`) or repo ID."""
+def lookup_mistral5_variant(repo_id: str) -> Mistral5Variant | None:
+    """Look up a published Mistral 5 Nano edition by HF repo ID or directory basename."""
+    cleaned = repo_id.strip().rstrip("/")
+    if not cleaned:
+        return None
+    direct = _MISTRAL5_BY_REPO.get(cleaned)
+    if direct is not None:
+        return direct
+    leaf = cleaned.rsplit("/", 1)[-1]
+    return _MISTRAL5_BY_LEAF.get(leaf)
+
+
+def is_mistral5_model(model_ref: str) -> bool:
+    """Return True if `model_ref` refers to a Mistral 5 Nano (NemoChonk) checkpoint."""
+    cleaned = str(model_ref or "").strip()
+    if not cleaned:
+        return False
+    if lookup_mistral5_variant(cleaned) is not None:
+        return True
+    if cleaned.startswith(("/", "~", ".")) or Path(cleaned).expanduser().is_dir():
+        manifest_path = Path(cleaned).expanduser() / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("format"), str):
+                    return data["format"] in MISTRAL5_MANIFEST_FORMATS
+            except (OSError, ValueError, TypeError):
+                pass
+    lowered = cleaned.lower()
+    return any(token in lowered for token in ("mistral-5-nano", "mistral5-nano", "nemochonk"))
+
+
+def recommend_mistral5_preset(variant: Mistral5Variant, ram_gb: float) -> str:
+    """Return the hardware-aware Mistral 5 Nano residency preset for `variant` on `ram_gb` GiB RAM."""
+    if ram_gb >= variant.resident_memory_gb + 8.0:
+        return "all"
+    if ram_gb >= 22.0:
+        return "24gb_mac"
+    if ram_gb >= 15.0:
+        return "16gb"
+    return "12gb"
+
+
+def mistral5_fit_rating(variant: Mistral5Variant, ram_gb: float) -> str:
+    """Rate how comfortably a Mistral 5 Nano `variant` fits in `ram_gb` GiB of unified memory."""
+    if ram_gb >= 46.5:
+        return "ideal" if variant.repo_id.endswith(("-38GB", "-32GB")) else "fits"
+    if ram_gb >= 40.5:
+        return "ideal" if variant.repo_id.endswith(("-32GB", "-24GB")) else "fits"
+    if ram_gb >= 22.0:
+        return "ideal" if variant.repo_id.endswith("-24GB") else "fits"
+    if ram_gb >= 15.0:
+        return "ideal" if variant.repo_id.endswith("-24GB") else "tight"
+    if ram_gb >= 11.0:
+        return "tight" if variant.repo_id.endswith("-24GB") else "too_large"
+    return "too_large"
+
+
+def recommend_mistral5(ram_gb: float | None = None) -> tuple[Mistral5Variant, str]:
+    """Return `(recommended_variant, preset)` for Mistral 5 Nano on a Mac's unified memory size."""
+    if ram_gb is None:
+        ram_gb = detect_hardware().total_ram_gb
+    if ram_gb >= 46.5:
+        variant = _MISTRAL5_BY_REPO["shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB"]
+    elif ram_gb >= 40.5:
+        variant = _MISTRAL5_BY_REPO["shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB"]
+    else:
+        variant = _MISTRAL5_BY_REPO["shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB"]
+    return variant, recommend_mistral5_preset(variant, ram_gb)
+
+
+def resolve_variant_shorthand(spec: str) -> Qwen4Variant | Mistral5Variant | None:
+    """Resolve a friendly checkpoint shorthand (`18.6gb`, `14gb`, `nano-24gb`, `mistral5-32gb`, etc.) or repo ID."""
     direct = lookup_variant(spec)
     if direct is not None:
         return direct
+    direct_m5 = lookup_mistral5_variant(spec)
+    if direct_m5 is not None:
+        return direct_m5
     key = spec.strip().lower().replace(" ", "").replace("_", "-")
     if not key:
         return None
-    aliases: dict[str, str] = {
+    qwen4_aliases: dict[str, str] = {
         "18.6": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB",
         "18.6gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB",
         "14": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
@@ -264,8 +451,39 @@ def resolve_variant_shorthand(spec: str) -> Qwen4Variant | None:
         "3.5gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB",
         "3.5-17.1gb": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB",
     }
-    repo = aliases.get(key)
-    return _BY_REPO.get(repo) if repo else None
+    qwen4_repo = qwen4_aliases.get(key)
+    if qwen4_repo:
+        return _BY_REPO.get(qwen4_repo)
+    mistral5_aliases: dict[str, str] = {
+        "nano-38": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        "nano-38gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        "nano38": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        "nano38gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        "mistral5-38": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        "mistral5-38gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        "mistral-5-nano-38gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        "m5-38gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB",
+        "nano-32": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        "nano-32gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        "nano32": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        "nano32gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        "mistral5-32": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        "mistral5-32gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        "mistral-5-nano-32gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        "m5-32gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB",
+        "nano": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        "nano-24": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        "nano-24gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        "nano24": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        "nano24gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        "mistral5": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        "mistral5-24": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        "mistral5-24gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        "mistral-5-nano-24gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+        "m5-24gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
+    }
+    mistral5_repo = mistral5_aliases.get(key)
+    return _MISTRAL5_BY_REPO.get(mistral5_repo) if mistral5_repo else None
 
 
 def hf_home_dir(hf_home: str | Path | None = None) -> Path:
@@ -329,30 +547,36 @@ def _find_local_swift_overlay(overlays_root: Path, repo_id: str) -> tuple[Path |
     return best, size_bytes
 
 
+def _scan_repo_cache(hub: Path, repo_id: str) -> tuple[Path | None, int]:
+    """Return `(latest_snapshot_path, total_blob_bytes)` for a cached HF repo."""
+    repo_dir = hub / _repo_cache_dir_name(repo_id)
+    snaps_dir = repo_dir / "snapshots"
+    snapshot_path: Path | None = None
+    if snaps_dir.is_dir():
+        for child in sorted(snaps_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if child.is_dir() and (child / "manifest.json").exists():
+                snapshot_path = child
+                break
+    size_bytes = 0
+    blobs_dir = repo_dir / "blobs"
+    if blobs_dir.is_dir():
+        for bf in blobs_dir.iterdir():
+            if bf.is_file() and not bf.name.endswith(".incomplete"):
+                try:
+                    size_bytes += bf.stat().st_size
+                except OSError:
+                    pass
+    return snapshot_path, size_bytes
+
+
 def scan_local_models(hf_home: str | Path | None = None) -> dict[str, dict[str, Any]]:
-    """Inspect local Hugging Face cache for downloaded Qwen4 catalog editions."""
+    """Inspect local Hugging Face cache for downloaded Qwen4 and Mistral 5 Nano catalog editions."""
     hub = hf_hub_dir(hf_home)
     overlays_root = swift_overlays_dir(hf_home)
     results: dict[str, dict[str, Any]] = {}
     for variant in QWEN4_CATALOG:
         for rid in (variant.repo_id, variant.full_table_repo_id):
-            repo_dir = hub / _repo_cache_dir_name(rid)
-            snaps_dir = repo_dir / "snapshots"
-            snapshot_path: Path | None = None
-            if snaps_dir.is_dir():
-                for child in sorted(snaps_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-                    if child.is_dir() and (child / "manifest.json").exists():
-                        snapshot_path = child
-                        break
-            size_bytes = 0
-            blobs_dir = repo_dir / "blobs"
-            if blobs_dir.is_dir():
-                for bf in blobs_dir.iterdir():
-                    if bf.is_file() and not bf.name.endswith(".incomplete"):
-                        try:
-                            size_bytes += bf.stat().st_size
-                        except OSError:
-                            pass
+            snapshot_path, size_bytes = _scan_repo_cache(hub, rid)
             swift_path: Path | None = None
             swift_bytes = 0
             if variant.supports_swift:
@@ -365,6 +589,17 @@ def scan_local_models(hf_home: str | Path | None = None) -> dict[str, dict[str, 
                 "swift_overlay_bytes": swift_bytes,
                 "swift_overlay_path": str(swift_path) if swift_path is not None else None,
             }
+    for variant in MISTRAL5_CATALOG:
+        rid = variant.repo_id
+        snapshot_path, size_bytes = _scan_repo_cache(hub, rid)
+        results[rid] = {
+            "downloaded": snapshot_path is not None,
+            "size_bytes": size_bytes,
+            "snapshot_path": str(snapshot_path) if snapshot_path is not None else None,
+            "swift_overlay_ready": False,
+            "swift_overlay_bytes": 0,
+            "swift_overlay_path": None,
+        }
     return results
 
 

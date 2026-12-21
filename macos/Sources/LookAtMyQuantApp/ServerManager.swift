@@ -93,6 +93,7 @@ public final class ServerManager: ObservableObject {
     @Published public private(set) var hardware: HardwareProfile
     @Published public private(set) var recommendation: ModelRecommendation
     @Published public private(set) var swiftRecommendation: ModelRecommendation
+    @Published public private(set) var mistral5Recommendation: ModelRecommendation
     @Published public internal(set) var serverStatus: ServerStatus?
     @Published public internal(set) var uiState: ServerUIState = .stopped
     @Published public internal(set) var storageGuard: StorageGuardResult = .ok
@@ -134,12 +135,14 @@ public final class ServerManager: ObservableObject {
         let detectedHardware = HardwareProfile.current()
         let rec = ModelCatalog.recommend(for: detectedHardware, swiftOverlay: false)
         let swiftRec = ModelCatalog.recommend(for: detectedHardware, swiftOverlay: true)
+        let m5Rec = ModelCatalog.recommendMistral5(for: detectedHardware)
 
         self.config = loadedConfig
         self.lastConfigModDate = configStore.modificationDate()
         self.hardware = detectedHardware
         self.recommendation = rec
         self.swiftRecommendation = swiftRec
+        self.mistral5Recommendation = m5Rec
 
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.timeoutIntervalForRequest = 1.5
@@ -251,6 +254,15 @@ public final class ServerManager: ObservableObject {
         swiftOverlay ? swiftRecommendation : recommendation
     }
 
+    public func recommendation(for family: ModelFamily, swiftOverlay: Bool = false) -> ModelRecommendation {
+        switch family {
+        case .qwen4:
+            return recommendation(swiftOverlay: swiftOverlay)
+        case .mistral5:
+            return mistral5Recommendation
+        }
+    }
+
     public func isTierDownloaded(_ tier: ModelTier, swiftOverlay: Bool) -> Bool {
         guard downloadStatuses[tier.repoId]?.isAvailableLocally == true else {
             return false
@@ -270,7 +282,7 @@ public final class ServerManager: ObservableObject {
         Task.detached(priority: .utility) {
             var statuses: [String: LocalDownloadStatus] = [:]
             var swiftStatuses: [String: LocalDownloadStatus] = [:]
-            for tier in ModelCatalog.allTiers {
+            for tier in ModelCatalog.allCatalogTiers {
                 let effectiveRepo = tier.effectiveRepoId(fullTable: fullTable)
                 let status = ModelCatalog.localDownloadStatus(for: effectiveRepo, hfHome: hfHomeURL)
                 statuses[tier.repoId] = status

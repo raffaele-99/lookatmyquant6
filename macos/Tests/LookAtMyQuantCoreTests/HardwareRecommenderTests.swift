@@ -113,4 +113,85 @@ final class HardwareRecommenderTests: XCTestCase {
             "Swift-Qwen4-35B-A3B · 11.8 GB"
         )
     }
+
+    func testMistral5CatalogSpecsRecommendationsAndDetection() throws {
+        XCTAssertEqual(ModelCatalog.allTiers.count, 5)
+        XCTAssertEqual(ModelCatalog.mistral5Tiers.count, 3)
+        XCTAssertEqual(ModelCatalog.allCatalogTiers.count, 8)
+
+        XCTAssertEqual(ModelCatalog.nano38.family, .mistral5)
+        XCTAssertEqual(ModelCatalog.nano38.ramGB, 38.4, accuracy: 0.01)
+        XCTAssertEqual(ModelCatalog.nano38.compactDiskGB, 40.0, accuracy: 0.01)
+        XCTAssertFalse(ModelCatalog.nano38.supportsSwiftOverlay)
+        XCTAssertFalse(ModelCatalog.nano38.supportsFullTable)
+
+        XCTAssertEqual(ModelCatalog.nano32.family, .mistral5)
+        XCTAssertEqual(ModelCatalog.nano32.ramGB, 32.5, accuracy: 0.01)
+        XCTAssertEqual(ModelCatalog.nano32.compactDiskGB, 34.1, accuracy: 0.01)
+
+        XCTAssertEqual(ModelCatalog.nano24.family, .mistral5)
+        XCTAssertEqual(ModelCatalog.nano24.ramGB, 24.0, accuracy: 0.01)
+        XCTAssertEqual(ModelCatalog.nano24.compactDiskGB, 25.7, accuracy: 0.01)
+
+        // Hardware recommendations and presets
+        let hw64 = HardwareProfile.simulated(ramGB: 64)
+        let rec64 = ModelCatalog.recommendMistral5(for: hw64)
+        XCTAssertEqual(rec64.primaryTier.repoId, ModelCatalog.nano38.repoId)
+        XCTAssertEqual(rec64.fit(for: ModelCatalog.nano38), .ideal)
+        XCTAssertEqual(ModelCatalog.nano38.recommendedPreset(for: hw64), "all")
+        XCTAssertEqual(ModelCatalog.nano38.effectiveRamGB(for: hw64), 38.4, accuracy: 0.01)
+
+        let hw32 = HardwareProfile.simulated(ramGB: 32)
+        let rec32 = ModelCatalog.recommendMistral5(for: hw32)
+        XCTAssertEqual(rec32.primaryTier.repoId, ModelCatalog.nano24.repoId)
+        XCTAssertEqual(rec32.fit(for: ModelCatalog.nano24), .ideal)
+        XCTAssertEqual(ModelCatalog.nano24.recommendedPreset(for: hw32), "all")
+        XCTAssertEqual(ModelCatalog.nano38.recommendedPreset(for: hw32), "24gb_mac")
+
+        let hw24 = HardwareProfile.simulated(ramGB: 24)
+        let rec24 = ModelCatalog.recommendMistral5(for: hw24)
+        XCTAssertEqual(rec24.primaryTier.repoId, ModelCatalog.nano24.repoId)
+        XCTAssertEqual(rec24.fit(for: ModelCatalog.nano24), .ideal)
+        XCTAssertEqual(rec24.fit(for: ModelCatalog.nano32), .fits)
+        XCTAssertEqual(rec24.fit(for: ModelCatalog.nano38), .fits)
+        XCTAssertEqual(ModelCatalog.nano24.recommendedPreset(for: hw24), "24gb_mac")
+        XCTAssertEqual(ModelCatalog.nano24.effectiveRamGB(for: hw24), 10.8, accuracy: 0.01)
+
+        let hw16 = HardwareProfile.simulated(ramGB: 16)
+        let rec16 = ModelCatalog.recommendMistral5(for: hw16)
+        XCTAssertEqual(rec16.primaryTier.repoId, ModelCatalog.nano24.repoId)
+        XCTAssertEqual(rec16.fit(for: ModelCatalog.nano24), .ideal)
+        XCTAssertEqual(rec16.fit(for: ModelCatalog.nano38), .tight)
+        XCTAssertEqual(ModelCatalog.nano24.recommendedPreset(for: hw16), "16gb")
+        XCTAssertEqual(ModelCatalog.nano24.effectiveRamGB(for: hw16), 13.3, accuracy: 0.01)
+
+        let hw12 = HardwareProfile.simulated(ramGB: 12)
+        let rec12 = ModelCatalog.recommendMistral5(for: hw12)
+        XCTAssertEqual(rec12.fit(for: ModelCatalog.nano24), .tight)
+        XCTAssertEqual(rec12.fit(for: ModelCatalog.nano32), .tooLarge)
+        XCTAssertEqual(ModelCatalog.nano24.recommendedPreset(for: hw12), "12gb")
+        XCTAssertEqual(ModelCatalog.nano24.effectiveRamGB(for: hw12), 10.3, accuracy: 0.01)
+
+        let hw8 = HardwareProfile.simulated(ramGB: 8)
+        let rec8 = ModelCatalog.recommendMistral5(for: hw8)
+        XCTAssertEqual(rec8.fit(for: ModelCatalog.nano24), .tooLarge)
+
+        // Detection by repo ID, NemoChonk name, and local manifest
+        XCTAssertTrue(ModelCatalog.isMistral5Model(ModelCatalog.nano24.repoId))
+        XCTAssertTrue(ModelCatalog.isMistral5Model("org/NemoChonk-Nano-95B-A7B"))
+        XCTAssertFalse(ModelCatalog.isMistral5Model(ModelCatalog.tier14_0.repoId))
+        XCTAssertEqual(ModelCatalog.tier(matching: ModelCatalog.nano32.repoId), ModelCatalog.nano32)
+        XCTAssertEqual(
+            ModelCatalog.displayName(for: ModelCatalog.nano24.repoId, swiftOverlay: true),
+            "Mistral 5 Nano · 24 GB"
+        )
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lamq6-m5-detect-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try Data(#"{"format":"mistral5-nano-lamq-mixed-v1"}"#.utf8)
+            .write(to: tempDir.appendingPathComponent("manifest.json"))
+        XCTAssertTrue(ModelCatalog.isMistral5Model(tempDir.path))
+    }
 }

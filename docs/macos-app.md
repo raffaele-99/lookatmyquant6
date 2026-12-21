@@ -4,12 +4,12 @@
 
 LookAtMyQuant-6 provides two macOS management layers on top of `lamq6 serve`.
 
-- **Menu Bar App (`LookAtMyQuant-6.app`):** A native SwiftUI and AppKit application for starting, stopping, and monitoring local `Qwen4-35B-A3B` serving.
+- **Menu Bar App (`LookAtMyQuant-6.app`):** A native SwiftUI and AppKit application for starting, stopping, and monitoring local `Qwen4-35B-A3B` and `Mistral 5 Nano` serving.
 - **Background Service (`lamq6 service`):** A user `launchd` LaunchAgent manager for headless background serving and start-on-login.
 
 Both layers share one JSON configuration file and one log file. Changes made in either the app or the CLI sync automatically.
 
-See [HTTP Server](server.md) for API routes and [Qwen4-35B-A3B](qwen4-35b-a3b.md) for checkpoint details.
+See [HTTP Server](server.md) for API routes, [Qwen4-35B-A3B](qwen4-35b-a3b.md), and [Mistral 5 Nano](mistral5-nano.md) for checkpoint details.
 
 ## Requirements
 
@@ -97,7 +97,7 @@ The popover displays live model controls and telemetry:
 Open Settings from the popover footer to customise behaviour across five tabs:
 
 - **General:** Control Start at Login via `SMAppService`, opt-in auto-load on launch, and background LaunchAgent mode. Set host, port, browser UI, and the `lamq6` binary path.
-- **Models:** Switch between Stock and Swift variants, check hardware-fit badges, and pick local directories. Toggle FullTable, reasoning effort, and KV precision.
+- **Models:** Switch between Qwen4 (`Stock` or `Swift`) and Mistral 5 Nano editions. Check hardware-fit badges, presets, and local folders. Toggle FullTable, reasoning effort, and KV precision.
 - **Storage & Cache:** Pick drives for Hugging Face downloads and the optional disk prompt cache. Set the cache budget, clear snapshots, and enable disconnect protection.
 - **Connect Clients:** Copy setup commands for Claude Code, Codex CLI, OpenAI Python, `curl`, and the browser chat URL.
 - **Logs:** Stream the tail of `server.log`, filter lines, copy log text, or reveal the log file in Finder.
@@ -148,7 +148,7 @@ lamq6 service install \
 
 ### Config and Install Options
 
-- `--model MODEL`: Set a tier shorthand (`18.6gb`, `14gb`, `11.8gb`, `5.3gb`, `3.5gb`), Hugging Face repo, or local path.
+- `--model MODEL`: Set a tier shorthand (`18.6gb`, `14gb`, `11.8gb`, `5.3gb`, `3.5gb`, `nano-24gb`, `nano-32gb`, `nano-38gb`), repo, or local path.
 - `--model-id ID`: Set the API model identifier returned by `/v1/models`.
 - `--host ADDR`: Set the bind address. The default is `127.0.0.1`.
 - `--port PORT`: Set the listen port. The default is `5267`.
@@ -160,6 +160,8 @@ lamq6 service install \
 - `--drafter MODE`: Select the speculative drafter (`auto`, `mtp`, `dflash2`, `none`, path, or repo).
 - `--full-table` / `--no-full-table`: Enable or disable the 40.96 GB BF16 n-gram table.
 - `--swift` / `--no-swift`: Enable or disable the Swift BF16 attention overlay on whole checkpoints.
+- `--preset MODE`: Set Mistral 5 Nano residency preset (`auto`, `all`, `24gb_mac`, `24gb`, `16gb`, or `12gb`).
+- `--cache-gb GB`: Override the Mistral 5 Nano expert LRU cache budget in decimal GB.
 - `--capacity N`: Set inference duty-cycle capacity (`20` to `100` in `10%` steps). The default is `100`.
 - `--hf-home PATH`: Set the Hugging Face download directory.
 - `--prompt-cache-dir PATH`: Opt in to a disk prompt cache directory. Disabled by default.

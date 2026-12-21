@@ -21,6 +21,8 @@ final class AppConfigTests: XCTestCase {
         XCTAssertNil(config.drafter)
         XCTAssertFalse(config.fullTable)
         XCTAssertFalse(config.swiftOverlay)
+        XCTAssertNil(config.preset)
+        XCTAssertNil(config.cacheGb)
         XCTAssertEqual(config.capacity, 100)
         XCTAssertEqual(AppConfig.minCapacity, 20)
         XCTAssertEqual(AppConfig.maxCapacity, 100)
@@ -50,6 +52,8 @@ final class AppConfigTests: XCTestCase {
         original.gpuExpertCacheMb = 4096
         original.drafter = "dflash2"
         original.swiftOverlay = true
+        original.preset = "24gb_mac"
+        original.cacheGb = 11.5
         original.capacity = 60
         original.port = 9090
         original.globalKv = "q4_0"
@@ -86,6 +90,8 @@ final class AppConfigTests: XCTestCase {
             "drafter",
             "full_table",
             "swift_overlay",
+            "preset",
+            "cache_gb",
             "capacity",
             "temp",
             "top_p",
@@ -132,10 +138,12 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(AppConfig.normalizedCapacity(70), 70)
         XCTAssertEqual(AppConfig.normalizedCapacity(150), 100)
 
-        let outOfRangeJSON = #"{"capacity": 13, "gpu_expert_cache_mb": -512}"#
+        let outOfRangeJSON = #"{"capacity": 13, "gpu_expert_cache_mb": -512, "preset": "auto", "cache_gb": -3.5}"#
         let snapped = try JSONDecoder().decode(AppConfig.self, from: Data(outOfRangeJSON.utf8))
         XCTAssertEqual(snapped.capacity, 20)
         XCTAssertEqual(snapped.gpuExpertCacheMb, 0)
+        XCTAssertNil(snapped.preset)
+        XCTAssertNil(snapped.cacheGb)
     }
 
     func testMissingAndCorruptConfigFilesFallbackSafely() throws {
@@ -192,5 +200,84 @@ final class AppConfigTests: XCTestCase {
         config.modelId = nil
         config.model = ModelCatalog.tier3_5.repoId
         XCTAssertEqual(config.effectiveServedModelId, "Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB")
+    }
+
+    func testBuildServeArgumentsForMistral5NanoOmitsQwen4OnlyFlags() throws {
+        var config = AppConfig()
+        config.model = ModelCatalog.nano24.repoId
+        config.modelId = "nano-24"
+        config.context = 131_072
+        config.globalKv = "q4_0"
+        config.reasoningEffort = "high"
+        config.routerMode = "balanced"
+        config.gpuExpertCacheMb = 4096
+        config.fullTable = true
+        config.swiftOverlay = true
+        config.drafter = "mtp_rtr2"
+        config.capacity = 80
+        config.temp = 0.2
+        config.topP = 0.9
+        config.topK = 40
+        config.promptCacheDir = "/Volumes/SampleSSD/cache"
+        config.promptCacheGb = 25.0
+
+        // Auto preset (nil) omits --preset and --cache-gb as well as all Qwen4-only flags
+        let argsAuto = config.buildServeArguments()
+        XCTAssertTrue(config.isMistral5Model)
+        XCTAssertEqual(argsAuto[0], "serve")
+        XCTAssertEqual(argsAuto[1], ModelCatalog.nano24.repoId)
+        for forbidden in ["--global-kv", "--full-table", "--swift", "--router-mode", "--gpu-expert-cache-mb", "--preset", "--cache-gb"] {
+            XCTAssertFalse(argsAuto.contains(forbidden), "Unexpected Qwen4/auto flag \(forbidden) in \(argsAuto)")
+        }
+        XCTAssertTrue(argsAuto.contains("--model-id"))
+        XCTAssertTrue(argsAuto.contains("nano-24"))
+        XCTAssertTrue(argsAuto.contains("--context"))
+        XCTAssertTrue(argsAuto.contains("131072"))
+        XCTAssertTrue(argsAuto.contains("--reasoning-effort"))
+        XCTAssertTrue(argsAuto.contains("high"))
+        XCTAssertTrue(argsAuto.contains("--drafter"))
+        XCTAssertTrue(argsAuto.contains("mtp_rtr2"))
+        XCTAssertTrue(argsAuto.contains("--capacity"))
+        XCTAssertTrue(argsAuto.contains("80"))
+        XCTAssertTrue(argsAuto.contains("--prompt-cache-dir"))
+        XCTAssertTrue(argsAuto.contains("--ui"))
+
+        // Effective served model ID never prepends Swift- for Mistral 5 Nano
+        config.modelId = nil
+        XCTAssertEqual(config.effectiveServedModelId, "Mistral-5-Nano-LookAtMyQuant-24GB")
+
+        // Explicit preset, cacheGb, and drafter="none" -> --no-mtp
+        config.preset = "24gb_mac"
+        config.cacheGb = 11.5
+        config.drafter = "none"
+        config.promptCacheDir = nil
+        let argsExplicit = config.buildServeArguments()
+        XCTAssertTrue(argsExplicit.contains("--preset"))
+        XCTAssertTrue(argsExplicit.contains("24gb_mac"))
+        XCTAssertTrue(argsExplicit.contains("--cache-gb"))
+        XCTAssertTrue(argsExplicit.contains("11.5"))
+        XCTAssertTrue(argsExplicit.contains("--no-mtp"))
+        XCTAssertFalse(argsExplicit.contains("--drafter"))
+        XCTAssertFalse(argsExplicit.contains("--prompt-cache-dir"))
+
+        // Local directory with Mistral 5 Nano manifest.json also omits Qwen4-only flags
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lamq6-nano-local-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try Data(#"{"format":"mistral5-nano-lamq-v1"}"#.utf8)
+            .write(to: tempDir.appendingPathComponent("manifest.json"))
+
+        var localCfg = AppConfig()
+        localCfg.model = tempDir.path
+        localCfg.fullTable = true
+        localCfg.swiftOverlay = true
+        localCfg.routerMode = "fast"
+        localCfg.gpuExpertCacheMb = 2048
+        let localArgs = localCfg.buildServeArguments()
+        XCTAssertTrue(localCfg.isMistral5Model)
+        for forbidden in ["--global-kv", "--full-table", "--swift", "--router-mode", "--gpu-expert-cache-mb"] {
+            XCTAssertFalse(localArgs.contains(forbidden))
+        }
     }
 }

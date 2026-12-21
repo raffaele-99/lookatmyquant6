@@ -1,0 +1,918 @@
+"""Disk-backed delta and streaming `.safetensors` prompt cache for Mistral 5 Nano MLX."""
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable, Sequence
+from uuid import uuid4
+
+import mlx.core as mx
+
+from ..common.safetensors_stream import (
+    CACHE_FORMAT_VERSION,
+    atomic_save_mlx_streaming as _atomic_save_mlx_streaming,
+    atomic_write_json as _atomic_write_json,
+    atomic_write_staged_safetensors as _atomic_write_staged_safetensors,
+    best_disk_prefix,
+    evict_disk_lru,
+    mx_dtype_from_str as _mx_dtype_from_str,
+    open_safetensors_header as _open_safetensors_header,
+    prune_superseded_chains,
+    read_safetensors_tensor as _read_safetensors_tensor,
+    resolve_delta_chain,
+    stage_mlx_streaming as _stage_mlx_streaming,
+    sweep_disk_cache_index,
+)
+from .cache import Prefix
+
+MAX_MISTRAL5_DELTA_CHAIN = 8
+_RESTORE_EVAL_BATCH_BYTES = 64 * 1024 * 1024
+DEFAULT_ASYNC_STAGE_BYTES = 192 * 1024 * 1024
+_CACHE_FILE_PREFIX = "mistral5_"
+
+_GROWABLE_SUFFIXES = (
+    ".attention.k",
+    ".attention.v",
+    ".attention.k.scale",
+    ".attention.v.scale",
+    ".attention.indexer.",
+    ".attention.indexer..scale",
+    ".attention.indexer",
+    ".attention.indexer.scale",
+)
+
+
+def _is_growable_key(key: str) -> bool:
+    """Return True if `key` is an append-only DSA KV or indexer cache tensor grown along axis 1."""
+    return key.endswith(_GROWABLE_SUFFIXES)
+
+
+def _alloc_capacity(pos: int) -> int:
+    """Match `ModelState.append`'s capacity buckets (powers of two to 16K, 4096-step past 16K)."""
+    if pos <= 0:
+        return 0
+    if pos <= 16384:
+        return max(64, 1 << (pos - 1).bit_length())
+    return ((pos + 4095) // 4096) * 4096
+
+
+def _stat_model_roots(roots: Sequence[Path]) -> bytes:
+    """Build a fast fingerprint blob from resolved root paths, JSON configs, and weight file stats."""
+    buf = bytearray()
+    for raw_root in roots:
+        root = Path(raw_root).resolve()
+        buf.extend(f"|root={root}".encode())
+        for fname in ("manifest.json", "params.json"):
+            fp = root / fname
+            if fp.is_file():
+                buf.extend(f"|{fname}=".encode())
+                buf.extend(fp.read_bytes())
+        candidates = sorted(root.glob("*")) + [root / "embed_bf16" / "embed.bin"]
+        for fp in candidates:
+            name = fp.name
+            if name.startswith(("nano-", _CACHE_FILE_PREFIX)) or not fp.is_file():
+                continue
+            if fp.suffix in (".bin", ".safetensors", ".pt"):
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                rel = str(fp.relative_to(root))
+                buf.extend(f"|f={rel}:{st.st_size}:{st.st_mtime_ns}".encode())
+    return bytes(buf)
+
+
+def _mistral5_disk_fingerprint(runtime: Any, use_mtp: bool, chunk_size: int) -> str:
+    """Stable disk cache key across restarts for a Mistral 5 Nano runtime + MTP + chunk size."""
+    raw_paths = list(getattr(runtime, "cache_paths", None) or ())
+    if not raw_paths:
+        packed_dir = getattr(runtime, "packed_dir", None)
+        if packed_dir is not None:
+            raw_paths = [Path(packed_dir)]
+    resolved_roots = tuple(str(Path(p).resolve()) for p in raw_paths)
+
+    preset_attr = getattr(runtime, "preset", None)
+    if preset_attr is not None:
+        preset_tag = str(preset_attr)
+    else:
+        arena = getattr(runtime, "cache", None)
+        preset_tag = "resident" if arena is None else f"stream:{int(getattr(arena, 'capacity', 0))}"
+
+    repack_cfg = getattr(runtime, "_repack_config", None)
+    if repack_cfg is None:
+        repack_cfg = getattr(runtime, "repack", None)
+    repack_tag = repr(repack_cfg) if repack_cfg is not None else ""
+
+    cache_key = (
+        type(runtime).__name__,
+        resolved_roots,
+        preset_tag,
+        repack_tag,
+        bool(use_mtp),
+        int(chunk_size),
+    )
+    fp_cache = getattr(runtime, "_m5_disk_fp_cache", None)
+    if isinstance(fp_cache, dict) and cache_key in fp_cache:
+        return fp_cache[cache_key]
+
+    static_files = getattr(runtime, "_m5_disk_fp_files", None)
+    if not isinstance(static_files, dict) or static_files.get("roots") != resolved_roots:
+        blob = _stat_model_roots(raw_paths) if raw_paths else b""
+        static_files = {"roots": resolved_roots, "blob": blob}
+        try:
+            runtime._m5_disk_fp_files = static_files
+        except Exception:
+            pass
+
+    h = hashlib.sha256()
+    h.update(b"mistral5-v1|")
+    h.update(type(runtime).__name__.encode())
+    h.update(static_files["blob"])
+    if not raw_paths:
+        meta = getattr(runtime, "meta", None)
+        if isinstance(meta, dict):
+            h.update(repr(sorted(meta.items())).encode())
+    h.update(f"|preset={preset_tag}|repack={repack_tag}|mtp={int(bool(use_mtp))}|chunk={int(chunk_size)}".encode())
+    digest = h.hexdigest()[:24]
+
+    if isinstance(fp_cache, dict):
+        fp_cache[cache_key] = digest
+    else:
+        try:
+            runtime._m5_disk_fp_cache = {cache_key: digest}
+        except Exception:
+            pass
+    return digest
+
+
+def _plan_state_part(
+    prefix: str,
+    state: Any | None,
+    parent_part: dict[str, Any] | None = None,
+) -> tuple[list[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]], dict[str, Any]]:
+    """Build lazy streaming tensor specs + compact metadata for one `ModelState`."""
+    specs: list[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]] = []
+    if state is None:
+        return specs, {"position": 0, "delta_pos": 0, "grow_keys": [], "fixed_keys": []}
+
+    pos = int(getattr(state, "position", 0))
+    cache_dict = getattr(state, "cache", None) or {}
+    grow_keys: list[str] = []
+    fixed_keys: list[str] = []
+    for key in sorted(cache_dict.keys()):
+        arr = cache_dict[key]
+        if _is_growable_key(key) and arr.ndim == 3 and int(arr.shape[1]) >= pos:
+            grow_keys.append(key)
+        else:
+            fixed_keys.append(key)
+
+    p_pos = int(parent_part.get("position", 0)) if parent_part is not None else 0
+    p_grow = set(parent_part.get("grow_keys", ())) if parent_part is not None else set()
+    can_delta = 0 < p_pos <= pos and bool(grow_keys) and set(grow_keys) <= p_grow
+    delta_pos = p_pos if can_delta else 0
+
+    empty_grow: dict[str, list[Any]] = {}
+    codec_meta: dict[str, Any] | None = None
+    compressed_keys: set[str] = set()
+    if (
+        pos - delta_pos >= 2048
+        and grow_keys
+        and mx.default_device() == mx.gpu
+        and os.environ.get("LAMQ_M5_COMPRESS_PROMPT_CACHE", "1") != "0"
+    ):
+        from .kv_codec import encode_dsa_state_archive
+
+        packed_kv, cmeta = encode_dsa_state_archive(cache_dict, pos, delta_pos)
+        if cmeta.get("layers"):
+            codec_meta = cmeta
+            for lmeta in cmeta["layers"]:
+                lp = lmeta["prefix"]
+                compressed_keys.add(lp + "k")
+                compressed_keys.add(lp + "v")
+                if lmeta.get("has_idx"):
+                    compressed_keys.add(lp + "indexer.")
+            for ck, cv in packed_kv.items():
+                shp = tuple(int(d) for d in cv.shape)
+                specs.append((f"{prefix}.{ck}", shp, cv.dtype, lambda a=cv: a))
+
+    for key in grow_keys:
+        if key in compressed_keys:
+            continue
+        arr = cache_dict[key]
+        if pos > delta_pos:
+            shp = (int(arr.shape[0]), pos - delta_pos, int(arr.shape[2]))
+            specs.append((f"{prefix}.{key}", shp, arr.dtype, lambda a=arr, s=delta_pos, e=pos: a[:, s:e]))
+        elif pos == 0:
+            empty_grow[key] = [[int(arr.shape[0]), 0, int(arr.shape[2])], str(arr.dtype)]
+
+    for key in fixed_keys:
+        arr = cache_dict[key]
+        shp = tuple(int(d) for d in arr.shape)
+        specs.append((f"{prefix}.{key}", shp, arr.dtype, lambda a=arr: a))
+
+    part_meta: dict[str, Any] = {
+        "position": pos,
+        "delta_pos": delta_pos,
+        "grow_keys": grow_keys,
+        "fixed_keys": fixed_keys,
+    }
+    if codec_meta is not None:
+        part_meta["kv_codec"] = codec_meta
+    if empty_grow:
+        part_meta["empty_grow"] = empty_grow
+    return specs, part_meta
+
+
+def _plan_prefix_specs(
+    snapshot: Prefix,
+    parent_meta: dict[str, Any] | None = None,
+) -> tuple[list[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]], dict[str, Any]]:
+    """Build lazy streaming tensor specs + metadata for a full `Prefix` snapshot."""
+    p_target = parent_meta.get("target") if parent_meta is not None else None
+    p_draft = parent_meta.get("draft") if parent_meta is not None else None
+    t_specs, t_meta = _plan_state_part("target", snapshot.target, p_target)
+    d_specs, d_meta = _plan_state_part("draft", snapshot.draft, p_draft)
+
+    hidden = snapshot.hidden
+    specs: list[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]] = [
+        ("hidden", tuple(int(d) for d in hidden.shape), hidden.dtype, lambda a=hidden: a),
+        *t_specs,
+        *d_specs,
+    ]
+    extra: dict[str, Any] = {
+        "target": t_meta,
+        "draft": d_meta,
+        "has_draft": snapshot.draft is not None,
+    }
+    return specs, extra
+
+
+def _stream_restore_grow_tensor(
+    chain_part_metas: list[dict[str, Any]],
+    opened_files: list[tuple[Any, dict[str, Any], int]],
+    prefix: str,
+    logical_key: str,
+    total_cap: int,
+    empty_spec: list[Any] | None,
+    decoded_segments: list[dict[str, mx.array]] | None = None,
+) -> mx.array:
+    """Reconstruct one axis-1 growable DSA tensor from a `[base, delta1, ...]` chain into `total_cap`."""
+    tensor_key = f"{prefix}.{logical_key}"
+    base_idx = 0
+    for idx, pm in enumerate(chain_part_metas):
+        if int(pm.get("delta_pos", 0)) == 0:
+            base_idx = idx
+
+    parts: list[mx.array] = []
+    offsets: list[int] = []
+    filled = 0
+    contiguous = True
+    segs = decoded_segments if decoded_segments is not None else [{}] * len(chain_part_metas)
+    for pm, (fh, hdr, dbase), seg_dec in zip(
+        chain_part_metas[base_idx:], opened_files[base_idx:], segs[base_idx:]
+    ):
+        if logical_key in seg_dec:
+            part = seg_dec[logical_key]
+        elif tensor_key in hdr:
+            part = _read_safetensors_tensor(fh, hdr, dbase, tensor_key)
+        else:
+            continue
+        start = int(pm.get("delta_pos", 0))
+        if start != filled:
+            contiguous = False
+        parts.append(part)
+        offsets.append(start)
+        filled += int(part.shape[1])
+
+    if not parts:
+        if empty_spec is not None:
+            shp = list(empty_spec[0])
+            dt = _mx_dtype_from_str(empty_spec[1])
+            shp[1] = total_cap
+            return mx.zeros(tuple(shp), dtype=dt)
+        raise KeyError(f"Missing tensor {tensor_key} in Mistral 5 disk prompt cache chain")
+
+    if contiguous:
+        if len(parts) == 1 and filled == total_cap:
+            return parts[0]
+        if filled < total_cap:
+            pad_shp = list(parts[0].shape)
+            pad_shp[1] = total_cap - filled
+            parts.append(mx.zeros(tuple(pad_shp), dtype=parts[0].dtype))
+        return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+
+    shp = list(parts[0].shape)
+    shp[1] = total_cap
+    buf = mx.zeros(tuple(shp), dtype=parts[0].dtype)
+    for start, part in zip(offsets, parts):
+        slen = int(part.shape[1])
+        buf[:, start : start + slen] = part
+    return buf
+
+
+def _stream_restore_state_part(
+    prefix: str,
+    chain_part_metas: list[dict[str, Any]],
+    opened_files: list[tuple[Any, dict[str, Any], int]],
+    pending_eval: list[mx.array],
+    pending_bytes: list[int],
+) -> Any:
+    """Restore one `ModelState` from an open delta chain with bounded batched evaluation."""
+    from .model import ModelState
+
+    leaf_meta = chain_part_metas[-1]
+    pos = int(leaf_meta.get("position", 0))
+    cap = _alloc_capacity(pos)
+    cache_dict: dict[str, mx.array] = {}
+
+    def _queue_eval(arr: mx.array) -> None:
+        pending_eval.append(arr)
+        pending_bytes[0] += int(arr.nbytes)
+        if pending_bytes[0] >= _RESTORE_EVAL_BATCH_BYTES:
+            mx.eval(*pending_eval)
+            pending_eval.clear()
+            pending_bytes[0] = 0
+
+    # Decode any compressed S2 DSA segments on GPU before assembling growable tensors.
+    base_idx = 0
+    for idx, pm in enumerate(chain_part_metas):
+        if int(pm.get("delta_pos", 0)) == 0:
+            base_idx = idx
+    decoded_segments: list[dict[str, mx.array]] = [{} for _ in chain_part_metas]
+    for seg_idx in range(base_idx, len(chain_part_metas)):
+        cmeta = chain_part_metas[seg_idx].get("kv_codec")
+        if not cmeta or not cmeta.get("layers"):
+            continue
+        from .kv_codec import decode_dsa_state_archive
+
+        fh, hdr, dbase = opened_files[seg_idx]
+        seg_packed: dict[str, mx.array] = {}
+        seg_scales: dict[str, mx.array] = {}
+        for lmeta in cmeta["layers"]:
+            lp = lmeta["prefix"]
+            seg_scales[lp + "k.scale"] = _read_safetensors_tensor(fh, hdr, dbase, f"{prefix}.{lp}k.scale")
+            seg_scales[lp + "v.scale"] = _read_safetensors_tensor(fh, hdr, dbase, f"{prefix}.{lp}v.scale")
+            for bk in lmeta["k_keys"]:
+                seg_packed[f"{lp}k.__c__.{bk}"] = _read_safetensors_tensor(fh, hdr, dbase, f"{prefix}.{lp}k.__c__.{bk}")
+            for bk in lmeta["v_keys"]:
+                seg_packed[f"{lp}v.__c__.{bk}"] = _read_safetensors_tensor(fh, hdr, dbase, f"{prefix}.{lp}v.__c__.{bk}")
+            if lmeta.get("has_idx"):
+                ik = lp + "indexer."
+                seg_scales[ik + ".scale"] = _read_safetensors_tensor(fh, hdr, dbase, f"{prefix}.{ik}.scale")
+                for bk in lmeta["ik_keys"]:
+                    seg_packed[f"{ik}.__c__.{bk}"] = _read_safetensors_tensor(fh, hdr, dbase, f"{prefix}.{ik}.__c__.{bk}")
+        decoded_segments[seg_idx] = decode_dsa_state_archive(seg_packed, seg_scales, cmeta)
+
+    empty_grow = leaf_meta.get("empty_grow") or {}
+    for key in leaf_meta.get("grow_keys", ()):
+        arr = _stream_restore_grow_tensor(
+            chain_part_metas,
+            opened_files,
+            prefix,
+            key,
+            cap,
+            empty_grow.get(key),
+            decoded_segments=decoded_segments,
+        )
+        cache_dict[key] = arr
+        _queue_eval(arr)
+
+    lfh, lhdr, ldbase = opened_files[-1]
+    for key in leaf_meta.get("fixed_keys", ()):
+        arr = _read_safetensors_tensor(lfh, lhdr, ldbase, f"{prefix}.{key}")
+        cache_dict[key] = arr
+        _queue_eval(arr)
+
+    return ModelState(pos, cache_dict)
+
+
+def _stream_restore_prefix(chain: list[tuple[dict[str, Any], Path]]) -> Prefix:
+    """Stream-restore a `Prefix(target, hidden, draft)` from a `[base, delta1, ...]` disk chain."""
+    from .model import ModelState
+
+    opened: list[tuple[Any, dict[str, Any], int]] = []
+    try:
+        for _, tp in chain:
+            opened.append(_open_safetensors_header(tp))
+        pending_eval: list[mx.array] = []
+        pending_bytes = [0]
+
+        lfh, lhdr, ldbase = opened[-1]
+        hidden = _read_safetensors_tensor(lfh, lhdr, ldbase, "hidden")
+        pending_eval.append(hidden)
+        pending_bytes[0] += int(hidden.nbytes)
+
+        target_state = _stream_restore_state_part(
+            "target",
+            [m["target"] for m, _ in chain],
+            opened,
+            pending_eval,
+            pending_bytes,
+        )
+        leaf_meta = chain[-1][0]
+        if leaf_meta.get("has_draft", True) and "draft" in leaf_meta:
+            draft_state = _stream_restore_state_part(
+                "draft",
+                [m.get("draft") or {"position": 0, "delta_pos": 0, "grow_keys": [], "fixed_keys": []} for m, _ in chain],
+                opened,
+                pending_eval,
+                pending_bytes,
+            )
+        else:
+            draft_state = ModelState()
+
+        if pending_eval:
+            mx.eval(*pending_eval)
+            pending_eval.clear()
+        return Prefix(target_state, hidden, draft_state)
+    finally:
+        for fh, _, _ in opened:
+            fh.close()
+
+
+class Mistral5PromptCache:
+    """Zero-RAM streaming disk and optional hot in-memory delta prefix cache for Mistral 5 Nano MLX."""
+
+    def __init__(
+        self,
+        max_entries: int = 0,
+        min_tokens: int = 1,
+        cache_dir: str | Path | None = None,
+        max_disk_gb: float = 20.0,
+        min_disk_grow: int = 1,
+        defer_disk_save: bool = False,
+        async_stage_bytes: int = DEFAULT_ASYNC_STAGE_BYTES,
+        max_ram_bytes: int | None = None,
+    ) -> None:
+        if int(max_entries) < 0:
+            raise ValueError("max_entries must be nonnegative")
+        if float(max_disk_gb) < 0:
+            raise ValueError("max_disk_gb must be nonnegative")
+        self.max_entries = int(max_entries)
+        self.min_tokens = int(max(1, min_tokens))
+        self.cache_dir = Path(cache_dir).expanduser() if cache_dir else None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.max_disk_gb = float(max_disk_gb)
+        self.max_disk_bytes = int(max(0.0, self.max_disk_gb) * (1 << 30))
+        self.min_disk_grow = int(max(1, min_disk_grow))
+        self.defer_disk_save = bool(defer_disk_save)
+        self.async_stage_bytes = int(max(0, async_stage_bytes))
+        if max_ram_bytes is None:
+            from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
+
+            self.max_ram_bytes = (
+                256 << 20
+                if apple_silicon_memory_bytes() <= HIGH_RAM_BYTES
+                else 1 << 30
+            )
+        else:
+            self.max_ram_bytes = int(max(0, max_ram_bytes))
+
+        self._entries: list[dict[str, Any]] = []
+        self._clock = 0
+        self._disk_index: dict[str, dict[str, Any]] = {}
+        self._active_scope: tuple[Any, ...] | None = None
+        self._active_disk_key: str = "default"
+        self._pending_disk: list[dict[str, Any]] = []
+
+        self._disk_lock = threading.Lock()
+        self._index_lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._io_executor: ThreadPoolExecutor | None = None
+        self._io_futures: list[Future[Any]] = []
+
+        if self.cache_dir is not None:
+            self._load_disk_index()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def _get_io_executor(self) -> ThreadPoolExecutor:
+        with self._io_lock:
+            if self._io_executor is None:
+                self._io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lamq6-m5-cache-io")
+            return self._io_executor
+
+    def _submit_io(self, fn: Callable[[], None]) -> Future[Any]:
+        ex = self._get_io_executor()
+        with self._io_lock:
+            self._io_futures = [f for f in self._io_futures if not f.done()]
+            fut = ex.submit(fn)
+            self._io_futures.append(fut)
+            return fut
+
+    def wait_disk_io(
+        self,
+        timeout: float | None = None,
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Wait for all queued background CPU disk writes to finish. Returns False if aborted early."""
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        while True:
+            with self._io_lock:
+                pending = [f for f in self._io_futures if not f.done()]
+                if not pending:
+                    self._io_futures.clear()
+                    return True
+            if abort_check is not None and abort_check():
+                return False
+            for fut in pending:
+                if abort_check is not None:
+                    while not fut.done():
+                        if abort_check():
+                            return False
+                        rem = 0.005
+                        if deadline is not None:
+                            left = deadline - time.monotonic()
+                            if left <= 0:
+                                return False
+                            rem = min(rem, left)
+                        try:
+                            fut.result(timeout=rem)
+                        except TimeoutError:
+                            continue
+                        except Exception:
+                            break
+                else:
+                    rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+                    try:
+                        fut.result(timeout=rem)
+                    except TimeoutError:
+                        return False
+                    except Exception:
+                        pass
+
+    def cancel_pending_disk(self) -> None:
+        """Cancel any deferred disk persistence jobs not yet started."""
+        with self._disk_lock:
+            self._pending_disk.clear()
+
+    def release_hot(self) -> None:
+        """Drop any deferred unpersisted snapshots held in RAM."""
+        self.cancel_pending_disk()
+
+    def clear(self) -> None:
+        """Clear all in-memory prefix entries and pending deferred writes."""
+        self._entries.clear()
+        self.release_hot()
+        self.wait_disk_io()
+
+    def reset(self) -> None:
+        """Alias for `clear()`."""
+        self.clear()
+
+    def close(self) -> None:
+        """Wait for background disk writes and shut down the dedicated I/O writer thread."""
+        self.wait_disk_io()
+        with self._io_lock:
+            ex = self._io_executor
+            self._io_executor = None
+            self._io_futures.clear()
+        if ex is not None:
+            ex.shutdown(wait=True)
+
+    def _meta_path(self, eid: str) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / f"{eid}.meta.json"
+
+    def _tensor_path(self, eid: str) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / f"{eid}.safetensors"
+
+    def _load_disk_index(self) -> None:
+        assert self.cache_dir is not None
+        with self._index_lock:
+            self._disk_index = sweep_disk_cache_index(
+                self.cache_dir,
+                prefix=_CACHE_FILE_PREFIX,
+                format_version=CACHE_FORMAT_VERSION,
+            )
+
+    def _resolve_chain(self, eid: str) -> list[tuple[dict[str, Any], Path]] | None:
+        assert self.cache_dir is not None
+        return resolve_delta_chain(self._disk_index, self.cache_dir, eid)
+
+    def _disk_key_for_scope(self, scope: tuple[Any, ...] | None) -> str:
+        if scope is None:
+            return self._active_disk_key
+        if scope == self._active_scope:
+            return self._active_disk_key
+        if len(scope) == 3:
+            runtime, use_mtp, chunk_size = scope
+            dkey = _mistral5_disk_fingerprint(runtime, bool(use_mtp), int(chunk_size))
+        else:
+            dkey = hashlib.sha256(repr(scope).encode()).hexdigest()[:24]
+        self._active_scope = scope
+        self._active_disk_key = dkey
+        return dkey
+
+    def _select_disk_parent(self, toks: list[int], dkey: str) -> tuple[bool, dict[str, Any] | None, int]:
+        """Return `(should_save, parent_meta, chain_depth)` for saving `toks` on disk."""
+        assert self.cache_dir is not None
+        existing = best_disk_prefix(self._disk_index, self.cache_dir, toks, dkey, strict=False)
+        if existing is not None and len(existing["tokens"]) == len(toks):
+            return False, None, 0
+        if existing is not None and (len(toks) - len(existing["tokens"])) < self.min_disk_grow:
+            return False, None, 0
+        if existing is not None:
+            chain = self._resolve_chain(existing["id"])
+            if chain is not None and len(chain) < MAX_MISTRAL5_DELTA_CHAIN:
+                return True, existing, len(chain)
+        return True, None, 0
+
+    def _commit_disk_entry(
+        self,
+        eid: str,
+        dkey: str,
+        toks: list[int],
+        n_bytes: int,
+        parent_meta: dict[str, Any] | None,
+        chain_depth: int,
+        extra: dict[str, Any],
+    ) -> None:
+        assert self.cache_dir is not None
+        meta = {
+            "version": CACHE_FORMAT_VERSION,
+            "id": eid,
+            "disk_key": dkey,
+            "parent_id": parent_meta["id"] if parent_meta is not None else None,
+            "chain_depth": chain_depth,
+            "tokens": toks,
+            "bytes": int(n_bytes),
+            "used_at": time.time(),
+            **extra,
+        }
+        _atomic_write_json(self._meta_path(eid), meta)
+        self._disk_index[eid] = meta
+        if parent_meta is None:
+            prune_superseded_chains(self._disk_index, self.cache_dir, eid)
+        evict_disk_lru(self._disk_index, self.cache_dir, self.max_disk_bytes)
+
+    @staticmethod
+    def _snapshot_nbytes(snapshot: Prefix) -> int:
+        total = int(snapshot.hidden.nbytes)
+        for arr in snapshot.target.cache.values():
+            total += int(arr.nbytes)
+        for arr in snapshot.draft.cache.values():
+            total += int(arr.nbytes)
+        return total
+
+    def _remember_memory(self, toks: list[int], snapshot: Prefix, dkey: str) -> None:
+        if self.max_entries <= 0 or len(toks) < self.min_tokens:
+            return
+        snap_bytes = self._snapshot_nbytes(snapshot)
+        # Never pin multi-hundred-MB long-context KV buffers in RAM: retaining a
+        # second reference breaks in-place `slice_update` buffer donation on decode
+        # and risks pushing 24 GB Macs past the 19.07 GB Metal working set.
+        if self.max_ram_bytes > 0 and snap_bytes > self.max_ram_bytes:
+            return
+        self._entries = [
+            e for e in self._entries if not (e["disk_key"] == dkey and e["tokens"] == toks)
+        ]
+        self._clock += 1
+        self._entries.append(
+            {
+                "tokens": toks,
+                "snapshot": snapshot,
+                "disk_key": dkey,
+                "used": self._clock,
+                "bytes": snap_bytes,
+            }
+        )
+        self._entries.sort(key=lambda e: e["used"], reverse=True)
+        del self._entries[self.max_entries :]
+        if self.max_ram_bytes > 0:
+            used = sum(e.get("bytes", 0) for e in self._entries)
+            while len(self._entries) > 1 and used > self.max_ram_bytes:
+                dropped = self._entries.pop()
+                used -= dropped.get("bytes", 0)
+
+    def _persist_snapshot_to_disk(
+        self,
+        toks: list[int],
+        snapshot: Prefix,
+        dkey: str,
+        *,
+        async_io: bool = False,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Stream-save one `Prefix` snapshot to disk with delta slicing and optional background I/O."""
+        if self.cache_dir is None or len(toks) < self.min_tokens:
+            return True
+        if abort_check is not None and abort_check():
+            return False
+        if not self.wait_disk_io(abort_check=abort_check):
+            return False
+        with self._index_lock:
+            ok, parent_meta, chain_depth = self._select_disk_parent(toks, dkey)
+        if not ok:
+            return True
+        try:
+            specs, extra = _plan_prefix_specs(snapshot, parent_meta=parent_meta)
+            eid = f"{_CACHE_FILE_PREFIX}{int(time.time())}_{uuid4().hex[:8]}"
+            tensor_path = self._tensor_path(eid)
+            if async_io and self.async_stage_bytes > 0:
+                staged = _stage_mlx_streaming(
+                    specs,
+                    max_stage_bytes=self.async_stage_bytes,
+                    abort_check=abort_check,
+                )
+                if abort_check is not None and abort_check():
+                    return False
+                if staged is not None:
+                    header_bytes, chunks = staged
+
+                    def _write_and_commit() -> None:
+                        try:
+                            n_bytes = _atomic_write_staged_safetensors(tensor_path, header_bytes, chunks)
+                            with self._index_lock:
+                                self._commit_disk_entry(eid, dkey, toks, n_bytes, parent_meta, chain_depth, extra)
+                        except Exception as exc:
+                            print(f"[Mistral5PromptCache] background save skipped: {exc}", file=sys.stderr, flush=True)
+
+                    self._submit_io(_write_and_commit)
+                    return True
+            n_bytes = _atomic_save_mlx_streaming(tensor_path, specs, abort_check=abort_check)
+            if n_bytes < 0:
+                return False
+            with self._index_lock:
+                self._commit_disk_entry(eid, dkey, toks, n_bytes, parent_meta, chain_depth, extra)
+            return True
+        except Exception as exc:
+            print(f"[Mistral5PromptCache] streaming save skipped: {exc}", file=sys.stderr, flush=True)
+            return True
+
+    def flush_pending_disk(
+        self,
+        *,
+        wait: bool = True,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Persist queued post-generation snapshots on the MLX worker thread."""
+        if abort_check is not None and abort_check():
+            return False
+        with self._disk_lock:
+            if not self._pending_disk:
+                jobs: list[dict[str, Any]] = []
+            else:
+                jobs = list(self._pending_disk)
+                self._pending_disk.clear()
+        if not jobs:
+            if wait:
+                self.wait_disk_io()
+            return False
+
+        for idx, job in enumerate(jobs):
+            saved = self._persist_snapshot_to_disk(
+                job["tokens"],
+                job["snapshot"],
+                job["disk_key"],
+                async_io=not wait,
+                abort_check=abort_check,
+            )
+            if not saved:
+                with self._disk_lock:
+                    self._pending_disk = jobs[idx:] + self._pending_disk
+                return False
+        if wait:
+            self.wait_disk_io()
+        return True
+
+    def match(
+        self,
+        ids: Sequence[int],
+        scope: tuple[Any, ...] | None = None,
+    ) -> tuple[int, Prefix | None]:
+        """Find the longest cached prefix matching `ids` (in pending, RAM, or disk)."""
+        dkey = self._disk_key_for_scope(scope)
+        ids_l = [int(x) for x in ids]
+        if not ids_l:
+            return 0, None
+
+        pending_best: dict[str, Any] | None = None
+        with self._disk_lock:
+            for job in self._pending_disk:
+                if job["disk_key"] != dkey:
+                    continue
+                toks = job["tokens"]
+                n = len(toks)
+                if n <= len(ids_l) and (pending_best is None or n > len(pending_best["tokens"])):
+                    if ids_l[:n] == toks:
+                        pending_best = job
+
+        mem_best: dict[str, Any] | None = None
+        for entry in self._entries:
+            if entry["disk_key"] != dkey:
+                continue
+            toks = entry["tokens"]
+            n = len(toks)
+            if n <= len(ids_l) and (mem_best is None or n > len(mem_best["tokens"])):
+                if ids_l[:n] == toks:
+                    mem_best = entry
+
+        disk_meta: dict[str, Any] | None = None
+        chain: list[tuple[dict[str, Any], Path]] | None = None
+        if self.cache_dir is not None:
+            self.wait_disk_io()
+            with self._index_lock:
+                disk_meta = best_disk_prefix(self._disk_index, self.cache_dir, ids_l, dkey, strict=False)
+                if disk_meta is not None:
+                    chain = self._resolve_chain(disk_meta["id"])
+
+        best_pending_len = len(pending_best["tokens"]) if pending_best is not None else 0
+        best_mem_len = len(mem_best["tokens"]) if mem_best is not None else 0
+        best_disk_len = len(disk_meta["tokens"]) if (disk_meta is not None and chain is not None) else 0
+
+        best_ram_len = max(best_pending_len, best_mem_len)
+        if best_ram_len > 0 and best_ram_len >= best_disk_len:
+            if best_pending_len >= best_mem_len and pending_best is not None:
+                return best_pending_len, pending_best["snapshot"]
+            assert mem_best is not None
+            self._clock += 1
+            mem_best["used"] = self._clock
+            return best_mem_len, mem_best["snapshot"]
+
+        # Flush any unrelated deferred snapshots before loading from disk or returning a miss
+        # so unreferenced MLX buffers are freed prior to new allocations.
+        with self._disk_lock:
+            has_pending = bool(self._pending_disk)
+        if has_pending:
+            self.flush_pending_disk(wait=not self.defer_disk_save)
+
+        if disk_meta is not None and chain is not None:
+            try:
+                restored = _stream_restore_prefix(chain)
+            except Exception as exc:
+                print(
+                    f"[Mistral5PromptCache] failed to restore {disk_meta['id']}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                with self._index_lock:
+                    disk_meta["used_at"] = time.time()
+                    try:
+                        _atomic_write_json(self._meta_path(disk_meta["id"]), disk_meta)
+                    except OSError:
+                        pass
+                toks = list(disk_meta["tokens"])
+                if self.max_entries > 0:
+                    self._remember_memory(toks, restored, dkey)
+                return len(toks), restored
+
+        return 0, None
+
+    def store(
+        self,
+        ids: Sequence[int],
+        snapshot: Prefix,
+        *,
+        scope: tuple[Any, ...] | None = None,
+    ) -> None:
+        """Store a `Prefix` snapshot in RAM (if `max_entries > 0`) and on disk (if `cache_dir` is set)."""
+        dkey = self._disk_key_for_scope(scope)
+        toks = [int(x) for x in ids]
+        if len(toks) < self.min_tokens:
+            return
+        if self.max_entries > 0:
+            self._remember_memory(toks, snapshot, dkey)
+        if self.cache_dir is None:
+            return
+        if self.defer_disk_save:
+            to_flush: list[dict[str, Any]] = []
+            with self._disk_lock:
+                self._pending_disk = [
+                    j for j in self._pending_disk if not (j["disk_key"] == dkey and j["tokens"] == toks)
+                ]
+                self._pending_disk.append({"tokens": toks, "snapshot": snapshot, "disk_key": dkey})
+                # Keep at most 2 pending snapshots (checkpoint + full prompt) so RAM stays strictly bounded.
+                if len(self._pending_disk) > 2:
+                    to_flush = self._pending_disk[:-2]
+                    self._pending_disk = self._pending_disk[-2:]
+            for old_job in to_flush:
+                self._persist_snapshot_to_disk(
+                    old_job["tokens"],
+                    old_job["snapshot"],
+                    old_job["disk_key"],
+                    async_io=True,
+                )
+            return
+        self._persist_snapshot_to_disk(toks, snapshot, dkey, async_io=False)
+
+
+__all__ = [
+    "DEFAULT_ASYNC_STAGE_BYTES",
+    "MAX_MISTRAL5_DELTA_CHAIN",
+    "Mistral5PromptCache",
+    "_is_growable_key",
+    "_mistral5_disk_fingerprint",
+    "_plan_prefix_specs",
+    "_stream_restore_prefix",
+]

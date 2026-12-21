@@ -56,6 +56,12 @@ def test_resolve_variant_shorthand() -> None:
     assert resolve_variant_shorthand("11.8gb").repo_id.endswith("-11.8GB")
     assert resolve_variant_shorthand("5.3gb").repo_id.endswith("-5.3-17.5GB")
     assert resolve_variant_shorthand("3.5gb").repo_id.endswith("-3.5-17.1GB")
+    assert resolve_variant_shorthand("nano-38gb").repo_id == "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB"
+    assert resolve_variant_shorthand("nano-32gb").repo_id == "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB"
+    assert resolve_variant_shorthand("nano-24gb").repo_id == "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB"
+    assert resolve_variant_shorthand("mistral5-24gb").repo_id == "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB"
+    assert resolve_variant_shorthand("mistral5-32gb").repo_id == "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB"
+    assert resolve_variant_shorthand("mistral5-38gb").repo_id == "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB"
     assert resolve_variant_shorthand("nonexistent-model") is None
 
 
@@ -210,3 +216,16 @@ def test_top_level_status_capacity_tailscale_and_config(tmp_path: Path, capsys) 
         assert updated["swift_overlay"] is True
         assert updated["drafter"] == "dflash2"
         assert not (tmp_path / "agents" / f"{LAUNCH_AGENT_LABEL}.plist").exists()
+
+        # 6. Config switch to Mistral 5 Nano shorthand (`lamq6 service config --model nano-24gb --preset 24gb_mac`)
+        assert cli_main(["service", "config", "--model", "nano-24gb", "--preset", "24gb_mac"]) == 0
+        updated_nano = json.loads(cfg_path.read_text())
+        assert updated_nano["model"] == "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB"
+        assert updated_nano["preset"] == "24gb_mac"
+        assert updated_nano["swift_overlay"] is False
+        assert updated_nano["drafter"] is None
+        assert not (tmp_path / "agents" / f"{LAUNCH_AGENT_LABEL}.plist").exists()
+
+        # 7. Resetting --preset auto clears preset back to null
+        assert cli_main(["service", "config", "--preset", "auto"]) == 0
+        assert json.loads(cfg_path.read_text())["preset"] is None

@@ -12,7 +12,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
-from ..cli_args import qwen4_load_kwargs
+from ..cli_args import mistral5_load_kwargs, qwen4_load_kwargs
 from ..common.capacity import (
     DEFAULT_CAPACITY,
     CapacityController,
@@ -20,6 +20,7 @@ from ..common.capacity import (
     cancel_scope,
     normalize_capacity,
 )
+from ..mistral5 import FORMATS as NANO_FORMATS
 
 from .parsers import OutputParser, Qwen4OutputParser, SPECIAL
 from .protocols import (
@@ -35,6 +36,26 @@ from .protocols import (
     request_tools,
     server_log,
 )
+
+
+def _nano_effort(raw: Any, default: Any) -> str:
+    """Normalize an OpenAI/CLI reasoning_effort value to Mistral 5 Nano's choices (low, high, max)."""
+    from ..mistral5.tokenizer import normalize_effort
+
+    effort = default if raw is None else raw
+    if isinstance(effort, dict):
+        effort = effort.get("effort")
+        if effort is None:
+            effort = default
+    if isinstance(effort, str):
+        e = effort.strip().lower()
+        if e not in EFFORTS:
+            raise RequestError(400, "unknown reasoning_effort")
+        return normalize_effort(e)
+    val = _number({"reasoning_effort": effort}, "reasoning_effort", 0.5, low=0, high=1)
+    if val < 0.5:
+        return "low"
+    return "high" if val < 0.85 else "max"
 
 
 def _collect_qwen4_eos_ids(path: Path, tok: Any, hf: Any) -> set[int]:
@@ -202,14 +223,25 @@ class Engine:
         self.args = args
         path = resolve_path(args.model)
         fmt = detect_format(path)
-        if fmt not in ("inkling2-packed", "qwen4-packed-1"):
+        if fmt not in ("inkling2-packed", "qwen4-packed-1", *NANO_FORMATS):
             raise SystemExit(
-                f"lamq6 serve supports packed Inkling-2-Mini (inkling2-packed) and Qwen4 "
-                f"(qwen4-packed-1 / qwen4-packed-1-split) models; {args.model} is {fmt}"
+                f"lamq6 serve supports packed Inkling-2-Mini (inkling2-packed), Qwen4 "
+                f"(qwen4-packed-1 / qwen4-packed-1-split), and Mistral 5 Nano "
+                f"({', '.join(NANO_FORMATS)}) models; {args.model} is {fmt}"
             )
         self.fmt = fmt
         if getattr(args, "context", None) is None:
-            args.context = 262144 if fmt == "qwen4-packed-1" else 32768
+            if fmt in NANO_FORMATS:
+                max_pos = 131072
+                params_path = path / "params.json"
+                if params_path.is_file():
+                    max_pos = int(json.loads(params_path.read_bytes()).get("max_position_embeddings", 131072))
+                args.context = min(131072, max_pos)
+            else:
+                args.context = 262144 if fmt == "qwen4-packed-1" else 32768
+        if fmt in NANO_FORMATS:
+            self._load_mistral5(args, path)
+            return
         if fmt == "qwen4-packed-1":
             self._load_qwen4(args, path)
             return
@@ -222,6 +254,96 @@ class Engine:
         if args.prefill_chunk < -1:
             raise ValueError("Inkling --prefill-chunk must be -1, zero, or positive")
         self._load_inkling(args, path)
+
+    def _load_mistral5(self, args: argparse.Namespace, path: Path) -> None:
+        import mlx.core as mx
+
+        from ..mistral5.prompt_cache import Mistral5PromptCache
+        from ..runtime import Runtime
+
+        if getattr(args, "swift", False):
+            raise ValueError("--swift requires a whole packed Qwen4 model")
+        if getattr(args, "global_kv", None) or getattr(args, "codec", "full") != "full":
+            raise ValueError("Mistral 5 Nano uses native FP8 KV cache and does not support --global-kv or --codec")
+        raw_chunk = getattr(args, "prefill_chunk", None)
+        if raw_chunk is not None and raw_chunk < -1:
+            raise ValueError("Mistral 5 Nano --prefill-chunk must be -1, zero, or positive")
+
+        t0 = time.perf_counter()
+        self.rt = Runtime.load(
+            path,
+            drafter=args.drafter,
+            vision=getattr(args, "vision", None),
+            vision_mode=getattr(args, "vision_mode", "auto"),
+            **mistral5_load_kwargs(args),
+        )
+        self.m = self.rt.model
+        self.tok = self.rt.tokenizer
+        self.hf = self.tok
+        self.drafter = self.m.mtp
+        self.ids = {}
+        self.eos_ids = {int(self.tok.eos)}
+        self.scheduler = None
+        self.max_concurrent = 1
+
+        max_pos = int(self.m.config.max_position_embeddings)
+        if args.context > max_pos:
+            raise ValueError(f"--context ({args.context}) exceeds model max_position_embeddings ({max_pos})")
+
+        model_root = getattr(self.rt, "model_path", None) or path
+        params_path = Path(model_root) / "params.json"
+        self._nano_vision_config = (
+            json.loads(params_path.read_bytes()).get("vision_encoder") if params_path.is_file() else None
+        )
+
+        cache_dir = getattr(args, "prompt_cache_dir", None)
+        if cache_dir:
+            self.prompt_cache = Mistral5PromptCache(
+                max_entries=int(args.prompt_cache or 0),
+                cache_dir=cache_dir,
+                max_disk_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
+                defer_disk_save=True,
+            )
+        elif args.prompt_cache:
+            self.prompt_cache = Mistral5PromptCache(
+                max_entries=int(args.prompt_cache),
+                defer_disk_save=True,
+            )
+        else:
+            self.prompt_cache = None
+
+        try:
+            ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
+            self._working_set_bytes = ws
+            if ws > 0 and hasattr(mx, "set_wired_limit"):
+                self._prev_wired_limit = mx.set_wired_limit(ws)
+        except Exception:
+            pass
+
+        chunk_eff = int(raw_chunk) if (isinstance(raw_chunk, int) and raw_chunk > 0) else 512
+        self.effective_prefill_chunk = chunk_eff
+        raw_preset = getattr(args, "preset", "auto") or "auto"
+        if getattr(args, "cache_gb", None) is not None:
+            self.effective_preset: str | None = f"{args.cache_gb:g}gb"
+        elif raw_preset == "auto":
+            from ..mistral5.bundle import default_nano_preset
+
+            self.effective_preset = default_nano_preset(getattr(self.m, "meta", None))
+        else:
+            self.effective_preset = str(raw_preset)
+        draft_label = "with mtp" if self.drafter is not None else "serial"
+        arena = getattr(self.m, "cache", None)
+        residency_note = (
+            ", experts=resident"
+            if arena is None
+            else f", expert_cache={arena.capacity / 1e9:.2f} GB"
+        )
+        disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
+        server_log(
+            f"loaded {args.model} ({draft_label}{residency_note}, kv=fp8, embed=stream, "
+            f"prefill_chunk={chunk_eff}{disk_note}, single-stream) in "
+            f"{time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB"
+        )
 
     def _load_qwen4(self, args: argparse.Namespace, path: Path) -> None:
         import mlx.core as mx
@@ -524,8 +646,134 @@ class Engine:
         except Exception as e:
             raise RequestError(400, "chat template could not render messages and tools") from e
 
+    def _nano_checkpoint(self, ids: list[int]) -> int | None:
+        start = self.tok.special.get("[INST]")
+        if start is None:
+            return None
+        end = next((i for i, token in enumerate(ids) if token == start), 0)
+        return end if end >= 256 else None
+
+    def _encode_mistral5(
+        self,
+        messages: list[dict[str, Any]],
+        effort: str,
+        images: list[str],
+        *,
+        tools: list[dict[str, Any]] | None,
+        public_only: bool,
+    ) -> tuple[list[int], list[Any] | None]:
+        if not images:
+            return [int(x) for x in self.tok.chat(messages, effort, tools=tools)], None
+        from PIL import Image
+
+        from ..mistral5.vision import prepare_image
+        from ..vision_common import VisionContextError
+
+        vision_cfg = getattr(self, "_nano_vision_config", None)
+        if getattr(self.m, "vision", None) is None or vision_cfg is None:
+            raise ValueError(
+                "image input requires a Pixtral companion (--vision auto or a local path)"
+            )
+        markers = [(source,) for source in images]
+        layout = self.tok.chat(messages, effort, image_tokens=markers, tools=tools)
+        spare = self.args.context - 1 - len(layout) - len(markers)
+        if spare < 0:
+            raise VisionContextError("images exceed the available context")
+        pixel_budget = Image.MAX_IMAGE_PIXELS
+        ids: list[int] = []
+        pixels: list[Any] = []
+        for token in layout:
+            if isinstance(token, int):
+                ids.append(token)
+                continue
+            grid, image = prepare_image(
+                token,
+                vision_cfg,
+                public_only=public_only,
+                visual_budget=spare + 2,
+                pixel_budget=pixel_budget,
+            )
+            spare -= len(grid) - 2
+            if pixel_budget is not None:
+                pixel_budget -= image.shape[-2] * image.shape[-1]
+            ids.extend(grid)
+            pixels.append(image)
+        return ids, pixels
+
+    def _prepare_mistral5(self, req: dict) -> dict:
+        from ..vision_common import VisionContextError
+
+        images: list[str] = []
+        messages = normalize_messages(req.get("messages"), images=images)
+        if self._repeat_guard_enabled():
+            messages, _ = apply_repetition_guard(messages, endpoint=str(req.get("_endpoint", "chat")))
+        tools, tool_names = request_tools(req)
+        effort = _nano_effort(req.get("reasoning_effort"), getattr(self.args, "reasoning_effort", "medium"))
+        try:
+            ids, pixels = self._encode_mistral5(
+                messages,
+                effort,
+                images,
+                tools=tools or None,
+                public_only=req.get("_remote_image_client", False),
+            )
+        except VisionContextError as exc:
+            raise RequestError(400, str(exc), "exceed_context_size_error") from exc
+        except (ValueError, OSError) as exc:
+            raise RequestError(400, str(exc)) from exc
+        if not ids:
+            raise RequestError(400, "chat template produced no tokens")
+        ctx = self.args.context
+        if len(ids) >= ctx:
+            raise RequestError(
+                400,
+                f"the request exceeds the available context size, try increasing it "
+                f"(prompt {len(ids)} tokens, context {ctx})",
+                "exceed_context_size_error",
+            )
+        remaining = ctx - len(ids)
+        max_tokens = _number(req, "max_completion_tokens", None, low=1, integer=True)
+        if max_tokens is None:
+            max_tokens = _number(req, "max_tokens", self.args.max_tokens, low=1, integer=True)
+        if max_tokens is None:
+            max_tokens = remaining
+        top_p = _number(req, "top_p", self.args.top_p, low=0, high=1)
+        temp = _number(req, "temperature", self.args.temp, low=0, high=2)
+        min_p = _number(req, "min_p", getattr(self.args, "min_p", 0.005), low=0, high=1)
+        vocab_size = int(self.m.config.vocab_size)
+        return {
+            "ids": ids,
+            "effort": effort,
+            "tool_names": tool_names,
+            "max_tokens": min(max_tokens, remaining),
+            "temp": temp if top_p else 0.0,
+            "min_p": min_p,
+            "top_p": top_p or 1.0,
+            "top_k": min(_number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True), vocab_size),
+            "seed": _number(
+                req,
+                "seed",
+                getattr(self.args, "seed", None),
+                low=-(1 << 63),
+                high=(1 << 64) - 1,
+                integer=True,
+            ),
+            "use_cache": pixels is None and req.get("cache_prompt", True) is not False,
+            "checkpoint_prefix": self._nano_checkpoint(ids) if pixels is None else None,
+            "vision": pixels,
+        }
+
     def render(self, req: dict) -> str:
         """Render messages into a formatted chat prompt string."""
+        if getattr(self, "fmt", None) in NANO_FORMATS:
+            messages = normalize_messages(req.get("messages"))
+            tools, _ = request_tools(req)
+            effort = _nano_effort(req.get("reasoning_effort"), getattr(self.args, "reasoning_effort", "medium"))
+            try:
+                ids = self.tok.chat(messages, effort, tools=tools or None)
+            except ValueError as e:
+                raise RequestError(400, str(e)) from e
+            return self.tok.render(ids)
         return self._apply_template(req, tokenize=False, guard=False)[0]
 
     def tokenize(self, content: str, add_special: bool = False) -> list[int]:
@@ -534,6 +782,8 @@ class Engine:
 
     def prepare(self, req: dict) -> dict:
         """Validate and tokenize a request before sending any response bytes."""
+        if getattr(self, "fmt", None) in NANO_FORMATS:
+            return self._prepare_mistral5(req)
         images = [] if getattr(self, "fmt", None) == "qwen4-packed-1" else None
         enc, effort, tool_names = self._apply_template(
             dict(req, add_generation_prompt=True), tokenize=True, guard=True, images=images
@@ -678,7 +928,141 @@ class Engine:
         }
         return usage, finish
 
+    def _run_mistral5(
+        self,
+        job: dict,
+        emit: Callable[[str, Any], None],
+        gone: Callable[[], bool],
+    ) -> tuple[dict, str]:
+        import mlx.core as mx
+
+        from ..mistral5.tokenizer import OutputParser as TekkenOutputParser
+
+        ids = job["ids"]
+        if gone():
+            raise ClientGone()
+        mx.reset_peak_memory()
+        t0 = time.perf_counter()
+        slept_s = 0.0
+        cap_ctrl = None if job.get("bypass_capacity") else getattr(self, "capacity_controller", None)
+        cap_ctx = cap_ctrl.scope(cancel_check=gone) if cap_ctrl is not None else cancel_scope(gone)
+
+        images = job.get("vision")
+        live_images: Any = None
+        if images is not None:
+            def _iter_images():
+                for img in images:
+                    if gone():
+                        raise ClientGone()
+                    yield img
+
+            live_images = _iter_images()
+
+        chunk_sz = int(getattr(self, "effective_prefill_chunk", None) or 512)
+        gen_kw: dict[str, Any] = dict(
+            max_tokens=job["max_tokens"],
+            eos_id=self.tok.eos,
+            image=live_images,
+            temp=job["temp"],
+            min_p=job.get("min_p", getattr(self.args, "min_p", 0.005)),
+            top_p=job["top_p"],
+            top_k=job["top_k"],
+            seed=job.get("seed"),
+            prompt_cache=self.prompt_cache if job["use_cache"] else None,
+            checkpoint_prefix=job.get("checkpoint_prefix"),
+            chunk_size=chunk_sz,
+        )
+        draft_steps = getattr(self.args, "draft_block_size", None)
+        if draft_steps is not None:
+            gen_kw["draft_steps"] = draft_steps
+
+        parser = TekkenOutputParser(self.tok, tool_names=job["tool_names"])
+        n_gen, finish, called = 0, None, False
+        gen = None
+        with cap_ctx:
+            try:
+                try:
+                    gen = self.m.generate(ids, **gen_kw)
+                except TypeError:
+                    gen_kw.pop("draft_steps", None)
+                    gen = self.m.generate(ids, **gen_kw)
+
+                step_t0 = time.perf_counter()
+                for raw_tok in gen:
+                    step_dt = time.perf_counter() - step_t0
+                    if gone():
+                        raise ClientGone()
+                    tok_id = int(raw_tok)
+                    n_gen += 1
+                    for kind, payload in parser.feed(tok_id):
+                        called |= kind == "tool"
+                        emit(kind, payload)
+                    if tok_id == self.tok.eos:
+                        finish = "tool_calls" if called else "stop"
+                        break
+                    if n_gen >= job["max_tokens"]:
+                        finish = "length"
+                        break
+                    if cap_ctrl is not None and cap_ctrl.capacity < 100:
+                        slept_s += cap_ctrl.pace(step_dt, sync_fn=mx.synchronize, cancel_check=gone)
+                        if gone():
+                            raise ClientGone()
+                    step_t0 = time.perf_counter()
+                for kind, payload in parser.flush():
+                    called |= kind == "tool"
+                    emit(kind, payload)
+                if finish is None:
+                    finish = "length"
+            except InferenceCancelled:
+                raise ClientGone()
+            finally:
+                active_elapsed = max(0.0, time.perf_counter() - t0 - slept_s)
+                if gen is not None:
+                    gen.close()
+                st = getattr(self.m, "stats", None)
+                reused = int(getattr(st, "cached_tokens", 0) or 0)
+                prompt_s = float(getattr(st, "prefill_seconds", 0.0) or 0.0)
+                decode_s = float(getattr(st, "decode_seconds", 0.0) or 0.0)
+                if n_gen > 1 and decode_s > 0.0:
+                    gen_tps = (n_gen - 1) / decode_s
+                else:
+                    gen_tps = n_gen / max(active_elapsed - prompt_s, 1e-9)
+                if n_gen > 0:
+                    self.last_generation_tps = gen_tps
+                server_log(
+                    f"prompt {len(ids)} tok (cached {reused}, prefill {prompt_s:.1f}s) | gen {n_gen} tok "
+                    f"({gen_tps:.1f} tok/s) | effort {job['effort']} temp {job['temp']} | "
+                    f"{finish or 'aborted'} | peak {mx.get_peak_memory() / 1e9:.2f} GB"
+                )
+                uncached_prefill = max(0, len(ids) - reused)
+                cache_bytes = int(mx.get_cache_memory())
+                active_bytes = int(mx.get_active_memory())
+                ws_bytes = int(getattr(self, "_working_set_bytes", 0) or 0)
+                high_pressure = (
+                    ws_bytes > 0
+                    and cache_bytes >= (128 << 20)
+                    and (active_bytes + cache_bytes) >= int(ws_bytes * 0.85)
+                )
+                if uncached_prefill >= 8192 or high_pressure:
+                    import gc
+
+                    gc.collect()
+                    mx.clear_cache()
+                elif cache_bytes >= (512 << 20):
+                    mx.clear_cache()
+
+        usage = {
+            "prompt_tokens": len(ids),
+            "completion_tokens": n_gen,
+            "total_tokens": len(ids) + n_gen,
+            "prompt_tokens_details": {"cached_tokens": reused},
+            "completion_tokens_details": {"reasoning_tokens": parser.thinking_tokens},
+        }
+        return usage, finish
+
     def _run(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
+        if getattr(self, "fmt", "inkling2-packed") in NANO_FORMATS:
+            return self._run_mistral5(job, emit, gone)
         import mlx.core as mx
 
         ids = job["ids"]
@@ -794,7 +1178,7 @@ class Engine:
     def warmup(self) -> None:
         """Compile Metal kernels for prefill, greedy, and sampled paths before the first real request."""
         t0 = time.perf_counter()
-        if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
+        if getattr(self, "fmt", "inkling2-packed") in ("qwen4-packed-1", *NANO_FORMATS):
             ctx = int(getattr(self.args, "context", 0) or 0)
             prefill_text = ("Warmup. " * 64 + "Say OK.") if ctx >= 512 else "Say OK."
             passes = (

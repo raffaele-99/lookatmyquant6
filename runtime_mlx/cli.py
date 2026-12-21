@@ -19,10 +19,13 @@ from .cli_args import (
     PREFILL_CHUNK_HELP,
     add_benchmark_command,
     add_drafter_args,
+    add_mistral5_args,
     add_qwen4_args,
     add_vision_args,
+    mistral5_load_kwargs,
     qwen4_load_kwargs,
     validate_draft_args,
+    validate_mistral5_args,
     validate_mlx_device,
     validate_qwen4_args,
 )
@@ -98,6 +101,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         help="Inkling output-head vocabulary codec: full (200K) or latin (~118.5K ASCII/Latin/code/math)",
     )
     add_qwen4_args(parser)
+    add_mistral5_args(parser)
     parser.add_argument(
         "--dense-drafter",
         action="store_true",
@@ -126,6 +130,7 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
         codec=getattr(args, "codec", "full"),
         global_kv=getattr(args, "global_kv", None),
         **qwen4_load_kwargs(args),
+        **mistral5_load_kwargs(args),
     )
 
 
@@ -172,6 +177,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 temp=args.temp,
                 top_p=args.top_p,
                 top_k=args.top_k,
+                min_p=getattr(args, "min_p", None),
                 seed=args.seed,
                 mode=args.mode or "linear",
                 block_size=8 if args.block_size is None else args.block_size,
@@ -237,6 +243,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         temp=args.temp,
         top_p=args.top_p,
         top_k=args.top_k,
+        min_p=getattr(args, "min_p", None),
         seed=args.seed,
         mode=args.mode or "linear",
         block_size=8 if args.block_size is None else args.block_size,
@@ -427,6 +434,7 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
         validate_mlx_device(args.device)
         validate_draft_args(args)
         validate_qwen4_args(args)
+        validate_mistral5_args(args)
     except ValueError as exc:
         parser.error(str(exc))
     if not 0 <= args.top_p <= 1 or args.top_k < 0:

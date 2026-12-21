@@ -13,6 +13,7 @@ keywords = ["quantization", "llm", "mlx", "apple-silicon", "speculative-decoding
 dependencies = [
     "numpy",
     "pillow",
+    "regex",
     "huggingface-hub",
     "safetensors",
     "mlx; sys_platform == 'darwin' and platform_machine == 'arm64'",
@@ -39,6 +40,7 @@ packages = [
     "runtime_mlx",
     "runtime_mlx.common",
     "runtime_mlx.qwen4",
+    "runtime_mlx.mistral5",
     "runtime_mlx.server",
     "runtime_mlx.legacy",
     "runtime_mlx.legacy.inkling",

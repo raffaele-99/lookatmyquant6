@@ -5,9 +5,9 @@
 `lamq6 serve` runs an OpenAI- and Anthropic-compatible HTTP server.
 
 > [!NOTE]
-> While upstream `lamq` models are functional, `lamq6`'s optimisations are coupled to `Qwen4-35B-A3B` models on MLX.
+> `lamq6`'s optimisations target `Qwen4-35B-A3B` and `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B`) on Apple Silicon MLX.
 >
-> It's unlikely you'll get the same performance boost for other model families.
+> Other upstream model families run without these model-specific optimisations.
 
 ## Starting the Server
 
@@ -60,9 +60,9 @@ Tool calling supports `"tool_choice": "auto"` and `"none"`. Forced tool selectio
 
 ### Utility and UI Endpoints
 
-- `GET /v1/models`: Return the active model ID and the `Qwen4` alias with `context_length` and reasoning metadata.
+- `GET /v1/models`: Return the active model ID and family alias (`Qwen4` or `Mistral5-Nano`) with `context_length` and reasoning metadata.
 - `GET /health`: Return HTTP 503 while loading and HTTP 200 with `{"status": "ok"}` when ready.
-- `GET /v1/status`: Return JSON with startup phase, download progress, active MLX memory, speed, capacity, and prompt cache usage. Split checkpoints also report GPU expert cache statistics when enabled.
+- `GET /v1/status`: Return JSON with startup phase, download progress, active MLX memory, speed, capacity, and prompt cache usage. Split Qwen4 and streaming Mistral 5 Nano checkpoints also report expert LRU cache statistics.
 - `GET /v1/capacity`: Return the active inference duty-cycle capacity percentage (`20` to `100` in `10%` steps).
 - `POST /v1/capacity`: Update inference capacity live on loopback using `{"capacity": N}`. Lower values pace load without changing output.
 - `POST /v1/cache/clear`: Clear saved disk prompt cache snapshots on loopback. Returns HTTP 409 when busy.
@@ -105,7 +105,7 @@ Prompt caching disables automatically when `LAMQ_API_KEY` is set or when `--host
 
 ### Context and Prompt Cache
 
-- `--context N` (default: `262144`): Set maximum prompt plus completion tokens. Overflow returns HTTP 400.
+- `--context N` (default: `262144` for Qwen4, `131072` for Mistral 5 Nano): Set maximum prompt plus completion tokens. Overflow returns HTTP 400.
 - `--max-tokens N` (default: remaining context): Set the completion limit when a request omits `max_tokens`.
 - `--prompt-cache N` (default: `0`): Set in-memory prompt snapshots to retain (`0` to `8`).
 - `--prompt-cache-dir PATH` (default: disabled): Set the disk prompt cache directory (loopback only).

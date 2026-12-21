@@ -36,6 +36,7 @@ struct OnboardingView: View {
     @State private var step: OnboardingStep = .model
     @State private var selectedTier: ModelTier
     @State private var useSwiftOverlay: Bool
+    @State private var selectedPreset: String?
     @State private var storageChoice: OnboardingStorageChoice = .internalSSD
     @State private var externalHFHomePath: String?
     @State private var confirmedInternalSSD = false
@@ -51,6 +52,7 @@ struct OnboardingView: View {
             ?? serverManager.recommendation(swiftOverlay: initialSwift).primaryTier
         _selectedTier = State(initialValue: initialTier)
         _useSwiftOverlay = State(initialValue: initialTier.effectiveSwiftOverlay(initialSwift))
+        _selectedPreset = State(initialValue: serverManager.config.preset)
     }
 
     private var canProceedFromStorage: Bool {
@@ -83,7 +85,8 @@ struct OnboardingView: View {
                     ModelStepView(
                         serverManager: serverManager,
                         selectedTier: $selectedTier,
-                        useSwiftOverlay: $useSwiftOverlay
+                        useSwiftOverlay: $useSwiftOverlay,
+                        selectedPreset: $selectedPreset
                     )
                 case .storage:
                     StorageStepView(
@@ -102,6 +105,7 @@ struct OnboardingView: View {
                         serverManager: serverManager,
                         selectedTier: selectedTier,
                         useSwiftOverlay: useSwiftOverlay,
+                        selectedPreset: selectedPreset,
                         storageChoice: storageChoice,
                         enablePromptCache: enablePromptCache,
                         promptCacheGB: promptCacheGB,
@@ -208,8 +212,17 @@ struct OnboardingView: View {
     private func applyConfigOnly(markCompleted: Bool) {
         serverManager.config.model = selectedTier.repoId
         serverManager.config.fullTable = false
-        serverManager.config.swiftOverlay = selectedTier.effectiveSwiftOverlay(useSwiftOverlay)
-        serverManager.config.routerMode = selectedTier.recommendedRouterMode(for: serverManager.hardware)
+        if selectedTier.family == .mistral5 {
+            serverManager.config.swiftOverlay = false
+            serverManager.config.routerMode = nil
+            serverManager.config.preset = selectedPreset
+            if serverManager.config.drafter == "dflash2" {
+                serverManager.config.drafter = nil
+            }
+        } else {
+            serverManager.config.swiftOverlay = selectedTier.effectiveSwiftOverlay(useSwiftOverlay)
+            serverManager.config.routerMode = selectedTier.recommendedRouterMode(for: serverManager.hardware)
+        }
 
         switch storageChoice {
         case .internalSSD:

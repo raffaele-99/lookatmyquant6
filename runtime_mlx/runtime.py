@@ -96,17 +96,26 @@ def detect_format(path: str | Path) -> str:
             return "qwen4-packed-1"
         if mfmt in ("qwen4-vision-1", "qwen4-mtp-1", "qwen4-drafter-nvfp4r-1"):
             return mfmt
+        if mfmt in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1"):
+            if "variants" in manifest:
+                raise ValueError("Pass the packed Mistral 5 Nano text model and pass companions with --drafter or --vision")
+            return mfmt
     if (directory / "lamq.json").exists():
         return "lamq"
     raise FileNotFoundError(
-        f"no artifact.json, manifest.json (inkling2-packed, turbo4-packed-1, or qwen4-packed-1), or lamq.json found in {directory}"
+        f"no artifact.json, manifest.json (inkling2-packed, turbo4-packed-1, qwen4-packed-1, or mistral5-nano-lamq-*), or lamq.json found in {directory}"
     )
 
 
 def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
     """Read model metadata without loading weights into GPU memory."""
+    from .mistral5 import FORMATS as NANO_FORMATS
+    from .mistral5.bundle import inspect_nano
     from .qwen4.inspection import inspect_qwen4
 
+    nano = inspect_nano(path_or_repo)
+    if nano is not None:
+        return nano
     qwen4 = inspect_qwen4(path_or_repo)
     if qwen4 is not None:
         # Keep the Python dispatch family stable. manifest_format names the exact layout.
@@ -115,6 +124,10 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
         return qwen4
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
+    if fmt in NANO_FORMATS:
+        info_nano = inspect_nano(directory)
+        assert info_nano is not None
+        return info_nano
     config = json.loads((directory / "config.json").read_text())
     text_cfg = config.get("text_config", config)
     info: dict[str, Any] = {
@@ -217,6 +230,8 @@ def load(
     ple_table: str | Path | None = None,
     gpu_expert_cache_mb: int | None = None,
     swift: bool = False,
+    preset: str = "auto",
+    cache_gb: float | None = None,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
     if swift:
@@ -224,6 +239,16 @@ def load(
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
     directory = _apply_swift_overlay_if_requested(directory, fmt, swift=swift)
+    if fmt in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1"):
+        from .mistral5 import Tekken, load_tier
+        from .mistral5.bundle import default_nano_preset
+
+        meta = json.loads((directory / "manifest.json").read_bytes())
+        resolved_preset = default_nano_preset(meta) if preset == "auto" else preset
+        kwargs: dict[str, Any] = {"preset": resolved_preset}
+        if cache_gb is not None:
+            kwargs["cache_gb"] = cache_gb
+        return load_tier(directory, **kwargs), Tekken(directory)
     if fmt in ("qwen4-mtp-1", "qwen4-drafter-nvfp4r-1"):
         raise ValueError("Pass the packed Qwen4 text model as the model and its drafter with --drafter")
     if fmt == "qwen4-vision-1":
@@ -550,6 +575,10 @@ class Runtime:
         vision: str | Path | None = None,
         vision_mode: str = "auto",
         swift: bool = False,
+        preset: str = "auto",
+        cache_gb: float | None = None,
+        mtp_variant: str = "mtp_rtr2",
+        min_p: float = 0.005,
     ) -> Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
         if swift:
@@ -557,12 +586,55 @@ class Runtime:
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
         model_path = _apply_swift_overlay_if_requested(model_path, fmt, swift=swift)
+        from .mistral5 import FORMATS as NANO_FORMATS
         from .qwen4.codec import QWEN4_DFLASH2_REPO, QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
+
+        if fmt in NANO_FORMATS:
+            from .mistral5 import Tekken, VARIANTS, load_tier
+            from .mistral5.bundle import default_nano_preset, resolve_mtp, resolve_vision
+
+            meta = json.loads((model_path / "manifest.json").read_bytes())
+            resolved_preset = default_nano_preset(meta) if preset == "auto" else preset
+            variant = drafter if drafter in VARIANTS else (mtp_variant or VARIANTS[0])
+            if drafter in (False, "none"):
+                draft_path = None
+            elif drafter is None:
+                sibling = model_path / (meta.get("companions") or {}).get("mtp", "mtp/manifest.json")
+                if (sibling.parent / variant / "dense.safetensors").is_file():
+                    draft_path = sibling.parent / variant
+                else:
+                    draft_path = resolve_mtp("auto", variant, optional=True)
+            else:
+                draft_path = resolve_mtp("auto" if drafter in VARIANTS else drafter, variant)
+            vis_path = resolve_vision(vision) if vision not in (None, False) else None
+            vis_mode = "offload" if vision_mode == "auto" else vision_mode
+            if vis_path is not None and vis_mode == "cpu":
+                raise ValueError("vision mode cpu is unavailable for Mistral 5 Nano on MLX")
+            kwargs_n: dict[str, Any] = {
+                "preset": resolved_preset,
+                "mtp": draft_path,
+                "vision": vis_path,
+                "vision_mode": vis_mode,
+            }
+            if cache_gb is not None:
+                kwargs_n["cache_gb"] = cache_gb
+            m = load_tier(model_path, **kwargs_n)
+            tok = Tekken(model_path)
+            rt = cls(
+                m,
+                tok,
+                drafter=m.mtp,
+                model_path=model_path,
+                drafter_path=draft_path,
+                format_name=fmt,
+            )
+            rt._nano_min_p = float(min_p)
+            return rt
 
         if drafter in ("mtp", QWEN4_MTP_REPO, "dflash2", QWEN4_DFLASH2_REPO) and fmt != "qwen4-packed-1":
             raise ValueError("Qwen4 MTP and DFlash2 drafters require a packed Qwen4 text model")
         if fmt != "qwen4-packed-1" and (vision not in (None, "auto") or vision_mode != "auto"):
-            raise ValueError("Vision requires a Qwen4 packed text model")
+            raise ValueError("Vision requires a Qwen4 or Mistral 5 Nano packed text model")
         if fmt == "turbo4-packed-1":
             from .legacy.turbo4 import load_turbo4
 
@@ -689,6 +761,16 @@ class Runtime:
         system: str | None = None,
         thinking: bool = False,
     ) -> list[int]:
+        if self.format in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1"):
+            if not isinstance(prompt, str):
+                return _unwrap_ids(prompt)
+            if not chat:
+                return self.tokenizer.encode(prompt)
+            messages: list[dict[str, str]] = []
+            if system:
+                messages.append({"role": "system", "content": system})
+            messages.append({"role": "user", "content": prompt})
+            return self.tokenizer.chat(messages, "high" if thinking else "low")
         return encode_prompt(
             self.tokenizer,
             prompt,
@@ -703,6 +785,8 @@ class Runtime:
         *,
         thinking: bool = False,
     ) -> list[int]:
+        if self.format in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1"):
+            return self.tokenizer.chat(list(messages), "high" if thinking else "low")
         return encode_messages(self.tokenizer, messages, thinking=thinking)
 
     def stream_tokens(
@@ -713,6 +797,7 @@ class Runtime:
         temp: float = 0.0,
         top_p: float = 1.0,
         top_k: int = 0,
+        min_p: float | None = None,
         seed: int | None = None,
         mode: str = "linear",
         block_size: int = 8,
@@ -724,21 +809,93 @@ class Runtime:
         images: Sequence[Any] | None = None,
     ) -> Iterator[Chunk]:
         """Stream generated chunks for pre-encoded prompt token IDs."""
-        if self.format != "qwen4-packed-1" and (top_k or seed is not None):
-            raise ValueError("--top-k and --seed in this MLX runtime require a Qwen4 packed model")
+        is_nano = self.format in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1")
+        if self.format != "qwen4-packed-1" and not is_nano and (top_k or seed is not None):
+            raise ValueError("--top-k and --seed in this MLX runtime require a Qwen4 or Mistral 5 Nano packed model")
         if type(top_k) is not int or top_k < 0 or not 0 <= top_p <= 1:
             raise ValueError("top_k must be a nonnegative integer and top_p must be in [0, 1]")
         if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
             raise ValueError("seed must be a 64-bit integer")
-        if draft_steps is not None and (self.format != "qwen4-packed-1" or type(draft_steps) is not int or draft_steps < 1):
-            raise ValueError("--draft-steps on MLX requires a packed Qwen4 model and a positive integer")
+        if draft_steps is not None and (
+            (self.format != "qwen4-packed-1" and not is_nano)
+            or type(draft_steps) is not int
+            or draft_steps < 1
+        ):
+            raise ValueError("--draft-steps on MLX requires a packed Qwen4 or Mistral 5 Nano model and a positive integer")
         ids = _unwrap_ids(prompt_ids)
         if not ids:
             raise ValueError("prompt must contain at least one token")
         if max_tokens <= 0:
             return
-        if images and self.vision is None:
-            raise ValueError("Image input requires a Qwen4 packed text model")
+        if images and self.vision is None and not is_nano:
+            raise ValueError("Image input requires a Qwen4 or Mistral 5 Nano packed text model")
+
+        if is_nano:
+            import codecs
+            from contextlib import closing
+
+            eff_min_p = float(getattr(self, "_nano_min_p", 0.005) if min_p is None else min_p)
+            chunk_sz = prefill_chunk if (prefill_chunk is not None and prefill_chunk > 0) else 512
+            gen_kwargs: dict[str, Any] = dict(
+                max_tokens=max_tokens,
+                eos_id=self.tokenizer.eos,
+                temp=temp,
+                min_p=eff_min_p,
+                top_p=top_p or 1.0,
+                top_k=top_k,
+                speculative=use_drafter and (self.drafter is not None),
+                seed=seed,
+                chunk_size=chunk_sz,
+            )
+            if draft_steps is not None:
+                gen_kwargs["draft_steps"] = draft_steps
+            if images:
+                gen_kwargs["image"] = images
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            t_start = time.perf_counter()
+            finish = "length"
+            emitted = 0
+            try:
+                gen_n = self.model.generate(ids, **gen_kwargs)
+            except TypeError:
+                gen_kwargs.pop("draft_steps", None)
+                gen_n = self.model.generate(ids, **gen_kwargs)
+            with closing(gen_n) as tokens:
+                for tok_id in tokens:
+                    tok_id = int(tok_id)
+                    if tok_id == self.tokenizer.eos:
+                        finish = "stop"
+                        break
+                    emitted += 1
+                    txt = decoder.decode(self.tokenizer.chunk(tok_id))
+                    yield Chunk(
+                        text=txt,
+                        token_ids=[tok_id],
+                        prompt_tokens=len(ids),
+                        generation_tokens=emitted,
+                    )
+            tail = decoder.decode(b"", final=True)
+            st = self.model.stats
+            elapsed = max(time.perf_counter() - t_start - st.prefill_seconds, 1e-9)
+            yield Chunk(
+                text=tail,
+                token_ids=[],
+                finish_reason=finish,
+                prompt_tokens=len(ids),
+                generation_tokens=emitted,
+                prompt_tps=(len(ids) - st.cached_tokens) / max(st.prefill_seconds, 1e-9),
+                generation_tps=max(0, emitted - 1) / elapsed if emitted > 1 else 0.0,
+                tokens_per_check=(1.0 + st.accepted / st.blocks) if st.blocks else None,
+                stats={
+                    "cached_tokens": st.cached_tokens,
+                    "accepted": st.accepted,
+                    "proposed": st.proposed,
+                    "blocks": st.blocks,
+                    "prefill_s": st.prefill_seconds,
+                    "decode_s": st.decode_seconds,
+                },
+            )
+            return
 
         eos = _eos_ids(self.tokenizer)
         if self.format == "turbo4-packed-1":
@@ -896,6 +1053,7 @@ class Runtime:
         temp: float = 0.0,
         top_p: float = 1.0,
         top_k: int = 0,
+        min_p: float | None = None,
         seed: int | None = None,
         mode: str = "linear",
         block_size: int = 8,
@@ -907,21 +1065,58 @@ class Runtime:
         images: Sequence[Any] | None = None,
     ) -> Iterator[Chunk]:
         """Encode a prompt and stream output chunks."""
-        if images and isinstance(prompt, str):
-            from .vision_common import image_prompt
-            prompt = image_prompt(prompt, len(images))
-        ids = self.encode_prompt(
-            prompt,
-            chat=chat,
-            system=system,
-            thinking=thinking,
-        )
+        nano_pixels = None
+        if images and self.format in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1"):
+            from .mistral5.bundle import resolve_vision
+            from .mistral5.model import VisionEncoder
+            from .mistral5.vision import prepare_image
+            from .vision_common import IMAGE_PLACEHOLDER
+
+            if self.model.vision is None:
+                self.model.vision = VisionEncoder(resolve_vision("auto"), "offload")
+            params = json.loads((self.model_path / "params.json").read_bytes()) if self.model_path else {}
+            vcfg = params.get("vision_encoder")
+            if not vcfg:
+                raise ValueError("Mistral 5 Nano vision_encoder config is missing")
+            if isinstance(prompt, str):
+                prompt_text = IMAGE_PLACEHOLDER * len(images) + prompt
+                messages: list[dict[str, str]] = []
+                if system:
+                    messages.append({"role": "system", "content": system})
+                messages.append({"role": "user", "content": prompt_text})
+                markers = [(src,) for src in images]
+                layout = self.tokenizer.chat(messages, "high" if thinking else "low", image_tokens=markers)
+                ids_list: list[int] = []
+                pixels_list = []
+                for tok_item in layout:
+                    if isinstance(tok_item, int):
+                        ids_list.append(tok_item)
+                    else:
+                        grid, pix = prepare_image(tok_item[0], vcfg)
+                        ids_list.extend(grid)
+                        pixels_list.append(pix)
+                ids = ids_list
+                nano_pixels = pixels_list
+            else:
+                ids = _unwrap_ids(prompt)
+        else:
+            if images and isinstance(prompt, str):
+                from .vision_common import image_prompt
+                prompt = image_prompt(prompt, len(images))
+            ids = self.encode_prompt(
+                prompt,
+                chat=chat,
+                system=system,
+                thinking=thinking,
+            )
         yield from self.stream_tokens(
             ids,
             max_tokens=max_tokens,
             temp=temp,
             top_p=top_p,
-            top_k=top_k, seed=seed,
+            top_k=top_k,
+            min_p=min_p,
+            seed=seed,
             mode=mode,
             block_size=block_size,
             draft_steps=draft_steps,
@@ -929,7 +1124,7 @@ class Runtime:
             adaptive=adaptive,
             prefill_chunk=prefill_chunk,
             max_thinking_tokens=max_thinking_tokens,
-            images=images,
+            images=nano_pixels if nano_pixels is not None else images,
         )
 
     def stream_chat(
@@ -941,6 +1136,7 @@ class Runtime:
         temp: float = 0.0,
         top_p: float = 1.0,
         top_k: int = 0,
+        min_p: float | None = None,
         seed: int | None = None,
         mode: str = "linear",
         block_size: int = 8,
@@ -957,7 +1153,9 @@ class Runtime:
             max_tokens=max_tokens,
             temp=temp,
             top_p=top_p,
-            top_k=top_k, seed=seed,
+            top_k=top_k,
+            min_p=min_p,
+            seed=seed,
             mode=mode,
             block_size=block_size,
             draft_steps=draft_steps,

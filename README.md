@@ -16,7 +16,7 @@
 *(Upstream offers MLX support, but its attention is divided.)*
 
 > [!NOTE]
-> This fork is only optimised for Qwen4-35B-A3B.
+> This fork is optimised for Qwen4-35B-A3B and Mistral 5 Nano (NemoChonk-Nano-95B-A7B).
 
 ## Performance
 
@@ -113,6 +113,7 @@ Upstream had a lot of technical documentation inside the README. I've not follow
 | [HTTP Server (`lamq6 serve`)](docs/server.md) | OpenAI/Anthropic/Responses endpoints, external SSD setup, streaming disk prompt cache, options, and security |
 | [macOS App & Service](docs/macos-app.md) | `LookAtMyQuant-6.app` menu bar UI, onboarding, Start on Login, and `lamq6 service` |
 | [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md) | Checkpoints, companion packages, KV memory budgets, and usage |
+| [Mistral 5 Nano (95B-A7B)](docs/mistral5-nano.md) | NemoChonk-Nano checkpoints, streaming presets, MTP, vision, and KV budgets |
 | [Benchmarks](docs/benchmarks.md) | Apple M6 `lamq6` speed, Alibaba API accuracy, and peak RAM across 4K to 256K |
 | [Architecture & Tests](docs/architecture.md) | Repository layout, MLX engine internals, test commands, and upstream credits |
 

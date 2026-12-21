@@ -5,6 +5,7 @@ struct LaunchStepView: View {
     @ObservedObject var serverManager: ServerManager
     let selectedTier: ModelTier
     let useSwiftOverlay: Bool
+    let selectedPreset: String?
     let storageChoice: OnboardingStorageChoice
     let enablePromptCache: Bool
     let promptCacheGB: Double
@@ -20,11 +21,25 @@ struct LaunchStepView: View {
         serverManager.isTierDownloaded(selectedTier, swiftOverlay: effectiveSwift)
     }
 
+    private var residencySummary: String {
+        let preset = Mistral5Preset.fromConfig(selectedPreset)
+        let effectiveRam = selectedTier.effectiveRamGB(for: serverManager.hardware, preset: selectedPreset)
+        if preset == .auto {
+            let resolved = selectedTier.effectivePresetLabel(for: serverManager.hardware, preset: nil) ?? "Resident"
+            return "Auto (\(resolved) · \(Formatting.gigabytes(effectiveRam)))"
+        }
+        return "\(preset.shortLabel) (\(Formatting.gigabytes(effectiveRam)))"
+    }
+
     var body: some View {
         Form {
             Section("Summary") {
                 LabeledContent("Model", value: selectedTier.displayName(swiftOverlay: effectiveSwift))
-                LabeledContent("Variant", value: effectiveSwift ? "Swift (BF16 Attention)" : "Stock")
+                if selectedTier.family == .mistral5 {
+                    LabeledContent("Residency", value: residencySummary)
+                } else {
+                    LabeledContent("Variant", value: effectiveSwift ? "Swift (BF16 Attention)" : "Stock")
+                }
                 LabeledContent("Storage", value: storageChoice.displayName)
                 LabeledContent(
                     "Prompt Cache",

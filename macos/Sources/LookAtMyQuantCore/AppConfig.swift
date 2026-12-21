@@ -33,6 +33,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var drafter: String?
     public var fullTable: Bool
     public var swiftOverlay: Bool
+    public var preset: String?
+    public var cacheGb: Double?
     public var capacity: Int
     public var temp: Double?
     public var topP: Double?
@@ -63,6 +65,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         drafter: String? = nil,
         fullTable: Bool = false,
         swiftOverlay: Bool = false,
+        preset: String? = nil,
+        cacheGb: Double? = nil,
         capacity: Int = AppConfig.defaultCapacity,
         temp: Double? = nil,
         topP: Double? = nil,
@@ -91,6 +95,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.drafter = Self.normalizedOptionalPath(drafter)
         self.fullTable = fullTable
         self.swiftOverlay = swiftOverlay
+        self.preset = Self.normalizedPreset(preset)
+        self.cacheGb = Self.normalizedCacheGb(cacheGb)
         self.capacity = Self.normalizedCapacity(capacity)
         self.temp = temp
         self.topP = topP
@@ -121,6 +127,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case drafter
         case fullTable = "full_table"
         case swiftOverlay = "swift_overlay"
+        case preset
+        case cacheGb = "cache_gb"
         case capacity
         case temp
         case topP = "top_p"
@@ -154,6 +162,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.drafter = Self.normalizedOptionalPath(try c.decodeIfPresent(String.self, forKey: .drafter))
         self.fullTable = try c.decodeIfPresent(Bool.self, forKey: .fullTable) ?? defaults.fullTable
         self.swiftOverlay = try c.decodeIfPresent(Bool.self, forKey: .swiftOverlay) ?? defaults.swiftOverlay
+        self.preset = Self.normalizedPreset(try c.decodeIfPresent(String.self, forKey: .preset))
+        self.cacheGb = Self.normalizedCacheGb(try c.decodeIfPresent(Double.self, forKey: .cacheGb))
         self.capacity = Self.normalizedCapacity(try c.decodeIfPresent(Int.self, forKey: .capacity) ?? defaults.capacity)
         self.temp = try c.decodeIfPresent(Double.self, forKey: .temp)
         self.topP = try c.decodeIfPresent(Double.self, forKey: .topP)
@@ -186,6 +196,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         try c.encode(Self.normalizedOptionalPath(drafter), forKey: .drafter)
         try c.encode(fullTable, forKey: .fullTable)
         try c.encode(swiftOverlay, forKey: .swiftOverlay)
+        try c.encode(Self.normalizedPreset(preset), forKey: .preset)
+        try c.encode(Self.normalizedCacheGb(cacheGb), forKey: .cacheGb)
         try c.encode(Self.normalizedCapacity(capacity), forKey: .capacity)
         try c.encode(temp, forKey: .temp)
         try c.encode(topP, forKey: .topP)
@@ -204,6 +216,24 @@ public struct AppConfig: Codable, Equatable, Sendable {
         guard let value else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func normalizedPreset(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "auto" {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func normalizedCacheGb(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
+    public var isMistral5Model: Bool {
+        ModelCatalog.isMistral5Model(model)
     }
 
     /// Normalizes a server bind host into a client-connectable host authority (`0.0.0.0` -> `127.0.0.1`, `::` -> `[::1]`, IPv6 bracketed).
@@ -259,6 +289,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         } else {
             leaf = cleaned.isEmpty ? "Qwen4-35B-A3B-LookAtMyQuant-14.0GB" : cleaned
         }
+        if ModelCatalog.isMistral5Model(model) {
+            return leaf
+        }
         let tier = ModelCatalog.tier(matching: model)
         let activeSwift = tier?.effectiveSwiftOverlay(swiftOverlay) ?? swiftOverlay
         guard activeSwift, !leaf.lowercased().hasPrefix("swift-") else {
@@ -272,26 +305,38 @@ public struct AppConfig: Codable, Equatable, Sendable {
 
     /// Builds direct `lamq6 serve ...` CLI arguments as a resilient fallback when `lamq6 service run` is unavailable.
     public func buildServeArguments() -> [String] {
+        let isNano = ModelCatalog.isMistral5Model(model)
         var args = [
             "serve",
             model,
             "--host", host,
             "--port", String(port),
             "--context", String(context),
-            "--global-kv", globalKv,
-            "--reasoning-effort", reasoningEffort,
         ]
+        if !isNano {
+            args.append(contentsOf: ["--global-kv", globalKv])
+        }
+        args.append(contentsOf: ["--reasoning-effort", reasoningEffort])
         if let modelId, !modelId.isEmpty {
             args.append(contentsOf: ["--model-id", modelId])
         }
         if ui {
             args.append("--ui")
         }
-        if let routerMode, !routerMode.isEmpty {
-            args.append(contentsOf: ["--router-mode", routerMode])
-        }
-        if gpuExpertCacheMb > 0 {
-            args.append(contentsOf: ["--gpu-expert-cache-mb", String(gpuExpertCacheMb)])
+        if isNano {
+            if let preset = Self.normalizedPreset(preset) {
+                args.append(contentsOf: ["--preset", preset])
+            }
+            if let cacheGb = Self.normalizedCacheGb(cacheGb) {
+                args.append(contentsOf: ["--cache-gb", String(cacheGb)])
+            }
+        } else {
+            if let routerMode, !routerMode.isEmpty {
+                args.append(contentsOf: ["--router-mode", routerMode])
+            }
+            if gpuExpertCacheMb > 0 {
+                args.append(contentsOf: ["--gpu-expert-cache-mb", String(gpuExpertCacheMb)])
+            }
         }
         if let drafter = Self.normalizedOptionalPath(drafter) {
             if drafter == "none" {
@@ -300,11 +345,13 @@ public struct AppConfig: Codable, Equatable, Sendable {
                 args.append(contentsOf: ["--drafter", drafter])
             }
         }
-        if fullTable {
-            args.append("--full-table")
-        }
-        if swiftOverlay {
-            args.append("--swift")
+        if !isNano {
+            if fullTable {
+                args.append("--full-table")
+            }
+            if swiftOverlay {
+                args.append("--swift")
+            }
         }
         let normalizedCap = Self.normalizedCapacity(capacity)
         if normalizedCap != AppConfig.defaultCapacity {

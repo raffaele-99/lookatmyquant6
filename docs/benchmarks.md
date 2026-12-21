@@ -71,3 +71,35 @@ Stock upstream (`aa7247b`) runs the `11.8 GB` checkpoint with default settings o
 | 64K | 451 tok/s | 28.5 tok/s | 44.1 tok/s | 93.8% | 100.0% | 14.96 GB |
 | 128K | 401 tok/s | 27.1 tok/s | 43.3 tok/s | 95.2% | 100.0% | 16.58 GB |
 | 256K | 50.5 tok/s | Swap | Swap | — | — | 18.67+ GB |
+
+## Mistral 5 Nano (`24 GB` Checkpoint)
+
+These runs measure `Mistral-5-Nano-LookAtMyQuant-24GB` with `mtp_rtr2` on the same 24 GB Apple M6 Mac mini. Runs use the `24gb_mac` preset (`7.0 GB` expert slab cap) on top of commit `f4bdc96` with prompt lookup disabled. Checkpoint details and memory budgets live in [mistral5-nano.md](mistral5-nano.md).
+
+### Long-Context Speed and Peak Memory
+
+Every row uses a fresh subprocess and sequential execution on an idle GPU. `MTP Steady` excludes the one-time graph compilation on the first verification block.
+
+| Context | Live KV Mode | Avg Prefill | Avg Decode | MTP Steady | KV + Idx RAM | Peak RAM |
+|---|---|---:|---:|---:|---:|---:|
+| 4K | `off` | 161.2 tok/s | 9.87 tok/s | 6.34 tok/s | 76.0 MB | 10.81 GB |
+| 16K | `off` | 352.9 tok/s | 6.33 tok/s | 11.19 tok/s | 147.3 MB | 11.25 GB |
+| 32K | `off` | 373.3 tok/s | 6.76 tok/s | 5.45 tok/s | 242.4 MB | 11.28 GB |
+| 64K | `off` | 356.2 tok/s | 7.34 tok/s | 5.73 tok/s | 432.6 MB | 11.54 GB |
+| 128K | `off` | 342.9 tok/s | — | 8.97 tok/s | 813.1 MB | 11.98 GB |
+| 128K | `exact` (`auto`) | 282.6 tok/s | — | 7.41 tok/s | 649.5 MB | 12.10 GB |
+| 128K | `e8` | 274.4 tok/s | — | 8.21 tok/s | 472.6 MB | 12.19 GB |
+| 256K | `e8` | 253.3 tok/s | — | 6.77 tok/s | 894.5 MB | 12.85 GB |
+
+At 128K, `exact` and `e8` both match the uncompressed `off` greedy output identically. At 16K, `exact`, `e8_tight`, and `e8` all match `24/24` greedy tokens on both `T=1` and `MTP` verification.
+
+### Upstream Baseline (`2de6663`)
+
+Untouched upstream (`2de6663`) runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac` on the same machine. At 16K, `lamq6` matches `24/24` upstream greedy tokens while cutting peak unified memory by `7.79 GB`.
+
+| Context | Runtime | Avg Prefill | Avg Decode | Peak RAM | Greedy Parity |
+|---|---|---:|---:|---:|---:|
+| 4K | Upstream `2de6663` | 118.1 tok/s | 1.26 tok/s | 18.61 GB | Baseline |
+| 4K | `lamq6` (`f4bdc96`+) | 162.0 tok/s | 8.74 tok/s | 10.83 GB | Tie on list item |
+| 16K | Upstream `2de6663` | 177.5 tok/s | 0.98 tok/s | 18.94 GB | Baseline |
+| 16K | `lamq6` (`f4bdc96`+) | 366.3 tok/s | 6.32 tok/s | 11.15 GB | 24/24 (100%) |

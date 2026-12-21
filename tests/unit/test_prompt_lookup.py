@@ -104,9 +104,14 @@ def test_short_suffix_lookup_confirm_backoff_and_memory_cap():
 
     # Truncation clears stale short/medium tail slots cleanly without false proposals.
     cut = 21
-    lk2.sync_prefix(med[:20] + [777, 778] + other[:3] + med[4:9], cut, 32)
+    # `other[:3] + med[4:6]` only appeared after `cut` (followed by `[888, 889]`); must vanish.
+    lk2.sync_prefix(med[:20] + [777, 778] + other[:3] + med[4:6], cut, 32)
     assert lk2.propose_short(3) == []
-    # Matches strictly inside the retained prefix that were not overwritten remain valid.
+    # A retained-prefix match (`med[4:9]`) never returns the truncated continuation `[888, 889]`.
+    lk2.push(med[6:9])
+    short_out = lk2.propose_short(3)
+    assert short_out in ([], med[9:12])
+    # Matches strictly inside the retained prefix remain valid.
     lk2.push([901] + med[10:15])
     assert lk2.propose_short(3) == med[15:18]
 
@@ -116,7 +121,7 @@ def test_short_suffix_lookup_confirm_backoff_and_memory_cap():
     lk_col.push(list(range(40)))
     assert lk_col.propose_short(5) == []
 
-    # Full-window memory across all three tables stays <= 3 MiB.
+    # Full-window memory across all three hash tables stays <= 3 MiB.
     big = PromptLookup(list(range(262080)), 64)
     total_bytes = (
         len(big._positions) * big._positions.itemsize
@@ -124,3 +129,44 @@ def test_short_suffix_lookup_confirm_backoff_and_memory_cap():
         + len(big._short_positions) * big._short_positions.itemsize
     )
     assert total_bytes <= 3 << 20
+
+
+def test_long_context_sais_sam_duval_exact_recall():
+    # Early-prompt 8-gram and 12-gram matches must survive at 65K+ (100% with SA-IS, >=90% CRT fallback).
+    n = 65536
+    prompt = [((i * 2654435761) >> 15) & 0x1FFFF for i in range(n)]
+    lk = PromptLookup(prompt, 512)
+    hits12 = 0
+    hits8 = 0
+    probes = [100 + k * 700 for k in range(20)]
+    for pos in probes:
+        lk.truncate(n)
+        lk.push(prompt[pos : pos + 12])
+        if lk.propose(15) == prompt[pos + 12 : pos + 27] and lk.last_match_len >= 12:
+            hits12 += 1
+        pos8 = pos + 50
+        lk.truncate(n)
+        lk.push(prompt[pos8 : pos8 + 8])
+        if lk.propose_short(7) == prompt[pos8 + 8 : pos8 + 15] and lk.last_short_match_len >= 8:
+            hits8 += 1
+    if lk._sa is not None:
+        assert hits12 == len(probes) and hits8 == len(probes)
+    else:
+        assert hits12 >= 18 and hits8 >= 18
+
+    # Cross-boundary OnlineSAM match spanning prompt tail into generated output.
+    lk.truncate(n)
+    tail_phrase = prompt[-10:] + [200001, 200002, 200003, 200004, 200005, 200006]
+    lk.push(tail_phrase[10:] + [200099] + tail_phrase[:13])
+    assert lk.propose(3) == tail_phrase[13:16]
+
+    # Duval / Reverse-KMP minimal suffix periodicity detects 13-token periodic structure.
+    row = list(range(5000, 5013))
+    lk_per = PromptLookup([1, 2, 3] + row + row, 64)
+    assert lk_per.propose(15) == (row + row)[:15]
+    assert lk_per.last_match_len >= 26
+
+    # Arbitrary uint32 token IDs > 524288 use coordinate compression safely.
+    big_ids = [1_000_000 + (i % 500) for i in range(5000)]
+    lk_big = PromptLookup(big_ids[:4500] + [9_999_999] + big_ids[100:115], 64)
+    assert lk_big.propose(7) == big_ids[115:122]

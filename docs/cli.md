@@ -29,6 +29,18 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 | Native MTP (whole / split) | Enabled / Disabled | Enabled / Disabled | `--no-mtp`, `--mtp`, `--draft-steps` |
 | Server context limit | `262144` tokens | `262144` tokens | `--context N` |
 
+For `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B`), the runtime selects these defaults:
+
+| Parameter | <= 28 GiB RAM (24 GB Mac) | > 28 GiB RAM (32 GB+ Mac) | Override |
+|---|---|---|---|
+| Expert residency preset | `24gb_mac` (7.0 GB cap) / `16gb` (16 GB Mac) | `all` (36 GB+) / `24gb_mac` | `--preset`, `--cache-gb` |
+| GPU hot-embed cache | `0` rows (4K CPU LRU) | `65,536` rows (`384 MiB`) | `LAMQ_M5_GPU_EMBED_ROWS` |
+| Prefill expert window | `16,384` tokens (pebbled) | `16,384` tokens (pebbled) | `--prefill-chunk N` |
+| KV cache format | Native `fp8` (`exact` >= 128K, `e8_tight` >= 384K) | Native `fp8` (`exact` >= 256K <= 40 GiB) | `LAMQ_M5_LIVE_KV_COMPRESS` |
+| Native MTP (`mtp_rtr2`) | Auto-loaded (`0.88 GB`) | Auto-loaded (`0.88 GB`) | `--no-mtp`, `--mtp-variant` |
+| Draft vocabulary shortlist | `65,536` Tekken rows | `65,536` Tekken rows | `LAMQ_M5_DRAFT_VOCAB` |
+| Server context limit | `131072` tokens | `131072` tokens | `--context N` |
+
 ## CLI Examples
 
 ```sh
@@ -55,6 +67,10 @@ lamq6 generate shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB \
 # Interactive chat and checkpoint inspection
 lamq6 chat "$MODEL"
 lamq6 info "$MODEL"
+
+# Mistral 5 Nano 24 GB build (auto-selects 24gb_mac preset and mtp_rtr2)
+lamq6 generate shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB \
+    -p "What is 17 times 23? Show the steps." --stats
 ```
 
 If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
@@ -70,6 +86,10 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `--full-table`: Use the 40.96 GB BF16 n-gram table instead of the 6.88 GB compact table.
 - `--ple-table PATH_OR_REPO`: Override the n-gram table directory or Hugging Face repository.
 - `--swift`: Apply the [Swift-Qwen4 BF16 attention overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay) to a whole checkpoint.
+- `--preset MODE` (default: `auto`): Select Mistral 5 Nano residency (`auto`, `all`, `24gb_mac`, `24gb`, `16gb`, `12gb`, or `32gb_5090`).
+- `--cache-gb GB`: Override the Mistral 5 Nano expert LRU slab budget in decimal GB.
+- `--mtp-variant NAME` (default: `mtp_rtr2`): Select the Mistral 5 Nano MTP companion (`mtp_rtr2` or `mtp_stock`).
+- `--min-p FLOAT` (default: `0.005`): Set the relative probability cutoff for Mistral 5 Nano sampling.
 
 ### Speculative Decoding
 
@@ -99,6 +119,10 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_GPU_EXPERT_CACHE_MB` (default: `0`): Set the default dynamic GPU LRU expert cache budget in MiB for split checkpoints. Whole checkpoints ignore this variable.
 - `LAMQ_GLOBAL_KV` (default: `q8_0`): Set the default KV format when `--global-kv` is omitted (`q8_0`, `bf16`, or `q4_0`).
 - `LAMQ_QWEN4_MTP_KV` (default: `q8_0`): Set native MTP drafter KV quantisation (`q8_0`, `q4_0`, or `bf16`).
+- `LAMQ_M5_LIVE_KV_COMPRESS` (default: `auto`): Set live KV and indexer compression. Accepts `auto`, `exact`, `e8_tight`, `e8`, `e8_max`, `tans`, or `off`.
+- `LAMQ_M5_AUTO_ARENA` (default: `1`): Set `0` to disable automatic expert slab trimming on contexts above 64K.
+- `LAMQ_M5_PEBBLE_PREFILL` (default: `1`): Set `0` to disable chunked-slab pebbled prefill on Mistral 5 Nano.
+- `LAMQ_M5_LOOKAHEAD` (default: `1`): Set `0` to disable the zero-extra-RAM `k=+1` MoE lookahead ring.
 
 ### Kernels and Repacking
 
@@ -109,8 +133,23 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_FORCE_MPP` (default: enabled): Set `0` to disable Metal 4 Neural Accelerator (MPP) MoE prefill.
 - `LAMQ_M4_TUNE` (default: enabled): Set `0` to disable M4+ Metal kernel tuning.
 - `LAMQ_FUSED_SDPA` (default: `1`): Set `0` to disable fused SDPA paths in the legacy Inkling backend.
+- `LAMQ_M5_REPACK` (default: `1`): Repack `lm8` and BF16 MoE projections to MLX Q8 while keeping `lm6` in fused native format. Set `0` to disable.
+- `LAMQ_M5_FUSED_LM6` (default: `1`): Set `0` to revert `lm6` spine and MTP matrices to MLX Q6 repacking.
+- `LAMQ_M5_CERT5P1` (default: `1`): Set `0` to disable certified `5+1` `lm_head` pruning on Mistral 5 Nano.
+- `LAMQ_M5_BF12` (default: `1`): Set `0` to disable exact `BF12` packing on BF16 routers and small spine matrices.
+- `LAMQ_M5_ZP16` (default: `1`): Set `0` to disable exact `ZP16` palette compression on `Q4` scales and biases.
+- `LAMQ_M5_SPARSE_W2` (default: `1`): Set `0` to disable column-major sparse zero-skipping on dense `w2` layers.
+- `LAMQ_M5_REPACK_LM_HEAD` (default: `0`): Set `6` or `8` to repack the Mistral 5 Nano output head.
+- `LAMQ_M5_FAST_LM_HEAD` (default: `1`): Set `0` to disable bit-exact threadgroup-staged FP32 `lm6` output head GEMV.
+- `LAMQ_M5_MPP` (default: `1`): Set `0` to disable M5/M6 MPP MoE prefill and indexer kernels on Mistral 5 Nano.
+- `LAMQ_M5_FAST_MIXED` (default: `1`): Set `0` to disable pair-LUT `half4` mixed and uniform trellis MoE decode kernels.
 
 ### Speculative Drafting
+
+- `LAMQ_M5_FAST_SPEC` (default: `1`): Set `0` to fall back to the stock Mistral 5 Nano decode loop.
+- `LAMQ_M5_DRAFT_VOCAB` (default: `65536`): Contiguous Tekken vocabulary rows scored during Mistral 5 Nano MTP drafting. Set `0` for all 262,144 rows.
+- `LAMQ_M5_DRAFT_HEAD_Q6` (default: `0`): Set `1` to repack the Mistral 5 Nano draft shortlist to MLX Q6.
+- `LAMQ_M5_GPU_EMBED_ROWS` (default: `auto`): Hot Mistral 5 Nano BF16 embedding rows kept on GPU (`0` under 28 GiB, `65536` above). Set `0` to disable.
 
 - `LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS` (default: `10`): Frequency buckets scored during MTP drafting (`10` equals `65,812` rows). Set `0` for the full head.
 - `LAMQ_QWEN4_DRAFT_GPU_EMBED` (default: `1`): Cache draft-vocabulary embeddings on GPU for whole packs (`257 MiB`). Set `0` to stream via `mmap`.

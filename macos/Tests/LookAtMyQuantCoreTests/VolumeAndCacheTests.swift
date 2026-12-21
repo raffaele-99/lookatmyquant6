@@ -97,6 +97,25 @@ final class VolumeAndCacheTests: XCTestCase {
 
         let missingStatus = ModelCatalog.localDownloadStatus(for: ModelCatalog.tier18_6.repoId, hfHome: tempHF)
         XCTAssertEqual(missingStatus, .notDownloaded)
+
+        // Verify Mistral 5 Nano repo cache detection via manifest.json
+        let nanoRepoId = ModelCatalog.nano24.repoId
+        let nanoCacheDir = tempHF
+            .appendingPathComponent("hub", isDirectory: true)
+            .appendingPathComponent("models--shinmegamiboson--Mistral-5-Nano-LookAtMyQuant-24GB", isDirectory: true)
+        let nanoBlobs = nanoCacheDir.appendingPathComponent("blobs", isDirectory: true)
+        let nanoSnap = nanoCacheDir
+            .appendingPathComponent("snapshots", isDirectory: true)
+            .appendingPathComponent("feedface", isDirectory: true)
+        try fm.createDirectory(at: nanoBlobs, withIntermediateDirectories: true)
+        try fm.createDirectory(at: nanoSnap, withIntermediateDirectories: true)
+
+        let nanoManifestBlob = nanoBlobs.appendingPathComponent("blob_manifest")
+        try Data(#"{"format":"mistral5-nano-lamq-v1"}"#.utf8).write(to: nanoManifestBlob)
+        try fm.createSymbolicLink(at: nanoSnap.appendingPathComponent("manifest.json"), withDestinationURL: nanoManifestBlob)
+
+        let nanoStatus = ModelCatalog.localDownloadStatus(for: nanoRepoId, hfHome: tempHF)
+        XCTAssertTrue(nanoStatus.isAvailableLocally)
     }
 
     func testSafeOfflinePromptCacheCleanerPreservesUnrelatedFiles() throws {

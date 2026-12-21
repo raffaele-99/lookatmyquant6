@@ -135,6 +135,43 @@ def add_vision_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_mistral5_args(parser: argparse.ArgumentParser) -> None:
+    """Register Mistral 5 Nano residency preset, cache budget, MTP variant, and min-p options."""
+    from .mistral5.bundle import add_args
+
+    add_args(parser)
+
+
+def validate_mistral5_args(args: argparse.Namespace) -> None:
+    """Reject invalid Mistral 5 Nano CLI options."""
+    import math
+
+    cache_gb = getattr(args, "cache_gb", None)
+    if cache_gb is not None and (not math.isfinite(cache_gb) or cache_gb < 0):
+        raise ValueError("--cache-gb must be finite and nonnegative")
+    min_p = getattr(args, "min_p", 0.005)
+    if min_p is not None and not 0.0 <= min_p <= 1.0:
+        raise ValueError("--min-p must be in [0, 1]")
+
+
+def mistral5_load_kwargs(args: argparse.Namespace) -> dict:
+    """Extract Mistral 5 Nano loader keyword arguments from parsed CLI args."""
+    options: dict = {}
+    preset = getattr(args, "preset", None)
+    if preset is not None:
+        options["preset"] = preset
+    cache_gb = getattr(args, "cache_gb", None)
+    if cache_gb is not None:
+        options["cache_gb"] = float(cache_gb)
+    mtp_variant = getattr(args, "mtp_variant", None)
+    if mtp_variant is not None:
+        options["mtp_variant"] = mtp_variant
+    min_p = getattr(args, "min_p", None)
+    if min_p is not None:
+        options["min_p"] = float(min_p)
+    return options
+
+
 def qwen4_load_kwargs(args: argparse.Namespace) -> dict:
     """Extract non-default Qwen4 loader keyword arguments from parsed CLI args."""
     options: dict = {}
@@ -207,8 +244,71 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
 
         _reject_split_swift_spec(args.model)
     path = resolve_path(args.model)
-    if detect_format(path) != "qwen4-packed-1":
-        raise ValueError("MLX benchmarking requires a packed Qwen4 model")
+    fmt = detect_format(path)
+    if fmt in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1"):
+        from .mistral5.tokenizer import normalize_effort
+
+        rt = Runtime.load(
+            path,
+            drafter=args.drafter,
+            **mistral5_load_kwargs(args),
+        )
+        with closing(rt.model) as model:
+            load_seconds = time.perf_counter() - started
+            if args.tokens is not None:
+                inputs = list(args.tokens)
+            else:
+                effort = normalize_effort(args.reasoning_effort)
+                inputs = rt.tokenizer.chat([{"role": "user", "content": args.prompt}], effort)
+            if not inputs or len(inputs) + args.max_tokens - 1 > model.config.max_position_embeddings:
+                raise ValueError("prompt is empty or prompt and generation exceed the model context")
+            if any(t < 0 or t >= model.config.vocab_size for t in inputs):
+                raise ValueError("Token ID outside the model vocabulary")
+            chunk_sz = args.prefill_chunk if (args.prefill_chunk is not None and args.prefill_chunk > 0) else 512
+            gen_kw: dict = dict(
+                max_tokens=args.max_tokens,
+                eos_id=rt.tokenizer.eos,
+                temp=args.temperature,
+                min_p=getattr(args, "min_p", 0.005),
+                top_p=args.top_p or 1.0,
+                top_k=args.top_k,
+                seed=args.seed,
+                chunk_size=chunk_sz,
+            )
+            if args.draft_block_size is not None:
+                gen_kw["draft_steps"] = args.draft_block_size
+            output: list[int] = []
+            first = last = None
+            start = time.perf_counter()
+            try:
+                gen_n = model.generate(inputs, **gen_kw)
+            except TypeError:
+                gen_kw.pop("draft_steps", None)
+                gen_n = model.generate(inputs, **gen_kw)
+            with closing(gen_n) as toks:
+                for tok_id in toks:
+                    last = time.perf_counter()
+                    if first is None:
+                        first = last
+                    output.append(int(tok_id))
+            ttft = first - start if first is not None else None
+            st = model.stats
+            return {
+                "engine": "mlx",
+                "preset": getattr(args, "preset", "auto"),
+                "prompt_tokens": inputs,
+                "generated_tokens": output,
+                "text": rt.tokenizer.decode(output),
+                "load_seconds": load_seconds,
+                "prefill_seconds": st.prefill_seconds,
+                "time_to_first_token_seconds": ttft,
+                "decode_tokens_per_second": (len(output) - 1) / (last - first) if len(output) > 1 and last > first else None,
+                "accepted": st.accepted,
+                "proposed": st.proposed,
+                "blocks": st.blocks,
+            }
+    if fmt != "qwen4-packed-1":
+        raise ValueError("MLX benchmarking requires a packed Qwen4 or Mistral 5 Nano model")
     from .qwen4 import stream_qwen4
 
     rt = Runtime.load(path, drafter=args.drafter, global_kv=args.global_kv, **qwen4_load_kwargs(args))
@@ -270,6 +370,7 @@ def benchmark_result(args: argparse.Namespace) -> dict:
     validate_mlx_device(args.device)
     validate_draft_args(args)
     validate_qwen4_args(args)
+    validate_mistral5_args(args)
     if not 0 <= args.top_p <= 1 or args.top_k < 0:
         raise ValueError("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
@@ -306,5 +407,6 @@ def add_benchmark_command(sub: argparse._SubParsersAction) -> None:
     bench.add_argument("--global-kv", default=None, help="Qwen4 KV cache dtype (bf16, q8_0, q4_0)")
     bench.add_argument("--prefill-chunk", type=int, default=None, help=QWEN4_PREFILL_HELP)
     add_qwen4_args(bench)
+    add_mistral5_args(bench)
     bench.add_argument("--json", type=Path, help="optional path to write benchmark JSON")
     bench.set_defaults(func=benchmark)

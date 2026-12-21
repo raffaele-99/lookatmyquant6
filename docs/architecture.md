@@ -9,9 +9,9 @@ The repository root contains nine entries:
 - `README.md`: Concise project overview, quickstart, and documentation index.
 - `pyproject.toml`: Package metadata, `lamq6` CLI entry point, and `ruff` configuration.
 - `benchmarks/`: Reproducible 4K to 256K speed, Alibaba API accuracy, and `/goal` harness.
-- `docs/`: Canonical guides for [CLI](cli.md), [Server](server.md), [macOS App](macos-app.md), [Qwen4-35B-A3B](qwen4-35b-a3b.md), and [Benchmarks](benchmarks.md).
+- `docs/`: Canonical guides for [CLI](cli.md), [Server](server.md), [macOS App](macos-app.md), [Qwen4-35B-A3B](qwen4-35b-a3b.md), [Mistral 5 Nano](mistral5-nano.md), and [Benchmarks](benchmarks.md).
 - `macos/`: Native Swift 6 menu bar application (`LookAtMyQuant-6.app`) and bundle packager.
-- `runtime_mlx/`: Pure Apple Silicon MLX runtime organised into four subpackages.
+- `runtime_mlx/`: Pure Apple Silicon MLX runtime organised into five subpackages.
 - `tests/`: Pure MLX pytest suite with zero PyTorch dependency.
 
 Top-level modules in `runtime_mlx/` handle CLI dispatch, runtime loading, hardware recommendations, and macOS service control:
@@ -23,8 +23,9 @@ Top-level modules in `runtime_mlx/` handle CLI dispatch, runtime loading, hardwa
 
 Subpackages under `runtime_mlx/`:
 
-- `runtime_mlx/common/`: Shared Metal kernels, packed dense and MoE stages, streaming `.safetensors` I/O, repacking, speculative verification, metadata, and downloads.
+- `runtime_mlx/common/`: Shared Metal kernels, packed dense and MoE stages, `weight_codecs.py`, streaming `.safetensors` I/O, repacking, speculative verification, and downloads.
 - `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model orchestration, layers, Metal kernels, KV and disk prompt caches, MTP and `DFlash2` drafters, codec, and vision encoder.
+- `runtime_mlx/mistral5/`: `Mistral 5 Nano` layers, Metal and MPP kernels, spine repacking, Tekken tokenizer, speculative drafting, prompt cache, KV codecs, and vision.
 - `runtime_mlx/server/`: Modular HTTP server package and built-in browser chat page (`chat.html`).
 - `runtime_mlx/legacy/`: Upstream non-Qwen4 MLX backends for Inkling, Qwen3.5, Turbo4, Gemma 4, and Sentinel.
 
@@ -32,6 +33,7 @@ Test suites under `tests/`:
 
 - `tests/unit/`: CLI, shared MLX primitives, HTTP server, macOS service CLI, and browser chat tests.
 - `tests/qwen4/`: End-to-end synthetic MLX Qwen4, MTP, table selection, vision variant, and periodic MoE tests.
+- `tests/mistral5/`: Pure-MLX Mistral 5 Nano kernel, MPP prefill, >2K compiled decode, repack, speculative, and server tests.
 - `tests/legacy/`: Compatibility tests for legacy MLX backends.
 
 ## Engine Internals
@@ -139,6 +141,20 @@ A single Metal kernel computes sparse-gather online-softmax attention on `bf16`,
 ### Streaming Disk Cache Implementation
 
 In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors` files one tensor at a time. Bounded delta saves stage host bytes and write on a background CPU thread. Tensors transfer directly between disk and live target, MTP, and `DFlash2` cache buffers without materialising full snapshot copies.
+
+### Mistral 5 Nano Engine Internals
+
+`runtime_mlx/mistral5/` imports only shared primitives from `runtime_mlx/common/`. Importing `runtime_mlx.mistral5` loads zero `qwen4` or `legacy` modules.
+
+- **Compiled sparse decode past 2K:** Splits eager `index_topk` outside compiled DSA blocks. All 32 GDP layers, 28 MoE layers, and non-compressed DSA layers stay `mx.compile`-compiled across 1 to 1M tokens.
+- **Chunked-slab pebbled prefill (`_layers_pebble`):** Streams `512`-token activation slabs across `16,384`-token expert windows and borrows unused slab pages for prefill staging. Cuts prefill transient RAM to `0.67 GB`.
+- **Zero-serial spine and head codecs (`common/weight_codecs.py`, `repack.py`):** Runs all 181 `lm6` spine and MTP matrices via multi-seed fused native `LM6` without Q6 expansion. Applies pure-GPU `BF12-Exact` router encoding, exact `ZP16` `Q4` scales, and column-major sparse `w2` zero-skipping. Prunes `lm_head` with aligned `5+1` coordinate-wise and Cauchy-Schwarz bounds.
+- **MoE fiber LUT and lookahead arena (`metal_kernels.py`, `model.py`):** Compacts `rtr2` decode tables with a `1024`-byte 32-entry fiber LUT (`fiber32_k2`). Carves a zero-extra-RAM `k=+1` lookahead ring inside the `7.0 GB` expert slab using wide-residual routing scores.
+- **In-place DSA KV donation:** Transfers append-only DSA KV ownership into verification state while backing up fixed-size GDP states (`~24 MiB`). Eliminates KV copy-on-write allocations at long context.
+- **Shared-KV MQA and MPP indexer (`metal_kernels.py`, `mpp_kernels.py`):** Shares one KV head across all 16 query heads for `T=1..8`. Uses `mpp::tensor_ops::matmul2d` with bit-shift FP8 E4M3 decoding and tiled FlashIndexer prefill.
+- **Bit-exact SSD and live KV compression (`kv_codec.py`, `live_indexer.py`, `live_kv.py`):** Compresses cold disk prompt cache segments with 4-block Pivoted Cholesky Outward-SNR 9-bit GPU tANS (`1.45x` to `1.75x`, zero mismatches). Supports live zero-sync split-plane indexing (`ChDP4`), bit-exact `LiveSchurChol4KV`, and transform-fused `LiveSympQE8KV` with `Sink-32` protection.
+- **Speculative decoding (`speculative.py`):** Combines `PromptLookup`, a zero-copy 65,536-row Tekken shortlist `DraftHead`, and confidence-gated adaptive MTP (`1` to `5` draft steps). Supports lossless `min_p`, `top_p`, and `top_k` verification.
+- **Streaming disk prompt cache (`prompt_cache.py`):** Streams delta-chained DSA KV and GDP states via `common/safetensors_stream.py`. Supports deferred background writes and pure-disk zero-RAM mode.
 
 ## Tests
 

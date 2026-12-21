@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import plistlib
@@ -20,9 +21,15 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import (
+    MISTRAL5_AUTO_PRESETS,
+    MISTRAL5_MANIFEST_FORMATS,
+    Mistral5Variant,
     detect_hardware,
+    is_mistral5_model,
     list_external_volumes,
+    lookup_mistral5_variant,
     lookup_variant,
+    recommend_mistral5,
     recommend_qwen4,
     resolve_variant_shorthand,
     scan_local_models,
@@ -78,6 +85,8 @@ class ServiceConfig:
     drafter: str | None = None
     full_table: bool = False
     swift_overlay: bool = False
+    preset: str | None = None
+    cache_gb: float | None = None
     capacity: int = DEFAULT_CAPACITY
     temp: float | None = None
     top_p: float | None = None
@@ -113,6 +122,21 @@ class ServiceConfig:
         fields["drafter"] = (str(raw_drafter).strip() or None) if raw_drafter is not None else None
         fields["full_table"] = bool(fields["full_table"])
         fields["swift_overlay"] = bool(fields["swift_overlay"])
+        raw_preset = fields.get("preset")
+        if raw_preset is None:
+            fields["preset"] = None
+        else:
+            cleaned_preset = str(raw_preset).strip()
+            fields["preset"] = None if cleaned_preset in ("", "auto") else cleaned_preset
+        raw_cache_gb = fields.get("cache_gb")
+        if raw_cache_gb is None:
+            fields["cache_gb"] = None
+        else:
+            try:
+                val = float(raw_cache_gb)
+                fields["cache_gb"] = val if (math.isfinite(val) and val >= 0.0) else None
+            except (TypeError, ValueError):
+                fields["cache_gb"] = None
         fields["capacity"] = snap_capacity(fields["capacity"])
         fields["prompt_cache_gb"] = float(fields["prompt_cache_gb"])
         if fields["context"] is not None:
@@ -232,6 +256,7 @@ def resolve_lamq6_command(cfg: ServiceConfig | None = None) -> list[str]:
 
 def build_serve_argv(cfg: ServiceConfig) -> list[str]:
     """Translate `ServiceConfig` into `lamq6 serve` CLI arguments."""
+    is_nano = is_mistral5_model(cfg.model)
     argv = [
         cfg.model,
         "--host",
@@ -240,26 +265,33 @@ def build_serve_argv(cfg: ServiceConfig) -> list[str]:
         str(cfg.port),
         "--reasoning-effort",
         cfg.reasoning_effort,
-        "--global-kv",
-        cfg.global_kv,
     ]
+    if not is_nano:
+        argv.extend(["--global-kv", cfg.global_kv])
     if cfg.model_id:
         argv.extend(["--model-id", cfg.model_id])
     if cfg.context is not None:
         argv.extend(["--context", str(cfg.context)])
-    if cfg.router_mode:
-        argv.extend(["--router-mode", cfg.router_mode])
-    if cfg.gpu_expert_cache_mb > 0:
-        argv.extend(["--gpu-expert-cache-mb", str(int(cfg.gpu_expert_cache_mb))])
+    if is_nano:
+        if cfg.preset and cfg.preset.strip() and cfg.preset.strip() != "auto":
+            argv.extend(["--preset", cfg.preset.strip()])
+        if cfg.cache_gb is not None and math.isfinite(cfg.cache_gb) and cfg.cache_gb >= 0.0:
+            argv.extend(["--cache-gb", str(cfg.cache_gb)])
+    else:
+        if cfg.router_mode:
+            argv.extend(["--router-mode", cfg.router_mode])
+        if cfg.gpu_expert_cache_mb > 0:
+            argv.extend(["--gpu-expert-cache-mb", str(int(cfg.gpu_expert_cache_mb))])
     if cfg.drafter:
         if cfg.drafter == "none":
             argv.append("--no-mtp")
         else:
             argv.extend(["--drafter", cfg.drafter])
-    if cfg.full_table:
-        argv.append("--full-table")
-    if cfg.swift_overlay:
-        argv.append("--swift")
+    if not is_nano:
+        if cfg.full_table:
+            argv.append("--full-table")
+        if cfg.swift_overlay:
+            argv.append("--swift")
     if cfg.capacity != DEFAULT_CAPACITY:
         argv.extend(["--capacity", str(snap_capacity(cfg.capacity))])
     if cfg.temp is not None:
@@ -616,12 +648,23 @@ def _apply_config_flags(cfg: ServiceConfig, args: argparse.Namespace) -> list[st
     if getattr(args, "model", None) is not None:
         raw_model = str(args.model).strip()
         resolved_var = resolve_variant_shorthand(raw_model)
-        if resolved_var is not None:
+        if isinstance(resolved_var, Mistral5Variant):
+            cfg.model = resolved_var.repo_id
+            cfg.full_table = False
+            cfg.router_mode = None
+            if getattr(args, "drafter", None) is None and cfg.drafter == "dflash2":
+                cfg.drafter = None
+        elif resolved_var is not None:
             cfg.model = resolved_var.full_table_repo_id if cfg.full_table else resolved_var.repo_id
             if getattr(args, "router_mode", None) is None:
                 cfg.router_mode = resolved_var.default_router_mode
         else:
             cfg.model = raw_model
+            if is_mistral5_model(cfg.model):
+                cfg.full_table = False
+                cfg.router_mode = None
+                if getattr(args, "drafter", None) is None and cfg.drafter == "dflash2":
+                    cfg.drafter = None
         changed.append("model")
 
     if getattr(args, "model_id", None) is not None:
@@ -657,9 +700,27 @@ def _apply_config_flags(cfg: ServiceConfig, args: argparse.Namespace) -> list[st
     if getattr(args, "swift", None) is not None:
         cfg.swift_overlay = bool(args.swift)
         changed.append("swift_overlay")
+    if getattr(args, "preset", None) is not None:
+        raw_preset = str(args.preset).strip()
+        cfg.preset = None if raw_preset in ("", "auto") else raw_preset
+        changed.append("preset")
+    if getattr(args, "cache_gb", None) is not None:
+        val = float(args.cache_gb)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError("--cache-gb must be finite and nonnegative")
+        cfg.cache_gb = val
+        changed.append("cache_gb")
     if getattr(args, "capacity", None) is not None:
         cfg.capacity = normalize_capacity(int(args.capacity))
         changed.append("capacity")
+
+    if is_mistral5_model(cfg.model) and cfg.swift_overlay:
+        if getattr(args, "swift", None) is True:
+            raise ValueError(
+                "Swift BF16 attention overlay requires a whole Qwen4 checkpoint "
+                "(18.6GB, 14.0GB, or 11.8GB); Mistral 5 Nano is not supported."
+            )
+        cfg.swift_overlay = False
 
     selected_variant = lookup_variant(cfg.model)
     if selected_variant is not None and selected_variant.is_split and cfg.swift_overlay:
@@ -723,9 +784,14 @@ def _cmd_service_install(args: argparse.Namespace) -> int:
     print(f"Config:                {cfg_path}")
     print(f"Logs:                  {log_path}")
     print(f"Model:                 {cfg.model}")
-    print(f"Variant:               {'Swift (BF16 attention)' if cfg.swift_overlay else 'Stock'}")
-    if cfg.gpu_expert_cache_mb > 0:
-        print(f"GPU expert cache:      {cfg.gpu_expert_cache_mb} MiB")
+    if is_mistral5_model(cfg.model):
+        print(f"Residency preset:      {cfg.preset or 'auto'}")
+        if cfg.cache_gb is not None:
+            print(f"Expert LRU cache:      {cfg.cache_gb} GB")
+    else:
+        print(f"Variant:               {'Swift (BF16 attention)' if cfg.swift_overlay else 'Stock'}")
+        if cfg.gpu_expert_cache_mb > 0:
+            print(f"GPU expert cache:      {cfg.gpu_expert_cache_mb} MiB")
     if cfg.drafter:
         print(f"Drafter:               {cfg.drafter}")
     print(f"Start on login:        {'yes' if cfg.start_on_login else 'no'}")
@@ -947,14 +1013,16 @@ def _render_status_text(cfg: ServiceConfig, payload: dict[str, Any]) -> str:
     mgr_line = f"{mgr_label} ({', '.join(mgr_parts)})" if mgr_parts else mgr_label
 
     model_str = str((live or {}).get("model") or cfg.model)
-    variant = lookup_variant(model_str)
+    variant = lookup_variant(model_str) or lookup_mistral5_variant(model_str)
+    is_nano = is_mistral5_model(model_str) or str((live or {}).get("format") or "") in MISTRAL5_MANIFEST_FORMATS
     model_id = (live or {}).get("model_id") or cfg.model_id
     model_display = variant.display_name if variant is not None else model_str
     if model_id and model_id != model_display:
         model_display = f"{model_display} ({model_id})"
 
-    swift_active = bool((live or {}).get("swift_overlay")) if isinstance(live, dict) else bool(cfg.swift_overlay)
+    swift_active = False if is_nano else (bool((live or {}).get("swift_overlay")) if isinstance(live, dict) else bool(cfg.swift_overlay))
     variant_str = "Swift (BF16 attention)" if swift_active else "Stock"
+    preset_val = ((live or {}).get("preset") if isinstance(live, dict) else None) or cfg.preset or "auto"
 
     cap_active = (live or {}).get("capacity") if isinstance(live, dict) else None
     if cap_active is None:
@@ -962,7 +1030,10 @@ def _render_status_text(cfg: ServiceConfig, payload: dict[str, Any]) -> str:
     ctx_val = (live or {}).get("context_length") if isinstance(live, dict) else None
     if ctx_val is None:
         ctx_val = cfg.context
-    kv_raw = str(((live or {}).get("kv_mode") if isinstance(live, dict) else None) or cfg.global_kv).upper()
+    if is_nano:
+        kv_raw = str(((live or {}).get("kv_mode") if isinstance(live, dict) else None) or "fp8").upper()
+    else:
+        kv_raw = str(((live or {}).get("kv_mode") if isinstance(live, dict) else None) or cfg.global_kv).upper()
     kv_str = "Q8" if kv_raw == "Q8_0" else ("Q4" if kv_raw == "Q4_0" else kv_raw)
     drafter_val = (live or {}).get("drafter") if isinstance(live, dict) else None
     if drafter_val is None:
@@ -983,11 +1054,13 @@ def _render_status_text(cfg: ServiceConfig, payload: dict[str, Any]) -> str:
             lines.append("Tailscale:    off")
         else:
             lines.append("Tailscale:    stopped")
-    lines.extend([
-        f"Model:        {model_display}",
-        f"Variant:      {variant_str}",
-        f"Runtime:      {' · '.join(runtime_bits)}",
-    ])
+    lines.append(f"Model:        {model_display}")
+    if is_nano:
+        residency_note = f"{preset_val} ({cfg.cache_gb} GB cache)" if cfg.cache_gb is not None else str(preset_val)
+        lines.append(f"Residency:    {residency_note}")
+    else:
+        lines.append(f"Variant:      {variant_str}")
+    lines.append(f"Runtime:      {' · '.join(runtime_bits)}")
 
     if isinstance(live, dict):
         mem = live.get("memory") or {}
@@ -1003,7 +1076,7 @@ def _render_status_text(cfg: ServiceConfig, payload: dict[str, Any]) -> str:
     if isinstance(expert_cache, dict) and int(expert_cache.get("budget_mb") or 0) > 0:
         hit_pct = float(expert_cache.get("hit_rate") or 0.0) * 100.0
         lines.append(f"Expert cache: {int(expert_cache['budget_mb'])} MiB ({hit_pct:.1f}% hit)")
-    elif cfg.gpu_expert_cache_mb > 0:
+    elif not is_nano and cfg.gpu_expert_cache_mb > 0:
         lines.append(f"Expert cache: {cfg.gpu_expert_cache_mb} MiB")
 
     if cache_info and cache_info.get("enabled"):
@@ -1142,9 +1215,16 @@ def _cmd_service_config(args: argparse.Namespace) -> int:
         else:
             print(f"Config:        {cfg_path}")
             print(f"Model:         {cfg.model}")
-            print(f"Variant:       {'Swift (BF16 attention)' if cfg.swift_overlay else 'Stock'}")
-            print(f"Endpoint:      {_http_base_url(cfg)}/v1")
-            print(f"Context / KV:  {_format_context(cfg.context)} / {cfg.global_kv}")
+            if is_mistral5_model(cfg.model):
+                print(f"Residency:     {cfg.preset or 'auto'}")
+                if cfg.cache_gb is not None:
+                    print(f"Cache GB:      {cfg.cache_gb}")
+                print(f"Endpoint:      {_http_base_url(cfg)}/v1")
+                print(f"Context / KV:  {_format_context(cfg.context)} / fp8")
+            else:
+                print(f"Variant:       {'Swift (BF16 attention)' if cfg.swift_overlay else 'Stock'}")
+                print(f"Endpoint:      {_http_base_url(cfg)}/v1")
+                print(f"Context / KV:  {_format_context(cfg.context)} / {cfg.global_kv}")
             print(f"Drafter:       {cfg.drafter or 'auto'}")
             print(f"Effort:        {cfg.reasoning_effort}")
             print(f"Capacity:      {cfg.capacity}%")
@@ -1255,14 +1335,17 @@ def _cmd_service_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_service_hardware(args: argparse.Namespace) -> int:
-    """Emit detected Mac hardware, recommended Qwen4 tier, volumes, and local cache JSON."""
+    """Emit detected Mac hardware, recommended Qwen4 and Mistral 5 Nano tiers, volumes, and local cache JSON."""
     hw = detect_hardware(use_mlx=False)
     rec, router_mode = recommend_qwen4(hw.total_ram_gb)
+    m5_rec, m5_preset = recommend_mistral5(hw.total_ram_gb)
     cfg = load_config()
     out = {
         "hardware": hw.to_dict(),
         "recommended_model": rec.repo_id,
         "recommended_router_mode": router_mode,
+        "recommended_mistral5_model": m5_rec.repo_id,
+        "recommended_mistral5_preset": m5_preset,
         "external_volumes": list_external_volumes(),
         "local_models": scan_local_models(cfg.hf_home),
     }
@@ -1339,7 +1422,7 @@ def _add_shared_config_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         default=None,
-        help="model shorthand (18.6gb, 14gb, 11.8gb, 5.3gb, 3.5gb), HF repo ID, or local path",
+        help="model shorthand (18.6gb, 14gb, 11.8gb, 5.3gb, 3.5gb, nano-38gb, nano-32gb, nano-24gb), HF repo ID, or local path",
     )
     parser.add_argument("--model-id", default=None, help="API model ID reported by /v1/models")
     parser.add_argument("--host", default=None, help="bind address (default 127.0.0.1)")
@@ -1371,6 +1454,19 @@ def _add_shared_config_args(parser: argparse.ArgumentParser) -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="enable the Swift-Qwen4-35B-A3B BF16 attention overlay (whole checkpoints only)",
+    )
+    parser.add_argument(
+        "--preset",
+        default=None,
+        choices=MISTRAL5_AUTO_PRESETS,
+        help="Mistral 5 Nano residency preset (auto, all, 24gb_mac, 16gb, 12gb)",
+    )
+    parser.add_argument(
+        "--cache-gb",
+        type=float,
+        default=None,
+        metavar="GB",
+        help="Mistral 5 Nano MLX expert LRU cache in decimal GB, overriding --preset",
     )
     parser.add_argument(
         "--capacity",

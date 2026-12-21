@@ -20,7 +20,11 @@ ST_DTYPE_MAP: dict[Any, tuple[str, int]] = {
     mx.float32: ("F32", 4),
     mx.uint32: ("U32", 4),
     mx.int32: ("I32", 4),
+    mx.uint16: ("U16", 2),
+    mx.int16: ("I16", 2),
     mx.uint8: ("U8", 1),
+    mx.int8: ("I8", 1),
+    mx.uint64: ("U64", 8),
     mx.int64: ("I64", 8),
 }
 ST_STR_TO_MX: dict[str, Any] = {v[0]: k for k, v in ST_DTYPE_MAP.items()}

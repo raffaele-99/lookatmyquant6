@@ -167,6 +167,8 @@ public struct ServerStatus: Codable, Equatable, Sendable {
     public let modelPath: String?
     public let format: String?
     public let swiftOverlay: Bool
+    public let preset: String?
+    public let drafter: String?
     public let deviceName: String?
     public let host: String?
     public let port: Int?
@@ -196,6 +198,8 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         modelPath: String? = nil,
         format: String? = nil,
         swiftOverlay: Bool = false,
+        preset: String? = nil,
+        drafter: String? = nil,
         deviceName: String? = nil,
         host: String? = nil,
         port: Int? = nil,
@@ -224,6 +228,8 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         self.modelPath = modelPath
         self.format = format
         self.swiftOverlay = swiftOverlay
+        self.preset = preset
+        self.drafter = drafter
         self.deviceName = deviceName
         self.host = host
         self.port = port
@@ -254,6 +260,8 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         case modelPath = "model_path"
         case format
         case swiftOverlay = "swift_overlay"
+        case preset
+        case drafter
         case deviceName = "device_name"
         case host
         case port
@@ -290,6 +298,8 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         self.modelPath = try c.decodeIfPresent(String.self, forKey: .modelPath)
         self.format = try c.decodeIfPresent(String.self, forKey: .format)
         self.swiftOverlay = try c.decodeIfPresent(Bool.self, forKey: .swiftOverlay) ?? false
+        self.preset = try c.decodeIfPresent(String.self, forKey: .preset)
+        self.drafter = try c.decodeIfPresent(String.self, forKey: .drafter)
         self.deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
         self.host = try c.decodeIfPresent(String.self, forKey: .host)
         self.port = try c.decodeIfPresent(Int.self, forKey: .port)
