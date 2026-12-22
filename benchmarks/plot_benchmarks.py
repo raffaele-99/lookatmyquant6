@@ -1,4 +1,4 @@
-"""Render the README comparison of 11.8 GB MTP runs on the same M6 Mac mini."""
+"""Render the README benchmark charts for Qwen4-35B-A3B and Mistral 5 Nano on M6."""
 
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).resolve().parent
-OUT_PATH = HERE.parent / "docs" / "assets" / "benchmarks.png"
+ASSETS_DIR = HERE.parent / "docs" / "assets"
+OUT_PATH = ASSETS_DIR / "benchmarks.png"
+MISTRAL5_OUT_PATH = ASSETS_DIR / "benchmarks-mistral5.png"
 MODEL = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB"
 
 CONTEXTS = ("4K", "16K", "32K", "64K", "128K", "256K")
@@ -31,15 +33,17 @@ class Palette:
 
 LIGHT = Palette("#F9F9FC", "#1C1B22", "#565461", "#DCDCE5", "#7050E6")
 DARK = Palette("#111115", "#F1F0F6", "#BCBBC8", "#38383E", "#A88BFF")
+MISTRAL_LIGHT = Palette("#F9F9FC", "#1C1B22", "#565461", "#DCDCE5", "#FA500F")
+MISTRAL_DARK = Palette("#111115", "#F1F0F6", "#BCBBC8", "#38383E", "#FF8205")
 
 
 @dataclass(frozen=True)
 class Run:
     decode: tuple[float | None, ...]
-    prefill: tuple[float, ...]
+    prefill: tuple[float | None, ...]
 
 
-# The raw runs in benchmarks/results/ are gitignored. Retain the MTP rates for clean checkouts.
+# The raw runs in benchmarks/results/ are gitignored. Retain the verified rates for clean checkouts.
 # lamq6 860b11b8826ad1c71ecebc32a9ec50a1f326dbf3
 LAMQ6 = Run(
     decode=(65.62, 66.03, 71.60, 61.53, 63.51, 50.83),
@@ -49,6 +53,18 @@ LAMQ6 = Run(
 UPSTREAM = Run(
     decode=(45.00, 48.41, 47.08, 44.13, 43.27, None),
     prefill=(514.6, 486.1, 478.1, 450.8, 401.1, 50.5),
+)
+
+# Mistral 5 Nano 24 GB (default 24gb_mac, plain decode vs upstream 2de6663 plain decode).
+# lamq6 fc61556
+MISTRAL5_LAMQ6 = Run(
+    decode=(14.32, 23.90, 24.59, 25.73, 13.28, 14.40),
+    prefill=(196.8, 338.5, 359.4, 332.1, 282.6, 253.3),
+)
+# Upstream 2de6663 measured at 4K and 16K in docs/benchmarks.md (18.61-18.94 GB peak RAM).
+MISTRAL5_UPSTREAM = Run(
+    decode=(1.26, 0.98, None, None, None, None),
+    prefill=(118.1, 177.5, None, None, None, None),
 )
 
 
@@ -83,10 +99,22 @@ def _font(size: float, weight: str) -> ImageFont.FreeTypeFont:
 
 
 def render_chart(
-    out_path: Path = OUT_PATH, *, palette: Palette = LIGHT, narrow: bool = False, results: Path = HERE / "results"
+    out_path: Path = OUT_PATH,
+    *,
+    palette: Palette = LIGHT,
+    narrow: bool = False,
+    results: Path = HERE / "results",
+    lamq6: Run | None = None,
+    upstream: Run | None = None,
+    subtitle: str = "Qwen4-35B-A3B  ·  11.8 GB  ·  M6 Mac mini, 24 GB",
+    upstream_name: str = "Upstream v0.8.4",
+    missing_label: str = "Crashed",
+    missing_muted: bool = False,
 ) -> None:
-    lamq6 = _read_run(results / "11.8GB_speed.json", LAMQ6)
-    upstream = _read_run(results / "upstream_aa7247b_11.8GB.json", UPSTREAM)
+    if lamq6 is None:
+        lamq6 = _read_run(results / "11.8GB_speed.json", LAMQ6)
+    if upstream is None:
+        upstream = _read_run(results / "upstream_aa7247b_11.8GB.json", UPSTREAM)
     width, padding, top = (464, 22, 129) if narrow else (900, 32, 100)
     panel_height = 418
     prefill_top = top + panel_height if narrow else top
@@ -107,8 +135,8 @@ def render_chart(
         draw.rectangle((x0, y0, x0 + round(length * SCALE) - 1, y0 + thickness * SCALE - 1), fill=colour)
 
     label(left, 36, "LamQ6 vs upstream", 28, "Semibold")
-    label(left, 70, "Qwen4-35B-A3B  ·  11.8 GB  ·  M6 Mac mini, 24 GB", 16, colour=palette.muted)
-    legend = (("LamQ6", palette.accent), ("Upstream v0.8.4", palette.ink))
+    label(left, 70, subtitle, 16, colour=palette.muted)
+    legend = (("LamQ6", palette.accent), (upstream_name, palette.ink))
     legend_width = sum(_font(16, "Medium").getlength(name) / SCALE + 22 for name, _ in legend) + 26
     x, y = (left, 102) if narrow else (right - legend_width, 54)
     for name, colour in legend:
@@ -138,13 +166,14 @@ def render_chart(
             bar(x, y, length, 16, colour)
             label(x + length + 8, y, f"{rate:.{digits}f}", 16, "Medium")
 
+        missing_colour = palette.muted if missing_muted else palette.ink
         for offset, local, baseline in zip(rows, local_rates, upstream_rates, strict=True):
             y = y0 + offset
             if local is None:
                 raise ValueError("Missing lamq6 rate")
             rate_bar(y - 10, local, palette.accent)
             if baseline is None:
-                label(x, y + 10, "Crashed", 16, "Medium")
+                label(x, y + 10, missing_label, 16, "Medium", colour=missing_colour)
                 continue
             rate_bar(y + 10, baseline, palette.ink)
             label(end, y, f"{local / baseline:.2f}×", 18, "Semibold", colour=palette.accent, anchor="rm")
@@ -160,8 +189,26 @@ def render_chart(
     print(f"Saved {out_path} ({final.width}x{final.height}, {out_path.stat().st_size / 1024:.1f} KiB)")
 
 
+def render_mistral5_charts(out_path: Path = MISTRAL5_OUT_PATH) -> None:
+    kwargs = dict(
+        lamq6=MISTRAL5_LAMQ6,
+        upstream=MISTRAL5_UPSTREAM,
+        subtitle="Mistral 5 Nano  ·  24 GB  ·  M6 Mac mini, 24 GB",
+        upstream_name="Upstream 2de6663",
+        missing_label="—",
+        missing_muted=True,
+    )
+    render_chart(out_path, palette=MISTRAL_LIGHT, **kwargs)
+    render_chart(out_path.with_name("benchmarks-mistral5-dark.png"), palette=MISTRAL_DARK, **kwargs)
+    render_chart(out_path.with_name("benchmarks-mistral5-mobile.png"), palette=MISTRAL_LIGHT, narrow=True, **kwargs)
+    render_chart(
+        out_path.with_name("benchmarks-mistral5-mobile-dark.png"), palette=MISTRAL_DARK, narrow=True, **kwargs
+    )
+
+
 if __name__ == "__main__":
     render_chart()
     render_chart(OUT_PATH.with_name("benchmarks-dark.png"), palette=DARK)
     render_chart(OUT_PATH.with_name("benchmarks-mobile.png"), narrow=True)
     render_chart(OUT_PATH.with_name("benchmarks-mobile-dark.png"), palette=DARK, narrow=True)
+    render_mistral5_charts()

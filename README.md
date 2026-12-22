@@ -9,6 +9,13 @@
   <img src="docs/assets/benchmarks.png" alt="LamQ6 vs upstream on M6 with Qwen4-35B-A3B 11.8 GB. At 256K, LamQ6 prefilled 12.15× faster. LamQ6 decoded 50.83 tokens/s at 256K. The upstream run crashed during decode.">
 </picture>
 
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-mobile-dark.png">
+  <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mistral5-mobile.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-dark.png">
+  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 24 GB. At 16K, LamQ6 decoded 24.39× faster and prefilled 1.91× faster, scaling to 256K at 14.40 tokens/s.">
+</picture>
+
 ## LamQ6
 
 **LamQ6** is a specialised fork of [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant).
