@@ -29,7 +29,7 @@ _MAX_SLOTS = 256  # The grouped kernel packs each slot into one byte.
 _MAX_COLD = 32  # Bound the number of cold weights in flight independently of the prompt length.
 _MAX_WIDE_SLOTS = 4096  # Kept for explicit wide-sorted unit tests.
 _MAX_MPP_COLD = 96  # ~90 MiB transient cold wave for streamed MPP GEMM prefill (reused & freed per prefill).
-_MAX_MPP_SLOTS = 8192  # Never split a 1024-token chunk wave across duplicate expert fetches.
+_MAX_MPP_SLOTS = 32768  # Keep up to 4096-token pebbled split windows in one cold-expert pass.
 
 
 class _Weights(NamedTuple):
@@ -122,14 +122,16 @@ def _project(stage, weights, x, ids, divisor, plan):
     else:
         rps = 2 if grouped and _is_m4() else 4
         sg, groups = (4, 60) if not grouped and _is_m4() else (8, 160)
+    f128_kw = {} if getattr(stage, "fiber128", True) else {"fiber128": False}
+    tables = getattr(stage, "decode_tables", stage.tables)
     if grouped:
         route = [plan, _u32(stage.m, divisor, groups, _MAX_SLOTS + 1)]
-        kernel = _make_unified_moe_kernel(stage.n, stage.fids, "grouped", rps=rps, sg=sg)
+        kernel = _make_unified_moe_kernel(stage.n, stage.fids, "grouped", rps=rps, sg=sg, **f128_kw)
     else:
         route = [ids, _u32(stage.m, ids.size, divisor, groups)]
-        kernel = _make_unified_moe_kernel(stage.n, stage.fids, "t1", rps=rps, sg=sg, sentinel_safe=False)
+        kernel = _make_unified_moe_kernel(stage.n, stage.fids, "t1", rps=rps, sg=sg, sentinel_safe=False, **f128_kw)
     return kernel(
-        inputs=[x.reshape(-1), *weights, *stage.tables, *route],
+        inputs=[x.reshape(-1), *weights, *tables, *route],
         grid=(groups * sg * 32, 1, 1), threadgroup=(sg * 32, 1, 1),
         output_shapes=[(ids.size, stage.m)], output_dtypes=[mx.float32],
     )[0]
@@ -150,10 +152,12 @@ def _project_sorted(stage, weights, x, n_slots, units_mx, n_units, slot_tok=None
     else:
         sg, groups = 8, 160
     mode = "grouped_sorted_tok" if slot_tok is not None else "grouped_sorted"
-    kernel = _make_unified_moe_kernel(stage.n, stage.fids, mode, rps=rps, sg=sg)
+    f128_kw = {} if getattr(stage, "fiber128", True) else {"fiber128": False}
+    tables = getattr(stage, "decode_tables", stage.tables)
+    kernel = _make_unified_moe_kernel(stage.n, stage.fids, mode, rps=rps, sg=sg, **f128_kw)
     extra = [slot_tok] if slot_tok is not None else []
     return kernel(
-        inputs=[x.reshape(-1), *weights, *stage.tables, units_mx, _u32(stage.m, 1, groups, n_units), *extra],
+        inputs=[x.reshape(-1), *weights, *tables, units_mx, _u32(stage.m, 1, groups, n_units), *extra],
         grid=(groups * sg * 32, 1, 1), threadgroup=(sg * 32, 1, 1),
         output_shapes=[(n_slots, stage.m)], output_dtypes=[mx.float32],
     )[0]
@@ -407,6 +411,13 @@ class _DynamicExpertPool:
             free_slots.reverse()
             free_by_bucket.append(free_slots)
 
+        self._e_count = e_count
+        self._hot_total_bytes = hot_total_bytes
+        self._size_counts: dict[int, int] = {}
+        for e in cold_eids:
+            nb = self._expert_nbytes[e]
+            self._size_counts[nb] = self._size_counts.get(nb, 0) + 1
+        self._buckets = dict(buckets)
         self.allocated_bytes = cursor - hot_total_bytes
         self.n_slots = len(slot_byte_off)
         self._bucket_sizes = bucket_sizes
@@ -595,24 +606,52 @@ class _DynamicExpertPool:
             dn_s[e] = (base + int(lay[3])) >> 1
             sg_o[e] = (base + int(lay[4])) >> 2
 
-    def load_slots(self, layer_idx: int, store, to_load: list[tuple[int, int]]) -> None:
+    def load_slots(
+        self,
+        layer_idx: int,
+        store,
+        to_load: list[tuple[int, int]],
+        *,
+        prefetched: dict[int, np.ndarray] | None = None,
+        direct_dma: bool = False,
+    ) -> None:
         """Copy missing cold experts directly into assigned unified-memory slots and patch offsets."""
         if not to_load:
             return
         u8 = self._pool_u8
         slot_offs = self._slot_byte_off
         nbytes = self._expert_nbytes
-        requests = [(e, u8[slot_offs[s] : slot_offs[s] + nbytes[e]]) for e, s in to_load]
-        if hasattr(store, "read_experts_into"):
-            store.read_experts_into(layer_idx, requests)
-        else:
-            raw, offsets = store.get_experts_packed(layer_idx, [e for e, _ in to_load], update_admission=False)
-            for i, (e, dst) in enumerate(requests):
-                o = int(offsets[i])
-                dst[:] = raw[o : o + nbytes[e]]
+        requests: list[tuple[int, np.ndarray]] = []
+        for e, s in to_load:
+            dst = u8[slot_offs[s] : slot_offs[s] + nbytes[e]]
+            if prefetched is not None and e in prefetched:
+                dst[:] = prefetched[e][: nbytes[e]]
+            else:
+                requests.append((e, dst))
+        if requests:
+            if hasattr(store, "read_experts_into"):
+                if direct_dma:
+                    try:
+                        store.read_experts_into(layer_idx, requests, direct_dma=True)
+                    except TypeError:
+                        store.read_experts_into(layer_idx, requests)
+                else:
+                    store.read_experts_into(layer_idx, requests)
+            else:
+                raw, offsets = store.get_experts_packed(layer_idx, [e for e, _ in requests], update_admission=False)
+                for i, (e, dst) in enumerate(requests):
+                    o = int(offsets[i])
+                    dst[:] = raw[o : o + nbytes[e]]
         self._patch_slot_offsets(to_load)
 
-    def stage_slots(self, layer_idx: int, store, to_load: list[tuple[int, int]]) -> list[tuple[int, int, np.ndarray]]:
+    def stage_slots(
+        self,
+        layer_idx: int,
+        store,
+        to_load: list[tuple[int, int]],
+        *,
+        prefetched: dict[int, np.ndarray] | None = None,
+    ) -> list[tuple[int, int, np.ndarray]]:
         """Read missing cold experts into a disjoint CPU scratch buffer without touching the GPU pool."""
         if not to_load:
             return []
@@ -628,17 +667,152 @@ class _DynamicExpertPool:
         for e, s in to_load:
             nb = nbytes[e]
             sl = buf[pos : pos + nb]
-            requests.append((e, sl))
+            if prefetched is not None and e in prefetched:
+                sl[:] = prefetched[e][:nb]
+            else:
+                requests.append((e, sl))
             staged.append((e, s, sl))
             pos += nb
-        if hasattr(store, "read_experts_into"):
-            store.read_experts_into(layer_idx, requests)
-        else:
-            raw, offsets = store.get_experts_packed(layer_idx, [e for e, _ in to_load], update_admission=False)
-            for i, (e, dst) in enumerate(requests):
-                o = int(offsets[i])
-                dst[:] = raw[o : o + nbytes[e]]
+        if requests:
+            if hasattr(store, "read_experts_into"):
+                store.read_experts_into(layer_idx, requests)
+            else:
+                raw, offsets = store.get_experts_packed(layer_idx, [e for e, _ in requests], update_admission=False)
+                for i, (e, dst) in enumerate(requests):
+                    o = int(offsets[i])
+                    dst[:] = raw[o : o + nbytes[e]]
         return staged
+
+    def resize_budget(
+        self,
+        new_budget_bytes: int,
+        layer_idx: int,
+        store,
+        counts: np.ndarray | None = None,
+    ) -> bool:
+        """Rebuild dynamic slots to a new KKT budget, reusing permanent hot and warm resident experts in RAM."""
+        new_buckets = _allocate_dynamic_buckets(self._size_counts, int(new_budget_bytes))
+        if not new_buckets or new_buckets == self._buckets:
+            return False
+        hot_total = self._hot_total_bytes
+        cursor = hot_total
+        bucket_sizes: list[int] = []
+        bucket_starts: list[int] = []
+        free_by_bucket: list[list[int]] = []
+        slot_byte_off: list[int] = []
+        slot_cap: list[int] = []
+        for sz in sorted(new_buckets):
+            bucket_sizes.append(sz)
+            bucket_starts.append(len(slot_byte_off))
+            free_slots: list[int] = []
+            for _ in range(new_buckets[sz]):
+                s = len(slot_byte_off)
+                slot_byte_off.append(cursor)
+                slot_cap.append(sz)
+                free_slots.append(s)
+                cursor += sz
+            free_slots.reverse()
+            free_by_bucket.append(free_slots)
+
+        new_words = mx.zeros(((cursor // 4) + 4,), dtype=mx.uint32)
+        mx.eval(new_words)
+        new_scales = new_words.view(mx.float16)
+        mx.eval(new_scales)
+        new_u8 = np.asarray(new_words).view(np.uint8)
+        old_u8 = self._pool_u8
+        if hot_total > 0:
+            new_u8[:hot_total] = old_u8[:hot_total]
+
+        # Rank cold experts by prefill counts (or current LRU tick order if counts unavailable).
+        if counts is not None and float(counts.max()) > 0.0:
+            ranked = [e for e in self._cold_eids if float(counts[e]) > 0.0]
+            ranked.sort(key=lambda e: (float(counts[e]), self._slot_ticks[self._resident_slot[e]] if self._resident_slot[e] >= 0 else -1, -e), reverse=True)
+        else:
+            ranked = [e for e in self._cold_eids if self._resident_slot[e] >= 0]
+            ranked.sort(key=lambda e: self._slot_ticks[self._resident_slot[e]], reverse=True)
+
+        old_res_slot = self._resident_slot
+        old_slot_off = self._slot_byte_off
+        n_new_slots = len(slot_byte_off)
+        min_bucket = [-1] * self._e_count
+        for e in self._cold_eids:
+            nb = self._expert_nbytes[e]
+            for bi, bsz in enumerate(bucket_sizes):
+                if bsz >= nb:
+                    min_bucket[e] = bi
+                    break
+
+        new_slot_experts = [-1] * n_new_slots
+        new_slot_ticks = [0] * n_new_slots
+        new_res_slot = [-2] * self._e_count
+        for e in self._cold_eids:
+            new_res_slot[e] = -1
+        new_res_mask = np.zeros(self._e_count, dtype=bool)
+        new_res_cnt = 0
+        copied_slots: list[tuple[int, int]] = []
+        to_load: list[tuple[int, int]] = []
+        assigned_order: list[int] = []
+
+        for e in ranked:
+            if new_res_cnt >= n_new_slots:
+                break
+            b0 = min_bucket[e]
+            if b0 < 0:
+                continue
+            slot = -1
+            for bi in range(b0, len(free_by_bucket)):
+                if free_by_bucket[bi]:
+                    slot = free_by_bucket[bi].pop()
+                    break
+            if slot < 0:
+                continue
+            new_slot_experts[slot] = e
+            new_res_slot[e] = slot
+            new_res_mask[e] = True
+            new_res_cnt += 1
+            assigned_order.append(slot)
+            old_s = old_res_slot[e]
+            nb = self._expert_nbytes[e]
+            if old_s >= 0:
+                ob = old_slot_off[old_s]
+                nb_off = slot_byte_off[slot]
+                new_u8[nb_off : nb_off + nb] = old_u8[ob : ob + nb]
+                copied_slots.append((e, slot))
+            else:
+                to_load.append((e, slot))
+
+        tick = 0
+        for s in reversed(assigned_order):
+            tick += 1
+            new_slot_ticks[s] = tick
+
+        # Commit new unified Metal slab and release old buffer immediately.
+        self.words = new_words
+        self.scales = new_scales
+        self._pool_u8 = new_u8
+        self._buckets = dict(new_buckets)
+        self.allocated_bytes = cursor - hot_total
+        self.n_slots = n_new_slots
+        self._bucket_sizes = bucket_sizes
+        self._bucket_starts = bucket_starts
+        self._free_by_bucket = free_by_bucket
+        self._slot_byte_off = slot_byte_off
+        self._slot_cap = slot_cap
+        self._min_bucket = min_bucket
+        self._slot_experts = new_slot_experts
+        self._slot_ticks = new_slot_ticks
+        self._resident_slot = new_res_slot
+        self.resident_mask = new_res_mask
+        self.resident_count = new_res_cnt
+        self._tick = tick
+        self.gu = _Weights(self.words, self.scales, self._gu_fmt, self._gu_coff, self._gu_soff)
+        self.dn = _Weights(self.words, self.scales, self._dn_fmt, self._dn_coff, self._dn_soff)
+        self.signs = (self.words, self._sign_off)
+        if copied_slots:
+            self._patch_slot_offsets(copied_slots)
+        if to_load:
+            self.load_slots(layer_idx, store, to_load, direct_dma=True)
+        return True
 
     def commit_staged_slots(self, staged: list[tuple[int, int, np.ndarray]]) -> None:
         """Copy disjoint staged experts into the GPU pool and patch offsets after GPU hits finish."""
@@ -703,8 +877,113 @@ class _DynamicExpertPool:
             slot_ticks[s] = self._tick
 
         if to_load:
-            self.load_slots(layer_idx, store, to_load)
+            self.load_slots(layer_idx, store, to_load, direct_dma=True)
         return len(to_load)
+
+
+class _LookaheadPrefetchRing:
+    """Disjoint CPU staging ring for P1 C11 `k=+1` speculative cold-expert prefetching."""
+
+    def __init__(self, store, *, n_slots: int = 24, slot_bytes: int = 768 << 10) -> None:
+        self.store = store
+        self.n_slots = int(n_slots)
+        self.slot_bytes = int(slot_bytes)
+        self._buf = np.empty((self.n_slots, self.slot_bytes), dtype=np.uint8)
+        self._free: list[int] = list(range(self.n_slots - 1, -1, -1))
+        # Active slots: (layer_idx, expert_id) -> (slot_idx, job_id, nbytes)
+        self._active: dict[tuple[int, int], tuple[int, int, int]] = {}
+        # Deferred still-running cancelled jobs: list of (slot_idx, job_id)
+        self._deferred: list[tuple[int, int]] = []
+        self.submitted = 0
+        self.hits = 0
+        self.cancelled = 0
+
+    @property
+    def active_count(self) -> int:
+        return len(self._active) + len(self._deferred)
+
+    def _reclaim_deferred(self) -> None:
+        if not self._deferred:
+            return
+        keep: list[tuple[int, int]] = []
+        for s_idx, jid in self._deferred:
+            if self.store.cancel_lookahead_job(jid):
+                self._free.append(s_idx)
+            else:
+                keep.append((s_idx, jid))
+        self._deferred = keep
+
+    def submit(self, layer_idx: int, expert_ids: list[int], nbytes_map: list[int]) -> int:
+        """Enqueue P1 reads for `expert_ids` into disjoint CPU ring slots (never blocks)."""
+        self._reclaim_deferred()
+        submitted_now = 0
+        for e in expert_ids:
+            key = (int(layer_idx), int(e))
+            if key in self._active or not self._free:
+                continue
+            nb = int(nbytes_map[e])
+            if nb <= 0 or nb > self.slot_bytes:
+                continue
+            s_idx = self._free.pop()
+            dst = self._buf[s_idx, :nb]
+            jid = self.store.submit_lookahead_p1(layer_idx, e, dst)
+            if jid < 0:
+                self._free.append(s_idx)
+                break
+            self._active[key] = (s_idx, jid, nb)
+            self.submitted += 1
+            submitted_now += 1
+        return submitted_now
+
+    def consume_and_cancel(
+        self,
+        layer_idx: int,
+        wanted_experts: list[int],
+    ) -> tuple[dict[int, np.ndarray], list[int]]:
+        """Return `(prefetched_map, release_slots)` for `layer_idx` and cancel all stale P1 jobs."""
+        self._reclaim_deferred()
+        wanted_set = set(wanted_experts)
+        prefetched: dict[int, np.ndarray] = {}
+        release_slots: list[int] = []
+
+        # Cancel stale P1 jobs from other layers or unwanted experts FIRST so P0 never contends.
+        stale_keys = [
+            k for k in self._active
+            if k[0] != layer_idx or k[1] not in wanted_set
+        ]
+        for k in stale_keys:
+            s_idx, jid, _ = self._active.pop(k)
+            if self.store.cancel_lookahead_job(jid):
+                self._free.append(s_idx)
+                self.cancelled += 1
+            else:
+                self._deferred.append((s_idx, jid))
+
+        # Harvest matching prefetched hits for `layer_idx` (instant if done, else finish in-flight).
+        for e in wanted_experts:
+            key = (int(layer_idx), int(e))
+            entry = self._active.pop(key, None)
+            if entry is None:
+                continue
+            s_idx, jid, nb = entry
+            self.store.wait_lookahead_job(jid)
+            prefetched[int(e)] = self._buf[s_idx, :nb]
+            release_slots.append(s_idx)
+            self.hits += 1
+        return prefetched, release_slots
+
+    def release(self, slots: list[int]) -> None:
+        if slots:
+            self._free.extend(slots)
+
+    def drain(self) -> None:
+        self.store.drain_lookahead()
+        for _, (s_idx, _, _) in list(self._active.items()):
+            self._free.append(s_idx)
+        self._active.clear()
+        for s_idx, _ in self._deferred:
+            self._free.append(s_idx)
+        self._deferred.clear()
 
 
 class SplitExpertsMLX:
@@ -749,6 +1028,12 @@ class SplitExpertsMLX:
         self._prefill_counts: np.ndarray | None = None
         self._prefill_chunks = 0
         self._prefill_seeded_fresh = False
+        self._last_prefill_counts: np.ndarray | None = None
+        self._last_prefill_miss_bytes: float = 0.0
+        self._la_ring: _LookaheadPrefetchRing | None = None
+        self._la_predictor: Any = None
+        self._next_split: SplitExpertsMLX | None = None
+        self._next_router_w: mx.array | None = None
 
         hot = np.flatnonzero(~self.cold)
         self.hot_ids = np.zeros(layer.E, np.uint32)
@@ -806,10 +1091,19 @@ class SplitExpertsMLX:
         self._prefill_seeded_fresh = False
         if not commit or self._dyn_pool is None or counts is None:
             return
+        self._last_prefill_counts = counts.copy()
+        # Record uncached cold tail byte-access mass for Lagrange KKT per-layer quota solving.
+        pool = self._dyn_pool
+        miss_mask = self.cold & (~pool.resident_mask)
+        if np.any(miss_mask):
+            nbytes_arr = np.asarray(pool._expert_nbytes, dtype=np.float64)
+            self._last_prefill_miss_bytes = float(np.sum(counts[miss_mask].astype(np.float64) * nbytes_arr[miss_mask]))
+        else:
+            self._last_prefill_miss_bytes = 0.0
         if fresh and chunks <= 1:
             return
         self._sync_pool_fences()
-        self._dyn_pool.seed_from_counts(self.index, self.store, counts)
+        pool.seed_from_counts(self.index, self.store, counts)
 
     def _sync_pool_fences(self) -> None:
         if self._pool_fences:
@@ -1040,12 +1334,55 @@ class SplitExpertsMLX:
         inv[pos_all] = np.arange(ids.size, dtype=np.uint32)
         return _moe_gather_reduce_c(out_all, mx.array(inv), top_w, shared, n, k, self.dn.m)
 
-    def _run_decode_cached(self, x, xr, part, ids, top_w, shared, n, k):
+    def _run_decode_cached(self, x, xr, part, ids, top_w, shared, n, k, spec_next_logits: mx.array | None = None):
         """Run decode/verify step using the unified hot + dynamic LRU GPU expert pool."""
         pool = self._dyn_pool
         assert pool is not None
+        la_pred = self._la_predictor
+        la_ring = self._la_ring
+        cold_io_likely = hasattr(self.store, "is_cold_io_likely") and self.store.is_cold_io_likely()
+        la_active = (
+            la_pred is not None
+            and la_ring is not None
+            and (cold_io_likely or os.environ.get("LAMQ_QWEN4_LOOKAHEAD") == "force")
+        )
+        if la_active:
+            assert la_pred is not None
+            la_pred.observe_truth(self.index, ids)
         to_load, overflow = pool.resolve_decode(ids.tolist())
         count = ids.size
+
+        prefetched: dict[int, np.ndarray] | None = None
+        la_release: list[int] = []
+        if la_ring is not None and la_ring.active_count > 0:
+            wanted = [e for e, _ in to_load]
+            prefetched, la_release = la_ring.consume_and_cancel(self.index, wanted)
+
+        def _submit_next_lookahead() -> None:
+            if (
+                not la_active
+                or spec_next_logits is None
+                or la_pred is None
+                or la_ring is None
+                or self._next_split is None
+                or self._next_split._dyn_pool is None
+            ):
+                return
+            nxt = self._next_split
+            nxt_pool = nxt._dyn_pool
+            assert nxt_pool is not None
+            nxt_absent = nxt.cold & (~nxt_pool.resident_mask)
+            if not np.any(nxt_absent):
+                return
+            lg_np = np.asarray(spec_next_logits, dtype=np.float32)
+            cands = la_pred.select_candidates(
+                nxt.index,
+                lg_np,
+                lambda top_i32, m=nxt_absent: m[top_i32],
+                active_la_count=la_ring.active_count,
+            )
+            if cands:
+                la_ring.submit(nxt.index, cands, nxt_pool._expert_nbytes)
 
         def _exec_subset(pos, eids_mx, gu, dn, signs, slot):
             sub_count = len(pos)
@@ -1064,53 +1401,69 @@ class SplitExpertsMLX:
                 self.store.set_stage_fence(slot, out)
             return out
 
-        # When recent cold expert reads hit slow storage (EMA > 0.5 ms):
-        # - On T>=2 verification batches (count > 8) with >=8 hit slots, run shared + xr + hit routed
-        #   slots on Metal concurrently while CPU reads misses into a disjoint host scratch buffer.
-        # - On T=1 decode (count <= 8) or few hits, overlap independent GPU work (xr, shared, top_w)
-        #   behind the storage read while keeping a single unified MoE pass.
-        cold_io = bool(to_load) and hasattr(self.store, "is_cold_io_likely") and self.store.is_cold_io_likely()
-        if cold_io and not overflow:
-            if count > 8:
-                miss_lut = np.zeros(len(self.cold), dtype=bool)
-                miss_lut[[e for e, _ in to_load]] = True
-                miss_mask = miss_lut[ids]
-                hit_pos = np.flatnonzero(~miss_mask)
-                miss_pos = np.flatnonzero(miss_mask)
-            else:
-                hit_pos = np.empty(0, dtype=np.intp)
-                miss_pos = hit_pos
-            if len(hit_pos) >= 8:
-                # 1) Launch Metal asynchronously on shared + xr + top_w + all hit routed slots (pool untouched).
-                hit_out = _exec_subset(hit_pos, mx.array(ids[hit_pos], mx.uint32), pool.gu, pool.dn, pool.signs, None)
-                mx.async_eval(hit_out, shared, top_w, xr)
-                # 2) Read missing experts from storage into disjoint CPU scratch while Metal runs hits.
-                staged = pool.stage_slots(self.index, self.store, to_load)
-                # 3) Wait for Metal hit pass (plus any prior pool fences) before mutating pool in-place.
-                if self._pool_fences:
-                    mx.eval(hit_out, *self._pool_fences)
-                    self._pool_fences.clear()
+        cold_io = bool(to_load) and cold_io_likely
+        try:
+            if cold_io and not overflow:
+                if count > 8:
+                    miss_lut = np.zeros(len(self.cold), dtype=bool)
+                    miss_lut[[e for e, _ in to_load]] = True
+                    miss_mask = miss_lut[ids]
+                    hit_pos = np.flatnonzero(~miss_mask)
+                    miss_pos = np.flatnonzero(miss_mask)
                 else:
-                    mx.eval(hit_out)
-                pool.commit_staged_slots(staged)
-                # 4) Run only the small miss subset and reduce in exact original router slot order.
-                miss_out = _exec_subset(miss_pos, mx.array(ids[miss_pos], mx.uint32), pool.gu, pool.dn, pool.signs, None)
-                pos_all = np.concatenate([hit_pos, miss_pos])
-                out_all = mx.concatenate([hit_out, miss_out])
-                inv = np.empty(count, dtype=np.uint32)
-                inv[pos_all] = np.arange(count, dtype=np.uint32)
-                res = _moe_gather_reduce_c(out_all, mx.array(inv), top_w, shared, n, k, self.dn.m)
-                self._record_pool_fence(res)
-                return res
-            # T=1 or few hits: overlap shared + xr + top_w while loading missing slots directly.
-            self._sync_pool_fences()
-            mx.async_eval(xr, shared, top_w)
-            pool.load_slots(self.index, self.store, to_load)
-        elif to_load:
-            self._sync_pool_fences()
-            if cold_io:
+                    hit_pos = np.empty(0, dtype=np.intp)
+                    miss_pos = hit_pos
+                if len(hit_pos) >= 8:
+                    hit_out = _exec_subset(hit_pos, mx.array(ids[hit_pos], mx.uint32), pool.gu, pool.dn, pool.signs, None)
+                    mx.async_eval(hit_out, shared, top_w, xr)
+                    if prefetched:
+                        staged = pool.stage_slots(self.index, self.store, to_load, prefetched=prefetched)
+                    else:
+                        staged = pool.stage_slots(self.index, self.store, to_load)
+                    if la_ring is not None and la_release:
+                        la_ring.release(la_release)
+                        la_release = []
+                    # Post-Join Barrier: P0 demand reads finished -> submit P1 k=+1 lookahead now!
+                    _submit_next_lookahead()
+                    if self._pool_fences:
+                        mx.eval(hit_out, *self._pool_fences)
+                        self._pool_fences.clear()
+                    else:
+                        mx.eval(hit_out)
+                    pool.commit_staged_slots(staged)
+                    miss_out = _exec_subset(miss_pos, mx.array(ids[miss_pos], mx.uint32), pool.gu, pool.dn, pool.signs, None)
+                    pos_all = np.concatenate([hit_pos, miss_pos])
+                    out_all = mx.concatenate([hit_out, miss_out])
+                    inv = np.empty(count, dtype=np.uint32)
+                    inv[pos_all] = np.arange(count, dtype=np.uint32)
+                    res = _moe_gather_reduce_c(out_all, mx.array(inv), top_w, shared, n, k, self.dn.m)
+                    self._record_pool_fence(res)
+                    return res
+                self._sync_pool_fences()
                 mx.async_eval(xr, shared, top_w)
-            pool.load_slots(self.index, self.store, to_load)
+                if prefetched:
+                    pool.load_slots(self.index, self.store, to_load, prefetched=prefetched)
+                else:
+                    pool.load_slots(self.index, self.store, to_load)
+                if la_ring is not None and la_release:
+                    la_ring.release(la_release)
+                    la_release = []
+                _submit_next_lookahead()
+            elif to_load:
+                self._sync_pool_fences()
+                if prefetched:
+                    pool.load_slots(self.index, self.store, to_load, prefetched=prefetched)
+                else:
+                    pool.load_slots(self.index, self.store, to_load)
+                if la_ring is not None and la_release:
+                    la_ring.release(la_release)
+                    la_release = []
+                _submit_next_lookahead()
+            else:
+                _submit_next_lookahead()
+        finally:
+            if la_ring is not None and la_release:
+                la_ring.release(la_release)
 
         if not overflow:
             # All routed slots (hot + cached + newly promoted misses) live in one unified GPU buffer.
@@ -1158,7 +1511,7 @@ class SplitExpertsMLX:
 
     def __call__(self, x, part, top_w, shared):
         n, k = part.shape
-        ids = np.asarray(part).reshape(-1)
+        n_slots = int(n * k)
         if x.dtype == mx.bfloat16:
             xr = rht2048_kernel(
                 inputs=[x, self.input_signs], grid=(n * 256, 1, 1), threadgroup=(256, 1, 1),
@@ -1167,13 +1520,31 @@ class SplitExpertsMLX:
         else:
             xr = rot_apply_vec(x, self.input_signs).astype(mx.float16)
 
-        if self._dyn_pool is not None and ids.size <= _MAX_SLOTS:
+        spec_next_logits: mx.array | None = None
+        if self._dyn_pool is not None and n_slots <= _MAX_SLOTS:
+            # Overlap shared expert + RHT2048 + optional k=+1 speculative router matmul (only on real cold NVMe I/O).
+            to_async = [part, top_w, shared, xr]
+            if (
+                self._la_predictor is not None
+                and self._next_router_w is not None
+                and n <= 8
+                and (
+                    (hasattr(self.store, "is_cold_io_likely") and self.store.is_cold_io_likely())
+                    or os.environ.get("LAMQ_QWEN4_LOOKAHEAD") == "force"
+                )
+            ):
+                spec_next_logits = (x.astype(self._next_router_w.dtype) @ self._next_router_w.T).astype(mx.float32)
+                to_async.append(spec_next_logits)
+            mx.async_eval(*to_async)
+            ids = np.asarray(part).reshape(-1)
             if getattr(self.store, "_admission", None):
                 cold_mask = self.cold[ids]
                 if cold_mask.any():
                     uniq_cold, counts_cold = np.unique(ids[cold_mask], return_counts=True)
                     self.store.begin_layer(self.index, uniq_cold, counts_cold, is_prefill=(n > 8))
-            return self._run_decode_cached(x, xr, part, ids, top_w, shared, n, k)
+            return self._run_decode_cached(x, xr, part, ids, top_w, shared, n, k, spec_next_logits=spec_next_logits)
+
+        ids = np.asarray(part).reshape(-1)
 
         cold_mask = self.cold[ids]
         if cold_mask.any() and getattr(self.store, "_admission", None):

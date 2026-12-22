@@ -6,6 +6,7 @@ without importing either model package.
 from __future__ import annotations
 
 import math
+import os
 from functools import lru_cache
 from typing import Iterable, Sequence
 
@@ -17,7 +18,9 @@ from .format_metadata import rtr_wpr
 from .dense_stage import (
     FMT_ID,
     _CANONICAL_PERIODIC_FIDS,
+    _FIBER128_HDR,
     _NEW_RTR,
+    _PERIODIC_FAST_SPECS,
     _RTR_ARGS,
     _RTR_FORMAT,
     _can_stage_rtr,
@@ -34,6 +37,82 @@ from .dense_stage import (
     _u32,
 )
 from .trellis_dense import HASH_MULT_HEX, _TrellisWindow
+
+
+def _use_fiber128() -> bool:
+    return os.environ.get("LAMQ_QWEN4_FIBER128", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _moe_periodic_lut_layout(fids: tuple[int, ...]) -> dict[int, tuple[str, int, int]]:
+    """Map periodic scalar `fid -> (kind, offset_halfs, size_halfs)` for multi-weight decode LUTs."""
+    scalar = _moe_scalar_fids(fids)
+    layout: dict[int, tuple[str, int, int]] = {}
+    off = 0
+    for fid in scalar:
+        if fid in (4, 5):
+            # rtr2 and rtr3 use dedicated lut_rtr2 (Fiber128) and lut_rtr3 (rtr3_g2) bindings.
+            continue
+        fmt = _RTR_FORMAT[fid]
+        spec = _PERIODIC_FAST_SPECS.get(fmt)
+        if spec is not None:
+            _, kind, _ = spec
+            sz = 32768 if kind == "g2" else 65536
+            layout[fid] = (kind, off, sz)
+            off += sz
+        else:
+            layout[fid] = ("scalar", off, 4096)
+            off += 4096
+    return layout
+
+
+def build_moe_decode_luts(
+    fast_luts: dict[str, mx.array],
+    fids: tuple[int, ...],
+    *,
+    staged: bool = False,
+    fiber128: bool = True,
+) -> list[mx.array]:
+    """Build decode LUT argument list for `_make_unified_moe_kernel` (cached per `fast_luts`)."""
+    tables = _lut_inputs(fast_luts, staged=staged)
+    use_f128 = bool(fiber128) and not staged
+    scalar_fids = _moe_scalar_fids(fids)
+    if use_f128:
+        if "rtr2_f128" in fast_luts:
+            tables[4] = fast_luts["rtr2_f128"]
+        if scalar_fids:
+            cache = fast_luts.setdefault("_moe_f128_cache", {})
+            packed = cache.get(fids)
+            if packed is None:
+                layout = _moe_periodic_lut_layout(fids)
+                parts: list[mx.array] = []
+                for fid, (kind, _, sz) in layout.items():
+                    fmt = _RTR_FORMAT[fid]
+                    key = _PERIODIC_FAST_SPECS[fmt][0] if kind != "scalar" else fmt
+                    arr = fast_luts.get(key)
+                    if arr is not None and int(arr.size) == sz:
+                        parts.append(arr.reshape(sz))
+                    else:
+                        parts.append(mx.zeros((sz,), dtype=mx.float16))
+                if parts:
+                    packed = mx.concatenate(parts) if len(parts) > 1 else parts[0]
+                    mx.eval(packed)
+                else:
+                    packed = mx.zeros((512,), dtype=mx.float16)
+                    mx.eval(packed)
+                cache[fids] = packed
+            tables[-1] = packed
+    elif scalar_fids:
+        empty = mx.zeros((4096,), dtype=mx.float16)
+        parts = [
+            fast_luts[_RTR_FORMAT[f]].reshape(4096)
+            if (_RTR_FORMAT[f] in fast_luts and int(fast_luts[_RTR_FORMAT[f]].size) == 4096)
+            else empty
+            for f in scalar_fids
+        ]
+        packed = mx.concatenate(parts) if len(parts) > 1 else parts[0]
+        mx.eval(packed)
+        tables[-1] = packed
+    return tables
 
 
 def _moe_kernel_fids(present: Iterable[int], n_cols: int) -> tuple[int, ...]:
@@ -77,6 +156,7 @@ def _make_unified_moe_kernel(
     lpr: int | None = None,
     stage_rtr: bool = False,
     sentinel_safe: bool = True,
+    fiber128: bool = True,
 ):
     """Single-launch MoE kernel for hashed, scalar (including periodic), and NVFP4 slabs.
 
@@ -96,12 +176,35 @@ def _make_unified_moe_kernel(
     has_ht2 = 1 in fids
     has_ht3 = 2 in fids
     has_nv = 7 in fids
+    use_f128 = bool(fiber128) and not stage_rtr
+    f128_layout = _moe_periodic_lut_layout(fids) if use_f128 else {}
+    need_f128_hdr = use_f128 and (4 in fids or any(k == "f128" for k, _, _ in f128_layout.values()))
+
+    def _decode_kwargs(fid: int) -> dict:
+        if use_f128:
+            if fid == 4:
+                return {"item_lut": None, "acc_f32": bool(_moe_scalar_fids(fids)), "fiber128_rtr2": True}
+            if fid == 5:
+                return {"item_lut": None, "acc_f32": bool(_moe_scalar_fids(fids))}
+            if fid in f128_layout:
+                kind, off, _ = f128_layout[fid]
+                ptr = f"(scalar_luts + {off}u)"
+                if kind == "scalar":
+                    return {"item_lut": ptr, "acc_f32": False}
+                return {"item_lut": None, "periodic_fast_lut": (kind, ptr)}
+            return {"item_lut": None, "acc_f32": False}
+        return {
+            "item_lut": None if (n >= 1024 and fid in (4, 5)) else _moe_scalar_lut(fids, fid),
+            "acc_f32": bool(_moe_scalar_fids(fids)) and n >= 1024 and fid in (4, 5),
+        }
 
     if t_mode in ("grouped", "grouped_sorted", "grouped_sorted_tok"):
         # Pre-planned lean half-warp mc=4 with low-register 2-pass c3/c4 and zero compaction inside MoE!
         is_sorted = t_mode != "grouped"
         has_tok_map = t_mode == "grouped_sorted_tok"
         H = [f"#define SG {sg}u\n#define RPS {rps}u\n"]
+        if need_f128_hdr:
+            H.append(_FIBER128_HDR)
         ha = H.append
         slot_param = "uint base" if is_sorted else "uint x_div, uint packed"
         for fid in fids:
@@ -202,12 +305,11 @@ def _make_unified_moe_kernel(
                     ptr_expr=f"ecodes + (ulong)row * {wpr_c}u",
                     wpr_expr=f"{wpr_c}u",
                     stage_rtr=stage_rtr,
-                    item_lut=None if (n >= 1024 and fid in (4, 5)) else _moe_scalar_lut(fids, fid),
-                    acc_f32=bool(_moe_scalar_fids(fids)) and n >= 1024 and fid in (4, 5),
                     mode="dot",
                     t_or_c=c_val,
                     x_expr_fn=lambda b, q: f"x{b}[{q}]",
                     acc_expr_fn=lambda b: f"acc{b}[r]",
+                    **_decode_kwargs(fid),
                 )
                 ha("            }")
                 ha("        }")
@@ -306,8 +408,9 @@ def _make_unified_moe_kernel(
         tag = "_".join(str(f) for f in fids)
         nv_sfx = "_nvp2" if has_nv else ""
         mode_sfx = {"grouped": "", "grouped_sorted": "_gs", "grouped_sorted_tok": "_gst"}[t_mode]
+        f128_sfx = "_f128" if use_f128 else ""
         return mx.fast.metal_kernel(
-            name=f"ink_umoe_pp{mode_sfx}_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{nv_sfx}",
+            name=f"ink_umoe_pp{mode_sfx}_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{nv_sfx}{f128_sfx}",
             input_names=in_names,
             output_names=["y"],
             header="\n".join(H),
@@ -316,6 +419,8 @@ def _make_unified_moe_kernel(
 
     # t1: ultra-fast half-warp c1 kernel (up to 8 active experts, sentinel-safe compaction)
     H = [f"#define SG {sg}u\n#define RPS {rps}u\n"]
+    if need_f128_hdr:
+        H.append(_FIBER128_HDR)
     ha = H.append
     for fid in fids:
         if fid == 7:
@@ -384,12 +489,11 @@ def _make_unified_moe_kernel(
             ptr_expr=f"ecodes + (ulong)row * {wpr_c}u",
             wpr_expr=f"{wpr_c}u",
             stage_rtr=stage_rtr,
-            item_lut=None if (n >= 1024 and fid in (4, 5)) else _moe_scalar_lut(fids, fid),
-            acc_f32=bool(_moe_scalar_fids(fids)) and n >= 1024 and fid in (4, 5),
             mode="dot",
             t_or_c=1,
             x_expr_fn=lambda b, q: f"x0[{q}]",
             acc_expr_fn=lambda b: "acc0[r]",
+            **_decode_kwargs(fid),
         )
         ha("        }")
         ha("    }")
@@ -474,8 +578,9 @@ def _make_unified_moe_kernel(
         in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
     tag = "_".join(str(f) for f in fids)
     ns_sfx = "" if sentinel_safe else "_ns"
+    f128_sfx = "_f128" if use_f128 else ""
     return mx.fast.metal_kernel(
-        name=f"ink_umoe_t1_n{n}_f{tag}_r{rps}_s{sg}_rg{n_rg}_rtr{int(stage_rtr)}{ns_sfx}",
+        name=f"ink_umoe_t1_n{n}_f{tag}_r{rps}_s{sg}_rg{n_rg}_rtr{int(stage_rtr)}{ns_sfx}{f128_sfx}",
         input_names=in_names,
         output_names=["y"],
         header="\n".join(H),
@@ -1353,6 +1458,7 @@ class UnifiedMoESide:
         scalar_fids = _moe_scalar_fids(self.fids)
         self._periodic = bool(scalar_fids)
         self._stage_rtr = not self._periodic and _can_stage_rtr(self.fids, ht_bytes + 1024)
+        self._fiber128 = (not self._stage_rtr) and _use_fiber128()
         self._lut_args_mpp = _lut_inputs(fast_luts)
         self._lut_args_prefill_v2 = _lut_inputs(fast_luts, staged=True)
         if scalar_fids:
@@ -1363,7 +1469,10 @@ class UnifiedMoESide:
             scalar_luts = mx.concatenate(tables) if len(tables) > 1 else tables[0]
             mx.eval(scalar_luts)
             self._lut_args_mpp[-1] = self._lut_args_prefill_v2[-1] = scalar_luts
-        self._lut_args = self._lut_args_prefill_v2 if self._stage_rtr else self._lut_args_mpp
+        if self._fiber128:
+            self._lut_args = build_moe_decode_luts(fast_luts, self.fids, staged=False, fiber128=True)
+        else:
+            self._lut_args = self._lut_args_prefill_v2 if self._stage_rtr else self._lut_args_mpp
         if self.has_nvfp4:
             s_nv_mx = nvfp4_slab[1] if isinstance(nvfp4_slab[1], mx.array) else mx.array(nvfp4_slab[1])
             self.nv_scales = mx.concatenate([s_nv_mx.astype(mx.uint8).reshape(-1), mx.zeros((64,), dtype=mx.uint8)])
@@ -1416,7 +1525,7 @@ class UnifiedMoESide:
             sg, ntg = (4, 60) if _is_m4() else (8, 160)
             if small_mpp:
                 if self._periodic:
-                    rps_t1 = 2 if self.n_cols >= 1024 else 4
+                    rps_t1 = 2 if (self._fiber128 or self.n_cols >= 1024) else 4
                     sg = 8
                 else:
                     # 32 simdgroups/TG saturates M5/M6 execution on integer trellis packs (rtr2/3/4).
@@ -1424,6 +1533,7 @@ class UnifiedMoESide:
                     sg = 32
                 rows_per_tg = sg * rps_t1 * 2
                 ntg = max(1, min(1024, (n_slots * self.m_rows + rows_per_tg - 1) // rows_per_tg))
+            f128_kw = {} if self._fiber128 or self._stage_rtr else {"fiber128": False}
             kern = _make_unified_moe_kernel(
                 self.n_cols,
                 self.fids,
@@ -1433,6 +1543,7 @@ class UnifiedMoESide:
                 n_rg=self.n_rg,
                 stage_rtr=self._stage_rtr,
                 sentinel_safe=not all_valid,
+                **f128_kw,
             )
             mt = _u32(self.m_rows, n_slots, x_div, ntg)
             return kern(
@@ -1451,15 +1562,25 @@ class UnifiedMoESide:
                 lpr_g = 16 if (self.n_cols == 2304 and n_slots > 32) else 8
                 ntg_g = 120 if (self.n_cols == 2304 and 40 < n_slots <= 56) else 160
             elif small_mpp:
-                # 16 simdgroups/TG balances GU (n_cols>=2048) wave tails across M5/M6 cores; DN stays at 32.
-                sg_g = 16 if (self.n_cols >= 2048 or n_slots < 16) else 32
-                rps_g = 2 if n_slots <= 24 else 4
-                lpr_g = 8
-                rows_per_tg = sg_g * rps_g * 4
+                if self._fiber128 and self._periodic:
+                    # rps=2 eliminates c3/c4 register spilling with multi-weight periodic LUTs on M5/M6.
+                    sg_g = 16 if (self.n_cols >= 2048 or n_slots < 16) else 32
+                    rps_g = 2
+                    lpr_g = 16 if (self.n_cols >= 2048 and n_slots > 32) else 8
+                else:
+                    # 16 simdgroups/TG balances GU (n_cols>=2048) wave tails across M5/M6 cores; DN stays at 32.
+                    sg_g = 16 if (self.n_cols >= 2048 or n_slots < 16) else 32
+                    rps_g = 2 if n_slots <= 24 else 4
+                    lpr_g = 8
+                rows_per_tg = sg_g * rps_g * (32 // lpr_g)
                 ntg_g = max(1, min(1024, (n_slots * self.m_rows + rows_per_tg - 1) // rows_per_tg))
             else:
                 sg_g, rps_g, ntg_g, lpr_g = 8, 4, 160, 8
-            kern = _make_unified_moe_kernel(self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g, n_rg=self.n_rg, stage_rtr=self._stage_rtr)
+            f128_kw = {} if self._fiber128 or self._stage_rtr else {"fiber128": False}
+            kern = _make_unified_moe_kernel(
+                self.n_cols, self.fids, "grouped", rps=rps_g, sg=sg_g, lpr=lpr_g,
+                n_rg=self.n_rg, stage_rtr=self._stage_rtr, **f128_kw,
+            )
             # External routers can supply a compact plan. Its second array starts
             # after the count and the first equally sized array.
             mt = _u32(self.m_rows, x_div, ntg_g, 1 + plan.size // 2)
@@ -1514,8 +1635,11 @@ __all__ = [
     "_make_unified_moe_prefill_mpp_kernel",
     "_make_unified_moe_prefill_v2_kernel",
     "_moe_kernel_fids",
+    "_moe_periodic_lut_layout",
     "_moe_scalar_fids",
     "_moe_scalar_lut",
+    "_use_fiber128",
+    "build_moe_decode_luts",
     "compute_moe_sorted_offsets",
     "plan_moe_prefill_units",
 ]

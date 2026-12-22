@@ -123,6 +123,9 @@ class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
                 ring = _write_ring(ring, self.raw_history[:, first:pos], first)
         self.qsa_k_raw[0] = ring
         self.seen_tokens = pos
+        if self.live_kv_mode == "e8":
+            for lv in self.live_kv.values():
+                lv.truncate(pos)
         self.last_hidden = None
 
     def pending_arrays(self):
@@ -136,6 +139,7 @@ class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
             self.qsa_k_cmp,
             self.qsa_k_raw,
             self.raw_history,
+            *(a for lv in self.live_kv.values() for a in lv.pending_arrays()),
         )
 
     def snapshot_cpu(self, n_tokens=None):

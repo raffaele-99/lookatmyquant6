@@ -33,6 +33,8 @@ from ..common.moe_stage import (
     _make_unified_moe_kernel,
     _moe_kernel_fids,
     _moe_scalar_fids,
+    _use_fiber128,
+    build_moe_decode_luts,
     compute_moe_sorted_offsets,
 )
 from ..common.repack import (
@@ -99,6 +101,12 @@ class _StreamedMoESide:
             ])
             mx.eval(self.tables[-1])
             self.scalar_luts = self.tables[-1]
+        self.fiber128 = _use_fiber128()
+        self.decode_tables = (
+            build_moe_decode_luts(fast_luts, self.fids, staged=False, fiber128=True)
+            if self.fiber128
+            else self.tables
+        )
 
     def __call__(self, xr: mx.array, fmt: str, weights: dict[str, mx.array], routed_slots: int) -> mx.array:
         # Select the same accumulation order as the whole pack for the original token batch.
@@ -111,19 +119,20 @@ class _StreamedMoESide:
         else:
             fid = FK_FMT_ID[fmt]
             fids, scales, extra = self.fids, weights["scales"].astype(mx.float16), []
+        f128_kw = {} if self.fiber128 else {"fiber128": False}
         if routed_slots <= 8:
             sg, ntg = (4, 60) if _is_m4() else (8, 160)
-            kernel = _make_unified_moe_kernel(self.n, fids, "t1", rps=4, sg=sg, sentinel_safe=False)
+            kernel = _make_unified_moe_kernel(self.n, fids, "t1", rps=4, sg=sg, sentinel_safe=False, **f128_kw)
             route = [mx.zeros(count, mx.uint32), _u32(self.m, count, 1, ntg)]
         else:
             sg, ntg = 8, 160
             lpr = 16 if _is_m4() and self.n == 2304 and routed_slots > 32 else 8
-            kernel = _make_unified_moe_kernel(self.n, fids, "grouped", rps=2 if _is_m4() else 4, sg=sg, lpr=lpr)
+            kernel = _make_unified_moe_kernel(self.n, fids, "grouped", rps=2 if _is_m4() else 4, sg=sg, lpr=lpr, **f128_kw)
             plan = _single_expert_plan(count)
             route = [plan, _u32(self.m, 1, ntg, 1 + plan.size // 2)]
         return kernel(
             inputs=[x, weights["codes"].view(mx.uint32), scales, _u32(fid), _u32(0), _u32(0),
-                    *self.tables, *route, *extra],
+                    *self.decode_tables, *route, *extra],
             grid=(ntg * sg * 32, 1, 1), threadgroup=(sg * 32, 1, 1),
             output_shapes=[(count, self.m)], output_dtypes=[mx.float32],
         )[0]
@@ -153,7 +162,8 @@ class PackedQwen4MoEMLX:
         self.is_split = bool(layer_meta.get("is_split", False))
         pref = prefix or f"model.language_model.layers.{layer_idx}"
 
-        self.router_w = steering[f"{pref}.mlp.gate.weight"].astype(mx.float32)
+        raw_router = steering[f"{pref}.mlp.gate.weight"]
+        self.router_w = raw_router if raw_router.dtype in (mx.bfloat16, mx.float32) else raw_router.astype(mx.float32)
         shared_gate_w = steering[f"{pref}.mlp.shared_expert_gate.weight"]
         self.shared_gate_w = shared_gate_w if pref.startswith("mtp.") else shared_gate_w.astype(mx.bfloat16)
 

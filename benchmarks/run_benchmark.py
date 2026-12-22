@@ -67,6 +67,35 @@ def _rss_gb() -> float:
     return (raw / 1e9) if sys.platform == "darwin" else (raw * 1024 / 1e9)
 
 
+def _read_vm_stat() -> dict[str, float]:
+    """Read macOS `vm_stat` counters to guard every benchmark depth against swap taint."""
+    if sys.platform != "darwin":
+        return {"swapins": 0.0, "swapouts": 0.0, "free_mb": 0.0, "compressor_mb": 0.0}
+    try:
+        out = subprocess.check_output(["vm_stat"], text=True)
+    except Exception:
+        return {"swapins": 0.0, "swapouts": 0.0, "free_mb": 0.0, "compressor_mb": 0.0}
+    page_size = 16384
+    vals: dict[str, int] = {}
+    for line in out.splitlines():
+        if "page size of" in line:
+            parts = line.split("page size of")[-1].strip().split()
+            if parts and parts[0].isdigit():
+                page_size = int(parts[0])
+        elif ":" in line:
+            k, v = line.split(":", 1)
+            v = v.strip().rstrip(".")
+            if v.isdigit():
+                vals[k.strip()] = int(v)
+    mb = page_size / (1024.0 * 1024.0)
+    return {
+        "swapins": float(vals.get("Swapins", 0)),
+        "swapouts": float(vals.get("Swapouts", 0)),
+        "free_mb": round(vals.get("Pages free", 0) * mb, 1),
+        "compressor_mb": round(vals.get("Pages occupied by compressor", 0) * mb, 1),
+    }
+
+
 def _configure_metal_limits() -> None:
     try:
         mx.set_cache_limit(512 << 20)
@@ -305,6 +334,7 @@ def _run_prefill_and_decode_pass(
         plen = entry["prefix_len"]
         prompt_at_depth = entry["prompt_ids"]
         new_toks = shared_prefix[cur_pos:plen]
+        vm_start = _read_vm_stat()
         mx.reset_peak_memory()
         t_pre0 = time.perf_counter()
         try:
@@ -458,6 +488,14 @@ def _run_prefill_and_decode_pass(
 
         _reset_to_prefix()
         del snap_target, snap_d
+        vm_end = _read_vm_stat()
+        sw_out = int(vm_end["swapouts"] - vm_start["swapouts"])
+        sw_in = int(vm_end["swapins"] - vm_start["swapins"])
+        row[f"{drafter_name}_swap_out"] = sw_out
+        row[f"{drafter_name}_swap_in"] = sw_in
+        row[f"{drafter_name}_vm_free_mb"] = vm_end["free_mb"]
+        row[f"{drafter_name}_vm_compressor_mb"] = vm_end["compressor_mb"]
+        vm_tag = f"CLEAN(sw_out=+0,free={vm_end['free_mb']:.0f}MB)" if sw_out == 0 else f"SWAP_TAINTED(sw_out=+{sw_out},sw_in=+{sw_in})"
         results[label] = row
         print(
             f"  [bench:{drafter_name:7s}] {label:4s} ({len(prompt_at_depth):6d} tok) | "
@@ -469,7 +507,8 @@ def _run_prefill_and_decode_pass(
                 if (drafter is not None and f"{drafter_name}_decode_tps" in row)
                 else f"peak={row.get('plain_peak_metal_gb', 0.0):.2f}GB"
             )
-            + acc_str,
+            + acc_str
+            + f" | {vm_tag}",
             flush=True,
         )
 

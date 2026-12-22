@@ -211,6 +211,8 @@ class DinkelbachStoppingPolicy:
         tau_floor: float = 0.34,
         tau_ceil: float = 0.62,
         gamma_sib: float = 0.72,
+        prior_tau: float | None = None,
+        early_exit_scale: float = 1.0,
     ) -> None:
         self.base_steps = max(1, int(base_steps))
         self.max_steps = max(self.base_steps, int(max_steps))
@@ -218,9 +220,14 @@ class DinkelbachStoppingPolicy:
         self.tau_floor = float(tau_floor)
         self.tau_ceil = float(tau_ceil)
         self.gamma_sib = float(gamma_sib)
+        self.early_exit_scale = float(early_exit_scale)
 
         # Physics-anchored prior before online EMAs warm up (Track 4 Section 2.1)
-        self._prior_tau = 0.48 if ctx_len > 8192 else 0.42
+        self._prior_tau = (
+            float(prior_tau)
+            if prior_tau is not None
+            else (0.48 if ctx_len > 8192 else 0.42)
+        )
         self._ema_emit: float = 0.0
         self._ema_cycle_ms: float = 0.0
         self._ema_draft_ms: float = 4.0
@@ -290,7 +297,10 @@ class DinkelbachStoppingPolicy:
         rho_next = self._OOD_RHO[min(max(0, step_done), len(self._OOD_RHO) - 1)]
         exp_next_p = min(0.95, (0.50 + 0.45 * q_cur) * rho_next)
         expected_marginal_acc = float(cum_conf) * exp_next_p
-        return expected_marginal_acc >= self.tau_chain(step_done)
+        tau = self.tau_chain(step_done)
+        if step_done < self.base_steps and self.early_exit_scale != 1.0:
+            tau *= self.early_exit_scale
+        return expected_marginal_acc >= tau
 
     def extra_steps_for_chained(self, cum_conf: float, base_done: int, remaining: int) -> int:
         """Compatibility helper for Stage-2 chained extension."""

@@ -610,6 +610,177 @@ gdn_rollback_ab_kernel = mx.fast.metal_kernel(
     source=_build_gdn_step_src(mode="dyn", fused_ab=True, state_only=True),
 )
 
+_GDN_PRE_TREE_SRC = """
+    // Tree-structured causal conv1d(k=4) + SiLU + Q/K L2-norm for DFS-preorder SpecTree (T <= 16).
+    // Grid: (CD, 1, 1), Threadgroup: (DK, 1, 1).
+    const uint c = thread_position_in_grid.x;
+    const uint head = c / DK;
+    const bool norm_qk = head < 2u * HK;
+    const uint T_steps = t_meta[0];
+    const float w0 = w[c], w1 = w[CD + c], w2 = w[2 * CD + c], w3 = w[3 * CD + c];
+    threadgroup float red[DK / 32];
+    for (uint t = 0; t < T_steps; ++t) {
+        const int a0 = anc_idx[t * 3u + 0u];
+        const int a1 = anc_idx[t * 3u + 1u];
+        const int a2 = anc_idx[t * 3u + 2u];
+        const float s0 = (a0 < 0) ? (float)cs[(ulong)(a0 + 3) * CD + c] : (float)qkv[(ulong)a0 * CD + c];
+        const float s1 = (a1 < 0) ? (float)cs[(ulong)(a1 + 3) * CD + c] : (float)qkv[(ulong)a1 * CD + c];
+        const float s2 = (a2 < 0) ? (float)cs[(ulong)(a2 + 3) * CD + c] : (float)qkv[(ulong)a2 * CD + c];
+        const float s3 = (float)qkv[(ulong)t * CD + c];
+        float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+        v = float(ACT(v / (1.0f + metal::precise::exp(-v))));
+        if (norm_qk) {
+            float ss = simd_sum(v * v);
+            if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ss = 0.0f;
+            for (uint i = 0; i < DK / 32; i++) ss += red[i];
+            v *= metal::precise::rsqrt(ss + 1e-6f) * (head < HK ? metal::precise::rsqrt((float)DK) : 1.0f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        out[(ulong)t * CD + c] = v;
+    }
+"""
+
+_GDN_STEP_TREE_AB_SRC = """
+    // DFS-preorder tree GDN recurrence in registers (0 B extra DRAM, bit-exact per branch).
+    // Grid: (32, DV, HV), Threadgroup: (32, 8, 1).
+    const uint hv = thread_position_in_grid.z;
+    const uint hk = hv / (HV / HK);
+    constexpr int n_per_t = DK / 32;
+    const uint dk_idx = thread_position_in_threadgroup.x;
+    const uint dv_idx = thread_position_in_grid.y;
+    const uint T_steps = t_meta[0];
+    const device float* i_state = state_in + ((ulong)hv * DV + dv_idx) * DK;
+    const float a_en = A_exp_neg[hv];
+    const float dtb = dt_bias[hv];
+    const ulong x_stride = 2u * HK * DK + HV * DV;
+    const ulong y_stride = (ulong)HV * DV;
+    float st[n_per_t];
+    float st_stk[MAX_STACK][n_per_t];
+    #pragma unroll
+    for (int i = 0; i < n_per_t; ++i) {
+        st[i] = i_state[n_per_t * dk_idx + i];
+    }
+    uint rem[16];
+    for (uint u = 0; u < T_steps; ++u) rem[u] = child_counts[u];
+    uint sp = 0u;
+    int prev = -1;
+    for (uint t = 0; t < T_steps; ++t) {
+        if (t > 0u) {
+            const int par = parents[t];
+            if (par != prev) {
+                const uint top = sp - 1u;
+                #pragma unroll
+                for (int i = 0; i < n_per_t; ++i) st[i] = st_stk[top][i];
+                rem[par] -= 1u;
+                if (rem[par] == 0u) sp -= 1u;
+            } else {
+                rem[par] -= 1u;
+                if (rem[par] > 0u) {
+                    #pragma unroll
+                    for (int i = 0; i < n_per_t; ++i) st_stk[sp][i] = st[i];
+                    sp += 1u;
+                }
+            }
+        }
+        const float sp_val = (float)ab_p[(ulong)t * (2u * HV) + hv] + dtb;
+        const float softp = sp_val > 20.0f ? sp_val : metal::precise::log(1.0f + metal::precise::exp(sp_val));
+        const float g = metal::precise::exp(a_en * softp);
+        const float beta = 1.0f / (1.0f + metal::precise::exp(-(float)ab_p[(ulong)t * (2u * HV) + HV + hv]));
+        const device float* xt = x + (ulong)t * x_stride;
+        const device float* q_ = xt + hk * DK;
+        const device float* k_ = xt + HK * DK + hk * DK;
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {
+            const uint s_idx = n_per_t * dk_idx + i;
+            st[i] *= g;
+            kv_mem += st[i] * k_[s_idx];
+        }
+        kv_mem = simd_sum(kv_mem);
+        const float delta = (xt[2u * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
+        float o = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {
+            const uint s_idx = n_per_t * dk_idx + i;
+            st[i] += k_[s_idx] * delta;
+            o += st[i] * q_[s_idx];
+        }
+        o = simd_sum(o);
+        if (dk_idx == 0u) y[(ulong)t * y_stride + hv * DV + dv_idx] = o;
+        prev = (int)t;
+    }
+"""
+
+_GDN_ROLLBACK_PATH_AB_SRC = """
+    // Bit-exact GDN state commit replaying only accepted `path_nodes[0..P-1]`.
+    // Grid: (32, DV, HV), Threadgroup: (32, 8, 1).
+    const uint hv = thread_position_in_grid.z;
+    const uint hk = hv / (HV / HK);
+    constexpr int n_per_t = DK / 32;
+    const uint dk_idx = thread_position_in_threadgroup.x;
+    const uint dv_idx = thread_position_in_grid.y;
+    const uint path_len = t_meta[0];
+    const device float* i_state = state_in + ((ulong)hv * DV + dv_idx) * DK;
+    device float* o_state = state_out + ((ulong)hv * DV + dv_idx) * DK;
+    const float a_en = A_exp_neg[hv];
+    const float dtb = dt_bias[hv];
+    const ulong x_stride = 2u * HK * DK + HV * DV;
+    float st[n_per_t];
+    #pragma unroll
+    for (int i = 0; i < n_per_t; ++i) {
+        st[i] = i_state[n_per_t * dk_idx + i];
+    }
+    for (uint step = 0; step < path_len; ++step) {
+        const uint t = path_nodes[step];
+        const float sp_val = (float)ab_p[(ulong)t * (2u * HV) + hv] + dtb;
+        const float softp = sp_val > 20.0f ? sp_val : metal::precise::log(1.0f + metal::precise::exp(sp_val));
+        const float g = metal::precise::exp(a_en * softp);
+        const float beta = 1.0f / (1.0f + metal::precise::exp(-(float)ab_p[(ulong)t * (2u * HV) + HV + hv]));
+        const device float* xt = x + (ulong)t * x_stride;
+        const device float* k_ = xt + HK * DK + hk * DK;
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {
+            const uint s_idx = n_per_t * dk_idx + i;
+            st[i] *= g;
+            kv_mem += st[i] * k_[s_idx];
+        }
+        kv_mem = simd_sum(kv_mem);
+        const float delta = (xt[2u * HK * DK + hv * DV + dv_idx] - kv_mem) * beta;
+        #pragma unroll
+        for (int i = 0; i < n_per_t; ++i) {
+            const uint s_idx = n_per_t * dk_idx + i;
+            st[i] += k_[s_idx] * delta;
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < n_per_t; ++i) {
+        o_state[n_per_t * dk_idx + i] = st[i];
+    }
+"""
+
+gdn_pre_tree_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_pre_tree",
+    input_names=["qkv", "cs", "w", "anc_idx", "t_meta"],
+    output_names=["out"],
+    header=_LAMQ_STORE_HEADER,
+    source=_GDN_PRE_TREE_SRC,
+)
+gdn_step_tree_ab_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_step_tree_ab",
+    input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in", "parents", "child_counts", "t_meta"],
+    output_names=["y"],
+    source=_GDN_STEP_TREE_AB_SRC,
+)
+gdn_rollback_path_ab_kernel = mx.fast.metal_kernel(
+    name="lamq_gdn_rollback_path_ab",
+    input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "state_in", "path_nodes", "t_meta"],
+    output_names=["state_out"],
+    source=_GDN_ROLLBACK_PATH_AB_SRC,
+)
+
 _gdn_post_ks: dict[tuple[float, bool], Any] = {}
 
 
@@ -1072,25 +1243,33 @@ def split_k_sdpa_merge(o_part: mx.array, lse_part: mx.array) -> mx.array:
 # Fused FP32 256-expert MoE router (zero-SRAM multi-token GEMV + top-8 softmax)
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=16)
-def make_router_fp32_256_kernel(t_static: int, sg: int):
-    """Build exact-FP32 256x2048 router GEMV reading `w` once across `t_static` BF16 tokens."""
+@lru_cache(maxsize=32)
+def make_router_fp32_256_kernel(t_static: int, sg: int, w_bf16: bool = False):
+    """Build exact-FP32 256x2048 router GEMV reading `w` (FP32 or BF16) once across `t_static` BF16 tokens."""
     if not (1 <= t_static <= 8) or sg not in (4, 8, 16):
         raise ValueError(f"Unsupported router kernel params: t_static={t_static}, sg={sg}")
+    if w_bf16:
+        w_decl = "const device bfloat16_t* wp = w + (ulong)e * 2048u;"
+        w_load = "const device bfloat16_t* wr = wp + col;\n        const float4 wv = float4((float)wr[0], (float)wr[1], (float)wr[2], (float)wr[3]);"
+        sfx = "_bf16"
+    else:
+        w_decl = "const device float4* wp = (const device float4*)(w + (ulong)e * 2048u);"
+        w_load = "const float4 wv = wp[c4];"
+        sfx = ""
     src = f"""
     constexpr uint SG = {sg}u;
     constexpr uint TT = {t_static}u;
     const uint e = threadgroup_position_in_grid.x * SG + simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const device float4* wp = (const device float4*)(w + (ulong)e * 2048u);
+    {w_decl}
     float acc[TT];
     #pragma unroll
     for (uint t = 0u; t < TT; ++t) acc[t] = 0.0f;
     #pragma unroll 4
     for (uint it = 0u; it < 16u; ++it) {{
         const uint c4 = it * 32u + lane;
-        const float4 wv = wp[c4];
         const uint col = c4 * 4u;
+        {w_load}
         #pragma unroll
         for (uint t = 0u; t < TT; ++t) {{
             const device bfloat16_t* xp = x + (ulong)t * 2048u + col;
@@ -1105,7 +1284,7 @@ def make_router_fp32_256_kernel(t_static: int, sg: int):
     }}
 """
     return mx.fast.metal_kernel(
-        name=f"lamq_router_fp32_256_sg{sg}_t{t_static}",
+        name=f"lamq_router_fp32_256_sg{sg}_t{t_static}{sfx}",
         input_names=["x", "w"],
         output_names=["logits"],
         source=src,

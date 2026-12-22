@@ -33,8 +33,32 @@ from ..common.repack import (
     u32_view as _u32_view,
 )
 from ..common.trellis_dense import trellis_dense_matmul
+from ..common.weight_codecs import BF12Matrix, bf12_exact_matmul, encode_bf12_exact
 from .kernels import _q4_rht2048_multi_k
 from .ops import _block16_rht_in_mx, _dense_linear, _projection_rows
+
+
+def _qwen4_bf12_swift_enabled() -> bool:
+    """Resolve whether large BF16 overlay projections pack into bit-exact `BF12-Exact` (-24.9% RAM)."""
+    raw = os.environ.get("LAMQ_QWEN4_BF12", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return mx.default_device() == mx.gpu
+    return mx.default_device() == mx.gpu and 0 < apple_silicon_memory_bytes() < _QWEN4_HIGH_RAM_BYTES
+
+
+def _maybe_encode_bf12_dense(w: mx.array) -> BF12Matrix | None:
+    """Pack a large BF16 dense weight matrix into `0.00e+00` bit-exact `BF12Matrix`."""
+    if (
+        not _qwen4_bf12_swift_enabled()
+        or w.dtype != mx.bfloat16
+        or w.ndim != 2
+        or int(w.shape[0]) * int(w.shape[1]) < 4_000_000
+        or (int(w.shape[1]) % 512) != 0
+    ):
+        return None
+    return encode_bf12_exact(w)
 
 _FAST_DENSE_FMTS = {*PERIODIC_RTR_KSEQ, "lm5", "lm6", "lm8"}
 
@@ -161,11 +185,23 @@ class PackedQwen4LinearMLX:
         self.lora_B = lora_B
         self.row_scale = row_scale
 
+        self._bf12: BF12Matrix | None = None
         self._stage: DenseStage | None = None
         self._fast_luts = fast_luts
         self._stage_item = _dense_stage_item(fmt, self.m, tensors, luts) if _can_use_dense_stage_mx(fmt, self.n) else None
         if build_stage:
             self._ensure_stage()
+
+    def try_pack_bf12(self) -> bool:
+        """Pack a large dense BF16 projection (`--swift`) into bit-exact `BF12-Exact` to save 24.9% RAM."""
+        if self.fmt != "fp16" or self._bf12 is not None or self.codes is None:
+            return False
+        mat = _maybe_encode_bf12_dense(self.codes)
+        if mat is None:
+            return False
+        self._bf12 = mat
+        self.codes = None
+        return True
 
     def _ensure_stage(self) -> None:
         if self._stage is None and self._fast_luts is not None and self._stage_item is not None:
@@ -192,6 +228,11 @@ class PackedQwen4LinearMLX:
         return y
 
     def __call__(self, x: mx.array) -> mx.array:
+        if self._bf12 is not None:
+            orig = x.shape[:-1]
+            x2 = x.reshape(-1, self.n)
+            y = bf12_exact_matmul(x2, self._bf12).astype(x.dtype).reshape(*orig, self.m)
+            return self._post(y, x)
         y = _packed_matvec_mx(
             x, self.fmt, self.codes, self.scales, self.lut, self.m, self.n,
             s_in=self.s_in, s_out=self.s_out,
@@ -636,6 +677,8 @@ __all__ = [
     "_default_qwen4_gpu_embed",
     "_dense_stage_item",
     "_make_packed_linear",
+    "_maybe_encode_bf12_dense",
     "_packed_matvec_mx",
+    "_qwen4_bf12_swift_enabled",
     "default_qwen4_prefill_chunk",
 ]

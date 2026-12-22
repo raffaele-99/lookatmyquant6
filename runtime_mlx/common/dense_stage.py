@@ -122,6 +122,50 @@ def build_rtr_multitable(lut_f16: mx.array, k: int, g: int) -> mx.array:
     return mx.array(out.reshape(-1))
 
 
+def build_fiber128_table(lut_f16: mx.array) -> mx.array:
+    """Build exact 128.0 KiB `(8192, 8)` FP16 De Bruijn `Fiber128-Triple` LUT for `(2,2)` triples and `(2)` pairs."""
+    b = np.array(lut_f16, dtype=np.float16).reshape(4096)
+    idx = np.arange(8192, dtype=np.int32)
+    m = idx & 4095
+    t0 = idx >> 12
+    f = np.stack(
+        [
+            b[m],
+            b[(t0 << 10) | (m >> 2)],
+            b[2048 | (t0 << 10) | (m >> 2)],
+            b[idx >> 1],
+            b[(m << 2) & 4095],
+            b[((m << 2) | 1) & 4095],
+            b[((m << 2) | 2) & 4095],
+            b[((m << 2) | 3) & 4095],
+        ],
+        axis=-1,
+    )
+    return mx.array(f.reshape(-1))
+
+
+_FIBER128_HDR = """
+struct F128Half8 { half4 lo; half4 hi; };
+inline half f128_sel4(half4 h, uint c) {
+    half a = (c & 1u) ? h.y : h.x;
+    half b = (c & 1u) ? h.w : h.z;
+    return (c & 2u) ? b : a;
+}
+inline half3 f128_dec_t22(const device F128Half8* F, uint w16) {
+    F128Half8 e = F[(w16 >> 2u) & 8191u];
+    return half3((w16 & 32768u) ? e.lo.z : e.lo.y, e.lo.x, f128_sel4(e.hi, w16 & 3u));
+}
+"""
+
+_PERIODIC_FAST_SPECS: dict[str, tuple[str, str, int]] = {
+    "rtr1p5": ("rtr1p5_g2", "g2", 2),
+    "rtr2p25": ("rtr2p25_f128", "f128", 0),
+    "rtr2p5": ("rtr2p5_g3", "g3", 3),
+    "rtr2p75": ("rtr2p75_g3", "g3", 3),
+    "rtr3p5": ("rtr3p5_g3", "g3", 3),
+}
+
+
 def build_fast_luts(luts: dict[str, mx.array], *, base: dict[str, mx.array] | None = None) -> dict[str, mx.array]:
     """Prepare half tables at load time. Layer overrides share all unaffected buffers with the model."""
     raw = ("ht1", "ht2", "ht3", *PERIODIC_RTR_KSEQ)
@@ -130,17 +174,26 @@ def build_fast_luts(luts: dict[str, mx.array], *, base: dict[str, mx.array] | No
         dummy = mx.zeros((512,), dtype=mx.float16)
         fast = dict.fromkeys(raw, dummy)
         fast.update({f"{fmt}_g{g}": dummy for fmt, g in vectors})
+        fast["rtr2_f128"] = dummy
+        for key, _, _ in _PERIODIC_FAST_SPECS.values():
+            fast[key] = dummy
         e2m1, e4m3 = nvfp4_luts_mx()[:2]
         fast["nvfp4_e2m1"] = e2m1.reshape(-1).astype(mx.float16)
         fast["nvfp4_e4m3"] = e4m3.reshape(-1).astype(mx.float16)
     else:
         fast = base.copy()
+        fast.pop("_moe_f128_cache", None)
     for fmt in (*raw, "nvfp4_e2m1", "nvfp4_e4m3"):
         if fmt in luts:
             fast[fmt] = luts[fmt].reshape(-1).astype(mx.float16)
     for fmt, g in vectors:
         if fmt in luts:
             fast[f"{fmt}_g{g}"] = build_rtr_multitable(luts[fmt], PERIODIC_RTR_KSEQ[fmt][0], g)
+    if "rtr2" in luts:
+        fast["rtr2_f128"] = build_fiber128_table(luts["rtr2"])
+    for fmt, (key, kind, step) in _PERIODIC_FAST_SPECS.items():
+        if fmt in luts:
+            fast[key] = build_fiber128_table(luts[fmt]) if kind == "f128" else build_rtr_multitable(luts[fmt], step, 2)
     mx.eval(fast)
     return fast
 
@@ -615,12 +668,73 @@ def _emit_decode_ch16(
     stage_rtr: bool = False,
     item_lut: str | None = None,
     acc_f32: bool = False,
+    fiber128_rtr2: bool = False,
+    periodic_fast_lut: tuple[str, str] | None = None,
 ):
     """Decode 16 columns into a dot product or scaled half weights.
 
     An item-specific table holds raw entries. Scalar trellises read these entries with
     a compile-time bit schedule and accumulate in float, including fixed-rate overrides.
     """
+    if periodic_fast_lut is not None and fid in _RTR_FORMAT and mode == "dot":
+        kind, lut_ptr = periodic_fast_lut
+        fmt_name = _RTR_FORMAT[fid]
+        window = _TrellisWindow(fmt_name, n, 16)
+        offs = window.offsets
+        window.emit_base(a, "c")
+        window.emit_words(a, ptr_expr)
+        if kind == "f128":
+            # rtr2p25: (0,1,2), (3,4,5), 6, (7,8,9), 10, (11,12,13), 14, 15 -> 8 loads (vs 16)
+            a(f"const device F128Half8* pf = (const device F128Half8*)({lut_ptr});")
+            a(f"const half3 t0 = f128_dec_t22(pf, {window.extract(offs[2], 16)});")
+            a(f"const half3 t1 = f128_dec_t22(pf, {window.extract(offs[5], 16)});")
+            a(f"const half fw6 = pf[{window.extract(offs[6], 12)}].lo.x;")
+            a(f"const half3 t2 = f128_dec_t22(pf, {window.extract(offs[9], 16)});")
+            a(f"const half fw10 = pf[{window.extract(offs[10], 12)}].lo.x;")
+            a(f"const half3 t3 = f128_dec_t22(pf, {window.extract(offs[13], 16)});")
+            a(f"const half fw14 = pf[{window.extract(offs[14], 12)}].lo.x;")
+            a(f"const half fw15 = pf[{window.extract(offs[15], 12)}].lo.x;")
+            q_exprs = (
+                "half4(t0.x, t0.y, t0.z, t1.x)",
+                "half4(t1.y, t1.z, fw6, t2.x)",
+                "half4(t2.y, t2.z, fw10, t3.x)",
+                "half4(t3.y, t3.z, fw14, fw15)",
+            )
+            for q, qe in enumerate(q_exprs):
+                a(f"{{ const half4 v = {qe};")
+                for b in range(t_or_c):
+                    a(f"  {acc_expr_fn(b)} += dot(float4(v), float4({x_expr_fn(b, q)}));")
+                a("}")
+            return
+        nb = 14 if kind == "g2" else 15
+        a(f"const device half2* pp = (const device half2*)({lut_ptr});")
+        if fmt_name == "rtr3p5":
+            # rtr3p5: 0, (1,2), (3,4), (5,6), (7,8), (9,10), (11,12), (13,14), 15 -> 9 loads (vs 16)
+            a(f"const half fw0 = pp[{window.extract(offs[0], 12)}].y;")
+            for pk, col in enumerate((2, 4, 6, 8, 10, 12, 14)):
+                a(f"const half2 p{pk} = pp[{window.extract(offs[col], nb)}];")
+            a(f"const half fw15 = pp[{window.extract(offs[15], 12)}].y;")
+            q_exprs = (
+                "half4(fw0, p0.x, p0.y, p1.x)",
+                "half4(p1.y, p2.x, p2.y, p3.x)",
+                "half4(p3.y, p4.x, p4.y, p5.x)",
+                "half4(p5.y, p6.x, p6.y, fw15)",
+            )
+            for q, qe in enumerate(q_exprs):
+                a(f"{{ const half4 v = {qe};")
+                for b in range(t_or_c):
+                    a(f"  {acc_expr_fn(b)} += dot(float4(v), float4({x_expr_fn(b, q)}));")
+                a("}")
+            return
+        # rtr1p5 (g2), rtr2p5 (g3), rtr2p75 (g3): all 8 even pairs (2k, 2k+1) -> 8 loads (vs 16)
+        for q in range(4):
+            e0 = window.extract(offs[q * 4 + 1], nb)
+            e1 = window.extract(offs[q * 4 + 3], nb)
+            a(f"{{ const half2 p0 = pp[{e0}], p1 = pp[{e1}]; const half4 v = half4(p0, p1);")
+            for b in range(t_or_c):
+                a(f"  {acc_expr_fn(b)} += dot(float4(v), float4({x_expr_fn(b, q)}));")
+            a("}")
+        return
     if item_lut is not None and fid in _RTR_FORMAT:
         window = _TrellisWindow(_RTR_FORMAT[fid], n, 16)
         window.emit_base(a, "c")
@@ -726,6 +840,46 @@ def _emit_decode_ch16(
                     a(f"              hs{b} += {terms};")
                 a("            }")
                 i += gg
+            for b in range(t_or_c):
+                a(f"            {acc_expr_fn(b)} += (float)hs{b};")
+
+    elif fid == 4 and fiber128_rtr2 and not stage_rtr and mode == "dot":
+        # rtr2 Fiber128-Triple: 5x dec_t22 + 1 scalar = 6 loads/16 weights (exact 128 KiB L1 fit)
+        wpr_c = (n * 2) // 32
+        a(f"            const uint B = ({n}u - 16u * (c + 1u)) * 2u, w0 = B >> 5;")
+        a(f"            const device uint* p = {ptr_expr} + w0;")
+        a(f"            const uint w0v = p[0], w1v = (w0 + 1u < {wpr_c}u) ? p[1] : 0u;")
+        a("            const device F128Half8* f2 = (const device F128Half8*)tv_rtr2;")
+        def _ex2(bit: int, width: int) -> str:
+            wi, off = bit >> 5, bit & 31
+            if off + width <= 32:
+                return f"extract_bits(w{wi}v, {off}u, {width}u)"
+            lo = 32 - off
+            return f"insert_bits(extract_bits(w{wi}v, {off}u, {lo}u), w{wi + 1}v, {lo}u, {width - lo}u)"
+        a(f"            const half3 t0 = f128_dec_t22(f2, {_ex2(26, 16)});")
+        a(f"            const half3 t1 = f128_dec_t22(f2, {_ex2(20, 16)});")
+        a(f"            const half3 t2 = f128_dec_t22(f2, {_ex2(14, 16)});")
+        a(f"            const half3 t3 = f128_dec_t22(f2, {_ex2(8, 16)});")
+        a(f"            const half3 t4 = f128_dec_t22(f2, {_ex2(2, 16)});")
+        a("            const half w15 = f2[w0v & 4095u].lo.x;")
+        q_exprs = (
+            "half4(t0.x, t0.y, t0.z, t1.x)",
+            "half4(t1.y, t1.z, t2.x, t2.y)",
+            "half4(t2.z, t3.x, t3.y, t3.z)",
+            "half4(t4.x, t4.y, t4.z, w15)",
+        )
+        if not acc_f32:
+            for b in range(t_or_c):
+                a(f"            half hs{b} = 0.0h;")
+        for q, qe in enumerate(q_exprs):
+            a(f"            {{ const half4 v = {qe};")
+            for b in range(t_or_c):
+                if acc_f32:
+                    a(f"              {acc_expr_fn(b)} += dot(float4(v), float4({x_expr_fn(b, q)}));")
+                else:
+                    a(f"              hs{b} += dot(v, {x_expr_fn(b, q)});")
+            a("            }")
+        if not acc_f32:
             for b in range(t_or_c):
                 a(f"            {acc_expr_fn(b)} += (float)hs{b};")
 

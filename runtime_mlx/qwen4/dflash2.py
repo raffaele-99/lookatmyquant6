@@ -895,6 +895,7 @@ class Qwen4DFlash2MLX:
         adaptive: bool = False,
         short_cand: list[int] | None = None,
         short_gate_prob: float = 0.25,
+        lookup_cands: list[tuple[int, int, list[int], float]] | None = None,
         meta_out: dict[str, Any] | None = None,
     ) -> tuple[list[int], mx.array | None, mx.array | None]:
         """Run one parallel DFlash2 block pass and walk the candidate path selector.
@@ -921,24 +922,45 @@ class Qwen4DFlash2MLX:
         do_adapt = bool(adaptive and self.adaptive_verify and gamma > 2)
         is_split = bool(getattr(target, "is_split", False))
 
-        # Optional short-suffix prompt-lookup gate (n=5..11) using DFlash2 slot-0 probabilities.
-        if short_cand:
-            s0 = int(short_cand[0])
-            hits = np.nonzero(cand_np[0] == s0)[0]
-            accepted_short = False
-            if hits.size > 0:
-                r0 = scores_np[0, 0].astype(np.float64)
-                t_gate = max(float(temp), 1.0) if sampling else 1.0
-                r0 = (r0 - np.max(r0)) / t_gate
-                p0_vec = np.exp(r0)
-                p0_vec /= p0_vec.sum()
-                if float(p0_vec[int(hits[0])]) >= short_gate_prob:
-                    accepted_short = True
+        # Optional multi-branch or legacy short-suffix prompt-lookup gate using DFlash2 slot-0 probs.
+        if lookup_cands or short_cand:
+            r0 = scores_np[0, 0].astype(np.float64)
+            t_gate = max(float(temp), 1.0) if sampling else 1.0
+            r0 = (r0 - np.max(r0)) / t_gate
+            p0_vec = np.exp(r0)
+            p0_vec /= p0_vec.sum()
+            chosen_span: list[int] | None = None
+            chosen_mlen = 0
+            chosen_ep = 0
+            if lookup_cands:
+                best_pr = -1.0
+                for mlen, ep, sp, p_th in lookup_cands:
+                    if not sp:
+                        continue
+                    hits = np.nonzero(cand_np[0] == int(sp[0]))[0]
+                    if hits.size == 0:
+                        continue
+                    h_idx = int(hits[0])
+                    pr = float(p0_vec[h_idx])
+                    rk = int(np.sum(p0_vec > pr))
+                    passes = (pr >= p_th) if sampling else (rk == 0 or (rk < 3 and pr >= p_th))
+                    if passes and pr > best_pr:
+                        best_pr = pr
+                        chosen_span = list(sp)
+                        chosen_mlen = int(mlen)
+                        chosen_ep = int(ep)
+            elif short_cand:
+                hits = np.nonzero(cand_np[0] == int(short_cand[0]))[0]
+                if hits.size > 0 and float(p0_vec[int(hits[0])]) >= short_gate_prob:
+                    chosen_span = list(short_cand)
+            accepted_short = chosen_span is not None
             if meta_out is not None:
                 meta_out["short_accepted"] = accepted_short
                 meta_out["short_rejected"] = not accepted_short
-            if accepted_short:
-                return list(short_cand), None, None
+                meta_out["chosen_mlen"] = chosen_mlen
+                meta_out["chosen_ep"] = chosen_ep
+            if accepted_short and chosen_span is not None:
+                return chosen_span, None, None
 
         if not sampling:
             path = np.empty(gamma, dtype=np.int64)

@@ -194,7 +194,8 @@ def _ple_gate_val_c(
 @mx.compile
 def _moe_route_c(x: mx.array, router_w: mx.array, k: int, kth: int, norm_topk: bool) -> tuple[mx.array, mx.array]:
     """Top-k softmax router returning `(expert_indices[N, k], top_weights[N, k])`."""
-    logits = _project_blocks(x, lambda block: block.astype(mx.float32) @ router_w.T)
+    rw_f32 = router_w if router_w.dtype == mx.float32 else router_w.astype(mx.float32)
+    logits = _project_blocks(x, lambda block: block.astype(mx.float32) @ rw_f32.T)
     probs = mx.softmax(logits, axis=-1)
     part = mx.argpartition(-probs, kth, axis=-1)[:, :k]
     top_w = mx.take_along_axis(probs, part, axis=-1)
@@ -224,11 +225,11 @@ def moe_route(
         and x.shape[1] == 2048
         and router_w.shape == (256, 2048)
         and x.dtype == mx.bfloat16
-        and router_w.dtype == mx.float32
+        and router_w.dtype in (mx.float32, mx.bfloat16)
     ):
         sg = 8 if n == 1 else 4
         ntg = 256 // sg
-        gemv_k = make_router_fp32_256_kernel(n, sg)
+        gemv_k = make_router_fp32_256_kernel(n, sg, w_bf16=(router_w.dtype == mx.bfloat16))
         logits = gemv_k(
             inputs=[mx.contiguous(x), router_w],
             grid=(ntg * sg * 32, 1, 1),

@@ -37,6 +37,8 @@ from ..common.speculative import (
 )
 from ..common.capacity import InferenceCancelled, current_cancel_check, current_capacity_controller
 from ..common.dense_stage import build_fast_luts
+from ..common.kkt_quota import select_ubc_l2_experts, solve_kkt_quotas
+from ..common.lookahead import BilinearLookaheadPredictor
 from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from ..vision_common import IMAGE_TOKEN_ID
 from .cache import (
@@ -49,8 +51,9 @@ from .cache import (
 )
 from .drafter import Qwen4DrafterMLX, _drafter_attention
 from .generate import stream_qwen4
-from .kernels import _qsa_attention
+from .kernels import _qsa_attention, build_qwen4_tree_plan
 from .layers import Qwen4DecoderLayerMLX, Qwen4GatedResidualMLX
+from .live_kv import resolve_qwen4_live_kv_mode
 from .linear import (
     FusedDenseStageMLX,
     PackedQwen4EmbedMLX,
@@ -60,6 +63,7 @@ from .linear import (
     default_qwen4_prefill_chunk,
 )
 from .moe import PackedQwen4MoEMLX
+from .split_moe import _LookaheadPrefetchRing
 from .ops import (
     _apply_partial_rope_mx,
     _projection_rows,
@@ -300,9 +304,117 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
 
             super().__init__(self.config, self.config.rope_theta)
             self._ensure_rope(max(8192, min(self.config.max_position_embeddings, 32768)))
+            self._la_ring: _LookaheadPrefetchRing | None = None
+            self._la_predictor: BilinearLookaheadPredictor | None = None
+            self._init_split_lookahead()
+            if self._la_ring is not None:
+                opened.callback(self._la_ring.drain)
             mx.clear_cache()
 
             self._close_files = weakref.finalize(self, opened.pop_all().close)
+
+    def _init_split_lookahead(self) -> None:
+        """Build Rank-32 bilinear `k=+1` lookahead tables and staging ring on GPU-cached Split models."""
+        if (
+            not self.is_split
+            or self.cold_store is None
+            or self.gpu_expert_cache_mb <= 0
+            or os.environ.get("LAMQ_QWEN4_LOOKAHEAD", "1") == "0"
+        ):
+            for lyr in self.layers:
+                se = getattr(lyr.mlp, "_split_experts", None)
+                if se is not None:
+                    se._la_ring = None
+                    se._la_predictor = None
+                    se._next_split = None
+                    se._next_router_w = None
+            return
+        split_pairs = [
+            (lyr.layer_idx, lyr.mlp, lyr.mlp._split_experts)
+            for lyr in self.layers
+            if getattr(lyr.mlp, "_split_experts", None) is not None
+            and lyr.mlp._split_experts.has_gpu_cache
+        ]
+        if len(split_pairs) < 2:
+            return
+        if self._la_ring is None:
+            max_rec = max(
+                (
+                    max(sp._dyn_pool._expert_nbytes)
+                    for _, _, sp in split_pairs
+                    if sp._dyn_pool is not None and sp._dyn_pool._expert_nbytes
+                ),
+                default=(512 << 10),
+            )
+            slot_bytes = ((max(max_rec, 512 << 10) + 65535) // 65536) * 65536
+            self._la_ring = _LookaheadPrefetchRing(self.cold_store, n_slots=24, slot_bytes=slot_bytes)
+        layer_ids = [li for li, _, _ in split_pairs]
+        rw_list = [np.asarray(mlp.router_w.astype(mx.float32), dtype=np.float32) for _, mlp, _ in split_pairs]
+        self._la_predictor = BilinearLookaheadPredictor(
+            layer_ids,
+            rw_list,
+            top_k=self.config.num_experts_per_tok,
+            scan_k=24,
+            rank=32,
+        )
+        for idx, (_, _, sp) in enumerate(split_pairs):
+            sp._la_ring = self._la_ring
+            sp._la_predictor = self._la_predictor
+            if idx + 1 < len(split_pairs):
+                _, nxt_mlp, nxt_sp = split_pairs[idx + 1]
+                sp._next_split = nxt_sp
+                sp._next_router_w = nxt_mlp.router_w
+            else:
+                sp._next_split = None
+                sp._next_router_w = None
+
+    def _rebalance_split_kkt_and_ubc(self, splits: list[Any]) -> None:
+        """Apply Lagrange KKT per-layer GPU cache quotas and Exclusive Dual-FD Rank-2 UBC L2 selection."""
+        if not splits or self.cold_store is None:
+            return
+        if (
+            len(splits) > 1
+            and self.gpu_expert_cache_mb > 0
+            and os.environ.get("LAMQ_QWEN4_KKT_QUOTA", "1") != "0"
+        ):
+            miss_mass = [float(getattr(sp, "_last_prefill_miss_bytes", 0.0)) for sp in splits]
+            if sum(miss_mass) > 0.0:
+                total_budget = int(self.gpu_expert_cache_mb) * 1024 * 1024
+                cur_quotas = [float(sp._dyn_pool.allocated_bytes) for sp in splits]
+                layer_caps = [
+                    sum(sp._dyn_pool._expert_nbytes[e] for e in sp._dyn_pool._cold_eids)
+                    for sp in splits
+                ]
+                targets = solve_kkt_quotas(
+                    total_budget,
+                    miss_mass,
+                    cur_quotas,
+                    layer_caps=layer_caps,
+                    min_ratio=0.45,
+                    max_ratio=2.10,
+                )
+                resized_any = False
+                for sp, tgt in zip(splits, targets):
+                    cur_b = sp._dyn_pool.allocated_bytes
+                    if cur_b > 0 and abs(tgt - cur_b) / float(cur_b) >= 0.12:
+                        sp._sync_pool_fences()
+                        if sp._dyn_pool.resize_budget(tgt, sp.index, self.cold_store, sp._last_prefill_counts):
+                            resized_any = True
+                if resized_any:
+                    mx.clear_cache()
+
+        ubc_per_layer = self.cold_store.ubc_budget_bytes_per_layer()
+        if ubc_per_layer > 0:
+            for sp in splits:
+                pool = sp._dyn_pool
+                counts = sp._last_prefill_counts
+                if pool is None or counts is None:
+                    continue
+                sizes_arr = np.asarray(pool._expert_nbytes, dtype=np.int64)
+                ubc_set = select_ubc_l2_experts(
+                    counts, sizes_arr, pool.resident_mask, sp.cold, ubc_per_layer,
+                )
+                self.cold_store.set_ubc_experts(sp.index, ubc_set)
 
     def set_router_mode(self, mode: str) -> None:
         if not self.is_split:
@@ -310,8 +422,9 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                 raise ValueError(f"Unknown router mode {mode!r} for a whole Qwen4 pack. Available mode: stock")
             return
         for layer, weight in zip(self.layers, self._split_routers.for_mode(mode)):
-            layer.mlp.router_w = weight.astype(mx.float32)
+            layer.mlp.router_w = weight if weight.dtype in (mx.bfloat16, mx.float32) else weight.astype(mx.float32)
         self.active_router_mode = mode
+        self._init_split_lookahead()
 
     def close(self) -> None:
         self._draft_embed_cache = None
@@ -351,6 +464,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             if getattr(layer.mlp, "_split_experts", None) is not None
             and layer.mlp._split_experts.has_gpu_cache
         ]
+        if self._la_ring is not None:
+            self._la_ring.drain()
         if not splits:
             yield
             return
@@ -363,6 +478,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         finally:
             for sp in splits:
                 sp.end_prefill(commit=completed)
+            if completed:
+                self._rebalance_split_kkt_and_ubc(splits)
 
     def get_draft_embed_cache(self) -> tuple[mx.array, dict[int, int]] | None:
         """Lazily cache draft-vocab BF16 embeddings on GPU for whole-RAM packs (zero per-step host syncs)."""
@@ -392,7 +509,15 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         return self._draft_embed_cache
 
     def make_cache(self, max_seq: int = 2048) -> Qwen4CacheMLX:
-        return Qwen4CacheMLX(self.config, max_seq=max_seq, kv_mode=self.kv_mode)
+        n_qsa = self.config.layer_types.count("full_attention")
+        lmode = resolve_qwen4_live_kv_mode(
+            self.kv_mode,
+            max_seq,
+            n_qsa_layers=n_qsa,
+            head_dim=self.config.head_dim,
+            n_kv_heads=self.config.num_key_value_heads,
+        )
+        return Qwen4CacheMLX(self.config, max_seq=max_seq, kv_mode=self.kv_mode, live_kv_mode=lmode)
 
     def _image_rows(self, ids, image_embeds, image_token_id):
         mask = ids == image_token_id
@@ -438,24 +563,45 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         position_ids_3d: np.ndarray | None = None,
         rope_delta: int = 0,
         aux_layer_ids: tuple[int, ...] | None = None,
+        spec_tree: Any = None,
     ):
         if logits_mode not in ("all", "last", "none"):
             raise ValueError("logits_mode must be 'all', 'last', or 'none'")
         B, T = input_ids.shape
         if ids_np is None:
             ids_np = np.array(input_ids, dtype=np.int64)
-        # Overlap Layer-1 PLE n-gram lookup with token embedding + Layer-0 GPU work during decode.
-        if pending_ple is None and self._ple_pool is not None and cache is not None and T <= 32:
-            pending_ple = {
-                layer.layer_idx: self._ple_pool.submit(layer.read_ple, ids_np, cache.ple_ctx.get(layer.layer_idx))
-                for layer in self._ple_layers
-            }
         start_pos = cache.seen_tokens if cache is not None else 0
         end_pos = start_pos + T
         delta = int(rope_delta)
         if cache is not None and position_ids_3d is None and not delta:
             delta = cache.rope_delta
-        cos, sin = self.angles(start_pos, T, delta, position_ids_3d)
+        tree_plan = (
+            build_qwen4_tree_plan(spec_tree, start_pos=start_pos, delta=delta)
+            if spec_tree is not None
+            else None
+        )
+        # Overlap Layer-1 PLE n-gram lookup with token embedding + Layer-0 GPU work during decode.
+        if pending_ple is None and self._ple_pool is not None and cache is not None and T <= 32:
+            if tree_plan is not None:
+                pending_ple = {
+                    layer.layer_idx: self._ple_pool.submit(
+                        layer.read_ple_tree, ids_np, cache.ple_ctx.get(layer.layer_idx), tree_plan,
+                    )
+                    for layer in self._ple_layers
+                }
+            else:
+                pending_ple = {
+                    layer.layer_idx: self._ple_pool.submit(layer.read_ple, ids_np, cache.ple_ctx.get(layer.layer_idx))
+                    for layer in self._ple_layers
+                }
+        if tree_plan is not None:
+            pos_list = tree_plan["rope_pos"]
+            self._ensure_rope(max(pos_list) + 1)
+            pos_mx = mx.array(pos_list, dtype=mx.int32)
+            cos = mx.expand_dims(self.cos_table[pos_mx], axis=0)
+            sin = mx.expand_dims(self.sin_table[pos_mx], axis=0)
+        else:
+            cos, sin = self.angles(start_pos, T, delta, position_ids_3d)
         if inputs_embeds is not None:
             x = self._checked_inputs_embeds(ids_np, inputs_embeds, image_embeds)
         elif image_embeds is not None:
@@ -491,14 +637,14 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope,
                     h_norm_in=h_norm_carry, next_norm_w=nxt_w, is_gpu=is_gpu, pending_ple=pending_ple,
                     norm_tail=final_norm_rows if li + 1 == n_layers and return_wide_hidden and logits_mode == "last" else 0,
-                    capture_aux=cap,
+                    capture_aux=cap, tree_plan=tree_plan,
                 )
             else:
                 h = layer.forward_pass1(
                     h, ids_np, cos, sin, self.cos_table, self.sin_table, cache,
                     start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope,
                     h_norm_in=h_norm_carry, is_gpu=is_gpu, pending_ple=pending_ple,
-                    capture_aux=cap,
+                    capture_aux=cap, tree_plan=tree_plan,
                 )
                 h_norm_carry = None
             # Start the GPU before the n-gram reads, then submit each group of
@@ -537,6 +683,242 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         h_final = self.final_mixer(h, h_norm=h_norm_carry)
         logits = None if logits_mode == "none" else self.lm_head(h_final[:, -1:] if logits_mode == "last" else h_final)
         return (logits, h_final) if return_hidden else logits
+
+    def _can_pebble_split_prefill(
+        self,
+        ids: np.ndarray,
+        step: int,
+        *,
+        inputs_embeds: mx.array | None,
+        image_embeds: mx.array | None,
+        position_ids_3d: np.ndarray | None,
+    ) -> bool:
+        return (
+            self.is_split
+            and ids.shape[0] == 1
+            and ids.shape[1] >= max(2048, step * 2)
+            and inputs_embeds is None
+            and image_embeds is None
+            and position_ids_3d is None
+            and mx.default_device() == mx.gpu
+            and os.environ.get("LAMQ_QWEN4_PEBBLE_PREFILL", "1") != "0"
+            and all(getattr(lyr.mlp, "_split_experts", None) is not None for lyr in self.layers)
+        )
+
+    def _prefill_split_pebbled(
+        self,
+        ids: np.ndarray,
+        ranges: list[tuple[int, int]],
+        cache: Qwen4CacheMLX,
+        *,
+        block: int,
+        drafter: Any,
+        d_kv: Any,
+        is_dflash2: bool,
+        wide: bool,
+        output_head: bool,
+        rope_delta: int,
+        dflash_window_start: int,
+        active_cancel: Callable[[], bool] | None,
+    ):
+        """Multi-slab pebbled split prefill: amortise cold NVMe expert reads across up to 2048 tokens per window."""
+        max_pebble_tokens = int(os.environ.get("LAMQ_QWEN4_PEBBLE_TOKENS", "2048"))
+        delta = int(rope_delta) or cache.rope_delta
+        custom_rope = delta != 0
+        budget = self.config.indexer_budget
+        n_layers = len(self.layers)
+        total_len = ids.shape[1]
+        logits = h_cur = None
+
+        windows: list[list[tuple[int, int]]] = []
+        cur_w: list[tuple[int, int]] = []
+        cur_toks = 0
+        for r0, r1 in ranges:
+            rl = r1 - r0
+            if cur_w and (cur_toks + rl > max_pebble_tokens):
+                windows.append(cur_w)
+                cur_w = []
+                cur_toks = 0
+            cur_w.append((r0, r1))
+            cur_toks += rl
+        if cur_w:
+            windows.append(cur_w)
+
+        for win in windows:
+            if active_cancel is not None and active_cancel():
+                raise InferenceCancelled()
+            win_t0 = time.perf_counter()
+            win_start_pos = cache.seen_tokens
+            win_len = sum(r1 - r0 for r0, r1 in win)
+            win_end_pos = win_start_pos + win_len
+            is_last_win = win[-1][1] == total_len
+            capture_dflash_win = is_dflash2 and (win_end_pos > dflash_window_start)
+            aux_layer_ids = drafter.target_layer_ids if capture_dflash_win else None
+            aux_capture_layers = frozenset(lid + 1 for lid in aux_layer_ids) if aux_layer_ids else frozenset()
+            capture_final_aux = n_layers in aux_capture_layers
+            need_hidden = (not is_dflash2 and drafter is not None) or (not is_dflash2 and is_last_win and output_head)
+            need_final_norm = (is_last_win and output_head) or (need_hidden and not wide) or capture_final_aux
+
+            slab_ids: list[np.ndarray] = []
+            slab_embs: list[mx.array] = []
+            slab_h: list[mx.array] = []
+            slab_hn: list[mx.array | None] = []
+            slab_starts: list[int] = []
+            slab_cos: list[mx.array] = []
+            slab_sin: list[mx.array] = []
+            cur_pos = win_start_pos
+            for r0, r1 in win:
+                part_np = ids[:, r0:r1]
+                t_s = part_np.shape[1]
+                cos_s, sin_s = self.angles(cur_pos, t_s, delta, None)
+                emb_s = self.embed.lookup_np(part_np)
+                h_s = mx.tile(emb_s, (1, 1, self.config.hc_count))
+                slab_ids.append(part_np)
+                if drafter is not None and not is_dflash2:
+                    slab_embs.append(emb_s)
+                slab_h.append(h_s)
+                slab_hn.append(None)
+                slab_starts.append(cur_pos)
+                slab_cos.append(cos_s)
+                slab_sin.append(sin_s)
+                cur_pos += t_s
+
+            aux_per_slab: list[list[mx.array]] = [[] for _ in win]
+            n_slabs = len(win)
+
+            for li, layer in enumerate(self.layers):
+                if active_cancel is not None and active_cancel():
+                    raise InferenceCancelled()
+                if li + 1 < n_layers:
+                    nxt = self.layers[li + 1]
+                    nxt_w = nxt.attn_hc.hc_norm if not nxt.has_ple else None
+                else:
+                    nxt_w = self.final_mixer.hc_norm if need_final_norm else None
+
+                xs: list[mx.array] = []
+                hypers: list[mx.array] = []
+                injs: list[mx.array] = []
+                parts: list[mx.array] = []
+                topws: list[mx.array] = []
+                shs: list[mx.array] = []
+                lens: list[int] = []
+
+                for sj in range(n_slabs):
+                    cap = aux_per_slab[sj] if li in aux_capture_layers else None
+                    x_j, hyp_j, inj_j, p_j, tw_j, sh_j = layer.forward_attn_and_route(
+                        slab_h[sj],
+                        slab_ids[sj],
+                        slab_cos[sj],
+                        slab_sin[sj],
+                        self.cos_table,
+                        self.sin_table,
+                        cache,
+                        start_pos=slab_starts[sj],
+                        custom_rope=custom_rope,
+                        h_norm_in=slab_hn[sj],
+                        is_gpu=True,
+                        capture_aux=cap,
+                    )
+                    mx.async_eval(x_j, hyp_j, inj_j, p_j, tw_j, sh_j)
+                    slab_h[sj] = None  # type: ignore[assignment]
+                    slab_hn[sj] = None
+                    xs.append(x_j)
+                    hypers.append(hyp_j)
+                    injs.append(inj_j)
+                    parts.append(p_j)
+                    topws.append(tw_j)
+                    shs.append(sh_j)
+                    lens.append(int(x_j.shape[0]))
+
+                x_all = xs[0] if n_slabs == 1 else mx.concatenate(xs, axis=0)
+                part_all = parts[0] if n_slabs == 1 else mx.concatenate(parts, axis=0)
+                topw_all = topws[0] if n_slabs == 1 else mx.concatenate(topws, axis=0)
+                sh_all = shs[0] if n_slabs == 1 else mx.concatenate(shs, axis=0)
+                del xs, parts, topws, shs
+                m_all = layer.mlp._split_experts(x_all, part_all, topw_all, sh_all)
+                del x_all, part_all, topw_all, sh_all
+
+                off = 0
+                fin_eval: list[mx.array] = []
+                for sj in range(n_slabs):
+                    lj = lens[sj]
+                    m_j = m_all[off : off + lj].reshape(1, lj, -1)
+                    off += lj
+                    is_last_slab = is_last_win and (sj == n_slabs - 1)
+                    nt = block if (li + 1 == n_layers and wide and is_last_slab and output_head) else 0
+                    h_next, hn_next = layer.finish_mlp_stage(
+                        hypers[sj], m_j, injs[sj], next_norm_w=nxt_w, norm_tail=nt, is_gpu=True,
+                    )
+                    fin_eval.append(h_next)
+                    if hn_next is not None:
+                        fin_eval.append(hn_next)
+                    slab_h[sj] = h_next
+                    slab_hn[sj] = hn_next
+                if fin_eval:
+                    mx.async_eval(*fin_eval)
+                del m_all, hypers, injs, fin_eval
+
+            cache.seen_tokens = win_end_pos
+            cache.rope_delta = delta
+
+            for sj in range(n_slabs):
+                is_last_slab = is_last_win and (sj == n_slabs - 1)
+                h_j = slab_h[sj]
+                hn_j = slab_hn[sj]
+                s_start = slab_starts[sj]
+                s_end = s_start + slab_ids[sj].shape[1]
+                if is_dflash2:
+                    assert d_kv is not None
+                    d_kv.rope_delta = cache.rope_delta
+                    if s_end > dflash_window_start:
+                        if capture_final_aux:
+                            h_fin = self.final_mixer(h_j, h_norm=hn_j)
+                            aux_per_slab[sj].append(h_fin)
+                            if is_last_slab and output_head:
+                                logits = self.lm_head(h_fin[:, -1:])
+                        elif is_last_slab and output_head:
+                            logits = self.lm_head(self.final_mixer(h_j[:, -1:], h_norm=hn_j[:, -1:] if hn_j is not None else None))
+                        aux_h = mx.concatenate(aux_per_slab[sj], axis=-1)
+                        if s_start < dflash_window_start:
+                            drop = dflash_window_start - s_start
+                            aux_h = aux_h[:, drop:, :]
+                            d_kv.seen = dflash_window_start
+                            drafter.append_target_hidden(aux_h, d_kv, start_pos=dflash_window_start)
+                        else:
+                            drafter.append_target_hidden(aux_h, d_kv, start_pos=s_start)
+                    else:
+                        if is_last_slab and output_head:
+                            logits = self.lm_head(self.final_mixer(h_j[:, -1:], h_norm=hn_j[:, -1:] if hn_j is not None else None))
+                        d_kv.seen = s_end
+                elif need_hidden:
+                    if is_last_slab and output_head:
+                        h_sel = h_j[:, -1:]
+                        hn_sel = hn_j[:, -1:] if hn_j is not None else None
+                        logits = self.lm_head(self.final_mixer(h_sel, h_norm=hn_sel))
+                    if wide:
+                        h_cur = mx.array(h_j[:, -1:])
+                        if d_kv is not None:
+                            d_kv.rope_delta = cache.rope_delta
+                            _prefill_drafter(drafter, d_kv, slab_embs[sj], h_j, block, None)
+                            d_kv.last_hidden = h_cur
+                    else:
+                        h_fin = self.final_mixer(h_j, h_norm=hn_j)
+                        h_cur = mx.array(h_fin[:, -1:])
+                        if is_last_slab and output_head:
+                            logits = self.lm_head(h_cur)
+                        if d_kv is not None:
+                            _prefill_drafter(drafter, d_kv, slab_embs[sj], h_fin, block, None)
+                            d_kv.last_hidden = h_cur
+                elif is_last_slab and output_head:
+                    h_fin = self.final_mixer(h_j[:, -1:], h_norm=hn_j[:, -1:] if hn_j is not None else None)
+                    logits = self.lm_head(h_fin)
+
+            pending = d_kv.pending_arrays() if d_kv is not None else ()
+            cache.materialize(logits, h_cur, *pending)
+            cap_ctrl = current_capacity_controller()
+            if cap_ctrl is not None:
+                cap_ctrl.pace(time.perf_counter() - win_t0, cancel_check=active_cancel)
+        return logits, h_cur
 
     def prefill_chunk_size(
         self,
@@ -591,6 +973,25 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             images, rows = self._image_rows(ids, image_embeds, image_token_id)
         if position_ids_3d is not None:
             position_ids_3d = self._positions_3d(position_ids_3d, ids.shape[1])
+        end = cache.seen_tokens + ids.shape[1]
+        if ids.shape[0] == 1 and cache.live_kv_mode != "e8":
+            is_native_mtp = d_kv is not None and not is_dflash2 and hasattr(d_kv, "enable_live_kv")
+            n_qsa = self.config.layer_types.count("full_attention") + (1 if is_native_mtp else 0)
+            pending_kv = cache.pending_kv_bytes(end, ids.shape[0])
+            if is_native_mtp:
+                pending_kv += d_kv.pending_kv_bytes(end - 1, ids.shape[0])
+            lmode = resolve_qwen4_live_kv_mode(
+                cache.kv_mode,
+                end,
+                n_qsa_layers=n_qsa,
+                head_dim=self.config.head_dim,
+                n_kv_heads=self.config.num_key_value_heads,
+                pending_kv_bytes=pending_kv,
+            )
+            if lmode == "e8":
+                cache.enable_live_kv("e8")
+                if is_native_mtp:
+                    d_kv.enable_live_kv("e8")
         if chunk and chunk > 0:
             step = block = chunk
         else:
@@ -601,7 +1002,6 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             if self.cold_store is not None and ids.shape[1] >= 128:
                 stack.enter_context(self.cold_store.prefill_staging(max_bytes=128 << 20, wait_fn=mx.eval))
             # Grow a resumed cache once for the whole suffix, before processing its first chunk.
-            end = cache.seen_tokens + ids.shape[1]
             cache.ensure_capacity(end, batch_size=ids.shape[0])
             if d_kv is not None:
                 d_kv.ensure_capacity(end if is_dflash2 else end - 1, batch_size=ids.shape[0])
@@ -609,15 +1009,36 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             dflash_window_start = max(0, end - d_kv.ring_cap) if (is_dflash2 and d_kv is not None) else 0
             logits = h_cur = None
             dense_left = self.config.indexer_budget - cache.seen_tokens
-            ranges = _prefill_ranges(ids.shape[1], step, block, dense_left)
+            ranges_list = list(_prefill_ranges(ids.shape[1], step, block, dense_left))
+            active_cancel = cancel_check if cancel_check is not None else current_cancel_check()
+            if active_cancel is not None and active_cancel():
+                raise InferenceCancelled()
+            if self._can_pebble_split_prefill(
+                ids,
+                step,
+                inputs_embeds=inputs_embeds,
+                image_embeds=image_embeds,
+                position_ids_3d=position_ids_3d,
+            ):
+                return self._prefill_split_pebbled(
+                    ids,
+                    ranges_list,
+                    cache,
+                    block=block,
+                    drafter=drafter,
+                    d_kv=d_kv,
+                    is_dflash2=is_dflash2,
+                    wide=wide,
+                    output_head=output_head,
+                    rope_delta=rope_delta,
+                    dflash_window_start=dflash_window_start,
+                    active_cancel=active_cancel,
+                )
             ple_layers = [layer for layer in self.layers if layer.has_ple] if min(step, ids.shape[1]) >= 128 else []
             pool = None
             if ple_layers:
                 pool = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-prefill"))
-            batches = _prefill_batches(ids, ranges, ple_layers, cache, pool)
-            active_cancel = cancel_check if cancel_check is not None else current_cancel_check()
-            if active_cancel is not None and active_cancel():
-                raise InferenceCancelled()
+            batches = _prefill_batches(ids, ranges_list, ple_layers, cache, pool)
             batch = next(batches)
             while batch is not None:
                 if active_cancel is not None and active_cancel():

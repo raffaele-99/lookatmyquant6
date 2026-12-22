@@ -42,7 +42,7 @@ class _TrellisWindow:
         a(f"const uint bit_base = ({self.chunks - 1}u - ({chunk})) * {self.bits}u;")
         a("const uint word_base = bit_base >> 5;")
 
-    def emit_states(self, a, row_ptr: str) -> list[str]:
+    def emit_words(self, a, row_ptr: str) -> None:
         # Align the little-endian window once. Each state then uses constant register
         # indices and shifts. A 16-column chunk needs at most four loads, even at 5 bpw.
         span = self.offsets[0] + 12
@@ -58,6 +58,17 @@ class _TrellisWindow:
                 if i + 1 < loads:
                     val += f" | ((bit_base & 31u) ? raw{i + 1} << (32u - (bit_base & 31u)) : 0u)"
             a(f"const uint w{i} = {val};")
+
+    @staticmethod
+    def extract(bit: int, width: int) -> str:
+        wi, off = divmod(bit, 32)
+        if off + width <= 32:
+            return f"extract_bits(w{wi}, {off}u, {width}u)"
+        lo = 32 - off
+        return f"insert_bits(extract_bits(w{wi}, {off}u, {lo}u), w{wi + 1}, {lo}u, {width - lo}u)"
+
+    def emit_states(self, a, row_ptr: str) -> list[str]:
+        self.emit_words(a, row_ptr)
         states = []
         for bit in self.offsets:
             wi, off = divmod(bit, 32)

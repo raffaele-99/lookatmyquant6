@@ -8,7 +8,8 @@ import numpy as np
 
 from ..common.dense_stage import _u32
 from .codec import Qwen4Config, normalize_qwen4_kv
-from .kernels import _q4_gdn_rollback_ab_k, _q4_gdn_step_multi_k
+from .kernels import _q4_gdn_rollback_ab_k, _q4_gdn_rollback_path_ab_k, _q4_gdn_step_multi_k
+from .live_kv import Qwen4SympQE8Layer
 
 
 def _grown_capacity(cap: int, needed: int, alignment: int = 1) -> int:
@@ -114,10 +115,12 @@ class Qwen4CacheMLX:
         cfg: Qwen4Config,
         max_seq: int = 2048,
         kv_mode: str | None = None,
+        live_kv_mode: str = "off",
     ):
         self.cfg = cfg
         self.kv_mode = normalize_qwen4_kv(kv_mode, cuda=False)
         self.bits = {"bf16": 0, "q8_0": 8, "q4_0": 4}[self.kv_mode]
+        self.live_kv_mode = "e8" if live_kv_mode == "e8" else "off"
         self.raw_ring = max(8, 2 * cfg.indexer_compress_ratio)
         gs = cfg.indexer_compress_ratio
         self.cap = ((max(64, int(max_seq)) + gs - 1) // gs) * gs
@@ -135,6 +138,7 @@ class Qwen4CacheMLX:
         self.v_scale: dict[int, mx.array] = {}
         self.k_bias: dict[int, mx.array] = {}
         self.v_bias: dict[int, mx.array] = {}
+        self.live_kv: dict[int, Qwen4SympQE8Layer] = {}
         self.qsa_k_raw: dict[int, mx.array | None] = {}
         self.qsa_k_cmp: dict[int, mx.array | None] = {}
         self.ple_ctx: dict[int, np.ndarray | None] = {}
@@ -144,9 +148,10 @@ class Qwen4CacheMLX:
         self.gdn_conv_hist: dict[int, list[mx.array] | mx.array | tuple[mx.array, mx.array]] = {}
         self.gdn_rec_hist: dict[int, list[mx.array]] = {}
         self.gdn_rec_rollback: dict[int, tuple] = {}
-        self.ple_conv_hist: dict[int, list[mx.array]] = {}
+        self.ple_conv_hist: dict[int, list[mx.array] | tuple[mx.array, mx.array]] = {}
         self.qsa_raw_hist: dict[int, tuple[mx.array, mx.array]] = {}
-        self.ple_ctx_hist: dict[int, np.ndarray] = {}
+        self.qsa_tree_hist: dict[int, tuple] = {}
+        self.ple_ctx_hist: dict[int, np.ndarray | tuple[np.ndarray, np.ndarray]] = {}
 
     def clear_verify_history(self) -> None:
         self.gdn_conv_hist.clear()
@@ -154,7 +159,84 @@ class Qwen4CacheMLX:
         self.gdn_rec_rollback.clear()
         self.ple_conv_hist.clear()
         self.qsa_raw_hist.clear()
+        self.qsa_tree_hist.clear()
         self.ple_ctx_hist.clear()
+
+    def commit_tree_verify(
+        self,
+        path_nodes: list[int],
+        start_pos: int,
+        *,
+        layers: list[Any],
+        cos_table: mx.array,
+        sin_table: mx.array,
+    ) -> None:
+        """Bit-exact commit of ANY accepted tree path across GDN, PLE, QSA KV, and QSA indexer."""
+        n_keep = len(path_nodes)
+        path_mx = mx.array(path_nodes, dtype=mx.uint32)
+        path_i32 = mx.array(path_nodes, dtype=mx.int32)
+        is_linear_prefix = path_nodes == list(range(n_keep))
+
+        for li, hl in self.gdn_conv_hist.items():
+            assert isinstance(hl, tuple)
+            prev, inputs = hl
+            seq = inputs[path_i32]
+            if n_keep >= 3:
+                self.gdn_conv[li] = seq[-3:][None]
+            else:
+                self.gdn_conv[li] = mx.concatenate([prev[n_keep:], seq], axis=0)[None]
+        for li, hl in self.gdn_rec_hist.items():
+            self.gdn_rec[li] = hl[path_nodes[-1]]
+        for li, rb in self.gdn_rec_rollback.items():
+            S_prev, x_gdn, ab_f, A_exp_neg, dt_bias, HK, HV, DK, DV = rb
+            (S_kept,) = _q4_gdn_rollback_path_ab_k(
+                inputs=[x_gdn, ab_f, A_exp_neg, dt_bias, S_prev, path_mx, _u32(n_keep)],
+                template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+                grid=(32, DV, HV),
+                threadgroup=(32, 8, 1),
+                output_shapes=[(HV, DV, DK)],
+                output_dtypes=[mx.float32],
+            )
+            self.gdn_rec[li] = mx.expand_dims(S_kept, axis=0)
+        for li, ph in self.ple_conv_hist.items():
+            assert isinstance(ph, tuple)
+            st_init, gv_norm = ph
+            st_len = int(st_init.shape[1])
+            seq = gv_norm[:, path_i32, :]
+            if n_keep >= st_len:
+                self.ple_conv[li] = mx.array(seq[:, -st_len:, :])
+            else:
+                self.ple_conv[li] = mx.concatenate([st_init[:, n_keep:, :], seq], axis=1)
+        for li, pch in self.ple_ctx_hist.items():
+            assert isinstance(pch, tuple)
+            prev_ctx, ids_np = pch
+            ctx_len = self.cfg.ngram_size - 1
+            kept_ids = ids_np[:, path_nodes]
+            full = np.concatenate([prev_ctx, kept_ids], axis=1)
+            self.ple_ctx[li] = full[:, -ctx_len:].copy()
+
+        # Compact QSA KV (only if an alternate branch won) and update indexer ring/groups along path.
+        for li, (ring_old, ik_tree, k_new, v_new, cos_t, sin_t, custom_rope) in self.qsa_tree_hist.items():
+            if not is_linear_prefix:
+                self.append_kv(li, start_pos, k_new[:, :, path_i32, :], v_new[:, :, path_i32, :], allow_flush=False)
+            self.qsa_k_raw[li] = ring_old
+            layers[li]._update_qsa_indexer(
+                ik_tree[:, path_i32, :],
+                cos_t[:, path_i32, :],
+                sin_t[:, path_i32, :],
+                cos_table,
+                sin_table,
+                self,
+                start_pos=start_pos,
+                record_hist=False,
+                custom_rope=custom_rope,
+            )
+
+        self.seen_tokens = start_pos + n_keep
+        if self.live_kv_mode == "e8":
+            for lv in self.live_kv.values():
+                lv.truncate(self.seen_tokens)
+        self.clear_verify_history()
 
     def rollback_verify(
         self,
@@ -213,7 +295,52 @@ class Qwen4CacheMLX:
                 seq = np.concatenate([prev[0], np.asarray(kept_ids, dtype=np.int64)])
                 self.ple_ctx[li] = seq[-ctx_len:].reshape(1, ctx_len).copy()
         self.seen_tokens = start_pos + n_keep
+        if self.live_kv_mode == "e8":
+            for lv in self.live_kv.values():
+                lv.truncate(self.seen_tokens)
         self.clear_verify_history()
+
+    def enable_live_kv(self, mode: str = "e8") -> None:
+        """Enable `SympQ-E8` live KV compression, migrating any existing uncompressed KV layers."""
+        if mode != "e8" or self.live_kv_mode == "e8":
+            return
+        self.live_kv_mode = "e8"
+        if not self.k_cache:
+            return
+        seen = self.seen_tokens
+        layers = sorted(self.k_cache.keys())
+        for li in layers:
+            lv = Qwen4SympQE8Layer()
+            if seen > 0:
+                step = 8192
+                for p in range(0, seen, step):
+                    q = min(seen, p + step)
+                    if self.bits:
+                        k_bf = mx.dequantize(
+                            self.k_cache[li][:, :, p:q],
+                            self.k_scale[li][:, :, p:q],
+                            self.k_bias[li][:, :, p:q],
+                            group_size=32,
+                            bits=self.bits,
+                        )
+                        v_bf = mx.dequantize(
+                            self.v_cache[li][:, :, p:q],
+                            self.v_scale[li][:, :, p:q],
+                            self.v_bias[li][:, :, p:q],
+                            group_size=32,
+                            bits=self.bits,
+                        )
+                    else:
+                        k_bf = self.k_cache[li][:, :, p:q]
+                        v_bf = self.v_cache[li][:, :, p:q]
+                    lv.append(p, k_bf, v_bf, allow_flush=True)
+                    del k_bf, v_bf
+            self.live_kv[li] = lv
+            for name in self._kv_names:
+                getattr(self, name).pop(li, None)
+            if seen >= 32768:
+                mx.clear_cache()
+        mx.clear_cache()
 
     def _capacity_for(self, needed: int) -> int:
         if needed <= self.cap:
@@ -225,10 +352,11 @@ class Qwen4CacheMLX:
             return
         gs = self.cfg.indexer_compress_ratio
         new_cap = self._capacity_for(needed)
-        for name in self._kv_names:
-            buffers = getattr(self, name)
-            for li in buffers:
-                buffers[li] = _pad_capacity(buffers[li], 2, new_cap)
+        if self.live_kv_mode != "e8":
+            for name in self._kv_names:
+                buffers = getattr(self, name)
+                for li in buffers:
+                    buffers[li] = _pad_capacity(buffers[li], 2, new_cap)
         for li in self.qsa_k_cmp:
             self.qsa_k_cmp[li] = _pad_capacity(self.qsa_k_cmp[li], 1, new_cap // gs)
         self.cap = new_cap
@@ -238,16 +366,28 @@ class Qwen4CacheMLX:
         cfg = self.cfg
         gs = cfg.indexer_compress_ratio
         capacity = self._capacity_for(needed)
+        layers = cfg.layer_types.count("full_attention")
+        groups = (capacity * layers - self.cap * len(self.qsa_k_cmp)) // gs
+        if self.live_kv_mode == "e8":
+            # Compressed SympQ-E8 payload (~625 B/tok/layer across 2 heads) + bounded 5.3 MB tail/layer.
+            cur_live = sum(lv.nbytes() for lv in self.live_kv.values())
+            est_live = layers * (int(needed) * 630 + (6 << 20))
+            return max(0, est_live - cur_live) + batch_size * groups * cfg.indexer_head_dim * 2
         width = cfg.num_key_value_heads * cfg.head_dim
         # Quantised rows store a 16-bit scale and bias per group of 32.
         row = width * self.bits // 8 + width // 32 * 4 if self.bits else width * 2
-        layers = cfg.layer_types.count("full_attention")
         kv_rows = capacity * layers - self.cap * len(self.k_cache)
-        groups = (capacity * layers - self.cap * len(self.qsa_k_cmp)) // gs
         return batch_size * (kv_rows * 2 * row + groups * cfg.indexer_head_dim * 2)
 
-    def append_kv(self, li: int, start: int, k: mx.array, v: mx.array):
+    def append_kv(self, li: int, start: int, k: mx.array, v: mx.array, *, allow_flush: bool = True):
         """Append a chunk and return packed K/V components, still at cache capacity."""
+        if self.live_kv_mode == "e8":
+            lv = self.live_kv.get(li)
+            if lv is None:
+                lv = Qwen4SympQE8Layer()
+                self.live_kv[li] = lv
+            lv.append(start, k, v, allow_flush=allow_flush)
+            return None, None
         stored = []
         for x, names in ((k, self._kv_names[:3]), (v, self._kv_names[3:])):
             parts = mx.quantize(x, group_size=32, bits=self.bits) if self.bits else (x,)
@@ -266,8 +406,10 @@ class Qwen4CacheMLX:
         self.qsa_k_raw[li] = _write_ring(ring, raw, start)
 
     def materialize(self, *outputs) -> None:
+        live_arrays = [a for lv in self.live_kv.values() for a in lv.pending_arrays()]
         mx.eval(
             *outputs,
+            *live_arrays,
             self.gdn_rec,
             self.gdn_conv,
             self.ple_conv,
@@ -295,6 +437,9 @@ class Qwen4CacheMLX:
         self.gdn_rec = dict(snap["gdn_rec"])
         self.ple_ctx = {k: None if v is None else v.copy() for k, v in snap["ple_ctx"].items()}
         self.ple_conv = {li: None if a is None else mx.array(a) for li, a in snap["ple_conv"].items()}
+        if self.live_kv_mode == "e8":
+            for lv in self.live_kv.values():
+                lv.truncate(self.seen_tokens)
         self.clear_verify_history()
 
     def snapshot_cpu(self, n_tokens: int | None = None) -> dict[str, Any]:
@@ -303,9 +448,14 @@ class Qwen4CacheMLX:
         if n_tokens is not None and n_tokens != seen:
             raise ValueError("Qwen4 snapshots must be taken at the current token boundary")
         snap = self.clone_state()
-        snap.update(seen_tokens=seen, kv_mode=self.kv_mode)
-        for name in self._kv_names:
-            snap[name] = {li: mx.array(a[:, :, :seen]) for li, a in getattr(self, name).items()}
+        snap.update(seen_tokens=seen, kv_mode=self.kv_mode, live_kv_mode=self.live_kv_mode)
+        if self.live_kv_mode == "e8":
+            for name in self._kv_names:
+                snap[name] = {}
+            snap["live_kv"] = {li: lv.snapshot_cpu() for li, lv in self.live_kv.items()}
+        else:
+            for name in self._kv_names:
+                snap[name] = {li: mx.array(a[:, :, :seen]) for li, a in getattr(self, name).items()}
         groups = seen // self.cfg.indexer_compress_ratio
         snap["qsa_k_cmp"] = {li: mx.array(a[:, :groups]) for li, a in self.qsa_k_cmp.items()}
         # Convolution tails may be small views of whole prefill chunks.
@@ -319,8 +469,16 @@ class Qwen4CacheMLX:
             raise ValueError("Qwen4 snapshot KV mode differs from the active cache")
         gs = self.cfg.indexer_compress_ratio
         self.cap = max(self.cap, ((snap["seen_tokens"] + gs - 1) // gs) * gs)
-        for name in self._kv_names:
-            setattr(self, name, {li: _pad_capacity(a, 2, self.cap) for li, a in snap[name].items()})
+        if snap.get("live_kv_mode") == "e8":
+            self.live_kv_mode = "e8"
+            for name in self._kv_names:
+                setattr(self, name, {})
+            self.live_kv = {li: Qwen4SympQE8Layer.from_snapshot(s) for li, s in snap.get("live_kv", {}).items()}
+        else:
+            self.live_kv_mode = "off"
+            self.live_kv = {}
+            for name in self._kv_names:
+                setattr(self, name, {li: _pad_capacity(a, 2, self.cap) for li, a in snap[name].items()})
         self.qsa_k_cmp = {li: _pad_capacity(a, 1, self.cap // gs) for li, a in snap["qsa_k_cmp"].items()}
         self.restore_state(snap)
         self.clear_verify_history()

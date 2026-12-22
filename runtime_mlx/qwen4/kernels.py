@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import mlx.core as mx
+import numpy as np
 
 from ..common.metal_ops import (
     gdn_pre_dyn_kernel as _q4_gdn_pre_dyn_k,
     gdn_pre_dyn_tiled_kernel as _q4_gdn_pre_dyn_tiled_k,
     gdn_pre_kernel as _q4_gdn_pre_k,
     gdn_pre_multi_kernel as _q4_gdn_pre_multi_k,
+    gdn_pre_tree_kernel as _q4_gdn_pre_tree_k,
     gdn_rollback_ab_kernel as _q4_gdn_rollback_ab_k,
+    gdn_rollback_path_ab_kernel as _q4_gdn_rollback_path_ab_k,
     gdn_step_ab_kernel as _q4_gdn_step_ab_k,
     gdn_step_dyn_ab_kernel as _q4_gdn_step_dyn_ab_k,
     gdn_step_dyn_kernel as _q4_gdn_step_dyn_k,
@@ -16,6 +19,7 @@ from ..common.metal_ops import (
     gdn_step_multi_ab_kernel as _q4_gdn_step_multi_ab_k,
     gdn_step_multi_kernel as _q4_gdn_step_multi_k,
     gdn_step_tiled_ab_kernel as _q4_gdn_step_tiled_ab_k,
+    gdn_step_tree_ab_kernel as _q4_gdn_step_tree_ab_k,
     get_gdn_post_kernel as _get_q4_gdn_post_k,
     make_sparse_gather_sdpa_kernel as _make_qsa_sdpa_kernel,
     qsa_score_kernel as _q4_qsa_score_k,
@@ -394,6 +398,359 @@ def _qsa_attention(
     )
 
 
+def _qsa_live_kv_attention(
+    q: mx.array,
+    iq: mx.array,
+    groups: mx.array,
+    live_layer,
+    *,
+    start: int,
+    gs: int,
+    budget: int,
+) -> mx.array:
+    """Qwen Sparse Attention over a live `Qwen4SympQE8Layer` (dense tail or zero-sync GPU LRU E8)."""
+    length = int(q.shape[2])
+    end = start + length
+    if end <= budget and live_layer.n_compressed == 0:
+        return live_layer.dense_causal_attention(q, start=start, end=end)
+
+    h_idx, d_idx = int(iq.shape[2]), int(iq.shape[3])
+    use_fused_score = (
+        mx.default_device() == mx.gpu
+        and (d_idx % 32) == 0
+        and d_idx > 0
+        and h_idx * d_idx <= 4096
+        and (end // gs) > (budget // gs)
+    )
+    groups_c = mx.contiguous(groups) if use_fused_score else groups
+    keys_f32_t = (
+        None
+        if (use_fused_score or end // gs <= budget // gs)
+        else groups[:, : end // gs].astype(mx.float32).transpose(0, 2, 1)
+    )
+    n_groups_max = max(1, end // gs)
+    score_row_bytes = n_groups_max * 4 if use_fused_score else (h_idx * n_groups_max * 4)
+    score_tile = max(4, min(64, (16 << 20) // max(1, score_row_bytes)))
+    vector = use_fused_score and h_idx == 4 and iq.shape[-1] == 128
+    if length <= 8:
+        group_ids, counts = _select_qsa_indices(
+            iq, groups_c, keys_f32_t, None,
+            b=1, t=0, n=length, length=length, start=start, end=end, gs=gs, budget=budget,
+            use_fused_score=use_fused_score, allow_argpartition=True,
+        )
+        return live_layer.sparse_attention_tile(q, group_ids, counts, gs=gs)
+
+    # Prefill path: batch score tiles into slabs of up to 256 queries so unique E8 groups
+    # are decoded once per slab via O(1) group bitmap + Transform-Space prefill SDPA.
+    outputs = []
+    slab_gids: list[mx.array] = []
+    slab_counts: list[mx.array] = []
+    slab_start = 0
+    slab_len = 0
+    slab_keep = 0
+
+    def _flush_slab() -> None:
+        nonlocal slab_len, slab_keep
+        if not slab_gids:
+            return
+        g_cat = slab_gids[0] if len(slab_gids) == 1 else mx.concatenate(slab_gids, axis=1)
+        c_cat = slab_counts[0] if len(slab_counts) == 1 else mx.concatenate(slab_counts, axis=1)
+        q_sub = q if (slab_start == 0 and slab_len == length) else q[:, :, slab_start : slab_start + slab_len]
+        outputs.append(live_layer.sparse_prefill_slab(q_sub, g_cat, c_cat, gs=gs))
+        slab_gids.clear()
+        slab_counts.clear()
+        slab_len = 0
+        slab_keep = 0
+
+    for t, n in _qsa_score_tiles(length, score_tile, vector):
+        group_ids, counts = _select_qsa_indices(
+            iq, groups_c, keys_f32_t, None,
+            b=1, t=t, n=n, length=length, start=start, end=end, gs=gs, budget=budget,
+            use_fused_score=use_fused_score, allow_argpartition=True,
+        )
+        cur_keep = int(group_ids.shape[-1])
+        if slab_gids and (slab_len + n > 256 or cur_keep != slab_keep):
+            _flush_slab()
+        if not slab_gids:
+            slab_start = t
+            slab_keep = cur_keep
+        slab_gids.append(group_ids)
+        slab_counts.append(counts)
+        slab_len += n
+    _flush_slab()
+    return outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=2)
+
+
+def build_qwen4_tree_plan(tree, *, start_pos: int, delta: int = 0) -> dict:
+    """Precompute shared GDN/QSA/PLE index tables for one DFS-preorder `SpecTree` (`T <= 16`)."""
+    t_size = int(tree.size)
+    parents = list(tree.parents)
+    child_counts = list(tree.child_counts)
+    depths = [0] * t_size
+    for u in range(1, t_size):
+        depths[u] = depths[parents[u]] + 1
+    rope_pos = [start_pos + delta + d for d in depths]
+    gdn_anc = np.empty((t_size, 3), dtype=np.int32)
+    anc_paths: list[list[int]] = []
+    for u in range(t_size):
+        a2 = parents[u]
+        a1 = parents[a2] if a2 >= 0 else a2 - 1
+        a0 = parents[a1] if a1 >= 0 else a1 - 1
+        gdn_anc[u, 0] = a0
+        gdn_anc[u, 1] = a1
+        gdn_anc[u, 2] = a2
+        anc_paths.append(tree.path_to(u))
+    return {
+        "tree": tree,
+        "size": t_size,
+        "parents": parents,
+        "child_counts": child_counts,
+        "depths": depths,
+        "max_depth": max(depths),
+        "rope_pos": rope_pos,
+        "anc_paths": anc_paths,
+        "tree_mask": list(tree.tree_mask),
+        "max_stack": int(tree.max_stack),
+        "parents_mx": mx.array(parents, dtype=mx.int32),
+        "child_counts_mx": mx.array(child_counts, dtype=mx.uint32),
+        "gdn_conv_anc_mx": mx.array(gdn_anc, dtype=mx.int32),
+    }
+
+
+def _qsa_tree_attention(
+    q: mx.array,
+    iq: mx.array,
+    ik_tree: mx.array,
+    groups: mx.array | None,
+    raw_ring_old: mx.array | None,
+    k_parts: list[mx.array] | tuple | None,
+    v_parts: list[mx.array] | tuple | None,
+    live_layer,
+    *,
+    start: int,
+    gs: int,
+    budget: int,
+    bits: int,
+    tree_plan: dict,
+    idx_k_norm: mx.array,
+    eps: float,
+    cos_table: mx.array,
+    sin_table: mx.array,
+    delta: int,
+    raw_ring_size: int,
+    apply_rope_fn,
+    rms_norm_fn,
+) -> mx.array:
+    """Bit-exact QSA attention for a compact DFS-preorder verification tree (`T <= 16`)."""
+    t_size = int(tree_plan["size"])
+    max_end = start + int(tree_plan["max_depth"]) + 1
+    scale = int(q.shape[-1]) ** -0.5
+
+    # Dense causal-tree path when every node's logical sequence fits within `budget`.
+    if max_end <= budget and (live_layer is None or live_layer.n_compressed == 0):
+        total_kv = start + t_size
+        if live_layer is not None:
+            from ..common.kv_tans import fp8_e8m0_to_f32_mx
+            k_all = fp8_e8m0_to_f32_mx(live_layer.tail_k[:, :total_kv], live_layer.tail_ks[:, :total_kv]).astype(mx.bfloat16)[None]
+            v_all = fp8_e8m0_to_f32_mx(live_layer.tail_v[:, :total_kv], live_layer.tail_vs[:, :total_kv]).astype(mx.bfloat16)[None]
+        else:
+            assert k_parts is not None and v_parts is not None
+            k_all = _unpack_kv([a[:, :, :total_kv] for a in k_parts], bits)
+            v_all = _unpack_kv([a[:, :, :total_kv] for a in v_parts], bits)
+        mask_np = np.zeros((t_size, total_kv), dtype=bool)
+        if start > 0:
+            mask_np[:, :start] = True
+        for u, m_bits in enumerate(tree_plan["tree_mask"]):
+            for anc in range(t_size):
+                if (m_bits >> anc) & 1:
+                    mask_np[u, start + anc] = True
+        return mx.fast.scaled_dot_product_attention(
+            q, k_all, v_all, scale=scale, mask=mx.array(mask_np)[None, None, :, :],
+        )
+
+    # Sparse QSA tree path (`ctx > budget`): exact per-node top-k selection including any
+    # newly completed 4-token groups along each branch's ancestor path!
+    g_past = start // gs
+    rem_past = start % gs
+    keep = min(budget // gs, g_past)
+    is_gpu = mx.default_device() == mx.gpu
+    h_idx, d_idx = int(iq.shape[2]), int(iq.shape[3])
+
+    # Extract pre-tree partial-group raw indexer keys [g_past*gs .. start-1] (0..3 rows).
+    if rem_past > 0:
+        assert raw_ring_old is not None
+        prev_slots = mx.arange(g_past * gs, start) % raw_ring_size
+        ik_pre = mx.take(raw_ring_old, prev_slots, axis=1)[0, :, :d_idx]  # (rem_past, d_idx)
+    else:
+        ik_pre = None
+
+    # Build exact per-node sequence of tokens from `g_past * gs` up to node `u`.
+    anc_paths: list[list[int]] = tree_plan["anc_paths"]
+    max_extra_g = 0
+    node_extra_groups: list[list[list[int]]] = []  # physical cache slots for each extra group
+    node_tails: list[list[int]] = []               # physical cache slots for partial tail
+    extra_group_ik: list[tuple[int, int, mx.array, int]] = []  # (node_u, g_rel, 4xD ik, first_abs_pos)
+    for u in range(t_size):
+        phys_seq = list(range(g_past * gs, start)) + [start + anc for anc in anc_paths[u]]
+        n_eg = len(phys_seq) // gs
+        if n_eg > max_extra_g:
+            max_extra_g = n_eg
+        eg_list: list[list[int]] = []
+        for g_rel in range(n_eg):
+            grp_phys = phys_seq[g_rel * gs : (g_rel + 1) * gs]
+            eg_list.append(grp_phys)
+            # Gather exact 4 raw `ik` rows (from `ik_pre` if < start else `ik_tree[0, p - start]`).
+            rows_ik = []
+            for p_slot in grp_phys:
+                if p_slot < start:
+                    assert ik_pre is not None
+                    rows_ik.append(ik_pre[p_slot - g_past * gs])
+                else:
+                    rows_ik.append(ik_tree[0, p_slot - start])
+            first_abs = (g_past + g_rel) * gs + delta
+            extra_group_ik.append((u, g_rel, mx.stack(rows_ik, axis=0), first_abs))
+        node_extra_groups.append(eg_list)
+        node_tails.append(phys_seq[n_eg * gs :])
+
+    # Score all `t_size` queries against `g_past` shared past groups in ONE kernel call.
+    assert groups is not None
+    use_fused_score = (
+        is_gpu and (d_idx % 32) == 0 and d_idx > 0 and h_idx * d_idx <= 4096 and g_past > 0
+    )
+    if g_past > 0:
+        if use_fused_score:
+            comp_i32 = mx.full((t_size,), g_past, dtype=mx.int32)
+            groups_c = mx.contiguous(groups)
+            if h_idx == 4 and d_idx == 128 and t_size > 1:
+                rows = next((r for r in (4, 3, 2) if t_size % r == 0), 4)
+                threads = 128
+                grid = (((g_past + 63) // 64) * threads, (t_size + rows - 1) // rows, 1)
+                scores_past = qsa_score_multi_kernel(
+                    inputs=[mx.contiguous(iq), groups_c, comp_i32, _u32(g_past, t_size)],
+                    template=[("R", rows), ("PARTIAL", bool(t_size % rows))],
+                    grid=grid, threadgroup=(threads, 1, 1),
+                    output_shapes=[(1, t_size, g_past)], output_dtypes=[mx.float32],
+                )[0]
+            else:
+                scores_past = _q4_qsa_score_k(
+                    inputs=[mx.contiguous(iq), groups_c, comp_i32, _u32(g_past, t_size)],
+                    template=[("H", h_idx), ("D", d_idx)],
+                    grid=(((g_past + 31) // 32) * 256, t_size, 1), threadgroup=(256, 1, 1),
+                    output_shapes=[(1, t_size, g_past)], output_dtypes=[mx.float32],
+                )[0]
+        else:
+            keys_f32_t = groups[:, :g_past].astype(mx.float32).transpose(0, 2, 1)
+            iq_tile = iq.reshape(1, t_size * h_idx, -1).astype(mx.float32)
+            scores_past = mx.maximum(iq_tile @ keys_f32_t, 0).reshape(1, t_size, h_idx, g_past).sum(axis=2)
+    else:
+        scores_past = mx.zeros((1, t_size, 0), dtype=mx.float32)
+
+    # Append exact scores for the <= 2 newly completed per-branch groups (literally <= 16 vectors).
+    if max_extra_g > 0 and extra_group_ik:
+        stacked_raw = mx.stack([item[2] for item in extra_group_ik], axis=0)  # (M, gs, d_idx)
+        pooled = mx.mean(stacked_raw.astype(mx.float32), axis=1).astype(ik_tree.dtype)  # (M, d_idx)
+        pooled = rms_norm_fn(pooled, idx_k_norm, eps)
+        pos_mx = mx.array([item[3] for item in extra_group_ik], dtype=mx.int32)
+        g_cos = cos_table[pos_mx][None]  # (1, M, rope_dim)
+        g_sin = sin_table[pos_mx][None]
+        pooled_r = apply_rope_fn(pooled[None, :, None, :], None, g_cos, g_sin, axis=2)[0, :, 0, :].astype(mx.float32)
+        iq_f32 = iq[0].astype(mx.float32)  # (T, H_idx, D_idx)
+        u_idx = mx.array([item[0] for item in extra_group_ik], dtype=mx.int32)
+        # ReLU(iq[u] @ pooled_r[m]).sum(head)
+        dots = mx.maximum(mx.sum(iq_f32[u_idx] * pooled_r[:, None, :], axis=-1), 0.0).sum(axis=-1)
+        extra_np = np.full((t_size, max_extra_g), -np.inf, dtype=np.float32)
+        dots_np = np.asarray(dots, dtype=np.float32)
+        for m_i, (u_i, g_rel, _, _) in enumerate(extra_group_ik):
+            extra_np[u_i, g_rel] = dots_np[m_i]
+        scores_all = mx.concatenate([scores_past, mx.array(extra_np)[None]], axis=-1)
+    else:
+        scores_all = scores_past
+
+    total_g = int(scores_all.shape[-1])
+    keep_eff = min(budget // gs, total_g)
+    if keep_eff == total_g:
+        sel_g = mx.broadcast_to(mx.arange(total_g, dtype=mx.int32), (1, t_size, keep_eff))
+    else:
+        ranked = block_topk_indices(scores_all, keep_eff)
+        if ranked is not None:
+            sel_g = ranked.astype(mx.int32)
+        elif total_g > 2048:
+            sel_g = mx.argpartition(-scores_all, keep_eff, axis=-1)[..., :keep_eff].astype(mx.int32)
+        else:
+            sel_g = mx.argsort(-scores_all, axis=-1)[..., :keep_eff].astype(mx.int32)
+
+    # Expand selected group IDs + per-node partial tails into exact physical cache indices.
+    k_sel = (keep_eff + 1) * gs
+    sel_g_np = np.asarray(sel_g[0], dtype=np.int32)  # (T, keep_eff)
+    idx_np = np.zeros((1, t_size, k_sel), dtype=np.int32)
+    val_np = np.zeros((1, t_size, k_sel), dtype=np.uint8)
+    offs_4 = np.arange(gs, dtype=np.int32)
+    for u in range(t_size):
+        g_row = sel_g_np[u]
+        n_eg = len(node_extra_groups[u])
+        valid_g = (g_row >= 0) & (g_row < g_past + n_eg)
+        # Fast vectorized fill for past groups `< g_past`
+        past_m = valid_g & (g_row < g_past)
+        if np.any(past_m):
+            p_pos = np.flatnonzero(past_m)
+            toks = (g_row[p_pos, None] * gs + offs_4[None, :]).reshape(-1)
+            dst_cols = (p_pos[:, None] * gs + offs_4[None, :]).reshape(-1)
+            idx_np[0, u, dst_cols] = toks
+            val_np[0, u, dst_cols] = 1
+        extra_m = valid_g & (g_row >= g_past)
+        if np.any(extra_m):
+            for col in np.flatnonzero(extra_m).tolist():
+                grp_phys = node_extra_groups[u][int(g_row[col]) - g_past]
+                base_c = col * gs
+                for j, p_slot in enumerate(grp_phys):
+                    idx_np[0, u, base_c + j] = p_slot
+                    val_np[0, u, base_c + j] = 1
+        tail_phys = node_tails[u]
+        t_base = keep_eff * gs
+        for j, p_slot in enumerate(tail_phys):
+            idx_np[0, u, t_base + j] = p_slot
+            val_np[0, u, t_base + j] = 1
+
+    if live_layer is not None:
+        sel_u32 = np.where(val_np != 0, idx_np.astype(np.uint32), np.uint32(0xFFFFFFFF))
+        if live_layer.n_compressed == 0:
+            return live_layer._sparse_fp8_explicit(q, mx.array(sel_u32, mx.uint32))
+        return live_layer._sparse_decode_zerosync(q, mx.array(sel_u32, mx.uint32))
+
+    assert k_parts is not None and v_parts is not None
+    idx_mx = mx.array(idx_np, dtype=mx.int32)
+    val_mx = mx.array(val_np, dtype=mx.uint8)
+    use_fast_qsa = (
+        int(q.shape[1]) == 16
+        and int(k_parts[0].shape[1]) == 2
+        and int(q.shape[-1]) == 256
+        and bits in (0, 4, 8)
+        and q.dtype == mx.bfloat16
+        and is_gpu
+    )
+    if use_fast_qsa:
+        n_sp = 8
+        cap = int(k_parts[0].shape[2])
+        kern = _make_qsa_sdpa_kernel(bits, split_k=True, group_size=None)
+        o_p, lse_p = kern(
+            inputs=[mx.contiguous(q), *k_parts, *v_parts, idx_mx, val_mx, _u32(t_size, k_sel, cap, n_sp)],
+            grid=(256, t_size * 2, n_sp),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n_sp, 16, t_size, 256), (n_sp, 16, t_size)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        return _qsa_split_merge_c(o_p, lse_p)
+
+    # CPU / generic fallback
+    kt = _gather_kv(k_parts, idx_mx, bits)
+    vt = _gather_kv(v_parts, idx_mx, bits)
+    qt = q.transpose(0, 2, 1, 3).reshape(t_size, int(q.shape[1]), 1, int(q.shape[-1]))
+    out = mx.fast.scaled_dot_product_attention(
+        qt, kt, vt, scale=scale, mask=(val_mx != 0).reshape(t_size, 1, 1, -1),
+    )
+    return out.reshape(1, t_size, int(q.shape[1]), int(q.shape[-1])).transpose(0, 2, 1, 3)
+
+
 __all__ = [
     "_gather_kv",
     "_get_q4_gdn_post_k",
@@ -402,7 +759,9 @@ __all__ = [
     "_q4_gdn_pre_dyn_tiled_k",
     "_q4_gdn_pre_k",
     "_q4_gdn_pre_multi_k",
+    "_q4_gdn_pre_tree_k",
     "_q4_gdn_rollback_ab_k",
+    "_q4_gdn_rollback_path_ab_k",
     "_q4_gdn_step_ab_k",
     "_q4_gdn_step_dyn_ab_k",
     "_q4_gdn_step_dyn_k",
@@ -410,12 +769,16 @@ __all__ = [
     "_q4_gdn_step_multi_ab_k",
     "_q4_gdn_step_multi_k",
     "_q4_gdn_step_tiled_ab_k",
+    "_q4_gdn_step_tree_ab_k",
     "_q4_hc_combine_norm_k",
     "_q4_qsa_score_k",
     "_q4_rht2048_k",
     "_q4_rht2048_multi_k",
     "_q4_swiglu_rht512_k",
     "_qsa_attention",
+    "_qsa_live_kv_attention",
     "_qsa_split_merge_c",
+    "_qsa_tree_attention",
     "_unpack_kv",
+    "build_qwen4_tree_plan",
 ]

@@ -30,6 +30,7 @@ from ..common.safetensors_stream import (
     stage_mlx_streaming as _stage_mlx_streaming,
     sweep_disk_cache_index,
 )
+from .live_kv import Qwen4SympQE8Layer
 
 MAX_QWEN4_DELTA_CHAIN = 8
 QWEN4_KV_NAMES = ("k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias")
@@ -230,21 +231,35 @@ def _plan_qwen4_cache_part(
     specs: list[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]] = []
     seen = int(_get("seen_tokens"))
     seen_field = seen if from_live else int(_get("seen"))
+    live_kv_mode = str(_get("live_kv_mode", "off"))
+    live_kv_dict = _get("live_kv") or {}
     p_seen = int(parent_meta["seen_tokens"]) if parent_meta is not None else 0
-    delta_kv = p_seen if (0 < p_seen <= seen) else 0
+    delta_kv = 0 if live_kv_mode == "e8" else (p_seen if (0 < p_seen <= seen) else 0)
 
     kv_layers: dict[str, list[int]] = {}
     empty_kv: dict[str, list[Any]] = {}
-    for name in QWEN4_KV_NAMES:
-        d = _get(name) or {}
-        layers = sorted(int(k) for k in d.keys())
-        kv_layers[name] = layers
-        for li in layers:
-            _append_delta_slice_spec(
-                specs, empty_kv,
-                tensor_key=f"{prefix}.{name}.{li}", empty_key=f"{name}.{li}",
-                arr=d[li], axis=2, start=delta_kv, end=seen,
-            )
+    live_kv_meta: dict[str, Any] = {}
+    if live_kv_mode == "e8":
+        for name in QWEN4_KV_NAMES:
+            kv_layers[name] = []
+        for li in sorted(int(k) for k in live_kv_dict.keys()):
+            lv = live_kv_dict[li]
+            lv_obj = lv if isinstance(lv, Qwen4SympQE8Layer) else Qwen4SympQE8Layer.from_snapshot(lv)
+            lv_tensors, lv_meta = lv_obj.export_state(f"{prefix}.lkv.{li}")
+            live_kv_meta[str(li)] = lv_meta
+            for tk, arr in lv_tensors.items():
+                specs.append((tk, tuple(int(x) for x in arr.shape), arr.dtype, lambda a=arr: a))
+    else:
+        for name in QWEN4_KV_NAMES:
+            d = _get(name) or {}
+            layers = sorted(int(k) for k in d.keys())
+            kv_layers[name] = layers
+            for li in layers:
+                _append_delta_slice_spec(
+                    specs, empty_kv,
+                    tensor_key=f"{prefix}.{name}.{li}", empty_key=f"{name}.{li}",
+                    arr=d[li], axis=2, start=delta_kv, end=seen,
+                )
 
     cmp_d = _get("qsa_k_cmp") or {}
     cmp_layers = sorted(int(k) for k in cmp_d.keys())
@@ -288,6 +303,7 @@ def _plan_qwen4_cache_part(
         "seen_tokens": seen,
         "rope_delta": int(_get("rope_delta", 0)),
         "kv_mode": str(_get("kv_mode")),
+        "live_kv_mode": live_kv_mode,
         "delta_kv": delta_kv,
         "cmp_groups": cur_groups,
         "delta_cmp": delta_cmp,
@@ -296,6 +312,8 @@ def _plan_qwen4_cache_part(
         "fixed_layers": fixed_layers,
         "ple_ctx": ple_ctx_meta,
     }
+    if live_kv_meta:
+        meta["live_kv_meta"] = live_kv_meta
     if empty_kv:
         meta["empty_kv"] = empty_kv
     if empty_cmp:
@@ -487,11 +505,13 @@ def _restore_qwen4_cache_part(
     """Reconstruct a `Qwen4CacheMLX` (or `Qwen4NativeMTPCacheMLX`) snapshot from a `[base, delta1, ...]` chain."""
     leaf_meta = chain_part_metas[-1]
     leaf_tensors = chain_tensors[-1]
+    live_kv_mode = str(leaf_meta.get("live_kv_mode", "off"))
     snap: dict[str, Any] = {
         "seen": int(leaf_meta["seen"]),
         "seen_tokens": int(leaf_meta["seen_tokens"]),
         "rope_delta": int(leaf_meta.get("rope_delta", 0)),
         "kv_mode": str(leaf_meta["kv_mode"]),
+        "live_kv_mode": live_kv_mode,
     }
 
     def _concat_chain(tk: str, delta_field: str, axis: int) -> mx.array | None:
@@ -506,18 +526,27 @@ def _restore_qwen4_cache_part(
             return None
         return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=axis)
 
-    empty_kv = leaf_meta.get("empty_kv") or {}
-    for name in QWEN4_KV_NAMES:
-        d: dict[int, mx.array] = {}
-        for li in leaf_meta["kv_layers"].get(name, ()):
-            arr = _concat_chain(f"{prefix}.{name}.{li}", "delta_kv", axis=2)
-            if arr is None and f"{name}.{li}" in empty_kv:
-                shp, dt = empty_kv[f"{name}.{li}"]
-                arr = mx.zeros(tuple(shp), dtype=_mx_dtype_from_str(dt))
-            if arr is None:
-                raise KeyError(f"Missing tensor {prefix}.{name}.{li} in disk prompt cache chain")
-            d[int(li)] = arr
-        snap[name] = d
+    if live_kv_mode == "e8":
+        for name in QWEN4_KV_NAMES:
+            snap[name] = {}
+        lkv_meta = leaf_meta.get("live_kv_meta") or {}
+        snap["live_kv"] = {
+            int(li): Qwen4SympQE8Layer.from_state(f"{prefix}.lkv.{li}", leaf_tensors, lmeta).snapshot_cpu()
+            for li, lmeta in lkv_meta.items()
+        }
+    else:
+        empty_kv = leaf_meta.get("empty_kv") or {}
+        for name in QWEN4_KV_NAMES:
+            d: dict[int, mx.array] = {}
+            for li in leaf_meta["kv_layers"].get(name, ()):
+                arr = _concat_chain(f"{prefix}.{name}.{li}", "delta_kv", axis=2)
+                if arr is None and f"{name}.{li}" in empty_kv:
+                    shp, dt = empty_kv[f"{name}.{li}"]
+                    arr = mx.zeros(tuple(shp), dtype=_mx_dtype_from_str(dt))
+                if arr is None:
+                    raise KeyError(f"Missing tensor {prefix}.{name}.{li} in disk prompt cache chain")
+                d[int(li)] = arr
+            snap[name] = d
 
     empty_cmp = leaf_meta.get("empty_cmp") or {}
     cmp_d: dict[int, mx.array] = {}
@@ -712,16 +741,38 @@ def _stream_restore_qwen4_cache_into(
             pending_eval.clear()
             pending_bytes = 0
 
-    empty_kv = leaf_meta.get("empty_kv") or {}
-    for name in QWEN4_KV_NAMES:
-        d: dict[int, mx.array] = {}
-        for li in leaf_meta["kv_layers"].get(name, ()):
-            arr = _stream_restore_grow_tensor(
-                chain_part_metas, opened_files, f"{prefix}.{name}.{li}", "delta_kv", 2, cap, empty_kv.get(f"{name}.{li}"),
-            )
-            d[int(li)] = arr
-            _queue_eval(arr)
-        setattr(target_cache, name, d)
+    leaf_fh, leaf_hdr, leaf_dbase = opened_files[-1]
+    live_kv_mode = str(leaf_meta.get("live_kv_mode", "off"))
+    if live_kv_mode == "e8":
+        target_cache.live_kv_mode = "e8"
+        for name in QWEN4_KV_NAMES:
+            setattr(target_cache, name, {})
+        lkv_meta = leaf_meta.get("live_kv_meta") or {}
+        lkv_restored: dict[int, Qwen4SympQE8Layer] = {}
+        for li_str, lmeta in lkv_meta.items():
+            pref_li = f"{prefix}.lkv.{li_str}."
+            t_dict = {
+                tk: _read_safetensors_tensor(leaf_fh, leaf_hdr, leaf_dbase, tk)
+                for tk in leaf_hdr
+                if tk.startswith(pref_li)
+            }
+            for arr in t_dict.values():
+                _queue_eval(arr)
+            lkv_restored[int(li_str)] = Qwen4SympQE8Layer.from_state(f"{prefix}.lkv.{li_str}", t_dict, lmeta)
+        target_cache.live_kv = lkv_restored
+    else:
+        target_cache.live_kv_mode = "off"
+        target_cache.live_kv = {}
+        empty_kv = leaf_meta.get("empty_kv") or {}
+        for name in QWEN4_KV_NAMES:
+            d: dict[int, mx.array] = {}
+            for li in leaf_meta["kv_layers"].get(name, ()):
+                arr = _stream_restore_grow_tensor(
+                    chain_part_metas, opened_files, f"{prefix}.{name}.{li}", "delta_kv", 2, cap, empty_kv.get(f"{name}.{li}"),
+                )
+                d[int(li)] = arr
+                _queue_eval(arr)
+            setattr(target_cache, name, d)
 
     empty_cmp = leaf_meta.get("empty_cmp") or {}
     cmp_d: dict[int, mx.array] = {}
@@ -733,7 +784,6 @@ def _stream_restore_qwen4_cache_into(
         _queue_eval(arr)
     target_cache.qsa_k_cmp = cmp_d
 
-    leaf_fh, leaf_hdr, leaf_dbase = opened_files[-1]
     fixed_nones = leaf_meta.get("fixed_nones") or {}
     for name in QWEN4_FIXED_NAMES:
         d_f: dict[int, mx.array | None] = {}

@@ -32,12 +32,17 @@ from .kernels import (
     _q4_gdn_pre_dyn_k,
     _q4_gdn_pre_dyn_tiled_k,
     _q4_gdn_pre_k,
+    _q4_gdn_pre_tree_k,
     _q4_gdn_step_ab_k,
     _q4_gdn_step_dyn_ab_k,
     _q4_gdn_step_tiled_ab_k,
+    _q4_gdn_step_tree_ab_k,
     _q4_hc_combine_norm_k,
     _qsa_attention,
+    _qsa_live_kv_attention,
+    _qsa_tree_attention,
 )
+from ..common.weight_codecs import bf12_exact_matmul
 from .linear import (
     FusedDenseStageMLX,
     PackedQwen4EmbedMLX,
@@ -47,6 +52,7 @@ from .linear import (
     _default_qwen4_gpu_embed,
     _dense_stage_item,
     _make_packed_linear,
+    _maybe_encode_bf12_dense,
     _packed_matvec_mx,
     default_qwen4_prefill_chunk,
 )
@@ -61,7 +67,9 @@ from .ops import (
     _hc_q_body_c,
     _hc_silu_div_c,
     _ple_gate_val_c,
+    _shared_swiglu_c,
     _steering_linear,
+    moe_route,
     qwen4_rms_norm_gated_mx,
     qwen4_rms_norm_mx,
 )
@@ -277,12 +285,23 @@ class Qwen4DecoderLayerMLX:
             qkvz_w = mx.concatenate([self.in_proj_qkv.codes, self.in_proj_z.codes], axis=0)
             qkv_split = self.in_proj_qkv.m
             mx.eval(qkvz_w)
-            self._qkvz_w = qkvz_w
+            qkvz_bf12 = _maybe_encode_bf12_dense(qkvz_w)
             self._qkvz_split = qkv_split
-            self.qkvz_fused = lambda x, _w=qkvz_w, _s=qkv_split: (
-                (y := _dense_linear(x, _w if _w.dtype == x.dtype else _w.astype(x.dtype)))[..., :_s],
-                y[..., _s:],
-            )
+            if qkvz_bf12 is not None:
+                self._qkvz_w = None
+                self._qkvz_bf12 = qkvz_bf12
+                del qkvz_w
+                self.qkvz_fused = lambda x, _m=qkvz_bf12, _s=qkv_split: (
+                    (y := bf12_exact_matmul(x.reshape(-1, x.shape[-1]), _m).astype(x.dtype).reshape(*x.shape[:-1], _m.rows))[..., :_s],
+                    y[..., _s:],
+                )
+            else:
+                self._qkvz_w = qkvz_w
+                self._qkvz_bf12 = None
+                self.qkvz_fused = lambda x, _w=qkvz_w, _s=qkv_split: (
+                    (y := _dense_linear(x, _w if _w.dtype == x.dtype else _w.astype(x.dtype)))[..., :_s],
+                    y[..., _s:],
+                )
             self.in_proj_qkv = None
             self.in_proj_z = None
             if dense_bits in (6, 8):
@@ -291,6 +310,8 @@ class Qwen4DecoderLayerMLX:
                     self.out_proj = rep_out
                 else:
                     self.out_proj._ensure_stage()
+            if isinstance(self.out_proj, PackedQwen4LinearMLX):
+                self.out_proj.try_pack_bf12()
         elif dense_bits in (6, 8):
             rep_qkvz = _maybe_repack_fused_mlx([self.in_proj_qkv, self.in_proj_z], bits=dense_bits)
             if rep_qkvz is not None:
@@ -309,7 +330,7 @@ class Qwen4DecoderLayerMLX:
 
         dense_eval = [
             lin.codes for lin in (self.in_proj_qkv, self.in_proj_z, self.out_proj)
-            if isinstance(lin, PackedQwen4LinearMLX) and lin.fmt == "fp16"
+            if isinstance(lin, PackedQwen4LinearMLX) and lin.fmt == "fp16" and lin.codes is not None
         ]
         if dense_eval:
             mx.eval(*dense_eval)
@@ -422,9 +443,13 @@ class Qwen4DecoderLayerMLX:
         else:
             self.qkv_fused = FusedDenseStageMLX([self.q_proj, self.k_proj, self.v_proj], fast_luts)
 
+        if isinstance(self.q_proj, PackedQwen4LinearMLX):
+            self.q_proj.try_pack_bf12()
+        if isinstance(self.o_proj, PackedQwen4LinearMLX):
+            self.o_proj.try_pack_bf12()
         dense_eval = [
             lin.codes for lin in (self.q_proj, self.o_proj, getattr(self, "k_proj", None), getattr(self, "v_proj", None))
-            if isinstance(lin, PackedQwen4LinearMLX) and lin.fmt == "fp16"
+            if isinstance(lin, PackedQwen4LinearMLX) and lin.fmt == "fp16" and lin.codes is not None
         ]
         if dense_eval:
             mx.eval(*dense_eval)
@@ -476,21 +501,68 @@ class Qwen4DecoderLayerMLX:
         rows = self.ple_reader.lookup_rows(ng_ids).reshape(B, T, self.cfg.ple_embed_dim)
         return rows, prev_ctx, new_ctx
 
+    def read_ple_tree(self, input_ids_np: np.ndarray, prev_ctx: np.ndarray | None, tree_plan: dict[str, Any]):
+        """Read and decode exact ancestor n-gram rows on CPU for a DFS-preorder `SpecTree`."""
+        B, T = input_ids_np.shape
+        assert B == 1
+        ngram_size = self.cfg.ngram_size
+        ctx_len = ngram_size - 1
+        if prev_ctx is None:
+            prev_ctx = np.full((1, ctx_len), self.cfg.eos_token_id, dtype=np.int64)
+        parents: list[int] = tree_plan["parents"]
+        ids = np.asarray(input_ids_np, dtype=np.int64)
+        mult = self.ple_mult
+        vsizes = self.ple_vsizes
+        offsets = self.ple_offsets
+        hpn = self.cfg.heads_per_ngram
+        eos_id = self.cfg.eos_token_id
+        ng_ids = np.empty((1, T, ctx_len * hpn), dtype=np.int64)
+        mixed = ids * mult[0]
+        previous = None
+        for shift in range(1, ngram_size):
+            earlier = np.empty((1, T), dtype=np.int64)
+            for u in range(T):
+                cur = u
+                rem_hops = shift
+                while rem_hops > 0 and cur >= 0:
+                    cur = parents[cur]
+                    rem_hops -= 1
+                if cur >= 0:
+                    earlier[0, u] = ids[0, cur]
+                else:
+                    # cur == -1 means 1 step before root (prev_ctx[-1]), plus any remaining hops.
+                    back = 1 + rem_hops
+                    earlier[0, u] = prev_ctx[0, ctx_len - back] if back <= ctx_len else eos_id
+            previous = earlier if previous is None else np.where(previous == eos_id, eos_id, earlier)
+            mixed ^= previous * mult[shift]
+            heads = slice((shift - 1) * hpn, shift * hpn)
+            out = ng_ids[..., heads]
+            np.remainder(mixed[..., None], vsizes[heads], out=out)
+            out += offsets[heads]
+        rows = self.ple_reader.lookup_rows(ng_ids).reshape(1, T, self.cfg.ple_embed_dim)
+        return rows, prev_ctx, prev_ctx
+
     def _run_ple(
         self, hidden_states: mx.array, input_ids_np: np.ndarray, cache: Qwen4CacheMLX | None, *,
-        record_hist: bool = False, pending=None,
+        record_hist: bool = False, pending=None, tree_plan: dict[str, Any] | None = None,
     ) -> mx.array:
         """Compute the n-gram residual and update the convolution and token history."""
         B, T, _ = hidden_states.shape
         if pending is None:
             prev = cache.ple_ctx.get(self.layer_idx) if cache is not None else None
-            emb_np, prev_ctx, new_ctx = self.read_ple(input_ids_np, prev)
+            if tree_plan is not None:
+                emb_np, prev_ctx, new_ctx = self.read_ple_tree(input_ids_np, prev, tree_plan)
+            else:
+                emb_np, prev_ctx, new_ctx = self.read_ple(input_ids_np, prev)
         else:
             emb_np, prev_ctx, new_ctx = pending.result()
         if cache is not None:
-            cache.ple_ctx[self.layer_idx] = new_ctx
-            if record_hist:
-                cache.ple_ctx_hist[self.layer_idx] = np.concatenate([prev_ctx, input_ids_np], axis=1)
+            if tree_plan is not None:
+                cache.ple_ctx_hist[self.layer_idx] = (prev_ctx, input_ids_np)
+            else:
+                cache.ple_ctx[self.layer_idx] = new_ctx
+                if record_hist:
+                    cache.ple_ctx_hist[self.layer_idx] = np.concatenate([prev_ctx, input_ids_np], axis=1)
 
         emb = mx.array(emb_np, dtype=hidden_states.dtype)
 
@@ -502,6 +574,34 @@ class Qwen4DecoderLayerMLX:
         )
 
         st = cache.ple_conv.get(self.layer_idx) if cache is not None else None
+        if tree_plan is not None:
+            st_len = self.ple_state_len
+            st_init = st if st is not None else mx.zeros((1, st_len, gv_norm.shape[-1]), dtype=gv_norm.dtype)
+            if cache is not None:
+                cache.ple_conv_hist[self.layer_idx] = (st_init, gv_norm)
+            # Exact causal dilated conv along each tree node's ancestor path.
+            cat_f = mx.concatenate([st_init, gv_norm], axis=1).astype(mx.float32)  # [1, st_len + T, C]
+            K = int(self.ple_conv_w.shape[0])
+            dil = self.ple_dilation
+            parents: list[int] = tree_plan["parents"]
+            out = mx.zeros((1, T, gv_norm.shape[-1]), dtype=mx.float32)
+            for ki in range(K):
+                steps_back = (K - 1 - ki) * dil
+                src_idx = []
+                for u in range(T):
+                    cur = u
+                    rem = steps_back
+                    while rem > 0 and cur >= 0:
+                        cur = parents[cur]
+                        rem -= 1
+                    if cur >= 0:
+                        src_idx.append(st_len + cur)
+                    else:
+                        back = 1 + rem
+                        src_idx.append(st_len - back)
+                out = out + cat_f[:, mx.array(src_idx, dtype=mx.int32), :] * self.ple_conv_w[ki][None, None, :]
+            return gv + nn.silu(out).astype(gv_norm.dtype)
+
         if record_hist and cache is not None and B == 1:
             st_len = self.ple_state_len
             st_init = st if st is not None else mx.zeros((B, st_len, gv_norm.shape[-1]), dtype=gv_norm.dtype)
@@ -521,8 +621,9 @@ class Qwen4DecoderLayerMLX:
         *,
         out_dtype: mx.Dtype,
         record_hist: bool,
+        tree_plan: dict[str, Any] | None = None,
     ) -> mx.array:
-        """BF16-native three-launch Metal GDN for single-batch decode, verification and prefill."""
+        """BF16-native three-launch Metal GDN for single-batch decode, verification, tree verify, and prefill."""
         T = mixed_qkv.shape[1]
         CD = mixed_qkv.shape[-1]
         HK = self.cfg.linear_num_key_heads
@@ -535,6 +636,35 @@ class Qwen4DecoderLayerMLX:
         S = cache.gdn_rec.get(self.layer_idx)
         S_in = mx.zeros((HV, DV, DK), dtype=mx.float32) if S is None else S[0]
         post_k = _get_q4_gdn_post_k(self.cfg.rms_norm_eps, self.cfg.output_gate_type == "sigmoid")
+
+        if tree_plan is not None and T > 1:
+            t_m = _u32(T)
+            (x_gdn,) = _q4_gdn_pre_tree_k(
+                inputs=[mixed_qkv[0], c_st_in, self.conv_w, tree_plan["gdn_conv_anc_mx"], t_m],
+                template=[("CD", CD), ("HK", HK), ("DK", DK), ("ACT", mixed_qkv.dtype)],
+                grid=(CD, 1, 1), threadgroup=(DK, 1, 1),
+                output_shapes=[(T, CD)], output_dtypes=[mx.float32],
+            )
+            (y_gdn,) = _q4_gdn_step_tree_ab_k(
+                inputs=[
+                    x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, S_in,
+                    tree_plan["parents_mx"], tree_plan["child_counts_mx"], t_m,
+                ],
+                template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV), ("MAX_STACK", tree_plan["max_stack"])],
+                grid=(32, DV, HV), threadgroup=(32, 8, 1),
+                output_shapes=[(T, HV * DV)], output_dtypes=[mx.float32],
+            )
+            cache.gdn_conv_hist[self.layer_idx] = (c_st_in, mixed_qkv[0])
+            cache.gdn_rec_rollback[self.layer_idx] = (
+                S_in, x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, HK, HV, DK, DV,
+            )
+            (core_out,) = post_k(
+                inputs=[y_gdn.reshape(-1), z_raw[0].reshape(-1), self.gdn_norm_w_f32],
+                template=[("DV", DV), ("ACT", out_dtype)],
+                grid=(T * HV * DV, 1, 1), threadgroup=(DV, 1, 1),
+                output_shapes=[(T * HV * DV,)], output_dtypes=[out_dtype],
+            )
+            return self.out_proj(core_out.reshape(1, T, HV * DV))
 
         if T > 1:
             t_m = _u32(T)
@@ -605,6 +735,7 @@ class Qwen4DecoderLayerMLX:
         *,
         out_dtype: mx.Dtype,
         record_hist: bool,
+        tree_plan: dict[str, Any] | None = None,
     ) -> mx.array:
         """Generic MLX GDN path for batched inputs, CPU execution, or non-standard head shapes."""
         B, T, _ = mixed_qkv.shape
@@ -616,14 +747,34 @@ class Qwen4DecoderLayerMLX:
         a_p, b_p = ab_p[..., :HV], ab_p[..., HV:]
         z = z_raw.reshape(B, T, HV, DV)
         c_st = cache.gdn_conv.get(self.layer_idx) if cache is not None else None
-        if record_hist and cache is not None and B == 1:
-            st_len = self.cfg.linear_conv_kernel_dim - 1
-            st_init = c_st if c_st is not None else mx.zeros((B, st_len, mixed_qkv.shape[-1]), dtype=mixed_qkv.dtype)
-            cat_c = mx.concatenate([st_init, mixed_qkv], axis=1)
-            cache.gdn_conv_hist[self.layer_idx] = [cat_c[:, t + 1 : t + 1 + st_len, :] for t in range(T)]
-        conv_y, new_c_st = self._depthwise_causal_conv1d(mixed_qkv, self.conv_w, c_st, dilation=1)
-        if cache is not None:
-            cache.gdn_conv[self.layer_idx] = new_c_st
+        st_len = self.cfg.linear_conv_kernel_dim - 1
+        st_init = c_st if c_st is not None else mx.zeros((B, st_len, mixed_qkv.shape[-1]), dtype=mixed_qkv.dtype)
+        if tree_plan is not None and B == 1:
+            if cache is not None:
+                cache.gdn_conv_hist[self.layer_idx] = (st_init[0], mixed_qkv[0])
+            cat_f = mx.concatenate([st_init, mixed_qkv], axis=1).astype(mx.float32)
+            parents: list[int] = tree_plan["parents"]
+            out_c = mx.zeros((1, T, mixed_qkv.shape[-1]), dtype=mx.float32)
+            K = int(self.conv_w.shape[0])
+            for ki in range(K):
+                steps_back = K - 1 - ki
+                src_idx = []
+                for u in range(T):
+                    cur = u
+                    rem = steps_back
+                    while rem > 0 and cur >= 0:
+                        cur = parents[cur]
+                        rem -= 1
+                    src_idx.append(st_len + cur if cur >= 0 else st_len - 1 - rem)
+                out_c = out_c + cat_f[:, mx.array(src_idx, dtype=mx.int32), :] * self.conv_w[ki][None, None, :]
+            conv_y = nn.silu(out_c).astype(mixed_qkv.dtype)
+        else:
+            if record_hist and cache is not None and B == 1:
+                cat_c = mx.concatenate([st_init, mixed_qkv], axis=1)
+                cache.gdn_conv_hist[self.layer_idx] = [cat_c[:, t + 1 : t + 1 + st_len, :] for t in range(T)]
+            conv_y, new_c_st = self._depthwise_causal_conv1d(mixed_qkv, self.conv_w, c_st, dilation=1)
+            if cache is not None:
+                cache.gdn_conv[self.layer_idx] = new_c_st
 
         q = conv_y[..., : self.key_dim].reshape(B, T, HK, DK)
         k = conv_y[..., self.key_dim : 2 * self.key_dim].reshape(B, T, HK, DK)
@@ -650,22 +801,39 @@ class Qwen4DecoderLayerMLX:
 
         outs = []
         s_hist_fb = []
-        for t in range(T):
-            qt, kt, vt = qf[:, t], kf[:, t], vf[:, t]
-            bt, gt = beta[:, t], mx.exp(g[:, t])
-            S = S * gt[:, :, None, None]
-            v_pred = mx.matmul(S, mx.expand_dims(kt, axis=-1)).squeeze(-1)  # [B, HV, DV]
-            delta = (vt - v_pred) * bt[:, :, None]
-            S = S + delta[:, :, :, None] * kt[:, :, None, :]
+        if tree_plan is not None and B == 1:
+            parents = tree_plan["parents"]
+            s_by_node: dict[int, mx.array] = {-1: S}
+            for t in range(T):
+                S_p = s_by_node[parents[t]]
+                qt, kt, vt = qf[:, t], kf[:, t], vf[:, t]
+                bt, gt = beta[:, t], mx.exp(g[:, t])
+                S_n = S_p * gt[:, :, None, None]
+                v_pred = mx.matmul(S_n, mx.expand_dims(kt, axis=-1)).squeeze(-1)
+                delta = (vt - v_pred) * bt[:, :, None]
+                S_n = S_n + delta[:, :, :, None] * kt[:, :, None, :]
+                s_by_node[t] = S_n
+                s_hist_fb.append(S_n)
+                outs.append(mx.matmul(S_n, mx.expand_dims(qt, axis=-1)).squeeze(-1))
+            if cache is not None:
+                cache.gdn_rec_hist[self.layer_idx] = s_hist_fb
+        else:
+            for t in range(T):
+                qt, kt, vt = qf[:, t], kf[:, t], vf[:, t]
+                bt, gt = beta[:, t], mx.exp(g[:, t])
+                S = S * gt[:, :, None, None]
+                v_pred = mx.matmul(S, mx.expand_dims(kt, axis=-1)).squeeze(-1)  # [B, HV, DV]
+                delta = (vt - v_pred) * bt[:, :, None]
+                S = S + delta[:, :, :, None] * kt[:, :, None, :]
+                if record_hist and cache is not None and B == 1:
+                    s_hist_fb.append(S)
+                outs.append(mx.matmul(S, mx.expand_dims(qt, axis=-1)).squeeze(-1))
             if record_hist and cache is not None and B == 1:
-                s_hist_fb.append(S)
-            outs.append(mx.matmul(S, mx.expand_dims(qt, axis=-1)).squeeze(-1))
+                cache.gdn_rec_hist[self.layer_idx] = s_hist_fb
+            if cache is not None:
+                cache.gdn_rec[self.layer_idx] = S
 
         core = (mx.expand_dims(outs[0], axis=1) if T == 1 else mx.stack(outs, axis=1)).astype(out_dtype)
-        if record_hist and cache is not None and B == 1:
-            cache.gdn_rec_hist[self.layer_idx] = s_hist_fb
-        if cache is not None:
-            cache.gdn_rec[self.layer_idx] = S
 
         core = qwen4_rms_norm_gated_mx(
             core.reshape(-1, DV),
@@ -677,7 +845,8 @@ class Qwen4DecoderLayerMLX:
         return self.out_proj(core)
 
     def _run_gdn(
-        self, x: mx.array, cache: Qwen4CacheMLX | None, *, record_hist: bool = False, is_gpu: bool | None = None
+        self, x: mx.array, cache: Qwen4CacheMLX | None, *, record_hist: bool = False, is_gpu: bool | None = None,
+        tree_plan: dict[str, Any] | None = None,
     ) -> mx.array:
         """Gated DeltaNet linear attention block on `x[B, T, H]` -> `[B, T, H]`."""
         if is_gpu is None:
@@ -701,8 +870,12 @@ class Qwen4DecoderLayerMLX:
             and (HV % HK) == 0
         )
         if can_metal:
-            return self._run_gdn_metal(mixed_qkv, z_raw, ab_p, cache, out_dtype=x.dtype, record_hist=record_hist)
-        return self._run_gdn_fallback(mixed_qkv, z_raw, ab_p, cache, out_dtype=x.dtype, record_hist=record_hist)
+            return self._run_gdn_metal(
+                mixed_qkv, z_raw, ab_p, cache, out_dtype=x.dtype, record_hist=record_hist, tree_plan=tree_plan,
+            )
+        return self._run_gdn_fallback(
+            mixed_qkv, z_raw, ab_p, cache, out_dtype=x.dtype, record_hist=record_hist, tree_plan=tree_plan,
+        )
 
     def _update_qsa_indexer(
         self,
@@ -788,6 +961,7 @@ class Qwen4DecoderLayerMLX:
         record_hist: bool = False,
         custom_rope: bool = False,
         cache_only: bool = False,
+        tree_plan: dict[str, Any] | None = None,
     ) -> mx.array | None:
         """Full QSA sparse/dense attention block on `x[B, T, H]` -> `[B, T, H]`."""
         B, T, _ = x.shape
@@ -815,7 +989,49 @@ class Qwen4DecoderLayerMLX:
         iq_dim = self.cfg.indexer_n_heads * self.cfg.indexer_head_dim
         ik = iqk[..., iq_dim:].reshape(B, T, self.cfg.indexer_head_dim)
 
-        k_parts, v_parts = cache.append_kv(self.layer_idx, start_pos, k_new, v_new) if cache is not None else ((k_new,), (v_new,))
+        use_live_kv = cache is not None and cache.live_kv_mode == "e8" and B == 1
+        if use_live_kv:
+            cache.append_kv(self.layer_idx, start_pos, k_new, v_new, allow_flush=(not record_hist and tree_plan is None))
+            k_parts = v_parts = None
+        else:
+            k_parts, v_parts = cache.append_kv(self.layer_idx, start_pos, k_new, v_new) if cache is not None else ((k_new,), (v_new,))
+
+        if tree_plan is not None and cache is not None and B == 1:
+            assert not cache_only
+            ring_old = cache.qsa_k_raw.get(self.layer_idx)
+            cache.qsa_tree_hist[self.layer_idx] = (ring_old, ik, k_new, v_new, cos, sin, custom_rope)
+            iq = qwen4_rms_norm_mx(
+                iqk[..., :iq_dim].reshape(B, T, self.cfg.indexer_n_heads, self.cfg.indexer_head_dim),
+                self.idx_q_norm,
+                self.cfg.rms_norm_eps,
+            )
+            iq = _apply_partial_rope_mx(iq, None, cos, sin, axis=2)
+            attn_out = _qsa_tree_attention(
+                q,
+                iq,
+                ik,
+                cache.qsa_k_cmp.get(self.layer_idx),
+                ring_old,
+                k_parts,
+                v_parts,
+                cache.live_kv.get(self.layer_idx) if use_live_kv else None,
+                start=start_pos,
+                gs=self.cfg.indexer_compress_ratio,
+                budget=self.cfg.indexer_budget,
+                bits=cache.bits,
+                tree_plan=tree_plan,
+                idx_k_norm=self.idx_k_norm,
+                eps=self.cfg.rms_norm_eps,
+                cos_table=cos_table,
+                sin_table=sin_table,
+                delta=cache.rope_delta,
+                raw_ring_size=cache.raw_ring,
+                apply_rope_fn=_apply_partial_rope_mx,
+                rms_norm_fn=qwen4_rms_norm_mx,
+            )
+            attn_out = _fa_gate_c(attn_out.transpose(0, 2, 1, 3).reshape(B, T, -1), gate)
+            return self.o_proj(attn_out)
+
         groups = self._update_qsa_indexer(
             ik, cos, sin, cos_table, sin_table, cache,
             start_pos=start_pos, record_hist=record_hist, custom_rope=custom_rope,
@@ -829,11 +1045,17 @@ class Qwen4DecoderLayerMLX:
             self.cfg.rms_norm_eps,
         )
         iq = _apply_partial_rope_mx(iq, None, cos, sin, axis=2)
-        attn_out = _qsa_attention(
-            q, iq, groups, k_parts, v_parts,
-            start=start_pos, gs=self.cfg.indexer_compress_ratio,
-            budget=self.cfg.indexer_budget, bits=cache.bits if cache is not None else 0,
-        )
+        if use_live_kv:
+            attn_out = _qsa_live_kv_attention(
+                q, iq, groups, cache.live_kv[self.layer_idx],
+                start=start_pos, gs=self.cfg.indexer_compress_ratio, budget=self.cfg.indexer_budget,
+            )
+        else:
+            attn_out = _qsa_attention(
+                q, iq, groups, k_parts, v_parts,
+                start=start_pos, gs=self.cfg.indexer_compress_ratio,
+                budget=self.cfg.indexer_budget, bits=cache.bits if cache is not None else 0,
+            )
         attn_out = _fa_gate_c(attn_out.transpose(0, 2, 1, 3).reshape(B, T, -1), gate)
         return self.o_proj(attn_out)
 
@@ -856,6 +1078,7 @@ class Qwen4DecoderLayerMLX:
         pending_ple=None,
         is_gpu: bool | None = None,
         capture_aux: list[mx.array] | None = None,
+        tree_plan: dict[str, Any] | None = None,
     ):
         """Run one decoder layer on wide hyper-connection state `[B, T, HC*H]` with optional fused next-layer norm."""
         if is_gpu is None:
@@ -863,7 +1086,7 @@ class Qwen4DecoderLayerMLX:
         if self.has_ple:
             pending = pending_ple.get(self.layer_idx) if pending_ple else None
             hidden_states = hidden_states + self._run_ple(
-                hidden_states, input_ids_np, cache, record_hist=record_hist, pending=pending,
+                hidden_states, input_ids_np, cache, record_hist=record_hist, pending=pending, tree_plan=tree_plan,
             )
             h_norm_in = None
 
@@ -878,11 +1101,11 @@ class Qwen4DecoderLayerMLX:
         if capture_aux is not None:
             capture_aux.append(h_in)
         if self.layer_type == "linear_attention":
-            a_out = self._run_gdn(h_in, cache, record_hist=record_hist, is_gpu=is_gpu)
+            a_out = self._run_gdn(h_in, cache, record_hist=record_hist, is_gpu=is_gpu, tree_plan=tree_plan)
         else:
             a_out = self._run_full_attn_common(
                 h_in, cos, sin, cos_table, sin_table, cache=cache, start_pos=start_pos, record_hist=record_hist,
-                custom_rope=custom_rope,
+                custom_rope=custom_rope, tree_plan=tree_plan,
             )
         if can_fuse_cn and self.mlp_hc.hc_norm.dtype == mx.bfloat16:
             bt = hyper_in.shape[0] * hyper_in.shape[1]
@@ -922,6 +1145,110 @@ class Qwen4DecoderLayerMLX:
                 return h, hn
             return _hc_combine_c(hyper_in, m_out, inj), None
         return _hc_combine_c(hyper_in, m_out, inj)
+
+    def forward_attn_and_route(
+        self,
+        hidden_states: mx.array,
+        input_ids_np: np.ndarray,
+        cos: mx.array,
+        sin: mx.array,
+        cos_table: mx.array,
+        sin_table: mx.array,
+        cache: Qwen4CacheMLX | None,
+        *,
+        start_pos: int,
+        custom_rope: bool = False,
+        h_norm_in: mx.array | None = None,
+        is_gpu: bool = True,
+        capture_aux: list[mx.array] | None = None,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+        """Run PLE + attention + HC combine + MoE routing + shared expert for pebbled split prefill."""
+        if self.has_ple:
+            hidden_states = hidden_states + self._run_ple(
+                hidden_states, input_ids_np, cache, record_hist=False, pending=None,
+            )
+            h_norm_in = None
+
+        can_fuse_cn = (
+            hidden_states.dtype == mx.bfloat16
+            and self.cfg.hidden_size == 2048
+            and self.cfg.hc_count == 4
+            and abs(self.cfg.rms_norm_eps - 1e-6) < 1e-12
+            and is_gpu
+        )
+        h_in, hyper_in, inj = self.attn_hc(hidden_states, h_norm=h_norm_in)
+        if capture_aux is not None:
+            capture_aux.append(h_in)
+        if self.layer_type == "linear_attention":
+            a_out = self._run_gdn(h_in, cache, record_hist=False, is_gpu=is_gpu)
+        else:
+            a_out = self._run_full_attn_common(
+                h_in, cos, sin, cos_table, sin_table, cache=cache, start_pos=start_pos,
+                record_hist=False, custom_rope=custom_rope,
+            )
+        if can_fuse_cn and self.mlp_hc.hc_norm.dtype == mx.bfloat16:
+            bt = hyper_in.shape[0] * hyper_in.shape[1]
+            hidden_states, mlp_h_norm = _q4_hc_combine_norm_k(
+                inputs=[hyper_in, a_out, inj, self.mlp_hc.hc_norm],
+                grid=(bt * 4 * 256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[hyper_in.shape, hyper_in.shape],
+                output_dtypes=[mx.bfloat16, mx.bfloat16],
+            )
+        else:
+            hidden_states = _hc_combine_c(hyper_in, a_out, inj)
+            mlp_h_norm = None
+
+        mlp_in, mlp_hyper, mlp_inj = self.mlp_hc(hidden_states, h_norm=mlp_h_norm)
+        x = mlp_in.reshape(-1, mlp_in.shape[-1])
+        mlp = self.mlp
+        k = mlp.cfg.num_experts_per_tok
+        kth = min(k, mlp.E - 1)
+        sh_g, sh_u = mlp.shared_gu_fused(x)
+        sh = mlp.shared_down(_shared_swiglu_c(sh_g, sh_u))
+        sh = _fa_gate_c(sh, _steering_linear(x, mlp.shared_gate_w))
+        part, top_w = moe_route(x, mlp.router_w, k, kth, mlp.cfg.norm_topk_prob, is_gpu=is_gpu)
+        return x, mlp_hyper, mlp_inj, part, top_w, sh
+
+    def finish_mlp_stage(
+        self,
+        hyper_in: mx.array,
+        m_out: mx.array,
+        inj: mx.array,
+        *,
+        next_norm_w: mx.array | None = None,
+        norm_tail: int = 0,
+        is_gpu: bool = True,
+    ):
+        """Apply post-MoE HC residual combine + optional fused next-layer RMSNorm."""
+        can_fuse_cn = (
+            hyper_in.dtype == mx.bfloat16
+            and self.cfg.hidden_size == 2048
+            and self.cfg.hc_count == 4
+            and abs(self.cfg.rms_norm_eps - 1e-6) < 1e-12
+            and is_gpu
+        )
+        if next_norm_w is not None:
+            if can_fuse_cn and next_norm_w.dtype == mx.bfloat16:
+                prefix = None
+                if 0 < norm_tail < hyper_in.shape[1]:
+                    prefix = _hc_combine_c(hyper_in[:, :-norm_tail], m_out[:, :-norm_tail], inj[:, :-norm_tail])
+                    hyper_in = hyper_in[:, -norm_tail:]
+                    m_out = m_out[:, -norm_tail:]
+                    inj = inj[:, -norm_tail:]
+                bt = hyper_in.shape[0] * hyper_in.shape[1]
+                h, hn = _q4_hc_combine_norm_k(
+                    inputs=[hyper_in, m_out, inj, next_norm_w],
+                    grid=(bt * 4 * 256, 1, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[hyper_in.shape, hyper_in.shape],
+                    output_dtypes=[mx.bfloat16, mx.bfloat16],
+                )
+                if prefix is not None:
+                    h = mx.concatenate([prefix, h], axis=1)
+                return h, hn
+            return _hc_combine_c(hyper_in, m_out, inj), None
+        return _hc_combine_c(hyper_in, m_out, inj), None
 
 
 __all__ = [

@@ -38,6 +38,7 @@ from ..common.format_metadata import (
     rtr_bit_offsets,
     rtr_wpr,
 )
+from ..common.pread_pool import CPreReadPool
 
 
 QWEN4_FULL_TABLE_REPO = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16"
@@ -934,6 +935,9 @@ def _read_cold_into(fd, target, offset):
         offset += n
 
 
+_DEFAULT_READ_COLD_INTO = _read_cold_into
+
+
 def adaptive_cold_cache_bytes(
     *,
     pending_kv_bytes: int = 0,
@@ -1076,9 +1080,21 @@ class ColdExpertBlobStore:
         self._active_reads = 0
         self._closed = False
         self._readers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="cold-expert")
+        self._c_pool: CPreReadPool | None = None
+        if os.environ.get("LAMQ_DISABLE_C_PREAD", "0") != "1":
+            try:
+                self._c_pool = CPreReadPool(num_workers=int(os.environ.get("LAMQ_QWEN4_PREAD_WORKERS", "8")))
+            except Exception:
+                self._c_pool = None
         self.cur_bytes = 0
         self._cache: OrderedDict[tuple[int, int], _ColdRecord] = OrderedDict()
         self._fds: dict[int, int] = {}
+        self._cold_paths: dict[int, str] = {}
+        self._dir_fds: dict[int, int] = {}
+        self._ubc_fds: dict[int, int] = {}
+        self._ubc_sets: dict[int, set[int]] = {}
+        self._dual_fd_enabled = os.environ.get("LAMQ_QWEN4_DUAL_FD", "1") != "0"
+        self._dual_fd_configured = False
         self._mmaps: dict[int, mmap.mmap] = {}
         self._mm_views: dict[int, np.ndarray] = {}
         self._mm_sizes: dict[int, int] = {}
@@ -1088,6 +1104,7 @@ class ColdExpertBlobStore:
         self._stage_fences: list[Any] = [None, None]
         self._stage_idx = 0
         self._stage_max_bytes = 28 << 20
+        self._in_prefill_staging = False
         self._cold_io_hint = False
         self._io_ema_ms = 0.0
         self._rdahead_disabled = False
@@ -1108,8 +1125,10 @@ class ColdExpertBlobStore:
                 exp = m.get("experts", {})
                 cfile = exp.get("cold_file")
                 if cfile:
-                    fd = os.open(str(self.dir / cfile), os.O_RDONLY)
+                    cpath = str(self.dir / cfile)
+                    fd = os.open(cpath, os.O_RDONLY)
                     self._fds[li] = fd
+                    self._cold_paths[li] = cpath
                     idx = {int(k): v for k, v in exp.get("cold_index", {}).items()}
                     self._index[li] = idx
                     self._mm_offsets[li] = {e: (int(v["offset"]), int(v["nbytes"])) for e, v in idx.items()}
@@ -1179,9 +1198,11 @@ class ColdExpertBlobStore:
             self._closed = True
             while self._active_reads > 0:
                 self._cond.wait()
+            c_pool = self._c_pool
+            self._c_pool = None
             readers = self._readers
             mmaps = list(self._mmaps.values())
-            fds = list(self._fds.values())
+            fds = list(self._fds.values()) + list(self._dir_fds.values()) + list(self._ubc_fds.values())
             self._mmaps.clear()
             self._mm_views.clear()
             self._mm_sizes.clear()
@@ -1190,6 +1211,11 @@ class ColdExpertBlobStore:
             self._stage_bufs = [None, None]
             self._miss_stage_buf = None
             self._fds.clear()
+            self._cold_paths.clear()
+            self._dir_fds.clear()
+            self._ubc_fds.clear()
+            self._ubc_sets.clear()
+            self._dual_fd_configured = False
             self._cache.clear()
             self._admission.clear()
             self.cur_bytes = 0
@@ -1197,6 +1223,8 @@ class ColdExpertBlobStore:
             self._nocache_active = False
             self._rdahead_disabled = False
             self._io_ema_ms = 0.0
+        if c_pool is not None:
+            c_pool.close()
         readers.shutdown(wait=True)
         for mm in mmaps:
             try:
@@ -1267,6 +1295,97 @@ class ColdExpertBlobStore:
                 except OSError:
                     pass
 
+    def _ensure_dual_fd_configured(self) -> bool:
+        """Lazily open Exclusive Dual-FD pair (`fd_dir` F_NOCACHE=1, `fd_ubc` F_NOCACHE=0) without mutating adaptive `_fds`."""
+        if not self._dual_fd_enabled or not self._cold_paths or self.gpu_expert_cache_per_layer_bytes <= 0:
+            return False
+        if not self._dual_fd_configured:
+            self._dual_fd_configured = True
+            f_nocache = getattr(fcntl, "F_NOCACHE", 48 if sys.platform == "darwin" else None) if fcntl is not None else None
+            f_rdahead = getattr(fcntl, "F_RDAHEAD", 45 if sys.platform == "darwin" else None) if fcntl is not None else None
+            for li, cpath in self._cold_paths.items():
+                try:
+                    fd_d = os.open(cpath, os.O_RDONLY)
+                    fd_u = os.open(cpath, os.O_RDONLY)
+                except OSError:
+                    continue
+                if fcntl is not None:
+                    if f_nocache is not None:
+                        try:
+                            fcntl.fcntl(fd_d, f_nocache, 1)
+                        except OSError:
+                            pass
+                    if f_rdahead is not None:
+                        for fd_i in (fd_d, fd_u):
+                            try:
+                                fcntl.fcntl(fd_i, f_rdahead, 0)
+                            except OSError:
+                                pass
+                self._dir_fds[li] = fd_d
+                self._ubc_fds[li] = fd_u
+        return bool(self._dir_fds and self._ubc_fds)
+
+    def set_ubc_experts(self, layer_idx: int, expert_ids: set[int]) -> None:
+        """Assign the disjoint Rank-2 warm expert set routed through `fd_ubc` for layer `layer_idx`."""
+        self._ensure_dual_fd_configured()
+        self._ubc_sets[int(layer_idx)] = set(expert_ids)
+
+    def ubc_budget_bytes_per_layer(self) -> int:
+        """Return safe per-layer Exclusive XNU UBC L2 budget (0 MB process phys_footprint)."""
+        if not self._dual_fd_enabled or not self._cold_paths or not self._index:
+            return 0
+        env_mb = os.environ.get("LAMQ_QWEN4_UBC_MB")
+        if env_mb is not None:
+            tot_mb = max(0, int(env_mb))
+            return (tot_mb << 20) // max(1, len(self._index))
+        active, ws = self._memory_pressure_bytes()
+        if ws <= 0:
+            return 0
+        # Use up to 55% of remaining working-set headroom for Rank-2 UBC L2 (never pushing into swap).
+        headroom = max(0, int(ws) - int(active) - (2 << 30))
+        if headroom <= (512 << 20):
+            return 0
+        total_ubc = min(int(headroom * 0.55), max(0, self._total_cold_bytes - self.gpu_expert_cache_per_layer_bytes * len(self._index)))
+        return total_ubc // max(1, len(self._index))
+
+    def _select_fd(self, layer_idx: int, expert_id: int, *, prefer_ubc: bool = False) -> int:
+        """Route Rank-2 warm experts to `fd_ubc` and Rank-1/Rank-3 experts to `fd_dir` under memory pressure."""
+        if self._io_pressure_tier >= 1:
+            ubc_set = self._ubc_sets.get(layer_idx)
+            if ubc_set is not None and self._dual_fd_enabled and layer_idx in self._ubc_fds and layer_idx in self._dir_fds:
+                return self._ubc_fds[layer_idx] if expert_id in ubc_set else self._dir_fds[layer_idx]
+        return self._fds[layer_idx]
+
+    def submit_lookahead_p1(self, layer_idx: int, expert_id: int, dst_u8: np.ndarray) -> int:
+        """Enqueue a non-blocking P1 speculative lookahead read into `dst_u8`."""
+        if self._c_pool is None or self._closed:
+            return -1
+        offs_map = self._mm_offsets.get(layer_idx)
+        if offs_map is None:
+            return -1
+        info = offs_map.get(int(expert_id))
+        if info is None:
+            return -1
+        off, nb = info
+        if dst_u8.size < nb:
+            return -1
+        fd = self._select_fd(layer_idx, int(expert_id), prefer_ubc=True)
+        return self._c_pool.submit_p1(fd, off, dst_u8, nb)
+
+    def poll_lookahead_done(self, job_id: int) -> bool:
+        return self._c_pool.poll_done(job_id) if self._c_pool is not None else False
+
+    def wait_lookahead_job(self, job_id: int) -> None:
+        if self._c_pool is not None:
+            self._c_pool.wait_job(job_id)
+
+    def cancel_lookahead_job(self, job_id: int) -> bool:
+        return self._c_pool.try_cancel_or_reclaim(job_id) if self._c_pool is not None else True
+
+    def drain_lookahead(self) -> None:
+        if self._c_pool is not None:
+            self._c_pool.drain()
+
     def _update_io_pressure(self) -> int:
         """Classify unified-memory pressure for dynamic GPU caches (0=low, 1=moderate, 2=high/nocache)."""
         if self.gpu_expert_cache_per_layer_bytes <= 0 or self._total_cold_bytes <= 0:
@@ -1281,8 +1400,6 @@ class ColdExpertBlobStore:
                 self._set_fd_nocache(False)
             self._io_pressure_tier = 0
             return 0
-        # Gate Tier 2 (F_NOCACHE + MADV_DONTNEED) strictly on real Metal pressure so
-        # mid-pressure workloads (e.g. 3.5-17.1GB @ 256K at ~11.5 GB) keep warm OS cache.
         if self._nocache_active:
             high = active > int(ws * 0.60)
         else:
@@ -1317,10 +1434,13 @@ class ColdExpertBlobStore:
     def prefill_staging(self, max_bytes: int = 128 << 20, wait_fn: Callable[[Any], None] | None = None):
         """Temporarily allow 2-slot reusable staging up to `max_bytes` during prefill, then release."""
         prev = self._stage_max_bytes
+        prev_in = self._in_prefill_staging
         self._stage_max_bytes = max(prev, int(max_bytes))
+        self._in_prefill_staging = True
         try:
             yield
         finally:
+            self._in_prefill_staging = prev_in
             for i in range(len(self._stage_bufs)):
                 fence = self._stage_fences[i]
                 if fence is not None:
@@ -1386,12 +1506,25 @@ class ColdExpertBlobStore:
             slot = None
             dst = np.empty(total, dtype=np.uint8)
 
-        # Use chunked parallel copies for T>=4 / prefill (n_exp>=8) or cold-NVMe bursts,
-        # and tight serial memcpy on warm T=1 batches to avoid threadpool wakeup overhead.
+        # Use C11 8-worker priority pread pool for Tier 2 (F_NOCACHE=1) prefill waves; keep
+        # zero-syscall mmap memcpy for Tier 0/1 warm prefill waves to avoid vnode lock contention.
         tier = self._update_io_pressure() if self.gpu_expert_cache_per_layer_bytes > 0 else 0
         fd = self._fds.get(layer_idx)
         t_cp = time.perf_counter()
-        if tier >= 2 and fd is not None and hasattr(os, "preadv"):
+        use_c_pool = (
+            self._c_pool is not None
+            and fd is not None
+            and _read_cold_into is _DEFAULT_READ_COLD_INTO
+            and self.gpu_expert_cache_per_layer_bytes > 0
+            and tier >= 2
+        )
+        if use_c_pool:
+            c_jobs = [
+                (self._select_fd(layer_idx, eids[i], prefer_ubc=(tier < 2)), o, dst[p : p + n], n)
+                for i, (p, o, n) in enumerate(jobs)
+            ]
+            self._c_pool.read_batch_p0(c_jobs)
+        elif tier >= 2 and fd is not None and hasattr(os, "preadv"):
             mv = memoryview(dst)
             if n_exp >= 2:
                 n_workers = min(6, n_exp)
@@ -1436,8 +1569,10 @@ class ColdExpertBlobStore:
         self,
         layer_idx: int,
         requests: list[tuple[int, np.ndarray]],
+        *,
+        direct_dma: bool = False,
     ) -> None:
-        """Copy distinct cold experts directly from read-only mmap or preadv into caller-provided uint8 slices."""
+        """Copy distinct cold experts directly from Exclusive Dual-FD C11 pread pool or mmap into dst slices."""
         if not requests:
             return
         src = self._mm_views.get(layer_idx)
@@ -1453,52 +1588,76 @@ class ColdExpertBlobStore:
             return
 
         n_exp = len(requests)
-        jobs: list[tuple[np.ndarray, int, int]] = []
+        jobs: list[tuple[int, np.ndarray, int, int]] = []
         total = 0
         for e, dst in requests:
-            off, nb = offs_map[int(e)]
-            jobs.append((dst, off, nb))
+            ei = int(e)
+            off, nb = offs_map[ei]
+            jobs.append((ei, dst, off, nb))
             total += nb
 
         tier = self._update_io_pressure()
         fd = self._fds.get(layer_idx)
-        use_preadv = (
-            fd is not None
-            and hasattr(os, "preadv")
-            and (tier >= 1 or (self._cold_io_hint and n_exp >= 2))
-        )
         t_cp = time.perf_counter()
-        if use_preadv:
-            if n_exp >= 2:
-                n_workers = min(6, n_exp)
-                chunk = (n_exp + n_workers - 1) // n_workers
-                slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
-
-                def _pread_chunk(sub: list[tuple[np.ndarray, int, int]]) -> None:
-                    for dst, o, n in sub:
-                        _read_cold_into(fd, memoryview(dst)[:n], o)
-
-                for _ in self._readers.map(_pread_chunk, slices):
-                    pass
+        use_c_pool = (
+            self._c_pool is not None
+            and fd is not None
+            and _read_cold_into is _DEFAULT_READ_COLD_INTO
+            and self.gpu_expert_cache_per_layer_bytes > 0
+            and (direct_dma or tier >= 1 or n_exp >= 2)
+        )
+        if use_c_pool:
+            if (
+                direct_dma
+                and self._dual_fd_enabled
+                and self._ensure_dual_fd_configured()
+                and layer_idx in self._dir_fds
+            ):
+                fd_d = self._dir_fds[layer_idx]
+                c_jobs = [(fd_d, o, dst, n) for _, dst, o, n in jobs]
             else:
-                dst, o, n = jobs[0]
-                _read_cold_into(fd, memoryview(dst)[:n], o)
+                c_jobs = [
+                    (self._select_fd(layer_idx, ei, prefer_ubc=(tier < 2)), o, dst, n)
+                    for ei, dst, o, n in jobs
+                ]
+            self._c_pool.read_batch_p0(c_jobs)
         else:
-            use_pool = n_exp >= 8 or (self._cold_io_hint and n_exp >= 2)
-            if use_pool:
-                n_workers = min(6, n_exp)
-                chunk = (n_exp + n_workers - 1) // n_workers
-                slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
+            use_preadv = (
+                fd is not None
+                and hasattr(os, "preadv")
+                and (tier >= 1 or (self._cold_io_hint and n_exp >= 2))
+            )
+            if use_preadv:
+                if n_exp >= 2:
+                    n_workers = min(6, n_exp)
+                    chunk = (n_exp + n_workers - 1) // n_workers
+                    slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
 
-                def _copy_chunk(sub: list[tuple[np.ndarray, int, int]]) -> None:
-                    for dst, o, n in sub:
-                        dst[:n] = src[o : o + n]
+                    def _pread_chunk(sub: list[tuple[int, np.ndarray, int, int]]) -> None:
+                        for _, dst, o, n in sub:
+                            _read_cold_into(fd, memoryview(dst)[:n], o)
 
-                for _ in self._readers.map(_copy_chunk, slices):
-                    pass
+                    for _ in self._readers.map(_pread_chunk, slices):
+                        pass
+                else:
+                    _, dst, o, n = jobs[0]
+                    _read_cold_into(fd, memoryview(dst)[:n], o)
             else:
-                for dst, o, n in jobs:
-                    dst[:n] = src[o : o + n]
+                use_pool = n_exp >= 8 or (self._cold_io_hint and n_exp >= 2)
+                if use_pool:
+                    n_workers = min(6, n_exp)
+                    chunk = (n_exp + n_workers - 1) // n_workers
+                    slices = [jobs[i : i + chunk] for i in range(0, n_exp, chunk)]
+
+                    def _copy_chunk(sub: list[tuple[int, np.ndarray, int, int]]) -> None:
+                        for _, dst, o, n in sub:
+                            dst[:n] = src[o : o + n]
+
+                    for _ in self._readers.map(_copy_chunk, slices):
+                        pass
+                else:
+                    for _, dst, o, n in jobs:
+                        dst[:n] = src[o : o + n]
         dt_ms = (time.perf_counter() - t_cp) * 1000.0
         self._cold_io_hint = dt_ms > 0.5
         self._io_ema_ms = 0.5 * self._io_ema_ms + 0.5 * dt_ms
