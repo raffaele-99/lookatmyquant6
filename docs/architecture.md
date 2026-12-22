@@ -153,14 +153,14 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 
 - **Compiled sparse decode past 2K:** Keeps all 32 GDP layers, 28 MoE layers, zero-sync DSA layers, and pinned MTP compiled through 256K tokens.
 - **Chunked-slab pebbled prefill (`_layers_pebble`):** Streams `512`-token activation slabs across `16,384`-token expert windows and borrows unused slab pages for prefill staging. Cuts prefill transient RAM to `0.67 GB`.
-- **Zero-serial spine and head codecs (`common/weight_codecs.py`, `repack.py`):** Runs `lm6` spine and MTP matrices with register-only exact FP32 fused `LM6` and `16`-weight `BF12-Exact` router GEMV. Prunes `lm_head` with single-pass `B=1..8` `Cert5p1` bounds.
-- **C11 priority arena ring and online lookahead (`_arena_ring.c`, `arena_ring.py`, `lookahead.py`):** Manages zero-copy slot admission, an 8-worker priority `pread` pool, dual-descriptor page-cache reads, and adaptive per-layer quotas. Uses an online rank-32 router predictor to prefetch all 28 MoE layers.
-- **Three-weight deduplicated MoE decode (`metal_kernels.py`):** Deduplicates expert routes across `T=1..12` and unpacks 3-weight `128 KiB` lookup tables across all seven trellis rates and `mtp_rtr2`.
+- **Zero-serial spine and head codecs (`common/weight_codecs.py`, `repack.py`):** Runs `lm6` spine and MTP matrices with zero-spill `T`-outer FP32 fused `LM6` and `16`-weight `BF12-Exact` router GEMV. Prunes `lm_head` with single-pass `B=1..8` `Cert5p1` bounds.
+- **C11 priority arena ring and online lookahead (`_arena_ring.c`, `arena_ring.py`, `lookahead.py`):** Manages zero-copy slot admission, an 8-worker priority `pread` pool, and stall-weighted per-layer quotas. Runs per-token calibrated C11 rank-32 lookahead with disk-cached router SVDs across all 28 MoE layers.
+- **Split deduplicated MoE decode (`metal_kernels.py`):** Splits resident and pending deduplicated routes across `T=1..12` so GPU compute overlaps pending SSD reads. Uses dedicated `rtr1p75` and 3-weight `128 KiB` lookup kernels across all seven trellis rates.
 - **In-place DSA KV donation and GDP delta replay:** Transfers append-only DSA KV ownership into verification state while journaling compact rank-3 GDP deltas for `T>=2`. Eliminates KV copy-on-write allocations at long context.
 - **Shared-KV MQA and MPP indexer (`metal_kernels.py`, `mpp_kernels.py`):** Shares one KV head across all 16 query heads for `T=1..8`. Uses `mpp::tensor_ops::matmul2d` with bit-shift FP8 E4M3 decoding and tiled FlashIndexer prefill.
 - **Zero-sync compressed live KV (`kv_codec.py`, `live_indexer.py`, `live_kv.py`):** Uses an overflow-proof 4096-slot GPU LRU inside compiled attention for `LiveSympQE8KV` and `LiveSchurChol4KV`. Keeps raw FP8 indexer keys through 256K and switches to `LiveSplitPlaneIndexer` at 384K or longer context.
 - **Adaptive speculative decoding (`speculative.py`, `_string_automata.c`):** Combines multi-branch SA-IS lookup, mid-tree SA-IS grafting, adaptive draft stopping, mid-flight tail pruning, and opt-in exact tree verification (`LAMQ_M5_TREE_VERIFY=1`).
-- **Streaming disk prompt cache (`prompt_cache.py`):** Streams delta-chained DSA KV, GDP states, and compressed live KV stores via `common/safetensors_stream.py`. Supports deferred background writes and pure-disk zero-RAM mode.
+- **Streaming disk prompt cache (`prompt_cache.py`):** Streams delta-chained DSA KV, GDP states, routing histograms, and compressed live KV via `common/safetensors_stream.py`. Supports deferred background writes and pure-disk zero-RAM mode.
 
 ## Tests
 

@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document records speed, accuracy, and peak memory for `Qwen4-35B-A3B` and `Mistral 5 Nano` on a 24 GB Apple M6 Mac mini. Runs use commit `860b11b` with default settings. Checkpoint details and memory budgets live in [qwen4-35b-a3b.md](qwen4-35b-a3b.md) and [mistral5-nano.md](mistral5-nano.md).
+This document records speed, accuracy, and peak memory for `Qwen4-35B-A3B` and `Mistral 5 Nano` on a 24 GB Apple M6 Mac mini. `Qwen4-35B-A3B` runs use commit `860b11b` with default settings. `Mistral 5 Nano` runs use commit `fc61556` with default settings. Checkpoint details and memory budgets live in [qwen4-35b-a3b.md](qwen4-35b-a3b.md) and [mistral5-nano.md](mistral5-nano.md).
 
 ## Methodology
 
@@ -37,8 +37,6 @@ We measure accuracy by comparing `lamq6` against Alibaba Cloud's official `/comp
 | 128K | 693 tok/s | 36.8 tok/s | 63.5 tok/s | 53.3 tok/s | 94.5% | 100.0% | 14.91 GB |
 | 256K | 614 tok/s | 34.7 tok/s | 50.8 tok/s | 48.3 tok/s | 91.8% | 100.0% | 16.66 GB |
 
-Every depth through 128K and 256K `DFlash2` (`16.03 GB` peak) ran with zero swap. Setting `LAMQ_QWEN4_LIVE_KV=e8` lowers 256K MTP peak RAM to `15.21 GB` at `46.0 tok/s` with zero swap.
-
 ### `3.5+17.1 GB` Split
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Peak RAM |
@@ -49,8 +47,6 @@ Every depth through 128K and 256K `DFlash2` (`16.03 GB` peak) ran with zero swap
 | 64K | 420 tok/s | 13.0 tok/s | 23.1 tok/s | 9.05 GB |
 | 128K | 457 tok/s | 9.7 tok/s | 28.1 tok/s | 9.98 GB |
 | 256K | 374 tok/s | 7.0 tok/s | 17.6 tok/s | 11.85 GB |
-
-Runs use `--router-mode stock` and `--gpu-expert-cache-mb 4096` with native MTP. Stock routing preserves Alibaba API parity. At 4K, Top-1 reaches `94.0%` and Top-5 reaches `100.0%`. At 16K, Top-1 reaches `95.2%` and Top-5 reaches `99.5%`.
 
 ### Upstream Baseline
 
@@ -67,27 +63,26 @@ Stock upstream (`aa7247b`) runs the `11.8 GB` checkpoint with default settings o
 
 ## Mistral 5 Nano (`24 GB` Checkpoint)
 
-These runs measure `Mistral-5-Nano-LookAtMyQuant-24GB` with `mtp_rtr2` on the same 24 GB Apple M6 Mac mini. Runs use commit `860b11b` with default settings (`24gb_mac` preset and `auto` live KV). Checkpoint details and memory budgets live in [mistral5-nano.md](mistral5-nano.md).
+These runs measure `Mistral-5-Nano-LookAtMyQuant-24GB` with `mtp_rtr2` on the same 24 GB Apple M6 Mac mini. Runs use commit `fc61556` with default settings. Checkpoint details and memory budgets live in [mistral5-nano.md](mistral5-nano.md).
 
 ### `24 GB`
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Peak RAM |
 |---|---:|---:|---:|---:|
-| 4K | 182 tok/s | 14.1 tok/s | 20.2 tok/s | 11.56 GB |
-| 16K | 339 tok/s | 23.4 tok/s | 26.2 tok/s | 11.75 GB |
-| 32K | 359 tok/s | 24.0 tok/s | 25.7 tok/s | 11.95 GB |
-| 128K | 283 tok/s | — | 21.8 tok/s | 11.92 GB |
-| 256K | 253 tok/s | — | 11.9 tok/s | 12.80 GB |
-
-At 128K and 256K, decode reuses an external NVMe disk prompt cache (`0.50 s` and `0.95 s` reload) with zero swap. Greedy output matches the uncompressed baseline identically (`64/64` tokens at 128K and 256K).
+| 4K | 197 tok/s | 14.3 tok/s | 23.1 tok/s | 11.33 GB |
+| 16K | 339 tok/s | 23.9 tok/s | 26.3 tok/s | 11.58 GB |
+| 32K | 359 tok/s | 24.6 tok/s | 28.1 tok/s | 11.84 GB |
+| 64K | 332 tok/s | 25.7 tok/s | 27.4 tok/s | 12.31 GB |
+| 128K | 283 tok/s | 13.3 tok/s | 17.2 tok/s | 12.16 GB |
+| 256K | 253 tok/s | 14.4 tok/s | 19.3 tok/s | 13.22 GB |
 
 ### Upstream Baseline (`2de6663`)
 
-Untouched upstream (`2de6663`) runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac` on the same machine. At 16K, `lamq6` matches `24/24` upstream greedy tokens while cutting peak unified memory by `7.19 GB`.
+Untouched upstream (`2de6663`) runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac` on the same machine. At 16K, `lamq6` matches `24/24` upstream greedy tokens while cutting peak unified memory by `7.36 GB`.
 
 | Context | Runtime | Avg Prefill | Avg Decode | Peak RAM | Greedy Parity |
 |---|---|---:|---:|---:|---|
 | 4K | Upstream `2de6663` | 118.1 tok/s | 1.26 tok/s | 18.61 GB | Baseline |
-| 4K | `lamq6` (`860b11b`) | 181.8 tok/s | 14.07 tok/s | 11.56 GB | Tie on list item |
+| 4K | `lamq6` (`fc61556`) | 196.8 tok/s | 14.32 tok/s | 11.33 GB | Tie on list item |
 | 16K | Upstream `2de6663` | 177.5 tok/s | 0.98 tok/s | 18.94 GB | Baseline |
-| 16K | `lamq6` (`860b11b`) | 338.5 tok/s | 23.41 tok/s | 11.75 GB | 24/24 (100%) |
+| 16K | `lamq6` (`fc61556`) | 338.5 tok/s | 23.90 tok/s | 11.58 GB | 24/24 (100%) |
