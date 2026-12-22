@@ -119,16 +119,14 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_GPU_EXPERT_CACHE_MB` (default: `0`): Set the default dynamic GPU LRU expert cache budget in MiB for split checkpoints. Whole checkpoints ignore this variable.
 - `LAMQ_GLOBAL_KV` (default: `q8_0`): Set the default KV format when `--global-kv` is omitted (`q8_0`, `bf16`, or `q4_0`).
 - `LAMQ_QWEN4_MTP_KV` (default: `q8_0`): Set native MTP drafter KV quantisation (`q8_0`, `q4_0`, or `bf16`).
+- `LAMQ_QWEN4_LIVE_KV` (default: `auto`): Set Qwen4 `SympQ-E8` live KV compression (`auto`, `e8`, or `off`).
+- `LAMQ_QWEN4_PEBBLE_PREFILL` (default: `1`): Set `0` to disable pebbled split prefill on Qwen4.
+- `LAMQ_QWEN4_LOOKAHEAD` (default: `1`): Set `0` to disable cold-gated `k=+1` split expert lookahead.
 - `LAMQ_M5_LIVE_KV_COMPRESS` (default: `auto`): Set live KV compression. Accepts `auto`, `exact`, `e8_tight`, `e8`, `e8_max`, `tans`, or `off`.
 - `LAMQ_M5_LIVE_INDEXER` (default: `auto`): Enable split-plane indexer compression at 384K or longer context. Set `1` to force or `0` to keep raw FP8 keys.
-- `LAMQ_M5_ZEROSYNC_KV` (default: `1`): Use compiled zero-sync GPU LRU attention on compressed `live_kv` caches. Set `0` to fall back to eager fused attention.
 - `LAMQ_M5_AUTO_ARENA` (default: `1`): Set `0` to disable automatic expert slab trimming on contexts above 64K.
 - `LAMQ_M5_PEBBLE_PREFILL` (default: `1`): Set `0` to disable chunked-slab pebbled prefill on Mistral 5 Nano.
 - `LAMQ_M5_LOOKAHEAD` (default: `1`): Set `0` to disable the zero-extra-RAM `k=+1` MoE lookahead ring.
-- `LAMQ_M5_OCO_LA` (default: `1`): Set `0` to disable online bilinear lookahead calibration.
-- `LAMQ_DISABLE_C_ARENA` (default: `0`): Set `1` to bypass the C11 `FastArenaRing` and use the Python arena.
-- `LAMQ_M5_UBC_L2` (default: `1`): Set `0` to disable Dual-FD macOS page-cache reads during streamed decode.
-- `LAMQ_M5_DYN_QUOTA` (default: `1`): Set `0` to disable Lagrange KKT per-layer quota rebalancing.
 - `LAMQ_M5_STREAM_MTP` (default: auto): Set `1` to stream `mtp_rtr2` experts instead of pinning them on GPU.
 
 ### Kernels and Repacking
@@ -137,6 +135,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_REPACK_HC` (default: `8`): Repack hyper-connection linears (including MTP) to MLX Q8. Set `0` to disable.
 - `LAMQ_QWEN4_REPACK_HEAD` (default: `0`): Keep `0` to leave `lm_head` in unpadded `DenseStage`.
 - `LAMQ_QWEN4_FAST_T4` (default: `1`): Skip `T=2..8` to `16` dense padding. Set `0` for the padded path.
+- `LAMQ_QWEN4_BF12` (default: `1`): Set `0` to disable lossless `BF12-Exact` packing on `--swift` BF16 projections.
 - `LAMQ_FORCE_MPP` (default: enabled): Set `0` to disable Metal 4 Neural Accelerator (MPP) MoE prefill.
 - `LAMQ_M4_TUNE` (default: enabled): Set `0` to disable M4+ Metal kernel tuning.
 - `LAMQ_FUSED_SDPA` (default: `1`): Set `0` to disable fused SDPA paths in the legacy Inkling backend.
@@ -148,23 +147,19 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_M5_SPARSE_W2` (default: `0`): Set `1` to enable column-major sparse zero-skipping on dense `w2` layers.
 - `LAMQ_M5_REPACK_LM_HEAD` (default: `0`): Set `6` or `8` to repack the Mistral 5 Nano output head.
 - `LAMQ_M5_FAST_LM_HEAD` (default: `1`): Set `0` to disable bit-exact threadgroup-staged FP32 `lm6` output head GEMV.
-- `LAMQ_M5_LM6_FP32` (default: `1`): Keep `1` for exact FP32 accumulation in fused `lm6` projections.
 - `LAMQ_M5_MPP` (default: `1`): Set `0` to disable M5/M6 MPP MoE prefill and indexer kernels on Mistral 5 Nano.
-- `LAMQ_M5_FAST_MIXED` (default: `1`): Set `0` to disable pair-LUT `half4` mixed and uniform trellis MoE decode kernels.
-- `LAMQ_M5_FIBER128` (default: `1`): Set `0` to disable `Fiber128-Triple` deduplicated MoE decode kernels.
+- `LAMQ_M5_FAST_MIXED` (default: `1`): Set `0` to disable optimised mixed and uniform trellis MoE decode kernels.
 
 ### Speculative Drafting
 
 - `LAMQ_M5_FAST_SPEC` (default: `1`): Set `0` to fall back to the stock Mistral 5 Nano decode loop.
-- `LAMQ_M5_DINKELBACH` (default: `1`): Set `0` to disable online Dinkelbach adaptive draft stopping.
-- `LAMQ_M5_MRSP` (default: `1`): Set `0` to disable mid-flight cold-tail speculative pruning at layers 5 and 9.
-- `LAMQ_M5_TREE_VERIFY` (default: `0`): Set `1` to enable opt-in exact DFS branching-state tree verification.
+- `LAMQ_M5_TREE_VERIFY` (default: `0`): Set `1` to enable opt-in exact tree verification.
 - `LAMQ_M5_DRAFT_VOCAB` (default: `65536`): Contiguous Tekken vocabulary rows scored during Mistral 5 Nano MTP drafting. Set `0` for all 262,144 rows.
 - `LAMQ_M5_DRAFT_HEAD_Q6` (default: `0`): Set `1` to repack the Mistral 5 Nano draft shortlist to MLX Q6.
 - `LAMQ_M5_GPU_EMBED_ROWS` (default: `auto`): Hot Mistral 5 Nano BF16 embedding rows kept on GPU (`16384` under 28 GiB, `65536` above). Set `0` to disable.
-
 - `LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS` (default: `10`): Frequency buckets scored during MTP drafting (`10` equals `65,812` rows). Set `0` for the full head.
 - `LAMQ_QWEN4_DRAFT_GPU_EMBED` (default: `1`): Cache draft-vocabulary embeddings on GPU for whole packs (`257 MiB`). Set `0` to stream via `mmap`.
+- `LAMQ_QWEN4_TREE_VERIFY` (default: `1`): Set `0` to disable compact greedy tree verification on whole Qwen4 checkpoints.
 - `LAMQ_QWEN4_DFLASH2_BITS` (default: `6`): Set `DFlash2` linear weight quantisation (`4`, `6`, `8`, or `16`).
 - `LAMQ_QWEN4_DFLASH2_CODEBOOK_BITS` (default: `4` or `8`): Set `DFlash2` selector codebook precision (`0` for `mmap`, `4`, `8`, or `16`). Uses `4` under 28 GiB and `8` at 28 GiB or more.
 - `LAMQ_QWEN4_DFLASH2_GPU_CODEBOOKS` (default: auto): Legacy toggle (`0` for `mmap`, `1` for BF16 GPU codebooks).

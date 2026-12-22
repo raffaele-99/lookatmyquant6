@@ -23,8 +23,8 @@ Top-level modules in `runtime_mlx/` handle CLI dispatch, runtime loading, hardwa
 
 Subpackages under `runtime_mlx/`:
 
-- `runtime_mlx/common/`: Shared Metal kernels, packed dense and MoE stages, `weight_codecs.py`, streaming `.safetensors` I/O, repacking, speculative verification, and downloads.
-- `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model orchestration, layers, Metal kernels, KV and disk prompt caches, MTP and `DFlash2` drafters, codec, and vision encoder.
+- `runtime_mlx/common/`: Shared Metal kernels, `Fiber128-Triple` stages, codecs, priority `pread` pool, KKT quotas, lookahead, speculative helpers, and streaming I/O.
+- `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model orchestration, layers, Metal kernels, `SympQ-E8` live KV, disk prompt cache, drafters, split MoE, and vision encoder.
 - `runtime_mlx/mistral5/`: `Mistral 5 Nano` layers, Metal and MPP kernels, spine repacking, Tekken tokenizer, speculative drafting, prompt cache, KV codecs, and vision.
 - `runtime_mlx/server/`: Modular HTTP server package and built-in browser chat page (`chat.html`).
 - `runtime_mlx/legacy/`: Upstream non-Qwen4 MLX backends for Inkling, Qwen3.5, Turbo4, Gemma 4, and Sentinel.
@@ -75,16 +75,17 @@ Dense linear stages skip `T=2..8` to `16` padding during MTP verification.
 #### Fused Metal Decode Kernels
 
 Dedicated Metal kernels implement these decode operations:
-- BF16-native Gated DeltaNet recurrence kernels with V-head barrier skip and lazy verification rollback
+- BF16-native Gated DeltaNet recurrence kernels with V-head barrier skip, tree register-stack verification, and lazy rollback
 - Single-barrier SwiGLU fused with WHT-512 using SIMD register shuffles
 - Cross-layer hyper-connection combine plus group-2048 RMSNorm
 - WHT-2048 and multi-sign WHT-2048 transforms
-- Exact FP32 256-expert MoE router GEMV and parallel top-8 softmax for `T=1..8`
+- Exact FP32 256-expert MoE router GEMV reading BF16 weights directly (`-41.9 MB`) and parallel top-8 softmax for `T=1..8`
+- Lossless `BF12-Exact` packing on `--swift` BF16 attention projections (`-640 MB`, bit-exact)
 - Fused FP32 QSA indexer scorer reading BF16 compressed keys directly
 
-#### MoE Pair Lookup Tables and Occupancy
+#### MoE Multi-Weight Lookup Tables and Occupancy
 
-MoE `GU` and `DN` projections use 2-weight L1 pair tables (`rtr2_g2`, `rtr3_g2`) with FP32 accumulation. On Apple M5 and M6 GPUs, grouped MoE `GU` projections with at least 2,048 columns run 16 simdgroups per threadgroup. Other integer and periodic trellis packs launch up to 32 simdgroups per threadgroup. Cold routed experts unpack bit-packed input signs on GPU via `rht512_bits_kernel`.
+MoE `GU` and `DN` projections use `Fiber128-Triple` tables (`rtr2_g3`, `rtr3_g3`) and periodic multi-weight decode with FP32 accumulation. On Apple M5 and M6 GPUs, grouped MoE `GU` projections with at least 2,048 columns run 16 simdgroups per threadgroup. Other integer and periodic trellis packs launch up to 32 simdgroups per threadgroup. Cold routed experts unpack bit-packed input signs on GPU via `rht512_bits_kernel`.
 
 #### Draft Vocabulary Pruning, Sparse Verification, and Embed Reuse
 
@@ -94,11 +95,11 @@ Target verification scores the full 248,320-token vocabulary. Sampling verificat
 
 Whole checkpoints cache draft-vocabulary BF16 embeddings on GPU (`257 MiB` at `N = 10`) to remove per-step host syncs. Streamed BF16 embeddings read via `mmap` with a 4 MiB row cache on 24 GB Macs. Native MTP stores its drafter KV cache in `q8_0` by default (`LAMQ_QWEN4_MTP_KV`). Above 32K tokens, MTP materialises KV data, scales, and biases between steps so MLX donates buffers in-place. On 24 GB Macs at 64K or longer context, decode caps the MLX buffer cache at `256 MiB`.
 
-#### Speculative Prompt Lookup and Confidence-Gated MTP
+#### Speculative Prompt Lookup, Dinkelbach MTP, and Resident Tree Verification
 
-`PromptLookup` indexes exact 12-token suffixes and bounded 8-token and 5-token tables within 3 MiB. Long matches propose directly with zero MTP compute. After two full 7-token matches, copy streaks ramp proposal lengths to 11 and 15 tokens. Shorter 5-to-11-token suffixes run one MTP step and verify 5 to 7 tokens when step zero confirms the proposal. Sampled runs verify deterministic lookup proposals with exact Leviathan rejection sampling on sparse top-K or dense target distributions.
+`PromptLookup` indexes exact 12-token suffixes and bounded 8-token and 5-token tables within 3 MiB. Long matches propose directly with zero MTP compute. After two full 7-token matches, copy streaks ramp proposal lengths to 11 and 15 tokens. Multi-branch lookup (`propose_multi`) and mid-tree grafting (`propose_graft`) verify candidate spans on step-zero MTP probabilities. Sampled runs gate deterministic lookup proposals strictly on probability thresholds and verify with exact Leviathan rejection sampling.
 
-In automatic mode (`--draft-steps` omitted), MTP adapts draft depth between 1 and 6 tokens from drafter confidence. Below 32K tokens on whole checkpoints, Stage 1 chains 3 draft steps with zero per-step host syncs. Stage 2 chains 2 or 3 extra steps only when Stage 1 cumulative confidence exceeds the threshold. At 32K or longer context and on split checkpoints, per-step sync enables early exit at 1 or 2 tokens. Passing `--draft-steps N` locks a fixed draft length.
+In automatic mode (`--draft-steps` omitted), `DinkelbachStoppingPolicy` adapts MTP draft depth from step timings and drafter confidence. Depth spans `1` to `7` tokens on whole packs and `1` to `6` on splits. On whole greedy runs, `LAMQ_QWEN4_TREE_VERIFY=1` enables DFS tree verification across all 30 GDN, 1 PLE, and 10 QSA layers. It supports 2-branch Lookup-MTP hedge trees and depth-1 sibling forks with zero extra DRAM state. Passing `--draft-steps N` locks a fixed draft length.
 
 #### DFlash2 Parallel Block-Diffusion Drafting
 
@@ -106,11 +107,15 @@ Passing `--dflash2` loads a 5-layer parallel block-diffusion drafter (`runtime_m
 
 #### Split-MoE and N-Gram Table Streaming
 
-Cold routed experts stream from read-only `mmap` files into a 2-slot reusable staging ring. The default host LRU cache is `0 MiB`.
+Cold routed experts stream from read-only files into a 2-slot reusable staging ring. The default host LRU cache is `0 MiB`.
 
-When `--gpu-expert-cache-mb` is positive, `SplitExpertsMLX` allocates a per-layer dynamic GPU LRU expert pool across all 40 layers. The pool divides the MiB budget evenly across layers. Each layer caps its dynamic slot count at its cold expert count. Cache hits run hot and cached experts on GPU with zero disk reads. Cache misses fetch only missing experts from `ColdExpertBlobStore`. In-place MLX buffer donation overwrites evicted slots without copying full layer buffers. Dynamic caching preserves numerical parity with uncached execution under `stock` routing. Setting the budget to `0` allocates zero dynamic GPU cache memory.
+When `--gpu-expert-cache-mb` is positive, `SplitExpertsMLX` allocates a per-layer dynamic GPU LRU expert pool across all 40 layers. After prefill, `common/kkt_quota.py` reallocates per-layer cache budgets via Lagrange KKT multipliers toward high-miss layers. Initial GPU seeding and quota resizing read via `F_NOCACHE` descriptors so GPU experts never duplicate in OS cache. Multi-expert decode misses read through the 8-worker C11 priority `pread` pool (`common/pread_pool.py`). Under memory pressure, Exclusive Dual-FD routes warm Rank-2 experts through cached descriptors while bypassing Rank-3 experts. When storage latency exceeds 0.5 ms, an online rank-32 bilinear predictor (`common/lookahead.py`) prefetches next-layer cold misses. Pebbled prefill groups up to 2,048 tokens per MoE pass to halve cold reads. In-place MLX buffer donation overwrites evicted slots without copying full layer buffers. Setting the budget to `0` allocates zero dynamic GPU cache memory.
 
 The compact n-gram table maps `ple_ngram.bin` into read-only `mmap` for zero-syscall bucket gathers. A background worker prefetches Layer 1 n-gram lookups during decode. Chunked prefill computes the next chunk's n-gram rows one chunk ahead.
+
+#### Zero-Sync `SympQ-E8` Live KV Compression (`qwen4/live_kv.py`)
+
+When pending `q8_0` KV exceeds 88% of the Metal working set, QSA and MTP migrate to `Qwen4SympQE8Layer`. Force this mode with `LAMQ_QWEN4_LIVE_KV=e8`. Past keys and values compress via Sink-32 exact FP8, Symplectic-Dual KLT, and 4-lane `E_8` 9-bit tANS (`common/kv_tans.py`, `~1.84x` vs `q8_0`). Decode runs a zero-CPU-sync 4160-slot GPU LRU probe and fused transform-space 8:1 GQA split-K attention kernel.
 
 ### Prefill and Long-Context Path
 
@@ -148,14 +153,14 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 
 - **Compiled sparse decode past 2K:** Keeps all 32 GDP layers, 28 MoE layers, zero-sync DSA layers, and pinned MTP compiled through 256K tokens.
 - **Chunked-slab pebbled prefill (`_layers_pebble`):** Streams `512`-token activation slabs across `16,384`-token expert windows and borrows unused slab pages for prefill staging. Cuts prefill transient RAM to `0.67 GB`.
-- **Zero-serial spine and head codecs (`common/weight_codecs.py`, `repack.py`):** Runs `lm6` spine and MTP matrices with zero-`tg_x` exact FP32 fused `LM6` and `16`-weight `BF12-Exact` router GEMV. Prunes `lm_head` with single-pass `B=1..8` `Cert5p1` bounds.
-- **C11 priority arena ring and online lookahead (`_arena_ring.c`, `arena_ring.py`, `lookahead.py`):** Manages zero-copy confirmed-LA admission, an 8-worker priority `pread` pool, Dual-FD UBC L2 hits, and Lagrange KKT quotas. Uses a rank-32 bilinear router predictor to prefetch all 28 MoE layers.
-- **`Fiber128-Triple` deduplicated MoE decode (`metal_kernels.py`):** Deduplicates expert routes across `T=1..12` and unpacks 3-weight `Fiber128` LUT groups across all seven trellis rates and `mtp_rtr2`.
+- **Zero-serial spine and head codecs (`common/weight_codecs.py`, `repack.py`):** Runs `lm6` spine and MTP matrices with register-only exact FP32 fused `LM6` and `16`-weight `BF12-Exact` router GEMV. Prunes `lm_head` with single-pass `B=1..8` `Cert5p1` bounds.
+- **C11 priority arena ring and online lookahead (`_arena_ring.c`, `arena_ring.py`, `lookahead.py`):** Manages zero-copy slot admission, an 8-worker priority `pread` pool, dual-descriptor page-cache reads, and adaptive per-layer quotas. Uses an online rank-32 router predictor to prefetch all 28 MoE layers.
+- **Three-weight deduplicated MoE decode (`metal_kernels.py`):** Deduplicates expert routes across `T=1..12` and unpacks 3-weight `128 KiB` lookup tables across all seven trellis rates and `mtp_rtr2`.
 - **In-place DSA KV donation and GDP delta replay:** Transfers append-only DSA KV ownership into verification state while journaling compact rank-3 GDP deltas for `T>=2`. Eliminates KV copy-on-write allocations at long context.
 - **Shared-KV MQA and MPP indexer (`metal_kernels.py`, `mpp_kernels.py`):** Shares one KV head across all 16 query heads for `T=1..8`. Uses `mpp::tensor_ops::matmul2d` with bit-shift FP8 E4M3 decoding and tiled FlashIndexer prefill.
-- **Zero-sync compressed live KV (`kv_codec.py`, `live_indexer.py`, `live_kv.py`):** Uses a pigeonhole-proof 4096-slot + 2048-overflow GPU LRU inside compiled attention for `LiveSympQE8KV` and `LiveSchurChol4KV`. Keeps raw FP8 indexer keys through 256K and switches to `LiveSplitPlaneIndexer` at 384K or longer context.
-- **Renewal-optimal speculative decoding (`speculative.py`, `_string_automata.c`):** Combines multi-branch SA-IS lookup, mid-tree SA-IS grafting, online Dinkelbach stopping, MRSP cold-tail pruning, and opt-in DFS branching-state tree verification (`LAMQ_M5_TREE_VERIFY=1`).
-- **Streaming disk prompt cache (`prompt_cache.py`):** Streams delta-chained DSA KV, GDP states, and compressed `live_kv` stores via `common/safetensors_stream.py`. Supports deferred background writes and pure-disk zero-RAM mode.
+- **Zero-sync compressed live KV (`kv_codec.py`, `live_indexer.py`, `live_kv.py`):** Uses an overflow-proof 4096-slot GPU LRU inside compiled attention for `LiveSympQE8KV` and `LiveSchurChol4KV`. Keeps raw FP8 indexer keys through 256K and switches to `LiveSplitPlaneIndexer` at 384K or longer context.
+- **Adaptive speculative decoding (`speculative.py`, `_string_automata.c`):** Combines multi-branch SA-IS lookup, mid-tree SA-IS grafting, adaptive draft stopping, mid-flight tail pruning, and opt-in exact tree verification (`LAMQ_M5_TREE_VERIFY=1`).
+- **Streaming disk prompt cache (`prompt_cache.py`):** Streams delta-chained DSA KV, GDP states, and compressed live KV stores via `common/safetensors_stream.py`. Supports deferred background writes and pure-disk zero-RAM mode.
 
 ## Tests
 
@@ -165,7 +170,7 @@ Run the full pure-MLX Python test suite with zero PyTorch dependency:
 .venv/bin/pytest
 ```
 
-This command runs all tests in `tests/unit/`, `tests/qwen4/`, and `tests/legacy/`. `tests/unit/test_chat_browser.py` skips automatically unless Playwright is installed.
+This command runs all tests in `tests/unit/`, `tests/qwen4/`, `tests/mistral5/`, and `tests/legacy/`. `tests/unit/test_chat_browser.py` skips automatically unless Playwright is installed.
 
 Run native Swift unit tests and verify the signed macOS app bundle:
 

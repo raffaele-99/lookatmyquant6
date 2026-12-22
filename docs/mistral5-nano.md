@@ -35,9 +35,9 @@ Three published builds run on Apple Silicon MLX via resident memory or SSD exper
 
 ### Shortcut-MoE SSD Streaming
 
-Shortcut MoE runs expert routing before each GDP or DSA mixer. Cold experts stream from SSD into one Metal slab while attention runs on GPU. A C11 arena ring (`FastArenaRing`) manages an 8-worker priority `pread` pool and Lagrange KKT per-layer quotas.
+Shortcut MoE runs expert routing before each GDP or DSA mixer. Cold experts stream from SSD into one Metal slab while attention runs on GPU. A C11 ring buffer manages an 8-worker priority `pread` pool and adaptive per-layer quotas.
 
-Streamed decode reads reuse a bounded macOS page cache layer without raising process memory footprint. An online bilinear router predictor prefetches cold experts one MoE layer ahead across all 28 layers. Output tokens remain bit-identical across every memory preset.
+Streamed decode reads reuse a bounded macOS page cache layer without raising process memory footprint. An online router predictor prefetches cold experts one MoE layer ahead across all 28 layers. Output tokens remain bit-identical across every memory preset.
 
 Select a residency preset with `--preset` or override the expert cache budget in decimal GB with `--cache-gb`:
 
@@ -58,7 +58,7 @@ Repository: [`Mistral-5-Nano-LookAtMyQuant-mtp`](https://huggingface.co/shinmega
 - Auto-loads when available. Pass `--no-mtp` to disable or `--mtp-variant mtp_stock` to switch variants.
 - `lamq6` pins `mtp_rtr2` on GPU when the expert slab budget reaches 6 GB or more.
 - `lamq6` scores a 65,536-row Tekken shortlist and caches 16,384 hot BF16 embeddings (`96 MiB`) on 24 GB Macs.
-- Online Dinkelbach stopping adapts draft depth from 1 to 7 steps per cycle.
+- Adaptive stopping sets draft depth from 1 to 7 steps per cycle.
 
 ### Pixtral Vision Encoder
 
@@ -85,11 +85,11 @@ Each DSA layer uses one FP8 KV head (`head_dim = 256`). Approximate KV and FP8 i
 | 262,144 (256K) | 1.58 GB | ~1.12 GB | 0.89 GB |
 | 524,288 (512K) | 3.04 GB | ~2.16 GB | ~1.68 GB |
 
-On a 24 GB Mac, `24gb_mac` caps the expert slab at `7.0 GB`. Chunked-slab pebbled prefill runs `16,384`-token windows with `0.67 GB` transient memory. Peak unified memory stays near `12.7 GB` at 128K and `13.6 GB` during 256K decode (`14.3 GB` during 256K prefill).
+On a 24 GB Mac, `24gb_mac` caps the expert slab at `7.0 GB`. Chunked-slab pebbled prefill runs `16,384`-token windows with `0.67 GB` transient memory. Peak unified memory stays near `12.7 GB` at 128K and `13.6 GB` during 256K decode. Cold 256K prefill peaks near `14.3 GB`.
 
-Live KV compression (`LAMQ_M5_LIVE_KV_COMPRESS=auto`) stays off below 128K tokens. On 24 GB Macs, `auto` enables bit-exact `exact` compression at 128K tokens and `e8_tight` at 384K tokens. Raw FP8 indexer keys stay active through 256K so compressed `live_kv` runs a zero-sync GPU LRU attention path. Set `LAMQ_M5_LIVE_KV_COMPRESS=e8` to minimise unified memory at 128K to 256K context.
+Live KV compression (`LAMQ_M5_LIVE_KV_COMPRESS=auto`) stays off below 128K tokens. On 24 GB Macs, `auto` enables bit-exact `exact` compression at 128K tokens and `e8_tight` at 384K tokens. Raw FP8 indexer keys stay active through 256K so compressed live KV runs on a zero-sync GPU LRU path. Set `LAMQ_M5_LIVE_KV_COMPRESS=e8` to minimise unified memory at 128K to 256K context.
 
-The disk prompt cache serialises compressed `live_kv` stores alongside raw tail caches. Reloading a cached `e8` prompt from an external NVMe SSD takes `0.5 s` at 128K and `1.0 s` at 256K.
+The disk prompt cache saves compressed live KV caches alongside raw tail caches. Reloading a cached `e8` prompt from an external NVMe SSD takes `0.5 s` at 128K and `1.0 s` at 256K.
 
 ```sh
 lamq6 serve shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB \
