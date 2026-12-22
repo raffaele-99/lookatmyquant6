@@ -1,17 +1,20 @@
 """Disk-backed delta and streaming `.safetensors` prompt cache for Mistral 5 Nano MLX."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import sys
 import threading
 import time
+import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Sequence
 from uuid import uuid4
 
 import mlx.core as mx
+import numpy as np
 
 from ..common.safetensors_stream import (
     CACHE_FORMAT_VERSION,
@@ -365,6 +368,96 @@ def _stream_restore_grow_tensor(
     return buf
 
 
+def _encode_routing_hist(scope: tuple[Any, ...] | None) -> dict[str, Any] | None:
+    """Pack compact zlib-compressed `uint32` routing frequency histogram (~12-18 KB) from `runtime.cache`."""
+    if not scope or len(scope) < 1:
+        return None
+    runtime = scope[0]
+    arena = getattr(runtime, "cache", None)
+    target = getattr(runtime, "target", None)
+    bank = getattr(target, "bank", None) if target is not None else None
+    if arena is None or bank is None or not getattr(arena, "freq", None):
+        return None
+    fds = getattr(bank, "fds", None)
+    if not fds:
+        return None
+    layer_ids = sorted(int(k) for k in fds.keys())
+    n_exp = int(getattr(bank, "experts", 512))
+    layer_base = int(getattr(bank, "layer_base", 0))
+    mat = np.zeros((len(layer_ids), n_exp), dtype=np.uint32)
+    any_nz = False
+    for li, lyr in enumerate(layer_ids):
+        akey = layer_base + lyr
+        for e in range(n_exp):
+            fv = arena.freq.get((akey, e))
+            if fv and fv > 0.0:
+                mat[li, e] = min(0xFFFFFFFF, int(round(fv)))
+                any_nz = True
+    if not any_nz:
+        return None
+    blob = zlib.compress(mat.tobytes(), level=6)
+    return {
+        "layers": layer_ids,
+        "experts": n_exp,
+        "zlib_b64": base64.b64encode(blob).decode("ascii"),
+    }
+
+
+def _apply_routing_hist(scope: tuple[Any, ...] | None, hist: dict[str, Any] | None) -> None:
+    """Seed `arena.freq`, `arena.layer_routes`, and live predictor from disk-cached routing histogram."""
+    if not hist or not scope or len(scope) < 1:
+        return
+    runtime = scope[0]
+    arena = getattr(runtime, "cache", None)
+    target = getattr(runtime, "target", None)
+    bank = getattr(target, "bank", None) if target is not None else None
+    if arena is None or bank is None:
+        return
+    try:
+        layer_ids = [int(x) for x in hist["layers"]]
+        n_exp = int(hist["experts"])
+        raw = zlib.decompress(base64.b64decode(hist["zlib_b64"]))
+        mat = np.frombuffer(raw, dtype=np.uint32).reshape(len(layer_ids), n_exp)
+    except Exception:
+        return
+    layer_base = int(getattr(bank, "layer_base", 0))
+    for li, lyr in enumerate(layer_ids):
+        akey = layer_base + lyr
+        row = mat[li]
+        nz = np.flatnonzero(row)
+        if nz.size == 0:
+            continue
+        row_sum = float(row[nz].sum())
+        if arena.layer_routes.get(akey, 0.0) < row_sum:
+            arena.layer_routes[akey] = row_sum
+        for e_i in nz.tolist():
+            fv = float(row[e_i])
+            if arena.freq.get((akey, e_i), 0.0) < fv:
+                arena.freq[(akey, e_i)] = fv
+    # Also seed live C11 ring + predictor if already initialized (0 MB extra RAM!)
+    ring = getattr(arena, "_lookahead_ring", None)
+    if ring is not None and getattr(ring, "_ptr", None) is not None and hasattr(ring, "_layer_to_idx"):
+        import ctypes
+
+        for li, lyr in enumerate(layer_ids):
+            c_idx = ring._layer_to_idx.get(lyr)
+            if c_idx is None:
+                continue
+            frq_f32 = np.ascontiguousarray(mat[li], dtype=np.float32)
+            ring._lib.arena_import_layer_freq(
+                ring._ptr,
+                int(c_idx),
+                frq_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                int(frq_f32.size),
+            )
+    pred = getattr(target, "_la_predictor", None)
+    if pred is not None and hasattr(pred, "layer_to_li") and hasattr(pred, "online_freq"):
+        for li, lyr in enumerate(layer_ids):
+            pli = pred.layer_to_li.get(lyr)
+            if pli is not None and mat.shape[1] == pred.online_freq.shape[1]:
+                np.maximum(pred.online_freq[pli], mat[li].astype(np.float32), out=pred.online_freq[pli])
+
+
 def _stream_restore_state_part(
     prefix: str,
     chain_part_metas: list[dict[str, Any]],
@@ -377,7 +470,8 @@ def _stream_restore_state_part(
 
     leaf_meta = chain_part_metas[-1]
     pos = int(leaf_meta.get("position", 0))
-    cap = _alloc_capacity(pos)
+    # Pre-allocate tiny +64 decode slack on restore so Cycle 0 avoids reallocating 24 growable KV/indexer buffers.
+    cap = _alloc_capacity(pos + 64) if pos > 0 else 0
     cache_dict: dict[str, mx.array] = {}
 
     def _queue_eval(arr: mx.array) -> None:
@@ -422,7 +516,7 @@ def _stream_restore_state_part(
     live_offsets = leaf_meta.get("live_offsets") or {}
     for key in leaf_meta.get("grow_keys", ()):
         n_comp = int(live_offsets.get(key, 0))
-        key_cap = _alloc_capacity(max(1, pos - n_comp)) if n_comp > 0 else cap
+        key_cap = _alloc_capacity(max(1, pos - n_comp) + 64) if n_comp > 0 else cap
         arr = _stream_restore_grow_tensor(
             chain_part_metas,
             opened_files,
@@ -789,6 +883,7 @@ class Mistral5PromptCache:
         *,
         async_io: bool = False,
         abort_check: Callable[[], bool] | None = None,
+        routing_hist: dict[str, Any] | None = None,
     ) -> bool:
         """Stream-save one `Prefix` snapshot to disk with delta slicing and optional background I/O."""
         if self.cache_dir is None or len(toks) < self.min_tokens:
@@ -803,6 +898,8 @@ class Mistral5PromptCache:
             return True
         try:
             specs, extra = _plan_prefix_specs(snapshot, parent_meta=parent_meta)
+            if routing_hist is not None:
+                extra["routing_hist"] = routing_hist
             eid = f"{_CACHE_FILE_PREFIX}{int(time.time())}_{uuid4().hex[:8]}"
             tensor_path = self._tensor_path(eid)
             if async_io and self.async_stage_bytes > 0:
@@ -863,6 +960,7 @@ class Mistral5PromptCache:
                 job["disk_key"],
                 async_io=not wait,
                 abort_check=abort_check,
+                routing_hist=job.get("routing_hist"),
             )
             if not saved:
                 with self._disk_lock:
@@ -950,6 +1048,7 @@ class Mistral5PromptCache:
                     except OSError:
                         pass
                 toks = list(disk_meta["tokens"])
+                _apply_routing_hist(scope, disk_meta.get("routing_hist"))
                 if self.max_entries > 0:
                     self._remember_memory(toks, restored, dkey)
                 return len(toks), restored
@@ -972,13 +1071,16 @@ class Mistral5PromptCache:
             self._remember_memory(toks, snapshot, dkey)
         if self.cache_dir is None:
             return
+        rhist = _encode_routing_hist(scope)
         if self.defer_disk_save:
             to_flush: list[dict[str, Any]] = []
             with self._disk_lock:
                 self._pending_disk = [
                     j for j in self._pending_disk if not (j["disk_key"] == dkey and j["tokens"] == toks)
                 ]
-                self._pending_disk.append({"tokens": toks, "snapshot": snapshot, "disk_key": dkey})
+                self._pending_disk.append(
+                    {"tokens": toks, "snapshot": snapshot, "disk_key": dkey, "routing_hist": rhist}
+                )
                 # Keep at most 2 pending snapshots (checkpoint + full prompt) so RAM stays strictly bounded.
                 if len(self._pending_disk) > 2:
                     to_flush = self._pending_disk[:-2]
@@ -989,9 +1091,10 @@ class Mistral5PromptCache:
                     old_job["snapshot"],
                     old_job["disk_key"],
                     async_io=True,
+                    routing_hist=old_job.get("routing_hist"),
                 )
             return
-        self._persist_snapshot_to_disk(toks, snapshot, dkey, async_io=False)
+        self._persist_snapshot_to_disk(toks, snapshot, dkey, async_io=False, routing_hist=rhist)
 
 
 __all__ = [

@@ -436,7 +436,6 @@ class _Arena:
         self, prompt_len: int, *, kv_compressed: bool | str = False
     ) -> bool:
         """Trim the MoE slab on long contexts (`> 64K` on `<= 28 GiB` Macs) to prevent swap."""
-        self.release_lookahead()
         if (
             self.slots is not None
             or self._reserve_spec is None
@@ -454,6 +453,7 @@ class _Arena:
         )
         if target >= self.capacity - (256 << 20):
             return False
+        self.release_lookahead()
         if self.jobs:
             self.join()
         self._unpin()
@@ -2881,6 +2881,18 @@ class _Decoder(_Linears):
             and all((pref + "gpu_lru_tags") in state.cache for pref in state.live_kv)
         )
 
+    def _live_kv_sig(self, live_kv_ref: dict) -> tuple:
+        """Identity + length signature for compiled `live_kv` closures; evicts stale prompt closures."""
+        if not live_kv_ref:
+            return ()
+        sig = tuple((k, id(v), int(v.n_compressed)) for k, v in sorted(live_kv_ref.items()))
+        prev = getattr(self, "_active_live_kv_sig", None)
+        if prev is not None and prev != sig:
+            for gk in [k for k in self.graphs if isinstance(k, tuple) and prev in k]:
+                self.graphs.pop(gk, None)
+        self._active_live_kv_sig = sig
+        return sig
+
     def _can_compile(self, t, state):
         # Keep compiled decode active across ALL context lengths (1..1M), including
         # zero-sync GPU LRU live-KV for pinned MTP draft and resident decoders!
@@ -2936,9 +2948,9 @@ class _Decoder(_Linears):
         # only varying scalar is a device cursor used by K/V, indexer, and masking.
         save = state.journal is not None
         live_kv_ref = state.live_kv if self._has_zerosync_live(state) else {}
-        n_comp_sig = max((s.n_compressed for s in live_kv_ref.values()), default=0)
+        live_sig = self._live_kv_sig(live_kv_ref)
         tree_stk = int(state.tree_meta.get("max_stack", 2)) if is_tree else None
-        gkey = ("resident_sparse" if sparse else "resident", save, n_comp_sig, tree_stk)
+        gkey = ("resident_sparse" if sparse else "resident", save, live_sig, tree_stk)
         if gkey not in self.graphs:
             decoder = weakref.proxy(self)
             if tree_stk is not None:
@@ -3029,6 +3041,7 @@ class _Decoder(_Linears):
         use_la: bool = False,
         live_dsa: bool = False,
         tree_max_stack: int | None = None,
+        split_moe: bool = False,
     ):
         # Trace only this layer's cache entries. Passing the whole decoder
         # state through each graph would cost quadratic Python tree walks.
@@ -3054,22 +3067,57 @@ class _Decoder(_Linears):
                 return shortcut, ids, weights, _la_scores(streams, p_next)
             return shortcut, ids, weights
 
-        def finish(streams, shared, latent, weights, offsets):
-            routed = decoder._routed(
-                p, i, latent, offsets, weights, decoder.bank.cache.slab, offsets=True
-            )
-            streams = decoder._combine(streams, routed, shared, p)
-            if p_next is not None:
-                ns = decoder._shortcut(streams, p_next)
-                nids, nw = decoder._gate(ns, p_next)
-                if use_la and p_next2 is not None:
-                    return streams, (ns, nids, nw, _la_scores(streams, p_next2))
-                return streams, (ns, nids, nw)
-            if use_la and p_la_only is not None:
-                return streams, (_la_scores(streams, p_la_only),)
-            if is_last:
-                return decoder._read_norm(streams, "wide_residual_readout", "norm"), ()
-            return streams, ()
+        if split_moe:
+            def finish(streams, shared, out_all, inv_perm, weights):
+                if (
+                    out_all.shape[-1] == 768
+                    and out_all.dtype == mx.bfloat16
+                    and decoder.c.norm_eps == 1e-5
+                ):
+                    z = metal.weighted_sum_rmsnorm_perm(
+                        out_all,
+                        inv_perm,
+                        weights,
+                        decoder.weights[p + "routed_expert_norm.weight"],
+                    )
+                else:
+                    gathered = mx.take(out_all, inv_perm, axis=0).reshape(
+                        *weights.shape, out_all.shape[-1]
+                    )
+                    val = mx.sum(
+                        gathered.astype(mx.float32) * weights[..., None], axis=-2
+                    ).astype(out_all.dtype)
+                    z = decoder.norm(val, p + "routed_expert_norm")
+                routed = decoder.linear(z, p + "routed_expert_up_proj")
+                streams = decoder._combine(streams, routed, shared, p)
+                if p_next is not None:
+                    ns = decoder._shortcut(streams, p_next)
+                    nids, nw = decoder._gate(ns, p_next)
+                    if use_la and p_next2 is not None:
+                        return streams, (ns, nids, nw, _la_scores(streams, p_next2))
+                    return streams, (ns, nids, nw)
+                if use_la and p_la_only is not None:
+                    return streams, (_la_scores(streams, p_la_only),)
+                if is_last:
+                    return decoder._read_norm(streams, "wide_residual_readout", "norm"), ()
+                return streams, ()
+        else:
+            def finish(streams, shared, latent, weights, offsets):
+                routed = decoder._routed(
+                    p, i, latent, offsets, weights, decoder.bank.cache.slab, offsets=True
+                )
+                streams = decoder._combine(streams, routed, shared, p)
+                if p_next is not None:
+                    ns = decoder._shortcut(streams, p_next)
+                    nids, nw = decoder._gate(ns, p_next)
+                    if use_la and p_next2 is not None:
+                        return streams, (ns, nids, nw, _la_scores(streams, p_next2))
+                    return streams, (ns, nids, nw)
+                if use_la and p_la_only is not None:
+                    return streams, (_la_scores(streams, p_la_only),)
+                if is_last:
+                    return decoder._read_norm(streams, "wide_residual_readout", "norm"), ()
+                return streams, ()
 
         if kind == "*" and (live_dsa or (tree_max_stack is not None and not sparse)):
             def post_live(streams, shortcut):
@@ -3300,14 +3348,34 @@ class _Decoder(_Linears):
             )
         )
         has_live_zerosync = bool(state.live_kv) and not has_live_eager
+        use_split = (
+            ring is not None
+            and hasattr(ring, "resolve_layer_split")
+            and self.bank.mixed
+            and self.mixed_fiber128 is not None
+            and c.latent == 768
+            and c.expert_hidden == 4096
+            and x.dtype == mx.bfloat16
+            and 1 <= x.shape[1] <= 12
+            and x.shape[1] * c.top_k <= 255
+            and os.environ.get("LAMQ_M5_FAST_MIXED", "1") != "0"
+            and os.environ.get("LAMQ_M5_FIBER128", "1") != "0"
+            and os.environ.get("LAMQ_M5_SPLIT_MOE", "1") != "0"
+        )
         gbase = "stream_la" if use_la else "stream"
+        if use_split:
+            gbase += "_sp"
+        live_sig = ()
         if has_live_eager:
             gbase += "_live"
         elif has_live_zerosync:
-            n_comp_sig = max(s.n_compressed for s in state.live_kv.values())
-            gbase += f"_zkv{n_comp_sig}"
-        gkey = (gbase, save, sparse, tree_stk)
-        gdp_key = ("stream_gdp_la" if use_la else "stream_gdp", save, tree_stk)
+            live_sig = self._live_kv_sig(state.live_kv)
+            gbase += "_zkv"
+        gkey = (gbase, save, sparse, tree_stk, live_sig)
+        gdp_base = "stream_gdp_la" if use_la else "stream_gdp"
+        if use_split:
+            gdp_base += "_sp"
+        gdp_key = (gdp_base, save, tree_stk)
         if gkey not in self.graphs:
             blocks = c.blocks
             n_blocks = len(blocks)
@@ -3350,6 +3418,7 @@ class _Decoder(_Linears):
                         is_last=(idx == n_blocks - 1),
                         use_la=use_la,
                         tree_max_stack=tree_stk,
+                        split_moe=use_split,
                     )
                     for idx, (i, kind, ffn) in enumerate(blocks)
                     if kind == "M"
@@ -3373,6 +3442,7 @@ class _Decoder(_Linears):
                         use_la=use_la,
                         live_dsa=has_live_eager,
                         tree_max_stack=tree_stk,
+                        split_moe=use_split,
                     )
                 )
                 plan.append((i, ffn, next_moes[idx], la_only_moes[idx], *entry))
@@ -3459,7 +3529,12 @@ class _Decoder(_Linears):
                                 indices = indices[:, :t_new]
                             cur_mrsp = cur_mrsp[:t_new]
                             mrsp_tail_misses = 0
-                    pre_resolved = ring.resolve_layer(i, self.bank, ids_np)
+                    if use_split:
+                        pre_resolved = ring.resolve_layer_split(
+                            i, self.bank, ids_np, top_k=c.top_k
+                        )
+                    else:
+                        pre_resolved = ring.resolve_layer(i, self.bank, ids_np)
                 prev_idx = None if isinstance(indices, tuple) else indices
                 streams, new_idx = self._mixer(
                     streams, i, "*", ffn, state, prev_idx, force_sparse=sparse
@@ -3483,10 +3558,12 @@ class _Decoder(_Linears):
                     state.journal.update(history)
                     del history
             if ffn == "E":
-                mx.async_eval(streams, values, weights)
-                if ring is not None:
+                if use_split:
+                    shared, latent = values
+                    z1 = metal.mixed_moe_rotate_input(latent)
+                    mx.async_eval(streams, shared, weights, z1)
                     if pre_resolved is not None:
-                        offsets, la_futs, fb_jobs = pre_resolved
+                        split_pack, n_crit = pre_resolved
                     else:
                         ids_np = np.asarray(ids)
                         # Mid-Flight Routing-Aware Speculative Pruning (MRSP, Track 4 Section 6):
@@ -3514,20 +3591,52 @@ class _Decoder(_Linears):
                                 ids_np = ids_np[:, :t_new]
                                 streams = streams[:, :t_new]
                                 weights = weights[:, :t_new]
-                                values = tuple(v[:, :t_new] for v in values)
+                                shared = shared[:, :t_new]
+                                z1 = mx.contiguous(z1[:, :t_new])
                                 if la_scores is not None:
                                     la_scores = la_scores[:, :t_new]
                                 if not isinstance(indices, tuple):
                                     indices = indices[:, :t_new]
                                 cur_mrsp = cur_mrsp[:t_new]
                                 mrsp_tail_misses = 0
-                        offsets, la_futs, fb_jobs = ring.resolve_layer(
-                            i, self.bank, ids_np
+                        split_pack, n_crit = ring.resolve_layer_split(
+                            i, self.bank, ids_np, top_k=c.top_k
                         )
-                    # Post-Join Barrier Gating: finish P0 fallback reads before submitting P1 LA
-                    # so speculative reads never steal USB bandwidth from the critical path.
-                    ring.join_layer(la_futs, fb_jobs)
+                    ready, pend, inv_perm_mx, max_m = split_pack
+                    out_ready = None
+                    if ready is not None:
+                        out_ready = metal.mixed_moe_run_split_group(
+                            z1,
+                            self.bank.cache.slab,
+                            ready,
+                            self.books,
+                            c.expert_hidden,
+                            top=c.top_k,
+                            max_m=max_m,
+                            fiber128=self.mixed_fiber128,
+                        )
+                        if pend is not None:
+                            # Overlap Pass A (all resident + already-done LA experts) on GPU
+                            # while waiting for P0 cold NVMe pread jobs in `join_layer`!
+                            mx.async_eval(out_ready)
+                    prepared_la = False
                     if (
+                        la_scores is not None
+                        and next_moe_i is not None
+                        and not getattr(ring, "la_throttled", False)
+                        and getattr(ring, "_c_pred_active", False)
+                    ):
+                        # Overlap C11 lookahead ranking (<8 us) DURING P0 I/O wait!
+                        ring.prepare_lookahead(
+                            next_moe_i,
+                            np.asarray(la_scores).reshape(-1, c.experts),
+                            is_dsa_target=False,
+                        )
+                        prepared_la = True
+                    ring.join_layer(n_crit)
+                    if prepared_la:
+                        ring.commit_lookahead(next_moe_i)
+                    elif (
                         la_scores is not None
                         and next_moe_i is not None
                         and not getattr(ring, "la_throttled", False)
@@ -3537,12 +3646,86 @@ class _Decoder(_Linears):
                             self.bank,
                             np.asarray(la_scores).reshape(-1, c.experts),
                         )
-                    streams, pg = finish(streams, *values, weights, offsets)
+                    if pend is not None:
+                        out_pend = metal.mixed_moe_run_split_group(
+                            z1,
+                            self.bank.cache.slab,
+                            pend,
+                            self.books,
+                            c.expert_hidden,
+                            top=c.top_k,
+                            max_m=max_m,
+                            fiber128=self.mixed_fiber128,
+                        )
+                        out_all = (
+                            mx.concatenate([out_ready, out_pend], axis=0)
+                            if out_ready is not None
+                            else out_pend
+                        )
+                    else:
+                        out_all = out_ready
+                    streams, pg = finish(streams, shared, out_all, inv_perm_mx, weights)
                 else:
-                    offsets, jobs = self.bank.prefetch(i, ids, offsets=True)
-                    if jobs:
-                        self.bank.cache.join()
-                    streams, pg = finish(streams, *values, weights, offsets)
+                    mx.async_eval(streams, values, weights)
+                    if ring is not None:
+                        if pre_resolved is not None:
+                            offsets, la_futs, fb_jobs = pre_resolved
+                        else:
+                            ids_np = np.asarray(ids)
+                            # Mid-Flight Routing-Aware Speculative Pruning (MRSP, Track 4 Section 6):
+                            # Drop cold-bomb tail tokens at L5/L9 BEFORE submitting their SSD reads!
+                            if cur_mrsp is not None and i in (5, 7, 9) and ids_np.shape[1] >= 3:
+                                prev_set = set(ids_np[0, :-1].reshape(-1).tolist())
+                                tail_only = np.array(
+                                    [e for e in ids_np[0, -1].tolist() if e not in prev_set],
+                                    dtype=np.int32,
+                                )
+                                if tail_only.size > 0:
+                                    mrsp_tail_misses += int(
+                                        np.sum(ring.check_absent(i, tail_only))
+                                    )
+                                p_tail = cur_mrsp[-1]
+                                if (
+                                    (i == 5 and mrsp_tail_misses >= 7 and p_tail < 0.65)
+                                    or (
+                                        i == 9
+                                        and mrsp_tail_misses >= 16
+                                        and p_tail < min(0.85, mrsp_tau * 1.45)
+                                    )
+                                ):
+                                    t_new = ids_np.shape[1] - 1
+                                    ids_np = ids_np[:, :t_new]
+                                    streams = streams[:, :t_new]
+                                    weights = weights[:, :t_new]
+                                    values = tuple(v[:, :t_new] for v in values)
+                                    if la_scores is not None:
+                                        la_scores = la_scores[:, :t_new]
+                                    if not isinstance(indices, tuple):
+                                        indices = indices[:, :t_new]
+                                    cur_mrsp = cur_mrsp[:t_new]
+                                    mrsp_tail_misses = 0
+                            offsets, la_futs, fb_jobs = ring.resolve_layer(
+                                i, self.bank, ids_np
+                            )
+                        # Post-Join Barrier Gating: finish P0 fallback reads before submitting P1 LA
+                        # so speculative reads never steal USB bandwidth from the critical path.
+                        ring.join_layer(la_futs, fb_jobs)
+                        if (
+                            la_scores is not None
+                            and next_moe_i is not None
+                            and not getattr(ring, "la_throttled", False)
+                        ):
+                            ring.submit_lookahead(
+                                next_moe_i,
+                                self.bank,
+                                np.asarray(la_scores).reshape(-1, c.experts),
+                            )
+                        streams, pg = finish(streams, *values, weights, offsets)
+                    else:
+                        offsets, jobs = self.bank.prefetch(i, ids, offsets=True)
+                        if jobs:
+                            self.bank.cache.join()
+                        streams, pg = finish(streams, *values, weights, offsets)
                 if pg:
                     if len(pg) == 1:
                         pending_la_only = (la_only_i, pg[0])
@@ -4053,8 +4236,8 @@ class _Decoder(_Linears):
         cursor = mx.array([pos], mx.uint32)
         sparse = pos + t > self.c.index_topk
         live_kv_ref = state.live_kv if self._has_zerosync_live(state) else {}
-        n_comp_sig = max((s.n_compressed for s in live_kv_ref.values()), default=0)
-        gkey = ("draft_sparse" if sparse else "draft", n_comp_sig)
+        live_sig = self._live_kv_sig(live_kv_ref)
+        gkey = ("draft_sparse" if sparse else "draft", live_sig)
         if gkey not in self.graphs:
             decoder = weakref.proxy(self)
 
@@ -4087,8 +4270,8 @@ class _Decoder(_Linears):
         t = embeddings.shape[1]
         if embeddings.shape[0] == 1 and self._can_compile(t, state):
             live_kv_ref = state.live_kv if self._has_zerosync_live(state) else {}
-            n_comp_sig = max((s.n_compressed for s in live_kv_ref.values()), default=0)
-            gkey = ("draft_kv_only", n_comp_sig)
+            live_sig = self._live_kv_sig(live_kv_ref)
+            gkey = ("draft_kv_only", live_sig)
             if gkey not in self.graphs:
                 decoder = weakref.proxy(self)
 

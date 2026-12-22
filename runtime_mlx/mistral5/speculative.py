@@ -414,7 +414,15 @@ def _draft_one_step(
     """Run one MTP step and return `(tok_mx, z_next, conf_mx, gate_info_mx)`."""
     z_next = runtime.mtp.draft_step(emb_d, z_in, draft_state)
     has_gate = (short_cand_idx is not None) or bool(lookup_cand_idxs)
-    can_prune_d = (not has_gate) and (top2_out is None) and ((not sampling) or min_p > 0.0)
+    # Never prune draft logits when exact softmax confidence (`need_conf`) is needed
+    # (pruning non-top1 to -inf inflates greedy_top1_and_prob to 1.0 and blinds Dinkelbach/MRSP),
+    # or when sampling combines min_p with top_p < 1 (dropping sub-min_p rows alters logsumexp).
+    can_prune_d = (
+        (not has_gate)
+        and (top2_out is None)
+        and (not need_conf)
+        and ((not sampling) or (min_p > 0.0 and top_p >= 1.0))
+    )
     d_margin = 0.0 if not sampling else (temp * math.log(min_p) if min_p > 0.0 else 0.0)
     lg_row = _score_draft_logits(
         runtime, draft_head, z_next, pruned=can_prune_d, log_margin=d_margin
@@ -1348,7 +1356,9 @@ def generate_optimized(
         checkpoint_prefix=checkpoint_prefix,
         hot_embed=active_hot_embed,
     )
-    can_prune_full = (not sampling) or (min_p > 0.0)
+    # Under sampling with top_p < 1, pruning below min_p alters full-vocab logsumexp prior;
+    # keep Cert5p1 pruning strictly to greedy or pure-min_p (top_p == 1.0) regimes.
+    can_prune_full = (not sampling) or (min_p > 0.0 and top_p >= 1.0)
     full_margin = 0.0 if not sampling else (temp * math.log(min_p) if min_p > 0.0 else 0.0)
     root_logits = _score_full_logits(
         runtime, active_draft_head, h, pruned=can_prune_full, log_margin=full_margin

@@ -120,6 +120,30 @@ def load_arena_ring_lib() -> ctypes.CDLL | None:
         ]
         lib.arena_register_layer.restype = None
 
+        lib.arena_configure_layer_dual_fd.argtypes = [
+            vp,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.arena_configure_layer_dual_fd.restype = None
+
+        lib.arena_set_io_policy.argtypes = [
+            vp,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.arena_set_io_policy.restype = None
+
+        lib.arena_import_layer_freq.argtypes = [
+            vp,
+            ctypes.c_int,
+            f32p,
+            ctypes.c_int32,
+        ]
+        lib.arena_import_layer_freq.restype = None
+
         lib.arena_import_free_pages.argtypes = [vp, i32p, ctypes.c_int32]
         lib.arena_import_free_pages.restype = None
 
@@ -147,6 +171,28 @@ def load_arena_ring_lib() -> ctypes.CDLL | None:
             u8p,
         ]
         lib.arena_resolve_layer.restype = ctypes.c_int
+
+        lib.arena_resolve_layer_split.argtypes = [
+            vp,
+            ctypes.c_int,
+            i32p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            u32p,
+            u8p,
+            u32p,
+            u8p,
+            u8p,
+            u32p,
+            u8p,
+            u32p,
+            u8p,
+            u8p,
+            u32p,
+            i32p,
+        ]
+        lib.arena_resolve_layer_split.restype = ctypes.c_int
 
         lib.arena_join_layer.argtypes = [vp]
         lib.arena_join_layer.restype = ctypes.c_int
@@ -205,6 +251,59 @@ def load_arena_ring_lib() -> ctypes.CDLL | None:
 
         lib.arena_active_la_count.argtypes = [vp]
         lib.arena_active_la_count.restype = ctypes.c_int32
+
+        lib.arena_service_ms_ewma.argtypes = [vp]
+        lib.arena_service_ms_ewma.restype = ctypes.c_double
+
+        u16p = ctypes.POINTER(ctypes.c_uint16)
+        f64p = ctypes.POINTER(ctypes.c_double)
+
+        lib.arena_pred_init.argtypes = [
+            vp,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            f32p,
+            f32p,
+            f64p,
+            f64p,
+            f64p,
+            f64p,
+            f64p,
+            f32p,
+            f32p,
+        ]
+        lib.arena_pred_init.restype = ctypes.c_int
+
+        lib.arena_pred_set_bilin.argtypes = [vp, ctypes.c_int, u16p, u16p, ctypes.c_float]
+        lib.arena_pred_set_bilin.restype = None
+
+        lib.arena_pred_set_params.argtypes = [
+            vp,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ]
+        lib.arena_pred_set_params.restype = None
+
+        lib.arena_pred_export_state.argtypes = [vp, f64p, f64p, f64p, f64p, f32p, f32p]
+        lib.arena_pred_export_state.restype = None
+
+        lib.arena_prepare_lookahead.argtypes = [vp, ctypes.c_int, f32p, ctypes.c_int32, ctypes.c_int]
+        lib.arena_prepare_lookahead.restype = ctypes.c_int
+
+        lib.arena_commit_lookahead.argtypes = [vp, ctypes.c_int]
+        lib.arena_commit_lookahead.restype = ctypes.c_int
+
+        lib.arena_submit_oco_lookahead.argtypes = [vp, ctypes.c_int, f32p, ctypes.c_int32, ctypes.c_int]
+        lib.arena_submit_oco_lookahead.restype = ctypes.c_int
 
         lib.arena_get_stats.argtypes = [vp, u64p]
         lib.arena_get_stats.restype = None
@@ -306,8 +405,9 @@ class FastArenaRing:
         for r, sz in rate_size_map.items():
             lib.arena_set_rate_spec(ptr, int(r), int(sz))
 
-        # Register all layers using Exclusive UBC L2 fd (`ubc_fds`) for decode reads!
+        # Register all layers with Dual-FD UBC isolation + GDP/DSA overlap-aware KKT weights!
         ubc_fds = getattr(bank, "ubc_fds", bank.fds)
+        dsa_layers = set(getattr(bank, "dsa_layers", (5, 12, 21, 30, 39, 48, 57, 64)))
         hot_cap = max(1, arena.capacity - arena._bypass_headroom - ring_headroom_bytes)
         for idx, lyr in enumerate(layer_ids):
             rates_np = np.ascontiguousarray(bank._rate_np[lyr], dtype=np.uint8)
@@ -320,7 +420,11 @@ class FastArenaRing:
             if arena.capacity - arena._bypass_headroom > 0:
                 init_q *= float(hot_cap) / float(arena.capacity - arena._bypass_headroom)
             mean_sz = float(sizes_np.mean()) if sizes_np.size else float(max_sz)
-            weight = 1.0 + 320_000.0 / max(1.0, mean_sz)
+            is_dsa = lyr in dsa_layers
+            dsa_w = float(os.environ.get("LAMQ_M5_KKT_DSA_W", "0.92"))
+            gdp_w = float(os.environ.get("LAMQ_M5_KKT_GDP_W", "1.03"))
+            overlap_mul = dsa_w if is_dsa else gdp_w
+            weight = (1.0 + 320_000.0 / max(1.0, mean_sz)) * overlap_mul
             lib.arena_register_layer(
                 ptr,
                 int(idx),
@@ -332,6 +436,34 @@ class FastArenaRing:
                 ctypes.c_double(init_q),
                 ctypes.c_double(weight),
             )
+            lib.arena_configure_layer_dual_fd(
+                ptr,
+                int(idx),
+                int(bank.fds[lyr]),
+                1 if is_dsa else 0,
+            )
+            # Import full prompt routing histogram for Dual-FD UBC + heavy-hitter floor (0 MB RAM)
+            if arena.freq:
+                frq_np = np.zeros(int(rates_np.size), dtype=np.float32)
+                any_f = False
+                for e_id in range(int(rates_np.size)):
+                    fv = arena.freq.get((akey, e_id))
+                    if fv:
+                        frq_np[e_id] = float(fv)
+                        any_f = True
+                if any_f:
+                    lib.arena_import_layer_freq(
+                        ptr,
+                        int(idx),
+                        frq_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        int(rates_np.size),
+                    )
+
+        # Configure P1 worker concurrency cap (3 leaves 5 workers free for P0 & keeps P1 cancellable)
+        max_p1_w = int(os.environ.get("LAMQ_M5_MAX_P1_WORKERS", str(min(3, num_workers))))
+        dual_fd_dec = 1 if os.environ.get("LAMQ_M5_DUALFD_DECODE", "0") == "1" else 0
+        smooth_ov = 1 if os.environ.get("LAMQ_M5_SMOOTH_OVERHANG", "1") != "0" else 0
+        lib.arena_set_io_policy(ptr, max_p1_w, dual_fd_dec, smooth_ov)
 
         # Import free pages
         if arena.pages:
@@ -403,9 +535,22 @@ class FastArenaRing:
         # Pre-allocated reusable I/O buffers (zero per-layer malloc!)
         self._out_blocks = np.empty(256, dtype=np.uint32)
         self._out_rates = np.empty(256, dtype=np.uint8)
+        self._ready_blocks = np.empty(256, dtype=np.uint32)
+        self._ready_rates = np.empty(256, dtype=np.uint8)
+        self._ready_cnt = np.empty(256, dtype=np.uint32)
+        self._ready_slots = np.empty(256 * 16, dtype=np.uint8)
+        self._ready_tok = np.empty(256, dtype=np.uint8)
+        self._pend_blocks = np.empty(256, dtype=np.uint32)
+        self._pend_rates = np.empty(256, dtype=np.uint8)
+        self._pend_cnt = np.empty(256, dtype=np.uint32)
+        self._pend_slots = np.empty(256 * 16, dtype=np.uint8)
+        self._pend_tok = np.empty(256, dtype=np.uint8)
+        self._inv_perm = np.empty(256, dtype=np.uint32)
+        self._counts8 = np.empty(8, dtype=np.int32)
         self._stats_buf = np.empty(12, dtype=np.uint64)
         self._absent_buf = np.empty(64, dtype=np.uint8)
-        self.predictor: Any = None
+        self._predictor: Any = None
+        self._c_pred_active: bool = False
         # Self-throttling LA EMA: pauses speculative P1 reads + GPU syncs when L1 hit rate >=98.5%
         # (<0.25 misses/layer) and wakes instantaneously on any layer seeing >=2 misses.
         self._ema_miss_rate: float = 3.0
@@ -439,8 +584,102 @@ class FastArenaRing:
         return self._absent_buf[:n].astype(np.bool_, copy=True)
 
     @property
+    def predictor(self) -> Any:
+        return self._predictor
+
+    @predictor.setter
+    def predictor(self, pred: Any) -> None:
+        self._predictor = pred
+        self._c_pred_active = False
+        if (
+            pred is None
+            or self._ptr is None
+            or os.environ.get("LAMQ_M5_C_PRED", "1") == "0"
+        ):
+            return
+        if not hasattr(pred, "biases") or not hasattr(pred, "wn_ratio"):
+            return
+        if len(getattr(pred, "moe_layers", ())) != len(self._layer_ids):
+            return
+        # Upload predictor parameters & FP16 SVD tables into C11 once (0 MB extra RAM!)
+        n_l = len(self._layer_ids)
+        n_exp = int(pred.n_experts)
+        rank = 0
+        bilin_u_f16 = getattr(pred, "bilin_u_f16", None)
+        bilin_v_f16 = getattr(pred, "bilin_v_f16", None)
+        if bilin_u_f16:
+            first_u = next(iter(bilin_u_f16.values()))
+            rank = int(first_u.shape[1])
+        biases = np.ascontiguousarray(pred.biases, dtype=np.float32)
+        wn_ratio = np.ascontiguousarray(pred.wn_ratio, dtype=np.float32)
+        w_init = np.ascontiguousarray(pred.w_init, dtype=np.float64)
+        w = np.ascontiguousarray(pred.w, dtype=np.float64)
+        g2 = np.ascontiguousarray(pred.g2, dtype=np.float64)
+        b_layer = np.ascontiguousarray(pred.b_layer, dtype=np.float64)
+        g2_layer = np.ascontiguousarray(pred.g2_layer, dtype=np.float64)
+        rec_dec = np.ascontiguousarray(pred.rec_dec, dtype=np.float32)
+        online_freq = np.ascontiguousarray(pred.online_freq, dtype=np.float32)
+        rc = self._lib.arena_pred_init(
+            self._ptr,
+            int(rank),
+            int(pred.top_k),
+            int(pred.scan_k),
+            biases.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            wn_ratio.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            w_init.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            g2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            b_layer.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            g2_layer.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            rec_dec.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            online_freq.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != 0:
+            return
+        if rank > 0 and bilin_u_f16 and bilin_v_f16:
+            for li in range(n_l):
+                u16 = bilin_u_f16.get(li)
+                v16 = bilin_v_f16.get(li)
+                if u16 is None or v16 is None:
+                    continue
+                u_arr = np.ascontiguousarray(u16, dtype=np.float16).view(np.uint16)
+                v_arr = np.ascontiguousarray(v16, dtype=np.float16).view(np.uint16)
+                sc = float(pred.bilin_scale.get(li, 1e-4))
+                self._lib.arena_pred_set_bilin(
+                    self._ptr,
+                    int(li),
+                    u_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    v_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    ctypes.c_float(sc),
+                )
+        c_slack_t1_gdp = float(os.environ.get("LAMQ_M5_LA_SLACK_T1_GDP", "2.0"))
+        c_slack_t1_dsa = float(os.environ.get("LAMQ_M5_LA_SLACK_T1_DSA", "3.5"))
+        c_slack_tm_gdp = float(os.environ.get("LAMQ_M5_LA_SLACK_TM_GDP", "3.4"))
+        c_slack_tm_dsa = float(os.environ.get("LAMQ_M5_LA_SLACK_TM_DSA", "5.2"))
+        kappa_tm = float(os.environ.get("LAMQ_M5_LA_KAPPA_TM", "0.28"))
+        max_sub_tm = int(os.environ.get("LAMQ_M5_LA_MAX_SUB_TM", "10"))
+        self._lib.arena_pred_set_params(
+            self._ptr,
+            ctypes.c_double(float(pred.theta_t1)),
+            ctypes.c_double(float(pred.theta_tm)),
+            ctypes.c_double(float(pred.kappa_t1)),
+            ctypes.c_double(kappa_tm),
+            ctypes.c_double(c_slack_t1_gdp),
+            ctypes.c_double(c_slack_t1_dsa),
+            ctypes.c_double(c_slack_tm_gdp),
+            ctypes.c_double(c_slack_tm_dsa),
+            int(pred.max_sub_t1),
+            int(max_sub_tm),
+        )
+        self._c_pred_active = True
+
+    @property
     def active_la_count(self) -> int:
         return int(self._lib.arena_active_la_count(self._ptr)) if self._ptr else 0
+
+    @property
+    def service_ms_ewma(self) -> float:
+        return float(self._lib.arena_service_ms_ewma(self._ptr)) if self._ptr else 0.55
 
     @property
     def la_throttled(self) -> bool:
@@ -467,17 +706,179 @@ class FastArenaRing:
             self._ema_miss_rate = max(self._ema_miss_rate, float(n_crit))
         else:
             self._ema_miss_rate = 0.96 * self._ema_miss_rate + 0.04 * float(n_crit)
-        if self.predictor is not None:
-            self.predictor.observe_truth(layer, ids_i32)
+        if self._predictor is not None and not self._c_pred_active:
+            self._predictor.observe_truth(layer, ids_np)
         blks_mx = mx.array(self._out_blocks[:n].reshape(ids_np.shape), mx.uint32)
         rt_mx = mx.array(self._out_rates[:n].reshape(ids_np.shape), mx.uint8)
         return (blks_mx, rt_mx), n_crit, None
+
+    def resolve_layer_split(
+        self,
+        layer: int,
+        bank: Any,
+        ids_np: np.ndarray,
+        *,
+        top_k: int = 10,
+    ):
+        """Resolve layer into immediately-ready (Pass A) and pending (Pass B) deduplicated subsets."""
+        idx = self._layer_to_idx[layer]
+        ids_i32 = np.ascontiguousarray(ids_np.reshape(-1), dtype=np.int32)
+        n = int(ids_i32.size)
+        n_tok = n // top_k
+        max_m = 4 if n_tok <= 4 else (8 if n_tok <= 8 else 16)
+        n_crit = self._lib.arena_resolve_layer_split(
+            self._ptr,
+            int(idx),
+            ids_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            n,
+            int(top_k),
+            int(max_m),
+            self._ready_blocks.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            self._ready_rates.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._ready_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            self._ready_slots.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._ready_tok.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._pend_blocks.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            self._pend_rates.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._pend_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            self._pend_slots.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._pend_tok.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._inv_perm.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            self._counts8.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        if n_crit < 0:
+            raise RuntimeError(f"FastArenaRing exhausted split-resolving layer {layer}")
+        if n_crit >= 2:
+            self._ema_miss_rate = max(self._ema_miss_rate, float(n_crit))
+        else:
+            self._ema_miss_rate = 0.96 * self._ema_miss_rate + 0.04 * float(n_crit)
+        if self._predictor is not None and not self._c_pred_active:
+            self._predictor.observe_truth(layer, ids_np)
+
+        n_ru = int(self._counts8[0])
+        n_rr = int(self._counts8[1])
+        n_pu = int(self._counts8[2])
+        n_pr = int(self._counts8[3])
+        n_r3_u = int(self._counts8[4])
+        n_r3_r = int(self._counts8[5])
+        n_p3_u = int(self._counts8[6])
+        n_p3_r = int(self._counts8[7])
+
+        def _pack_group(blks, rts, cnts, slts, toks, nu, nr, n3u, n3r):
+            if nu <= 0:
+                return None
+            # Only split mixed (r==3 + r!=3) groups when r==3 has >=4 experts (e.g. Pass A);
+            # for tiny mixed Pass B (1..3 experts), keep a single launch when possible.
+            if 0 < n3u < nu and n3u < 4:
+                # Re-index other's local rows onto [n3r .. nr) in-place? No: slots were packed per sub-group,
+                # so simply run g_r3 + g_oth only when n3u >= 1, OR shift other slots by +n3r in NumPy (<1 us!).
+                s_merged = slts[: nu * max_m].copy()
+                if n3r > 0:
+                    s_merged[n3u * max_m :] = s_merged[n3u * max_m :] + np.uint8(n3r)
+                g_all = (
+                    mx.array(blks[:nu], mx.uint32),
+                    mx.array(rts[:nu], mx.uint8),
+                    mx.array(cnts[:nu], mx.uint32),
+                    mx.array(s_merged, mx.uint8),
+                    mx.array(toks[:nr], mx.uint8),
+                    nu,
+                    nr,
+                )
+                return (None, g_all)
+            g_r3 = (
+                (
+                    mx.array(blks[:n3u], mx.uint32),
+                    mx.array(cnts[:n3u], mx.uint32),
+                    mx.array(slts[: n3u * max_m], mx.uint8),
+                    mx.array(toks[:n3r], mx.uint8),
+                    n3u,
+                    n3r,
+                )
+                if n3u > 0
+                else None
+            )
+            n_ou = nu - n3u
+            n_or = nr - n3r
+            g_oth = (
+                (
+                    mx.array(blks[n3u:nu], mx.uint32),
+                    mx.array(rts[n3u:nu], mx.uint8),
+                    mx.array(cnts[n3u:nu], mx.uint32),
+                    mx.array(slts[n3u * max_m : nu * max_m], mx.uint8),
+                    mx.array(toks[n3r:nr], mx.uint8),
+                    n_ou,
+                    n_or,
+                )
+                if n_ou > 0
+                else None
+            )
+            return (g_r3, g_oth)
+
+        ready = _pack_group(
+            self._ready_blocks,
+            self._ready_rates,
+            self._ready_cnt,
+            self._ready_slots,
+            self._ready_tok,
+            n_ru,
+            n_rr,
+            n_r3_u,
+            n_r3_r,
+        )
+        pend = _pack_group(
+            self._pend_blocks,
+            self._pend_rates,
+            self._pend_cnt,
+            self._pend_slots,
+            self._pend_tok,
+            n_pu,
+            n_pr,
+            n_p3_u,
+            n_p3_r,
+        )
+        inv_perm_mx = mx.array(self._inv_perm[:n], mx.uint32)
+        return (ready, pend, inv_perm_mx, max_m), n_crit
 
     def join_layer(self, n_crit: Any, _unused: Any = None) -> None:
         if n_crit:
             err = self._lib.arena_join_layer(self._ptr)
             if err != 0:
                 raise OSError(err, os.strerror(err))
+
+    def prepare_lookahead(
+        self,
+        next_layer: int,
+        scores_np: np.ndarray,
+        *,
+        is_dsa_target: bool = False,
+    ) -> int:
+        """Rank cold candidates in C11 (<8 us) — safe to overlap during P0 I/O wait."""
+        if not self._c_pred_active or self._ptr is None:
+            return 0
+        idx = self._layer_to_idx.get(next_layer)
+        if idx is None:
+            return 0
+        sc = np.ascontiguousarray(scores_np, dtype=np.float32)
+        if sc.ndim == 1:
+            sc = sc[None, :]
+        return int(
+            self._lib.arena_prepare_lookahead(
+                self._ptr,
+                int(idx),
+                sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                int(sc.shape[0]),
+                1 if is_dsa_target else 0,
+            )
+        )
+
+    def commit_lookahead(self, next_layer: int) -> int:
+        """Apply Bellman-Overhang admission on prepared candidates (<2 us) right after join_layer."""
+        if not self._c_pred_active or self._ptr is None:
+            return 0
+        idx = self._layer_to_idx.get(next_layer)
+        if idx is None:
+            return 0
+        return int(self._lib.arena_commit_lookahead(self._ptr, int(idx)))
 
     def submit_lookahead(
         self,
@@ -492,8 +893,21 @@ class FastArenaRing:
         idx = self._layer_to_idx.get(next_layer)
         if idx is None:
             return 0
-        if self.predictor is not None and tau is None and max_k is None:
-            cand_ids = self.predictor.select_candidates(
+        if self._c_pred_active and tau is None and max_k is None:
+            sc = np.ascontiguousarray(scores_np, dtype=np.float32)
+            if sc.ndim == 1:
+                sc = sc[None, :]
+            return int(
+                self._lib.arena_submit_oco_lookahead(
+                    self._ptr,
+                    int(idx),
+                    sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    int(sc.shape[0]),
+                    1 if is_dsa_target else 0,
+                )
+            )
+        if self._predictor is not None and tau is None and max_k is None:
+            cand_ids = self._predictor.select_candidates(
                 next_layer,
                 scores_np,
                 self,
@@ -598,6 +1012,29 @@ class FastArenaRing:
         try:
             lib.arena_flush_all(ptr)
             self.sync_stats_to_arena()
+            if self._c_pred_active and self._predictor is not None:
+                pred = self._predictor
+                w = np.empty(8, dtype=np.float64)
+                g2 = np.empty(8, dtype=np.float64)
+                bl = np.empty(len(self._layer_ids), dtype=np.float64)
+                g2l = np.empty(len(self._layer_ids), dtype=np.float64)
+                rec = np.empty((len(self._layer_ids), int(pred.n_experts)), dtype=np.float32)
+                frq = np.empty((len(self._layer_ids), int(pred.n_experts)), dtype=np.float32)
+                lib.arena_pred_export_state(
+                    ptr,
+                    w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    g2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    bl.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    g2l.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    rec.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    frq.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+                pred.w[:] = w
+                pred.g2[:] = g2
+                pred.b_layer[:] = bl
+                pred.g2_layer[:] = g2l
+                pred.rec_dec[:] = rec
+                pred.online_freq[:] = frq
 
             # Export exact updated hot set, tiers, free pages, and free slots back to `_Arena`
             max_hot = len(self._layer_ids) * 512
