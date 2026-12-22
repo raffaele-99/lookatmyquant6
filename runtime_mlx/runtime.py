@@ -578,7 +578,7 @@ class Runtime:
         preset: str = "auto",
         cache_gb: float | None = None,
         mtp_variant: str = "mtp_rtr2",
-        min_p: float = 0.005,
+        min_p: float | None = None,
     ) -> Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
         if swift:
@@ -628,7 +628,7 @@ class Runtime:
                 drafter_path=draft_path,
                 format_name=fmt,
             )
-            rt._nano_min_p = float(min_p)
+            rt._nano_min_p = float(min_p) if min_p is not None else None
             return rt
 
         if drafter in ("mtp", QWEN4_MTP_REPO, "dflash2", QWEN4_DFLASH2_REPO) and fmt != "qwen4-packed-1":
@@ -789,14 +789,21 @@ class Runtime:
             return self.tokenizer.chat(list(messages), "high" if thinking else "low")
         return encode_messages(self.tokenizer, messages, thinking=thinking)
 
+    @property
+    def defaults(self) -> Any:
+        """Return canonical per-model defaults (`ModelDefaults`) for this loaded runtime."""
+        from .model_config import model_defaults_for_format
+
+        return model_defaults_for_format(self.format)
+
     def stream_tokens(
         self,
         prompt_ids: Sequence[int],
         *,
         max_tokens: int = 256,
-        temp: float = 0.0,
-        top_p: float = 1.0,
-        top_k: int = 0,
+        temp: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
         min_p: float | None = None,
         seed: int | None = None,
         mode: str = "linear",
@@ -810,10 +817,20 @@ class Runtime:
     ) -> Iterator[Chunk]:
         """Stream generated chunks for pre-encoded prompt token IDs."""
         is_nano = self.format in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1")
+        load_min_p = getattr(self, "_nano_min_p", None) if min_p is None else min_p
+        eff = self.defaults.sampling.resolve(
+            temp=temp,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=load_min_p,
+        )
+        temp, top_p, top_k, eff_min_p = eff.temp, eff.top_p, eff.top_k, eff.min_p
         if self.format != "qwen4-packed-1" and not is_nano and (top_k or seed is not None):
             raise ValueError("--top-k and --seed in this MLX runtime require a Qwen4 or Mistral 5 Nano packed model")
         if type(top_k) is not int or top_k < 0 or not 0 <= top_p <= 1:
             raise ValueError("top_k must be a nonnegative integer and top_p must be in [0, 1]")
+        if not 0 <= temp <= 2:
+            raise ValueError("temp must be in [0, 2]")
         if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
             raise ValueError("seed must be a 64-bit integer")
         if draft_steps is not None and (
@@ -834,7 +851,6 @@ class Runtime:
             import codecs
             from contextlib import closing
 
-            eff_min_p = float(getattr(self, "_nano_min_p", 0.005) if min_p is None else min_p)
             chunk_sz = prefill_chunk if (prefill_chunk is not None and prefill_chunk > 0) else 512
             gen_kwargs: dict[str, Any] = dict(
                 max_tokens=max_tokens,
@@ -1050,9 +1066,9 @@ class Runtime:
         chat: bool = True,
         system: str | None = None,
         thinking: bool = False,
-        temp: float = 0.0,
-        top_p: float = 1.0,
-        top_k: int = 0,
+        temp: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
         min_p: float | None = None,
         seed: int | None = None,
         mode: str = "linear",
@@ -1133,9 +1149,9 @@ class Runtime:
         *,
         max_tokens: int = 256,
         thinking: bool = False,
-        temp: float = 0.0,
-        top_p: float = 1.0,
-        top_k: int = 0,
+        temp: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
         min_p: float | None = None,
         seed: int | None = None,
         mode: str = "linear",
@@ -1195,9 +1211,10 @@ class Runtime:
         chat: bool = True,
         system: str | None = None,
         thinking: bool = False,
-        temp: float = 0.0,
-        top_p: float = 1.0,
-        top_k: int = 0,
+        temp: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        min_p: float | None = None,
         seed: int | None = None,
         mode: str = "linear",
         block_size: int = 8,
@@ -1218,7 +1235,9 @@ class Runtime:
                 thinking=thinking,
                 temp=temp,
                 top_p=top_p,
-                top_k=top_k, seed=seed,
+                top_k=top_k,
+                min_p=min_p,
+                seed=seed,
                 mode=mode,
                 block_size=block_size,
                 draft_steps=draft_steps,
@@ -1236,9 +1255,10 @@ class Runtime:
         *,
         max_tokens: int = 256,
         thinking: bool = False,
-        temp: float = 0.0,
-        top_p: float = 1.0,
-        top_k: int = 0,
+        temp: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        min_p: float | None = None,
         seed: int | None = None,
         mode: str = "linear",
         block_size: int = 8,
@@ -1256,7 +1276,9 @@ class Runtime:
                 thinking=thinking,
                 temp=temp,
                 top_p=top_p,
-                top_k=top_k, seed=seed,
+                top_k=top_k,
+                min_p=min_p,
+                seed=seed,
                 mode=mode,
                 block_size=block_size,
                 draft_steps=draft_steps,

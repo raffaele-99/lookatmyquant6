@@ -107,6 +107,16 @@ class NanoSession:
         end = next((i for i, token in enumerate(ids) if token == start), 0)
         return end if end >= 256 else None
 
+    def _sampling_defaults(self):
+        from ..model_config import MISTRAL5_DEFAULTS
+
+        return MISTRAL5_DEFAULTS.sampling.resolve(
+            temp=getattr(self.args, "temp", None),
+            top_p=getattr(self.args, "top_p", None),
+            top_k=getattr(self.args, "top_k", None),
+            min_p=getattr(self.args, "min_p", None),
+        )
+
     def prepare(self, req, *, gone=None):
         from ..server.protocols import (
             RequestError,
@@ -119,10 +129,11 @@ class NanoSession:
         images = []
         messages = normalize_messages(req.get("messages"), images=images)
         tools, tool_names = request_tools(req)
-        top_p = _number(req, "top_p", getattr(self.args, "top_p", 1.0), low=0, high=1)
-        temp = _number(req, "temperature", self.args.temp, low=0, high=2)
+        defaults = self._sampling_defaults()
+        top_p = _number(req, "top_p", defaults.top_p, low=0, high=1)
+        temp = _number(req, "temperature", defaults.temp, low=0, high=2)
         top_k = _number(
-            req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True
+            req, "top_k", defaults.top_k, low=0, integer=True
         )
         effort = req.get("reasoning_effort")
         if effort is None:
@@ -159,7 +170,7 @@ class NanoSession:
             "tool_names": tool_names,
             "max_tokens": remaining if limit is None else min(remaining, limit),
             "temp": temp if top_p else 0.0,
-            "min_p": _number(req, "min_p", self.args.min_p, low=0, high=1),
+            "min_p": _number(req, "min_p", defaults.min_p, low=0, high=1),
             "top_p": top_p or 1.0,
             "top_k": top_k,
             "seed": _number(
@@ -256,6 +267,7 @@ class NanoSession:
             raise ValueError("--image requires a text prompt")
         if not ids or len(ids) + args.max_tokens > self.context:
             raise ValueError("prompt and generation must fit the Nano context")
+        defaults = self._sampling_defaults()
         start = time.perf_counter()
         with closing(
             self.tokens(
@@ -263,10 +275,10 @@ class NanoSession:
                 use_cache=False,
                 image=pixels,
                 max_tokens=args.max_tokens,
-                temp=args.temp,
-                min_p=args.min_p,
-                top_p=args.top_p,
-                top_k=args.top_k,
+                temp=defaults.temp,
+                min_p=defaults.min_p,
+                top_p=defaults.top_p,
+                top_k=defaults.top_k,
                 seed=args.seed,
             )
         ) as tokens:
@@ -299,6 +311,7 @@ class NanoSession:
         if not ids or len(ids) >= self.context:
             raise ValueError("prompt must be nonempty and fit the model context")
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        defaults = self._sampling_defaults()
         start = time.perf_counter()
         history = [] if args.command == "chat" else None
         finish = "length"
@@ -307,10 +320,10 @@ class NanoSession:
                 ids,
                 image=pixels,
                 max_tokens=min(args.max_tokens, self.context - len(ids)),
-                temp=args.temp,
-                min_p=args.min_p,
-                top_p=args.top_p,
-                top_k=args.top_k,
+                temp=defaults.temp,
+                min_p=defaults.min_p,
+                top_p=defaults.top_p,
+                top_k=defaults.top_k,
                 seed=args.seed,
             )
         ) as tokens:

@@ -27,6 +27,7 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 | Native MTP KV format | `q8_0` | `q8_0` | `LAMQ_QWEN4_MTP_KV` |
 | `DFlash2` codebooks | `Q4` (`72 MB`) | `Q8` (`135 MB`) | `LAMQ_QWEN4_DFLASH2_CODEBOOK_BITS` |
 | Native MTP (whole / split) | Enabled / Disabled | Enabled / Disabled | `--no-mtp`, `--mtp`, `--draft-steps` |
+| Sampling defaults | `temp=1.0`, `top_p=0.95`, `top_k=20` | `temp=1.0`, `top_p=0.95`, `top_k=20` | `--temp`, `--top-p`, `--top-k` |
 | Server context limit | `262144` tokens | `262144` tokens | `--context N` |
 
 For `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B`), the runtime selects these defaults:
@@ -39,6 +40,7 @@ For `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B`), the runtime selects these defau
 | KV cache format | Native `fp8` (`exact` >= 128K, `e8_tight` >= 384K) | Native `fp8` (`exact` >= 256K <= 40 GiB) | `LAMQ_M5_LIVE_KV_COMPRESS` |
 | Native MTP (`mtp_rtr2`) | Auto-loaded and GPU-pinned (`0.88 GB`) | Auto-loaded and GPU-pinned (`0.88 GB`) | `--no-mtp`, `--mtp-variant`, `LAMQ_M5_STREAM_MTP` |
 | Draft vocabulary shortlist | `65,536` Tekken rows | `65,536` Tekken rows | `LAMQ_M5_DRAFT_VOCAB` |
+| Sampling defaults | `temp=1.0`, `top_p=1.0`, `min_p=0.005` | `temp=1.0`, `top_p=1.0`, `min_p=0.005` | `--temp`, `--top-p`, `--min-p` |
 | Server context limit | `131072` tokens | `131072` tokens | `--context N` |
 
 ## CLI Examples
@@ -89,7 +91,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `--preset MODE` (default: `auto`): Select Mistral 5 Nano residency (`auto`, `all`, `24gb_mac`, `24gb`, `16gb`, `12gb`, or `32gb_5090`).
 - `--cache-gb GB`: Override the Mistral 5 Nano expert LRU slab budget in decimal GB.
 - `--mtp-variant NAME` (default: `mtp_rtr2`): Select the Mistral 5 Nano MTP companion (`mtp_rtr2` or `mtp_stock`).
-- `--min-p FLOAT` (default: `0.005`): Set the relative probability cutoff for Mistral 5 Nano sampling.
+- `--min-p FLOAT` (default: `0.005` on Mistral 5 Nano): Set the relative probability cutoff for sampling.
 
 ### Speculative Decoding
 
@@ -107,7 +109,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 ### Sampling and Output
 
-- `--temp`, `--top-p`, `--top-k`, `--seed`: Control sampling (`--temp 0` is greedy). Sampled runs default to `top_p=0.95` and `top_k=20`.
+- `--temp`, `--top-p`, `--top-k`, `--min-p`, `--seed`: Override per-model sampling defaults (`--temp 0` forces greedy decoding).
 - `--thinking`, `--raw`, `--system TEXT`: Control chat template rendering and system prompts.
 - `--stats`, `--json`: Print throughput statistics or emit JSON output.
 

@@ -53,15 +53,23 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         help="maximum tokens to generate",
     )
     parser.add_argument(
-        "--temp", type=float, default=0.0, help="sampling temperature (0.0 for greedy)"
+        "--temp",
+        type=float,
+        default=None,
+        help="sampling temperature (0.0 for greedy; default: model-specific)",
     )
     parser.add_argument(
         "--top-p",
         type=float,
-        default=0.95,
-        help="nucleus sampling probability when --temp > 0 (default 0.95)",
+        default=None,
+        help="nucleus sampling probability when --temp > 0 (default: model-specific)",
     )
-    parser.add_argument("--top-k", type=int, default=20, help="Qwen4 sampling vocabulary limit (default 20; 0 uses all tokens)")
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="sampling vocabulary limit (0 uses all tokens; default: model-specific)",
+    )
     parser.add_argument("--prefill-chunk", type=int, help=PREFILL_CHUNK_HELP)
     parser.add_argument(
         "--global-kv",
@@ -437,7 +445,9 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
         validate_mistral5_args(args)
     except ValueError as exc:
         parser.error(str(exc))
-    if not 0 <= args.top_p <= 1 or args.top_k < 0:
+    if args.temp is not None and not 0 <= args.temp <= 2:
+        parser.error("--temp must be in [0, 2]")
+    if (args.top_p is not None and not 0 <= args.top_p <= 1) or (args.top_k is not None and args.top_k < 0):
         parser.error("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
         parser.error("--seed must be a 64-bit integer")

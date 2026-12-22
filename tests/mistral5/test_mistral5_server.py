@@ -643,7 +643,10 @@ def test_serve_args_and_mistral5_validation() -> None:
     assert args.preset == "auto"
     assert args.cache_gb is None
     assert args.mtp_variant == "mtp_rtr2"
-    assert args.min_p == 0.005
+    assert args.temp is None
+    assert args.top_p is None
+    assert args.top_k is None
+    assert args.min_p is None
 
     for bad_argv in (
         ["fake-nano", "--cache-gb", "-1"],
@@ -677,6 +680,10 @@ def test_mistral5_serve_end_to_end_http_and_endpoints(tmp_path: Path) -> None:
         "--prefill-chunk", "64",
     ])
     eng = Engine(args)
+    assert args.temp == 1.0
+    assert args.top_p == 1.0
+    assert args.top_k == 0
+    assert args.min_p == 0.005
     state = ServerState(
         model=str(model_dir),
         model_id="Mistral-5-Nano-Test",

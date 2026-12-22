@@ -1851,6 +1851,80 @@ def test_prepare_omitted_max_tokens_defaults_to_remaining_context() -> None:
     assert job_srv["max_tokens"] == 1024
 
 
+def test_per_model_sampling_defaults_in_prepare() -> None:
+    """Engine.prepare resolves per-model sampling defaults when CLI/request fields are omitted."""
+    # Qwen4 defaults: temp=1.0, top_p=0.95, top_k=20
+    q4 = Engine.__new__(Engine)
+    q4.fmt = "qwen4-packed-1"
+    q4.args = SimpleNamespace(
+        context=262144,
+        max_tokens=64,
+        reasoning_effort="medium",
+        temp=None,
+        top_p=None,
+        top_k=None,
+        min_p=None,
+        seed=None,
+        no_repeat_guard=True,
+    )
+    q4.m = SimpleNamespace(config=SimpleNamespace(vocab_size=248320))
+    q4.rt = SimpleNamespace(vision=None)
+    q4.tok = SimpleNamespace(apply_chat_template=lambda *a, **kw: [1, 2, 3])
+    j_q4 = q4.prepare({"messages": [{"role": "user", "content": "hi"}]})
+    assert j_q4["temp"] == 1.0
+    assert j_q4["top_p"] == 0.95
+    assert j_q4["top_k"] == 20
+    # Explicit greedy override works
+    j_q4_greedy = q4.prepare({"messages": [{"role": "user", "content": "hi"}], "temperature": 0})
+    assert j_q4_greedy["temp"] == 0.0
+
+    # Mistral 5 Nano defaults: temp=1.0, top_p=1.0, top_k=0, min_p=0.005
+    m5 = Engine.__new__(Engine)
+    m5.fmt = "mistral5-nano-lamq-mixed-v1"
+    m5.args = SimpleNamespace(
+        context=131072,
+        max_tokens=64,
+        reasoning_effort="medium",
+        temp=None,
+        top_p=None,
+        top_k=None,
+        min_p=None,
+        seed=None,
+    )
+    m5.m = SimpleNamespace(config=SimpleNamespace(vocab_size=262144))
+    m5.tok = SimpleNamespace(chat=lambda *a, **kw: [1, 2, 3], special={})
+    m5.prompt_cache = None
+    j_m5 = m5.prepare({"messages": [{"role": "user", "content": "hi"}]})
+    assert j_m5["temp"] == 1.0
+    assert j_m5["top_p"] == 1.0
+    assert j_m5["top_k"] == 0
+    assert j_m5["min_p"] == 0.005
+    j_m5_greedy = m5.prepare({"messages": [{"role": "user", "content": "hi"}], "temperature": 0})
+    assert j_m5_greedy["temp"] == 0.0
+
+    # Legacy Inkling defaults remain greedy (temp=0.0, top_p=1.0, top_k=0)
+    ink = Engine.__new__(Engine)
+    ink.fmt = "inkling2-packed"
+    ink.args = SimpleNamespace(
+        context=32768,
+        max_tokens=64,
+        reasoning_effort="medium",
+        temp=None,
+        top_p=None,
+        top_k=None,
+        min_p=None,
+        seed=None,
+        no_repeat_guard=True,
+    )
+    ink.m = SimpleNamespace(lm_head=SimpleNamespace(order_mx=SimpleNamespace(size=65536)))
+    ink.rt = SimpleNamespace(vision=None)
+    ink.tok = SimpleNamespace(apply_chat_template=lambda *a, **kw: [1, 2, 3])
+    j_ink = ink.prepare({"messages": [{"role": "user", "content": "hi"}]})
+    assert j_ink["temp"] == 0.0
+    assert j_ink["top_p"] == 1.0
+    assert j_ink["top_k"] == 0
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()
@@ -1875,6 +1949,7 @@ def main() -> None:
     test_hf_progress_tqdm_compatibility_and_no_double_count()
     test_sse_keepalive_during_prefill_and_silent_tool_buffering()
     test_gpu_expert_cache_status_telemetry()
+    test_per_model_sampling_defaults_in_prepare()
     print("ALL LAMQ6 SERVE TESTS PASSED!", flush=True)
 
 

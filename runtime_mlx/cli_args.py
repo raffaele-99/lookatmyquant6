@@ -245,6 +245,14 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
         _reject_split_swift_spec(args.model)
     path = resolve_path(args.model)
     fmt = detect_format(path)
+    from .model_config import model_defaults_for_format
+
+    eff_sampling = model_defaults_for_format(fmt).sampling.resolve(
+        temp=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
+        min_p=getattr(args, "min_p", None),
+    )
     if fmt in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1"):
         from .mistral5.tokenizer import normalize_effort
 
@@ -268,10 +276,10 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
             gen_kw: dict = dict(
                 max_tokens=args.max_tokens,
                 eos_id=rt.tokenizer.eos,
-                temp=args.temperature,
-                min_p=getattr(args, "min_p", 0.005),
-                top_p=args.top_p or 1.0,
-                top_k=args.top_k,
+                temp=eff_sampling.temp,
+                min_p=eff_sampling.min_p,
+                top_p=eff_sampling.top_p or 1.0,
+                top_k=eff_sampling.top_k,
                 seed=args.seed,
                 chunk_size=chunk_sz,
             )
@@ -335,10 +343,10 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
                 model,
                 inputs,
                 max_tokens=args.max_tokens,
-                temp=args.temperature,
+                temp=eff_sampling.temp,
                 eos_ids=eos,
-                top_p=args.top_p,
-                top_k=args.top_k,
+                top_p=eff_sampling.top_p,
+                top_k=eff_sampling.top_k,
                 seed=args.seed,
                 drafter=rt.drafter,
                 draft_steps=args.draft_block_size,
@@ -371,7 +379,7 @@ def benchmark_result(args: argparse.Namespace) -> dict:
     validate_draft_args(args)
     validate_qwen4_args(args)
     validate_mistral5_args(args)
-    if not 0 <= args.top_p <= 1 or args.top_k < 0:
+    if (args.top_p is not None and not 0 <= args.top_p <= 1) or (args.top_k is not None and args.top_k < 0):
         raise ValueError("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
         raise ValueError("--seed must be a 64-bit integer")
@@ -399,8 +407,8 @@ def add_benchmark_command(sub: argparse._SubParsersAction) -> None:
     bench.add_argument("--max-tokens", type=int, default=32, help="maximum tokens to generate")
     bench.add_argument("--reasoning-effort", default="none", help="chat template reasoning effort for --prompt")
     bench.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (0.0 for greedy)")
-    bench.add_argument("--top-p", type=float, default=0.95, help="Qwen4 nucleus sampling probability (default 0.95)")
-    bench.add_argument("--top-k", type=int, default=20, help="Qwen4 sampling vocabulary limit (default 20; 0 uses all tokens)")
+    bench.add_argument("--top-p", type=float, default=None, help="nucleus sampling probability (default: model-specific)")
+    bench.add_argument("--top-k", type=int, default=None, help="sampling vocabulary limit (0 uses all tokens; default: model-specific)")
     bench.add_argument("--seed", type=int, help="random seed for Qwen4 sampling")
     add_drafter_args(bench)
     bench.add_argument("--codec", choices=("full", "latin"), default="full")

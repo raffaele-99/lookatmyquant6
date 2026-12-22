@@ -38,8 +38,8 @@ def add_args(parser):
     parser.add_argument(
         "--min-p",
         type=float,
-        default=0.005,
-        help="Mistral 5 Nano sampling cutoff relative to the most likely token",
+        default=None,
+        help="sampling min-p cutoff relative to the most likely token (default: model-specific, 0.005 for Mistral 5 Nano)",
     )
 
 

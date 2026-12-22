@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .model_config import ModelDefaults, SamplingDefaults, model_defaults_for_family
+
 
 SWIFT_OVERLAY_DISK_GB = 2.56
 SWIFT_OVERLAY_REVISION = "b4be5d497ee6c2ac6312aa32f88fdfead364422e"
@@ -43,6 +45,10 @@ class Qwen4Variant:
     @property
     def family(self) -> str:
         return "qwen4"
+
+    @property
+    def defaults(self) -> ModelDefaults:
+        return model_defaults_for_family(self.family)
 
     @property
     def supports_swift(self) -> bool:
@@ -149,6 +155,10 @@ class Mistral5Variant:
     @property
     def peak_memory_gb(self) -> float:
         return self.resident_memory_gb
+
+    @property
+    def defaults(self) -> ModelDefaults:
+        return model_defaults_for_family(self.family)
 
     @property
     def is_split(self) -> bool:

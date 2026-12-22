@@ -1,5 +1,11 @@
 """Apple Silicon MLX runtime for LookAtMyQuant packed models."""
 
+from .model_config import (
+    ModelDefaults,
+    SamplingDefaults,
+    model_defaults_for_family,
+    model_defaults_for_format,
+)
 from .runtime import (
     Chunk,
     GenerationResult,
@@ -35,7 +41,9 @@ __all__ = [
     "AuditVerdict",
     "Chunk",
     "GenerationResult",
+    "ModelDefaults",
     "Runtime",
+    "SamplingDefaults",
     "Sentinel",
     "TargetProfile",
     "TargetTelemetryTap",
@@ -46,6 +54,8 @@ __all__ = [
     "encode_prompt",
     "inspect_model",
     "load",
+    "model_defaults_for_family",
+    "model_defaults_for_format",
     "onboard_target",
     "resolve_path",
 ]

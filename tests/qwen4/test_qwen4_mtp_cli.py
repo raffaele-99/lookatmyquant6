@@ -103,7 +103,7 @@ def test_generate_and_serve_mtp(mlx_qwen4_pack, hub_bundle, monkeypatch, capsys)
 
     monkeypatch.setattr(qwen4, "stream_qwen4", observe)
     options = [str(target), "--ple-table", str(table)]
-    generate = ["generate", *options, "--raw", "-p", "42", "--json", "--max-tokens", "8"]
+    generate = ["generate", *options, "--raw", "-p", "42", "--json", "--max-tokens", "8", "--temp", "0"]
     assert lamq.main(generate) == 0
     expected = json.loads(capsys.readouterr().out)
     assert lamq.main([*generate, "--drafter", "mtp", "--draft-steps", "1"]) == 0
@@ -129,7 +129,7 @@ def test_generate_and_serve_mtp(mlx_qwen4_pack, hub_bundle, monkeypatch, capsys)
 
             connection = HTTPConnection("127.0.0.1", port, timeout=30)
             try:
-                request = {"messages": [{"role": "user", "content": "42"}], "max_tokens": 8}
+                request = {"messages": [{"role": "user", "content": "42"}], "max_tokens": 8, "temperature": 0}
                 connection.request("POST", "/v1/chat/completions", json.dumps(request), {"Content-Type": "application/json"})
                 reply = connection.getresponse()
                 body = json.load(reply)

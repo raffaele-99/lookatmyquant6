@@ -229,16 +229,30 @@ class Engine:
                 f"(qwen4-packed-1 / qwen4-packed-1-split), and Mistral 5 Nano "
                 f"({', '.join(NANO_FORMATS)}) models; {args.model} is {fmt}"
             )
+        from ..model_config import model_defaults_for_format
+
         self.fmt = fmt
+        defaults = model_defaults_for_format(fmt)
+        self.model_defaults = defaults
         if getattr(args, "context", None) is None:
             if fmt in NANO_FORMATS:
-                max_pos = 131072
+                max_pos = defaults.default_context
                 params_path = path / "params.json"
                 if params_path.is_file():
-                    max_pos = int(json.loads(params_path.read_bytes()).get("max_position_embeddings", 131072))
-                args.context = min(131072, max_pos)
+                    max_pos = int(json.loads(params_path.read_bytes()).get("max_position_embeddings", defaults.default_context))
+                args.context = min(defaults.default_context, max_pos)
             else:
-                args.context = 262144 if fmt == "qwen4-packed-1" else 32768
+                args.context = defaults.default_context
+        eff_sampling = defaults.sampling.resolve(
+            temp=getattr(args, "temp", None),
+            top_p=getattr(args, "top_p", None),
+            top_k=getattr(args, "top_k", None),
+            min_p=getattr(args, "min_p", None),
+        )
+        args.temp = eff_sampling.temp
+        args.top_p = eff_sampling.top_p
+        args.top_k = eff_sampling.top_k
+        args.min_p = eff_sampling.min_p
         if fmt in NANO_FORMATS:
             self._load_mistral5(args, path)
             return
@@ -737,9 +751,17 @@ class Engine:
             max_tokens = _number(req, "max_tokens", self.args.max_tokens, low=1, integer=True)
         if max_tokens is None:
             max_tokens = remaining
-        top_p = _number(req, "top_p", self.args.top_p, low=0, high=1)
-        temp = _number(req, "temperature", self.args.temp, low=0, high=2)
-        min_p = _number(req, "min_p", getattr(self.args, "min_p", 0.005), low=0, high=1)
+        from ..model_config import model_defaults_for_format
+
+        sdef = model_defaults_for_format(getattr(self, "fmt", None)).sampling.resolve(
+            temp=getattr(self.args, "temp", None),
+            top_p=getattr(self.args, "top_p", None),
+            top_k=getattr(self.args, "top_k", None),
+            min_p=getattr(self.args, "min_p", None),
+        )
+        top_p = _number(req, "top_p", sdef.top_p, low=0, high=1)
+        temp = _number(req, "temperature", sdef.temp, low=0, high=2)
+        min_p = _number(req, "min_p", sdef.min_p, low=0, high=1)
         vocab_size = int(self.m.config.vocab_size)
         return {
             "ids": ids,
@@ -749,7 +771,7 @@ class Engine:
             "temp": temp if top_p else 0.0,
             "min_p": min_p,
             "top_p": top_p or 1.0,
-            "top_k": min(_number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True), vocab_size),
+            "top_k": min(_number(req, "top_k", sdef.top_k, low=0, integer=True), vocab_size),
             "seed": _number(
                 req,
                 "seed",
@@ -816,14 +838,22 @@ class Engine:
             if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1"
             else self.m.lm_head.order_mx.size
         )
+        from ..model_config import model_defaults_for_format
+
+        sdef = model_defaults_for_format(getattr(self, "fmt", None)).sampling.resolve(
+            temp=getattr(self.args, "temp", None),
+            top_p=getattr(self.args, "top_p", None),
+            top_k=getattr(self.args, "top_k", None),
+            min_p=getattr(self.args, "min_p", None),
+        )
         return {
             "ids": ids,
             "effort": effort,
             "tool_names": tool_names,
             "max_tokens": min(max_tokens, remaining),
-            "temp": _number(req, "temperature", self.args.temp, low=0, high=2),
-            "top_p": _number(req, "top_p", self.args.top_p, low=0, high=1),
-            "top_k": min(_number(req, "top_k", getattr(self.args, "top_k", 0), low=0, integer=True), vocab_size),
+            "temp": _number(req, "temperature", sdef.temp, low=0, high=2),
+            "top_p": _number(req, "top_p", sdef.top_p, low=0, high=1),
+            "top_k": min(_number(req, "top_k", sdef.top_k, low=0, integer=True), vocab_size),
             "seed": _number(
                 req,
                 "seed",

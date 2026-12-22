@@ -619,9 +619,9 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--max-tokens", type=int, default=None, help="completion tokens when a request sets none (default: remaining context)")
     p.add_argument("--reasoning-effort", default="medium", choices=EFFORTS, help="default chat template reasoning effort")
-    p.add_argument("--temp", type=float, default=0.0, help="temperature when a request sets none (0 = greedy)")
-    p.add_argument("--top-p", type=float, default=0.95, help="top-p when a request sets none (default 0.95)")
-    p.add_argument("--top-k", type=int, default=20, help="top-k when a request sets none (default 20; 0 uses all tokens)")
+    p.add_argument("--temp", type=float, default=None, help="temperature when a request sets none (0 = greedy; default: model-specific)")
+    p.add_argument("--top-p", type=float, default=None, help="top-p when a request sets none (default: model-specific)")
+    p.add_argument("--top-k", type=int, default=None, help="top-k when a request sets none (0 uses all tokens; default: model-specific)")
     p.add_argument("--seed", type=int, help="sampling seed for Qwen4 when a request sets none")
     p.add_argument("--prompt-cache", type=int, default=0, help="local single-user prompt-prefix snapshots kept (default 0)")
     p.add_argument("--prompt-cache-dir", default=None, help="persist prompt-prefix snapshots on disk across restarts (loopback only)")
@@ -712,9 +712,9 @@ def serve(args: argparse.Namespace) -> int:
         0 <= args.prompt_cache <= 8
         and (args.context is None or args.context >= 2)
         and (args.max_tokens is None or args.max_tokens > 0)
-        and 0 <= args.temp <= 2
-        and 0 <= args.top_p <= 1
-        and getattr(args, "top_k", 0) >= 0
+        and (args.temp is None or 0 <= args.temp <= 2)
+        and (args.top_p is None or 0 <= args.top_p <= 1)
+        and (getattr(args, "top_k", None) is None or args.top_k >= 0)
         and (getattr(args, "seed", None) is None or -(1 << 63) <= args.seed < (1 << 64))
         and getattr(args, "prompt_cache_gb", 20.0) >= 0
         and 1 <= max_batch <= 128
@@ -799,9 +799,14 @@ def serve(args: argparse.Namespace) -> int:
                 state.set_phase("ready")
                 batch_note = f", max_batch {args.max_batch}" if getattr(eng, "scheduler", None) is not None else ""
                 cap_note = f", capacity {state.capacity}%" if state.capacity < DEFAULT_CAPACITY else ""
+                samp_parts = [f"temp {args.temp}", f"top_p {args.top_p}"]
+                if getattr(args, "top_k", 0):
+                    samp_parts.append(f"top_k {args.top_k}")
+                if getattr(args, "min_p", 0.0):
+                    samp_parts.append(f"min_p {args.min_p}")
                 server_log(
                     f"serving {model_id!r} on http://{address}:{srv.server_port}/v1 (context {args.context}, "
-                    f"reasoning_effort {args.reasoning_effort}, temp {args.temp}{batch_note}{cap_note})"
+                    f"reasoning_effort {args.reasoning_effort}, {', '.join(samp_parts)}{batch_note}{cap_note})"
                 )
                 if args.ui and loopback:
                     server_log(f"chat page on http://{address}:{srv.server_port}/")

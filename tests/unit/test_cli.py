@@ -178,20 +178,69 @@ class CLITests(unittest.TestCase):
 
     def test_sampling_defaults_top_p_and_top_k(self):
         from runtime_mlx import cli
+        from runtime_mlx.catalog import MISTRAL5_CATALOG, QWEN4_CATALOG
+        from runtime_mlx.model_config import (
+            LEGACY_DEFAULTS,
+            MISTRAL5_DEFAULTS,
+            QWEN4_DEFAULTS,
+            model_defaults_for_family,
+            model_defaults_for_format,
+        )
 
         parser = cli.build_parser()
         for argv in (
             ["generate", "m", "-p", "hi"],
             ["chat", "m"],
-            ["benchmark", "m", "--tokens", "1"],
             ["serve", "m"],
         ):
             args = parser.parse_args(argv)
-            self.assertAlmostEqual(args.top_p, 0.95)
-            self.assertEqual(args.top_k, 20)
-        args_override = parser.parse_args(["serve", "m", "--top-p", "1.0", "--top-k", "0"])
-        self.assertAlmostEqual(args_override.top_p, 1.0)
-        self.assertEqual(args_override.top_k, 0)
+            self.assertIsNone(args.temp)
+            self.assertIsNone(args.top_p)
+            self.assertIsNone(args.top_k)
+            self.assertIsNone(args.min_p)
+
+        bench_args = parser.parse_args(["benchmark", "m", "--tokens", "1"])
+        self.assertEqual(bench_args.temperature, 0.0)
+        self.assertIsNone(bench_args.top_p)
+        self.assertIsNone(bench_args.top_k)
+        self.assertIsNone(bench_args.min_p)
+
+        args_override = parser.parse_args(
+            ["serve", "m", "--temp", "0", "--top-p", "0.8", "--top-k", "40", "--min-p", "0.02"]
+        )
+        self.assertEqual(args_override.temp, 0.0)
+        self.assertAlmostEqual(args_override.top_p, 0.8)
+        self.assertEqual(args_override.top_k, 40)
+        self.assertAlmostEqual(args_override.min_p, 0.02)
+
+        # Canonical per-model defaults structs
+        self.assertEqual(model_defaults_for_format("qwen4-packed-1"), QWEN4_DEFAULTS)
+        self.assertEqual(QWEN4_DEFAULTS.sampling.temp, 1.0)
+        self.assertAlmostEqual(QWEN4_DEFAULTS.sampling.top_p, 0.95)
+        self.assertEqual(QWEN4_DEFAULTS.sampling.top_k, 20)
+        self.assertEqual(QWEN4_DEFAULTS.sampling.min_p, 0.0)
+        self.assertEqual(QWEN4_DEFAULTS.default_context, 262144)
+
+        self.assertEqual(model_defaults_for_format("mistral5-nano-lamq-mixed-v1"), MISTRAL5_DEFAULTS)
+        self.assertEqual(model_defaults_for_format("mistral5-nano-lamq-v1"), MISTRAL5_DEFAULTS)
+        self.assertEqual(MISTRAL5_DEFAULTS.sampling.temp, 1.0)
+        self.assertAlmostEqual(MISTRAL5_DEFAULTS.sampling.top_p, 1.0)
+        self.assertEqual(MISTRAL5_DEFAULTS.sampling.top_k, 0)
+        self.assertAlmostEqual(MISTRAL5_DEFAULTS.sampling.min_p, 0.005)
+        self.assertEqual(MISTRAL5_DEFAULTS.default_context, 131072)
+
+        self.assertEqual(model_defaults_for_format("inkling2-packed"), LEGACY_DEFAULTS)
+        self.assertEqual(LEGACY_DEFAULTS.sampling.temp, 0.0)
+        self.assertEqual(model_defaults_for_family("qwen4"), QWEN4_DEFAULTS)
+        self.assertEqual(model_defaults_for_family("mistral5"), MISTRAL5_DEFAULTS)
+        self.assertEqual(QWEN4_CATALOG[0].defaults, QWEN4_DEFAULTS)
+        self.assertEqual(MISTRAL5_CATALOG[0].defaults, MISTRAL5_DEFAULTS)
+
+        # Explicit 0.0 overrides non-zero default
+        greedy = QWEN4_DEFAULTS.sampling.resolve(temp=0.0)
+        self.assertEqual(greedy.temp, 0.0)
+        self.assertAlmostEqual(greedy.top_p, 0.95)
+        self.assertEqual(greedy.top_k, 20)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ Top-level modules in `runtime_mlx/` handle CLI dispatch, runtime loading, hardwa
 
 - `cli.py` and `cli_args.py`: CLI command parser and shared argument builders.
 - `runtime.py`: Unified `load` and `Runtime` Python API.
-- `catalog.py` and `service.py`: Hardware cataloguing, LaunchAgent control, and app launching.
+- `catalog.py`, `model_config.py`, and `service.py`: Hardware cataloguing, per-model defaults, LaunchAgent control, and app launching.
 - `lamq.py` and `vision_common.py`: Core trellis helpers and shared vision utilities.
 
 Subpackages under `runtime_mlx/`:
