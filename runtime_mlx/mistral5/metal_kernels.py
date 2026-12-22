@@ -925,10 +925,82 @@ def _multi_rotate12_kernel():
 
 
 @lru_cache(None)
-def _lm6_fused_bf16_kernel(sg: int, rps: int):
-    """Single-shader multi-seed fused `lm6` BF16-output Metal GEMV (`B=1..4`, zero Q6 drift)."""
+def _lm6_fused_bf16_kernel(sg: int, rps: int, fp32: bool = False, single_tok: bool = False):
+    """Zero-`tg_x` 64-LUT multi-seed fused `lm6` BF16-output Metal GEMV (`B=1..8`, `128 B` SRAM, 0 K-loop barriers).
+
+    - Default (`fp32=False`): dual-issue `half4` FMA per 512-col block into FP32 accumulators (`1.78x` T=4, `1.26x` T=1).
+    - Strict (`fp32=True`, `LAMQ_M5_LM6_FP32=1`): bit-exact FP32 (`1.27x` T=4, `1.07x` T=1, `0.0e+00`).
+    """
+    x_ty = "float" if fp32 else "half"
+    w_ty = "float4" if fp32 else "half4"
+    if single_tok:
+        if fp32:
+            loop_body = """
+            auto vx = reinterpret_cast<const device float4*>(x_part + col);
+            float4 x0 = vx[0], x1 = vx[1], x2 = vx[2], x3 = vx[3];
+            #pragma unroll
+            for (uint r = 0u; r < RPS; ++r) {
+                uint row = base_row + r;
+                if (row >= M) break;
+                auto words = reinterpret_cast<const device uint*>(raw + ulong(row) * stride_b + byte_off);
+                uint a = words[0], b = words[1], c = words[2];
+                float4 w0 = float4(tg_lut[a & 63u], tg_lut[(a >> 6u) & 63u], tg_lut[(a >> 12u) & 63u], tg_lut[(a >> 18u) & 63u]);
+                float4 w1 = float4(tg_lut[(a >> 24u) & 63u], tg_lut[((a >> 30u) | (b << 2u)) & 63u], tg_lut[(b >> 4u) & 63u], tg_lut[(b >> 10u) & 63u]);
+                float4 w2 = float4(tg_lut[(b >> 16u) & 63u], tg_lut[(b >> 22u) & 63u], tg_lut[((b >> 28u) | (c << 4u)) & 63u], tg_lut[(c >> 2u) & 63u]);
+                float4 w3 = float4(tg_lut[(c >> 8u) & 63u], tg_lut[(c >> 14u) & 63u], tg_lut[(c >> 20u) & 63u], tg_lut[(c >> 26u) & 63u]);
+                acc[r][0] += dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3);
+            }
+            """
+        else:
+            loop_body = """
+            auto vx = reinterpret_cast<const device half4*>(x_part + col);
+            half4 x0 = vx[0], x1 = vx[1], x2 = vx[2], x3 = vx[3];
+            #pragma unroll
+            for (uint r = 0u; r < RPS; ++r) {
+                uint row = base_row + r;
+                if (row >= M) break;
+                auto words = reinterpret_cast<const device uint*>(raw + ulong(row) * stride_b + byte_off);
+                uint a = words[0], b = words[1], c = words[2];
+                half4 w0 = half4(tg_lut[a & 63u], tg_lut[(a >> 6u) & 63u], tg_lut[(a >> 12u) & 63u], tg_lut[(a >> 18u) & 63u]);
+                half4 w1 = half4(tg_lut[(a >> 24u) & 63u], tg_lut[((a >> 30u) | (b << 2u)) & 63u], tg_lut[(b >> 4u) & 63u], tg_lut[(b >> 10u) & 63u]);
+                half4 w2 = half4(tg_lut[(b >> 16u) & 63u], tg_lut[(b >> 22u) & 63u], tg_lut[((b >> 28u) | (c << 4u)) & 63u], tg_lut[(c >> 2u) & 63u]);
+                half4 w3 = half4(tg_lut[(c >> 8u) & 63u], tg_lut[(c >> 14u) & 63u], tg_lut[(c >> 20u) & 63u], tg_lut[(c >> 26u) & 63u]);
+                half4 h = fma(x3, w3, fma(x2, w2, fma(x1, w1, x0 * w0)));
+                acc[r][0] += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
+            }
+            """
+    else:
+        dot_stmt = (
+            """
+                    auto vx = reinterpret_cast<const device float4*>(x_part + ulong(t) * N + col);
+                    acc[r][t] += dot(vx[0], w0) + dot(vx[1], w1) + dot(vx[2], w2) + dot(vx[3], w3);
+            """
+            if fp32
+            else """
+                    auto vx = reinterpret_cast<const device half4*>(x_part + ulong(t) * N + col);
+                    half4 h = fma(vx[3], w3, fma(vx[2], w2, fma(vx[1], w1, vx[0] * w0)));
+                    acc[r][t] += (float(h.x) + float(h.y)) + (float(h.z) + float(h.w));
+            """
+        )
+        loop_body = f"""
+            #pragma unroll
+            for (uint r = 0u; r < RPS; ++r) {{
+                uint row = base_row + r;
+                if (row >= M) break;
+                auto words = reinterpret_cast<const device uint*>(raw + ulong(row) * stride_b + byte_off);
+                uint a = words[0], b = words[1], c = words[2];
+                {w_ty} w0 = {w_ty}(tg_lut[a & 63u], tg_lut[(a >> 6u) & 63u], tg_lut[(a >> 12u) & 63u], tg_lut[(a >> 18u) & 63u]);
+                {w_ty} w1 = {w_ty}(tg_lut[(a >> 24u) & 63u], tg_lut[((a >> 30u) | (b << 2u)) & 63u], tg_lut[(b >> 4u) & 63u], tg_lut[(b >> 10u) & 63u]);
+                {w_ty} w2 = {w_ty}(tg_lut[(b >> 16u) & 63u], tg_lut[(b >> 22u) & 63u], tg_lut[((b >> 28u) | (c << 4u)) & 63u], tg_lut[(c >> 2u) & 63u]);
+                {w_ty} w3 = {w_ty}(tg_lut[(c >> 8u) & 63u], tg_lut[(c >> 14u) & 63u], tg_lut[(c >> 20u) & 63u], tg_lut[(c >> 26u) & 63u]);
+                #pragma unroll
+                for (uint t = 0u; t < B; ++t) {{
+                    {dot_stmt}
+                }}
+            }}
+        """
     return mx.fast.metal_kernel(
-        name=f"nano_lm6_fused_bf16_sg{sg}_r{rps}",
+        name=f"nano_lm6_fused_bf16_sg{sg}_r{rps}_f{int(fp32)}_s{int(single_tok)}",
         input_names=["x", "data", "scales", "book", "tg_part"],
         output_names=["out"],
         source=f"""
@@ -944,7 +1016,7 @@ def _lm6_fused_bf16_kernel(sg: int, rps: int):
         auto raw = reinterpret_cast<const device uchar*>(data);
         threadgroup half tg_lut[64];
         if (tid < 64u) tg_lut[tid] = book[tid];
-        threadgroup float tg_x[B * 512u];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float acc[RPS][B];
         #pragma unroll
@@ -952,33 +1024,11 @@ def _lm6_fused_bf16_kernel(sg: int, rps: int):
             #pragma unroll
             for (uint t = 0u; t < B; ++t) acc[r][t] = 0.0f;
 
-        const device float* x_part = x + ulong(part) * ulong(B) * ulong(N);
+        const device {x_ty}* x_part = x + ulong(part) * ulong(B) * ulong(N);
         for (uint blk = 0u; blk < N; blk += 512u) {{
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint idx = tid; idx < B * 512u; idx += SG * 32u) {{
-                uint t = idx >> 9u;
-                uint c = idx & 511u;
-                tg_x[idx] = x_part[ulong(t) * N + blk + c];
-            }}
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             uint col = blk + lane * 16u;
             uint byte_off = (col >> 2u) * 3u;
-            #pragma unroll
-            for (uint r = 0u; r < RPS; ++r) {{
-                uint row = base_row + r;
-                if (row >= M) break;
-                auto words = reinterpret_cast<const device uint*>(raw + ulong(row) * stride_b + byte_off);
-                uint a = words[0], b = words[1], c = words[2];
-                float4 w0 = float4(tg_lut[a & 63u], tg_lut[(a >> 6u) & 63u], tg_lut[(a >> 12u) & 63u], tg_lut[(a >> 18u) & 63u]);
-                float4 w1 = float4(tg_lut[(a >> 24u) & 63u], tg_lut[((a >> 30u) | (b << 2u)) & 63u], tg_lut[(b >> 4u) & 63u], tg_lut[(b >> 10u) & 63u]);
-                float4 w2 = float4(tg_lut[(b >> 16u) & 63u], tg_lut[(b >> 22u) & 63u], tg_lut[((b >> 28u) | (c << 4u)) & 63u], tg_lut[(c >> 2u) & 63u]);
-                float4 w3 = float4(tg_lut[(c >> 8u) & 63u], tg_lut[(c >> 14u) & 63u], tg_lut[(c >> 20u) & 63u], tg_lut[(c >> 26u) & 63u]);
-                #pragma unroll
-                for (uint t = 0u; t < B; ++t) {{
-                    auto vx = reinterpret_cast<const threadgroup float4*>(tg_x + t * 512u + lane * 16u);
-                    acc[r][t] += dot(vx[0], w0) + dot(vx[1], w1) + dot(vx[2], w2) + dot(vx[3], w3);
-                }}
-            }}
+            {loop_body}
         }}
         #pragma unroll
         for (uint r = 0u; r < RPS; ++r) {{
@@ -1125,28 +1175,22 @@ def fused_lm6_call(x: mx.array, flm6: FusedLM6) -> list[mx.array]:
     lead = x.shape[:-1]
 
     if 1 <= t <= 8 and mx.default_device() == mx.gpu:
+        use_fp32 = os.environ.get("LAMQ_M5_LM6_FP32", "1") != "0"
         z = _rotate_fused_lm6(x, flm6)
-
-        def _run_small(z_chunk: mx.array) -> mx.array:
-            bc = int(z_chunk.shape[1])
-            if bc == 1 and flm6.rows <= 4096:
-                sg, rps, tg_p = 4, 2, flm6.tg_part_8
-            else:
-                sg, rps, tg_p = 8, 4, flm6.tg_part_32
-            gx = (flm6.rows // (sg * rps)) * (sg * 32)
-            return _lm6_fused_bf16_kernel(sg, rps)(
-                inputs=[mx.contiguous(z_chunk), flm6.codes, flm6.scales, flm6.book16, tg_p],
-                template=[("M_ROWS", flm6.rows), ("N_COLS", n), ("BATCH", bc)],
-                grid=(gx, 1, 1),
-                threadgroup=(sg * 32, 1, 1),
-                output_shapes=[(bc, flm6.rows)],
-                output_dtypes=[mx.bfloat16],
-            )[0]
-
-        if t <= 4:
-            y = _run_small(z)
+        z_in = mx.contiguous(z if use_fp32 else z.astype(mx.float16))
+        if (t == 1 and flm6.rows <= 4096) or t > 4:
+            sg, rps, tg_p = 4, 2, flm6.tg_part_8
         else:
-            y = mx.concatenate([_run_small(z[:, :4, :]), _run_small(z[:, 4:, :])], axis=0)
+            sg, rps, tg_p = 8, 4, flm6.tg_part_32
+        gx = (flm6.rows // (sg * rps)) * (sg * 32)
+        y = _lm6_fused_bf16_kernel(sg, rps, use_fp32, t == 1)(
+            inputs=[z_in, flm6.codes, flm6.scales, flm6.book16, tg_p],
+            template=[("M_ROWS", flm6.rows), ("N_COLS", n), ("BATCH", t)],
+            grid=(gx, 1, 1),
+            threadgroup=(sg * 32, 1, 1),
+            output_shapes=[(t, flm6.rows)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
         y = y.reshape(*lead, flm6.rows)
         if len(flm6.splits) == 1:
             return [y]
@@ -2477,14 +2521,985 @@ def _mixed_half_gemv(
     )
 
 
-def mixed_moe(x, records, ids, books, inter, *, pairs=None):
+def build_fiber128_table(book_f16: mx.array) -> mx.array:
+    """Build exact 128.0 KiB `(8192, 8)` FP16 De Bruijn `Fiber128-Triple` LUT for `(2,2)`, `(1,2)`, and `(2)` steps."""
+    b = np.asarray(book_f16.astype(mx.float16), dtype=np.float16)
+    idx = np.arange(8192, dtype=np.int32)
+    m = idx & 4095
+    t0 = idx >> 12
+    f = np.stack(
+        [
+            b[m],
+            b[(t0 << 10) | (m >> 2)],
+            b[2048 | (t0 << 10) | (m >> 2)],
+            b[idx >> 1],
+            b[(m << 2) & 4095],
+            b[((m << 2) | 1) & 4095],
+            b[((m << 2) | 2) & 4095],
+            b[((m << 2) | 3) & 4095],
+        ],
+        axis=-1,
+    )
+    return mx.array(f)
+
+
+def build_fiber128_r1_table(book_r1: mx.array) -> mx.array:
+    """Build exact 128.0 KiB `(8192, 8)` FP16 De Bruijn `Fiber128` LUT for `rtr1p25` (`(1,1)` and `(1,2)` triples)."""
+    b = np.asarray(book_r1.astype(mx.float16), dtype=np.float16)
+    idx = np.arange(8192, dtype=np.int32)
+    m = idx & 4095
+    f = np.stack(
+        [
+            b[m],
+            b[idx >> 1],
+            b[(m << 1) & 4095],
+            b[((m << 1) | 1) & 4095],
+            b[(m << 2) & 4095],
+            b[((m << 2) | 1) & 4095],
+            b[((m << 2) | 2) & 4095],
+            b[((m << 2) | 3) & 4095],
+        ],
+        axis=-1,
+    )
+    return mx.array(f)
+
+
+def mixed_fiber128_tables(books: mx.array) -> tuple[mx.array, mx.array] | None:
+    """Return `(f128_shared, f128_r1)` (`256 KiB` total) when rates 3..6 share one codebook, else `None`."""
+    b_np = np.asarray(books.astype(mx.float16), dtype=np.float16)
+    b_u16 = b_np.view(np.uint16)
+    if not (
+        b_u16.shape[0] >= 7
+        and np.array_equal(b_u16[3], b_u16[4])
+        and np.array_equal(b_u16[3], b_u16[5])
+        and np.array_equal(b_u16[3], b_u16[6])
+    ):
+        return None
+    return build_fiber128_table(books[3]), build_fiber128_r1_table(books[1])
+
+
+_FIBER128_HDR = """
+struct Half8 { half4 lo; half4 hi; };
+inline half sel4(half4 h, uint c) {
+    half a = (c & 1u) ? h.y : h.x;
+    half b = (c & 1u) ? h.w : h.z;
+    return (c & 2u) ? b : a;
+}
+inline half3 dec_t22(const device Half8* F, uint w16) {
+    Half8 e = F[(w16 >> 2u) & 8191u];
+    return half3((w16 & 32768u) ? e.lo.z : e.lo.y, e.lo.x, sel4(e.hi, w16 & 3u));
+}
+inline half3 dec_t12(const device Half8* F, uint w15) {
+    Half8 e = F[(w15 >> 2u) & 8191u];
+    return half3(e.lo.w, e.lo.x, sel4(e.hi, w15 & 3u));
+}
+inline half2 dec_p2(const device Half8* F, uint w14) {
+    Half8 e = F[w14 & 8191u];
+    return half2((w14 & 8192u) ? e.lo.z : e.lo.y, e.lo.x);
+}
+inline half3 dec_r1_11(const device Half8* F, uint w14) {
+    Half8 e = F[(w14 >> 1u) & 8191u];
+    return half3(e.lo.y, e.lo.x, (w14 & 1u) ? e.lo.w : e.lo.z);
+}
+inline half3 dec_r1_12(const device Half8* F, uint w15) {
+    Half8 e = F[(w15 >> 2u) & 8191u];
+    return half3(e.lo.y, e.lo.x, sel4(e.hi, w15 & 3u));
+}
+"""
+
+
+@lru_cache(None)
+def _dedup_experts_kernel():
+    """Single-threadgroup GPU expert deduplicator (`R_TOT <= 255`, zero CPU sync)."""
+    return mx.fast.metal_kernel(
+        name="nano_dedup_experts",
+        input_names=["blocks", "rates"],
+        output_names=["u_blocks", "u_rates", "u_cnt", "u_slots"],
+        source="""
+        constexpr uint R = uint(R_TOT), MM = uint(MAX_M);
+        uint tid = thread_position_in_threadgroup.x;
+        threadgroup uint tg_b[256];
+        threadgroup uchar tg_r[256];
+        if (tid < R) { tg_b[tid] = blocks[tid]; tg_r[tid] = rates[tid]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint nu = 0u;
+            for (uint i = 0u; i < R; ++i) {
+                uint bi = tg_b[i];
+                uint found = 0xFFFFFFFFu;
+                for (uint u = 0u; u < nu; ++u) {
+                    if (u_blocks[u] == bi && u_cnt[u] < MM) { found = u; break; }
+                }
+                if (found == 0xFFFFFFFFu) {
+                    u_blocks[nu] = bi;
+                    u_rates[nu] = tg_r[i];
+                    u_cnt[nu] = 1u;
+                    u_slots[nu * MM + 0u] = uchar(i);
+                    nu++;
+                } else {
+                    uint c = u_cnt[found];
+                    u_slots[found * MM + c] = uchar(i);
+                    u_cnt[found] = c + 1u;
+                }
+            }
+            for (uint u = nu; u < R; ++u) {
+                u_blocks[u] = 0xFFFFFFFFu;
+                u_rates[u] = 0u;
+                u_cnt[u] = 0u;
+            }
+        }
+        """,
+    )
+
+
+def _f128_w1_rate_body(r: int) -> tuple[int, int, str, str]:
+    bit_w = 8 + 2 * r
+    stride_c = (768 * bit_w + 255) // 256
+    if r == 1:
+        load_bits = """
+            uint w_lo = (lane < 30u) ? rd[lane] : 0u;
+            uint bits0 = (simd_shuffle(w_lo, ushort(j0)) >> o0) | (o0 ? simd_shuffle(w_lo, ushort(j0 + 1u)) << (32u - o0) : 0u);
+            uint bits1 = (simd_shuffle(w_lo, ushort(j1)) >> o1) | (o1 ? simd_shuffle(w_lo, ushort(j1 + 1u)) << (32u - o1) : 0u);
+            uint bits2 = (simd_shuffle(w_lo, ushort(j2)) >> o2) | (o2 ? simd_shuffle(w_lo, ushort(j2 + 1u)) << (32u - o2) : 0u);
+        """
+        dec = """
+            half3 a0 = dec_r1_11(Fr1, bits0 >> 7u); half4 e0 = Fr1[(bits0 >> 4u) & 8191u].lo; half3 c0 = dec_r1_12(Fr1, bits0);
+            half3 a1 = dec_r1_11(Fr1, bits1 >> 7u); half4 e1 = Fr1[(bits1 >> 4u) & 8191u].lo; half3 c1 = dec_r1_12(Fr1, bits1);
+            half3 a2 = dec_r1_11(Fr1, bits2 >> 7u); half4 e2 = Fr1[(bits2 >> 4u) & 8191u].lo; half3 c2 = dec_r1_12(Fr1, bits2);
+            float4 w0a = float4(a0.x, a0.y, a0.z, e0.y), w0b = float4(e0.x, c0.x, c0.y, c0.z);
+            float4 w1a = float4(a1.x, a1.y, a1.z, e1.y), w1b = float4(e1.x, c1.x, c1.y, c1.z);
+            float4 w2a = float4(a2.x, a2.y, a2.z, e2.y), w2b = float4(e2.x, c2.x, c2.y, c2.z);
+        """
+        return bit_w, stride_c, load_bits, dec
+    tail_c = stride_c - 32
+    if r == 3:
+        load_bits = f"""
+            uint w_lo = rd[lane];
+            uint w_hi = (lane < {tail_c}u) ? rd[32u + lane] : 0u;
+            uint lo0 = (j0 < 32u) ? simd_shuffle(w_lo, ushort(j0)) : simd_shuffle(w_hi, ushort(j0 - 32u));
+            uint hi0 = (j0 + 1u < 32u) ? simd_shuffle(w_lo, ushort(j0 + 1u))
+                                       : ((j0 + 1u < {stride_c}u) ? simd_shuffle(w_hi, ushort(j0 - 31u)) : 0u);
+            uint bits0 = (lo0 >> o0) | (o0 ? hi0 << (32u - o0) : 0u);
+            uint bits1 = (simd_shuffle(w_lo, ushort(j1)) >> o1) | (o1 ? simd_shuffle(w_lo, ushort(j1 + 1u)) << (32u - o1) : 0u);
+            uint bits2 = (simd_shuffle(w_lo, ushort(j2)) >> o2) | (o2 ? simd_shuffle(w_lo, ushort(j2 + 1u)) << (32u - o2) : 0u);
+        """
+        dec = """
+            half3 a0 = dec_t22(F, bits0 >> 9u), b0v = dec_t12(F, bits0 >> 4u); half2 c0 = dec_p2(F, bits0);
+            half3 a1 = dec_t22(F, bits1 >> 9u), b1v = dec_t12(F, bits1 >> 4u); half2 c1 = dec_p2(F, bits1);
+            half3 a2 = dec_t22(F, bits2 >> 9u), b2v = dec_t12(F, bits2 >> 4u); half2 c2 = dec_p2(F, bits2);
+            float4 w0a = float4(a0.x, a0.y, a0.z, b0v.x), w0b = float4(b0v.y, b0v.z, c0.x, c0.y);
+            float4 w1a = float4(a1.x, a1.y, a1.z, b1v.x), w1b = float4(b1v.y, b1v.z, c1.x, c1.y);
+            float4 w2a = float4(a2.x, a2.y, a2.z, b2v.x), w2b = float4(b2v.y, b2v.z, c2.x, c2.y);
+        """
+    elif r == 4:
+        load_bits = f"""
+            uint w_lo = rd[lane];
+            uint w_hi = (lane < {tail_c}u) ? rd[32u + lane] : 0u;
+            auto gw = [&](uint idx) -> uint {{
+                return (idx < 32u) ? simd_shuffle(w_lo, ushort(idx))
+                                   : ((idx < {stride_c}u) ? simd_shuffle(w_hi, ushort(idx - 32u)) : 0u);
+            }};
+            uint bits0 = (gw(j0) >> o0) | (o0 ? gw(j0 + 1u) << (32u - o0) : 0u);
+            uint bits1 = (gw(j1) >> o1) | (o1 ? gw(j1 + 1u) << (32u - o1) : 0u);
+            uint bits2 = (simd_shuffle(w_lo, ushort(j2)) >> o2) | (o2 ? simd_shuffle(w_lo, ushort(j2 + 1u)) << (32u - o2) : 0u);
+        """
+        dec = """
+            half3 a0 = dec_t22(F, bits0 >> 10u), b0v = dec_t22(F, bits0 >> 4u); half2 c0 = dec_p2(F, bits0);
+            half3 a1 = dec_t22(F, bits1 >> 10u), b1v = dec_t22(F, bits1 >> 4u); half2 c1 = dec_p2(F, bits1);
+            half3 a2 = dec_t22(F, bits2 >> 10u), b2v = dec_t22(F, bits2 >> 4u); half2 c2 = dec_p2(F, bits2);
+            float4 w0a = float4(a0.x, a0.y, a0.z, b0v.x), w0b = float4(b0v.y, b0v.z, c0.x, c0.y);
+            float4 w1a = float4(a1.x, a1.y, a1.z, b1v.x), w1b = float4(b1v.y, b1v.z, c1.x, c1.y);
+            float4 w2a = float4(a2.x, a2.y, a2.z, b2v.x), w2b = float4(b2v.y, b2v.z, c2.x, c2.y);
+        """
+    elif r == 5:
+        load_bits = f"""
+            uint w_lo = rd[lane];
+            uint w_hi = (lane < {tail_c}u) ? rd[32u + lane] : 0u;
+            auto gw = [&](uint idx) -> uint {{
+                return (idx < 32u) ? simd_shuffle(w_lo, ushort(idx))
+                                   : ((idx < {stride_c}u) ? simd_shuffle(w_hi, ushort(idx - 32u)) : 0u);
+            }};
+            uint bits0 = (gw(j0) >> o0) | (o0 ? gw(j0 + 1u) << (32u - o0) : 0u);
+            uint bits1 = (gw(j1) >> o1) | (o1 ? gw(j1 + 1u) << (32u - o1) : 0u);
+            uint bits2 = (simd_shuffle(w_lo, ushort(j2)) >> o2) | (o2 ? simd_shuffle(w_lo, ushort(j2 + 1u)) << (32u - o2) : 0u);
+        """
+        dec = """
+            half3 a0 = dec_t22(F, bits0 >> 12u), b0v = dec_t22(F, bits0 >> 5u);
+            half3 a1 = dec_t22(F, bits1 >> 12u), b1v = dec_t22(F, bits1 >> 5u);
+            half3 a2 = dec_t22(F, bits2 >> 12u), b2v = dec_t22(F, bits2 >> 5u);
+            float4 w0a = float4(a0.x, a0.y, a0.z, b0v.x), w0b = float4(b0v.y, b0v.z, lut_s[(bits0>>3u)&4095u], lut_s[bits0&4095u]);
+            float4 w1a = float4(a1.x, a1.y, a1.z, b1v.x), w1b = float4(b1v.y, b1v.z, lut_s[(bits1>>3u)&4095u], lut_s[bits1&4095u]);
+            float4 w2a = float4(a2.x, a2.y, a2.z, b2v.x), w2b = float4(b2v.y, b2v.z, lut_s[(bits2>>3u)&4095u], lut_s[bits2&4095u]);
+        """
+    else:
+        load_bits = f"""
+            uint w_lo = rd[lane];
+            uint w_hi = (lane < {tail_c}u) ? rd[32u + lane] : 0u;
+            auto gw = [&](uint idx) -> uint {{
+                return (idx < 32u) ? simd_shuffle(w_lo, ushort(idx))
+                                   : ((idx < {stride_c}u) ? simd_shuffle(w_hi, ushort(idx - 32u)) : 0u);
+            }};
+            uint bits0 = (gw(j0) >> o0) | (o0 ? gw(j0 + 1u) << (32u - o0) : 0u);
+            uint bits1 = (gw(j1) >> o1) | (o1 ? gw(j1 + 1u) << (32u - o1) : 0u);
+            uint bits2 = (simd_shuffle(w_lo, ushort(j2)) >> o2) | (o2 ? simd_shuffle(w_lo, ushort(j2 + 1u)) << (32u - o2) : 0u);
+        """
+        dec = """
+            half2 p0a=dec_p2(F, bits0>>13u), p0b=dec_p2(F, bits0>>8u), p0c=dec_p2(F, bits0>>3u);
+            half2 p1a=dec_p2(F, bits1>>13u), p1b=dec_p2(F, bits1>>8u), p1c=dec_p2(F, bits1>>3u);
+            half2 p2a=dec_p2(F, bits2>>13u), p2b=dec_p2(F, bits2>>8u), p2c=dec_p2(F, bits2>>3u);
+            float4 w0a = float4(lut_s[(bits0>>18u)&4095u], p0a.x, p0a.y, p0b.x), w0b = float4(p0b.y, p0c.x, p0c.y, lut_s[bits0&4095u]);
+            float4 w1a = float4(lut_s[(bits1>>18u)&4095u], p1a.x, p1a.y, p1b.x), w1b = float4(p1b.y, p1c.x, p1c.y, lut_s[bits1&4095u]);
+            float4 w2a = float4(lut_s[(bits2>>18u)&4095u], p2a.x, p2a.y, p2b.x), w2b = float4(p2b.y, p2c.x, p2c.y, lut_s[bits2&4095u]);
+        """
+    return bit_w, stride_c, load_bits, dec
+
+
+def _f128_w2_rate_body(r: int) -> tuple[int, int, int, int, str]:
+    bit_w = 8 + 2 * r
+    stride_c = (4096 * bit_w + 255) // 256
+    start_w2 = 4096 * ((768 * bit_w + 255) // 256) + 2048
+    w_span = (32 * bit_w + 31) // 32 + 2
+    if r == 1:
+        dec = """
+            half3 a = dec_r1_11(Fr1, bits >> 7u); half4 ev = Fr1[(bits >> 4u) & 8191u].lo; half3 c = dec_r1_12(Fr1, bits);
+            float4 w0 = float4(a.x, a.y, a.z, ev.y), w1 = float4(ev.x, c.x, c.y, c.z);
+        """
+    elif r == 3:
+        dec = """
+            half3 a = dec_t22(F, bits >> 9u); half3 bv = dec_t12(F, bits >> 4u); half2 c = dec_p2(F, bits);
+            float4 w0 = float4(a.x, a.y, a.z, bv.x), w1 = float4(bv.y, bv.z, c.x, c.y);
+        """
+    elif r == 4:
+        dec = """
+            half3 a = dec_t22(F, bits >> 10u); half3 bv = dec_t22(F, bits >> 4u); half2 c = dec_p2(F, bits);
+            float4 w0 = float4(a.x, a.y, a.z, bv.x), w1 = float4(bv.y, bv.z, c.x, c.y);
+        """
+    elif r == 5:
+        dec = """
+            half3 a = dec_t22(F, bits >> 12u); half3 bv = dec_t22(F, bits >> 5u);
+            float4 w0 = float4(a.x, a.y, a.z, bv.x), w1 = float4(bv.y, bv.z, lut_s[(bits>>3u)&4095u], lut_s[bits&4095u]);
+        """
+    else:
+        dec = """
+            half2 pa = dec_p2(F, bits >> 13u); half2 pb = dec_p2(F, bits >> 8u); half2 pc = dec_p2(F, bits >> 3u);
+            float4 w0 = float4(lut_s[(bits>>18u)&4095u], pa.x, pa.y, pb.x), w1 = float4(pb.y, pc.x, pc.y, lut_s[bits&4095u]);
+        """
+    return bit_w, stride_c, start_w2, w_span, dec
+
+
+@lru_cache(None)
+def _mixed_f128_w1_t1_kernel(sg: int = 4, rps: int = 4):
+    """Zero-SRAM `Fiber128-Triple` W1 (`4096x768`, `T=1`, all 7 rates, `0.0e+00` bit-exact)."""
+    blocks = []
+    for r in (3, 4, 5, 6, 1):
+        bit_w, stride_c, load_bits, dec = _f128_w1_rate_body(r)
+        b0, b1, b2 = 95 * bit_w, 63 * bit_w, 31 * bit_w
+        blocks.append(f"""
+        if (r == {r}u) {{
+            auto scale = reinterpret_cast<const device half*>(raw + {4096 * stride_c}u);
+            uint b0 = {b0}u - lane * {bit_w}u, j0 = b0 >> 5u, o0 = b0 & 31u;
+            uint b1 = {b1}u - lane * {bit_w}u, j1 = b1 >> 5u, o1 = b1 & 31u;
+            uint b2 = {b2}u - lane * {bit_w}u, j2 = b2 >> 5u, o2 = b2 & 31u;
+            #pragma unroll
+            for (uint ri = 0u; ri < RPS; ++ri) {{
+                uint row = base_row + ri; if (row >= 4096u) break;
+                float sc = float(scale[row]);
+                auto rd = raw + row * {stride_c}u;
+                {load_bits}
+                {dec}
+                float sum = simd_sum(dot(x0a,w0a)+dot(x0b,w0b)+dot(x1a,w1a)+dot(x1b,w1b)+dot(x2a,w2a)+dot(x2b,w2b)) * sc;
+                if (!lane) {{
+                    float z = float(bfloat(16.0f * tanh(clamp(float(bfloat(sum))/16.f, -10.f, 10.f))));
+                    out[route * 4096u + row] = bfloat(max(z, 0.0f) * max(z, 0.0f));
+                }}
+            }}
+            return;
+        }}
+        """)
+    src = f"""
+        constexpr uint SG = {sg}u, RPS = {rps}u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, sg_id = tid >> 5u;
+        uint route = threadgroup_position_in_grid.y;
+        uint base_row = (threadgroup_position_in_grid.x * SG + sg_id) * RPS;
+        uint r = uint(rates[route]);
+        auto raw = slab + ulong(blocks[route]) * 4ul;
+        auto F = reinterpret_cast<const device Half8*>(fiber128);
+        auto Fr1 = reinterpret_cast<const device Half8*>(fiber128_r1);
+        auto lut_s = book + 4096u * 3u;
+        auto xb = x + (route / uint(TOP)) * 768u;
+        auto vh0 = reinterpret_cast<const device half4*>(xb + lane * 8u);
+        auto vh1 = reinterpret_cast<const device half4*>(xb + (lane + 32u) * 8u);
+        auto vh2 = reinterpret_cast<const device half4*>(xb + (lane + 64u) * 8u);
+        float4 x0a=float4(vh0[0]), x0b=float4(vh0[1]), x1a=float4(vh1[0]), x1b=float4(vh1[1]), x2a=float4(vh2[0]), x2b=float4(vh2[1]);
+        {''.join(blocks)}
+        // Generic exact fallback for rates r=0, r=2
+        uint width = 8u + 2u * r;
+        uint stride = (768u * width + 255u) / 256u;
+        auto scale = reinterpret_cast<const device half*>(raw + 4096u * stride);
+        auto lut = book + 4096u * r;
+        auto delta = shifts + 8u * r;
+        #pragma unroll
+        for (uint ri = 0u; ri < RPS; ++ri) {{
+            uint row = base_row + ri; if (row >= 4096u) break;
+            auto rd = raw + row * stride;
+            float acc = 0.0f;
+            for (uint k = 0u; k < 3u; ++k) {{
+                uint g = lane + k * 32u;
+                uint bit = (95u - g) * width;
+                uint j = bit >> 5u, off = bit & 31u;
+                uint lo = rd[j], hi = (j + 1u < stride) ? rd[j + 1u] : 0u;
+                uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+                float4 wa = float4(lut[(bits>>delta[0])&4095u], lut[(bits>>delta[1])&4095u], lut[(bits>>delta[2])&4095u], lut[(bits>>delta[3])&4095u]);
+                float4 wb = float4(lut[(bits>>delta[4])&4095u], lut[(bits>>delta[5])&4095u], lut[(bits>>delta[6])&4095u], lut[(bits>>delta[7])&4095u]);
+                auto vh = reinterpret_cast<const device half4*>(xb + g * 8u);
+                acc += dot(float4(vh[0]), wa) + dot(float4(vh[1]), wb);
+            }}
+            float sum = simd_sum(acc) * float(scale[row]);
+            if (!lane) {{
+                float z = float(bfloat(16.0f * tanh(clamp(float(bfloat(sum))/16.f, -10.f, 10.f))));
+                out[route * 4096u + row] = bfloat(max(z, 0.0f) * max(z, 0.0f));
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"nano_f128_w1_t1_sg{sg}_r{rps}",
+        input_names=["x", "slab", "blocks", "rates", "shifts", "book", "fiber128", "fiber128_r1"],
+        output_names=["out"],
+        header=_FIBER128_HDR,
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+@lru_cache(None)
+def _mixed_f128_w2_t1_kernel(sg: int = 4, rps: int = 4):
+    """Zero-SRAM `Fiber128-Triple` W2 (`768x4096`, `T=1`, all 7 rates, `0.0e+00` bit-exact)."""
+    blocks = []
+    for r in (3, 4, 5, 6, 1):
+        bit_w, stride_c, start_w2, w_span, dec = _f128_w2_rate_body(r)
+        blocks.append(f"""
+        if (r == {r}u) {{
+            auto raw = base_slab + {start_w2}u;
+            auto scale = reinterpret_cast<const device half*>(raw + {768 * stride_c}u);
+            float acc[RPS] = {{0}};
+            for (uint col = lane * 8u; col < 4096u; col += 256u) {{
+                auto vh = reinterpret_cast<const device half4*>(x + route * 4096u + col);
+                float4 x0 = float4(vh[0]), x1 = float4(vh[1]);
+                uint bit_min = 511u * {bit_w}u - ((col - lane * 8u + 248u) >> 3u) * {bit_w}u;
+                uint w_base = bit_min >> 5u;
+                uint bit = 511u * {bit_w}u - (col >> 3u) * {bit_w}u;
+                uint j_rel = (bit >> 5u) - w_base;
+                uint off = bit & 31u;
+                #pragma unroll
+                for (uint ri = 0u; ri < RPS; ++ri) {{
+                    uint row = base_row + ri; if (row >= 768u) break;
+                    auto rd = raw + row * {stride_c}u;
+                    uint w_in = (lane < {w_span}u && (w_base + lane) < {stride_c}u) ? rd[w_base + lane] : 0u;
+                    uint lo = simd_shuffle(w_in, ushort(j_rel));
+                    uint hi = simd_shuffle(w_in, ushort(j_rel + 1u));
+                    uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+                    {dec}
+                    acc[ri] += dot(x0, w0) + dot(x1, w1);
+                }}
+            }}
+            #pragma unroll
+            for (uint ri = 0u; ri < RPS; ++ri) {{
+                uint row = base_row + ri; if (row >= 768u) break;
+                float s = simd_sum(acc[ri]) * float(scale[row]);
+                if (!lane) out[route * 768u + row] = bfloat(s);
+            }}
+            return;
+        }}
+        """)
+    src = f"""
+        constexpr uint SG = {sg}u, RPS = {rps}u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, sg_id = tid >> 5u;
+        uint route = threadgroup_position_in_grid.y;
+        uint base_row = (threadgroup_position_in_grid.x * SG + sg_id) * RPS;
+        uint r = uint(rates[route]);
+        auto base_slab = slab + ulong(blocks[route]) * 4ul;
+        auto F = reinterpret_cast<const device Half8*>(fiber128);
+        auto Fr1 = reinterpret_cast<const device Half8*>(fiber128_r1);
+        auto lut_s = book + 4096u * 3u;
+        {''.join(blocks)}
+        uint width = 8u + 2u * r;
+        uint stride = (4096u * width + 255u) / 256u;
+        uint start_w2 = 4096u * ((768u * width + 255u) / 256u) + 2048u;
+        auto raw = base_slab + start_w2;
+        auto scale = reinterpret_cast<const device half*>(raw + 768u * stride);
+        auto lut = book + 4096u * r;
+        auto delta = shifts + 8u * r;
+        float acc[RPS] = {{0}};
+        for (uint col = lane * 8u; col < 4096u; col += 256u) {{
+            auto vh = reinterpret_cast<const device half4*>(x + route * 4096u + col);
+            float4 x0 = float4(vh[0]), x1 = float4(vh[1]);
+            uint bit = (511u - (col >> 3u)) * width;
+            uint j = bit >> 5u, off = bit & 31u;
+            #pragma unroll
+            for (uint ri = 0u; ri < RPS; ++ri) {{
+                uint row = base_row + ri; if (row >= 768u) break;
+                auto rd = raw + row * stride;
+                uint lo = rd[j], hi = (j + 1u < stride) ? rd[j + 1u] : 0u;
+                uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+                float4 w0 = float4(lut[(bits>>delta[0])&4095u], lut[(bits>>delta[1])&4095u], lut[(bits>>delta[2])&4095u], lut[(bits>>delta[3])&4095u]);
+                float4 w1 = float4(lut[(bits>>delta[4])&4095u], lut[(bits>>delta[5])&4095u], lut[(bits>>delta[6])&4095u], lut[(bits>>delta[7])&4095u]);
+                acc[ri] += dot(x0, w0) + dot(x1, w1);
+            }}
+        }}
+        #pragma unroll
+        for (uint ri = 0u; ri < RPS; ++ri) {{
+            uint row = base_row + ri; if (row >= 768u) break;
+            float s = simd_sum(acc[ri]) * float(scale[row]);
+            if (!lane) out[route * 768u + row] = bfloat(s);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"nano_f128_w2_t1_sg{sg}_r{rps}",
+        input_names=["x", "slab", "blocks", "rates", "shifts", "book", "fiber128", "fiber128_r1"],
+        output_names=["out"],
+        header=_FIBER128_HDR,
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+@lru_cache(None)
+def _mixed_f128_w1_dedup_kernel(sg: int = 4, rps: int = 4, max_m: int = 4):
+    """Zero-spill static-unrolled GPU-deduplicated `Fiber128-Triple` W1 (`T=2..12`, all 7 rates)."""
+    blocks = []
+    for r in (3, 4, 5, 6, 1):
+        bit_w, stride_c, load_bits, dec = _f128_w1_rate_body(r)
+        b0, b1, b2 = 95 * bit_w, 63 * bit_w, 31 * bit_w
+        blocks.append(f"""
+        if (r == {r}u) {{
+            auto scale = reinterpret_cast<const device half*>(raw + {4096 * stride_c}u);
+            uint b0 = {b0}u - lane * {bit_w}u, j0 = b0 >> 5u, o0 = b0 & 31u;
+            uint b1 = {b1}u - lane * {bit_w}u, j1 = b1 >> 5u, o1 = b1 & 31u;
+            uint b2 = {b2}u - lane * {bit_w}u, j2 = b2 >> 5u, o2 = b2 & 31u;
+            if (cnt == 1u) {{
+                uint s0 = uint(u_slots[u * MM]);
+                auto xb = x + (s0 / uint(TOP)) * 768u;
+                auto vh0 = reinterpret_cast<const device half4*>(xb + lane * 8u);
+                auto vh1 = reinterpret_cast<const device half4*>(xb + (lane + 32u) * 8u);
+                auto vh2 = reinterpret_cast<const device half4*>(xb + (lane + 64u) * 8u);
+                float4 x0a=float4(vh0[0]), x0b=float4(vh0[1]), x1a=float4(vh1[0]), x1b=float4(vh1[1]), x2a=float4(vh2[0]), x2b=float4(vh2[1]);
+                #pragma unroll
+                for (uint ri = 0u; ri < RPS; ++ri) {{
+                    uint row = base_row + ri; if (row >= 4096u) break;
+                    float sc = float(scale[row]);
+                    auto rd = raw + row * {stride_c}u;
+                    {load_bits}
+                    {dec}
+                    float sum = simd_sum(dot(x0a,w0a)+dot(x0b,w0b)+dot(x1a,w1a)+dot(x1b,w1b)+dot(x2a,w2a)+dot(x2b,w2b)) * sc;
+                    if (!lane) {{
+                        float z = float(bfloat(16.0f * tanh(clamp(float(bfloat(sum))/16.f, -10.f, 10.f))));
+                        out[s0 * 4096u + row] = bfloat(max(z, 0.0f) * max(z, 0.0f));
+                    }}
+                }}
+                return;
+            }}
+            if (cnt == 2u) {{
+                uint s0 = uint(u_slots[u * MM + 0u]), s1 = uint(u_slots[u * MM + 1u]);
+                auto xa = x + (s0 / uint(TOP)) * 768u, xb = x + (s1 / uint(TOP)) * 768u;
+                auto v00 = reinterpret_cast<const device half4*>(xa + lane * 8u);
+                auto v01 = reinterpret_cast<const device half4*>(xa + (lane + 32u) * 8u);
+                auto v02 = reinterpret_cast<const device half4*>(xa + (lane + 64u) * 8u);
+                auto v10 = reinterpret_cast<const device half4*>(xb + lane * 8u);
+                auto v11 = reinterpret_cast<const device half4*>(xb + (lane + 32u) * 8u);
+                auto v12 = reinterpret_cast<const device half4*>(xb + (lane + 64u) * 8u);
+                half4 a0a=v00[0],a0b=v00[1],a1a=v01[0],a1b=v01[1],a2a=v02[0],a2b=v02[1];
+                half4 b0a=v10[0],b0b=v10[1],b1a=v11[0],b1b=v11[1],b2a=v12[0],b2b=v12[1];
+                #pragma unroll
+                for (uint ri = 0u; ri < RPS; ++ri) {{
+                    uint row = base_row + ri; if (row >= 4096u) break;
+                    float sc = float(scale[row]);
+                    auto rd = raw + row * {stride_c}u;
+                    {load_bits}
+                    {dec}
+                    float sum0 = simd_sum(dot(float4(a0a),w0a)+dot(float4(a0b),w0b)+dot(float4(a1a),w1a)+dot(float4(a1b),w1b)+dot(float4(a2a),w2a)+dot(float4(a2b),w2b)) * sc;
+                    float sum1 = simd_sum(dot(float4(b0a),w0a)+dot(float4(b0b),w0b)+dot(float4(b1a),w1a)+dot(float4(b1b),w1b)+dot(float4(b2a),w2a)+dot(float4(b2b),w2b)) * sc;
+                    if (!lane) {{
+                        float z0 = float(bfloat(16.0f * tanh(clamp(float(bfloat(sum0))/16.f, -10.f, 10.f))));
+                        float z1 = float(bfloat(16.0f * tanh(clamp(float(bfloat(sum1))/16.f, -10.f, 10.f))));
+                        out[s0 * 4096u + row] = bfloat(max(z0, 0.0f) * max(z0, 0.0f));
+                        out[s1 * 4096u + row] = bfloat(max(z1, 0.0f) * max(z1, 0.0f));
+                    }}
+                }}
+                return;
+            }}
+            #pragma unroll
+            for (uint ri = 0u; ri < RPS; ++ri) {{
+                uint row = base_row + ri; if (row >= 4096u) break;
+                float sc = float(scale[row]);
+                auto rd = raw + row * {stride_c}u;
+                {load_bits}
+                {dec}
+                for (uint mi = 0u; mi < cnt; ++mi) {{
+                    uint sm = uint(u_slots[u * MM + mi]);
+                    auto xb = x + (sm / uint(TOP)) * 768u;
+                    auto vh0 = reinterpret_cast<const device half4*>(xb + lane * 8u);
+                    auto vh1 = reinterpret_cast<const device half4*>(xb + (lane + 32u) * 8u);
+                    auto vh2 = reinterpret_cast<const device half4*>(xb + (lane + 64u) * 8u);
+                    float sum = simd_sum(
+                        dot(float4(vh0[0]),w0a)+dot(float4(vh0[1]),w0b)
+                       +dot(float4(vh1[0]),w1a)+dot(float4(vh1[1]),w1b)
+                       +dot(float4(vh2[0]),w2a)+dot(float4(vh2[1]),w2b)
+                    ) * sc;
+                    if (!lane) {{
+                        float z = float(bfloat(16.0f * tanh(clamp(float(bfloat(sum))/16.f, -10.f, 10.f))));
+                        out[sm * 4096u + row] = bfloat(max(z, 0.0f) * max(z, 0.0f));
+                    }}
+                }}
+            }}
+            return;
+        }}
+        """)
+    src = f"""
+        constexpr uint SG = {sg}u, RPS = {rps}u, MM = {max_m}u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, sg_id = tid >> 5u;
+        uint u = threadgroup_position_in_grid.y;
+        uint cnt = u_cnt[u];
+        if (cnt == 0u) return;
+        uint base_row = (threadgroup_position_in_grid.x * SG + sg_id) * RPS;
+        uint r = uint(u_rates[u]);
+        auto raw = slab + ulong(u_blocks[u]) * 4ul;
+        auto F = reinterpret_cast<const device Half8*>(fiber128);
+        auto Fr1 = reinterpret_cast<const device Half8*>(fiber128_r1);
+        auto lut_s = book + 4096u * 3u;
+        {''.join(blocks)}
+        uint width = 8u + 2u * r;
+        uint stride = (768u * width + 255u) / 256u;
+        auto scale = reinterpret_cast<const device half*>(raw + 4096u * stride);
+        auto lut = book + 4096u * r;
+        auto delta = shifts + 8u * r;
+        #pragma unroll
+        for (uint ri = 0u; ri < RPS; ++ri) {{
+            uint row = base_row + ri; if (row >= 4096u) break;
+            float sc = float(scale[row]);
+            auto rd = raw + row * stride;
+            for (uint mi = 0u; mi < cnt; ++mi) {{
+                uint sm = uint(u_slots[u * MM + mi]);
+                auto xb = x + (sm / uint(TOP)) * 768u;
+                float acc = 0.0f;
+                for (uint k = 0u; k < 3u; ++k) {{
+                    uint g = lane + k * 32u;
+                    uint bit = (95u - g) * width;
+                    uint j = bit >> 5u, off = bit & 31u;
+                    uint lo = rd[j], hi = (j + 1u < stride) ? rd[j + 1u] : 0u;
+                    uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+                    float4 wa = float4(lut[(bits>>delta[0])&4095u], lut[(bits>>delta[1])&4095u], lut[(bits>>delta[2])&4095u], lut[(bits>>delta[3])&4095u]);
+                    float4 wb = float4(lut[(bits>>delta[4])&4095u], lut[(bits>>delta[5])&4095u], lut[(bits>>delta[6])&4095u], lut[(bits>>delta[7])&4095u]);
+                    auto vh = reinterpret_cast<const device half4*>(xb + g * 8u);
+                    acc += dot(float4(vh[0]), wa) + dot(float4(vh[1]), wb);
+                }}
+                float sum = simd_sum(acc) * sc;
+                if (!lane) {{
+                    float z = float(bfloat(16.0f * tanh(clamp(float(bfloat(sum))/16.f, -10.f, 10.f))));
+                    out[sm * 4096u + row] = bfloat(max(z, 0.0f) * max(z, 0.0f));
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"nano_f128_w1_dedup_sg{sg}_r{rps}_m{max_m}",
+        input_names=["x", "slab", "u_blocks", "u_rates", "u_cnt", "u_slots", "shifts", "book", "fiber128", "fiber128_r1"],
+        output_names=["out"],
+        header=_FIBER128_HDR,
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+@lru_cache(None)
+def _mixed_f128_w2_dedup_kernel(sg: int = 4, rps: int = 4, max_m: int = 4):
+    """Zero-spill static-unrolled GPU-deduplicated `Fiber128-Triple` W2 (`T=2..12`, all 7 rates)."""
+    blocks = []
+    for r in (3, 4, 5, 6, 1):
+        bit_w, stride_c, start_w2, w_span, dec = _f128_w2_rate_body(r)
+        blocks.append(f"""
+        if (r == {r}u) {{
+            auto raw = base_slab + {start_w2}u;
+            auto scale = reinterpret_cast<const device half*>(raw + {768 * stride_c}u);
+            if (cnt == 1u) {{
+                uint s0 = uint(u_slots[u * MM]);
+                float acc[RPS] = {{0}};
+                for (uint col = lane * 8u; col < 4096u; col += 256u) {{
+                    auto vh = reinterpret_cast<const device half4*>(x + s0 * 4096u + col);
+                    float4 x0 = float4(vh[0]), x1 = float4(vh[1]);
+                    uint bit_min = 511u * {bit_w}u - ((col - lane * 8u + 248u) >> 3u) * {bit_w}u;
+                    uint w_base = bit_min >> 5u;
+                    uint bit = 511u * {bit_w}u - (col >> 3u) * {bit_w}u;
+                    uint j_rel = (bit >> 5u) - w_base;
+                    uint off = bit & 31u;
+                    #pragma unroll
+                    for (uint ri = 0u; ri < RPS; ++ri) {{
+                        uint row = base_row + ri; if (row >= 768u) break;
+                        auto rd = raw + row * {stride_c}u;
+                        uint w_in = (lane < {w_span}u && (w_base + lane) < {stride_c}u) ? rd[w_base + lane] : 0u;
+                        uint lo = simd_shuffle(w_in, ushort(j_rel));
+                        uint hi = simd_shuffle(w_in, ushort(j_rel + 1u));
+                        uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+                        {dec}
+                        acc[ri] += dot(x0, w0) + dot(x1, w1);
+                    }}
+                }}
+                #pragma unroll
+                for (uint ri = 0u; ri < RPS; ++ri) {{
+                    uint row = base_row + ri; if (row >= 768u) break;
+                    float s = simd_sum(acc[ri]) * float(scale[row]);
+                    if (!lane) out[s0 * 768u + row] = bfloat(s);
+                }}
+                return;
+            }}
+            if (cnt == 2u) {{
+                uint s0 = uint(u_slots[u * MM + 0u]), s1 = uint(u_slots[u * MM + 1u]);
+                float a0[RPS] = {{0}}, a1[RPS] = {{0}};
+                for (uint col = lane * 8u; col < 4096u; col += 256u) {{
+                    auto v0 = reinterpret_cast<const device half4*>(x + s0 * 4096u + col);
+                    auto v1 = reinterpret_cast<const device half4*>(x + s1 * 4096u + col);
+                    float4 x0a=float4(v0[0]), x0b=float4(v0[1]), x1a=float4(v1[0]), x1b=float4(v1[1]);
+                    uint bit_min = 511u * {bit_w}u - ((col - lane * 8u + 248u) >> 3u) * {bit_w}u;
+                    uint w_base = bit_min >> 5u;
+                    uint bit = 511u * {bit_w}u - (col >> 3u) * {bit_w}u;
+                    uint j_rel = (bit >> 5u) - w_base;
+                    uint off = bit & 31u;
+                    #pragma unroll
+                    for (uint ri = 0u; ri < RPS; ++ri) {{
+                        uint row = base_row + ri; if (row >= 768u) break;
+                        auto rd = raw + row * {stride_c}u;
+                        uint w_in = (lane < {w_span}u && (w_base + lane) < {stride_c}u) ? rd[w_base + lane] : 0u;
+                        uint lo = simd_shuffle(w_in, ushort(j_rel));
+                        uint hi = simd_shuffle(w_in, ushort(j_rel + 1u));
+                        uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+                        {dec}
+                        a0[ri] += dot(x0a, w0) + dot(x0b, w1);
+                        a1[ri] += dot(x1a, w0) + dot(x1b, w1);
+                    }}
+                }}
+                #pragma unroll
+                for (uint ri = 0u; ri < RPS; ++ri) {{
+                    uint row = base_row + ri; if (row >= 768u) break;
+                    float sc = float(scale[row]);
+                    float r0 = simd_sum(a0[ri]) * sc, r1 = simd_sum(a1[ri]) * sc;
+                    if (!lane) {{ out[s0 * 768u + row] = bfloat(r0); out[s1 * 768u + row] = bfloat(r1); }}
+                }}
+                return;
+            }}
+            for (uint m0 = 0u; m0 < cnt; m0 += 4u) {{
+                uint rem = cnt - m0;
+                uint s0 = uint(u_slots[u * MM + m0]);
+                uint s1 = (rem > 1u) ? uint(u_slots[u * MM + m0 + 1u]) : s0;
+                uint s2 = (rem > 2u) ? uint(u_slots[u * MM + m0 + 2u]) : s0;
+                uint s3 = (rem > 3u) ? uint(u_slots[u * MM + m0 + 3u]) : s0;
+                float a0[RPS]={{0}}, a1[RPS]={{0}}, a2[RPS]={{0}}, a3[RPS]={{0}};
+                for (uint col = lane * 8u; col < 4096u; col += 256u) {{
+                    auto v0 = reinterpret_cast<const device half4*>(x + s0 * 4096u + col);
+                    auto v1 = reinterpret_cast<const device half4*>(x + s1 * 4096u + col);
+                    auto v2 = reinterpret_cast<const device half4*>(x + s2 * 4096u + col);
+                    auto v3 = reinterpret_cast<const device half4*>(x + s3 * 4096u + col);
+                    half4 x0a=v0[0],x0b=v0[1], x1a=v1[0],x1b=v1[1], x2a=v2[0],x2b=v2[1], x3a=v3[0],x3b=v3[1];
+                    uint bit_min = 511u * {bit_w}u - ((col - lane * 8u + 248u) >> 3u) * {bit_w}u;
+                    uint w_base = bit_min >> 5u;
+                    uint bit = 511u * {bit_w}u - (col >> 3u) * {bit_w}u;
+                    uint j_rel = (bit >> 5u) - w_base;
+                    uint off = bit & 31u;
+                    #pragma unroll
+                    for (uint ri = 0u; ri < RPS; ++ri) {{
+                        uint row = base_row + ri; if (row >= 768u) break;
+                        auto rd = raw + row * {stride_c}u;
+                        uint w_in = (lane < {w_span}u && (w_base + lane) < {stride_c}u) ? rd[w_base + lane] : 0u;
+                        uint lo = simd_shuffle(w_in, ushort(j_rel));
+                        uint hi = simd_shuffle(w_in, ushort(j_rel + 1u));
+                        uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+                        {dec}
+                        a0[ri] += dot(float4(x0a), w0) + dot(float4(x0b), w1);
+                        a1[ri] += dot(float4(x1a), w0) + dot(float4(x1b), w1);
+                        a2[ri] += dot(float4(x2a), w0) + dot(float4(x2b), w1);
+                        a3[ri] += dot(float4(x3a), w0) + dot(float4(x3b), w1);
+                    }}
+                }}
+                #pragma unroll
+                for (uint ri = 0u; ri < RPS; ++ri) {{
+                    uint row = base_row + ri; if (row >= 768u) break;
+                    float sc = float(scale[row]);
+                    float r0 = simd_sum(a0[ri]) * sc;
+                    float r1 = simd_sum(a1[ri]) * sc;
+                    float r2 = simd_sum(a2[ri]) * sc;
+                    float r3 = simd_sum(a3[ri]) * sc;
+                    if (!lane) {{
+                        out[s0 * 768u + row] = bfloat(r0);
+                        if (rem > 1u) out[s1 * 768u + row] = bfloat(r1);
+                        if (rem > 2u) out[s2 * 768u + row] = bfloat(r2);
+                        if (rem > 3u) out[s3 * 768u + row] = bfloat(r3);
+                    }}
+                }}
+            }}
+            return;
+        }}
+        """)
+    src = f"""
+        constexpr uint SG = {sg}u, RPS = {rps}u, MM = {max_m}u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, sg_id = tid >> 5u;
+        uint u = threadgroup_position_in_grid.y;
+        uint cnt = u_cnt[u];
+        if (cnt == 0u) return;
+        uint base_row = (threadgroup_position_in_grid.x * SG + sg_id) * RPS;
+        uint r = uint(u_rates[u]);
+        auto base_slab = slab + ulong(u_blocks[u]) * 4ul;
+        auto F = reinterpret_cast<const device Half8*>(fiber128);
+        auto Fr1 = reinterpret_cast<const device Half8*>(fiber128_r1);
+        auto lut_s = book + 4096u * 3u;
+        {''.join(blocks)}
+        uint width = 8u + 2u * r;
+        uint stride = (4096u * width + 255u) / 256u;
+        uint start_w2 = 4096u * ((768u * width + 255u) / 256u) + 2048u;
+        auto raw = base_slab + start_w2;
+        auto scale = reinterpret_cast<const device half*>(raw + 768u * stride);
+        auto lut = book + 4096u * r;
+        auto delta = shifts + 8u * r;
+        for (uint mi = 0u; mi < cnt; ++mi) {{
+            uint sm = uint(u_slots[u * MM + mi]);
+            float acc[RPS] = {{0}};
+            for (uint col = lane * 8u; col < 4096u; col += 256u) {{
+                auto vh = reinterpret_cast<const device half4*>(x + sm * 4096u + col);
+                float4 x0 = float4(vh[0]), x1 = float4(vh[1]);
+                uint bit = (511u - (col >> 3u)) * width;
+                uint j = bit >> 5u, off = bit & 31u;
+                #pragma unroll
+                for (uint ri = 0u; ri < RPS; ++ri) {{
+                    uint row = base_row + ri; if (row >= 768u) break;
+                    auto rd = raw + row * stride;
+                    uint lo = rd[j], hi = (j + 1u < stride) ? rd[j + 1u] : 0u;
+                    uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+                    float4 w0 = float4(lut[(bits>>delta[0])&4095u], lut[(bits>>delta[1])&4095u], lut[(bits>>delta[2])&4095u], lut[(bits>>delta[3])&4095u]);
+                    float4 w1 = float4(lut[(bits>>delta[4])&4095u], lut[(bits>>delta[5])&4095u], lut[(bits>>delta[6])&4095u], lut[(bits>>delta[7])&4095u]);
+                    acc[ri] += dot(x0, w0) + dot(x1, w1);
+                }}
+            }}
+            #pragma unroll
+            for (uint ri = 0u; ri < RPS; ++ri) {{
+                uint row = base_row + ri; if (row >= 768u) break;
+                float s = simd_sum(acc[ri]) * float(scale[row]);
+                if (!lane) out[sm * 768u + row] = bfloat(s);
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"nano_f128_w2_dedup_sg{sg}_r{rps}_m{max_m}",
+        input_names=["x", "slab", "u_blocks", "u_rates", "u_cnt", "u_slots", "shifts", "book", "fiber128", "fiber128_r1"],
+        output_names=["out"],
+        header=_FIBER128_HDR,
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+@lru_cache(None)
+def _rtr2_f128_w1_t1_kernel(offsets: bool, sg: int = 4, rps: int = 4):
+    """8-load/24w 16-bit-aligned `Fiber128-Triple` W1 for uniform `rtr2` (`mtp_rtr2`, `1.31x`)."""
+    eb_words = 1 if offsets else expert_bytes(768, 4096, "rtr2") // 4
+    src = f"""
+        constexpr uint SG = {sg}u, RPS = {rps}u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, sg_id = tid >> 5u;
+        uint route = threadgroup_position_in_grid.y;
+        uint base_row = (threadgroup_position_in_grid.x * SG + sg_id) * RPS;
+        auto raw = bank + ulong(ids[route]) * {eb_words}ul;
+        auto scale = reinterpret_cast<const device half*>(raw + {4096 * 48}u);
+        auto F = reinterpret_cast<const device Half8*>(fiber128);
+        auto vh = reinterpret_cast<const device half4*>(x + (route / uint(TOP)) * 768u + lane * 24u);
+        float4 x0 = float4(vh[0]), x1 = float4(vh[1]), x2 = float4(vh[2]);
+        float4 x3 = float4(vh[3]), x4 = float4(vh[4]), x5 = float4(vh[5]);
+        uint u_off = (31u - lane) * 3u;
+        #pragma unroll
+        for (uint ri = 0u; ri < RPS; ++ri) {{
+            uint row = base_row + ri;
+            if (row >= 4096u) break;
+            float sc = float(scale[row]);
+            auto us = reinterpret_cast<const device ushort*>(raw + row * 48u) + u_off;
+            uint lo = uint(us[0]) | (uint(us[1]) << 16u);
+            uint hi = uint(us[2]) | ((lane > 0u ? uint(us[3]) : 0u) << 16u);
+            half3 t0 = dec_t22(F, hi >> 10u);
+            half3 t1 = dec_t22(F, hi >> 4u);
+            half3 t2 = dec_t22(F, (lo >> 30u) | (hi << 2u));
+            half3 t3 = dec_t22(F, (lo >> 24u) | (hi << 8u));
+            half3 t4 = dec_t22(F, (lo >> 18u) | (hi << 14u));
+            half3 t5 = dec_t22(F, lo >> 12u);
+            half3 t6 = dec_t22(F, lo >> 6u);
+            half3 t7 = dec_t22(F, lo);
+            float acc = dot(x0, float4(t0.x, t0.y, t0.z, t1.x))
+                      + dot(x1, float4(t1.y, t1.z, t2.x, t2.y))
+                      + dot(x2, float4(t2.z, t3.x, t3.y, t3.z))
+                      + dot(x3, float4(t4.x, t4.y, t4.z, t5.x))
+                      + dot(x4, float4(t5.y, t5.z, t6.x, t6.y))
+                      + dot(x5, float4(t6.z, t7.x, t7.y, t7.z));
+            float sum = simd_sum(acc) * sc;
+            if (!lane) {{
+                float z = float(bfloat(16.0f * tanh(clamp(float(bfloat(sum))/16.f, -10.f, 10.f))));
+                out[route * 4096u + row] = bfloat(max(z, 0.0f) * max(z, 0.0f));
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"nano_rtr2_f128_w1_o{int(offsets)}_sg{sg}_r{rps}",
+        input_names=["x", "bank", "ids", "fiber128"],
+        output_names=["out"],
+        header=_FIBER128_HDR,
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+@lru_cache(None)
+def _rtr2_f128_w2_t1_kernel(offsets: bool, sg: int = 4, rps: int = 4):
+    """4-load/12w `Fiber128-Triple` W2 for uniform `rtr2` (`mtp_rtr2`)."""
+    eb_words = 1 if offsets else expert_bytes(768, 4096, "rtr2") // 4
+    src = f"""
+        constexpr uint SG = {sg}u, RPS = {rps}u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, sg_id = tid >> 5u;
+        uint route = threadgroup_position_in_grid.y;
+        uint base_row = (threadgroup_position_in_grid.x * SG + sg_id) * RPS;
+        auto raw = bank + ulong(ids[route]) * {eb_words}ul + {4096 * 48 + 2048}u;
+        auto scale = reinterpret_cast<const device half*>(raw + {768 * 256}u);
+        auto F = reinterpret_cast<const device Half8*>(fiber128);
+        float acc[RPS] = {{0}};
+        for (uint blk = 0u; blk < 3840u; blk += 384u) {{
+            uint col = blk + lane * 12u;
+            auto vh = reinterpret_cast<const device half4*>(x + route * 4096u + col);
+            float4 x0 = float4(vh[0]), x1 = float4(vh[1]), x2 = float4(vh[2]);
+            uint bit = (4084u - col) * 2u;
+            uint b_off = bit >> 3u;
+            #pragma unroll
+            for (uint ri = 0u; ri < RPS; ++ri) {{
+                uint row = base_row + ri;
+                if (row >= 768u) break;
+                auto bp = reinterpret_cast<const device uchar*>(raw + row * 256u) + b_off;
+                uint lo = uint(bp[0]) | (uint(bp[1]) << 8u) | (uint(bp[2]) << 16u) | (uint(bp[3]) << 24u);
+                uint hi = (col > 0u) ? uint(bp[4]) : 0u;
+                if (col == 0u) lo &= 0x00FFFFFFu;
+                half3 t0 = dec_t22(F, (lo >> 18u) | (hi << 14u));
+                half3 t1 = dec_t22(F, lo >> 12u);
+                half3 t2 = dec_t22(F, lo >> 6u);
+                half3 t3 = dec_t22(F, lo);
+                acc[ri] += dot(x0, float4(t0.x, t0.y, t0.z, t1.x))
+                         + dot(x1, float4(t1.y, t1.z, t2.x, t2.y))
+                         + dot(x2, float4(t2.z, t3.x, t3.y, t3.z));
+            }}
+        }}
+        {{
+            uint col = 3840u + lane * 8u;
+            auto vh = reinterpret_cast<const device half4*>(x + route * 4096u + col);
+            float4 x0 = float4(vh[0]), x1 = float4(vh[1]);
+            uint u_off = (31u - lane);
+            #pragma unroll
+            for (uint ri = 0u; ri < RPS; ++ri) {{
+                uint row = base_row + ri;
+                if (row >= 768u) break;
+                auto us = reinterpret_cast<const device ushort*>(raw + row * 256u) + u_off;
+                uint bits = uint(us[0]) | (uint(us[1]) << 16u);
+                half3 t0 = dec_t22(F, bits >> 10u);
+                half3 t1 = dec_t22(F, bits >> 4u);
+                half2 t2 = dec_p2(F, bits);
+                acc[ri] += dot(x0, float4(t0.x, t0.y, t0.z, t1.x)) + dot(x1, float4(t1.y, t1.z, t2.x, t2.y));
+            }}
+        }}
+        #pragma unroll
+        for (uint ri = 0u; ri < RPS; ++ri) {{
+            uint row = base_row + ri;
+            if (row >= 768u) break;
+            float s = simd_sum(acc[ri]) * float(scale[row]);
+            if (!lane) out[route * 768u + row] = bfloat(s);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"nano_rtr2_f128_w2_o{int(offsets)}_sg{sg}_r{rps}",
+        input_names=["x", "bank", "ids", "fiber128"],
+        output_names=["out"],
+        header=_FIBER128_HDR,
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+def mixed_moe(x, records, ids, books, inter, *, pairs=None, fiber128=None):
     """Decode packed rows with one grid per projection and no per-rate dispatch."""
     slab, blocks, rates = records
     routes = blocks if ids is None else ids
     dim, top = x.shape[-1], routes.shape[-1]
     if routes.shape[:-1] != x.shape[:-1] or not 0 < top <= 16:
         raise ValueError("invalid mixed expert routing shape")
-    if x.size // dim > 8 or routes.size > 255:
+    n_tok = x.size // dim
+    if (
+        fiber128 is not None
+        and dim == 768
+        and inter == 4096
+        and x.dtype == mx.bfloat16
+        and 1 <= n_tok <= 12
+        and routes.size <= 255
+        and os.environ.get("LAMQ_M5_FAST_MIXED", "1") != "0"
+        and os.environ.get("LAMQ_M5_FIBER128", "1") != "0"
+    ):
+        from . import mpp_kernels as mpp
+
+        f128_shared, f128_r1 = fiber128
+        r_blocks = blocks if ids is None else blocks[ids]
+        r_rates = rates if ids is None else rates[ids]
+        r_blocks_flat = r_blocks.reshape(-1)
+        r_rates_flat = r_rates.reshape(-1)
+        shifts = mixed_shifts()
+        sg, rps = 4, 4
+        gx1 = ((inter + sg * rps - 1) // (sg * rps)) * (sg * 32)
+        gx2 = ((dim + sg * rps - 1) // (sg * rps)) * (sg * 32)
+        z1 = mpp.quant_rotate768_f16(x, _signs(768, 0), _paley(12))
+        if n_tok == 1:
+            h = _mixed_f128_w1_t1_kernel(sg, rps)(
+                inputs=[z1, slab, r_blocks_flat, r_rates_flat, shifts, books, f128_shared, f128_r1],
+                template=[("TOP", top)],
+                grid=(gx1, routes.size, 1),
+                threadgroup=(sg * 32, 1, 1),
+                output_shapes=[(*routes.shape, inter)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+            z2 = mpp.quant_hadamard4096_f16(h, _signs(4096, 0))
+            return _mixed_f128_w2_t1_kernel(sg, rps)(
+                inputs=[z2, slab, r_blocks_flat, r_rates_flat, shifts, books, f128_shared, f128_r1],
+                grid=(gx2, routes.size, 1),
+                threadgroup=(sg * 32, 1, 1),
+                output_shapes=[(*routes.shape, dim)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+        max_m = 4 if n_tok <= 4 else (8 if n_tok <= 8 else 16)
+        r_tot = int(routes.size)
+        u_b, u_r, u_c, u_s = _dedup_experts_kernel()(
+            inputs=[r_blocks_flat, r_rates_flat],
+            template=[("R_TOT", r_tot), ("MAX_M", max_m)],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(r_tot,), (r_tot,), (r_tot,), (r_tot, max_m)],
+            output_dtypes=[mx.uint32, mx.uint8, mx.uint32, mx.uint8],
+        )
+        h = _mixed_f128_w1_dedup_kernel(sg, rps, max_m)(
+            inputs=[z1, slab, u_b, u_r, u_c, u_s, shifts, books, f128_shared, f128_r1],
+            template=[("TOP", top)],
+            grid=(gx1, r_tot, 1),
+            threadgroup=(sg * 32, 1, 1),
+            output_shapes=[(*routes.shape, inter)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        z2 = mpp.quant_hadamard4096_f16(h, _signs(4096, 0))
+        return _mixed_f128_w2_dedup_kernel(sg, rps, max_m)(
+            inputs=[z2, slab, u_b, u_r, u_c, u_s, shifts, books, f128_shared, f128_r1],
+            grid=(gx2, r_tot, 1),
+            threadgroup=(sg * 32, 1, 1),
+            output_shapes=[(*routes.shape, dim)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+    if n_tok > 8 or routes.size > 255:
         if ids is None:
             _, first, ids = np.unique(
                 np.asarray(blocks), return_index=True, return_inverse=True
@@ -2875,7 +3890,17 @@ def _uniform_half_gemv(rate, rows, n, down, activate, paired, grouped, offsets, 
 
 
 def moe(
-    x, records, ids, rate, table, inter, *, quantize=True, pairs=None, offsets=False
+    x,
+    records,
+    ids,
+    rate,
+    table,
+    inter,
+    *,
+    quantize=True,
+    pairs=None,
+    offsets=False,
+    fiber128=None,
 ):
     """Return one row per route, grouped by expert during prefill."""
     resident = isinstance(records, mx.array)
@@ -2888,6 +3913,46 @@ def moe(
         raise ValueError("empty expert input")
     if x.size // dim > 8 or (resident and ids.size > 255):
         return _prefill(x, records, ids, rate, table, inter, quantize, offsets=offsets)
+    if (
+        resident
+        and fiber128 is not None
+        and rate == "rtr2"
+        and x.size // dim == 1
+        and dim == 768
+        and inter == 4096
+        and quantize
+        and x.dtype == mx.bfloat16
+        and os.environ.get("LAMQ_M5_FAST_MIXED", "1") != "0"
+        and os.environ.get("LAMQ_M5_FIBER128", "1") != "0"
+    ):
+        from . import mpp_kernels as mpp
+
+        if records.dtype != mx.uint32 or (
+            not offsets and records.shape[1] * 4 != expert_bytes(dim, inter, rate)
+        ):
+            raise ValueError("bad resident bank")
+        sg, rps = 4, 4
+        gx1 = ((inter + sg * rps - 1) // (sg * rps)) * (sg * 32)
+        gx2 = ((dim + sg * rps - 1) // (sg * rps)) * (sg * 32)
+        z1 = mpp.quant_rotate768_f16(x, _signs(768, 0), _paley(12))
+        flat_bank = records.reshape(-1)
+        flat_ids = ids.reshape(-1)
+        h = _rtr2_f128_w1_t1_kernel(offsets, sg, rps)(
+            inputs=[z1, flat_bank, flat_ids, fiber128],
+            template=[("TOP", top)],
+            grid=(gx1, ids.size, 1),
+            threadgroup=(sg * 32, 1, 1),
+            output_shapes=[(*ids.shape, inter)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        z2 = mpp.quant_hadamard4096_f16(h, _signs(4096, 0))
+        return _rtr2_f128_w2_t1_kernel(offsets, sg, rps)(
+            inputs=[z2, flat_bank, flat_ids, fiber128],
+            grid=(gx2, ids.size, 1),
+            threadgroup=(sg * 32, 1, 1),
+            output_shapes=[(*ids.shape, dim)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
     if (
         resident
         and dim == 768
@@ -3787,6 +4852,379 @@ def gdp_replay_deltas(
         output_shapes=[state.shape],
         output_dtypes=[mx.float32],
     )[0]
+
+
+@lru_cache(None)
+def _gdp_replay_deltas_path_kernel():
+    """Bit-exact coalesced replay of `COUNT` tree-path GDP rank-3 deltas indexed by `path[0..COUNT-1]`."""
+    return mx.fast.metal_kernel(
+        name="nano_gdp_replay_deltas_path",
+        input_names=["state", "f_log", "k_log", "e_log", "path"],
+        output_names=["out_state"],
+        source="""
+        constexpr uint K = 128u, V = 64u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint bh = threadgroup_position_in_grid.x;
+        uint b = bh / uint(H), h = bh % uint(H);
+        uint B = state_shape[0];
+        uint row0 = tid >> 4u;
+        uint col4 = (tid & 15u) * 4u;
+
+        float4 s[8];
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) {
+            uint r = row0 + g * 16u;
+            s[g] = *reinterpret_cast<const device float4*>(state + (ulong(bh) * K + r) * V + col4);
+        }
+
+        threadgroup float tg_k[3 * K];
+        threadgroup float4 tg_e[3 * 16];
+
+        for (uint step_i = 0u; step_i < uint(COUNT); ++step_i) {
+            uint t = uint(path[step_i]);
+            float forget = f_log[(t * B + b) * uint(H) + h];
+            ulong kb = (ulong(t * B + b) * uint(H) + h) * 3ul * K;
+            ulong eb = (ulong(t * B + b) * uint(H) + h) * 3ul * V;
+            for (uint i = tid; i < 3u * K; i += 256u) tg_k[i] = k_log[kb + i];
+            if (tid < 48u) tg_e[tid] = *reinterpret_cast<const device float4*>(e_log + eb + tid * 4u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint c_idx = tid & 15u;
+            float4 e0 = tg_e[0u * 16u + c_idx];
+            float4 e1 = tg_e[1u * 16u + c_idx];
+            float4 e2 = tg_e[2u * 16u + c_idx];
+            #pragma unroll
+            for (uint g = 0u; g < 8u; ++g) {
+                uint r = row0 + g * 16u;
+                float4 cur = s[g] * forget;
+                cur += tg_k[0u * K + r] * e0;
+                cur += tg_k[1u * K + r] * e1;
+                cur += tg_k[2u * K + r] * e2;
+                s[g] = cur;
+            }
+            if (step_i + 1u < uint(COUNT)) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) {
+            uint r = row0 + g * 16u;
+            *reinterpret_cast<device float4*>(out_state + (ulong(bh) * K + r) * V + col4) = s[g];
+        }
+        """,
+    )
+
+
+def gdp_replay_deltas_path(
+    state: mx.array,
+    f_log: mx.array,
+    k_log: mx.array,
+    e_log: mx.array,
+    path_indices: mx.array,
+) -> mx.array:
+    """Bit-exact commit of ANY accepted tree path `path_indices` from logged rank-3 deltas."""
+    b, h, _, _ = state.shape
+    count = int(path_indices.size)
+    if count <= 0:
+        return state
+    return _gdp_replay_deltas_path_kernel()(
+        inputs=[state, f_log, k_log, e_log, path_indices.astype(mx.int32).reshape(-1)],
+        template=[("H", h), ("COUNT", count)],
+        grid=(b * h * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[state.shape],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+@lru_cache(None)
+def _gdp_tree_step_delta_kernel():
+    """Exact DFS-preorder branching-state GDP kernel with reusable `<=2`-slot stack (`1.69 MiB`)."""
+    return mx.fast.metal_kernel(
+        name="nano_gdp_tree_step_delta",
+        input_names=[
+            "q",
+            "k",
+            "v",
+            "window",
+            "conv",
+            "decay",
+            "a_log",
+            "dt",
+            "beta",
+            "gate",
+            "weight",
+            "state",
+            "parents",
+            "child_counts",
+        ],
+        output_names=[
+            "out",
+            "win_log",
+            "f_log",
+            "k_log",
+            "e_log",
+            "stk_state",
+            "stk_win",
+        ],
+        source="""
+        constexpr uint K=128u, V=64u, W=4u*K+3u*V, D=uint(H)*W;
+        uint tid=thread_position_in_threadgroup.x, lane=tid&31u, group=tid>>5u;
+        uint bh=threadgroup_position_in_grid.x, b=bh/uint(H), h=bh%uint(H);
+        uint B=state_shape[0];
+        uint n_bh = B * uint(H);
+
+        threadgroup float work[W], z[V];
+        threadgroup float st_tg[32 * 65];
+        threadgroup uchar tg_rem[16];
+        if (tid < uint(L)) tg_rem[tid] = child_counts[tid];
+
+        float s[4][4];
+        uint ld_r = tid >> 4u;
+        uint ld_c = (tid & 15u) * 4u;
+        #pragma unroll
+        for (uint r=0u; r<4u; r++) {
+            auto src4 = reinterpret_cast<const device float4*>(state + (ulong(bh)*K + r*32u + ld_r)*V + ld_c);
+            float4 v4 = src4[0];
+            uint base_tg = ld_r * 65u + ld_c;
+            st_tg[base_tg + 0u] = v4.x;
+            st_tg[base_tg + 1u] = v4.y;
+            st_tg[base_tg + 2u] = v4.z;
+            st_tg[base_tg + 3u] = v4.w;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint c=0u; c<4u; c++) s[r][c] = st_tg[lane * 65u + group + 16u*c];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        float hist[2][3];
+        uint columns[2];
+        #pragma unroll
+        for (uint u=0u; u<2u; u++) {
+            uint j=tid+512u*u;
+            uint col=j<K ? h*K+j : (j<4u*K ? uint(H)*K+h*3u*K+j-K : 4u*uint(H)*K+h*3u*V+j-4u*K);
+            columns[u]=col;
+            if (j<W) for (uint l=0u; l<3u; l++) hist[u][l]=float(window[(3u*b+l)*D+col]);
+        }
+
+        uint sp = 0u;
+        int prev_node = -1;
+        for (uint t=0u; t<uint(L); t++) {
+            if (t > 0u) {
+                int par = int(parents[t]);
+                if (par != prev_node) {
+                    // Returning from a leaf to saved branch point at top of DFS stack.
+                    uint slot = sp - 1u;
+                    #pragma unroll
+                    for (uint u=0u; u<2u; u++) {
+                        uint j = tid + 512u*u;
+                        if (j < W) {
+                            #pragma unroll
+                            for (uint l=0u; l<3u; l++)
+                                hist[u][l] = float(stk_win[((ulong(slot) * B + b) * 3ul + l) * D + columns[u]]);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint r=0u; r<4u; r++) {
+                        auto src4 = reinterpret_cast<const device float4*>(
+                            stk_state + ((ulong(slot) * n_bh + bh) * K + r*32u + ld_r) * V + ld_c
+                        );
+                        float4 v4 = src4[0];
+                        uint base_tg = ld_r * 65u + ld_c;
+                        st_tg[base_tg + 0u] = v4.x;
+                        st_tg[base_tg + 1u] = v4.y;
+                        st_tg[base_tg + 2u] = v4.z;
+                        st_tg[base_tg + 3u] = v4.w;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        #pragma unroll
+                        for (uint c=0u; c<4u; c++) s[r][c] = st_tg[lane * 65u + group + 16u*c];
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    uchar rem_after = tg_rem[par] - 1u;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) tg_rem[par] = rem_after;
+                    if (rem_after == 0u) sp--;
+                } else {
+                    // Moving down from parent to its first child: push parent iff more siblings remain.
+                    uchar rem_after = tg_rem[par] - 1u;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0u) tg_rem[par] = rem_after;
+                    if (rem_after > 0u) {
+                        uint slot = sp++;
+                        #pragma unroll
+                        for (uint u=0u; u<2u; u++) {
+                            uint j = tid + 512u*u;
+                            if (j < W) {
+                                #pragma unroll
+                                for (uint l=0u; l<3u; l++)
+                                    stk_win[((ulong(slot) * B + b) * 3ul + l) * D + columns[u]] = bfloat(hist[u][l]);
+                            }
+                        }
+                        #pragma unroll
+                        for (uint r=0u; r<4u; r++) {
+                            #pragma unroll
+                            for (uint c=0u; c<4u; c++) st_tg[lane * 65u + group + 16u*c] = s[r][c];
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            uint base_tg = ld_r * 65u + ld_c;
+                            auto dst4 = reinterpret_cast<device float4*>(
+                                stk_state + ((ulong(slot) * n_bh + bh) * K + r*32u + ld_r) * V + ld_c
+                            );
+                            dst4[0] = float4(st_tg[base_tg+0u], st_tg[base_tg+1u], st_tg[base_tg+2u], st_tg[base_tg+3u]);
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        }
+                    }
+                }
+            }
+
+            uint tok=b*uint(L)+t, pos=tok*uint(H)+h;
+            #pragma unroll
+            for (uint u=0u; u<2u; u++) {
+                uint j=tid+512u*u, col=columns[u];
+                if (j<W) {
+                    float x=j<K ? float(q[tok*uint(H)*K+col]) :
+                         (j<4u*K ? float(k[tok*3u*uint(H)*K+col-uint(H)*K]) : float(v[tok*3u*uint(H)*V+col-4u*uint(H)*K]));
+                    win_log[(t*B + b)*D + col] = bfloat(x);
+                    float sum=0.f;
+                    #pragma unroll
+                    for (uint l=0u; l<3u; l++) sum+=hist[u][l]*float(conv[col*4u+l]);
+                    sum+=x*float(conv[col*4u+3u]);
+                    work[j]=float(bfloat(sum/(1.f+exp(-sum))));
+                    hist[u][0]=hist[u][1]; hist[u][1]=hist[u][2]; hist[u][2]=x;
+                }
+            }
+            float d=float(decay[pos])+float(dt[h]);
+            float forget=exp(-exp(float(a_log[h]))*(max(d,0.f)+log1p(exp(-abs(d)))));
+            if (tid == 0u) f_log[(t*B + b)*uint(H) + h] = forget;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint r=0u; r<4u; r++) for (uint c=0u; c<4u; c++) s[r][c]*=forget;
+            #pragma unroll
+            for (uint step=0u; step<3u; step++) {
+                float key[4], norm=0.f;
+                for (uint r=0u; r<4u; r++) {
+                    key[r]=work[(1u+step)*K+32u*r+lane];
+                    norm+=key[r]*key[r];
+                }
+                float inv=rsqrt(simd_sum(norm)+1e-6f);
+                for (uint r=0u; r<4u; r++) key[r]*=inv;
+                if (group == 0u) {
+                    ulong kb = (ulong(t*B + b)*uint(H) + h)*3ul*K + step*K;
+                    #pragma unroll
+                    for (uint r=0u; r<4u; r++) k_log[kb + 32u*r + lane] = key[r];
+                }
+                float coef=1.f/(1.f+exp(-float(beta[pos*3u+step])));
+                #pragma unroll
+                for (uint c=0u; c<4u; c++) {
+                    float sum=0.f;
+                    for (uint r=0u; r<4u; r++) sum+=s[r][c]*key[r];
+                    float err=(work[4u*K+step*V+group+16u*c]-simd_sum(sum))*coef;
+                    if (lane == 0u) {
+                        ulong eb = (ulong(t*B + b)*uint(H) + h)*3ul*V + step*V;
+                        e_log[eb + group + 16u*c] = err;
+                    }
+                    for (uint r=0u; r<4u; r++) s[r][c]+=key[r]*err;
+                }
+            }
+            float norm=0.f;
+            for (uint r=0u; r<4u; r++) norm+=work[32u*r+lane]*work[32u*r+lane];
+            float inv=rsqrt(simd_sum(norm)+1e-6f)*rsqrt(float(K));
+            #pragma unroll
+            for (uint c=0u; c<4u; c++) {
+                float sum=0.f;
+                for (uint r=0u; r<4u; r++) sum+=work[32u*r+lane]*s[r][c];
+                uint i=group+16u*c;
+                float y=float(bfloat(simd_sum(sum)*inv));
+                float g=float(gate[pos*V+i]);
+                if (!lane) z[i]=y*(g/(1.f+exp(-g)));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (group==0u) {
+                float scale=rsqrt(simd_sum(z[lane]*z[lane]+z[32u+lane]*z[32u+lane])/float(V)+1e-5f);
+                for (uint i=lane; i<V; i+=32u) out[pos*V+i]=bfloat(z[i]*scale*float(weight[h*V+i]));
+            }
+            prev_node = int(t);
+            if (uint(L)>1u && t+1u<uint(L)) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        """,
+    )
+
+
+def gdp_tree_step_delta(
+    q,
+    k,
+    v,
+    window,
+    conv,
+    decay,
+    a_log,
+    dt,
+    beta,
+    gate,
+    weight,
+    state,
+    parents: mx.array,
+    child_counts: mx.array,
+    max_stack: int = 2,
+):
+    """Run exact DFS branching-state GDP over a tree (`T <= 12`) and emit per-node rank-3 deltas."""
+    b, t, h = decay.shape
+    channels = h * (4 * 128 + 3 * 64)
+    if (
+        min(b, t, h) < 1
+        or t > 16
+        or state.shape != (b, h, 128, 64)
+        or window.shape != (b, 3, channels)
+        or conv.shape != (channels, 4)
+        or q.shape != (b, t, h * 128)
+        or k.shape != (b, t, h * 3 * 128)
+        or v.shape != (b, t, h * 3 * 64)
+        or beta.shape != (b, t, h * 3)
+        or gate.shape != (b, t, h * 64)
+        or a_log.shape != (h,)
+        or dt.shape != (h,)
+        or weight.shape != (h * 64,)
+    ):
+        raise ValueError("incompatible tree GDP input or state shape")
+    stk_n = max(1, int(max_stack))
+    out, wlog, flog, klog, elog, _stk_s, _stk_w = _gdp_tree_step_delta_kernel()(
+        inputs=[
+            q,
+            k,
+            v,
+            window,
+            conv,
+            decay,
+            a_log,
+            dt,
+            beta,
+            gate,
+            weight,
+            state,
+            parents.astype(mx.int8).reshape(-1),
+            child_counts.astype(mx.uint8).reshape(-1),
+        ],
+        template=[("H", h), ("L", t)],
+        grid=(b * h * 512, 1, 1),
+        threadgroup=(512, 1, 1),
+        output_shapes=[
+            gate.shape,
+            (t, b, channels),
+            (t, b, h),
+            (t, b, h, 3, 128),
+            (t, b, h, 3, 64),
+            (stk_n, b, h, 128, 64),
+            (stk_n, b, 3, channels),
+        ],
+        output_dtypes=[
+            mx.bfloat16,
+            mx.bfloat16,
+            mx.float32,
+            mx.float32,
+            mx.float32,
+            mx.float32,
+            mx.bfloat16,
+        ],
+    )
+    return out, wlog, flog, klog, elog
 
 
 def gdp_step(
@@ -5144,7 +6582,54 @@ def _index_scores(q, keys, weights, position):
     return _index_scores_and_maxima(q, keys, weights, position)[0]
 
 
-def index_topk(q, keys, weights, position, topk, *, cursor=None):
+@lru_cache(None)
+def _apply_tree_mask_scores_kernel():
+    """Mask non-ancestor tree sibling scores to `-INFINITY` in-place (1 TG, <1 us, works on all indexers)."""
+    return mx.fast.metal_kernel(
+        name="nano_apply_tree_mask_scores",
+        input_names=["scores", "cursor", "tree_mask"],
+        output_names=["out"],
+        source="""
+        uint tid = thread_position_in_threadgroup.x;
+        uint n_stride = uint(STRIDE);
+        uint t = uint(T);
+        uint pos = cursor[0];
+        uint total = uint(B_SZ) * t * n_stride;
+        // Copy all scores? No — run per-element ONLY on the T*T tree slice via scatter?
+        // Using standard Metal copy-with-mask for small slice? Wait: scores can be 262K floats!
+        // Instead emit ONLY the (B, T, T) masked tail slice so caller slices via slice_update!
+        if (tid < uint(B_SZ) * t * t) {
+            uint b = tid / (t * t);
+            uint rem = tid - b * t * t;
+            uint row = rem / t;
+            uint col = rem - row * t;
+            uint k = pos + col;
+            uint m = uint(tree_mask[row]);
+            float v = (k < n_stride) ? scores[(ulong(b) * t + row) * n_stride + k] : -INFINITY;
+            out[tid] = ((m >> col) & 1u) ? v : -INFINITY;
+        }
+        """,
+    )
+
+
+def _mask_tree_indexer_scores(
+    scores: mx.array, cursor: mx.array, tree_mask: mx.array
+) -> mx.array:
+    """Apply `uint16 tree_mask[T]` to `(B, T, STRIDE)` indexer scores at `[cursor : cursor + T)` in <1 us."""
+    b, t, n_stride = scores.shape
+    tm = tree_mask.astype(mx.uint16).reshape(-1)
+    masked_slice = _apply_tree_mask_scores_kernel()(
+        inputs=[scores, cursor.astype(mx.uint32), tm],
+        template=[("B_SZ", b), ("T", t), ("STRIDE", n_stride)],
+        grid=(((b * t * t + 31) // 32) * 32, 1, 1),
+        threadgroup=(min(256, ((b * t * t + 31) // 32) * 32), 1, 1),
+        output_shapes=[(b, t, t)],
+        output_dtypes=[scores.dtype],
+    )[0]
+    return mx.slice_update(scores, masked_slice, cursor.astype(mx.uint32), axes=[2])
+
+
+def index_topk(q, keys, weights, position, topk, *, cursor=None, tree_mask=None):
     """Partition only visible scores. Bound scratch across query and key axes."""
     b, t, h, d = q.shape
     data = _cache_args(keys)[0]
@@ -5158,17 +6643,21 @@ def index_topk(q, keys, weights, position, topk, *, cursor=None):
         scores, _ = _index_scores_and_maxima(
             q, keys, weights, 0, block_width=0, cursor=cursor, stride=k_cap
         )
+        if tree_mask is not None:
+            scores = _mask_tree_indexer_scores(scores, cursor, tree_mask)
         return _radix_topk(scores, cursor, topk)
     n = position + t
     if n <= topk:
         return None
     if data.shape[1] < n:
         raise ValueError("invalid index cache shape")
-    if t <= 8 and mx.default_device() == mx.gpu:
+    if t <= 16 and mx.default_device() == mx.gpu:
         cur = mx.array([position], mx.uint32)
         scores, _ = _index_scores_and_maxima(
             q, keys, weights, position, block_width=0, cursor=cur, stride=n
         )
+        if tree_mask is not None:
+            scores = _mask_tree_indexer_scores(scores, cur, tree_mask)
         return _radix_topk(scores, cur, topk)
 
     use_tiled_mpp = (
@@ -5572,7 +7061,7 @@ def _attention_kernel():
     )
 
 
-def sparse_mqa(q, keys, values, position=0, indices=None, cursor=None):
+def sparse_mqa(q, keys, values, position=0, indices=None, cursor=None, *, tree_mask=None):
     """Single K/V head, no rotary encoding. Read selected cache rows in place."""
     b, t, h, d = q.shape
     k, v = _cache_args(keys), _cache_args(values)
@@ -5587,6 +7076,27 @@ def sparse_mqa(q, keys, values, position=0, indices=None, cursor=None):
         raise ValueError("incompatible K/V cache")
     if indices is not None and indices.shape[:2] != (b, t):
         raise ValueError("incompatible sparse attention indices")
+    if indices is None and tree_mask is not None:
+        # Dense tree attention (`pos + t <= 2048`): exact ancestor bitmask over `[pos .. pos + t)`.
+        pos_i = int(cursor.item()) if cursor is not None else int(position)
+        end = pos_i + t
+        query = q.swapaxes(1, 2).astype(mx.float32)
+        k_t = _prefix(keys, 0, end)[:, None]
+        v_t = _prefix(values, 0, end)[:, None]
+        tm_bits = tree_mask.astype(mx.uint16).reshape(t, 1)
+        cols = mx.arange(t, dtype=mx.uint16).reshape(1, t)
+        tree_ok = ((tm_bits >> cols) & mx.array(1, dtype=mx.uint16)) != 0
+        if pos_i > 0:
+            full_ok = mx.concatenate([mx.ones((t, pos_i), dtype=mx.bool_), tree_ok], axis=1)
+        else:
+            full_ok = tree_ok
+        mask_f = mx.where(full_ok, mx.array(0.0, mx.float32), mx.array(-math.inf, mx.float32))[
+            None, None, :, :
+        ]
+        out = mx.fast.scaled_dot_product_attention(
+            query, k_t, v_t, scale=d**-0.5, mask=mask_f
+        )
+        return out.swapaxes(1, 2).astype(q.dtype)
     block = d // k[1].shape[-1] if fp8 else d
     shared = h == 16 and d in (128, 256) and block >= 8
     if indices is None and t > 1 and cursor is None and not (shared and t <= 8):

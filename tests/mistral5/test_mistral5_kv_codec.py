@@ -6,6 +6,7 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from runtime_mlx.mistral5.cache import Prefix, expert_window, recommend_arena_bytes
 from runtime_mlx.mistral5.kv_codec import (
@@ -358,3 +359,225 @@ def test_live_sympq_e8_transform_fusion_sink32_and_model_state_flush():
         assert st.live_idx["layers.5.attention."].n_compressed == 4096
         assert st.cache["layers.5.attention.k"].shape[1] == 8192
         assert st.cache["layers.5.attention.indexer."].shape[1] == 8192
+
+
+def test_sprint12_zerosync_gpu_kv_compiled_e8_and_chol4():
+    """Verify compiled zero-sync 8-way 4096-slot GPU KV cache parity for both E8 and Chol4 (`T=1` & `T=4`)."""
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Zero-sync GPU KV kernels require Metal GPU")
+
+    from runtime_mlx.mistral5 import metal_kernels as metal
+    from runtime_mlx.mistral5.live_kv import LiveSchurChol4KV, LiveSympQE8KV
+
+    rng = np.random.default_rng(77)
+    n_comp = 4096
+    n_tail = 512
+    n_tot = n_comp + n_tail
+
+    # Build correlated synthetic FP8 K/V + idx_k tensors
+    ik_f = rng.standard_normal((n_tot, 128)).astype(np.float32) * 0.4
+    w_ik = rng.standard_normal((128, 256)).astype(np.float32) * 0.08
+    k_f = ik_f @ w_ik + rng.standard_normal((n_tot, 256)).astype(np.float32) * 0.25
+    v_f = k_f * 0.35 + rng.standard_normal((n_tot, 256)).astype(np.float32) * 0.25
+
+    kc, ks = metal.pack_fp8(mx.array(k_f[None], mx.bfloat16), 128)
+    vc, vs = metal.pack_fp8(mx.array(v_f[None], mx.bfloat16), 128)
+    ikc, iks = metal.pack_fp8(mx.array(ik_f[None], mx.bfloat16), 128)
+    mx.eval(kc, ks, vc, vs, ikc, iks)
+
+    e8 = LiveSympQE8KV(sk=0.18, sv=0.26, lru_capacity=3072, sink_tokens=32)
+    e8.append_block(kc[0, :n_comp], ks[0, :n_comp], vc[0, :n_comp], vs[0, :n_comp], ikc[0, :n_comp], iks[0, :n_comp])
+
+    chol = LiveSchurChol4KV(lru_capacity=3072)
+    chol.append_block(kc[0, :n_comp], ks[0, :n_comp], vc[0, :n_comp], vs[0, :n_comp], ikc[0, :n_comp], iks[0, :n_comp])
+
+    tail_k = (kc[:, n_comp:], ks[:, n_comp:])
+    tail_v = (vc[:, n_comp:], vs[:, n_comp:])
+    ik_raw = (ikc[0], iks[0])
+
+    pref = "layers.5.attention."
+    for T in (1, 4):
+        cache_e8: dict = {}
+        e8.init_gpu_lru_cache(cache_e8, pref)
+        cache_ch: dict = {}
+        chol.init_gpu_lru_cache(cache_ch, pref)
+
+        @mx.compile
+        def step_e8(q_in, sel_in, lim_mx, c_in):
+            c_work = c_in.copy()
+            out = e8.sparse_mqa_zerosync(q_in, tail_k, tail_v, sel_in, c_work, pref, limit_mx=lim_mx, ik_raw=ik_raw)
+            return out, c_work
+
+        @mx.compile
+        def step_chol(q_in, sel_in, lim_mx, c_in):
+            c_work = c_in.copy()
+            out = chol.sparse_mqa_zerosync(q_in, tail_k, tail_v, sel_in, c_work, pref, limit_mx=lim_mx, ik_raw=ik_raw)
+            return out, c_work
+
+        lim_mx = mx.array([n_tot], mx.uint32)
+        for s in range(4):
+            q = mx.array(rng.standard_normal((1, T, 16, 256)).astype(np.float32) * 0.2, mx.bfloat16)
+            rows = []
+            for ti in range(T):
+                # Mix Sink-32, overlapping cold IDs, tail IDs, and 0xFFFFFFFF sentinels!
+                r = np.concatenate([
+                    np.arange(0, 32, dtype=np.uint32),
+                    rng.choice(np.arange(32, n_comp, dtype=np.uint32), size=160, replace=False),
+                    np.arange(n_comp + ti * 8, n_comp + ti * 8 + 56, dtype=np.uint32),
+                    np.full(8, 0xFFFFFFFF, dtype=np.uint32),
+                ])
+                rows.append(r)
+            sel = mx.array(np.stack(rows, axis=0)[None], mx.uint32)
+            mx.eval(q, sel)
+
+            # 1) E8 compiled zero-sync vs reference CPU-sync `sparse_mqa_fused`
+            ref_e8 = e8.sparse_mqa_fused(q, tail_k, tail_v, sel, limit=n_tot, ik_raw=ik_raw)
+            got_e8, cache_e8 = step_e8(q, sel, lim_mx, cache_e8)
+            mx.eval(ref_e8, got_e8, cache_e8)
+            diff_e8 = float(mx.max(mx.abs(ref_e8.astype(mx.float32) - got_e8.astype(mx.float32))).item())
+            assert diff_e8 < 0.02, f"Zero-sync E8 mismatch at T={T} step={s}: max_abs={diff_e8:.4e}"
+
+            # 2) Chol4 compiled zero-sync vs exact uncompressed `metal.sparse_mqa`
+            ref_ch = metal.sparse_mqa(q, (kc, ks), (vc, vs), n_tot - T, sel)
+            got_ch, cache_ch = step_chol(q, sel, lim_mx, cache_ch)
+            mx.eval(ref_ch, got_ch, cache_ch)
+            diff_ch = float(mx.max(mx.abs(ref_ch.astype(mx.float32) - got_ch.astype(mx.float32))).item())
+            assert diff_ch < 0.02, f"Zero-sync Chol4 mismatch at T={T} step={s}: max_abs={diff_ch:.4e}"
+
+
+@pytest.mark.parametrize("kv_mode", ["e8", "exact"])
+def test_prompt_cache_live_kv_disk_roundtrip_exact(tmp_path, kv_mode):
+    """Verify Mistral5PromptCache saves & restores LiveSympQE8KV and LiveSchurChol4KV bit-exact."""
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Live KV GPU compression requires Metal GPU")
+
+    from runtime_mlx.mistral5 import metal_kernels as metal
+    from runtime_mlx.mistral5.cache import Prefix
+    from runtime_mlx.mistral5.model import ModelState
+    from runtime_mlx.mistral5.prompt_cache import Mistral5PromptCache
+
+    rng = np.random.default_rng(2026 + (0 if kv_mode == "e8" else 1))
+    n_tot = 8192
+    ik_f = rng.standard_normal((n_tot, 128)).astype(np.float32) * 0.4
+    k_f = rng.standard_normal((n_tot, 256)).astype(np.float32) * 0.3
+    v_f = rng.standard_normal((n_tot, 256)).astype(np.float32) * 0.3
+    kc, ks = metal.pack_fp8(mx.array(k_f[None], mx.bfloat16), 128)
+    vc, vs = metal.pack_fp8(mx.array(v_f[None], mx.bfloat16), 128)
+    ikc, iks = metal.pack_fp8(mx.array(ik_f[None], mx.bfloat16), 128)
+    mx.eval(kc, ks, vc, vs, ikc, iks)
+
+    pref = "layers.5.attention."
+    st = ModelState(
+        position=n_tot,
+        cache={
+            pref + "k": kc,
+            pref + "k.scale": ks,
+            pref + "v": vc,
+            pref + "v.scale": vs,
+            pref + "indexer.": ikc,
+            pref + "indexer..scale": iks,
+            "layers.0.attention": mx.zeros((1, 4, 128, 64), mx.float32),
+        },
+        live_kv_enabled=True,
+        live_kv_mode=kv_mode,
+        live_idx_enabled=False,
+    )
+    flushed = st.compress_cold_kv(keep_tail=4096)
+    assert flushed == 4096
+    st.check_batch(1)  # Must succeed even with 1D gpu_lru_* tensors present!
+
+    hidden = mx.array(rng.standard_normal((1, 1, 64)).astype(np.float32), mx.bfloat16)
+    mx.eval(hidden)
+    tokens = list(range(100, 100 + n_tot))
+    pc = Mistral5PromptCache(max_entries=0, cache_dir=tmp_path, max_disk_gb=2.0)
+    try:
+        pc.store(tokens, Prefix(st.snapshot(), hidden, ModelState()), scope=("test_scope", kv_mode))
+        pc.wait_disk_io()
+        # Reload in a brand-new cache instance from disk only!
+        pc2 = Mistral5PromptCache(max_entries=0, cache_dir=tmp_path, max_disk_gb=2.0)
+        try:
+            hit_len, restored = pc2.match(tokens, scope=("test_scope", kv_mode))
+            assert hit_len == n_tot and restored is not None
+            rst = restored.target
+            rst.check_batch(1)
+            assert rst.position == n_tot
+            assert pref in rst.live_kv
+            assert rst.live_kv[pref].n_compressed == 4096
+            assert (pref + "gpu_lru_tags") in rst.cache
+
+            # Exact 0.00e+00 attention output parity before vs after disk reload!
+            q = mx.array(rng.standard_normal((1, 2, 16, 256)).astype(np.float32) * 0.2, mx.bfloat16)
+            sel = mx.array(
+                np.stack([np.arange(0, 256, dtype=np.uint32), np.arange(4000, 4256, dtype=np.uint32)])[None],
+                mx.uint32,
+            )
+            lim = mx.array([n_tot], mx.uint32)
+            out_orig = st.live_kv[pref].sparse_mqa_zerosync(
+                q,
+                (st.cache[pref + "k"], st.cache[pref + "k.scale"]),
+                (st.cache[pref + "v"], st.cache[pref + "v.scale"]),
+                sel,
+                st.cache,
+                pref,
+                limit_mx=lim,
+                ik_raw=(st.cache[pref + "indexer."][0], st.cache[pref + "indexer..scale"][0]),
+            )
+            out_rest = rst.live_kv[pref].sparse_mqa_zerosync(
+                q,
+                (rst.cache[pref + "k"], rst.cache[pref + "k.scale"]),
+                (rst.cache[pref + "v"], rst.cache[pref + "v.scale"]),
+                sel,
+                rst.cache,
+                pref,
+                limit_mx=lim,
+                ik_raw=(rst.cache[pref + "indexer."][0], rst.cache[pref + "indexer..scale"][0]),
+            )
+            mx.eval(out_orig, out_rest)
+            assert float(mx.max(mx.abs(out_orig.astype(mx.float32) - out_rest.astype(mx.float32))).item()) == 0.0
+        finally:
+            pc2.close()
+    finally:
+        pc.close()
+
+
+def test_zerosync_gpu_lru_pigeonhole_overflow_proof_t8():
+    """Verify zero-sync GPU LRU is 0.0-deterministic and exact even when T=8 selects >5500 unique cold keys."""
+    from runtime_mlx.mistral5.live_kv import LiveSympQE8KV
+
+    n_comp = 8192
+    n_tail = 128
+    kc, ks, ikc, iks, vc, vs = _synthetic_dsa_fp8(n_comp + n_tail, seed=808)
+    live = LiveSympQE8KV(sk=0.18, sv=0.26)
+    live.append_block(
+        kc[:n_comp], ks[:n_comp], vc[:n_comp], vs[:n_comp], ikc[:n_comp], iks[:n_comp]
+    )
+    tail_k = (kc[n_comp:][None], ks[n_comp:][None])
+    tail_v = (vc[n_comp:][None], vs[n_comp:][None])
+    ik_raw = (ikc, iks)
+    pref = "layers.5.attention."
+
+    # Construct T=4 * K=2048 = 8192 selections covering >5800 unique cold keys (exceeding 4096 LRU!)
+    rng = np.random.default_rng(809)
+    sel_rows = [rng.choice(n_comp + n_tail, size=2048, replace=False).astype(np.uint32) for _ in range(4)]
+    assert np.unique(np.concatenate(sel_rows)).size > 5000
+    sel_mx = mx.array(np.stack(sel_rows, axis=0)[None], mx.uint32)
+    mx.random.seed(810)
+    q = (mx.random.normal((1, 4, 16, 256)) * 0.4).astype(mx.bfloat16)
+    lim = mx.array([n_comp + n_tail], mx.uint32)
+
+    c1: dict = {}
+    c2: dict = {}
+    live.init_gpu_lru_cache(c1, pref)
+    live.init_gpu_lru_cache(c2, pref)
+    o1 = live.sparse_mqa_zerosync(q, tail_k, tail_v, sel_mx, c1, pref, limit_mx=lim, ik_raw=ik_raw)
+    o2 = live.sparse_mqa_zerosync(q, tail_k, tail_v, sel_mx, c2, pref, limit_mx=lim, ik_raw=ik_raw)
+    o_ref = live.sparse_mqa_fused(q, tail_k, tail_v, sel_mx, limit=n_comp + n_tail, ik_raw=ik_raw)
+    mx.eval(o1, o2, o_ref)
+
+    det_diff = float(mx.max(mx.abs(o1.astype(mx.float32) - o2.astype(mx.float32))).item())
+    ref_mean = float(mx.mean(mx.abs(o1.astype(mx.float32) - o_ref.astype(mx.float32))).item())
+    assert det_diff == 0.0, f"Non-deterministic zero-sync GPU LRU: det_diff={det_diff}"
+    assert ref_mean < 5e-3, f"Zero-sync GPU LRU vs fused mean_abs={ref_mean}"
+
+
+

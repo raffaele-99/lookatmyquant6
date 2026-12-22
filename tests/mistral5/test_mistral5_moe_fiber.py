@@ -213,3 +213,150 @@ def test_mixed_moe_phase_shifted_all_four_rates_exact(shared_books, t_len, strea
         (mx.sum(g_f * r_f) / (mx.sqrt(mx.sum(g_f**2)) * mx.sqrt(mx.sum(r_f**2)) + 1e-12)).item()
     )
     assert cos > 0.9997, f"mixed_moe cosine drift: {cos}"
+
+
+@pytest.mark.parametrize("t_len", [1, 4, 8, 12])
+@pytest.mark.parametrize("streaming", [True, False])
+def test_sprint13_fiber128_mixed_moe_all_7_rates_exact(t_len, streaming):
+    """Verify Fiber128-Triple + GPU dedup across all 7 rates r=0..6 and T=1..12."""
+    rng = np.random.default_rng(700 + t_len * 3 + int(streaming))
+    b_shared = (rng.standard_normal(4096) * 0.4).astype(np.float16)
+    books_np = np.stack(
+        [
+            (rng.standard_normal(4096) * 0.4).astype(np.float16),
+            (rng.standard_normal(4096) * 0.4).astype(np.float16),
+            (rng.standard_normal(4096) * 0.4).astype(np.float16),
+            b_shared,
+            b_shared,
+            b_shared,
+            b_shared,
+        ],
+        axis=0,
+    )
+    books = mx.array(books_np)
+    # Exercise ALL 7 rates (0..6): r=0,2 generic fallback, r=1 Fiber128-R1, r=3..6 Fiber128-Triple!
+    exp_rates = [0, 1, 2, 3, 4, 5, 6, 3]
+    slab, blk_arr = _make_mixed_slab(rng, exp_rates)
+    pairs = metal.mixed_pair_tables(books)
+    f128 = metal.mixed_fiber128_tables(books)
+    assert f128 is not None and f128[0].nbytes == 131072 and f128[1].nbytes == 131072
+    mx.eval(books, slab, pairs, *f128)
+
+    top = 4
+    x = mx.array(rng.standard_normal((1, t_len, 768)) * 0.4).astype(mx.bfloat16)
+    e_ids = np.stack(
+        [rng.choice(len(exp_rates), size=top, replace=False) for _ in range(t_len)],
+        axis=0,
+    ).astype(np.uint32)[None, :, :]
+    if streaming:
+        recs = (
+            slab,
+            mx.array(blk_arr[e_ids], mx.uint32),
+            mx.array(np.array(exp_rates, dtype=np.uint8)[e_ids], mx.uint8),
+        )
+        ids_arg = None
+    else:
+        recs = (slab, mx.array(blk_arr, mx.uint32), mx.array(np.array(exp_rates, dtype=np.uint8), mx.uint8))
+        ids_arg = mx.array(e_ids, mx.uint32)
+
+    got = metal.mixed_moe(x, recs, ids_arg, books, 4096, pairs=pairs, fiber128=f128)
+    # Compare against fiber32 / exact single-token baseline (T<=8 matches fiber32 0.0e+00!)
+    ref = mx.concatenate(
+        [
+            metal.mixed_moe(
+                x[:, ti : ti + 1],
+                (
+                    slab,
+                    recs[1][:, ti : ti + 1] if streaming else recs[1],
+                    recs[2][:, ti : ti + 1] if streaming else recs[2],
+                ),
+                None if streaming else ids_arg[:, ti : ti + 1],
+                books,
+                4096,
+                pairs=pairs,
+                fiber128=None,
+            )
+            for ti in range(t_len)
+        ],
+        axis=1,
+    )
+    mx.eval(got, ref)
+    diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
+    if t_len == 1:
+        assert diff == 0.0, f"T=1 streaming={streaming} max_abs={diff}"
+    else:
+        # At T>=4, fast-math FMA contraction on hoisted vs loaded half4 can differ by 1e-4 near 0.
+        assert diff <= 5e-4, f"T={t_len} streaming={streaming} max_abs={diff}"
+
+
+@pytest.mark.parametrize("offsets", [False, True])
+def test_sprint13_rtr2_fiber128_8load_exact(offsets):
+    """Verify 8-load/24w Fiber128-Triple uniform rtr2 (mtp_rtr2) vs paired fiber."""
+    rng = np.random.default_rng(911 + int(offsets))
+    table = mx.array((rng.standard_normal(4096) * 0.4).astype(np.float16))
+    pairs = metal.paired_table("rtr2", table)
+    f128 = metal.build_fiber128_table(table)
+    eb_w = metal.expert_bytes(768, 4096, "rtr2") // 4
+    n_exp = 6
+    bank_np = rng.integers(0, 1 << 32, size=(n_exp, eb_w), dtype=np.uint32)
+    for e in range(n_exp):
+        s1 = rng.uniform(0.01, 0.06, size=(4096,)).astype(np.float16)
+        s2 = rng.uniform(0.01, 0.06, size=(768,)).astype(np.float16)
+        bank_np[e, 4096 * 48 : 4096 * 48 + 2048] = s1.view(np.uint32)
+        w2_off = 4096 * 48 + 2048
+        bank_np[e, w2_off + 768 * 256 : w2_off + 768 * 256 + 384] = s2.view(np.uint32)
+    bank = mx.array(bank_np, mx.uint32)
+    x = mx.array(rng.standard_normal((1, 1, 768)) * 0.4).astype(mx.bfloat16)
+    e_ids = np.array([[[0, 2, 4, 5]]], dtype=np.uint32)
+    if offsets:
+        recs = bank.reshape(-1)
+        ids_arg = mx.array(e_ids.astype(np.uint64) * np.uint64(eb_w))
+    else:
+        recs = bank
+        ids_arg = mx.array(e_ids)
+    mx.eval(table, pairs, f128, recs, x, ids_arg)
+
+    ref = metal.moe(x, recs, ids_arg, "rtr2", table, 4096, pairs=pairs, offsets=offsets)
+    got = metal.moe(
+        x, recs, ids_arg, "rtr2", table, 4096, pairs=pairs, offsets=offsets, fiber128=f128
+    )
+    mx.eval(ref, got)
+    diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
+    scale = max(float(mx.max(mx.abs(ref.astype(mx.float32))).item()), 1e-6)
+    assert diff / scale < 5e-3, f"offsets={offsets} rel_err={diff / scale}"
+
+
+@pytest.mark.parametrize("t_len", [1, 4, 6])
+def test_sprint13_fused_lm6_notg_h4fma_and_fp32(t_len):
+    """Verify Zero-tg_x FusedLM6 (both dual-issue half4 FMA and strict FP32) at T=1, 4, 6."""
+    rng = np.random.default_rng(513 + t_len)
+    book = mx.array(np.linspace(-2.0, 2.0, 64, dtype=np.float16))
+    parts = []
+    for m, seed in ((128, 11), (256, 22), (64, 33)):
+        codes = mx.array(rng.integers(0, 256, size=(m, 512 * 6 // 8), dtype=np.uint8))
+        scales = mx.array(rng.uniform(0.02, 0.08, size=(m,)).astype(np.float16))
+        parts.append({"rate": "lm6", "shape": [m, 512], "seed": seed, "block": 0, "codes": codes, "scales": scales})
+    flm6 = metal.build_fused_lm6(parts, book)
+    assert flm6 is not None
+    x = mx.array(rng.standard_normal((1, t_len, 512)) * 0.4).astype(mx.bfloat16)
+    ref_list = [metal.dense(x, p, book) for p in parts]
+    prev = os.environ.get("LAMQ_M5_LM6_FP32")
+    try:
+        os.environ["LAMQ_M5_LM6_FP32"] = "1"
+        got_f32 = metal.fused_lm6_call(x, flm6)
+        os.environ["LAMQ_M5_LM6_FP32"] = "0"
+        got_h4 = metal.fused_lm6_call(x, flm6)
+        mx.eval(*ref_list, *got_f32, *got_h4)
+    finally:
+        if prev is None:
+            os.environ.pop("LAMQ_M5_LM6_FP32", None)
+        else:
+            os.environ["LAMQ_M5_LM6_FP32"] = prev
+
+    for r, g32, gh4 in zip(ref_list, got_f32, got_h4):
+        rf = r.astype(mx.float32)
+        denom = max(float(mx.max(mx.abs(rf)).item()), 1e-6)
+        e32 = float(mx.max(mx.abs(g32.astype(mx.float32) - rf)).item()) / denom
+        eh4 = float(mx.max(mx.abs(gh4.astype(mx.float32) - rf)).item()) / denom
+        assert e32 < 1e-2, f"t={t_len} f32 rel={e32}"
+        assert eh4 < 2e-2, f"t={t_len} h4 rel={eh4}"

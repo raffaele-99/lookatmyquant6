@@ -1037,6 +1037,10 @@ class LiveSplitPlaneIndexer:
         tail_sc: mx.array,
         n_tail: int,
         topk: int,
+        *,
+        row_mask: int | None = None,
+        tail_tree_start: int = 0,
+        tree_nodes: int = 0,
     ) -> mx.array:
         """Zero-sync GPU exact top-K for ONE query over `[0..n_compressed + n_tail)`."""
         assert (
@@ -1084,6 +1088,21 @@ class LiveSplitPlaneIndexer:
             output_dtypes=[mx.float32],
         )[0]
         tail_scores = self._score_raw_tail(tail_k, tail_sc, n_tail, q_f32, w_f32)
+        if row_mask is not None and tree_nodes > 0 and n_tail > tail_tree_start:
+            # Mask non-ancestor sibling nodes inside the tree tail `[tail_tree_start : n_tail)`.
+            n_slice = n_tail - tail_tree_start
+            allowed = mx.array(
+                [((row_mask >> c) & 1) != 0 for c in range(n_slice)],
+                dtype=mx.bool_,
+            )
+            masked_seg = mx.where(
+                allowed,
+                tail_scores[tail_tree_start:n_tail],
+                mx.array(-float("inf"), dtype=mx.float32),
+            )
+            tail_scores = mx.slice_update(
+                tail_scores, masked_seg, mx.array([tail_tree_start], mx.uint32), axes=[0]
+            )
 
         # 2. Single-TG GPU prep: builds q_lut_h4, 16 Tropical norms, and exact conservative tau_lb!
         # Setting max_surv = n_comp guarantees ZERO overflow without any CPU sync!
@@ -1169,6 +1188,8 @@ class LiveSplitPlaneIndexer:
         weights: mx.array,
         position: int,
         topk: int,
+        *,
+        tree_mask: mx.array | None = None,
     ) -> mx.array | None:
         """Exact drop-in replacement for `metal.index_topk` over `[compressed | tail_keys]`."""
         b, t, h, d = q.shape
@@ -1178,7 +1199,7 @@ class LiveSplitPlaneIndexer:
         tail_k_all = tail_keys[0][0]
         tail_sc_all = tail_keys[1][0]
 
-        if t > 8:
+        if t > 8 and tree_mask is None:
             from . import metal_kernels as metal
 
             n_tail = position + t - self.n_compressed
@@ -1192,6 +1213,8 @@ class LiveSplitPlaneIndexer:
             mx.eval(out)
             return out
 
+        mask_list = [int(v) for v in tree_mask.tolist()] if tree_mask is not None else None
+        tail_tree_start = max(0, position - self.n_compressed)
         rows: list[mx.array] = []
         for ti in range(t):
             n_vis = position + ti + 1
@@ -1200,7 +1223,17 @@ class LiveSplitPlaneIndexer:
                 continue
             n_tail = max(0, n_vis - self.n_compressed)
             rows.append(
-                self._index_topk_single(q[0, ti], weights[0, ti], tail_k_all, tail_sc_all, n_tail, topk)
+                self._index_topk_single(
+                    q[0, ti],
+                    weights[0, ti],
+                    tail_k_all,
+                    tail_sc_all,
+                    n_tail,
+                    topk,
+                    row_mask=(mask_list[ti] if mask_list is not None else None),
+                    tail_tree_start=tail_tree_start,
+                    tree_nodes=(ti + 1 if mask_list is not None else 0),
+                )
             )
         return mx.stack(rows, axis=0)[None]  # (1, T, topk) uint32
 

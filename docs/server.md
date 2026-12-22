@@ -82,7 +82,7 @@ Set `--prompt-cache N` to keep up to `N` exact-prefix snapshots in unified memor
 
 Set `--prompt-cache-dir PATH` to save incremental delta `.safetensors` snapshots across restarts.
 
-Each snapshot stores target KV state, GDN and PLE recurrent state, and active drafter cache state. Cache keys track model weights, router mode, KV format, n-gram table, and drafter metadata. Changing `--context` or `LAMQ_QWEN4_GPU_EMBED` does not invalidate saved entries.
+Each snapshot stores target KV state, GDN and PLE recurrent state, and active drafter cache state. On Mistral 5 Nano, disk snapshots also persist compressed `LiveSympQE8KV` and `LiveSchurChol4KV` stores directly for sub-second long-context reloads. Cache keys track model weights, router mode, KV format, n-gram table, and drafter metadata. Changing `--context` or `LAMQ_QWEN4_GPU_EMBED` does not invalidate saved entries.
 
 With the default `--prompt-cache 0`, the server reuses the active conversation's live KV state in place between turns. The hot slot retains up to four recurrent checkpoints for mid-turn prefix reuse. On a session switch, it frees that cache first to keep peak KV RAM near `1.0x`. Disk snapshots stage after generation completes and write on a background CPU thread.
 

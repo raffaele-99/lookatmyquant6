@@ -107,12 +107,16 @@ def _mistral5_disk_fingerprint(runtime: Any, use_mtp: bool, chunk_size: int) -> 
     if repack_cfg is None:
         repack_cfg = getattr(runtime, "repack", None)
     repack_tag = repr(repack_cfg) if repack_cfg is not None else ""
+    kv_env = os.environ.get("LAMQ_M5_LIVE_KV_COMPRESS", "auto").strip().lower()
+    idx_env = os.environ.get("LAMQ_M5_LIVE_INDEXER", "auto").strip().lower()
 
     cache_key = (
         type(runtime).__name__,
         resolved_roots,
         preset_tag,
         repack_tag,
+        kv_env,
+        idx_env,
         bool(use_mtp),
         int(chunk_size),
     )
@@ -137,7 +141,9 @@ def _mistral5_disk_fingerprint(runtime: Any, use_mtp: bool, chunk_size: int) -> 
         meta = getattr(runtime, "meta", None)
         if isinstance(meta, dict):
             h.update(repr(sorted(meta.items())).encode())
-    h.update(f"|preset={preset_tag}|repack={repack_tag}|mtp={int(bool(use_mtp))}|chunk={int(chunk_size)}".encode())
+    h.update(
+        f"|preset={preset_tag}|repack={repack_tag}|kv={kv_env}|idx={idx_env}|mtp={int(bool(use_mtp))}|chunk={int(chunk_size)}".encode()
+    )
     digest = h.hexdigest()[:24]
 
     if isinstance(fp_cache, dict):
@@ -162,25 +168,47 @@ def _plan_state_part(
 
     pos = int(getattr(state, "position", 0))
     cache_dict = getattr(state, "cache", None) or {}
+    live_kv = getattr(state, "live_kv", None) or {}
+    has_live_kv = bool(live_kv)
+    live_offsets: dict[str, int] = {}
     grow_keys: list[str] = []
     fixed_keys: list[str] = []
     for key in sorted(cache_dict.keys()):
+        if ".gpu_lru_" in key:
+            # Ephemeral GPU LRU cache is re-initialized cleanly on restore.
+            continue
         arr = cache_dict[key]
-        if _is_growable_key(key) and arr.ndim == 3 and int(arr.shape[1]) >= pos:
+        n_comp = (
+            state._live_offset_for_key(key)
+            if hasattr(state, "_live_offset_for_key")
+            else None
+        )
+        eff_len = pos - n_comp if n_comp is not None else pos
+        if _is_growable_key(key) and arr.ndim == 3 and int(arr.shape[1]) >= eff_len:
             grow_keys.append(key)
+            if n_comp is not None and n_comp > 0:
+                live_offsets[key] = int(n_comp)
         else:
             fixed_keys.append(key)
 
     p_pos = int(parent_part.get("position", 0)) if parent_part is not None else 0
     p_grow = set(parent_part.get("grow_keys", ())) if parent_part is not None else set()
-    can_delta = 0 < p_pos <= pos and bool(grow_keys) and set(grow_keys) <= p_grow
+    p_has_lkv = bool(parent_part.get("live_kv")) if parent_part is not None else False
+    can_delta = (
+        (not has_live_kv)
+        and (not p_has_lkv)
+        and 0 < p_pos <= pos
+        and bool(grow_keys)
+        and set(grow_keys) <= p_grow
+    )
     delta_pos = p_pos if can_delta else 0
 
     empty_grow: dict[str, list[Any]] = {}
     codec_meta: dict[str, Any] | None = None
     compressed_keys: set[str] = set()
     if (
-        pos - delta_pos >= 2048
+        not has_live_kv
+        and pos - delta_pos >= 2048
         and grow_keys
         and mx.default_device() == mx.gpu
         and os.environ.get("LAMQ_M5_COMPRESS_PROMPT_CACHE", "1") != "0"
@@ -204,10 +232,12 @@ def _plan_state_part(
         if key in compressed_keys:
             continue
         arr = cache_dict[key]
-        if pos > delta_pos:
-            shp = (int(arr.shape[0]), pos - delta_pos, int(arr.shape[2]))
-            specs.append((f"{prefix}.{key}", shp, arr.dtype, lambda a=arr, s=delta_pos, e=pos: a[:, s:e]))
-        elif pos == 0:
+        n_comp = live_offsets.get(key, 0)
+        eff_pos = pos - n_comp
+        if eff_pos > delta_pos:
+            shp = (int(arr.shape[0]), eff_pos - delta_pos, int(arr.shape[2]))
+            specs.append((f"{prefix}.{key}", shp, arr.dtype, lambda a=arr, s=delta_pos, e=eff_pos: a[:, s:e]))
+        elif eff_pos == 0:
             empty_grow[key] = [[int(arr.shape[0]), 0, int(arr.shape[2])], str(arr.dtype)]
 
     for key in fixed_keys:
@@ -215,12 +245,32 @@ def _plan_state_part(
         shp = tuple(int(d) for d in arr.shape)
         specs.append((f"{prefix}.{key}", shp, arr.dtype, lambda a=arr: a))
 
+    live_kv_meta: dict[str, Any] = {}
+    if has_live_kv:
+        for pref, store in sorted(live_kv.items()):
+            if not hasattr(store, "export_state"):
+                raise ValueError(f"Unsupported live_kv store for disk cache: {type(store).__name__}")
+            st_tensors, st_meta = store.export_state()
+            st_keys: list[str] = []
+            for tk, tv in sorted(st_tensors.items()):
+                st_keys.append(tk)
+                shp = tuple(int(d) for d in tv.shape)
+                specs.append((f"{prefix}.__lkv__.{pref}{tk}", shp, tv.dtype, lambda a=tv: a))
+            live_kv_meta[pref] = {"meta": st_meta, "keys": st_keys}
+
     part_meta: dict[str, Any] = {
         "position": pos,
         "delta_pos": delta_pos,
         "grow_keys": grow_keys,
         "fixed_keys": fixed_keys,
     }
+    if live_offsets:
+        part_meta["live_offsets"] = live_offsets
+    if live_kv_meta:
+        part_meta["live_kv"] = live_kv_meta
+        part_meta["live_kv_enabled"] = bool(getattr(state, "live_kv_enabled", True))
+        part_meta["live_kv_mode"] = str(getattr(state, "live_kv_mode", "exact"))
+        part_meta["live_idx_enabled"] = bool(getattr(state, "live_idx_enabled", False))
     if codec_meta is not None:
         part_meta["kv_codec"] = codec_meta
     if empty_grow:
@@ -369,13 +419,16 @@ def _stream_restore_state_part(
         decoded_segments[seg_idx] = decode_dsa_state_archive(seg_packed, seg_scales, cmeta)
 
     empty_grow = leaf_meta.get("empty_grow") or {}
+    live_offsets = leaf_meta.get("live_offsets") or {}
     for key in leaf_meta.get("grow_keys", ()):
+        n_comp = int(live_offsets.get(key, 0))
+        key_cap = _alloc_capacity(max(1, pos - n_comp)) if n_comp > 0 else cap
         arr = _stream_restore_grow_tensor(
             chain_part_metas,
             opened_files,
             prefix,
             key,
-            cap,
+            key_cap,
             empty_grow.get(key),
             decoded_segments=decoded_segments,
         )
@@ -388,7 +441,36 @@ def _stream_restore_state_part(
         cache_dict[key] = arr
         _queue_eval(arr)
 
-    return ModelState(pos, cache_dict)
+    live_kv_restored: dict[str, Any] = {}
+    lkv_meta_map = leaf_meta.get("live_kv") or {}
+    if lkv_meta_map:
+        from .live_kv import LiveSchurChol4KV, LiveSympQE8KV
+
+        cls_map = {
+            "LiveSympQE8KV": LiveSympQE8KV,
+            "LiveSchurChol4KV": LiveSchurChol4KV,
+        }
+        for pref, entry in lkv_meta_map.items():
+            st_meta = entry["meta"]
+            st_cls = cls_map[st_meta["cls"]]
+            st_tensors: dict[str, mx.array] = {}
+            for tk in entry["keys"]:
+                arr = _read_safetensors_tensor(lfh, lhdr, ldbase, f"{prefix}.__lkv__.{pref}{tk}")
+                st_tensors[tk] = arr
+                _queue_eval(arr)
+            store = st_cls.from_state(st_tensors, st_meta)
+            live_kv_restored[pref] = store
+            if os.environ.get("LAMQ_M5_ZEROSYNC_KV", "1") != "0":
+                store.init_gpu_lru_cache(cache_dict, pref)
+
+    return ModelState(
+        pos,
+        cache_dict,
+        live_kv=live_kv_restored,
+        live_kv_enabled=bool(leaf_meta.get("live_kv_enabled", bool(live_kv_restored))),
+        live_kv_mode=str(leaf_meta.get("live_kv_mode", "exact")),
+        live_idx_enabled=bool(leaf_meta.get("live_idx_enabled", False)),
+    )
 
 
 def _stream_restore_prefix(chain: list[tuple[dict[str, Any], Path]]) -> Prefix:
@@ -437,6 +519,8 @@ def _stream_restore_prefix(chain: list[tuple[dict[str, Any], Path]]) -> Prefix:
 
 class Mistral5PromptCache:
     """Zero-RAM streaming disk and optional hot in-memory delta prefix cache for Mistral 5 Nano MLX."""
+
+    supports_live_kv = True
 
     def __init__(
         self,
@@ -658,10 +742,13 @@ class Mistral5PromptCache:
     @staticmethod
     def _snapshot_nbytes(snapshot: Prefix) -> int:
         total = int(snapshot.hidden.nbytes)
-        for arr in snapshot.target.cache.values():
-            total += int(arr.nbytes)
-        for arr in snapshot.draft.cache.values():
-            total += int(arr.nbytes)
+        for st in (snapshot.target, snapshot.draft):
+            if st is None:
+                continue
+            for arr in st.cache.values():
+                total += int(arr.nbytes)
+            for store in getattr(st, "live_kv", {}).values():
+                total += int(store.compressed_nbytes())
         return total
 
     def _remember_memory(self, toks: list[int], snapshot: Prefix, dkey: str) -> None:

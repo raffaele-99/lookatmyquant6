@@ -33,6 +33,724 @@ from .kv_codec import (
 )
 from .live_indexer import LiveSplitPlaneIndexer, _e4m3_lut_mx
 
+# 4096 8-way LRU + 2048 pigeonhole-proof overflow (== K_SEL) + 64 branchless dummy scatter slots
+_GPU_LRU_OV_CAP = 2048
+_GPU_LRU_DUMMY_BASE = 4096 + _GPU_LRU_OV_CAP
+_GPU_LRU_TOTAL_SLOTS = _GPU_LRU_DUMMY_BASE + 64
+
+
+@lru_cache(None)
+def _gpu_kv_probe_dedupe_kernel():
+    """Single-TG lock-free deterministic 8-way 4096-slot GPU KV cache probe + dedupe (0 CPU syncs)."""
+    return mx.fast.metal_kernel(
+        name="nano_gpu_kv_probe_dedupe_8w",
+        input_names=["selected", "tags_in", "stamps_in", "step_u32", "meta_u32"],
+        output_names=[
+            "out_slots", "miss_ids", "miss_slots", "miss_cnt",
+            "tags_out", "stamps_out", "hit_cnt",
+            "scratch_idx", "scratch_j",
+        ],
+        compile_options={"math_mode": "fast"},
+        source="""
+        constexpr uint N_SETS = 512u;
+        constexpr uint WAYS = 8u;
+        constexpr uint N_SLOTS = N_SETS * WAYS; // 4096
+        constexpr uint OV_CAP = 2048u;
+        constexpr uint NT = 256u;
+
+        uint lid = thread_position_in_threadgroup.x;
+        uint lane = lid & 31u, sg = lid >> 5u;
+        uint n_sel = uint(N_SEL);
+        uint n_sink = meta_u32[0];
+        uint n_comp = meta_u32[1];
+        uint limit = meta_u32[2];
+        ushort cur_step = ushort(step_u32[0] & 0xFFFFu);
+
+        threadgroup uint tg_tags[N_SLOTS];          // 16 KB
+        threadgroup ushort tg_stamps[N_SLOTS];      //  8 KB
+        threadgroup atomic_uint tg_set_cnt[N_SETS]; //  2 KB
+        threadgroup uint tg_set_off[N_SETS];        //  2 KB
+        threadgroup uint tg_scan[9];
+        threadgroup atomic_uint tg_hits;
+        threadgroup atomic_uint tg_misses;
+        threadgroup atomic_uint tg_ovf;
+
+        for (uint i = lid; i < N_SLOTS; i += NT) {
+            tg_tags[i] = tags_in[i];
+            tg_stamps[i] = stamps_in[i];
+        }
+        for (uint s = lid; s < N_SETS; s += NT) {
+            atomic_store_explicit(&tg_set_cnt[s], 0u, memory_order_relaxed);
+        }
+        if (lid == 0u) {
+            atomic_store_explicit(&tg_hits, 0u, memory_order_relaxed);
+            atomic_store_explicit(&tg_misses, 0u, memory_order_relaxed);
+            atomic_store_explicit(&tg_ovf, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto hash_set = [&](uint j) -> uint {
+            return ((j * 2654435761u) >> 23u) & (N_SETS - 1u);
+        };
+
+        uint local_hits = 0u;
+        for (uint idx = lid; idx < n_sel; idx += NT) {
+            uint j = selected[idx];
+            if (j >= limit) {
+                out_slots[idx] = 0xFFFFFFFFu;
+            } else if (j < n_sink) {
+                out_slots[idx] = 0x10000000u | j;
+            } else if (j >= n_comp) {
+                out_slots[idx] = 0x20000000u | (j - n_comp);
+            } else {
+                uint st = hash_set(j);
+                uint base = st * WAYS;
+                uint found = 0xFFFFFFFFu;
+                #pragma unroll
+                for (uint w = 0u; w < WAYS; ++w) {
+                    if (tg_tags[base + w] == j) {
+                        found = base + w;
+                        break;
+                    }
+                }
+                if (found != 0xFFFFFFFFu) {
+                    tg_stamps[found] = cur_step;
+                    out_slots[idx] = found;
+                    local_hits++;
+                } else {
+                    out_slots[idx] = 0x80000000u | j;
+                    atomic_fetch_add_explicit(&tg_set_cnt[st], 1u, memory_order_relaxed);
+                }
+            }
+        }
+        uint sg_h = simd_sum(local_hits);
+        if (lane == 0u && sg_h > 0u) atomic_fetch_add_explicit(&tg_hits, sg_h, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        uint carry = 0u;
+        for (uint half_i = 0u; half_i < 2u; ++half_i) {
+            uint s = half_i * 256u + lid;
+            uint c = atomic_load_explicit(&tg_set_cnt[s], memory_order_relaxed);
+            uint sg_ex = simd_prefix_exclusive_sum(c);
+            uint sg_tot = simd_sum(c);
+            if (lane == 0u) tg_scan[sg] = sg_tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                uint v = (lane < 8u) ? tg_scan[lane] : 0u;
+                uint ex = simd_prefix_exclusive_sum(v);
+                if (lane < 8u) tg_scan[lane] = ex;
+                if (lane == 7u) tg_scan[8] = ex + v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tg_set_off[s] = carry + tg_scan[sg] + sg_ex;
+            carry += tg_scan[8];
+            atomic_store_explicit(&tg_set_cnt[s], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (carry > 0u) {
+            for (uint idx = lid; idx < n_sel; idx += NT) {
+                uint v = out_slots[idx];
+                if ((v & 0x80000000u) != 0u && v != 0xFFFFFFFFu) {
+                    uint j = v & 0x7FFFFFFFu;
+                    uint st = hash_set(j);
+                    uint pos = tg_set_off[st] + atomic_fetch_add_explicit(&tg_set_cnt[st], 1u, memory_order_relaxed);
+                    scratch_idx[pos] = idx;
+                    scratch_j[pos] = j;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+            for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                uint st = half_i * 256u + lid;
+                uint cnt = atomic_load_explicit(&tg_set_cnt[st], memory_order_relaxed);
+                if (cnt == 0u) continue;
+                uint off = tg_set_off[st];
+                uint base = st * WAYS;
+                uint ov_j[16];
+                uint ov_slot[16];
+                uint n_ov_loc = 0u;
+
+                for (uint k = 0u; k < cnt; ++k) {
+                    uint idx = scratch_idx[off + k];
+                    uint j = scratch_j[off + k];
+                    uint slot = 0xFFFFFFFFu;
+                    #pragma unroll
+                    for (uint w = 0u; w < WAYS; ++w) {
+                        if (tg_tags[base + w] == j) { slot = base + w; break; }
+                    }
+                    if (slot == 0xFFFFFFFFu) {
+                        for (uint o = 0u; o < n_ov_loc; ++o) {
+                            if (ov_j[o] == j) { slot = ov_slot[o]; break; }
+                        }
+                    }
+                    if (slot != 0xFFFFFFFFu) {
+                        out_slots[idx] = slot;
+                        continue;
+                    }
+                    uint best_w = 0xFFFFFFFFu;
+                    ushort best_age = 0u;
+                    #pragma unroll
+                    for (uint w = 0u; w < WAYS; ++w) {
+                        uint tag = tg_tags[base + w];
+                        if (tag == 0xFFFFFFFFu) { best_w = w; break; }
+                        ushort stp = tg_stamps[base + w];
+                        if (stp == cur_step) continue;
+                        ushort age = ushort(cur_step - stp);
+                        if (best_w == 0xFFFFFFFFu || age > best_age) {
+                            best_w = w;
+                            best_age = age;
+                        }
+                    }
+                    if (best_w != 0xFFFFFFFFu) {
+                        slot = base + best_w;
+                        tg_tags[slot] = j;
+                        tg_stamps[slot] = cur_step;
+                    } else {
+                        uint ov_p = atomic_fetch_add_explicit(&tg_ovf, 1u, memory_order_relaxed);
+                        slot = N_SLOTS + min(ov_p, OV_CAP - 1u);
+                        if (n_ov_loc < 16u) { ov_j[n_ov_loc] = j; ov_slot[n_ov_loc] = slot; n_ov_loc++; }
+                    }
+                    out_slots[idx] = slot;
+                    uint mp = atomic_fetch_add_explicit(&tg_misses, 1u, memory_order_relaxed);
+                    if (mp < uint(MAX_MISS)) {
+                        miss_ids[mp] = j;
+                        miss_slots[mp] = slot;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (uint i = lid; i < N_SLOTS; i += NT) {
+            tags_out[i] = tg_tags[i];
+            stamps_out[i] = tg_stamps[i];
+        }
+        if (lid == 0u) {
+            miss_cnt[0] = atomic_load_explicit(&tg_misses, memory_order_relaxed);
+            hit_cnt[0] = atomic_load_explicit(&tg_hits, memory_order_relaxed);
+        }
+        """,
+    )
+
+
+@lru_cache(None)
+def _e8_decode_compact_kernel():
+    """Persistent miss-only EC-E8 + raw FP8 idx_k decoder (decodes only `miss_cnt[0]` rows, 0 CPU sync)."""
+    return mx.fast.metal_kernel(
+        name="nano_e8_decode_compact_pers",
+        input_names=[
+            "miss_ids", "miss_cnt",
+            "dec_lut", "blk_base_offs", "tok_rel_offs", "init_u4",
+            "lens_u8x4", "packed_u16", "coset_h_u16", "deltas_f32",
+            "ik_fp8", "ik_sc",
+        ],
+        output_names=["out_y", "out_i"],
+        compile_options={"math_mode": "fast"},
+        source="""
+        constexpr uint M_LUT = 512u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane4 = tid & 3u;
+        uint tok_stride = threads_per_grid.x >> 2u;
+        uint tok_start = (threadgroup_position_in_grid.x * 32u) + (tid >> 2u);
+        uint n_miss = min(miss_cnt[0], uint(CAP_M));
+
+        threadgroup uint tg_lut[8u * M_LUT]; // 16 KB
+        for (uint i = tid; i < 8u * M_LUT; i += 128u) tg_lut[i] = dec_lut[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint m = tok_start; m < n_miss; m += tok_stride) {
+            uint log_id = miss_ids[m];
+            uint tok_id = log_id - uint(N_SINK);
+            ulong lbase = ulong(tok_id) * 4ul;
+            uint l0 = uint(lens_u8x4[lbase + 0u]);
+            uint l1 = uint(lens_u8x4[lbase + 1u]);
+            uint l2 = uint(lens_u8x4[lbase + 2u]);
+            uint l3 = uint(lens_u8x4[lbase + 3u]);
+
+            uint rel_in_tok = (lane4 == 0u) ? 0u : ((lane4 == 1u) ? l0 : ((lane4 == 2u) ? (l0 + l1) : (l0 + l1 + l2)));
+            uint my_len = (lane4 == 0u) ? l0 : ((lane4 == 1u) ? l1 : ((lane4 == 2u) ? l2 : l3));
+            uint u = uint(init_u4[lbase + lane4]) & 0x1FFu;
+            ulong w_ptr = ulong(blk_base_offs[tok_id >> 5u]) + ulong(tok_rel_offs[tok_id]) + ulong(rel_in_tok);
+            ulong w_end = w_ptr + ulong(my_len);
+
+            uint bitbuf = 0u;
+            int avail = 0;
+            if (w_ptr < w_end) { bitbuf |= (uint(packed_u16[w_ptr++]) << 16u); avail += 16; }
+            if (w_ptr < w_end) { bitbuf |= uint(packed_u16[w_ptr++]); avail += 16; }
+            auto read_bits = [&](uint nb) -> uint {
+                if (nb == 0u) return 0u;
+                if (avail < int(nb) && w_ptr < w_end) {
+                    bitbuf |= (uint(packed_u16[w_ptr++]) << (16 - avail));
+                    avail += 16;
+                }
+                uint v = bitbuf >> (32u - nb);
+                bitbuf <<= nb;
+                avail -= int(nb);
+                return v;
+            };
+
+            uint h_bits = uint(coset_h_u16[lbase + lane4]);
+            uint is_v = lane4 >> 1u;
+            float delta = deltas_f32[is_v];
+            uint blk_start = lane4 * 16u;
+            ulong out_base = ulong(m) * 512ul + ulong(blk_start) * 8ul;
+
+            for (uint b_loc = 0u; b_loc < 16u; ++b_loc) {
+                uint bkt = (is_v * 4u) + ((lane4 & 1u) * 2u) + (b_loc >> 3u);
+                float half_shift = ((h_bits >> b_loc) & 1u) ? 0.5f : 0.0f;
+                int parity = 0;
+                #pragma unroll
+                for (uint c = 0u; c < 8u; ++c) {
+                    uint entry = tg_lut[bkt * M_LUT + u];
+                    uint sym = entry & 0x3Fu;
+                    uint nb = (entry >> 6u) & 0x1Fu;
+                    uint b_base = (entry >> 11u) & 0xFFFu;
+                    u = b_base + read_bits(nb);
+                    int v;
+                    if (sym < 31u) { v = int(sym) - 15; }
+                    else { uint raw12 = read_bits(12u); v = (raw12 < 2048u) ? int(raw12) : (int(raw12) - 4096); }
+                    if (c < 7u) parity ^= (v & 1);
+                    else v = (v * 2) + parity;
+                    out_y[out_base + b_loc * 8u + c] = bfloat((float(v) + half_shift) * delta);
+                }
+            }
+            if (NEED_I) {
+                float isc = as_type<float>((uint(ik_sc[log_id]) + 8u) << 23u);
+                uint d0 = lane4 * 32u;
+                const device uchar* kp = ik_fp8 + ulong(log_id) * 128ul + d0;
+                device bfloat* op = out_i + ulong(m) * 128ul + d0;
+                #pragma unroll
+                for (uint c = 0u; c < 32u; ++c) {
+                    ushort kb = ushort(kp[c]);
+                    op[c] = bfloat(float(as_type<half>(ushort(((kb & 127u) << 7) | ((kb & 128u) << 8)))) * isc);
+                }
+            }
+        }
+        """,
+    )
+
+
+@lru_cache(None)
+def _shared16_e8_mqa_kernel():
+    """Shared-16-Head Split-K Transform-Fusion attention kernel over GPU 8-way E8 LRU + Sink + Tail."""
+    return mx.fast.metal_kernel(
+        name="nano_shared16_e8_mqa",
+        input_names=[
+            "q_yk", "q_i", "q_raw", "q_mu",
+            "out_slots", "lru_y", "lru_i",
+            "sink_k", "sink_ks", "sink_v", "sink_vs",
+            "tail_k", "tail_ks", "tail_v", "tail_vs",
+        ],
+        output_names=["p_yk", "p_yv", "p_i", "p_ex", "p_stats"],
+        compile_options={"math_mode": "fast"},
+        source="""
+        constexpr uint G = 8u, BK = G * 8u, K = uint(K_SEL);
+        constexpr uint W = 256u / G, R = W / 8u;
+        constexpr uint WI = 128u / G, RI = WI / 8u;
+        constexpr uint HEADS = 16u / G;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, group = tid >> 5u;
+        uint tok = threadgroup_position_in_grid.x;
+        uint split = threadgroup_position_in_grid.y;
+        uint r = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
+        uint c = ((lane >> 2u) & 2u) * 2u + (lane & 1u) * 2u;
+
+        threadgroup half tg_qyk[16 * 256];
+        threadgroup half tg_qr[16 * 256];
+        threadgroup half tg_qi[16 * 128];
+        threadgroup float tg_qmu[16];
+        threadgroup float prob[16][BK];
+        threadgroup float scale_tg[16];
+
+        for (uint i = tid; i < 16u * 256u; i += G * 32u) {
+            tg_qyk[i] = half(float(q_yk[ulong(tok) * 16u * 256u + i]) * 0.0625f);
+            tg_qr[i]  = half(float(q_raw[ulong(tok) * 16u * 256u + i]) * 0.0625f);
+        }
+        if (HAS_WK) {
+            for (uint i = tid; i < 16u * 128u; i += G * 32u)
+                tg_qi[i] = half(float(q_i[ulong(tok) * 16u * 128u + i]) * 0.0625f);
+        }
+        if (tid < 16u) tg_qmu[tid] = q_mu[tok * 16u + tid] * 0.0625f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 O_yv[2][R], O_yk[2][R], O_ex[2][R], O_i[2][RI];
+        #pragma unroll
+        for (uint h = 0u; h < 2u; ++h) {
+            #pragma unroll
+            for (uint i = 0u; i < R; ++i) {
+                O_yv[h][i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                O_yk[h][i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                O_ex[h][i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+            #pragma unroll
+            for (uint i = 0u; i < RI; ++i)
+                O_i[h][i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        float peak[HEADS], mass[HEADS], m_e8[HEADS];
+        #pragma unroll
+        for (uint h = 0u; h < HEADS; ++h) { peak[h] = -1.e30f; mass[h] = 0.0f; m_e8[h] = 0.0f; }
+
+        const device uint* row_slots = out_slots + ulong(tok) * K;
+
+        for (uint base = split * BK; base < K; base += uint(S) * BK) {
+            uint p = base + group * 8u + r;
+            uint sl = (p < K) ? row_slots[p] : 0xFFFFFFFFu;
+            bool valid = (sl != 0xFFFFFFFFu);
+            uint tag = sl >> 28u;
+            uint idx = sl & 0x0FFFFFFFu;
+            bool is_e8 = valid && (tag == 0u);
+
+            simdgroup_float8x8 S0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 S1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            for (uint i = 0u; i < 256u; i += 8u) {
+                simdgroup_float8x8 K_e8, K_ex;
+                if (is_e8) {
+                    const device bfloat* yp = lru_y + ulong(idx) * 512ul + i + c;
+                    K_e8.thread_elements()[0] = float(yp[0]);
+                    K_e8.thread_elements()[1] = float(yp[1]);
+                    K_ex.thread_elements()[0] = 0.0f; K_ex.thread_elements()[1] = 0.0f;
+                } else if (valid) {
+                    uint ksc_u = (tag == 1u) ? uint(sink_ks[ulong(idx) * 2ul + (i >> 7u)]) : uint(tail_ks[ulong(idx) * 2ul + (i >> 7u)]);
+                    float ks = as_type<float>((ksc_u + 8u) << 23u);
+                    ushort b0 = (tag == 1u) ? ushort(sink_k[ulong(idx) * 256ul + i + c]) : ushort(tail_k[ulong(idx) * 256ul + i + c]);
+                    ushort b1 = (tag == 1u) ? ushort(sink_k[ulong(idx) * 256ul + i + c + 1u]) : ushort(tail_k[ulong(idx) * 256ul + i + c + 1u]);
+                    K_ex.thread_elements()[0] = float(as_type<half>(ushort(((b0 & 127u) << 7) | ((b0 & 128u) << 8)))) * ks;
+                    K_ex.thread_elements()[1] = float(as_type<half>(ushort(((b1 & 127u) << 7) | ((b1 & 128u) << 8)))) * ks;
+                    K_e8.thread_elements()[0] = 0.0f; K_e8.thread_elements()[1] = 0.0f;
+                } else {
+                    K_e8.thread_elements()[0] = 0.0f; K_e8.thread_elements()[1] = 0.0f;
+                    K_ex.thread_elements()[0] = 0.0f; K_ex.thread_elements()[1] = 0.0f;
+                }
+                simdgroup_half8x8 Q0h, Q1h;
+                simdgroup_load(Q0h, tg_qyk + i, 256, ulong2(0), true);
+                simdgroup_multiply_accumulate(S0, K_e8, Q0h, S0);
+                simdgroup_load(Q1h, tg_qyk + 8u * 256u + i, 256, ulong2(0), true);
+                simdgroup_multiply_accumulate(S1, K_e8, Q1h, S1);
+                if (simd_any(valid && !is_e8)) {
+                    simdgroup_load(Q0h, tg_qr + i, 256, ulong2(0), true);
+                    simdgroup_multiply_accumulate(S0, K_ex, Q0h, S0);
+                    simdgroup_load(Q1h, tg_qr + 8u * 256u + i, 256, ulong2(0), true);
+                    simdgroup_multiply_accumulate(S1, K_ex, Q1h, S1);
+                }
+            }
+            if (HAS_WK && simd_any(is_e8)) {
+                for (uint i = 0u; i < 128u; i += 8u) {
+                    simdgroup_float8x8 Ki;
+                    if (is_e8) {
+                        const device bfloat* ip = lru_i + ulong(idx) * 128ul + i + c;
+                        Ki.thread_elements()[0] = float(ip[0]);
+                        Ki.thread_elements()[1] = float(ip[1]);
+                    } else {
+                        Ki.thread_elements()[0] = 0.0f; Ki.thread_elements()[1] = 0.0f;
+                    }
+                    simdgroup_half8x8 Q0h, Q1h;
+                    simdgroup_load(Q0h, tg_qi + i, 128, ulong2(0), true);
+                    simdgroup_multiply_accumulate(S0, Ki, Q0h, S0);
+                    simdgroup_load(Q1h, tg_qi + 8u * 128u + i, 128, ulong2(0), true);
+                    simdgroup_multiply_accumulate(S1, Ki, Q1h, S1);
+                }
+            }
+            float m0 = is_e8 ? tg_qmu[c] : 0.0f;
+            float m1 = is_e8 ? tg_qmu[c + 1u] : 0.0f;
+            float m2 = is_e8 ? tg_qmu[8u + c] : 0.0f;
+            float m3 = is_e8 ? tg_qmu[8u + c + 1u] : 0.0f;
+            prob[c][group * 8u + r]          = valid ? (S0.thread_elements()[0] + m0) : -1.e30f;
+            prob[c + 1u][group * 8u + r]     = valid ? (S0.thread_elements()[1] + m1) : -1.e30f;
+            prob[8u + c][group * 8u + r]     = valid ? (S1.thread_elements()[0] + m2) : -1.e30f;
+            prob[8u + c + 1u][group * 8u + r] = valid ? (S1.thread_elements()[1] + m3) : -1.e30f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint h = 0u; h < HEADS; ++h) {
+                uint head = group * HEADS + h;
+                float s0 = prob[head][lane], s1 = prob[head][lane + 32u];
+                float nxt = max(peak[h], simd_max(max(s0, s1)));
+                float a = (mass[h] > 0.0f) ? exp(peak[h] - nxt) : 0.0f;
+                float p0 = (s0 > -1.e29f) ? exp(s0 - nxt) : 0.0f;
+                float p1 = (s1 > -1.e29f) ? exp(s1 - nxt) : 0.0f;
+                prob[head][lane] = p0;
+                prob[head][lane + 32u] = p1;
+                uint sl0 = (base + lane < K) ? row_slots[base + lane] : 0xFFFFFFFFu;
+                uint sl1 = (base + lane + 32u < K) ? row_slots[base + lane + 32u] : 0xFFFFFFFFu;
+                float e0 = ((sl0 != 0xFFFFFFFFu) && ((sl0 >> 28u) == 0u)) ? p0 : 0.0f;
+                float e1 = ((sl1 != 0xFFFFFFFFu) && ((sl1 >> 28u) == 0u)) ? p1 : 0.0f;
+                mass[h] = mass[h] * a + simd_sum(p0 + p1);
+                m_e8[h] = m_e8[h] * a + simd_sum(e0 + e1);
+                peak[h] = nxt;
+                if (lane == 0u) scale_tg[head] = a;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint h = 0u; h < 2u; ++h) {
+                float a = scale_tg[h * 8u + r];
+                #pragma unroll
+                for (uint i = 0u; i < R; ++i) {
+                    O_yv[h][i].thread_elements()[0] *= a; O_yv[h][i].thread_elements()[1] *= a;
+                    O_yk[h][i].thread_elements()[0] *= a; O_yk[h][i].thread_elements()[1] *= a;
+                    O_ex[h][i].thread_elements()[0] *= a; O_ex[h][i].thread_elements()[1] *= a;
+                }
+                #pragma unroll
+                for (uint i = 0u; i < RI; ++i) {
+                    O_i[h][i].thread_elements()[0] *= a; O_i[h][i].thread_elements()[1] *= a;
+                }
+            }
+
+            for (uint s = 0u; s < BK / 8u; ++s) {
+                uint pv = base + s * 8u + r;
+                uint slv = (pv < K) ? row_slots[pv] : 0xFFFFFFFFu;
+                bool vv = (slv != 0xFFFFFFFFu);
+                uint tv = slv >> 28u;
+                uint iv = slv & 0x0FFFFFFFu;
+                bool ve8 = vv && (tv == 0u);
+                simdgroup_float8x8 P0, P1;
+                simdgroup_load(P0, &prob[0][s * 8u], BK);
+                simdgroup_load(P1, &prob[8][s * 8u], BK);
+                #pragma unroll
+                for (uint i = 0u; i < R; ++i) {
+                    uint d = group * W + i * 8u + c;
+                    simdgroup_float8x8 Vyv, Vyk, Vex;
+                    if (ve8) {
+                        const device bfloat* yp = lru_y + ulong(iv) * 512ul;
+                        Vyv.thread_elements()[0] = float(yp[256u + d]); Vyv.thread_elements()[1] = float(yp[256u + d + 1u]);
+                        Vyk.thread_elements()[0] = float(yp[d]);        Vyk.thread_elements()[1] = float(yp[d + 1u]);
+                        Vex.thread_elements()[0] = 0.0f; Vex.thread_elements()[1] = 0.0f;
+                    } else if (vv) {
+                        uint vsc_u = (tv == 1u) ? uint(sink_vs[ulong(iv) * 2ul + (d >> 7u)]) : uint(tail_vs[ulong(iv) * 2ul + (d >> 7u)]);
+                        float vs = as_type<float>((vsc_u + 8u) << 23u);
+                        ushort b0 = (tv == 1u) ? ushort(sink_v[ulong(iv) * 256ul + d]) : ushort(tail_v[ulong(iv) * 256ul + d]);
+                        ushort b1 = (tv == 1u) ? ushort(sink_v[ulong(iv) * 256ul + d + 1u]) : ushort(tail_v[ulong(iv) * 256ul + d + 1u]);
+                        Vex.thread_elements()[0] = float(as_type<half>(ushort(((b0 & 127u) << 7) | ((b0 & 128u) << 8)))) * vs;
+                        Vex.thread_elements()[1] = float(as_type<half>(ushort(((b1 & 127u) << 7) | ((b1 & 128u) << 8)))) * vs;
+                        Vyv.thread_elements()[0] = 0.0f; Vyv.thread_elements()[1] = 0.0f;
+                        Vyk.thread_elements()[0] = 0.0f; Vyk.thread_elements()[1] = 0.0f;
+                    } else {
+                        Vyv.thread_elements()[0] = 0.0f; Vyv.thread_elements()[1] = 0.0f;
+                        Vyk.thread_elements()[0] = 0.0f; Vyk.thread_elements()[1] = 0.0f;
+                        Vex.thread_elements()[0] = 0.0f; Vex.thread_elements()[1] = 0.0f;
+                    }
+                    simdgroup_multiply_accumulate(O_yv[0][i], P0, Vyv, O_yv[0][i]);
+                    simdgroup_multiply_accumulate(O_yv[1][i], P1, Vyv, O_yv[1][i]);
+                    if (HAS_WV) {
+                        simdgroup_multiply_accumulate(O_yk[0][i], P0, Vyk, O_yk[0][i]);
+                        simdgroup_multiply_accumulate(O_yk[1][i], P1, Vyk, O_yk[1][i]);
+                    }
+                    if (simd_any(vv && !ve8)) {
+                        simdgroup_multiply_accumulate(O_ex[0][i], P0, Vex, O_ex[0][i]);
+                        simdgroup_multiply_accumulate(O_ex[1][i], P1, Vex, O_ex[1][i]);
+                    }
+                }
+                if (HAS_WV && HAS_I && simd_any(ve8)) {
+                    #pragma unroll
+                    for (uint i = 0u; i < RI; ++i) {
+                        uint d = group * WI + i * 8u + c;
+                        simdgroup_float8x8 Vi;
+                        if (ve8) {
+                            const device bfloat* ip = lru_i + ulong(iv) * 128ul + d;
+                            Vi.thread_elements()[0] = float(ip[0]); Vi.thread_elements()[1] = float(ip[1]);
+                        } else {
+                            Vi.thread_elements()[0] = 0.0f; Vi.thread_elements()[1] = 0.0f;
+                        }
+                        simdgroup_multiply_accumulate(O_i[0][i], P0, Vi, O_i[0][i]);
+                        simdgroup_multiply_accumulate(O_i[1][i], P1, Vi, O_i[1][i]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint h = 0u; h < HEADS; ++h) {
+                uint head = group * HEADS + h;
+                ulong st_off = ((ulong(tok) * uint(S) + split) * 16u + head) * 3ul;
+                p_stats[st_off + 0u] = peak[h];
+                p_stats[st_off + 1u] = mass[h];
+                p_stats[st_off + 2u] = m_e8[h];
+            }
+        }
+        ulong off256 = ((ulong(tok) * uint(S) + split) * 16u + r) * 256ul + group * W + c;
+        ulong off128 = ((ulong(tok) * uint(S) + split) * 16u + r) * 128ul + group * WI + c;
+        #pragma unroll
+        for (uint h = 0u; h < 2u; ++h) {
+            #pragma unroll
+            for (uint i = 0u; i < R; ++i) {
+                ulong o = off256 + h * 8u * 256u + i * 8u;
+                p_yv[o] = O_yv[h][i].thread_elements()[0]; p_yv[o + 1u] = O_yv[h][i].thread_elements()[1];
+                p_yk[o] = O_yk[h][i].thread_elements()[0]; p_yk[o + 1u] = O_yk[h][i].thread_elements()[1];
+                p_ex[o] = O_ex[h][i].thread_elements()[0]; p_ex[o + 1u] = O_ex[h][i].thread_elements()[1];
+            }
+            #pragma unroll
+            for (uint i = 0u; i < RI; ++i) {
+                ulong o = off128 + h * 8u * 128u + i * 8u;
+                p_i[o] = O_i[h][i].thread_elements()[0]; p_i[o + 1u] = O_i[h][i].thread_elements()[1];
+            }
+        }
+        """,
+    )
+
+
+@lru_cache(None)
+def _unified_fp8_mqa_kernel():
+    """Shared-16-Head Split-K FP8 MQA over GPU 8-way FP8-LRU (`tag=0`) + Sink (`tag=1`) + Tail (`tag=2`)."""
+    return mx.fast.metal_kernel(
+        name="nano_unified_fp8_mqa",
+        input_names=[
+            "q", "out_slots",
+            "lru_k", "lru_ks", "lru_v", "lru_vs",
+            "sink_k", "sink_ks", "sink_v", "sink_vs",
+            "tail_k", "tail_ks", "tail_v", "tail_vs",
+        ],
+        output_names=["part_out", "part_stats"],
+        compile_options={"math_mode": "fast"},
+        source="""
+        constexpr uint G = 16u, BK = G * 8u, K = uint(K_SEL);
+        constexpr uint W = 256u / G, R = W / 8u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, group = tid >> 5u;
+        uint tok = threadgroup_position_in_grid.x;
+        uint split = threadgroup_position_in_grid.y;
+        uint r = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
+        uint c = ((lane >> 2u) & 2u) * 2u + (lane & 1u) * 2u;
+
+        threadgroup half tg_q[16 * 256];
+        threadgroup float prob[16][BK];
+        threadgroup float scale_tg[16];
+        for (uint i = tid; i < 16u * 256u; i += G * 32u)
+            tg_q[i] = half(float(q[ulong(tok) * 16u * 256u + i]) * 0.0625f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 O[2][R];
+        #pragma unroll
+        for (uint h = 0u; h < 2u; ++h)
+            #pragma unroll
+            for (uint i = 0u; i < R; ++i)
+                O[h][i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        float peak = -1.e30f, mass = 0.0f;
+        const device uint* row_slots = out_slots + ulong(tok) * K;
+
+        for (uint base = split * BK; base < K; base += uint(S) * BK) {
+            uint p = base + group * 8u + r;
+            uint sl = (p < K) ? row_slots[p] : 0xFFFFFFFFu;
+            bool valid = (sl != 0xFFFFFFFFu);
+            uint tag = sl >> 28u;
+            uint idx = sl & 0x0FFFFFFFu;
+
+            uint ksc0_u = (tag == 0u) ? uint(lru_ks[ulong(idx) * 2ul + 0u])
+                                      : ((tag == 1u) ? uint(sink_ks[ulong(idx) * 2ul + 0u]) : uint(tail_ks[ulong(idx) * 2ul + 0u]));
+            uint ksc1_u = (tag == 0u) ? uint(lru_ks[ulong(idx) * 2ul + 1u])
+                                      : ((tag == 1u) ? uint(sink_ks[ulong(idx) * 2ul + 1u]) : uint(tail_ks[ulong(idx) * 2ul + 1u]));
+            float ks0 = valid ? as_type<float>((ksc0_u + 8u) << 23u) : 0.0f;
+            float ks1 = valid ? as_type<float>((ksc1_u + 8u) << 23u) : 0.0f;
+
+            simdgroup_float8x8 S0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 S1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint i = 0u; i < 256u; i += 8u) {
+                simdgroup_float8x8 Km;
+                if (valid) {
+                    float ks = (i < 128u) ? ks0 : ks1;
+                    ulong kpos = ulong(idx) * 256ul + i + c;
+                    ushort b0 = (tag == 0u) ? ushort(lru_k[kpos])
+                                            : ((tag == 1u) ? ushort(sink_k[kpos]) : ushort(tail_k[kpos]));
+                    ushort b1 = (tag == 0u) ? ushort(lru_k[kpos + 1u])
+                                            : ((tag == 1u) ? ushort(sink_k[kpos + 1u]) : ushort(tail_k[kpos + 1u]));
+                    Km.thread_elements()[0] = float(as_type<half>(ushort(((b0 & 127u) << 7) | ((b0 & 128u) << 8)))) * ks;
+                    Km.thread_elements()[1] = float(as_type<half>(ushort(((b1 & 127u) << 7) | ((b1 & 128u) << 8)))) * ks;
+                } else {
+                    Km.thread_elements()[0] = 0.0f; Km.thread_elements()[1] = 0.0f;
+                }
+                simdgroup_half8x8 Q0h, Q1h;
+                simdgroup_load(Q0h, tg_q + i, 256, ulong2(0), true);
+                simdgroup_multiply_accumulate(S0, Km, Q0h, S0);
+                simdgroup_load(Q1h, tg_q + 8u * 256u + i, 256, ulong2(0), true);
+                simdgroup_multiply_accumulate(S1, Km, Q1h, S1);
+            }
+            prob[c][group * 8u + r]          = valid ? S0.thread_elements()[0] : -1.e30f;
+            prob[c + 1u][group * 8u + r]     = valid ? S0.thread_elements()[1] : -1.e30f;
+            prob[8u + c][group * 8u + r]     = valid ? S1.thread_elements()[0] : -1.e30f;
+            prob[8u + c + 1u][group * 8u + r] = valid ? S1.thread_elements()[1] : -1.e30f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float s0 = prob[group][lane], s1 = prob[group][lane + 32u];
+            float s2 = prob[group][lane + 64u], s3 = prob[group][lane + 96u];
+            float nxt = max(peak, simd_max(max(max(s0, s1), max(s2, s3))));
+            float a = (mass > 0.0f) ? exp(peak - nxt) : 0.0f;
+            float p0 = (s0 > -1.e29f) ? exp(s0 - nxt) : 0.0f;
+            float p1 = (s1 > -1.e29f) ? exp(s1 - nxt) : 0.0f;
+            float p2 = (s2 > -1.e29f) ? exp(s2 - nxt) : 0.0f;
+            float p3 = (s3 > -1.e29f) ? exp(s3 - nxt) : 0.0f;
+            prob[group][lane] = p0; prob[group][lane + 32u] = p1;
+            prob[group][lane + 64u] = p2; prob[group][lane + 96u] = p3;
+            mass = mass * a + simd_sum(p0 + p1 + p2 + p3);
+            peak = nxt;
+            if (lane == 0u) scale_tg[group] = a;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint h = 0u; h < 2u; ++h) {
+                float ah = scale_tg[h * 8u + r];
+                #pragma unroll
+                for (uint i = 0u; i < R; ++i) {
+                    O[h][i].thread_elements()[0] *= ah;
+                    O[h][i].thread_elements()[1] *= ah;
+                }
+            }
+
+            uint d0 = group * W + c;
+            for (uint s = 0u; s < BK / 8u; ++s) {
+                uint pv = base + s * 8u + r;
+                uint slv = (pv < K) ? row_slots[pv] : 0xFFFFFFFFu;
+                bool vv = (slv != 0xFFFFFFFFu);
+                uint tv = slv >> 28u;
+                uint iv = slv & 0x0FFFFFFFu;
+                uint vsc_u = (tv == 0u) ? uint(lru_vs[ulong(iv) * 2ul + (d0 >> 7u)])
+                                        : ((tv == 1u) ? uint(sink_vs[ulong(iv) * 2ul + (d0 >> 7u)]) : uint(tail_vs[ulong(iv) * 2ul + (d0 >> 7u)]));
+                float vs = vv ? as_type<float>((vsc_u + 8u) << 23u) : 0.0f;
+
+                simdgroup_float8x8 P0, P1;
+                simdgroup_load(P0, &prob[0][s * 8u], BK);
+                simdgroup_load(P1, &prob[8][s * 8u], BK);
+                #pragma unroll
+                for (uint i = 0u; i < R; ++i) {
+                    simdgroup_float8x8 Vm;
+                    if (vv) {
+                        ulong vpos = ulong(iv) * 256ul + d0 + i * 8u;
+                        ushort b0 = (tv == 0u) ? ushort(lru_v[vpos])
+                                               : ((tv == 1u) ? ushort(sink_v[vpos]) : ushort(tail_v[vpos]));
+                        ushort b1 = (tv == 0u) ? ushort(lru_v[vpos + 1u])
+                                               : ((tv == 1u) ? ushort(sink_v[vpos + 1u]) : ushort(tail_v[vpos + 1u]));
+                        Vm.thread_elements()[0] = float(as_type<half>(ushort(((b0 & 127u) << 7) | ((b0 & 128u) << 8)))) * vs;
+                        Vm.thread_elements()[1] = float(as_type<half>(ushort(((b1 & 127u) << 7) | ((b1 & 128u) << 8)))) * vs;
+                    } else {
+                        Vm.thread_elements()[0] = 0.0f; Vm.thread_elements()[1] = 0.0f;
+                    }
+                    simdgroup_multiply_accumulate(O[0][i], P0, Vm, O[0][i]);
+                    simdgroup_multiply_accumulate(O[1][i], P1, Vm, O[1][i]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (lane == 0u) {
+            ulong st = ((ulong(tok) * uint(S) + split) * 16u + group) * 2ul;
+            part_stats[st] = peak;
+            part_stats[st + 1u] = mass;
+        }
+        ulong off = ((ulong(tok) * uint(S) + split) * 16u + r) * 256ul + group * W + c;
+        #pragma unroll
+        for (uint h = 0u; h < 2u; ++h) {
+            #pragma unroll
+            for (uint i = 0u; i < R; ++i) {
+                part_out[off + h * 8u * 256u + i * 8u] = O[h][i].thread_elements()[0];
+                part_out[off + h * 8u * 256u + i * 8u + 1u] = O[h][i].thread_elements()[1];
+            }
+        }
+        """,
+    )
+
 # Worst-case 64 symbols * (9-bit tANS + 8-bit raw escape) = 1088 bits = 68 uint16 words < 72!
 _CHOL4_BLK_MAX_W = 72
 
@@ -173,7 +891,7 @@ def _chol4_1tok_decode_block_fused_kernel():
     return mx.fast.metal_kernel(
         name="nano_kv_live_chol4_dec_blk_fused",
         input_names=[
-            "ids", "ext_p", "delta_b", "scales_u8", "perm_b", "sig_b",
+            "ids", "n_valid_arr", "ext_p", "delta_b", "scales_u8", "perm_b", "sig_b",
             "dec_lut", "blk_base_offs", "tok_rel_offs", "blk_hdrs", "packed_u16", "fp8_lut",
         ],
         output_names=["out_fp8_b", "out_r_bf16"],
@@ -183,7 +901,7 @@ def _chol4_1tok_decode_block_fused_kernel():
         constexpr uint M_LUT = 512u;
         uint lid = thread_position_in_threadgroup.x;
         uint sid = thread_position_in_grid.x;
-        uint n_sel = uint(ids_shape[0]);
+        uint n_sel = min(uint(ids_shape[0]), n_valid_arr[0]);
 
         threadgroup uint tg_lut[8u * M_LUT]; // 16 KB
         for (uint i = lid; i < 8u * M_LUT; i += 256u) tg_lut[i] = dec_lut[i];
@@ -289,13 +1007,13 @@ def _chol4_unperm_and_f32_kernel():
     """Fused 4-block unpermute -> `(S, 256)` uint8 AND optional FP32 decode in one single launch!"""
     return mx.fast.metal_kernel(
         name="nano_kv_live_chol4_unperm",
-        input_names=["b0", "b1", "b2", "b3", "inv_perm_u16", "scales_sel", "fp8_lut"],
+        input_names=["b0", "b1", "b2", "b3", "n_valid_arr", "inv_perm_u16", "scales_sel", "fp8_lut"],
         output_names=["out_fp8", "out_f32"],
         compile_options={"math_mode": "fast"},
         source="""
         uint lid = thread_position_in_threadgroup.x;
         uint tok = threadgroup_position_in_grid.x;
-        uint n_sel = uint(b0_shape[0]);
+        uint n_sel = min(uint(b0_shape[0]), n_valid_arr[0]);
         threadgroup float tg_fp8[256];
         if (lid < 256u) tg_fp8[lid] = fp8_lut[lid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -538,7 +1256,12 @@ class _LiveChol4Tensor:
         self.n_compressed += m
 
     def gather_decode(
-        self, ids: mx.array, ext_f32: mx.array | None, *, want_f32: bool = False
+        self,
+        ids: mx.array,
+        ext_f32: mx.array | None,
+        *,
+        want_f32: bool = False,
+        n_valid: mx.array | None = None,
     ) -> tuple[mx.array, mx.array, mx.array | None]:
         """Fused bit-exact (`0.00e+00`) GPU gather-decode -> `(fp8[S,256], sc[S,2], opt f32[S,256])`."""
         ids_1d = mx.contiguous(ids.reshape(-1).astype(mx.uint32))
@@ -561,6 +1284,11 @@ class _LiveChol4Tensor:
             and self._packed_u16 is not None
             and self._scales is not None
         )
+        n_val_mx = (
+            mx.array([s], mx.uint32)
+            if n_valid is None
+            else n_valid.reshape(1).astype(mx.uint32)
+        )
         sc_sel = self._scales[ids_1d]
         if self._has_ext:
             assert ext_f32 is not None and self._w_ext_bf16 is not None
@@ -575,7 +1303,7 @@ class _LiveChol4Tensor:
 
         rec_b0, r0 = _chol4_1tok_decode_block_fused_kernel()(
             inputs=[
-                ids_1d, ext_p, dummy_d, self._scales, self._perm_u16[0:64], self._sig_p[0:64],
+                ids_1d, n_val_mx, ext_p, dummy_d, self._scales, self._perm_u16[0:64], self._sig_p[0:64],
                 self._dec_lut, self._blk_base_offs, self._tok_rel_offs, self._blk_hdrs, self._packed_u16, fp8_lut,
             ],
             template=[("BLK", 0)],
@@ -585,7 +1313,7 @@ class _LiveChol4Tensor:
         d1 = r0 @ self._w_bf16[0]
         rec_b1, r1 = _chol4_1tok_decode_block_fused_kernel()(
             inputs=[
-                ids_1d, ext_p, d1, self._scales, self._perm_u16[64:128], self._sig_p[64:128],
+                ids_1d, n_val_mx, ext_p, d1, self._scales, self._perm_u16[64:128], self._sig_p[64:128],
                 self._dec_lut, self._blk_base_offs, self._tok_rel_offs, self._blk_hdrs, self._packed_u16, fp8_lut,
             ],
             template=[("BLK", 1)],
@@ -596,7 +1324,7 @@ class _LiveChol4Tensor:
         d2 = r01 @ self._w_bf16[1]
         rec_b2, r2 = _chol4_1tok_decode_block_fused_kernel()(
             inputs=[
-                ids_1d, ext_p, d2, self._scales, self._perm_u16[128:192], self._sig_p[128:192],
+                ids_1d, n_val_mx, ext_p, d2, self._scales, self._perm_u16[128:192], self._sig_p[128:192],
                 self._dec_lut, self._blk_base_offs, self._tok_rel_offs, self._blk_hdrs, self._packed_u16, fp8_lut,
             ],
             template=[("BLK", 2)],
@@ -607,7 +1335,7 @@ class _LiveChol4Tensor:
         d3 = r012 @ self._w_bf16[2]
         rec_b3, _ = _chol4_1tok_decode_block_fused_kernel()(
             inputs=[
-                ids_1d, ext_p, d3, self._scales, self._perm_u16[192:256], self._sig_p[192:256],
+                ids_1d, n_val_mx, ext_p, d3, self._scales, self._perm_u16[192:256], self._sig_p[192:256],
                 self._dec_lut, self._blk_base_offs, self._tok_rel_offs, self._blk_hdrs, self._packed_u16, fp8_lut,
             ],
             template=[("BLK", 3)],
@@ -616,7 +1344,7 @@ class _LiveChol4Tensor:
         )
 
         out_fp8, out_f32 = _chol4_unperm_and_f32_kernel()(
-            inputs=[rec_b0, rec_b1, rec_b2, rec_b3, self._inv_perm_u16, sc_sel, fp8_lut],
+            inputs=[rec_b0, rec_b1, rec_b2, rec_b3, n_val_mx, self._inv_perm_u16, sc_sel, fp8_lut],
             template=[("WANT_F32", 1 if want_f32 else 0)],
             grid=(s * 256, 1, 1),
             threadgroup=(256, 1, 1),
@@ -647,6 +1375,88 @@ class _LiveChol4Tensor:
             if arr is not None:
                 total += int(arr.nbytes)
         return total
+
+    def shallow_clone(self) -> _LiveChol4Tensor:
+        obj = _LiveChol4Tensor(ridge=self.ridge)
+        obj.n_compressed = self.n_compressed
+        obj._calibrated = self._calibrated
+        obj._has_ext = self._has_ext
+        obj._perm_i32 = self._perm_i32
+        obj._perm_u16 = self._perm_u16
+        obj._inv_perm_u16 = self._inv_perm_u16
+        obj._w_ext_bf16 = self._w_ext_bf16
+        obj._b_ext_p = self._b_ext_p
+        obj._w_bf16 = list(self._w_bf16)
+        obj._sig_p = self._sig_p
+        obj._dec_lut = self._dec_lut
+        obj._enc_next = self._enc_next
+        obj._enc_meta = self._enc_meta
+        obj._blk_base_offs = self._blk_base_offs
+        obj._tok_rel_offs = self._tok_rel_offs
+        obj._blk_hdrs = self._blk_hdrs
+        obj._packed_u16 = self._packed_u16
+        obj._scales = self._scales
+        return obj
+
+    def export_state(self, prefix: str = "") -> tuple[dict[str, mx.array], dict]:
+        tensors: dict[str, mx.array] = {}
+        for attr in (
+            "_perm_i32",
+            "_perm_u16",
+            "_inv_perm_u16",
+            "_w_ext_bf16",
+            "_b_ext_p",
+            "_sig_p",
+            "_dec_lut",
+            "_enc_next",
+            "_enc_meta",
+            "_blk_base_offs",
+            "_tok_rel_offs",
+            "_blk_hdrs",
+            "_packed_u16",
+            "_scales",
+        ):
+            val = getattr(self, attr)
+            if val is not None:
+                tensors[prefix + attr] = val
+        for idx, w in enumerate(self._w_bf16):
+            tensors[f"{prefix}_w_bf16_{idx}"] = w
+        meta = {
+            "ridge": self.ridge,
+            "n_compressed": self.n_compressed,
+            "_calibrated": self._calibrated,
+            "_has_ext": self._has_ext,
+            "n_w_bf16": len(self._w_bf16),
+        }
+        return tensors, meta
+
+    @classmethod
+    def from_state(cls, tensors: dict[str, mx.array], meta: dict, prefix: str = "") -> _LiveChol4Tensor:
+        obj = cls(ridge=float(meta["ridge"]))
+        obj.n_compressed = int(meta["n_compressed"])
+        obj._calibrated = bool(meta["_calibrated"])
+        obj._has_ext = bool(meta["_has_ext"])
+        for attr in (
+            "_perm_i32",
+            "_perm_u16",
+            "_inv_perm_u16",
+            "_w_ext_bf16",
+            "_b_ext_p",
+            "_sig_p",
+            "_dec_lut",
+            "_enc_next",
+            "_enc_meta",
+            "_blk_base_offs",
+            "_tok_rel_offs",
+            "_blk_hdrs",
+            "_packed_u16",
+            "_scales",
+        ):
+            k = prefix + attr
+            if k in tensors:
+                setattr(obj, attr, tensors[k])
+        obj._w_bf16 = [tensors[f"{prefix}_w_bf16_{i}"] for i in range(int(meta.get("n_w_bf16", 0)))]
+        return obj
 
 
 class LiveSchurChol4KV:
@@ -699,6 +1509,37 @@ class LiveSchurChol4KV:
     def compressed_nbytes(self) -> int:
         return self._k_store.compressed_nbytes() + self._v_store.compressed_nbytes()
 
+    def shallow_clone(self) -> LiveSchurChol4KV:
+        obj = LiveSchurChol4KV(lru_capacity=self.lru_capacity)
+        obj.n_compressed = self.n_compressed
+        obj._uses_idx = self._uses_idx
+        obj._k_store = self._k_store.shallow_clone()
+        obj._v_store = self._v_store.shallow_clone()
+        return obj
+
+    def export_state(self) -> tuple[dict[str, mx.array], dict]:
+        kt, km = self._k_store.export_state("k.")
+        vt, vm = self._v_store.export_state("v.")
+        tensors = {**kt, **vt}
+        meta = {
+            "cls": "LiveSchurChol4KV",
+            "n_compressed": self.n_compressed,
+            "lru_capacity": self.lru_capacity,
+            "_uses_idx": self._uses_idx,
+            "k": km,
+            "v": vm,
+        }
+        return tensors, meta
+
+    @classmethod
+    def from_state(cls, tensors: dict[str, mx.array], meta: dict) -> LiveSchurChol4KV:
+        obj = cls(lru_capacity=int(meta.get("lru_capacity", 3072)))
+        obj.n_compressed = int(meta["n_compressed"])
+        obj._uses_idx = bool(meta["_uses_idx"])
+        obj._k_store = _LiveChol4Tensor.from_state(tensors, meta["k"], "k.")
+        obj._v_store = _LiveChol4Tensor.from_state(tensors, meta["v"], "v.")
+        return obj
+
     def raw_nbytes(self) -> int:
         return self.n_compressed * 516  # 256 K + 256 V + 4 E8M0 scales
 
@@ -707,6 +1548,8 @@ class LiveSchurChol4KV:
         miss_ids_mx: mx.array,
         indexer: LiveSplitPlaneIndexer | None,
         ik_raw: tuple[mx.array, mx.array] | None,
+        *,
+        n_valid: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
         ik_f32: mx.array | None = None
         if self._uses_idx:
@@ -719,11 +1562,137 @@ class LiveSchurChol4KV:
                 if ik_s.ndim == 1:
                     ik_s = ik_s[:, None]
             ik_f32 = fp8_e8m0_to_f32_mx(ik_c, ik_s)
-        k_u8, k_sc, k_f32 = self._k_store.gather_decode(miss_ids_mx, ik_f32, want_f32=True)
+        k_u8, k_sc, k_f32 = self._k_store.gather_decode(
+            miss_ids_mx, ik_f32, want_f32=True, n_valid=n_valid
+        )
         assert k_f32 is not None
         v_feat = k_f32 if ik_f32 is None else mx.concatenate([k_f32, ik_f32], axis=1)
-        v_u8, v_sc, _ = self._v_store.gather_decode(miss_ids_mx, v_feat, want_f32=False)
+        v_u8, v_sc, _ = self._v_store.gather_decode(
+            miss_ids_mx, v_feat, want_f32=False, n_valid=n_valid
+        )
         return mx.concatenate([k_u8, v_u8], axis=1), mx.concatenate([k_sc, v_sc], axis=1)
+
+    def init_gpu_lru_cache(self, cache: dict, pref: str) -> None:
+        """Allocate zero-sync 8-way 4096-slot (+512 ovf +64 dummy) Unified FP8-LRU in `state.cache`."""
+        if (pref + "gpu_lru_tags") not in cache:
+            cache[pref + "gpu_lru_tags"] = mx.full((4096,), 0xFFFFFFFF, mx.uint32)
+            cache[pref + "gpu_lru_stamps"] = mx.zeros((4096,), mx.uint16)
+            cache[pref + "gpu_lru_step"] = mx.array([1], mx.uint32)
+            cache[pref + "gpu_lru_k"] = mx.zeros((_GPU_LRU_TOTAL_SLOTS, 256), mx.uint8)
+            cache[pref + "gpu_lru_ks"] = mx.zeros((_GPU_LRU_TOTAL_SLOTS, 2), mx.uint8)
+            cache[pref + "gpu_lru_v"] = mx.zeros((_GPU_LRU_TOTAL_SLOTS, 256), mx.uint8)
+            cache[pref + "gpu_lru_vs"] = mx.zeros((_GPU_LRU_TOTAL_SLOTS, 2), mx.uint8)
+            mx.eval(
+                cache[pref + "gpu_lru_tags"],
+                cache[pref + "gpu_lru_stamps"],
+                cache[pref + "gpu_lru_step"],
+                cache[pref + "gpu_lru_k"],
+                cache[pref + "gpu_lru_ks"],
+                cache[pref + "gpu_lru_v"],
+                cache[pref + "gpu_lru_vs"],
+            )
+
+    def sparse_mqa_zerosync(
+        self,
+        q: mx.array,
+        tail_k: tuple[mx.array, mx.array],
+        tail_v: tuple[mx.array, mx.array],
+        selected: mx.array,
+        cache: dict,
+        pref: str,
+        *,
+        limit_mx: mx.array,
+        ik_raw: tuple[mx.array, mx.array] | None = None,
+    ) -> mx.array:
+        """100% zero-sync compiled Unified FP8-LRU sparse MQA (`0.00e+00` bit-exact K/V decode!)."""
+        b, t, h, d = q.shape
+        assert b == 1 and h == 16 and d == 256
+        k_sel = int(selected.shape[-1])
+        cap_m = k_sel
+        meta = mx.concatenate(
+            [
+                mx.array([0, self.n_compressed], mx.uint32),
+                limit_mx.reshape(1).astype(mx.uint32),
+            ],
+            axis=0,
+        )
+        tags_cur = cache.pop(pref + "gpu_lru_tags")
+        stamps_cur = cache.pop(pref + "gpu_lru_stamps")
+        step_cur = cache.pop(pref + "gpu_lru_step")
+        lk_in = cache.pop(pref + "gpu_lru_k")
+        lks_in = cache.pop(pref + "gpu_lru_ks")
+        lv_in = cache.pop(pref + "gpu_lru_v")
+        lvs_in = cache.pop(pref + "gpu_lru_vs")
+
+        dummy_slots = mx.array(_GPU_LRU_DUMMY_BASE, mx.uint32) + (
+            mx.arange(cap_m, dtype=mx.uint32) & mx.array(63, mx.uint32)
+        )
+        cap_range = mx.arange(cap_m, dtype=mx.uint32)
+        s_splits = 4
+        dummy_s = mx.zeros((1, 256), mx.uint8)
+        dummy_ss = mx.zeros((1, 2), mx.uint8)
+        out_parts: list[mx.array] = []
+        sel_u32 = selected[0].astype(mx.uint32)
+        q0 = q[0]
+
+        for ti in range(t):
+            out_slots, m_ids, m_slots, m_cnt, tags_cur, stamps_cur, _, _, _ = _gpu_kv_probe_dedupe_kernel()(
+                inputs=[sel_u32[ti], tags_cur, stamps_cur, step_cur, meta],
+                template=[("N_SEL", k_sel), ("MAX_MISS", cap_m)],
+                grid=(256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[
+                    (1, k_sel), (cap_m,), (cap_m,), (1,),
+                    (4096,), (4096,), (1,),
+                    (k_sel,), (k_sel,),
+                ],
+                output_dtypes=[
+                    mx.uint32, mx.uint32, mx.uint32, mx.uint32,
+                    mx.uint32, mx.uint16, mx.uint32,
+                    mx.uint32, mx.uint32,
+                ],
+                init_value=0,
+            )
+            kv_dec, sc_dec = self._decode_misses(m_ids, None, ik_raw, n_valid=m_cnt)
+            sd = mx.where(cap_range < m_cnt, m_slots, dummy_slots)
+            lk_in[sd] = kv_dec[:, :256]
+            lks_in[sd] = sc_dec[:, :2]
+            lv_in[sd] = kv_dec[:, 256:]
+            lvs_in[sd] = sc_dec[:, 2:]
+
+            p_out, p_st = _unified_fp8_mqa_kernel()(
+                inputs=[
+                    q0[ti : ti + 1], out_slots,
+                    lk_in, lks_in, lv_in, lvs_in,
+                    dummy_s, dummy_ss, dummy_s, dummy_ss,
+                    tail_k[0][0], tail_k[1][0], tail_v[0][0], tail_v[1][0],
+                ],
+                template=[("S", s_splits), ("K_SEL", k_sel)],
+                grid=(16 * 32, s_splits, 1),
+                threadgroup=(16 * 32, 1, 1),
+                output_shapes=[(1, s_splits, 16, 256), (1, s_splits, 16, 2)],
+                output_dtypes=[mx.float32, mx.float32],
+            )
+            pk = p_st[..., 0]
+            ms = p_st[..., 1]
+            mx_pk = mx.max(pk, axis=1, keepdims=True)
+            w = mx.where(ms > 0.0, mx.exp(pk - mx_pk), 0.0)
+            inv_d = 1.0 / mx.maximum(mx.sum(w * ms, axis=1), 1e-30)
+            out_parts.append((mx.sum(w[..., None] * p_out, axis=1) * inv_d[..., None]).astype(q.dtype))
+
+            wrap = step_cur >= mx.array(65530, mx.uint32)
+            step_cur = mx.where(wrap, mx.array([1], mx.uint32), step_cur + mx.array([1], mx.uint32))
+            stamps_cur = mx.where(wrap, mx.zeros_like(stamps_cur), stamps_cur)
+
+        out = out_parts[0] if t == 1 else mx.concatenate(out_parts, axis=0)
+        cache[pref + "gpu_lru_tags"] = tags_cur
+        cache[pref + "gpu_lru_stamps"] = stamps_cur
+        cache[pref + "gpu_lru_step"] = step_cur
+        cache[pref + "gpu_lru_k"] = lk_in
+        cache[pref + "gpu_lru_ks"] = lks_in
+        cache[pref + "gpu_lru_v"] = lv_in
+        cache[pref + "gpu_lru_vs"] = lvs_in
+        return out[None]
 
     def gather_decode(
         self,
@@ -1469,6 +2438,93 @@ class LiveSympQE8KV:
                 total += int(arr.nbytes)
         return total
 
+    _EXPORT_ATTRS = (
+        "_sink_k_fp8",
+        "_sink_k_sc",
+        "_sink_v_fp8",
+        "_sink_v_sc",
+        "_mu_k",
+        "_w_k",
+        "_t_k_fwd",
+        "_t_k_inv",
+        "_mu_v",
+        "_w_vk",
+        "_w_vi",
+        "_t_v_fwd",
+        "_t_v_inv",
+        "_mu_v_tilde",
+        "_w_vi_tilde",
+        "_w_vyk_tilde",
+        "_deltas",
+        "_inv_deltas",
+        "_dec_lut",
+        "_enc_next",
+        "_enc_meta",
+        "_blk_base_offs",
+        "_tok_rel_offs",
+        "_init_u4",
+        "_lens_u8x4",
+        "_coset_h_u16",
+        "_packed_u16",
+    )
+
+    def shallow_clone(self) -> LiveSympQE8KV:
+        obj = LiveSympQE8KV(
+            sk=self.sk,
+            sv=self.sv,
+            lru_capacity=self.lru_capacity,
+            sink_tokens=self.sink_tokens,
+        )
+        obj.n_compressed = self.n_compressed
+        obj._n_e8 = self._n_e8
+        obj._calibrated = self._calibrated
+        obj._uses_idx = self._uses_idx
+        obj._has_wk = self._has_wk
+        obj._has_wv = self._has_wv
+        for attr in self._EXPORT_ATTRS:
+            setattr(obj, attr, getattr(self, attr))
+        return obj
+
+    def export_state(self) -> tuple[dict[str, mx.array], dict]:
+        tensors = {
+            attr: getattr(self, attr)
+            for attr in self._EXPORT_ATTRS
+            if getattr(self, attr) is not None
+        }
+        meta = {
+            "cls": "LiveSympQE8KV",
+            "sk": self.sk,
+            "sv": self.sv,
+            "lru_capacity": self.lru_capacity,
+            "sink_tokens": self.sink_tokens,
+            "n_compressed": self.n_compressed,
+            "_n_e8": self._n_e8,
+            "_calibrated": self._calibrated,
+            "_uses_idx": self._uses_idx,
+            "_has_wk": self._has_wk,
+            "_has_wv": self._has_wv,
+        }
+        return tensors, meta
+
+    @classmethod
+    def from_state(cls, tensors: dict[str, mx.array], meta: dict) -> LiveSympQE8KV:
+        obj = cls(
+            sk=float(meta["sk"]),
+            sv=float(meta["sv"]),
+            lru_capacity=int(meta.get("lru_capacity", 3072)),
+            sink_tokens=int(meta.get("sink_tokens", _SINK_TOKENS)),
+        )
+        obj.n_compressed = int(meta["n_compressed"])
+        obj._n_e8 = int(meta["_n_e8"])
+        obj._calibrated = bool(meta["_calibrated"])
+        obj._uses_idx = bool(meta["_uses_idx"])
+        obj._has_wk = bool(meta["_has_wk"])
+        obj._has_wv = bool(meta["_has_wv"])
+        for attr in cls._EXPORT_ATTRS:
+            if attr in tensors:
+                setattr(obj, attr, tensors[attr])
+        return obj
+
     def raw_nbytes(self) -> int:
         return self.n_compressed * 516
 
@@ -1828,6 +2884,218 @@ class LiveSympQE8KV:
             out_2d = out_2d + (p_ex @ v_ex).astype(mx.float32)
 
         return out_2d.astype(mx.bfloat16).reshape(1, t, h, 256)
+
+    def init_gpu_lru_cache(self, cache: dict, pref: str) -> None:
+        """Allocate zero-sync 8-way 4096-slot (+512 ovf +64 dummy) BF16 E8 LRU in `state.cache`."""
+        if (pref + "gpu_lru_tags") not in cache:
+            need_i = self._uses_idx and (self._has_wk or self._has_wv)
+            cache[pref + "gpu_lru_tags"] = mx.full((4096,), 0xFFFFFFFF, mx.uint32)
+            cache[pref + "gpu_lru_stamps"] = mx.zeros((4096,), mx.uint16)
+            cache[pref + "gpu_lru_step"] = mx.array([1], mx.uint32)
+            cache[pref + "gpu_lru_y"] = mx.zeros((_GPU_LRU_TOTAL_SLOTS, 512), mx.bfloat16)
+            if need_i:
+                cache[pref + "gpu_lru_i"] = mx.zeros((_GPU_LRU_TOTAL_SLOTS, 128), mx.bfloat16)
+                mx.eval(
+                    cache[pref + "gpu_lru_tags"],
+                    cache[pref + "gpu_lru_stamps"],
+                    cache[pref + "gpu_lru_step"],
+                    cache[pref + "gpu_lru_y"],
+                    cache[pref + "gpu_lru_i"],
+                )
+            else:
+                mx.eval(
+                    cache[pref + "gpu_lru_tags"],
+                    cache[pref + "gpu_lru_stamps"],
+                    cache[pref + "gpu_lru_step"],
+                    cache[pref + "gpu_lru_y"],
+                )
+
+    def sparse_mqa_zerosync(
+        self,
+        q: mx.array,
+        tail_k: tuple[mx.array, mx.array],
+        tail_v: tuple[mx.array, mx.array],
+        selected: mx.array,
+        cache: dict,
+        pref: str,
+        *,
+        limit_mx: mx.array,
+        ik_raw: tuple[mx.array, mx.array] | None = None,
+    ) -> mx.array:
+        """100% zero-sync compiled Shared-16-Head E8 sparse MQA (BF16 exact vs `sparse_mqa_fused`!)."""
+        assert (
+            self._dec_lut is not None
+            and self._blk_base_offs is not None
+            and self._tok_rel_offs is not None
+            and self._init_u4 is not None
+            and self._lens_u8x4 is not None
+            and self._coset_h_u16 is not None
+            and self._packed_u16 is not None
+            and self._deltas is not None
+            and self._mu_k is not None
+            and self._w_k is not None
+            and self._t_k_inv is not None
+            and self._t_v_inv is not None
+            and self._mu_v_tilde is not None
+            and self._w_vi_tilde is not None
+            and self._w_vyk_tilde is not None
+        )
+        b, t, h, d = q.shape
+        assert b == 1 and h == 16 and d == 256
+        k_sel = int(selected.shape[-1])
+        n_comp = self.n_compressed
+        n_sink = min(self.sink_tokens, n_comp)
+        cap_m = k_sel
+        need_i = self._uses_idx and (self._has_wk or self._has_wv)
+
+        meta = mx.concatenate(
+            [
+                mx.array([n_sink, n_comp], mx.uint32),
+                limit_mx.reshape(1).astype(mx.uint32),
+            ],
+            axis=0,
+        )
+        tags_cur = cache.pop(pref + "gpu_lru_tags")
+        stamps_cur = cache.pop(pref + "gpu_lru_stamps")
+        step_cur = cache.pop(pref + "gpu_lru_step")
+        ly_in = cache.pop(pref + "gpu_lru_y")
+        li_in = cache.pop(pref + "gpu_lru_i") if need_i else mx.zeros((1, 128), mx.bfloat16)
+
+        ik_c = ik_raw[0] if (need_i and ik_raw is not None) else mx.zeros((1, 128), mx.uint8)
+        ik_s = (
+            ik_raw[1].reshape(-1)
+            if (need_i and ik_raw is not None)
+            else mx.zeros((1,), mx.uint8)
+        )
+        dummy_slots = mx.array(_GPU_LRU_DUMMY_BASE, mx.uint32) + (
+            mx.arange(cap_m, dtype=mx.uint32) & mx.array(63, mx.uint32)
+        )
+        cap_range = mx.arange(cap_m, dtype=mx.uint32)
+
+        # Batch all T query projections once before the pigeonhole-proof per-query loop!
+        q_2d = q[0].reshape(t * 16, 256)
+        q_yk_all = (q_2d @ self._t_k_inv.T).reshape(t, 16, 256)
+        q_i_all = (
+            (q_2d @ self._w_k.T).reshape(t, 16, 128)
+            if self._has_wk
+            else mx.zeros((t, 16, 128), mx.bfloat16)
+        )
+        q_mu_all = (q_2d.astype(mx.float32) @ self._mu_k.T).reshape(t, 16)
+        q_raw_all = q[0]
+        sink_k = self._sink_k_fp8 if self._sink_k_fp8 is not None else mx.zeros((1, 256), mx.uint8)
+        sink_ks = self._sink_k_sc if self._sink_k_sc is not None else mx.zeros((1, 2), mx.uint8)
+        sink_v = self._sink_v_fp8 if self._sink_v_fp8 is not None else mx.zeros((1, 256), mx.uint8)
+        sink_vs = self._sink_v_sc if self._sink_v_sc is not None else mx.zeros((1, 2), mx.uint8)
+        sel_u32 = selected[0].astype(mx.uint32)
+        s_splits = 4
+
+        yv_parts: list[mx.array] = []
+        yk_parts: list[mx.array] = []
+        i_parts: list[mx.array] = []
+        ex_parts: list[mx.array] = []
+        me_parts: list[mx.array] = []
+
+        for ti in range(t):
+            out_slots, m_ids, m_slots, m_cnt, tags_cur, stamps_cur, _, _, _ = _gpu_kv_probe_dedupe_kernel()(
+                inputs=[sel_u32[ti], tags_cur, stamps_cur, step_cur, meta],
+                template=[("N_SEL", k_sel), ("MAX_MISS", cap_m)],
+                grid=(256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[
+                    (1, k_sel), (cap_m,), (cap_m,), (1,),
+                    (4096,), (4096,), (1,),
+                    (k_sel,), (k_sel,),
+                ],
+                output_dtypes=[
+                    mx.uint32, mx.uint32, mx.uint32, mx.uint32,
+                    mx.uint32, mx.uint16, mx.uint32,
+                    mx.uint32, mx.uint32,
+                ],
+                init_value=0,
+            )
+            my, mi = _e8_decode_compact_kernel()(
+                inputs=[
+                    m_ids, m_cnt,
+                    self._dec_lut, self._blk_base_offs, self._tok_rel_offs, self._init_u4,
+                    self._lens_u8x4, self._packed_u16, self._coset_h_u16, self._deltas,
+                    ik_c, ik_s,
+                ],
+                template=[("CAP_M", cap_m), ("N_SINK", n_sink), ("NEED_I", 1 if need_i else 0)],
+                grid=(32 * 128, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(cap_m, 512), (cap_m, 128) if need_i else (1, 128)],
+                output_dtypes=[mx.bfloat16, mx.bfloat16],
+            )
+            sd = mx.where(cap_range < m_cnt, m_slots, dummy_slots)
+            ly_in[sd] = my
+            if need_i:
+                li_in[sd] = mi
+
+            p_yk, p_yv, p_i, p_ex, p_st = _shared16_e8_mqa_kernel()(
+                inputs=[
+                    q_yk_all[ti].reshape(16, 256),
+                    q_i_all[ti].reshape(16, 128),
+                    q_raw_all[ti].reshape(16, 256),
+                    q_mu_all[ti],
+                    out_slots, ly_in, li_in,
+                    sink_k, sink_ks, sink_v, sink_vs,
+                    tail_k[0][0], tail_k[1][0], tail_v[0][0], tail_v[1][0],
+                ],
+                template=[
+                    ("S", s_splits),
+                    ("K_SEL", k_sel),
+                    ("HAS_WK", 1 if self._has_wk else 0),
+                    ("HAS_WV", 1 if self._has_wv else 0),
+                    ("HAS_I", 1 if self._uses_idx else 0),
+                ],
+                grid=(8 * 32, s_splits, 1),
+                threadgroup=(8 * 32, 1, 1),
+                output_shapes=[
+                    (1, s_splits, 16, 256),
+                    (1, s_splits, 16, 256),
+                    (1, s_splits, 16, 128),
+                    (1, s_splits, 16, 256),
+                    (1, s_splits, 16, 3),
+                ],
+                output_dtypes=[mx.float32, mx.float32, mx.float32, mx.float32, mx.float32],
+            )
+            pk = p_st[..., 0]
+            ms = p_st[..., 1]
+            me = p_st[..., 2]
+            mx_pk = mx.max(pk, axis=1, keepdims=True)
+            w = mx.where(ms > 0.0, mx.exp(pk - mx_pk), 0.0)
+            inv_d = 1.0 / mx.maximum(mx.sum(w * ms, axis=1), 1e-30)
+            w4 = w[..., None]
+            yv_parts.append((mx.sum(w4 * p_yv, axis=1) * inv_d[..., None]).reshape(16, 256).astype(mx.bfloat16))
+            ex_parts.append((mx.sum(w4 * p_ex, axis=1) * inv_d[..., None]).reshape(16, 256))
+            me_parts.append((mx.sum(w * me, axis=1) * inv_d).reshape(16, 1))
+            if self._has_wv:
+                yk_parts.append((mx.sum(w4 * p_yk, axis=1) * inv_d[..., None]).reshape(16, 256).astype(mx.bfloat16))
+                if self._uses_idx:
+                    i_parts.append((mx.sum(w4 * p_i, axis=1) * inv_d[..., None]).reshape(16, 128).astype(mx.bfloat16))
+
+            wrap = step_cur >= mx.array(65530, mx.uint32)
+            step_cur = mx.where(wrap, mx.array([1], mx.uint32), step_cur + mx.array([1], mx.uint32))
+            stamps_cur = mx.where(wrap, mx.zeros_like(stamps_cur), stamps_cur)
+
+        agg_yv = yv_parts[0] if t == 1 else mx.concatenate(yv_parts, axis=0)
+        agg_ex = ex_parts[0] if t == 1 else mx.concatenate(ex_parts, axis=0)
+        mass_e8 = me_parts[0] if t == 1 else mx.concatenate(me_parts, axis=0)
+        out_2d = mass_e8 * self._mu_v_tilde + (agg_yv @ self._t_v_inv).astype(mx.float32) + agg_ex
+        if self._has_wv:
+            agg_yk = yk_parts[0] if t == 1 else mx.concatenate(yk_parts, axis=0)
+            out_2d = out_2d + (agg_yk @ self._w_vyk_tilde).astype(mx.float32)
+            if self._uses_idx:
+                agg_i = i_parts[0] if t == 1 else mx.concatenate(i_parts, axis=0)
+                out_2d = out_2d + (agg_i @ self._w_vi_tilde).astype(mx.float32)
+
+        cache[pref + "gpu_lru_tags"] = tags_cur
+        cache[pref + "gpu_lru_stamps"] = stamps_cur
+        cache[pref + "gpu_lru_step"] = step_cur
+        cache[pref + "gpu_lru_y"] = ly_in
+        if need_i:
+            cache[pref + "gpu_lru_i"] = li_in
+        return out_2d.astype(mx.bfloat16).reshape(1, t, 16, 256)
 
 
 __all__ = ["LiveSchurChol4KV", "LiveSympQE8KV"]

@@ -17,20 +17,26 @@ from ..common.capacity import (
 )
 from ..common.prompt_lookup import PromptLookup
 from ..common.speculative import (
+    DinkelbachStoppingPolicy,
     DraftConfidencePolicy,
+    SpecTree,
+    build_dfs_tree,
     draw_token,
     greedy_top1_and_prob,
+    greedy_top2_and_probs,
     short_match_gate,
     verify_deterministic,
     verify_deterministic_sparse,
     verify_sampled,
     verify_sampled_sparse,
     verify_sampled_subset,
+    verify_tree_greedy,
+    verify_tree_sampled,
 )
 from ..common.topk import block_topk_indices
 from . import metal_kernels as metal
 from .cache import MIXER_CHUNK, GenerationStats, Prefix, expert_window, prompt_spans
-from .model import ModelState
+from .model import ModelState, compact_dsa_tree_path
 from .repack import DraftHead, HotEmbedCache
 
 _MIN_P_FAST_CAP = 1024
@@ -243,9 +249,10 @@ def _prefill_prompt_optimized(
         state, draft = snapshot.target.snapshot(), snapshot.draft.snapshot()
         last = snapshot.hidden
 
-    from .model import _next_cache_capacity, _resolve_live_kv_policy
+    from .model import _next_cache_capacity, _resolve_live_idx_policy, _resolve_live_kv_policy
 
     use_live_kv, live_kv_mode = _resolve_live_kv_policy(len(prompt), prompt_cache)
+    use_live_idx = _resolve_live_idx_policy(len(prompt), use_live_kv, live_kv_mode)
     arena = getattr(runtime, "cache", None)
     if arena is not None and len(prompt) > 65536 and hasattr(arena, "resize_for_context"):
         arena.resize_for_context(
@@ -256,6 +263,7 @@ def _prefill_prompt_optimized(
     state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
     state.live_kv_enabled = use_live_kv
     state.live_kv_mode = live_kv_mode
+    state.live_idx_enabled = use_live_idx
     window = expert_window(
         chunk_size, getattr(runtime, "cache", None), prompt_len=len(prompt)
     )
@@ -265,6 +273,7 @@ def _prefill_prompt_optimized(
     if use_mtp:
         draft.live_kv_enabled = use_live_kv
         draft.live_kv_mode = live_kv_mode
+        draft.live_idx_enabled = use_live_idx
         draft.min_capacity = max(draft.min_capacity, target_cap)
     checkpoint = checkpoint_prefix if prompt_cache is not None else None
 
@@ -338,6 +347,8 @@ def _prefill_prompt_optimized(
         _check_capacity_step(time.perf_counter() - chunk_t0)
 
     assert last is not None
+    if arena is not None and len(prompt) >= 64 and hasattr(arena, "rebalance_hot"):
+        arena.rebalance_hot()
     return last, state, draft, cached
 
 
@@ -366,7 +377,10 @@ def _score_full_logits(
     log_margin: float = 0.0,
 ) -> mx.array:
     if draft_head is not None:
-        if pruned and getattr(draft_head, "_cert5p1", None) is not None:
+        # At T >= 2 (MTP verify), the unseeded bonus position + rejected tokens can trigger high
+        # Pass-2 survivor rates; single-pass Zero-`tg_x` `cert5p1_lm6_full` (B=1..8) avoids the cliff!
+        t_rows = int(hidden.size // hidden.shape[-1])
+        if pruned and t_rows == 1 and getattr(draft_head, "_cert5p1", None) is not None:
             return draft_head.full_logits(
                 hidden, pruned=True, extra_seeds=extra_seeds, log_margin=log_margin
             )
@@ -394,17 +408,31 @@ def _draft_one_step(
     need_conf: bool,
     short_cand_idx: int | None = None,
     short_gate_prob: float = 0.25,
+    lookup_cand_idxs: list[int] | None = None,
+    top2_out: list[tuple[mx.array, mx.array]] | None = None,
 ) -> tuple[mx.array, mx.array, mx.array | None, mx.array | None]:
-    """Run one MTP step and return `(tok_mx, z_next, conf_mx, short_ok_mx)`."""
+    """Run one MTP step and return `(tok_mx, z_next, conf_mx, gate_info_mx)`."""
     z_next = runtime.mtp.draft_step(emb_d, z_in, draft_state)
-    can_prune_d = (short_cand_idx is None) and ((not sampling) or min_p > 0.0)
+    has_gate = (short_cand_idx is not None) or bool(lookup_cand_idxs)
+    can_prune_d = (not has_gate) and (top2_out is None) and ((not sampling) or min_p > 0.0)
     d_margin = 0.0 if not sampling else (temp * math.log(min_p) if min_p > 0.0 else 0.0)
     lg_row = _score_draft_logits(
         runtime, draft_head, z_next, pruned=can_prune_d, log_margin=d_margin
     )[0, 0]
-    short_ok: mx.array | None = None
-    if short_cand_idx is not None:
-        short_ok = short_match_gate(
+    gate_info: mx.array | None = None
+    if lookup_cand_idxs:
+        lg_f = lg_row.astype(mx.float32)
+        inv_t = (1.0 / float(temp)) if (sampling and 2.0**-126 <= temp <= 2.0**126) else 1.0
+        scaled = lg_f * inv_t if inv_t != 1.0 else lg_f
+        lse = mx.logsumexp(scaled)
+        c_arr = mx.array(lookup_cand_idxs, dtype=mx.int32)
+        c_vals = scaled[c_arr]
+        c_probs = mx.exp(c_vals - lse)
+        c_ranks = mx.sum((scaled[None, :] > c_vals[:, None]).astype(mx.int32), axis=-1).astype(mx.float32)
+        # Pack (n_cands, 2) -> [prob, rank] in a single tiny GPU array
+        gate_info = mx.stack([c_probs, c_ranks], axis=-1)
+    elif short_cand_idx is not None:
+        gate_info = short_match_gate(
             lg_row,
             short_cand_idx,
             temp=temp if sampling else 0.0,
@@ -437,11 +465,14 @@ def _draft_one_step(
         tok_d = draw_token(q, next_key())
         if need_conf:
             conf_d = q[tok_d]
+    elif top2_out is not None:
+        tok_d, conf_d, tok2_d, p2_d = greedy_top2_and_probs(lg_row)
+        top2_out.append((tok2_d, p2_d))
     elif need_conf:
         tok_d, conf_d = greedy_top1_and_prob(lg_row)
     else:
         tok_d = mx.argmax(lg_row, axis=-1)
-    return tok_d, z_next, conf_d, short_ok
+    return tok_d, z_next, conf_d, gate_info
 
 
 def _draft_mtp_block(
@@ -463,16 +494,28 @@ def _draft_mtp_block(
     top_p: float,
     top_k: int,
     next_key: Callable[[], mx.array | None],
-    confidence_policy: DraftConfidencePolicy | None,
+    confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None,
     short_cand: list[int] | None,
     short_gate_prob: float,
-) -> tuple[list[int], mx.array, list[mx.array], list[mx.array], dict[str, bool]]:
-    """Run MTP drafting with optional MTP-1 short-match gating, GPU hot-embed chaining, and confidence depth."""
-    meta = {
+    lookup_cands: list[tuple[int, int, list[int], float]] | None = None,
+    lookup_obj: PromptLookup | None = None,
+    graft_limit: int = 0,
+    allow_tree: bool = False,
+) -> tuple[list[int], mx.array, list[mx.array], list[mx.array], dict[str, Any]]:
+    """Run MTP drafting with multi-branch lookup gating, Mid-Tree SA-IS grafting, Dinkelbach stopping, and compact trees."""
+    meta: dict[str, Any] = {
         "short_accepted": False,
         "short_rejected": False,
+        "graft_accepted": False,
+        "chosen_ep": 0,
+        "chosen_mlen": 0,
         "extended": False,
         "early_exit": False,
+        "steps_run": 0,
+        "mrsp_probs": None,
+        "spec_tree": None,
+        "tree_kind": None,
+        "hedge_lookup_branch": None,
     }
     draft_ids: list[int] = []
     draft_embs: list[mx.array] = []
@@ -482,34 +525,52 @@ def _draft_mtp_block(
     k_base = max(1, min(k_base, max_draft))
     k_max = min(confidence_policy.max_steps, max_draft) if confidence_policy is not None else k_base
     k_max = max(k_base, k_max)
-    need_conf = confidence_policy is not None
+    need_conf = (confidence_policy is not None) or (not sampling and (graft_limit > 0 or allow_tree))
+    want_tree = bool(allow_tree and (not sampling) and max_draft >= 2)
+    step0_top2: tuple[int, float] | None = None
+    hedge_cand: tuple[int, int, list[int]] | None = None
 
-    # Validate short-match candidate against draft shortlist before launching step 0.
+    # Filter multi-branch lookup candidates against draft shortlist before launching step 0.
+    s_vocab = draft_head.shortlist_size if draft_head is not None else runtime.config.vocab_size
+    valid_lookup: list[tuple[int, int, list[int], float]] = []
+    if lookup_cands:
+        for mlen, ep, span, p_th in lookup_cands:
+            if span and 0 <= span[0] < s_vocab:
+                valid_lookup.append((mlen, ep, span, p_th))
+        if not valid_lookup:
+            meta["short_rejected"] = True
+
     short_cand_idx: int | None = None
-    if short_cand:
-        s_vocab = draft_head.shortlist_size if draft_head is not None else runtime.config.vocab_size
+    if not valid_lookup and short_cand:
         if 0 <= short_cand[0] < s_vocab:
             short_cand_idx = int(short_cand[0])
         else:
             meta["short_rejected"] = True
             short_cand = None
 
-    # Chained GPU drafting is used for fixed-depth runs with HotEmbedCache; adaptive auto-depth
-    # uses per-step confidence checks so early exit avoids wasted verify tokens and SSD reads.
-    can_chain = hot_embed is not None and hot_embed.num_rows > 0 and confidence_policy is None
+    can_chain = (
+        hot_embed is not None
+        and hot_embed.num_rows > 0
+        and confidence_policy is None
+        and graft_limit <= 0
+        and not want_tree
+    )
     hot_limit = hot_embed.num_rows if hot_embed is not None else 0
 
     emb0 = _embed_ids(runtime, hot_embed, [[token]])
     z = h_cur
     start_j = 0
     cum_conf = 1.0
+    mrsp_probs: list[float] = [1.0]
     next_emb: mx.array | None = None
     draft_tok_mxs: list[mx.array] = []
     draft_conf_mxs: list[mx.array] = []
 
-    # Optional MTP-1 gate for short suffix matches (n=5..11): evaluates step 0 once.
-    if short_cand is not None and short_cand_idx is not None:
-        tok0, z, conf0, short_ok = _draft_one_step(
+    # Optional Universal MTP-1 Gate (multi-branch SA-IS or single short_cand): evaluates step 0 once.
+    if valid_lookup or (short_cand is not None and short_cand_idx is not None):
+        cand_idxs = [int(sp[0]) for _, _, sp, _ in valid_lookup] if valid_lookup else None
+        t2_box: list[tuple[mx.array, mx.array]] = []
+        tok0, z, conf0, gate_info = _draft_one_step(
             runtime,
             draft_head,
             emb0,
@@ -528,22 +589,64 @@ def _draft_mtp_block(
             need_conf=need_conf,
             short_cand_idx=short_cand_idx,
             short_gate_prob=short_gate_prob,
+            lookup_cand_idxs=cand_idxs,
+            top2_out=(t2_box if want_tree else None),
         )
-        assert short_ok is not None
-        to_eval: list[mx.array] = [short_ok, tok0, z]
+        meta["steps_run"] += 1
+        assert gate_info is not None
+        to_eval: list[mx.array] = [gate_info, tok0, z]
         if conf0 is not None:
             to_eval.append(conf0)
+        if t2_box:
+            to_eval.extend([t2_box[0][0], t2_box[0][1]])
         mx.eval(*to_eval)
-        if bool(short_ok.item()):
-            meta["short_accepted"] = True
-            rest_embs = _embed_ids(runtime, hot_embed, [short_cand])
-            verify_embs = mx.concatenate([emb0, rest_embs], axis=1)
-            return list(short_cand), verify_embs, [], [], meta
-
-        # Gate rejected: reuse step 0's exact MTP output with zero wasted work.
-        meta["short_rejected"] = True
-        draft_embs.append(emb0)
         tok0_int = int(tok0.item())
+        p0_val = float(conf0.item()) if conf0 is not None else 1.0
+        if t2_box:
+            step0_top2 = (int(t2_box[0][0].item()), float(t2_box[0][1].item()))
+
+        chosen_span: list[int] | None = None
+        if valid_lookup:
+            gi_np = np.asarray(gate_info, dtype=np.float32)
+            best_score = -1.0
+            best_item: tuple[int, int, list[int]] | None = None
+            best_hedge_score = -1.0
+            best_hedge_item: tuple[int, int, list[int]] | None = None
+            for b_idx, (mlen, ep, span, p_th) in enumerate(valid_lookup):
+                pr = float(gi_np[b_idx, 0])
+                rk = int(gi_np[b_idx, 1])
+                passes_direct = (rk == 0) or (
+                    rk < 3 and pr >= p_th and (not want_tree or pr >= 0.65)
+                )
+                if passes_direct and pr > best_score:
+                    best_score = pr
+                    best_item = (mlen, ep, span)
+                elif (
+                    want_tree
+                    and int(span[0]) != tok0_int
+                    and ((rk < 3 and pr >= p_th) or (pr >= 0.16 and p0_val < 0.82))
+                    and pr > best_hedge_score
+                ):
+                    best_hedge_score = pr
+                    best_hedge_item = (mlen, ep, span)
+            if best_item is not None:
+                meta["chosen_mlen"], meta["chosen_ep"], chosen_span = best_item
+            elif best_hedge_item is not None:
+                # Uncertain non-top1 lookup match: hedge with a compact 2-branch Lookup-MTP tree!
+                hedge_cand = best_hedge_item
+        elif bool(gate_info.item()):
+            chosen_span = list(short_cand) if short_cand is not None else None
+
+        if chosen_span is not None:
+            meta["short_accepted"] = True
+            rest_embs = _embed_ids(runtime, hot_embed, [chosen_span])
+            verify_embs = mx.concatenate([emb0, rest_embs], axis=1)
+            return list(chosen_span), verify_embs, [], [], meta
+
+        # Gate rejected (or deferred into 2-branch hedge tree): reuse step 0's exact MTP output.
+        if hedge_cand is None:
+            meta["short_rejected"] = True
+        draft_embs.append(emb0)
         next_emb = _embed_ids(runtime, hot_embed, [[tok0_int]])
         if tok0_int == eos_id:
             verify_embs = mx.concatenate([emb0, next_emb], axis=1)
@@ -551,14 +654,69 @@ def _draft_mtp_block(
 
         if not can_chain:
             draft_ids.append(tok0_int)
+            p0 = p0_val
+            cum_conf = p0
+            mrsp_probs.append(cum_conf)
+            if (
+                hedge_cand is None
+                and not sampling
+                and lookup_obj is not None
+                and graft_limit > 0
+                and max_draft >= 2
+                and p0 >= 0.55
+            ):
+                g_lim = min(graft_limit, max_draft - 1)
+                g_len, g_ep, g_span = lookup_obj.propose_graft(tok0_int, g_lim, min_len=5)
+                if g_len >= 5 and g_span:
+                    if eos_id is not None and eos_id in g_span:
+                        g_span = g_span[: g_span.index(eos_id) + 1]
+                    graft_embs = _embed_ids(runtime, hot_embed, [g_span])
+                    draft_ids.extend(g_span)
+                    for _ in g_span:
+                        cum_conf *= 0.90
+                        mrsp_probs.append(cum_conf)
+                    meta["graft_accepted"] = True
+                    meta["chosen_ep"] = g_ep
+                    meta["chosen_mlen"] = g_len
+                    meta["mrsp_probs"] = mrsp_probs
+                    verify_embs = mx.concatenate([emb0, next_emb, graft_embs], axis=1)
+                    return draft_ids, verify_embs, draft_q_idxs, draft_probs, meta
+            if hedge_cand is not None:
+                # Cap MTP primary branch so total hedge tree stays <= 7 nodes (max_stack = 1).
+                k_max = min(k_max, 3)
             if confidence_policy is not None and conf0 is not None:
-                p0 = float(conf0.item())
-                cum_conf = p0
                 if not confidence_policy.should_continue_step(1, p0, cum_conf, max_draft):
                     meta["early_exit"] = 1 < k_base
+                    if hedge_cand is not None:
+                        h_mlen, h_ep, h_span = hedge_cand
+                        lu_br = h_span[: min(len(h_span), 3, max_draft)]
+                        tree = build_dfs_tree(token, [draft_ids, lu_br])
+                        meta["spec_tree"] = tree
+                        meta["tree_kind"] = "hedge"
+                        meta["chosen_mlen"] = h_mlen
+                        meta["chosen_ep"] = h_ep
+                        meta["hedge_lookup_branch"] = lu_br
+                        verify_embs = _embed_ids(runtime, hot_embed, [list(tree.tokens)])
+                        return list(tree.tokens[1:]), verify_embs, [], [], meta
+                    if want_tree and step0_top2 is not None:
+                        tok2, p2 = step0_top2
+                        tau_sib = (
+                            confidence_policy.tau_sibling()
+                            if isinstance(confidence_policy, DinkelbachStoppingPolicy)
+                            else 0.24
+                        )
+                        if tok2 != draft_ids[0] and p2 >= tau_sib:
+                            tree = build_dfs_tree(token, [draft_ids, [tok2]])
+                            emb_tok2 = _embed_ids(runtime, hot_embed, [[tok2]])
+                            verify_embs = mx.concatenate([emb0, next_emb, emb_tok2], axis=1)
+                            meta["spec_tree"] = tree
+                            meta["tree_kind"] = "fork"
+                            return list(tree.tokens[1:]), verify_embs, [], [], meta
                     verify_embs = mx.concatenate([emb0, next_emb], axis=1)
+                    if not sampling:
+                        meta["mrsp_probs"] = mrsp_probs
                     return draft_ids, verify_embs, draft_q_idxs, draft_probs, meta
-            if k_base == 1 and confidence_policy is None:
+            if k_base == 1 and confidence_policy is None and hedge_cand is None:
                 verify_embs = mx.concatenate([emb0, next_emb], axis=1)
                 return draft_ids, verify_embs, draft_q_idxs, draft_probs, meta
         else:
@@ -598,6 +756,7 @@ def _draft_mtp_block(
                 draft_probs=draft_probs,
                 need_conf=need_conf and k_max > k_base,
             )
+            meta["steps_run"] += 1
             draft_tok_mxs.append(tok_d)
             if conf_d is not None:
                 draft_conf_mxs.append(conf_d)
@@ -713,11 +872,12 @@ def _draft_mtp_block(
                     verify_embs = verify_embs[:, : first_cut + 1]
         return draft_ids, verify_embs, draft_q_idxs, draft_probs, meta
 
-    # Per-step sync path (when HotEmbedCache is disabled): supports zero-extra-sync early exit and extension.
+    # Per-step sync path (supports Dinkelbach optimal stopping, Mid-Tree SA-IS grafting, and compact trees).
     cur_emb = emb0 if start_j == 0 else next_emb
     assert cur_emb is not None
     for j in range(start_j, k_max):
         draft_embs.append(cur_emb)
+        t2_box = []
         tok_d, z, conf_d, _ = _draft_one_step(
             runtime,
             draft_head,
@@ -735,20 +895,56 @@ def _draft_mtp_block(
             draft_q_idxs=draft_q_idxs,
             draft_probs=draft_probs,
             need_conf=need_conf,
+            top2_out=(t2_box if (j == 0 and want_tree) else None),
         )
+        meta["steps_run"] += 1
         step_eval: list[mx.array] = [tok_d, z]
         if conf_d is not None:
             step_eval.append(conf_d)
+        if t2_box:
+            step_eval.extend([t2_box[0][0], t2_box[0][1]])
         mx.eval(*step_eval, draft_state.cache)
         tid = int(tok_d.item())
+        if j == 0 and t2_box:
+            step0_top2 = (int(t2_box[0][0].item()), float(t2_box[0][1].item()))
         draft_ids.append(tid)
         cur_emb = _embed_ids(runtime, hot_embed, [[tid]])
         if eos_id is not None and tid == eos_id:
             break
         step_done = j + 1
+        p_j = float(conf_d.item()) if conf_d is not None else 1.0
+        cum_conf *= p_j
+        mrsp_probs.append(cum_conf)
+
+        # Mid-Tree SA-IS Grafting (Track 4 Section 5.2): when no root match hit and MTP drafts
+        # a confident d_1 (p_1 >= 0.55), graft a >=5-token verbatim suffix at 0 extra MTP steps!
+        if (
+            step_done == 1
+            and hedge_cand is None
+            and not sampling
+            and lookup_obj is not None
+            and graft_limit > 0
+            and max_draft >= 2
+            and p_j >= 0.55
+        ):
+            g_lim = min(graft_limit, max_draft - 1)
+            g_len, g_ep, g_span = lookup_obj.propose_graft(tid, g_lim, min_len=5)
+            if g_len >= 5 and g_span:
+                if eos_id is not None and eos_id in g_span:
+                    g_span = g_span[: g_span.index(eos_id) + 1]
+                graft_embs = _embed_ids(runtime, hot_embed, [g_span])
+                draft_ids.extend(g_span)
+                for _ in g_span:
+                    cum_conf *= 0.90
+                    mrsp_probs.append(cum_conf)
+                meta["graft_accepted"] = True
+                meta["chosen_ep"] = g_ep
+                meta["chosen_mlen"] = g_len
+                meta["mrsp_probs"] = mrsp_probs
+                verify_embs = mx.concatenate([*draft_embs, cur_emb, graft_embs], axis=1)
+                return draft_ids, verify_embs, draft_q_idxs, draft_probs, meta
+
         if confidence_policy is not None and conf_d is not None:
-            p_j = float(conf_d.item())
-            cum_conf *= p_j
             if not confidence_policy.should_continue_step(step_done, p_j, cum_conf, max_draft):
                 if step_done < k_base:
                     meta["early_exit"] = True
@@ -761,6 +957,39 @@ def _draft_mtp_block(
         if len(draft_ids) > k_base:
             meta["extended"] = True
 
+    # Pattern 1: Compact 2-Branch Unified Lookup-MTP Hedge Tree (T <= 7, max_stack = 1, 0 cooldown)
+    if hedge_cand is not None and draft_ids:
+        h_mlen, h_ep, h_span = hedge_cand
+        lu_cap = min(len(h_span), max(1, 7 - 1 - len(draft_ids)), max_draft)
+        lu_br = h_span[:lu_cap]
+        if lu_br and lu_br[0] != draft_ids[0]:
+            tree = build_dfs_tree(token, [draft_ids, lu_br])
+            meta["spec_tree"] = tree
+            meta["tree_kind"] = "hedge"
+            meta["chosen_mlen"] = h_mlen
+            meta["chosen_ep"] = h_ep
+            meta["hedge_lookup_branch"] = lu_br
+            verify_embs = _embed_ids(runtime, hot_embed, [list(tree.tokens)])
+            return list(tree.tokens[1:]), verify_embs, [], [], meta
+
+    # Pattern 2: Selective Depth-1 Sibling Fork on greedy pure MTP (0 extra MTP steps, max_stack = 1)
+    if want_tree and step0_top2 is not None and draft_ids and len(draft_ids) + 2 <= 8:
+        tok2, p2 = step0_top2
+        tau_sib = (
+            confidence_policy.tau_sibling()
+            if isinstance(confidence_policy, DinkelbachStoppingPolicy)
+            else 0.30
+        )
+        if tok2 != draft_ids[0] and p2 >= tau_sib:
+            tree = build_dfs_tree(token, [draft_ids, [tok2]])
+            emb_tok2 = _embed_ids(runtime, hot_embed, [[tok2]])
+            verify_embs = mx.concatenate([*draft_embs, cur_emb, emb_tok2], axis=1)
+            meta["spec_tree"] = tree
+            meta["tree_kind"] = "fork"
+            return list(tree.tokens[1:]), verify_embs, [], [], meta
+
+    if not sampling and len(mrsp_probs) == len(draft_ids) + 1:
+        meta["mrsp_probs"] = mrsp_probs
     verify_embs = mx.concatenate([*draft_embs, cur_emb], axis=1)
     return draft_ids, verify_embs, draft_q_idxs, draft_probs, meta
 
@@ -770,6 +999,9 @@ def _verify_and_commit(
     state: ModelState,
     candidates: list[int],
     candidate_embs: mx.array,
+    *,
+    mrsp_probs: list[float] | None = None,
+    mrsp_tau: float = 0.45,
 ) -> tuple[mx.array, ModelState, bool, dict[str, mx.array]]:
     """Run target forward on `candidate_embs` with O(1) GDP journaling and in-place DSA KV donation."""
     c = runtime.config
@@ -792,6 +1024,15 @@ def _verify_and_commit(
                     ".attention.v.scale",
                     ".indexer.",
                     ".indexer..scale",
+                    ".gpu_lru_tags",
+                    ".gpu_lru_stamps",
+                    ".gpu_lru_step",
+                    ".gpu_lru_y",
+                    ".gpu_lru_i",
+                    ".gpu_lru_k",
+                    ".gpu_lru_ks",
+                    ".gpu_lru_v",
+                    ".gpu_lru_vs",
                 )
             ):
                 gdp_backup[k] = v
@@ -805,10 +1046,117 @@ def _verify_and_commit(
         live_q_cov=state.live_q_cov,
         live_kv_enabled=state.live_kv_enabled,
         live_kv_mode=state.live_kv_mode,
+        live_idx_enabled=state.live_idx_enabled,
     )
     state.cache = {}
-    check = runtime.target.run(candidate_embs, work)
+    if mrsp_probs is not None and getattr(runtime.target, "bank", None) is not None:
+        check = runtime.target.run(
+            candidate_embs, work, mrsp_probs=mrsp_probs, mrsp_tau=mrsp_tau
+        )
+    else:
+        check = runtime.target.run(candidate_embs, work)
     return check, work, has_gdp, gdp_backup
+
+
+def _verify_tree(
+    runtime: Any,
+    state: ModelState,
+    tree: SpecTree,
+    tree_embs: mx.array,
+) -> tuple[mx.array, ModelState, bool, dict[str, mx.array]]:
+    """Run exact single-pass tree verification with DFS-stack GDP journaling and in-place DSA KV."""
+    c = runtime.config
+    has_gdp = any(kind == "M" for _, kind, _ in c.blocks)
+    gdp_backup: dict[str, mx.array] = {}
+    if has_gdp:
+        for k, v in state.cache.items():
+            if not k.endswith(
+                (
+                    ".attention.k",
+                    ".attention.k.scale",
+                    ".attention.v",
+                    ".attention.v.scale",
+                    ".indexer.",
+                    ".indexer..scale",
+                    ".gpu_lru_tags",
+                    ".gpu_lru_stamps",
+                    ".gpu_lru_step",
+                    ".gpu_lru_y",
+                    ".gpu_lru_i",
+                    ".gpu_lru_k",
+                    ".gpu_lru_ks",
+                    ".gpu_lru_v",
+                    ".gpu_lru_vs",
+                )
+            ):
+                gdp_backup[k] = v
+    tree_meta = {
+        "parents": mx.array(tree.parents, dtype=mx.int8),
+        "child_counts": mx.array(tree.child_counts, dtype=mx.uint8),
+        "tree_mask": mx.array(tree.tree_mask, dtype=mx.uint16),
+        "max_stack": int(tree.max_stack),
+    }
+    work = ModelState(
+        state.position,
+        state.cache,
+        journal={} if has_gdp else None,
+        mixer_chunk=state.mixer_chunk,
+        live_kv=state.live_kv,
+        live_idx=state.live_idx,
+        live_q_cov=state.live_q_cov,
+        live_kv_enabled=state.live_kv_enabled,
+        live_kv_mode=state.live_kv_mode,
+        live_idx_enabled=state.live_idx_enabled,
+        tree_meta=tree_meta,
+    )
+    state.cache = {}
+    check = runtime.target.run(tree_embs, work)
+    work.tree_meta = None
+    return check, work, has_gdp, gdp_backup
+
+
+def _commit_verified_tree_state(
+    runtime: Any,
+    state: ModelState,
+    work: ModelState,
+    tree_embs: mx.array,
+    path_nodes: list[int],
+    check: mx.array,
+    *,
+    has_gdp: bool,
+    gdp_backup: dict[str, mx.array],
+) -> tuple[mx.array, ModelState]:
+    """Bit-exact commit of ANY accepted tree path across GDP deltas and DSA KV/indexer tails."""
+    c = len(path_nodes)
+    path_mx = mx.array(path_nodes, dtype=mx.int32)
+    if has_gdp:
+        if work.journal:
+            for name, history in work.journal.items():
+                if isinstance(history, tuple) and history[0] == "tree_delta":
+                    _, old_st, flog, klog, elog = history
+                    work.cache[name] = metal.gdp_replay_deltas_path(
+                        old_st, flog, klog, elog, path_mx
+                    )
+                elif isinstance(history, tuple) and history[0] == "tree_win_delta":
+                    _, old_win, wlog = history
+                    path_w = wlog[path_mx].swapaxes(0, 1)
+                    work.cache[name] = mx.contiguous(
+                        mx.concatenate([old_win, path_w], axis=1)[:, c:]
+                    )
+        else:
+            work.journal = None
+            work.position = state.position
+            work.cache.update(gdp_backup)
+            replay = runtime.target.run(tree_embs[:, path_mx, :], work)
+            return replay, work
+    compact_dsa_tree_path(work, state.position, path_nodes)
+    work.journal = None
+    check_path = (
+        check[:, :c, :]
+        if path_nodes == list(range(c))
+        else check[:, path_mx, :]
+    )
+    return check_path, work
 
 
 def _commit_verified_state(
@@ -822,9 +1170,11 @@ def _commit_verified_state(
     *,
     has_gdp: bool,
     gdp_backup: dict[str, mx.array],
+    orig_len: int | None = None,
 ) -> tuple[mx.array, ModelState]:
     """Commit `count` verified tokens cleanly, rolling back GDP state via O(1) journal or exact replay."""
-    if count != len(candidates):
+    expected_len = len(candidates) if orig_len is None else int(orig_len)
+    if count != expected_len:
         if not has_gdp:
             work.position = state.position + count
         elif work.journal:
@@ -832,17 +1182,19 @@ def _commit_verified_state(
             for name, history in work.journal.items():
                 if isinstance(history, tuple) and history[0] == "delta":
                     _, old_st, flog, klog, elog = history
-                    work.cache[name] = metal.gdp_replay_deltas(
-                        old_st, flog, klog, elog, count
-                    )
+                    if count < int(flog.shape[0]) + 1:
+                        work.cache[name] = metal.gdp_replay_deltas(
+                            old_st, flog, klog, elog, count
+                        )
                 elif isinstance(history, tuple) and history[0] == "win_delta":
                     _, old_win, wlog = history
-                    work.cache[name] = mx.contiguous(
-                        mx.concatenate(
-                            [old_win, wlog[:count].swapaxes(0, 1)], axis=1
-                        )[:, count:]
-                    )
-                else:
+                    if count < int(wlog.shape[0]) + 1:
+                        work.cache[name] = mx.contiguous(
+                            mx.concatenate(
+                                [old_win, wlog[:count].swapaxes(0, 1)], axis=1
+                            )[:, count:]
+                        )
+                elif count < len(history):
                     work.cache[name] = history[count - 1]
         else:
             # Append-only DSA caches only need the logical cursor rewound; restore GDP states and replay.
@@ -936,30 +1288,54 @@ def generate_optimized(
         if auto_depth
         else max(1, int(draft_steps))
     )
-    confidence_policy = (
-        DraftConfidencePolicy(
-            base_steps=base_steps,
-            max_steps=min(5, max(base_steps, 5)),
-            extend_cum_threshold=0.75,
-            extend_step_threshold=0.80,
-            early_exit_step_threshold=0.25,
-            early_exit_cum_threshold=0.20,
-        )
-        if (auto_depth and use_mtp and base_steps >= 2)
-        else None
-    )
+    ctx_len = int(len(prompt_arr))
+    use_dinkelbach = os.environ.get("LAMQ_M5_DINKELBACH", "1") != "0"
+    confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None
+    if auto_depth and use_mtp and base_steps >= 2:
+        if use_dinkelbach:
+            confidence_policy = DinkelbachStoppingPolicy(
+                base_steps=base_steps,
+                max_steps=min(7, max(base_steps, 7)) if ctx_len <= 8192 else min(6, max(base_steps, 6)),
+                ctx_len=ctx_len,
+            )
+        else:
+            confidence_policy = DraftConfidencePolicy(
+                base_steps=base_steps,
+                max_steps=min(5, max(base_steps, 5)),
+                extend_cum_threshold=0.75,
+                extend_step_threshold=0.80,
+                early_exit_step_threshold=0.25,
+                early_exit_cum_threshold=0.20,
+            )
+    else:
+        confidence_policy = None
 
     use_lookup = bool(use_prompt_lookup) and image is None and max_lookup > 0
     lookup: PromptLookup | None = None
     lookup_checks = 0
     lookup_matches = 0
-    lookup_steps = min(max_lookup, 7)
+    # Context-aware Dinkelbach lookup caps (Track 4 Section 5.2)
+    base_lookup_cap = min(max_lookup, 7 if ctx_len <= 8192 else 5)
+    streak_lookup_cap = min(max_lookup, 14 if ctx_len <= 8192 else 7)
+    graft_cap = 3 if ctx_len <= 8192 else 2
+    lookup_steps = base_lookup_cap
     lookup_streak = 0
     short_lookup_checks = 0
     short_lookup_matches = 0
+    graft_checks = 0
+    graft_matches = 0
+    mrsp_pruned = 0
+    tree_checks = 0
+    tree_alt_wins = 0
+    tree_accepted = 0
     mtp_blocks = 0
     mtp_early_exits = 0
     mtp_extended_blocks = 0
+    allow_tree_verify = (
+        os.environ.get("LAMQ_M5_TREE_VERIFY", "0") == "1"
+        and bool(getattr(runtime.target, "supports_tree_verify", False))
+        and not sampling
+    )
 
     prefill_t0 = time.perf_counter()
     h, state, draft_state, stats.cached_tokens = _prefill_prompt_optimized(
@@ -1008,14 +1384,34 @@ def generate_optimized(
                 mark = draft_state.position
                 max_prop = remaining - 1
                 was_cooling = bool(lookup is not None and lookup.in_cooldown)
-                long_limit = min(max_prop, max_lookup)
-                guesses = lookup.propose(long_limit) if (lookup is not None and long_limit >= 1) else []
+                # Direct un-gated long lookup for active streaks, short contexts (<=8K), or no-MTP.
+                # At long contexts (>8K) on non-streak matches, gate through pinned MTP-1 below!
+                allow_direct_long = (
+                    (lookup is not None)
+                    and (not use_mtp or lookup_streak >= 1 or ctx_len <= 8192)
+                )
+                long_limit = min(
+                    max_prop,
+                    max_lookup if ctx_len <= 8192 else streak_lookup_cap,
+                )
+                guesses = (
+                    lookup.propose(long_limit)
+                    if (allow_direct_long and long_limit >= 1)
+                    else []
+                )
                 if guesses and lookup is not None and lookup.last_match_len < 20 and len(guesses) > lookup_steps:
                     guesses = guesses[:lookup_steps]
                 from_history = bool(guesses)
                 from_short_history = False
+                from_graft = False
+                spec_tree: SpecTree | None = None
+                tree_kind: str | None = None
+                hedge_lookup_branch: list[int] | None = None
                 draft_q_idxs: list[mx.array] = []
                 draft_probs: list[mx.array] = []
+                mrsp_probs_cur: list[float] | None = None
+                draft_t0 = time.perf_counter()
+                draft_steps_run = 0
 
                 if from_history:
                     if eos_id is not None and eos_id in guesses:
@@ -1023,6 +1419,7 @@ def generate_optimized(
                     lookup_checks += 1
                     candidates = [token, *guesses]
                     candidate_embs = _embed_ids(runtime, active_hot_embed, [candidates])
+                    # Never MRSP-prune active verbatim lookup streaks (acceptance ~90-100%).
                 elif not use_mtp:
                     # No long lookup hit and no MTP companion: single target decode step.
                     emb = _embed_ids(runtime, active_hot_embed, [[token]])
@@ -1046,20 +1443,32 @@ def generate_optimized(
                     _check_capacity_step(time.perf_counter() - cycle_t0)
                     continue
                 else:
+                    lookup_cands: list[tuple[int, int, list[int], float]] | None = None
                     short_cand: list[int] | None = None
                     short_gate_prob = 0.25
-                    if lookup is not None and not was_cooling and max_prop >= 4:
-                        s_lim = min(max_prop, min(max_lookup, 7))
-                        short_cand = lookup.propose_short(s_lim)
-                        if short_cand:
-                            matched = lookup.last_short_match_len
-                            if matched >= 8:
-                                short_gate_prob = 0.15
-                            else:
-                                short_cand = short_cand[: min(5, len(short_cand))]
-                            if eos_id is not None and eos_id in short_cand:
-                                short_cand = short_cand[: short_cand.index(eos_id) + 1]
-
+                    if lookup is not None and not was_cooling and max_prop >= 3:
+                        s_lim = min(max_prop, base_lookup_cap)
+                        # Multi-match SA-IS (up to 2 distinct continuations, down to n>=3!)
+                        min_m = 3 if ctx_len <= 8192 else 5
+                        raw_multi = lookup.propose_multi(s_lim, min_len=min_m, max_branches=2)
+                        if raw_multi:
+                            built_cands: list[tuple[int, int, list[int], float]] = []
+                            for mlen, ep, sp in raw_multi:
+                                if mlen >= 12:
+                                    p_th, sp_cap = 0.20, base_lookup_cap
+                                elif mlen >= 8:
+                                    p_th, sp_cap = 0.15, min(base_lookup_cap, 6)
+                                elif mlen >= 5:
+                                    p_th, sp_cap = 0.25, min(base_lookup_cap, 5)
+                                else:
+                                    p_th, sp_cap = 0.45, min(base_lookup_cap, 4)
+                                sp = sp[: min(len(sp), sp_cap)]
+                                if eos_id is not None and eos_id in sp:
+                                    sp = sp[: sp.index(eos_id) + 1]
+                                if sp:
+                                    built_cands.append((mlen, ep, sp, p_th))
+                            if built_cands:
+                                lookup_cands = built_cands
                     guesses, candidate_embs, draft_q_idxs, draft_probs, dmeta = _draft_mtp_block(
                         runtime,
                         active_draft_head,
@@ -1081,13 +1490,39 @@ def generate_optimized(
                         confidence_policy=confidence_policy,
                         short_cand=short_cand,
                         short_gate_prob=short_gate_prob,
+                        lookup_cands=lookup_cands,
+                        lookup_obj=lookup if not was_cooling else None,
+                        graft_limit=graft_cap if (not sampling and lookup is not None and not was_cooling) else 0,
+                        allow_tree=allow_tree_verify,
                     )
-                    if dmeta["short_accepted"]:
+                    draft_steps_run = int(dmeta.get("steps_run", 0))
+                    mrsp_probs_cur = dmeta.get("mrsp_probs")
+                    spec_tree = dmeta.get("spec_tree")
+                    tree_kind = dmeta.get("tree_kind")
+                    hedge_lookup_branch = dmeta.get("hedge_lookup_branch")
+                    if spec_tree is not None:
+                        tree_checks += 1
+                        mtp_blocks += 1
+                    elif dmeta["short_accepted"]:
                         assert lookup is not None
-                        lookup.confirm_short()
+                        if dmeta["chosen_ep"]:
+                            lookup.set_cursor(int(dmeta["chosen_ep"]))
+                        else:
+                            lookup.confirm_short()
                         from_short_history = True
-                        short_lookup_checks += 1
+                        if int(dmeta.get("chosen_mlen", 0)) < 12:
+                            short_lookup_checks += 1
                         lookup_checks += 1
+                        if not sampling:
+                            mrsp_probs_cur = [1.0] + [0.90 ** (idx + 1) for idx in range(len(guesses))]
+                    elif dmeta["graft_accepted"]:
+                        assert lookup is not None
+                        if dmeta["chosen_ep"]:
+                            lookup.set_cursor(int(dmeta["chosen_ep"]))
+                        from_graft = True
+                        graft_checks += 1
+                        lookup_checks += 1
+                        mtp_blocks += 1
                     else:
                         if dmeta["short_rejected"] and lookup is not None:
                             lookup.reject_short()
@@ -1097,139 +1532,253 @@ def generate_optimized(
                         if dmeta["extended"]:
                             mtp_extended_blocks += 1
                     candidates = [token, *guesses]
+                draft_s = time.perf_counter() - draft_t0
 
-                depth = len(guesses)
-                is_lookup_proposal = from_history or from_short_history
-                check, work, has_gdp, gdp_backup = _verify_and_commit(
-                    runtime, state, candidates, candidate_embs
-                )
-                v_logits = _score_full_logits(
-                    runtime,
-                    active_draft_head,
-                    check,
-                    pruned=can_prune_full,
-                    extra_seeds=guesses,
-                    log_margin=full_margin,
-                )[0]
-
-                if not sampling:
+                if spec_tree is not None:
+                    verify_t0 = time.perf_counter()
+                    check, work, has_gdp, gdp_backup = _verify_tree(
+                        runtime, state, spec_tree, candidate_embs
+                    )
+                    v_logits = _score_full_logits(
+                        runtime,
+                        active_draft_head,
+                        check,
+                        pruned=can_prune_full,
+                        extra_seeds=list(spec_tree.tokens[1:]),
+                        log_margin=full_margin,
+                    )[0]
                     winners = mx.argmax(v_logits, axis=-1)
                     mx.eval(winners, work.cache)
-                    predictions = winners.tolist()
-                    accepted = next(
-                        (i for i, g in enumerate(guesses) if g != predictions[i]), depth
+                    produced, path_nodes = verify_tree_greedy(spec_tree, winners.tolist())
+                    verify_s = time.perf_counter() - verify_t0
+
+                    accepted = len(path_nodes) - 1
+                    stats.blocks += 1
+                    stats.proposed += spec_tree.size - 1
+                    stats.accepted += accepted
+                    tree_accepted += accepted
+                    if len(path_nodes) >= 2 and path_nodes != list(range(len(path_nodes))):
+                        tree_alt_wins += 1
+                    if (
+                        tree_kind == "hedge"
+                        and hedge_lookup_branch
+                        and lookup is not None
+                        and accepted >= 1
+                        and produced[0] == hedge_lookup_branch[0]
+                    ):
+                        lookup_checks += 1
+                        lookup_matches += accepted
+                        if dmeta.get("chosen_ep"):
+                            lookup.set_cursor(int(dmeta["chosen_ep"]))
+                        if accepted >= len(hedge_lookup_branch) and accepted >= 2:
+                            lookup_streak = 1
+                            lookup_steps = base_lookup_cap
+
+                    prev_h = h
+                    count = len(path_nodes)
+                    check_path, state = _commit_verified_tree_state(
+                        runtime,
+                        state,
+                        work,
+                        candidate_embs,
+                        path_nodes,
+                        check,
+                        has_gdp=has_gdp,
+                        gdp_backup=gdp_backup,
                     )
-                    produced = guesses[:accepted] + [int(predictions[accepted])]
+                    if use_mtp:
+                        kv_step = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
+                        draft_state.position = mark + 1
+                        if accepted > 0:
+                            path_tail_mx = mx.array(path_nodes[1:], dtype=mx.int32)
+                            kv_step(
+                                candidate_embs[:, path_tail_mx, :],
+                                check_path[:, :accepted],
+                                draft_state,
+                            )
+                    h = check_path[:, -1:]
+                    if isinstance(confidence_policy, DinkelbachStoppingPolicy):
+                        confidence_policy.record_cycle(
+                            verify_t=spec_tree.size,
+                            emitted=len(produced),
+                            cycle_ms=(time.perf_counter() - cycle_t0) * 1e3,
+                            verify_ms=verify_s * 1e3,
+                            draft_steps=draft_steps_run,
+                            draft_ms=draft_s * 1e3,
+                        )
                 else:
-                    props_mx = mx.array(guesses, dtype=mx.int32)
-                    if is_lookup_proposal:
-                        if use_sparse:
+                    orig_cand_len = len(candidates)
+                    is_lookup_proposal = from_history or from_short_history or from_graft
+                    tau_cur = (
+                        confidence_policy.tau_chain(max(1, len(guesses) - 1))
+                        if isinstance(confidence_policy, DinkelbachStoppingPolicy)
+                        else 0.45
+                    )
+                    verify_t0 = time.perf_counter()
+                    check, work, has_gdp, gdp_backup = _verify_and_commit(
+                        runtime,
+                        state,
+                        candidates,
+                        candidate_embs,
+                        mrsp_probs=mrsp_probs_cur if (not sampling) else None,
+                        mrsp_tau=tau_cur,
+                    )
+                    # If MRSP pruned cold-bomb tail token(s) at L5/L9, trim candidate arrays cleanly!
+                    t_actual = int(check.shape[1])
+                    if t_actual < orig_cand_len:
+                        mrsp_pruned += orig_cand_len - t_actual
+                        candidates = candidates[:t_actual]
+                        guesses = guesses[: t_actual - 1]
+                        candidate_embs = candidate_embs[:, :t_actual]
+                    depth = len(guesses)
+                    v_logits = _score_full_logits(
+                        runtime,
+                        active_draft_head,
+                        check,
+                        pruned=can_prune_full,
+                        extra_seeds=guesses,
+                        log_margin=full_margin,
+                    )[0]
+
+                    if not sampling:
+                        winners = mx.argmax(v_logits, axis=-1)
+                        mx.eval(winners, work.cache)
+                        predictions = winners.tolist()
+                        accepted = next(
+                            (i for i, g in enumerate(guesses) if g != predictions[i]), depth
+                        )
+                        produced = guesses[:accepted] + [int(predictions[accepted])]
+                    else:
+                        props_mx = mx.array(guesses, dtype=mx.int32)
+                        if is_lookup_proposal:
+                            if use_sparse:
+                                pi, pp = nano_probabilities_sparse(v_logits, temp, min_p, top_p, top_k)
+                                produced, accepted = verify_deterministic_sparse(
+                                    props_mx, pi, pp, key=next_key()
+                                )
+                            else:
+                                p = nano_probabilities(v_logits, temp, min_p, top_p, top_k)
+                                produced, accepted = verify_deterministic(
+                                    props_mx, p, key=next_key()
+                                )
+                        elif use_sparse:
                             pi, pp = nano_probabilities_sparse(v_logits, temp, min_p, top_p, top_k)
-                            produced, accepted = verify_deterministic_sparse(
-                                props_mx, pi, pp, key=next_key()
+                            produced, accepted = verify_sampled_sparse(
+                                props_mx,
+                                mx.stack(draft_q_idxs),
+                                mx.stack(draft_probs),
+                                pi,
+                                pp,
+                                key=next_key(),
+                            )
+                        elif use_subset:
+                            assert active_draft_head is not None
+                            p = nano_probabilities(v_logits, temp, min_p, top_p, top_k)
+                            produced, accepted = verify_sampled_subset(
+                                props_mx,
+                                mx.stack(draft_q_idxs),
+                                mx.stack(draft_probs),
+                                active_draft_head.draft_vocab_ids,
+                                p,
+                                key=next_key(),
                             )
                         else:
                             p = nano_probabilities(v_logits, temp, min_p, top_p, top_k)
-                            produced, accepted = verify_deterministic(
-                                props_mx, p, key=next_key()
+                            produced, accepted = verify_sampled(
+                                props_mx, mx.stack(draft_probs), p, key=next_key()
                             )
-                    elif use_sparse:
-                        pi, pp = nano_probabilities_sparse(v_logits, temp, min_p, top_p, top_k)
-                        produced, accepted = verify_sampled_sparse(
-                            props_mx,
-                            mx.stack(draft_q_idxs),
-                            mx.stack(draft_probs),
-                            pi,
-                            pp,
-                            key=next_key(),
-                        )
-                    elif use_subset:
-                        assert active_draft_head is not None
-                        p = nano_probabilities(v_logits, temp, min_p, top_p, top_k)
-                        produced, accepted = verify_sampled_subset(
-                            props_mx,
-                            mx.stack(draft_q_idxs),
-                            mx.stack(draft_probs),
-                            active_draft_head.draft_vocab_ids,
-                            p,
-                            key=next_key(),
-                        )
-                    else:
-                        p = nano_probabilities(v_logits, temp, min_p, top_p, top_k)
-                        produced, accepted = verify_sampled(
-                            props_mx, mx.stack(draft_probs), p, key=next_key()
-                        )
-                    mx.eval(work.cache)
+                        mx.eval(work.cache)
+                    verify_s = time.perf_counter() - verify_t0
 
-                stats.blocks += 1
-                stats.proposed += depth
-                stats.accepted += accepted
+                    stats.blocks += 1
+                    stats.proposed += depth
+                    stats.accepted += accepted
 
-                if from_history:
-                    assert lookup is not None
-                    lookup_matches += accepted
-                    if accepted == depth:
-                        if depth >= 11:
-                            lookup_streak += 1
-                            lookup_steps = min(max_lookup, 15)
-                        elif depth >= 7:
-                            lookup_streak += 1
-                            lookup_steps = min(max_lookup, 11) if lookup_streak >= 2 else min(max_lookup, 7)
+                    if from_history:
+                        assert lookup is not None
+                        lookup_matches += accepted
+                        if accepted == depth:
+                            if depth >= 11:
+                                lookup_streak += 1
+                                lookup_steps = streak_lookup_cap
+                            elif depth >= base_lookup_cap:
+                                lookup_streak += 1
+                                lookup_steps = streak_lookup_cap if lookup_streak >= 2 else base_lookup_cap
+                            else:
+                                lookup_streak = 0
+                                lookup_steps = base_lookup_cap
                         else:
                             lookup_streak = 0
-                            lookup_steps = min(max_lookup, 7)
-                    else:
-                        lookup_streak = 0
-                        lookup_steps = min(max_lookup, 7)
-                        if accepted < min(base_steps, (depth + 1) // 2):
-                            lookup.reject()
-                elif from_short_history:
-                    assert lookup is not None
-                    short_lookup_matches += accepted
-                    lookup_matches += accepted
-                    if accepted == depth:
-                        lookup_streak = 1 if depth >= 7 else 0
-                        lookup_steps = min(max_lookup, 7)
-                    else:
-                        lookup_streak = 0
-                        lookup_steps = min(max_lookup, 7)
-                        if accepted < 2:
-                            lookup.reject()
+                            lookup_steps = base_lookup_cap
+                            if accepted < min(base_steps, (depth + 1) // 2):
+                                lookup.reject()
+                    elif from_short_history:
+                        assert lookup is not None
+                        if int(dmeta.get("chosen_mlen", 0)) < 12:
+                            short_lookup_matches += accepted
+                        lookup_matches += accepted
+                        if accepted == depth:
+                            lookup_streak = 1 if depth >= base_lookup_cap else 0
+                            lookup_steps = base_lookup_cap
+                        else:
+                            lookup_streak = 0
+                            lookup_steps = base_lookup_cap
+                            if accepted < 2:
+                                lookup.reject()
+                    elif from_graft:
+                        assert lookup is not None
+                        graft_matches += max(0, accepted - 1)
+                        lookup_matches += max(0, accepted - 1)
+                        if accepted == depth and depth >= 3:
+                            lookup_streak = 1
+                            lookup_steps = base_lookup_cap
+                        else:
+                            lookup_streak = 0
 
-                prev_h = h
-                count = accepted + 1
-                check, state = _commit_verified_state(
-                    runtime,
-                    state,
-                    work,
-                    candidates,
-                    candidate_embs,
-                    count,
-                    check,
-                    has_gdp=has_gdp,
-                    gdp_backup=gdp_backup,
-                )
+                    prev_h = h
+                    count = accepted + 1
+                    check, state = _commit_verified_state(
+                        runtime,
+                        state,
+                        work,
+                        candidates,
+                        candidate_embs,
+                        count,
+                        check,
+                        has_gdp=has_gdp,
+                        gdp_backup=gdp_backup,
+                        orig_len=orig_cand_len,
+                    )
 
-                if use_mtp:
-                    kv_step = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
-                    if from_history:
-                        # Long lookup skipped MTP during proposal: feed all `count` committed pairs now.
-                        mtp_h = (
-                            prev_h
-                            if count == 1
-                            else mx.concatenate([prev_h, check[:, :accepted]], axis=1)
-                        )
-                        kv_step(candidate_embs[:, :count], mtp_h, draft_state)
-                    else:
-                        # Step 0 already used `(emb(token), prev_h)`; overwrite only accepted tail with true target hidden states.
-                        draft_state.position = mark + 1
-                        if accepted > 0:
-                            kv_step(
-                                candidate_embs[:, 1:count],
-                                check[:, :accepted],
-                                draft_state,
+                    if use_mtp:
+                        kv_step = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
+                        if from_history:
+                            # Long lookup skipped MTP during proposal: feed all `count` committed pairs now.
+                            mtp_h = (
+                                prev_h
+                                if count == 1
+                                else mx.concatenate([prev_h, check[:, :accepted]], axis=1)
                             )
-                h = check[:, -1:]
+                            kv_step(candidate_embs[:, :count], mtp_h, draft_state)
+                        else:
+                            # Step 0 already used `(emb(token), prev_h)`; overwrite only accepted tail with true target hidden states.
+                            draft_state.position = mark + 1
+                            if accepted > 0:
+                                kv_step(
+                                    candidate_embs[:, 1:count],
+                                    check[:, :accepted],
+                                    draft_state,
+                                )
+                    h = check[:, -1:]
+                    if isinstance(confidence_policy, DinkelbachStoppingPolicy) and not from_history:
+                        confidence_policy.record_cycle(
+                            verify_t=len(candidates),
+                            emitted=len(produced),
+                            cycle_ms=(time.perf_counter() - cycle_t0) * 1e3,
+                            verify_ms=verify_s * 1e3,
+                            draft_steps=draft_steps_run,
+                            draft_ms=draft_s * 1e3,
+                        )
 
             cycle_s = time.perf_counter() - cycle_t0
             stats.decode_seconds += cycle_s
@@ -1264,6 +1813,12 @@ def generate_optimized(
                     "lookup_matches": lookup_matches,
                     "short_lookup_checks": short_lookup_checks,
                     "short_lookup_matches": short_lookup_matches,
+                    "graft_checks": graft_checks,
+                    "graft_matches": graft_matches,
+                    "mrsp_pruned": mrsp_pruned,
+                    "tree_checks": tree_checks,
+                    "tree_alt_wins": tree_alt_wins,
+                    "tree_accepted": tree_accepted,
                     "mtp_blocks": mtp_blocks,
                     "mtp_early_exits": mtp_early_exits,
                     "mtp_extended_blocks": mtp_extended_blocks,

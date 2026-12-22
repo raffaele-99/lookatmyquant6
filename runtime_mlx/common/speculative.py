@@ -191,6 +191,149 @@ class DraftConfidencePolicy:
         return cum_conf > self.extend_cum_threshold and step_conf >= self.extend_step_threshold
 
 
+class DinkelbachStoppingPolicy:
+    """Renewal-reward elasticity-aware adaptive stopping for speculative drafting (`K = 1..7`).
+
+    Maintains online EMAs of cycle throughput `lam` (tok/ms), marginal per-token
+    verify latency `dC_verify` (ms/tok), and draft step cost `c_draft` (ms/step)
+    so the stopping threshold `tau* = lam * (dC_verify + c_draft)` automatically
+    adapts to NVMe miss pressure, context length, and hardware speed.
+    """
+
+    _OOD_RHO = (1.0, 0.94, 0.88, 0.79, 0.70, 0.62, 0.55, 0.48)
+
+    def __init__(
+        self,
+        *,
+        base_steps: int = 3,
+        max_steps: int = 7,
+        ctx_len: int = 4096,
+        tau_floor: float = 0.34,
+        tau_ceil: float = 0.62,
+        gamma_sib: float = 0.72,
+    ) -> None:
+        self.base_steps = max(1, int(base_steps))
+        self.max_steps = max(self.base_steps, int(max_steps))
+        self.ctx_len = int(ctx_len)
+        self.tau_floor = float(tau_floor)
+        self.tau_ceil = float(tau_ceil)
+        self.gamma_sib = float(gamma_sib)
+
+        # Physics-anchored prior before online EMAs warm up (Track 4 Section 2.1)
+        self._prior_tau = 0.48 if ctx_len > 8192 else 0.42
+        self._ema_emit: float = 0.0
+        self._ema_cycle_ms: float = 0.0
+        self._ema_draft_ms: float = 4.0
+        self._samples: int = 0
+        # Per-T verify latency EMAs to estimate empirical marginal dC_verify(T)
+        self._verify_ms_by_t: dict[int, float] = {}
+        self._verify_n_by_t: dict[int, int] = {}
+
+    @property
+    def lambda_tok_per_ms(self) -> float:
+        if self._samples < 3 or self._ema_cycle_ms <= 0.0:
+            return 0.0
+        return self._ema_emit / self._ema_cycle_ms
+
+    def marginal_verify_ms(self, next_t: int) -> float | None:
+        """Estimate marginal verify cost (ms) of growing verify batch from `next_t - 1` to `next_t`."""
+        if len(self._verify_ms_by_t) < 2:
+            return None
+        ts = sorted(self._verify_ms_by_t.keys())
+        # Fit slope over the two closest observed batch sizes straddling or nearest `next_t`
+        t_lo = ts[0]
+        t_hi = ts[-1]
+        if t_hi <= t_lo:
+            return None
+        # Sublinear expert-union scaling: C(T) ~ c0 + c1 * T^0.72
+        span = float(t_hi**0.72 - t_lo**0.72)
+        c1 = max(0.0, (self._verify_ms_by_t[t_hi] - self._verify_ms_by_t[t_lo]) / max(span, 1e-6))
+        dt_pow = float(max(2, next_t) ** 0.72 - max(1, next_t - 1) ** 0.72)
+        return c1 * dt_pow
+
+    def tau_chain(self, step_done: int) -> float:
+        """Return Dinkelbach stopping threshold `tau*` for adding draft step `step_done + 1`."""
+        lam = self.lambda_tok_per_ms
+        dc = self.marginal_verify_ms(step_done + 2)
+        if lam <= 0.0 or dc is None:
+            return self._prior_tau
+        raw_tau = lam * (dc + self._ema_draft_ms)
+        clamped = max(self.tau_floor, min(self.tau_ceil, raw_tau))
+        # Smooth blend from prior over first 12 cycles
+        w = min(1.0, max(0.0, (self._samples - 3) / 9.0))
+        return (1.0 - w) * self._prior_tau + w * clamped
+
+    def tau_sibling(self) -> float:
+        """Return Dinkelbach admission threshold for a 0-draft-cost depth-1 sibling leaf."""
+        lam = self.lambda_tok_per_ms
+        dc = self.marginal_verify_ms(3)
+        if lam <= 0.0 or dc is None:
+            return max(0.20, min(0.28, self._prior_tau * 0.50))
+        # A 0-draft-cost depth-1 leaf adds only ~0.72 * dC_verify (no draft step) and converts
+        # a 0-accept miss into a 2-token hit; optimal threshold is lam * 0.55 * dC_verify.
+        raw = lam * (0.55 * self.gamma_sib * dc)
+        return max(0.18, min(0.32, raw))
+
+    def calibrated_step_prob(self, step_idx_1based: int, raw_prob: float) -> float:
+        """Apply OOD hidden-state drift discount `rho_d` to raw draft probability."""
+        p = max(0.0, min(1.0, float(raw_prob)))
+        rho = self._OOD_RHO[min(max(0, step_idx_1based - 1), len(self._OOD_RHO) - 1)]
+        return min(0.995, 0.98 * (p**0.96) * rho)
+
+    def should_continue_step(
+        self, step_done: int, step_conf: float, cum_conf: float, remaining: int
+    ) -> bool:
+        """Decide whether to draft step `step_done + 1` via Dinkelbach renewal-reward threshold."""
+        if step_done >= min(self.max_steps, remaining):
+            return False
+        q_cur = max(0.0, min(1.0, float(step_conf)))
+        rho_next = self._OOD_RHO[min(max(0, step_done), len(self._OOD_RHO) - 1)]
+        exp_next_p = min(0.95, (0.50 + 0.45 * q_cur) * rho_next)
+        expected_marginal_acc = float(cum_conf) * exp_next_p
+        return expected_marginal_acc >= self.tau_chain(step_done)
+
+    def extra_steps_for_chained(self, cum_conf: float, base_done: int, remaining: int) -> int:
+        """Compatibility helper for Stage-2 chained extension."""
+        if base_done < self.base_steps or remaining <= base_done:
+            return 0
+        cap = min(self.max_steps, remaining) - base_done
+        tau = self.tau_chain(base_done)
+        if cap <= 0 or cum_conf < max(0.70, tau + 0.22):
+            return 0
+        return min(cap, 3 if cum_conf >= 0.88 else 2)
+
+    def record_cycle(
+        self,
+        verify_t: int,
+        emitted: int,
+        cycle_ms: float,
+        verify_ms: float,
+        draft_steps: int,
+        draft_ms: float,
+    ) -> None:
+        """Update online Dinkelbach throughput and marginal-cost EMAs after a cycle."""
+        a = 0.22
+        if self._samples == 0:
+            self._ema_emit = float(emitted)
+            self._ema_cycle_ms = max(1.0, float(cycle_ms))
+        else:
+            self._ema_emit = (1.0 - a) * self._ema_emit + a * float(emitted)
+            self._ema_cycle_ms = (1.0 - a) * self._ema_cycle_ms + a * max(1.0, float(cycle_ms))
+        self._samples += 1
+        if draft_steps > 0 and draft_ms > 0.0:
+            step_ms = draft_ms / float(draft_steps)
+            self._ema_draft_ms = 0.8 * self._ema_draft_ms + 0.2 * step_ms
+        if verify_t >= 2 and verify_ms > 0.0:
+            prev_n = self._verify_n_by_t.get(verify_t, 0)
+            if prev_n == 0:
+                self._verify_ms_by_t[verify_t] = float(verify_ms)
+            else:
+                self._verify_ms_by_t[verify_t] = (
+                    0.75 * self._verify_ms_by_t[verify_t] + 0.25 * float(verify_ms)
+                )
+            self._verify_n_by_t[verify_t] = prev_n + 1
+
+
 @mx.compile
 def greedy_top1_and_prob(logits_1d: mx.array) -> tuple[mx.array, mx.array]:
     """Return `(argmax_idx, top1_softmax_prob)` for a 1D logit vector without materialising softmax."""
@@ -199,6 +342,254 @@ def greedy_top1_and_prob(logits_1d: mx.array) -> tuple[mx.array, mx.array]:
     m = lg[idx]
     lse = mx.logsumexp(lg)
     return idx, mx.exp(m - lse)
+
+
+@mx.compile
+def greedy_top2_and_probs(
+    logits_1d: mx.array,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Return `(top1_idx, top1_prob, top2_idx, top2_prob)` in one compiled pass."""
+    lg = logits_1d.astype(mx.float32)
+    idx1 = mx.argmax(lg)
+    m1 = lg[idx1]
+    lse = mx.logsumexp(lg)
+    p1 = mx.exp(m1 - lse)
+    masked = mx.where(mx.arange(lg.shape[0], dtype=idx1.dtype) == idx1, -math.inf, lg)
+    idx2 = mx.argmax(masked)
+    m2 = lg[idx2]
+    p2 = mx.exp(m2 - lse)
+    return idx1, p1, idx2, p2
+
+
+@dataclass(frozen=True)
+class SpecTree:
+    """Canonical DFS-preorder speculative verification tree (`T <= 12`, `max_stack <= 2`)."""
+
+    tokens: tuple[int, ...]
+    parents: tuple[int, ...]
+    child_counts: tuple[int, ...]
+    children: tuple[tuple[int, ...], ...]
+    tree_mask: tuple[int, ...]
+    max_stack: int
+
+    @property
+    def size(self) -> int:
+        return len(self.tokens)
+
+    def path_to(self, node: int) -> list[int]:
+        path: list[int] = []
+        cur = int(node)
+        while cur != -1:
+            path.append(cur)
+            cur = self.parents[cur]
+        path.reverse()
+        return path
+
+
+def build_dfs_tree(root_tok: int, branches: list[list[int]]) -> SpecTree:
+    """Build a canonical DFS-preorder `SpecTree` from root token and distinct non-empty root branches.
+
+    Sorts branches by descending length (visiting smaller subtrees last) so DFS
+    checkpoint stack depth stays bounded by `max_stack <= 1` for 2-branch trees.
+    """
+    # Deduplicate branches by shared prefixes cleanly while preserving descending length order
+    clean_br = [list(b) for b in branches if b]
+    clean_br.sort(key=len, reverse=True)
+
+    # Build trie first so overlapping branch prefixes merge automatically
+    trie_toks: list[int] = [int(root_tok)]
+    trie_children: list[list[int]] = [[]]
+    for br in clean_br:
+        cur = 0
+        for tok in br:
+            t_int = int(tok)
+            nxt = next((c for c in trie_children[cur] if trie_toks[c] == t_int), None)
+            if nxt is None:
+                nxt = len(trie_toks)
+                trie_toks.append(t_int)
+                trie_children.append([])
+                trie_children[cur].append(nxt)
+            cur = nxt
+
+    # Re-index into strict DFS preorder (larger subtrees first -> minimal DFS stack)
+    sub_size = [1] * len(trie_toks)
+    for u in range(len(trie_toks) - 1, -1, -1):
+        sub_size[u] = 1 + sum(sub_size[c] for c in trie_children[u])
+    for u in range(len(trie_toks)):
+        trie_children[u].sort(key=lambda c: sub_size[c], reverse=True)
+
+    tokens: list[int] = []
+    parents: list[int] = []
+    children_dfs: list[list[int]] = []
+
+    def _visit(u: int, par_dfs: int) -> None:
+        my_id = len(tokens)
+        tokens.append(trie_toks[u])
+        parents.append(par_dfs)
+        children_dfs.append([])
+        if par_dfs >= 0:
+            children_dfs[par_dfs].append(my_id)
+        for c in trie_children[u]:
+            _visit(c, my_id)
+
+    _visit(0, -1)
+    t = len(tokens)
+    child_counts = tuple(len(ch) for ch in children_dfs)
+    masks: list[int] = []
+    for u in range(t):
+        m = 0
+        cur = u
+        while cur != -1:
+            m |= 1 << cur
+            cur = parents[cur]
+        masks.append(m)
+
+    # Exact DFS stack depth required by `_gdp_tree_step_delta_kernel`
+    rem = list(child_counts)
+    sp = 0
+    max_sp = 0
+    prev = -1
+    for node in range(t):
+        if node > 0:
+            par = parents[node]
+            if par != prev:
+                rem[par] -= 1
+                if rem[par] == 0:
+                    sp -= 1
+            else:
+                rem[par] -= 1
+                if rem[par] > 0:
+                    sp += 1
+                    if sp > max_sp:
+                        max_sp = sp
+        prev = node
+
+    return SpecTree(
+        tokens=tuple(tokens),
+        parents=tuple(parents),
+        child_counts=child_counts,
+        children=tuple(tuple(ch) for ch in children_dfs),
+        tree_mask=tuple(masks),
+        max_stack=max(1, max_sp),
+    )
+
+
+def verify_tree_greedy(
+    tree: SpecTree,
+    target_winners: list[int],
+) -> tuple[list[int], list[int]]:
+    """Bit-exact greedy tree verification returning `(produced_tokens, accepted_path_nodes)`."""
+    path = [0]
+    produced: list[int] = []
+    cur = 0
+    while True:
+        win = int(target_winners[cur])
+        matched_child = next(
+            (c for c in tree.children[cur] if tree.tokens[c] == win),
+            None,
+        )
+        if matched_child is None:
+            produced.append(win)
+            return produced, path
+        produced.append(win)
+        path.append(matched_child)
+        cur = matched_child
+
+
+def verify_tree_sampled(
+    tree: SpecTree,
+    target_probs: np.ndarray,
+    *,
+    draft_q_by_node: dict[int, np.ndarray] | None = None,
+    node_is_det: dict[int, bool] | None = None,
+    rng: np.random.Generator | None = None,
+) -> tuple[list[int], list[int]]:
+    """Lossless `temp > 0` tree verification (Adaptive Method A Det-Top-m + Method B Without-Repl).
+
+    - When a node's children are deterministic (or `sum_{c in C} q(c) >= 0.85`): uses
+      Deterministic Top-m sequential rejection with exact acceptance `sum_{c in C} p(c)`
+      and exact residual `p(x) * 1_{x not in C}`.
+    - Otherwise (stochastic without-replacement children drawn from `q`): uses sequential
+      without-replacement residual coupling (`p_next = norm((p - q_j)_+)`, zeroing rejected
+      `c_j` from `q`), preserving 100% of out-of-shortlist target mass `p(V \\ S)`.
+    """
+    gen = rng if rng is not None else np.random.default_rng()
+    path = [0]
+    produced: list[int] = []
+    cur = 0
+    v_size = int(target_probs.shape[-1])
+    while True:
+        p_cur = np.asarray(target_probs[cur], dtype=np.float64).copy()
+        p_sum = float(p_cur.sum())
+        if p_sum > 0.0:
+            p_cur /= p_sum
+        ch_nodes = tree.children[cur]
+        if not ch_nodes:
+            u = float(gen.random())
+            pick = min(v_size - 1, int(np.searchsorted(np.cumsum(p_cur), u, side="right")))
+            produced.append(pick)
+            return produced, path
+
+        q_vec = draft_q_by_node.get(cur) if draft_q_by_node else None
+        is_det = (node_is_det.get(cur, True) if node_is_det else True) or (q_vec is None)
+        if is_det:
+            # Method A: Deterministic Top-m sequential rejection (single uniform exact partition)
+            u = float(gen.random())
+            cum = 0.0
+            accepted_node: int | None = None
+            for cn in ch_nodes:
+                tok_c = tree.tokens[cn]
+                cum += float(p_cur[tok_c])
+                if u < cum:
+                    accepted_node = cn
+                    break
+            if accepted_node is not None:
+                produced.append(tree.tokens[accepted_node])
+                path.append(accepted_node)
+                cur = accepted_node
+                continue
+            for cn in ch_nodes:
+                p_cur[tree.tokens[cn]] = 0.0
+            rem_s = float(p_cur.sum())
+            if rem_s > 1e-15:
+                p_cur /= rem_s
+            else:
+                p_cur = np.asarray(target_probs[cur], dtype=np.float64)
+                p_cur /= max(float(p_cur.sum()), 1e-15)
+            u_res = float(gen.random())
+            pick = min(v_size - 1, int(np.searchsorted(np.cumsum(p_cur), u_res, side="right")))
+            produced.append(pick)
+            return produced, path
+
+        # Method B: Without-Replacement Sequential Residual Rejection
+        q_cur = np.asarray(q_vec, dtype=np.float64).copy()
+        accepted_node = None
+        for cn in ch_nodes:
+            tok_c = tree.tokens[cn]
+            q_s = float(q_cur.sum())
+            if q_s <= 1e-15:
+                break
+            q_j = q_cur / q_s
+            qv = float(q_j[tok_c])
+            pv = float(p_cur[tok_c])
+            alpha = min(1.0, pv / qv) if qv > 0.0 else 0.0
+            if float(gen.random()) < alpha:
+                accepted_node = cn
+                break
+            diff = np.maximum(0.0, p_cur - q_j)
+            d_s = float(diff.sum())
+            if d_s > 1e-15:
+                p_cur = diff / d_s
+            q_cur[tok_c] = 0.0
+        if accepted_node is not None:
+            produced.append(tree.tokens[accepted_node])
+            path.append(accepted_node)
+            cur = accepted_node
+            continue
+        u_res = float(gen.random())
+        pick = min(v_size - 1, int(np.searchsorted(np.cumsum(p_cur), u_res, side="right")))
+        produced.append(pick)
+        return produced, path
 
 
 def short_match_gate(

@@ -130,7 +130,7 @@ def test_fused_clamped_relu2_sparse_col_q4_zp16_exact(t_len):
     assert cos > 0.99998, f"t={t_len} cos={cos}"
 
 
-@pytest.mark.parametrize("t_len", [1, 4])
+@pytest.mark.parametrize("t_len", [1, 4, 6])
 def test_cert5p1_lm6_full_and_pruned_exact(t_len):
     rng = np.random.default_rng(17 + t_len)
     rows, cols = 4096, 3072
@@ -145,6 +145,8 @@ def test_cert5p1_lm6_full_and_pruned_exact(t_len):
     codes_u8[..., 2] = (w24 >> 16) & 0xFF
     codes = mx.array(codes_u8.reshape(rows, -1))
     scales_np = rng.uniform(0.01, 0.05, size=(rows,)).astype(np.float16)
+    # Boost row 17 with a deterministic scale so greedy pruning is strongly exercised!
+    scales_np[17] = np.float16(0.045)
     scales = mx.array(scales_np)
     book = mx.array(book_np)
 
@@ -154,9 +156,8 @@ def test_cert5p1_lm6_full_and_pruned_exact(t_len):
     assert head.nbytes == codes.nbytes + scales.nbytes + head.row_r2.nbytes
 
     z_np = rng.standard_normal((1, t_len, cols)).astype(np.float32) * 2.0
-    # Boost row 17 so greedy pruning is strongly exercised!
     w_exact = book_np[q6].astype(np.float32) * scales_np[:, None].astype(np.float32)
-    z_np[0, 0] += 8.0 * w_exact[17] / (np.linalg.norm(w_exact[17]) + 1e-6)
+    z_np[0, 0] += 12.0 * w_exact[17] / (np.linalg.norm(w_exact[17]) + 1e-6)
     z = mx.array(z_np)
     ref = z_np[0] @ w_exact.T  # [t_len, rows]
 

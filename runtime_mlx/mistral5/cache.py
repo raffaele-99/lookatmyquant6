@@ -226,10 +226,10 @@ def recommend_arena_bytes(
     """Return a safe MoE expert arena byte cap that keeps peak unified RAM inside working set.
 
     Calibrated on 24 GiB Apple Silicon (19.07 GB Metal working set, 18.0 GB target peak):
-    fixed spine + runtime = 3.46 GB (Sprint 7), pebble_v3 transient W=16K prefill = 0.67 GB
-    (+0.27 GB headroom -> 4.40 GiB combined), and 9-layer FP8 KV+indexer = 5,805 B/tok raw,
-    ~4,200 B/tok bit-exact (`LiveSplitPlaneIndexer + LiveSchurChol4KV`), or ~3,000 B/tok
-    zero-drift (`LiveSplitPlaneIndexer + LiveSympQE8KV`).
+    fixed spine + pinned MTP + HotEmbed + runtime = 4.37 GB, pebble_v3 transient W=16K
+    prefill = 0.67 GB (+0.21 GB headroom -> 5.25 GiB combined), and 9-layer FP8 KV+indexer
+    = 5,805 B/tok raw, ~4,335 B/tok bit-exact (`LiveSchurChol4KV` + raw FP8 idx <=256K),
+    or ~3,135 B/tok zero-drift (`LiveSympQE8KV` + raw FP8 idx <=256K).
     """
     if base_capacity <= 0 or prompt_len <= 65536:
         return int(base_capacity)
@@ -237,17 +237,17 @@ def recommend_arena_bytes(
     if total_ram_bytes > (28 << 30):
         return int(base_capacity)
     target_peak = int(total_ram_bytes * 0.70)  # ~18.0 GB on 24 GiB (25.77e9 B)
-    fixed_and_trans = int(4.40 * (1 << 30))    # 3.46 GB fixed + 0.67 GB pebble_v3 transient + safety
+    fixed_and_trans = int(5.25 * (1 << 30))    # 4.37 GB fixed (incl. pinned MTP) + 0.67 GB pebble_v3 + safety
     if isinstance(kv_compressed, str):
         mode = kv_compressed.lower()
         if mode.startswith("e8"):
-            kv_bpt = 3000
+            kv_bpt = 3000 if prompt_len >= 393216 else 3135
         elif mode in ("exact", "chol4", "tans", "1", "true", "on"):
-            kv_bpt = 4200
+            kv_bpt = 4200 if prompt_len >= 393216 else 4335
         else:
             kv_bpt = 5805
     else:
-        kv_bpt = 4200 if kv_compressed else 5805
+        kv_bpt = (4200 if prompt_len >= 393216 else 4335) if kv_compressed else 5805
     kv_bytes = int(prompt_len) * kv_bpt
     safe_cap = max(int(4.5 * (1 << 30)), target_peak - fixed_and_trans - kv_bytes)
     return min(int(base_capacity), safe_cap)

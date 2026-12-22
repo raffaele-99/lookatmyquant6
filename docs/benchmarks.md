@@ -93,6 +93,22 @@ Every row uses a fresh subprocess and sequential execution on an idle GPU. `MTP 
 
 At 128K, `exact` and `e8` both match the uncompressed `off` greedy output identically. At 16K, `exact`, `e8_tight`, and `e8` all match `24/24` greedy tokens on both `T=1` and `MTP` verification.
 
+### Long-Context Decode Throughput (`128K` and `256K`, `e8` Live KV)
+
+These runs compare the final decode stack against the pre-sprint baseline (`b13b60a`) on the same 24 GB M6 Mac mini. All runs use `Mistral-5-Nano-LookAtMyQuant-24GB`, `mtp_rtr2`, `24gb_mac`, and a persistent external-NVMe compressed disk prefix cache.
+
+| Context | Workload | Baseline (`b13b60a`) | Final Decode Stack | Speedup | Prefix Reload | Peak RAM | Greedy Parity |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 128K | Analytical reasoning (lookup off, warm) | 6.51 tok/s | 14.63 tok/s | 2.25x | 0.50 s | 12.69 GB | 64/64 (100%) |
+| 128K | Analytical reasoning (lookup on) | 7.79 tok/s | 15.09 tok/s | 1.94x | 0.50 s | 12.62 GB | 64/64 (100%) |
+| 128K | Archive continuation (lookup on, warm) | 15.47 tok/s | 23.32 tok/s | 1.51x | 0.49 s | 12.72 GB | 64/64 (100%) |
+| 256K | Analytical reasoning (lookup off, cold) | 2.47 tok/s | 9.27 tok/s | 3.75x | 4.78 s | 14.29 GB | Tie at tok 4 |
+| 256K | Analytical reasoning (lookup off, warm) | 9.03 tok/s | 17.92 tok/s | 1.98x | 0.96 s | 14.29 GB | Tie at tok 4 |
+| 256K | Archive continuation (lookup off, cold) | 3.37 tok/s | 6.60 tok/s | 1.96x | 1.02 s | 12.88 GB | 64/64 (100%) |
+| 256K | Archive continuation (lookup on, warm) | 22.32 tok/s | 31.27 tok/s | 1.40x | 0.95 s | 13.56 GB | 64/64 (100%) |
+
+The `14.29 GB` peak on the analytical 256K row includes the one-time `131K` to `262K` prefill pass. Reloading the cached `262,144`-token prefix from external NVMe peaks at `12.88 GB` to `13.56 GB`.
+
 ### Upstream Baseline (`2de6663`)
 
 Untouched upstream (`2de6663`) runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac` on the same machine. At 16K, `lamq6` matches `24/24` upstream greedy tokens while cutting peak unified memory by `7.79 GB`.

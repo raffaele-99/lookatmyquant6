@@ -373,12 +373,106 @@ def bf12_exact_dequant(mat: BF12Matrix) -> mx.array:
     return u16.view(mx.bfloat16)
 
 
+@lru_cache(None)
+def _bf12_gemv_16_kernel(b_batch: int, sg: int, rps: int):
+    """High-occupancy 16w/lane branchless uint4/uint2 BF12-Exact Metal GEMV (N % 512 == 0, T=1..8)."""
+    src = f"""
+        constexpr uint M = uint(M_ROWS), N = uint(N_COLS), B = {b_batch}u, SG = {sg}u, RPS = {rps}u;
+        constexpr uint E_BASE = uint(EB);
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u;
+        uint sg_id = tid >> 5u;
+        uint base_row = (threadgroup_position_in_grid.x * SG + sg_id) * RPS;
+
+        float acc[RPS][B];
+        #pragma unroll
+        for (uint ri = 0u; ri < RPS; ++ri)
+            #pragma unroll
+            for (uint t = 0u; t < B; ++t) acc[ri][t] = 0.0f;
+
+        for (uint col = lane * 16u; col < N; col += 512u) {{
+            float4 x0[B], x1[B], x2[B], x3[B];
+            #pragma unroll
+            for (uint t = 0u; t < B; ++t) {{
+                auto xh = reinterpret_cast<const device bfloat4*>(x + ulong(t) * N + col);
+                x0[t] = float4(xh[0]); x1[t] = float4(xh[1]);
+                x2[t] = float4(xh[2]); x3[t] = float4(xh[3]);
+            }}
+            uint col4 = col >> 2u;
+            uint col8 = col >> 3u;
+            #pragma unroll
+            for (uint ri = 0u; ri < RPS; ++ri) {{
+                uint row = base_row + ri;
+                if (row >= M) break;
+                uint4 sm4 = *reinterpret_cast<const device uint4*>(sm + ulong(row) * (N >> 2u) + col4);
+                uint2 cc2 = *reinterpret_cast<const device uint2*>(c4 + ulong(row) * (N >> 3u) + col8);
+                auto dec = [&](uint sm_b, uint c) -> float {{
+                    uint ok = (c < 15u) ? 0xFFFFFFFFu : 0u;
+                    uint u = ((((sm_b & 0x80u) << 8u) | ((E_BASE + c) << 7u) | (sm_b & 0x7Fu)) << 16u) & ok;
+                    return as_type<float>(u);
+                }};
+                uint s0 = sm4.x, s1 = sm4.y, s2 = sm4.z, s3 = sm4.w, c0 = cc2.x, c1 = cc2.y;
+                float4 w0 = float4(dec(s0&255u,c0&15u), dec((s0>>8u)&255u,(c0>>4u)&15u), dec((s0>>16u)&255u,(c0>>8u)&15u), dec(s0>>24u,(c0>>12u)&15u));
+                float4 w1 = float4(dec(s1&255u,(c0>>16u)&15u), dec((s1>>8u)&255u,(c0>>20u)&15u), dec((s1>>16u)&255u,(c0>>24u)&15u), dec(s1>>24u,c0>>28u));
+                float4 w2 = float4(dec(s2&255u,c1&15u), dec((s2>>8u)&255u,(c1>>4u)&15u), dec((s2>>16u)&255u,(c1>>8u)&15u), dec(s2>>24u,(c1>>12u)&15u));
+                float4 w3 = float4(dec(s3&255u,(c1>>16u)&15u), dec((s3>>8u)&255u,(c1>>20u)&15u), dec((s3>>16u)&255u,(c1>>24u)&15u), dec(s3>>24u,c1>>28u));
+                #pragma unroll
+                for (uint t = 0u; t < B; ++t) {{
+                    acc[ri][t] += dot(x0[t], w0) + dot(x1[t], w1) + dot(x2[t], w2) + dot(x3[t], w3);
+                }}
+            }}
+        }}
+        #pragma unroll
+        for (uint ri = 0u; ri < RPS; ++ri) {{
+            uint row = base_row + ri;
+            if (row >= M) break;
+            uint p0 = row_ptr[row], p1 = row_ptr[row + 1u];
+            #pragma unroll
+            for (uint t = 0u; t < B; ++t) {{
+                float sum = simd_sum(acc[ri][t]);
+                if (!lane) {{
+                    for (uint p = p0; p < p1; ++p) {{
+                        uint ep = esc[p];
+                        sum += as_type<float>(ep & 0xFFFF0000u) * float(x[ulong(t) * N + (ep & 0xFFFFu)]);
+                    }}
+                    out[ulong(t) * M + row] = OutT(sum);
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"lamq_bf12_gemv16_b{b_batch}_sg{sg}_r{rps}",
+        input_names=["x", "sm", "c4", "esc", "row_ptr"],
+        output_names=["out"],
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
 def bf12_exact_matmul(
     x: mx.array, mat: BF12Matrix, *, out_dtype: mx.Dtype | None = None
 ) -> mx.array:
-    """Compute `x @ W.T` directly from `BF12Matrix` (fast zero-LUT GEMV at T=1..4; dequant+GEMM at T>=5)."""
+    """Compute `x @ W.T` directly from `BF12Matrix` (fast 16w/lane branchless GEMV at T=1..8; dequant+GEMM above)."""
     target_dt = x.dtype if out_dtype is None else out_dtype
     t = x.size // mat.cols
+    if 1 <= t <= 8 and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu and (mat.cols % 512 == 0):
+        sg, rps = (2, 2) if mat.rows <= 768 else (4, 2)
+        kern = _bf12_gemv_16_kernel(t, sg, rps)
+        gx = ((mat.rows + sg * rps - 1) // (sg * rps)) * (sg * 32)
+        y = kern(
+            inputs=[x.reshape(-1), mat.sm, mat.c4, mat.esc, mat.row_ptr],
+            template=[
+                ("M_ROWS", mat.rows),
+                ("N_COLS", mat.cols),
+                ("EB", mat.e_base),
+                ("OutT", target_dt),
+            ],
+            grid=(gx, 1, 1),
+            threadgroup=(sg * 32, 1, 1),
+            output_shapes=[(*x.shape[:-1], mat.rows)],
+            output_dtypes=[target_dt],
+        )[0]
+        return y
     if 1 <= t <= 4 and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu and (mat.cols % 8 == 0):
         if mat.rows <= 192:
             sg, rps = 2, 2
@@ -1780,7 +1874,7 @@ def _cert5p1_pruned_kernel(b_batch: int, sg: int, rps: int):
 
 @lru_cache(None)
 def _cert5p1_full_kernel(b_batch: int, sg: int, rps: int):
-    """Exact full-row 6-bit FP32 GEMV directly from `(hi5_u32, lo1_u32)` (512-col SRAM tile, zero spill)."""
+    """Zero-`tg_x` (`128 B` SRAM, 0 K-loop barriers!) exact full-row 6-bit FP32 GEMV (`B=1..8` single pass)."""
     src = f"""
     constexpr uint M = uint(M_ROWS), N = uint(N_COLS), RU16 = (N >> 4u) * 5u, RLO1 = N >> 5u;
     constexpr uint B = {b_batch}u, SG = {sg}u, RPS = {rps}u;
@@ -1792,7 +1886,7 @@ def _cert5p1_full_kernel(b_batch: int, sg: int, rps: int):
     auto hi5_u16 = reinterpret_cast<const device ushort*>(hi5_u32);
     threadgroup half tg_book[64];
     if (tid < 64u) tg_book[tid] = book[tid];
-    threadgroup float tg_x[B * 512u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float acc[RPS][B];
     #pragma unroll
@@ -1801,16 +1895,9 @@ def _cert5p1_full_kernel(b_batch: int, sg: int, rps: int):
         for (uint t = 0u; t < B; ++t) acc[r][t] = 0.0f;
 
     for (uint blk = 0u; blk < N; blk += 512u) {{
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint idx = tid; idx < B * 512u; idx += SG * 32u) {{
-            uint t = idx >> 9u;
-            uint c = idx & 511u;
-            tg_x[idx] = x[ulong(t) * N + blk + c];
-        }}
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
+        uint col = blk + lane * 16u;
         uint u_off = (blk >> 4u) * 5u + lane * 5u;
-        uint l_off = (blk + lane * 16u) >> 5u;
+        uint l_off = col >> 5u;
         #pragma unroll
         for (uint r = 0u; r < RPS; ++r) {{
             uint row = base_row + r;
@@ -1837,7 +1924,7 @@ def _cert5p1_full_kernel(b_batch: int, sg: int, rps: int):
             );
             #pragma unroll
             for (uint t = 0u; t < B; ++t) {{
-                const threadgroup float4* vx = reinterpret_cast<const threadgroup float4*>(tg_x + t * 512u + lane * 16u);
+                const device float4* vx = reinterpret_cast<const device float4*>(x + ulong(t) * N + col);
                 acc[r][t] += dot(vx[0], w0) + dot(vx[1], w1) + dot(vx[2], w2) + dot(vx[3], w3);
             }}
         }}
@@ -1855,7 +1942,7 @@ def _cert5p1_full_kernel(b_batch: int, sg: int, rps: int):
     }}
     """
     return mx.fast.metal_kernel(
-        name=f"lamq_cert5p1_full_v2_b{b_batch}_sg{sg}_r{rps}",
+        name=f"lamq_cert5p1_full_v3_notg_b{b_batch}_sg{sg}_r{rps}",
         input_names=["x", "hi5_u32", "lo1_u32", "scales", "book"],
         output_names=["out"],
         source=src,
@@ -1864,14 +1951,14 @@ def _cert5p1_full_kernel(b_batch: int, sg: int, rps: int):
 
 
 def cert5p1_lm6_full(z_rot: mx.array, head: Cert5p1LM6, book: mx.array) -> mx.array:
-    """Compute exact full-vocabulary FP32 logits directly from `Cert5p1LM6` (zero extra RAM)."""
+    """Compute exact full-vocabulary FP32 logits directly from `Cert5p1LM6` (single-pass B=1..8, 0 extra RAM)."""
     z2 = mx.contiguous(z_rot.astype(mx.float32).reshape(-1, head.cols))
     t = int(z2.shape[0])
     book16 = book.astype(mx.float16)
 
     def _run_chunk(zc: mx.array) -> mx.array:
         bc = int(zc.shape[0])
-        sg, rps = (4, 2) if bc <= 2 else (8, 4)
+        sg, rps = (4, 2) if bc <= 2 else ((4, 4) if bc <= 4 else (4, 2))
         kern = _cert5p1_full_kernel(bc, sg, rps)
         gx = ((head.rows + sg * rps - 1) // (sg * rps)) * (sg * 32)
         return kern(
@@ -1883,12 +1970,139 @@ def cert5p1_lm6_full(z_rot: mx.array, head: Cert5p1LM6, book: mx.array) -> mx.ar
             output_dtypes=[mx.float32],
         )[0]
 
-    if t <= 4:
+    if t <= 8:
         y = _run_chunk(z2)
     else:
-        parts = [_run_chunk(z2[s : min(s + 4, t)]) for s in range(0, t, 4)]
+        parts = [_run_chunk(z2[s : min(s + 8, t)]) for s in range(0, t, 8)]
         y = mx.concatenate(parts, axis=0)
     return y.reshape(*z_rot.shape[:-1], head.rows)
+
+
+@lru_cache(None)
+def _cert5p1_cs_h4fma_kernel(b_batch: int, sg: int, rps: int):
+    """Zero-`tg_x`, 32w/lane dual-issue `half4` FMA Cauchy-Schwarz 5+1 pruned kernel (`N % 1024 == 0`, exact FP32 Pass-2)."""
+    src = f"""
+    constexpr uint M = uint(M_ROWS), N = uint(N_COLS), RU32 = (N >> 5u) * 5u, RLO1 = N >> 5u;
+    constexpr uint B = {b_batch}u, SG = {sg}u, RPS = {rps}u;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = tid & 31u, sg_id = tid >> 5u;
+    uint base_row = (threadgroup_position_in_grid.x * SG + sg_id) * RPS;
+
+    threadgroup half tg_mid[32];
+    threadgroup half tg_book[64];
+    if (tid < 64u) tg_book[tid] = book[tid];
+    if (tid < 32u) tg_mid[tid] = half(0.5f * (float(book[tid * 2u]) + float(book[tid * 2u + 1u])));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float thresh[B], xn[B];
+    #pragma unroll
+    for (uint t = 0u; t < B; ++t) {{ thresh[t] = thresh_arr[t]; xn[t] = x_norm[t]; }}
+
+    float acc_c[RPS][B];
+    #pragma unroll
+    for (uint r = 0u; r < RPS; ++r)
+        #pragma unroll
+        for (uint t = 0u; t < B; ++t) acc_c[r][t] = 0.0f;
+
+    for (uint blk = 0u; blk < N; blk += 1024u) {{
+        uint col = blk + lane * 32u;
+        uint w_off = (blk >> 5u) * 5u + lane * 5u;
+        #pragma unroll
+        for (uint r = 0u; r < RPS; ++r) {{
+            uint row = base_row + r;
+            if (row >= M) break;
+            const device uint* p = hi5_u32 + ulong(row) * RU32 + w_off;
+            uint w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3], w4 = p[4];
+            uint h[32] = {{
+                w0 & 31u, (w0 >> 5u) & 31u, (w0 >> 10u) & 31u, (w0 >> 15u) & 31u,
+                (w0 >> 20u) & 31u, (w0 >> 25u) & 31u, ((w0 >> 30u) | (w1 << 2u)) & 31u, (w1 >> 3u) & 31u,
+                (w1 >> 8u) & 31u, (w1 >> 13u) & 31u, (w1 >> 18u) & 31u, (w1 >> 23u) & 31u,
+                ((w1 >> 28u) | (w2 << 4u)) & 31u, (w2 >> 1u) & 31u, (w2 >> 6u) & 31u, (w2 >> 11u) & 31u,
+                (w2 >> 16u) & 31u, (w2 >> 21u) & 31u, (w2 >> 26u) & 31u, ((w2 >> 31u) | (w3 << 1u)) & 31u,
+                (w3 >> 4u) & 31u, (w3 >> 9u) & 31u, (w3 >> 14u) & 31u, (w3 >> 19u) & 31u,
+                (w3 >> 24u) & 31u, ((w3 >> 29u) | (w4 << 3u)) & 31u, (w4 >> 2u) & 31u, (w4 >> 7u) & 31u,
+                (w4 >> 12u) & 31u, (w4 >> 17u) & 31u, (w4 >> 22u) & 31u, (w4 >> 27u) & 31u
+            }};
+            half4 hc[B];
+            #pragma unroll
+            for (uint t = 0u; t < B; ++t) hc[t] = half4(0);
+            #pragma unroll
+            for (uint g = 0u; g < 8u; ++g) {{
+                half4 mv = half4(tg_mid[h[g*4u]], tg_mid[h[g*4u+1u]], tg_mid[h[g*4u+2u]], tg_mid[h[g*4u+3u]]);
+                #pragma unroll
+                for (uint t = 0u; t < B; ++t) {{
+                    auto vx = reinterpret_cast<const device half4*>(x_p1 + ulong(t) * N + col + g * 4u);
+                    hc[t] = fma(vx[0], mv, hc[t]);
+                }}
+            }}
+            #pragma unroll
+            for (uint t = 0u; t < B; ++t)
+                acc_c[r][t] += (float(hc[t].x) + float(hc[t].y)) + (float(hc[t].z) + float(hc[t].w));
+        }}
+    }}
+    #pragma unroll
+    for (uint r = 0u; r < RPS; ++r) {{
+        uint row = base_row + r;
+        if (row >= M) break;
+        float sc = float(scales[row]);
+        float rr = float(row_r2[row]);
+        uint surv = 0u;
+        #pragma unroll
+        for (uint t = 0u; t < B; ++t) {{
+            if (simd_sum(acc_c[r][t]) * sc + rr * xn[t] + 5e-2f >= thresh[t]) surv |= (1u << t);
+            else if (!lane) out[ulong(t) * M + row] = -1e30f;
+        }}
+        if (surv) {{
+            float ea[B];
+            #pragma unroll
+            for (uint t = 0u; t < B; ++t) ea[t] = 0.0f;
+            for (uint blk = 0u; blk < N; blk += 1024u) {{
+                uint col = blk + lane * 32u;
+                uint w_off = (blk >> 5u) * 5u + lane * 5u;
+                const device uint* p = hi5_u32 + ulong(row) * RU32 + w_off;
+                uint w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3], w4 = p[4];
+                uint h[32] = {{
+                    w0 & 31u, (w0 >> 5u) & 31u, (w0 >> 10u) & 31u, (w0 >> 15u) & 31u,
+                    (w0 >> 20u) & 31u, (w0 >> 25u) & 31u, ((w0 >> 30u) | (w1 << 2u)) & 31u, (w1 >> 3u) & 31u,
+                    (w1 >> 8u) & 31u, (w1 >> 13u) & 31u, (w1 >> 18u) & 31u, (w1 >> 23u) & 31u,
+                    ((w1 >> 28u) | (w2 << 4u)) & 31u, (w2 >> 1u) & 31u, (w2 >> 6u) & 31u, (w2 >> 11u) & 31u,
+                    (w2 >> 16u) & 31u, (w2 >> 21u) & 31u, (w2 >> 26u) & 31u, ((w2 >> 31u) | (w3 << 1u)) & 31u,
+                    (w3 >> 4u) & 31u, (w3 >> 9u) & 31u, (w3 >> 14u) & 31u, (w3 >> 19u) & 31u,
+                    (w3 >> 24u) & 31u, ((w3 >> 29u) | (w4 << 3u)) & 31u, (w4 >> 2u) & 31u, (w4 >> 7u) & 31u,
+                    (w4 >> 12u) & 31u, (w4 >> 17u) & 31u, (w4 >> 22u) & 31u, (w4 >> 27u) & 31u
+                }};
+                uint b32 = lo1_u32[ulong(row) * RLO1 + (blk >> 5u) + lane];
+                #pragma unroll
+                for (uint g = 0u; g < 8u; ++g) {{
+                    uint p0 = g * 4u;
+                    float4 wv = float4(
+                        tg_book[(h[p0+0u]<<1u)|((b32>>(p0+0u))&1u)],
+                        tg_book[(h[p0+1u]<<1u)|((b32>>(p0+1u))&1u)],
+                        tg_book[(h[p0+2u]<<1u)|((b32>>(p0+2u))&1u)],
+                        tg_book[(h[p0+3u]<<1u)|((b32>>(p0+3u))&1u)]
+                    );
+                    #pragma unroll
+                    for (uint t = 0u; t < B; ++t) if (surv & (1u << t)) {{
+                        auto vx = reinterpret_cast<const device float4*>(x_f32 + ulong(t) * N + col + g * 4u);
+                        ea[t] += dot(vx[0], wv);
+                    }}
+                }}
+            }}
+            #pragma unroll
+            for (uint t = 0u; t < B; ++t) if (surv & (1u << t)) {{
+                float el = simd_sum(ea[t]) * sc;
+                if (!lane) out[ulong(t) * M + row] = el;
+            }}
+        }}
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"lamq_cert5p1_h4fma_b{b_batch}_sg{sg}_r{rps}",
+        input_names=["x_f32", "x_p1", "hi5_u32", "lo1_u32", "scales", "book", "thresh_arr", "row_r2", "x_norm"],
+        output_names=["out"],
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
 
 
 @lru_cache(None)
@@ -2030,6 +2244,20 @@ def cert5p1_lm6_pruned(
             output_dtypes=[mx.float32],
         )[0]
         thresh = mx.max(seed_lg, axis=-1) + margin_mx
+        if head.row_r2 is not None and (head.cols % 1024 == 0):
+            sg, rps = (4, 4) if bc <= 4 else (4, 2)
+            xn = mx.sqrt(mx.sum(zc * zc, axis=-1))
+            zh = zc.astype(mx.float16)
+            kern = _cert5p1_cs_h4fma_kernel(bc, sg, rps)
+            gx = ((head.rows + sg * rps - 1) // (sg * rps)) * (sg * 32)
+            return kern(
+                inputs=[zc, zh, head.hi5_u32, head.lo1_u32, head.scales, book16, thresh, head.row_r2, xn],
+                template=[("M_ROWS", head.rows), ("N_COLS", head.cols)],
+                grid=(gx, 1, 1),
+                threadgroup=(sg * 32, 1, 1),
+                output_shapes=[(bc, head.rows)],
+                output_dtypes=[mx.float32],
+            )[0]
         if bc >= 3 and head.row_r2 is not None:
             sg, rps = 8, 4
             xn = mx.sqrt(mx.sum(zc * zc, axis=-1))
@@ -2055,9 +2283,9 @@ def cert5p1_lm6_pruned(
             output_dtypes=[mx.float32],
         )[0]
 
-    if t <= 4:
+    if t <= 8:
         y = _run_chunk(z2)
     else:
-        parts = [_run_chunk(z2[s : min(s + 4, t)]) for s in range(0, t, 4)]
+        parts = [_run_chunk(z2[s : min(s + 8, t)]) for s in range(0, t, 8)]
         y = mx.concatenate(parts, axis=0)
     return y.reshape(*z_rot.shape[:-1], head.rows)

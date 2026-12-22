@@ -261,6 +261,113 @@ int32_t query_rev_sa(
     return best_len;
 }
 
+/* Query reversed SA for up to `max_out` matches (with length >= `min_len`)
+ * that have DISTINCT next tokens `tokens[end_pos]`. Ordered by descending
+ * matched length, then recency (`end_pos`). Returns number of distinct matches.
+ */
+int32_t query_rev_sa_multi(
+    const uint32_t *tokens,
+    int32_t n,
+    int32_t max_end,
+    const int32_t *sa,
+    const uint32_t *q_tail,
+    int32_t qlen,
+    int32_t min_len,
+    int32_t max_out,
+    int32_t *ends_out,
+    int32_t *lens_out
+) {
+    if (n <= 1 || qlen <= 0 || max_end <= 1 || max_out <= 0) return 0;
+    if (min_len < 1) min_len = 1;
+    if (max_out > 8) max_out = 8;
+
+    int32_t lo = 0, hi = n;
+    while (lo < hi) {
+        int32_t mid = lo + ((hi - lo) >> 1);
+        int32_t end_pos = n - sa[mid];
+        int32_t d = 0;
+        int32_t lim = end_pos < qlen ? end_pos : qlen;
+        int cmp = 0;
+        while (d < lim) {
+            uint32_t a = tokens[end_pos - 1 - d];
+            uint32_t b = q_tail[qlen - 1 - d];
+            if (a != b) {
+                cmp = (a < b) ? -1 : 1;
+                break;
+            }
+            d++;
+        }
+        if (cmp == 0) cmp = (end_pos < qlen) ? -1 : 0;
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+
+    int32_t start = lo - 12;
+    if (start < 0) start = 0;
+    int32_t stop = lo + 12;
+    if (stop > n) stop = n;
+
+    uint32_t next_toks[8];
+    int32_t count = 0;
+    for (int32_t idx = start; idx < stop; ++idx) {
+        int32_t end_pos = n - sa[idx];
+        if (end_pos <= 0 || end_pos >= max_end) continue;
+        int32_t lim = end_pos < qlen ? end_pos : qlen;
+        int32_t d = 0;
+        while (d < lim && tokens[end_pos - 1 - d] == q_tail[qlen - 1 - d]) d++;
+        if (d < min_len) continue;
+        uint32_t nt = tokens[end_pos];
+        int32_t existing = -1;
+        for (int32_t k = 0; k < count; ++k) {
+            if (next_toks[k] == nt) {
+                existing = k;
+                break;
+            }
+        }
+        if (existing >= 0) {
+            if (d > lens_out[existing] || (d == lens_out[existing] && end_pos > ends_out[existing])) {
+                lens_out[existing] = d;
+                ends_out[existing] = end_pos;
+            }
+        } else if (count < max_out) {
+            next_toks[count] = nt;
+            ends_out[count] = end_pos;
+            lens_out[count] = d;
+            count++;
+        } else {
+            /* Replace worst slot if this distinct continuation is strictly better. */
+            int32_t worst = 0;
+            for (int32_t k = 1; k < count; ++k) {
+                if (lens_out[k] < lens_out[worst] ||
+                    (lens_out[k] == lens_out[worst] && ends_out[k] < ends_out[worst])) {
+                    worst = k;
+                }
+            }
+            if (d > lens_out[worst] || (d == lens_out[worst] && end_pos > ends_out[worst])) {
+                next_toks[worst] = nt;
+                ends_out[worst] = end_pos;
+                lens_out[worst] = d;
+            }
+        }
+    }
+    /* Insertion-sort descending by (len, end_pos). */
+    for (int32_t i = 1; i < count; ++i) {
+        int32_t le = lens_out[i], en = ends_out[i];
+        uint32_t nt = next_toks[i];
+        int32_t j = i - 1;
+        while (j >= 0 && (lens_out[j] < le || (lens_out[j] == le && ends_out[j] < en))) {
+            lens_out[j + 1] = lens_out[j];
+            ends_out[j + 1] = ends_out[j];
+            next_toks[j + 1] = next_toks[j];
+            j--;
+        }
+        lens_out[j + 1] = le;
+        ends_out[j + 1] = en;
+        next_toks[j + 1] = nt;
+    }
+    return count;
+}
+
 /* =========================================================================
  * 2. Online Suffix Automaton (SAM) with Auto-Growing Arenas & prev_endpos
  * ========================================================================= */

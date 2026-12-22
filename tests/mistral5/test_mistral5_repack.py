@@ -155,8 +155,8 @@ def test_env_toggles(monkeypatch):
     assert repack_lm_head_bits("lm6") == 0
     assert default_draft_vocab() == 65536
     assert draft_head_repack_enabled() is False
-    assert default_gpu_embed_rows(ram_bytes=24 * 1024**3) == 0
-    assert default_gpu_embed_rows(ram_bytes=28 * 1024**3) == 0
+    assert default_gpu_embed_rows(ram_bytes=24 * 1024**3) == 16384
+    assert default_gpu_embed_rows(ram_bytes=28 * 1024**3) == 16384
     assert default_gpu_embed_rows(ram_bytes=32 * 1024**3) == 65536
     assert default_gpu_embed_rows(vocab_size=4096, ram_bytes=64 * 1024**3) == 4096
 

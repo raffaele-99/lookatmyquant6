@@ -439,10 +439,24 @@ def test_compiled_decode_and_mtp_past_index_topk(tmp_path, mixed, streaming):
 
         # Verify sparse compiled graphs were actually built and executed!
         if streaming:
-            assert ("stream", False, True) in rt.target.graphs
+            assert any(
+                isinstance(k, tuple)
+                and isinstance(k[0], str)
+                and k[0] in ("stream", "stream_la")
+                and len(k) >= 3
+                and k[1] is False
+                and k[2] is True
+                for k in rt.target.graphs
+            ), f"missing compiled sparse stream graph in {list(rt.target.graphs)}"
         else:
-            assert ("resident_sparse", False) in rt.target.graphs
-        assert "draft_sparse" in rt.mtp.graphs
+            assert any(
+                isinstance(k, tuple) and k[0] == "resident_sparse" and k[1] is False
+                for k in rt.target.graphs
+            ), f"missing compiled sparse resident graph in {list(rt.target.graphs)}"
+        assert any(
+            k == "draft_sparse" or (isinstance(k, tuple) and k[0] == "draft_sparse")
+            for k in rt.mtp.graphs
+        ), f"missing compiled sparse draft graph in {list(rt.mtp.graphs)}"
 
         # Verify speculative MTP generate() matches serial generate() bit-for-bit across >index_topk!
         serial_toks = list(rt.generate(prompt, 14, eos_id=2, speculative=False, chunk_size=16))

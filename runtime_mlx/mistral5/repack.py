@@ -26,7 +26,7 @@ from . import metal_kernels as metal
 _REPACK_RATES = frozenset(("lm6", "lm8"))
 _GROUP_SIZE = 64
 _REPACK_CHUNK_ROWS = 16384
-_LOW_RAM_EMBED_ROWS = 0       # save 96 MiB on <=28 GiB Macs; 4K LRU handles hot tokens
+_LOW_RAM_EMBED_ROWS = 16384   # ~96 MiB at dim=3072 BF16; >95% Tekken coverage on <=28 GiB Macs
 _HIGH_RAM_EMBED_ROWS = 65536  # ~384 MiB at dim=3072 BF16
 _DEFAULT_DRAFT_VOCAB = 65536
 
@@ -102,13 +102,13 @@ def bf12_enabled() -> bool:
 
 
 def zp16_enabled() -> bool:
-    """Return True if bit-exact `ZP16` scale/bias packing is enabled for Q4_G64 linears (`LAMQ_M5_ZP16`, default 1)."""
-    return _parse_bool_env("LAMQ_M5_ZP16", True)
+    """Return True if bit-exact `ZP16` scale/bias packing is enabled for Q4_G64 linears (`LAMQ_M5_ZP16`, default 0)."""
+    return _parse_bool_env("LAMQ_M5_ZP16", False)
 
 
 def sparse_w2_enabled() -> bool:
-    """Return True if fused `clamped_relu2` column-major zero-skipping Q4+ZP16 is enabled for `w2` (`LAMQ_M5_SPARSE_W2`, default 1)."""
-    return _parse_bool_env("LAMQ_M5_SPARSE_W2", True)
+    """Return True if fused `clamped_relu2` column-major zero-skipping Q4+ZP16 is enabled for `w2` (`LAMQ_M5_SPARSE_W2`, default 0)."""
+    return _parse_bool_env("LAMQ_M5_SPARSE_W2", False)
 
 
 def cert5p1_enabled() -> bool:
@@ -122,7 +122,7 @@ def fused_lm6_enabled() -> bool:
 
 
 def default_gpu_embed_rows(vocab_size: int | None = None, *, ram_bytes: int | None = None) -> int:
-    """Resolve GPU hot-embedding row count (`LAMQ_M5_GPU_EMBED_ROWS`, default auto: 0 <=28 GiB, 65536 >28 GiB)."""
+    """Resolve GPU hot-embedding row count (`LAMQ_M5_GPU_EMBED_ROWS`, default auto: 16384 <=28 GiB, 65536 >28 GiB)."""
     raw = os.environ.get("LAMQ_M5_GPU_EMBED_ROWS")
     if raw is None or not raw.strip() or raw.strip().lower() == "auto":
         total = apple_silicon_memory_bytes() if ram_bytes is None else int(ram_bytes)

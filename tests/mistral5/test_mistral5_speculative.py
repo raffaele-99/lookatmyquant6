@@ -265,7 +265,7 @@ class _EchoPatternRuntime:
                 self.tables = {}
                 self.run_calls = 0
 
-            def run(self, x: mx.array, state: ModelState) -> mx.array:
+            def run(self, x: mx.array, state: ModelState, **_kwargs) -> mx.array:
                 self.run_calls += 1
                 b, t, d = x.shape
                 hist = list(state.cache.get("seq", ()))
@@ -1074,5 +1074,515 @@ def test_deferred_delta_gdp_journal_k15_bit_exact():
     )
     assert out == ref
     assert stats["lookup_matches"] >= 10
+
+
+def test_sprint14_multi_match_sais_grafting_and_dinkelbach():
+    """Verify query_rev_sa_multi, Mid-Tree SA-IS Grafting, and DinkelbachStoppingPolicy."""
+    from runtime_mlx.common.prompt_lookup import PromptLookup
+    from runtime_mlx.common.speculative import DinkelbachStoppingPolicy
+
+    # 1. C11 Multi-Match SA-IS (`n >= 4096`) returns 2 distinct continuations + graft works without mutating!
+    rng = np.random.default_rng(1414)
+    prompt = rng.integers(100, 50000, size=4200, dtype=np.int32).tolist()
+    key_sfx = [11, 22, 33, 44, 55, 66]
+    # Branch A at pos 500: key_sfx -> [701, 702, 703, 704]
+    prompt[500:510] = key_sfx + [701, 702, 703, 704]
+    # Branch B at pos 1800: key_sfx -> [801, 802, 803, 804]
+    prompt[1800:1810] = key_sfx + [801, 802, 803, 804]
+    # Graft target at pos 2600: [31, 32, 33, 34, 999] -> [901, 902, 903]
+    prompt[2600:2608] = [31, 32, 33, 34, 999, 901, 902, 903]
+    prompt[-len(key_sfx) :] = key_sfx
+
+    lu = PromptLookup(prompt, budget=64)
+    multi = lu.propose_multi(limit=4, min_len=3, max_branches=2)
+    assert len(multi) == 2
+    first_toks = {sp[0] for _, _, sp in multi}
+    assert first_toks == {701, 801}
+    for mlen, _ep, sp in multi:
+        assert mlen == len(key_sfx)
+        assert len(sp) == 4
+
+    # Push [31, 32, 33, 34] and graft with extra_tok=999 (must NOT mutate lu length!)
+    lu.push([31, 32, 33, 34])
+    n_before = len(lu)
+    g_len, g_ep, g_span = lu.propose_graft(999, limit=3, min_len=5)
+    assert len(lu) == n_before
+    assert g_len >= 5 and g_span == [901, 902, 903] and g_ep > 0
+
+    # 2. DinkelbachStoppingPolicy auto-calibrates threshold from verify latency scaling
+    pol = DinkelbachStoppingPolicy(base_steps=3, max_steps=7, ctx_len=32768)
+    assert pol.tau_chain(1) == pytest.approx(0.48)
+    # High-confidence step continues, low-confidence stops early (strictly tighter than legacy 0.20!)
+    assert not pol.should_continue_step(1, 0.30, 0.30, remaining=10)
+    assert pol.should_continue_step(1, 0.90, 0.90, remaining=10)
+    assert pol.should_continue_step(5, 0.96, 0.85, remaining=10)  # extends past old max_steps=5!
+    for _ in range(8):
+        pol.record_cycle(verify_t=2, emitted=1.8, cycle_ms=110.0, verify_ms=100.0, draft_steps=1, draft_ms=4.0)
+        pol.record_cycle(verify_t=4, emitted=2.7, cycle_ms=220.0, verify_ms=200.0, draft_steps=3, draft_ms=12.0)
+    tau_cal = pol.tau_chain(2)
+    assert 0.34 <= tau_cal <= 0.62
+
+    # 3. End-to-end Mid-Tree SA-IS Grafting bit-exactness on EchoPatternRuntime!
+    # Prompt has [10, 11, 12, 13, 50, 51, 52, 53, 54], plus a more recent [10, 11, 12, 13, 77]
+    # so root SAM proposes 77, MTP rejects 77 and drafts d_1=50 -> graft finds [10,11,12,13,50] -> grafts [51,52,53]!
+    p_graft = [1, 2, 10, 11, 12, 13, 50, 51, 52, 53, 54, 80, 10, 11, 12, 13, 77, 81, 10, 11, 12]
+
+    def target_graft(seq: list[int]) -> int:
+        idx = len(seq) - len(p_graft)
+        script = [13, 50, 51, 52, 53, 54, 60, 61, 62]
+        return script[idx] if 0 <= idx < len(script) else 63
+
+    rt_ref = _EchoPatternRuntime(next_token_fn=target_graft, has_gdp=True, journal_gdp=True)
+    ref_g = _serial_greedy(rt_ref, p_graft, 9)
+    rt_g = _EchoPatternRuntime(
+        next_token_fn=target_graft,
+        mtp_next_fn=lambda seq, _h: 50 if seq[-1] == 13 else 7,
+        has_gdp=True,
+        journal_gdp=True,
+    )
+    st_g: dict = {}
+    out_g = list(generate_optimized(rt_g, p_graft, 9, temp=0.0, use_prompt_lookup=True, stats_out=st_g))
+    assert out_g == ref_g
+    assert st_g["graft_checks"] >= 1
+    assert st_g["graft_matches"] >= 2
+
+
+def test_sprint15_gdp_tree_step_delta_and_path_replay_exact():
+    """Verify DFS branching-state GDP kernel and path replay are bit-exact on ALL 10 paths of a depth-4 tree."""
+    from runtime_mlx.common.speculative import build_dfs_tree
+
+    # 10-node, 3-branch-point, depth-4 tree exercising stack depth 2 (push, peek, pop, 3-way fork):
+    #   root(0) -> [10 -> 11 -> 12, 10 -> 13, 20 -> 21, 30 -> 31, 40]
+    tree = build_dfs_tree(
+        0,
+        [
+            [10, 11, 12],
+            [10, 13],
+            [20, 21],
+            [30, 31],
+            [40],
+        ],
+    )
+    assert tree.size == 10
+    assert tree.max_stack == 2
+
+    b, t, h = 1, tree.size, 4
+    k_dim, v_dim = 128, 64
+    ch = h * (4 * k_dim + 3 * v_dim)
+    mx.random.seed(1501)
+    q = (mx.random.normal((b, t, h * k_dim)) * 0.25).astype(mx.bfloat16)
+    k = (mx.random.normal((b, t, h * 3 * k_dim)) * 0.25).astype(mx.bfloat16)
+    v = (mx.random.normal((b, t, h * 3 * v_dim)) * 0.25).astype(mx.bfloat16)
+    win0 = (mx.random.normal((b, 3, ch)) * 0.2).astype(mx.bfloat16)
+    conv = (mx.random.normal((ch, 4)) * 0.25).astype(mx.bfloat16)
+    decay = (mx.random.normal((b, t, h)) * 0.5).astype(mx.bfloat16)
+    a_log = (mx.random.normal((h,)) * 0.3 - 1.0).astype(mx.float32)
+    dt = (mx.random.normal((h,)) * 0.2).astype(mx.float32)
+    beta = (mx.random.normal((b, t, h * 3)) * 0.5).astype(mx.bfloat16)
+    gate = (mx.random.normal((b, t, h * v_dim)) * 0.3).astype(mx.bfloat16)
+    weight = (mx.ones((h * v_dim,)) + mx.random.normal((h * v_dim,)) * 0.1).astype(mx.bfloat16)
+    st0 = (mx.random.normal((b, h, k_dim, v_dim)) * 0.1).astype(mx.float32)
+
+    out_tree, wlog, flog, klog, elog = metal.gdp_tree_step_delta(
+        q,
+        k,
+        v,
+        win0,
+        conv,
+        decay,
+        a_log,
+        dt,
+        beta,
+        gate,
+        weight,
+        st0,
+        mx.array(tree.parents, mx.int8),
+        mx.array(tree.child_counts, mx.uint8),
+        max_stack=tree.max_stack,
+    )
+    mx.eval(out_tree, wlog, flog, klog, elog)
+
+    # Every single one of the 10 root-to-node paths must match sequential linear `gdp_step` bit-for-bit!
+    for node in range(tree.size):
+        path = tree.path_to(node)
+        p_mx = mx.array(path, mx.int32)
+        c = len(path)
+        out_seq, win_seq, st_seq = metal.gdp_step(
+            q[:, p_mx],
+            k[:, p_mx],
+            v[:, p_mx],
+            win0,
+            conv,
+            decay[:, p_mx],
+            a_log,
+            dt,
+            beta[:, p_mx],
+            gate[:, p_mx],
+            weight,
+            st0,
+            save=False,
+        )
+        st_rep = metal.gdp_replay_deltas_path(st0, flog, klog, elog, p_mx)
+        win_rep = mx.contiguous(
+            mx.concatenate([win0, wlog[p_mx].swapaxes(0, 1)], axis=1)[:, c:]
+        )
+        mx.eval(out_seq, win_seq, st_seq, st_rep, win_rep)
+        out_diff = float(mx.max(mx.abs(out_tree[:, node].astype(mx.float32) - out_seq[:, -1].astype(mx.float32))).item())
+        win_diff = float(mx.max(mx.abs(win_rep.astype(mx.float32) - win_seq.astype(mx.float32))).item())
+        st_diff = float(mx.max(mx.abs(st_rep - st_seq)).item())
+        assert out_diff == 0.0, f"node {node} path {path}: out_diff={out_diff}"
+        assert win_diff == 0.0, f"node {node} path {path}: win_diff={win_diff}"
+        assert st_diff <= 1e-6, f"node {node} path {path}: st_diff={st_diff}"
+
+
+def test_sprint15_tree_indexer_mqa_and_live_kv_compaction_exact():
+    """Verify tree-masked dense MQA, sparse top-2048 indexer + MQA, LiveSympQE8KV zerosync, and DSA compaction."""
+    from runtime_mlx.common.speculative import build_dfs_tree
+    from runtime_mlx.mistral5.live_kv import LiveSympQE8KV
+    from runtime_mlx.mistral5.model import compact_dsa_tree_path
+
+    # 7-node 2-branch tree: 0 -> [1 -> 2 -> 3] and 0 -> [4 -> 5 -> 6]
+    tree = build_dfs_tree(0, [[11, 12, 13], [21, 22, 23]])
+    assert tree.size == 7
+    tm_mx = mx.array(tree.tree_mask, dtype=mx.uint16)
+
+    # 1. Dense tree attention (`pos = 64 < 2048`) vs exact sequential path attention
+    mx.random.seed(1502)
+    pos_d = 64
+    t_sz = tree.size
+    q_d = (mx.random.normal((1, t_sz, 16, 256)) * 0.25).astype(mx.bfloat16)
+    k_pre = (mx.random.normal((1, pos_d + t_sz, 256)) * 0.25).astype(mx.bfloat16)
+    v_pre = (mx.random.normal((1, pos_d + t_sz, 256)) * 0.25).astype(mx.bfloat16)
+    k_fp8 = metal.pack_fp8(k_pre, 128)
+    v_fp8 = metal.pack_fp8(v_pre, 128)
+    out_dense_tree = metal.sparse_mqa(q_d, k_fp8, v_fp8, pos_d, None, None, tree_mask=tm_mx)
+    mx.eval(out_dense_tree)
+
+    for node in range(t_sz):
+        path = tree.path_to(node)
+        p_mx = mx.array(path, mx.int32)
+        k_seq = mx.concatenate([k_pre[:, :pos_d], k_pre[:, pos_d + p_mx]], axis=1)
+        v_seq = mx.concatenate([v_pre[:, :pos_d], v_pre[:, pos_d + p_mx]], axis=1)
+        out_seq = metal.sparse_mqa(
+            q_d[:, node : node + 1],
+            metal.pack_fp8(k_seq, 128),
+            metal.pack_fp8(v_seq, 128),
+            pos_d + len(path) - 1,
+            None,
+            None,
+        )
+        mx.eval(out_seq)
+        diff = float(mx.max(mx.abs(out_dense_tree[:, node : node + 1].astype(mx.float32) - out_seq.astype(mx.float32))).item())
+        assert diff <= 2e-2, f"dense tree node {node} path {path}: diff={diff}"
+
+    # 2. Sparse top-2048 indexer (`pos = 4096 >= 2048`) + LiveSympQE8KV zerosync tree parity!
+    pos_s = 4096
+    iq = (mx.random.normal((1, t_sz, 4, 128)) * 0.4).astype(mx.bfloat16)
+    ik_all = (mx.random.normal((1, pos_s + t_sz, 128)) * 0.4).astype(mx.bfloat16)
+    # Give non-ancestor siblings huge indexer keys so any mask leak would immediately enter top-2048!
+    ik_np = np.asarray(ik_all.astype(mx.float32)).copy()
+    ik_np[0, pos_s : pos_s + t_sz] *= 15.0
+    ik_all = mx.array(ik_np, dtype=mx.bfloat16)
+    ik_fp8 = metal.pack_fp8(ik_all, 128)
+    iw = mx.ones((1, t_sz, 4), dtype=mx.float32) * 0.25
+    cur_s = mx.array([pos_s], dtype=mx.uint32)
+    sel_tree = metal.index_topk(iq, ik_fp8, iw, pos_s, 2048, cursor=cur_s, tree_mask=tm_mx)
+    mx.eval(sel_tree)
+    sel_np = np.asarray(sel_tree, dtype=np.uint32)
+
+    for node in range(t_sz):
+        mask_n = tree.tree_mask[node]
+        forbidden = {pos_s + c for c in range(t_sz) if not ((mask_n >> c) & 1)}
+        chosen = set(sel_np[0, node].tolist())
+        assert chosen.isdisjoint(forbidden), f"node {node} leaked forbidden sibling(s): {chosen & forbidden}"
+
+    # Verify LiveSympQE8KV `sparse_mqa_zerosync` matches per-path sequential MQA on the sparse tree!
+    k_long = (mx.random.normal((1, pos_s + t_sz, 256)) * 0.25).astype(mx.bfloat16)
+    v_long = (mx.random.normal((1, pos_s + t_sz, 256)) * 0.25).astype(mx.bfloat16)
+    kl_c, kl_s = metal.pack_fp8(k_long, 128)
+    vl_c, vl_s = metal.pack_fp8(v_long, 128)
+    live = LiveSympQE8KV(sk=0.18, sv=0.26)
+    live.append_block(kl_c[0, :pos_s], kl_s[0, :pos_s], vl_c[0, :pos_s], vl_s[0, :pos_s], ik_fp8[0][0, :pos_s], ik_fp8[1][0, :pos_s])
+    cache_z: dict = {}
+    pref = "layers.0.attention."
+    live.init_gpu_lru_cache(cache_z, pref)
+    tail_k = (kl_c[:, pos_s:], kl_s[:, pos_s:])
+    tail_v = (vl_c[:, pos_s:], vl_s[:, pos_s:])
+    out_z = live.sparse_mqa_zerosync(
+        q_d, tail_k, tail_v, sel_tree, cache_z, pref,
+        limit_mx=mx.array([pos_s + t_sz], mx.uint32),
+        ik_raw=(ik_fp8[0][0], ik_fp8[1][0]),
+    )
+    out_ref = live.sparse_mqa_fused(
+        q_d, tail_k, tail_v, sel_tree,
+        limit=pos_s + t_sz,
+        ik_raw=(ik_fp8[0][0], ik_fp8[1][0]),
+    )
+    mx.eval(out_z, out_ref)
+    z_diff = float(mx.max(mx.abs(out_z.astype(mx.float32) - out_ref.astype(mx.float32))).item())
+    assert z_diff <= 1.5e-2, f"LiveSympQE8KV tree zerosync vs fused diff={z_diff}"
+
+    # 3. Verify `compact_dsa_tree_path` with `live_kv` offset leaves `.gpu_lru_*` untouched and compacts tail exact!
+    st_c = ModelState(
+        position=pos_s + t_sz,
+        cache={
+            pref + "k": mx.pad(tail_k[0], [(0, 0), (0, 16), (0, 0)]),
+            pref + "k.scale": mx.pad(tail_k[1], [(0, 0), (0, 16), (0, 0)]),
+            pref + "indexer.": mx.pad(ik_fp8[0], [(0, 0), (0, 16), (0, 0)]),
+            pref + "indexer..scale": mx.pad(ik_fp8[1], [(0, 0), (0, 16), (0, 0)]),
+            **cache_z,
+        },
+        live_kv={pref: live},
+    )
+    tags_before = mx.array(st_c.cache[pref + "gpu_lru_tags"])
+    sec_path = [0, 4, 5]
+    compact_dsa_tree_path(st_c, pos_s, sec_path)
+    mx.eval(st_c.cache[pref + "k"], st_c.cache[pref + "indexer."], tags_before)
+    assert st_c.position == pos_s + len(sec_path)
+    assert mx.array_equal(st_c.cache[pref + "gpu_lru_tags"], tags_before)
+    for out_i, src_node in enumerate(sec_path):
+        assert mx.array_equal(st_c.cache[pref + "k"][0, out_i], tail_k[0][0, src_node])
+        assert mx.array_equal(st_c.cache[pref + "indexer."][0, pos_s + out_i], ik_fp8[0][0, pos_s + src_node])
+
+
+def test_sprint15_verify_tree_greedy_and_sampled_exact():
+    """Verify greedy tree verification and lossless sampled Method A + Method B (including out-of-shortlist mass)."""
+    from runtime_mlx.common.speculative import (
+        build_dfs_tree,
+        verify_tree_greedy,
+        verify_tree_sampled,
+    )
+
+    # Tree: 0 -> [10 -> 11, 20 -> 21]
+    tree = build_dfs_tree(0, [[10, 11], [20, 21]])
+    # Tokens: [0, 10, 11, 20, 21] (node 0 children: 1 (tok 10), 3 (tok 20))
+    # Secondary branch win: node 0 predicts 20, node 3 predicts 21, node 4 predicts 99
+    prod, path = verify_tree_greedy(tree, [20, 5, 6, 21, 99])
+    assert prod == [20, 21, 99]
+    assert path == [0, 3, 4]
+
+    # Root miss: node 0 predicts 77 (neither 10 nor 20)
+    prod_m, path_m = verify_tree_greedy(tree, [77, 11, 8, 21, 9])
+    assert prod_m == [77]
+    assert path_m == [0]
+
+    # Sampled losslessness (Monte Carlo TV check over V=12 with out-of-shortlist tokens 8..11!):
+    # 1-level 2-branch tree: 0 -> [1, 2]
+    tree1 = build_dfs_tree(0, [[1], [2]])
+    p_root = np.array([0.05, 0.22, 0.18, 0.10, 0.08, 0.07, 0.06, 0.04, 0.08, 0.06, 0.04, 0.02], dtype=np.float64)
+    p_root /= p_root.sum()
+    p_leaf = np.full(12, 1.0 / 12.0, dtype=np.float64)
+    t_probs = np.stack([p_root, p_leaf, p_leaf], axis=0)
+
+    # Method A (Deterministic Top-2) exact distribution of first emitted token == p_root!
+    rng_a = np.random.default_rng(1510)
+    cnt_a = np.zeros(12, dtype=np.float64)
+    n_draws = 30000
+    for _ in range(n_draws):
+        pr, _ = verify_tree_sampled(tree1, t_probs, node_is_det={0: True}, rng=rng_a)
+        cnt_a[pr[0]] += 1.0
+    tv_a = 0.5 * float(np.sum(np.abs(cnt_a / n_draws - p_root)))
+    assert tv_a < 0.015, f"Method A TV={tv_a:.4f}"
+
+    # Method B (Without-Replacement Sequential Residual with shortlist S={0..7}, zero draft mass on 8..11!)
+    q_short = np.array([0.10, 0.35, 0.25, 0.12, 0.08, 0.05, 0.03, 0.02, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    rng_b = np.random.default_rng(1511)
+    cnt_b = np.zeros(12, dtype=np.float64)
+    for _ in range(n_draws):
+        # Sample 2 distinct children from q_short without replacement, matching real without-repl tree drafting!
+        c1 = int(rng_b.choice(12, p=q_short))
+        q2 = q_short.copy()
+        q2[c1] = 0.0
+        q2 /= q2.sum()
+        c2 = int(rng_b.choice(12, p=q2))
+        tr_b = build_dfs_tree(0, [[c1], [c2]])
+        pr, _ = verify_tree_sampled(
+            tr_b, t_probs, draft_q_by_node={0: q_short}, node_is_det={0: False}, rng=rng_b
+        )
+        cnt_b[pr[0]] += 1.0
+    emp_b = cnt_b / n_draws
+    tv_b = 0.5 * float(np.sum(np.abs(emp_b - p_root)))
+    assert tv_b < 0.015, f"Method B TV={tv_b:.4f}"
+    # Out-of-shortlist mass (tokens 8..11) must be 100% preserved!
+    oos_err = abs(float(emp_b[8:].sum()) - float(p_root[8:].sum()))
+    assert oos_err < 0.012, f"Out-of-shortlist mass error={oos_err:.4f}"
+
+
+def test_sprint15_end_to_end_tree_generation_bit_exact(monkeypatch):
+    """End-to-end bit-exact greedy generation exercising BOTH Depth-1 Forks AND 2-Branch Lookup-MTP Hedge Trees."""
+    monkeypatch.setenv("LAMQ_M5_TREE_VERIFY", "1")
+    from runtime_mlx.mistral5.model import compact_dsa_tree_path
+
+    # Stateful tree-capable decoder with REAL `gdp_tree_step_delta` + `sparse_mqa(tree_mask=...)`!
+    class _TreeRealTargetDecoder:
+        supports_tree_verify = True
+
+        def __init__(self, config, seed: int = 155):
+            self.c = config
+            self.draft = False
+            self.packed: dict = {}
+            self.tables: dict = {}
+            self.weights: dict = {}
+            self.repacked: dict = {}
+            self.fused: dict = {}
+            self.bank = SimpleNamespace(cache=None)
+            mx.random.seed(seed)
+            d, h, k, v = config.dim, config.linear_heads, config.key_dim, config.value_dim
+            ch = h * (4 * k + 3 * v)
+            self.wq = (mx.random.normal((h * k, d)) * (0.3 / np.sqrt(d))).astype(mx.bfloat16)
+            self.wk = (mx.random.normal((h * 3 * k, d)) * (0.3 / np.sqrt(d))).astype(mx.bfloat16)
+            self.wv = (mx.random.normal((h * 3 * v, d)) * (0.3 / np.sqrt(d))).astype(mx.bfloat16)
+            self.w_dec = (mx.random.normal((h, d)) * (0.3 / np.sqrt(d))).astype(mx.bfloat16)
+            self.w_beta = (mx.random.normal((h * 3, d)) * (0.3 / np.sqrt(d))).astype(mx.bfloat16)
+            self.w_gate = (mx.random.normal((h * v, d)) * (0.3 / np.sqrt(d))).astype(mx.bfloat16)
+            self.wo_gdp = (mx.random.normal((d, h * v)) * (0.3 / np.sqrt(h * v))).astype(mx.bfloat16)
+            self.conv = (mx.random.normal((ch, 4)) * 0.2).astype(mx.bfloat16)
+            self.a_log = (mx.random.normal((h,)) * 0.2 - 1.2).astype(mx.float32)
+            self.dt = (mx.random.normal((h,)) * 0.1).astype(mx.float32)
+            self.o_w = mx.ones((h * v,), dtype=mx.bfloat16)
+            self.wq_a = (mx.random.normal((16 * 128, d)) * (0.3 / np.sqrt(d))).astype(mx.bfloat16)
+            self.wk_a = (mx.random.normal((128, d)) * (0.3 / np.sqrt(d))).astype(mx.bfloat16)
+            self.wv_a = (mx.random.normal((128, d)) * (0.3 / np.sqrt(d))).astype(mx.bfloat16)
+            self.wo_a = (mx.random.normal((d, 16 * 128)) * (0.2 / np.sqrt(16 * 128))).astype(mx.bfloat16)
+            mx.eval(
+                self.wq, self.wk, self.wv, self.w_dec, self.w_beta, self.w_gate, self.wo_gdp,
+                self.conv, self.a_log, self.dt, self.o_w, self.wq_a, self.wk_a, self.wv_a, self.wo_a,
+            )
+
+        def run(self, x: mx.array, state: ModelState, **_kwargs) -> mx.array:
+            b, t, d = x.shape
+            h, k, v = self.c.linear_heads, self.c.key_dim, self.c.value_dim
+            ch = h * (4 * k + 3 * v)
+            q = x @ self.wq.T
+            kp = x @ self.wk.T
+            vp = x @ self.wv.T
+            dec = x @ self.w_dec.T
+            bet = x @ self.w_beta.T
+            gat = x @ self.w_gate.T
+            win = state.cache.get("layers.0.attention.window")
+            if win is None:
+                win = mx.zeros((b, 3, ch), x.dtype)
+            acc = state.cache.get("layers.0.attention.")
+            if acc is None:
+                acc = mx.zeros((b, h, k, v), mx.float32)
+            if state.tree_meta is not None:
+                z, wlog, flog, klog, elog = metal.gdp_tree_step_delta(
+                    q, kp, vp, win, self.conv, dec, self.a_log, self.dt, bet, gat, self.o_w, acc,
+                    state.tree_meta["parents"], state.tree_meta["child_counts"],
+                    max_stack=int(state.tree_meta.get("max_stack", 2)),
+                )
+                if state.journal is not None:
+                    state.journal["layers.0.attention.window"] = ("tree_win_delta", win, wlog)
+                    state.journal["layers.0.attention."] = ("tree_delta", acc, flog, klog, elog)
+                state.cache["layers.0.attention.window"] = win
+                state.cache["layers.0.attention."] = acc
+            elif state.journal is not None and t >= 2:
+                z, nw, ns, wlog, flog, klog, elog = metal.gdp_step_delta(
+                    q, kp, vp, win, self.conv, dec, self.a_log, self.dt, bet, gat, self.o_w, acc
+                )
+                state.journal["layers.0.attention.window"] = ("win_delta", win, wlog)
+                state.journal["layers.0.attention."] = ("delta", acc, flog, klog, elog)
+                state.cache["layers.0.attention.window"] = nw
+                state.cache["layers.0.attention."] = ns
+            else:
+                z, nw, ns = metal.gdp_step(
+                    q, kp, vp, win, self.conv, dec, self.a_log, self.dt, bet, gat, self.o_w, acc,
+                    save=(state.journal is not None),
+                )
+                if state.journal is not None:
+                    state.journal["layers.0.attention.window"] = nw
+                    state.journal["layers.0.attention."] = ns
+                    nw, ns = nw[-1], ns[-1]
+                state.cache["layers.0.attention.window"] = nw
+                state.cache["layers.0.attention."] = ns
+            h1 = x + (z @ self.wo_gdp.T)
+
+            qa = (h1 @ self.wq_a.T).reshape(b, t, 16, 128)
+            ka = state.append("layers.1.attention.k", h1 @ self.wk_a.T, fp8=False)
+            va = state.append("layers.1.attention.v", h1 @ self.wv_a.T, fp8=False)
+            tm = state.tree_meta["tree_mask"] if state.tree_meta is not None else None
+            ya = metal.sparse_mqa(qa, ka, va, state.position, None, None, tree_mask=tm)
+            out = h1 + (ya.reshape(b, t, -1) @ self.wo_a.T)
+            state.position += t
+            return out
+
+    class _SplitProbMTP:
+        """MTP drafter whose hidden states produce realistic split top1/top2 logits (~0.52 / ~0.38)."""
+
+        def __init__(self, target_out_w: mx.array, dim: int):
+            self.w_out_pinv = mx.array(np.linalg.pinv(np.asarray(target_out_w.astype(mx.float32))), mx.float32)
+            self.step_calls = 0
+
+        def draft_step(self, embeddings: mx.array, hidden: mx.array, state: ModelState) -> mx.array:
+            self.step_calls += 1
+            t = embeddings.shape[1]
+            state.append("mtp_layers.0.attention.k", hidden)
+            state.position += t
+            return hidden
+
+    class _TreeTestRuntime:
+        def __init__(self, seed: int = 155, with_mtp: bool = True):
+            self.config = SimpleNamespace(
+                dim=64,
+                vocab_size=64,
+                blocks=[(0, "M", "E"), (1, "*", "E")],
+                linear_heads=2,
+                key_dim=128,
+                value_dim=64,
+                kernel=4,
+                norm_eps=1e-5,
+                decay_floor=None,
+                max_position_embeddings=512,
+                mtp_layers=1,
+                mtp_depth=3,
+                image_token_id=None,
+            )
+            mx.random.seed(seed)
+            self._emb = (mx.random.normal((64, 64)) * 0.4).astype(mx.bfloat16)
+            self._w_out = (mx.random.normal((64, 64)) * 0.5).astype(mx.bfloat16)
+            mx.eval(self._emb, self._w_out)
+            self.target = _TreeRealTargetDecoder(self.config, seed=seed)
+            self.mtp = _SplitProbMTP(self._w_out, 64) if with_mtp else None
+            self.cache = None
+            self.stats = None
+            self._draft_mode = False
+
+        def embed(self, ids) -> mx.array:
+            return self._emb[mx.array(np.asarray(ids, dtype=np.int32))]
+
+        def logits(self, hidden: mx.array) -> mx.array:
+            # Realistic peaked logits where top-2 split ~52% / 38% to exercise Depth-1 Forks + Hedge Trees!
+            base = (hidden.astype(mx.float32) @ self._w_out.astype(mx.float32).T) * 2.5
+            # Flatten only the single top gap slightly on MTP hidden queries (not affecting target argmax!)
+            top1_idx = mx.argmax(base, axis=-1, keepdims=True)
+            top1_val = mx.take_along_axis(base, top1_idx, axis=-1)
+            masked = mx.where(
+                mx.arange(base.shape[-1])[None, None, :] == top1_idx, -1e9, base
+            )
+            top2_idx = mx.argmax(masked, axis=-1, keepdims=True)
+            top2_val = mx.take_along_axis(base, top2_idx, axis=-1)
+            # Bring rank-2 within 0.35 logit of rank-1 (never swapping argmax!) -> p1~0.54, p2~0.38!
+            boost = mx.maximum(0.0, (top1_val - 0.35) - top2_val)
+            is_top2 = mx.arange(base.shape[-1])[None, None, :] == top2_idx
+            return mx.where(is_top2, base + boost, base)
+
+    prompt = [3, 7, 11, 15, 19, 23, 27, 3, 7, 11, 15, 2, 4, 6, 8, 10]
+    rt_ref = _TreeTestRuntime(seed=155, with_mtp=False)
+    ref_toks = list(
+        generate_optimized(
+            rt_ref, prompt, 24, temp=0.0, speculative=False, use_prompt_lookup=False
+        )
+    )
+    rt_tree = _TreeTestRuntime(seed=155, with_mtp=True)
+    st_tree: dict = {}
+    tree_toks = list(
+        generate_optimized(
+            rt_tree, prompt, 24, temp=0.0, speculative=True, use_prompt_lookup=True, stats_out=st_tree
+        )
+    )
+    assert tree_toks == ref_toks, f"Tree tokens diverged!\nref ={ref_toks}\ntree={tree_toks}"
+    assert st_tree["tree_checks"] >= 1, f"Expected tree verification to trigger, stats={st_tree}"
+
+
 
 

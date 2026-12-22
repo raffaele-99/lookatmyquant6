@@ -106,6 +106,19 @@ def _load_automata_lib() -> ctypes.CDLL | None:
             i32_p,
         ]
         lib.query_rev_sa.restype = ctypes.c_int32
+        lib.query_rev_sa_multi.argtypes = [
+            u32_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            i32_p,
+            u32_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            i32_p,
+            i32_p,
+        ]
+        lib.query_rev_sa_multi.restype = ctypes.c_int32
         lib.sam_create.argtypes = [ctypes.c_int32]
         lib.sam_create.restype = ctypes.c_void_p
         lib.sam_extend_bulk.argtypes = [ctypes.c_void_p, u32_p, ctypes.c_int32]
@@ -761,3 +774,156 @@ class PromptLookup:
         self._pending_short_len = 0
         self._last_match_len = 0
         self._cooldown = 4
+
+    def set_cursor(self, end_pos: int) -> None:
+        """Explicitly set the continuation cursor to a verified match end position."""
+        if 0 < end_pos < len(self._ids):
+            self._source = int(end_pos)
+            self._short_cooldown = 0
+            self._cooldown = 0
+
+    def propose_multi(
+        self,
+        limit: int,
+        *,
+        min_len: int = 3,
+        max_branches: int = 2,
+    ) -> list[tuple[int, int, list[int]]]:
+        """Return up to `max_branches` matches `(match_len, end_pos, span)` with distinct first tokens.
+
+        Uses exact C11 `query_rev_sa_multi` (down to `min_len = 3`), Online SAM,
+        and Duval periodicity without mutating cooldown cursors.
+        """
+        n = len(self._ids)
+        if n <= min_len or limit < 1 or max_branches < 1:
+            return []
+        by_first: dict[int, tuple[int, int]] = {}
+
+        def _consider(mlen: int, ep: int) -> None:
+            if mlen < min_len or not (0 < ep < n):
+                return
+            nt = int(self._ids[ep])
+            prev = by_first.get(nt)
+            if prev is None or mlen > prev[0] or (mlen == prev[0] and ep > prev[1]):
+                by_first[nt] = (mlen, ep)
+
+        # 0. Active streak cursor first
+        if self._source and min_len <= self._source < n:
+            d = self._exact_match_len(self._source, n, _SA_QUERY_WINDOW)
+            _consider(d, self._source)
+
+        if self._lib is not None and self._ids.itemsize == 4:
+            arr = np.frombuffer(self._ids, dtype=np.uint32)
+            # 1. Exact Multi-Match Reversed SA-IS
+            if self._sa is not None and self._sa_len >= min_len:
+                qlen = min(n, _SA_QUERY_WINDOW)
+                q_tail = arr[n - qlen : n]
+                k_out = min(8, max(2, int(max_branches)))
+                ends_buf = np.zeros(k_out, dtype=np.int32)
+                lens_buf = np.zeros(k_out, dtype=np.int32)
+                max_end = min(self._sa_len + 1, n)
+                cnt = int(
+                    self._lib.query_rev_sa_multi(
+                        arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                        int(self._sa_len),
+                        int(max_end),
+                        self._sa.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                        q_tail.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                        int(qlen),
+                        int(min_len),
+                        int(k_out),
+                        ends_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                        lens_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    )
+                )
+                for i in range(cnt):
+                    _consider(int(lens_buf[i]), int(ends_buf[i]))
+
+            # 2. Online SAM
+            if self._sam_ptr:
+                sam_ep = ctypes.c_int32(0)
+                sam_len = int(
+                    self._lib.sam_longest_prev_suffix(
+                        self._sam_ptr, ctypes.byref(sam_ep)
+                    )
+                )
+                _consider(sam_len, self._sam_base + int(sam_ep.value))
+
+        # 3. Duval periodicity
+        p, run_len = self._duval_period(n)
+        if p >= 1 and run_len >= 2 * p:
+            overlap = run_len - p
+            if overlap >= min_len:
+                _consider(run_len, n - p)
+
+        # 4. Hash table fallback when SA-IS is inactive (short prompts < 4K)
+        if self._sa is None:
+            view = memoryview(self._ids)
+            for k_len, tbl, msk in (
+                (self._MATCH, self._positions, self._mask),
+                (self._MED_MATCH, self._med_positions, self._sub_mask),
+                (self._SHORT_MATCH, self._short_positions, self._sub_mask),
+            ):
+                if n > k_len and k_len >= min_len:
+                    cand = tbl[_hash_span(self._ids, n - k_len, n) & msk]
+                    if k_len <= cand < n and view[cand - k_len : cand] == view[-k_len:]:
+                        d = self._exact_match_len(cand, n, _SA_QUERY_WINDOW)
+                        _consider(d, cand)
+
+        if not by_first:
+            return []
+        ranked = sorted(by_first.values(), key=lambda x: (x[0], x[1]), reverse=True)
+        out: list[tuple[int, int, list[int]]] = []
+        for mlen, ep in ranked[:max_branches]:
+            span = self._extract_span(ep, limit)
+            if span:
+                out.append((mlen, ep, span))
+        return out
+
+    def propose_graft(
+        self,
+        extra_tok: int,
+        limit: int,
+        *,
+        min_len: int = 5,
+    ) -> tuple[int, int, list[int]]:
+        """Query exact suffix `history + [extra_tok]` without mutating history (Mid-Tree SA-IS Grafting)."""
+        n = len(self._ids)
+        if n < min_len - 1 or limit < 1 or extra_tok < 0:
+            return 0, 0, []
+        if self._lib is not None and self._sa is not None and self._sa_len >= min_len and self._ids.itemsize == 4:
+            arr = np.frombuffer(self._ids, dtype=np.uint32)
+            tail_n = min(n, _SA_QUERY_WINDOW - 1)
+            q_tail = np.empty(tail_n + 1, dtype=np.uint32)
+            q_tail[:tail_n] = arr[n - tail_n : n]
+            q_tail[tail_n] = np.uint32(extra_tok)
+            sa_end = ctypes.c_int32(0)
+            sa_len = int(
+                self._lib.query_rev_sa(
+                    arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                    int(self._sa_len),
+                    int(self._sa_len),
+                    self._sa.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    q_tail.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                    int(tail_n + 1),
+                    ctypes.byref(sa_end),
+                )
+            )
+            ep = int(sa_end.value)
+            if sa_len >= min_len and 0 < ep < n:
+                span = self._extract_span(ep, limit)
+                if span:
+                    return sa_len, ep, span
+            return 0, 0, []
+
+        # Short-prompt hash fallback (`self._sa is None`)
+        if n >= self._SHORT_MATCH - 1 and min_len <= self._SHORT_MATCH:
+            k_len = self._SHORT_MATCH
+            tmp = array("I", self._ids[n - (k_len - 1) : n])
+            tmp.append(int(extra_tok))
+            cand = self._short_positions[_hash_span(tmp, 0, k_len) & self._sub_mask]
+            if k_len <= cand < n and self._ids[cand - k_len : cand] == tmp:
+                span = self._extract_span(cand, limit)
+                if span:
+                    return k_len, cand, span
+        return 0, 0, []

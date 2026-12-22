@@ -356,7 +356,8 @@ class _Arena:
     """
 
     def __init__(self, stack, capacity, slots):
-        self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=4))
+        io_threads = max(1, min(16, int(os.environ.get("LAMQ_M5_IO_THREADS", "8"))))
+        self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=io_threads))
         self.capacity, self.slots = capacity, slots
         self.hot = OrderedDict()
         self.staged = OrderedDict()
@@ -387,8 +388,8 @@ class _Arena:
         self._lookahead_ring = None
         self._borrowed_bytes = 0
 
-    def get_lookahead_ring(self, n_slots: int = 56):
-        """Lazily carve a zero-extra-RAM non-polluting lookahead ring inside `self.slab`."""
+    def get_lookahead_ring(self, n_slots: int = 56, *, bank=None):
+        """Lazily attach C11 zero-copy `FastArenaRing` (or fallback `_LookaheadRing`) over `self.slab`."""
         ring = self._lookahead_ring
         if ring is not None:
             return ring
@@ -402,6 +403,16 @@ class _Arena:
         max_sz = max(self.free)
         if self.capacity < 128 * max_sz:
             return None
+        if bank is not None and getattr(bank, "mixed", False) and not self.has_draft:
+            try:
+                from .arena_ring import FastArenaRing, load_arena_ring_lib
+
+                if load_arena_ring_lib() is not None:
+                    ring = FastArenaRing(self, bank)
+                    self._lookahead_ring = ring
+                    return ring
+            except Exception:
+                pass
         page_bytes = self.width * 4
         per_page = page_bytes // max_sz
         if per_page <= 0:
@@ -598,6 +609,34 @@ class _Arena:
             w_sum = sum(_KNAPSACK_LAYER_WEIGHTS[l] for l in self._target_layers)
             return int(target_budget * (_KNAPSACK_LAYER_WEIGHTS[akey] / w_sum))
         return target_budget // max(1, self.num_layers)
+
+    def ubc_layer_quota(self, akey):
+        """Return Exclusive XNU UBC L2 byte budget for target layer `akey` (0 MB phys_footprint)."""
+        if (
+            akey < 0
+            or self.num_layers <= 1
+            or self.slots is not None
+            or sys.platform != "darwin"
+            or os.environ.get("LAMQ_M5_UBC_L2", "1").strip().lower()
+            in ("0", "false", "no", "off")
+        ):
+            return 0
+        raw_env = os.environ.get("LAMQ_M5_UBC_L2_BYTES")
+        if raw_env is not None and raw_env.strip():
+            total_ubc = max(0, int(raw_env.strip()))
+        else:
+            from ..common.metal_ops import apple_silicon_memory_bytes
+
+            ram = apple_silicon_memory_bytes()
+            # Keep Exclusive UBC L2 <= 3.5 GB (~14% of 24 GiB) so late-layer prefill
+            # never evicts early-layer L05..L16 Rank-2 warm experts under desktop load.
+            total_ubc = min(3_500_000_000, max(0, int(ram * 0.14)))
+        if total_ubc <= 0:
+            return 0
+        if all(l in _KNAPSACK_LAYER_WEIGHTS for l in self._target_layers):
+            w_sum = sum(_KNAPSACK_LAYER_WEIGHTS[l] for l in self._target_layers)
+            return int(total_ubc * (_KNAPSACK_LAYER_WEIGHTS[akey] / w_sum))
+        return total_ubc // max(1, self.num_layers)
 
     def _tier_add(self, key, buf, tier):
         self.hot[key] = buf
@@ -848,6 +887,10 @@ class _Arena:
         self.transient.clear()
 
     def prefetch(self, layer, fd, size, sequence, file_offsets=None):
+        if self._lookahead_ring is not None and not isinstance(
+            self._lookahead_ring, _LookaheadRing
+        ):
+            self.release_lookahead()
         if self.slab is None:
             self.reserve([size], max(1, self.capacity // size))
         if self.jobs:
@@ -1023,6 +1066,9 @@ class _Arena:
         return result
 
     def stats(self):
+        ring = self._lookahead_ring
+        if ring is not None and hasattr(ring, "sync_stats_to_arena"):
+            ring.sync_stats_to_arena()
         return {
             "hits": self.hits,
             "misses": self.misses,
@@ -1126,7 +1172,7 @@ class _LookaheadRing:
         sizes = bank.sizes[layer]
         starts = bank.file_offsets[layer]
         rates = bank._rate_np[layer]
-        fd = bank.fds[layer]
+        fd = getattr(bank, "ubc_fds", bank.fds).get(layer, bank.fds[layer])
 
         ring_blks: dict[int, int] = {}
         la_futs = []
@@ -1193,10 +1239,12 @@ class _LookaheadRing:
         *,
         tau: float = 0.015,
         max_k: int = 14,
+        is_dsa_target: bool = False,
     ):
+        del is_dsa_target
         arena = self.arena
         akey = bank.layer_base + next_layer
-        fd = bank.fds[next_layer]
+        fd = getattr(bank, "ubc_fds", bank.fds).get(next_layer, bank.fds[next_layer])
         offs = bank.file_offsets[next_layer]
         szs = bank.sizes[next_layer]
         t_len = scores_np.shape[0]
@@ -1261,7 +1309,7 @@ class _Bank:
         sizes=None,
         defer_reserve=False,
     ):
-        self.rates, self.sizes, self.slabs, self.fds = {}, {}, {}, {}
+        self.rates, self.sizes, self.slabs, self.fds, self.ubc_fds = {}, {}, {}, {}, {}
         self.file_offsets = {}
         self._rate_np = {}
         self.experts = c.experts
@@ -1269,6 +1317,14 @@ class _Bank:
         self.mixed = sizes is not None
         self.cache = cache
         self.layer_base = -100 if draft else 0
+        use_ubc_l2 = (
+            cache is not None
+            and nocache
+            and not draft
+            and sys.platform == "darwin"
+            and os.environ.get("LAMQ_M5_UBC_L2", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
         for key, layer in info.items():
             i = int(key)
             if self.mixed:
@@ -1291,6 +1347,11 @@ class _Bank:
             fd = _open(stack, path, nocache, rdahead=(cache is None))
             if cache is not None:
                 self.fds[i] = fd
+                self.ubc_fds[i] = (
+                    _open(stack, path, nocache=False, rdahead=False)
+                    if use_ubc_l2
+                    else fd
+                )
                 cache.register_layer(self.layer_base + i, c.experts)
                 continue
             slab = mx.empty(length // 4, mx.uint32)
@@ -1352,6 +1413,7 @@ class _Bank:
     def prefill(self, layer, experts, counts):
         """Serve hits in place and stream misses in file order without eviction."""
         cache = self.cache
+        cache.release_lookahead()
         if cache.jobs:
             cache.join()
         cache._unpin()
@@ -1416,27 +1478,20 @@ class _Bank:
         buffers = [mx.empty(width, mx.uint32) for _ in batches[:2]]
         mx.eval(buffers)
 
-        def submit(batch, buf):
-            host = np.asarray(buf)
-            start = 0
-            jobs = []
-            for k, (_, pos, dst, n) in enumerate(batch):
-                if k + 1 == len(batch) or batch[k + 1][1] != pos + n:
-                    _, origin, first, _ = batch[start]
-                    view = host[first // 4 : (dst + n) // 4]
-                    jobs.append(
-                        cache.pool.submit(_read_into, self.fds[layer], origin, view)
-                    )
-                    start = k + 1
-            return jobs
-
         # Non-uniform Empirical-Bayes Dirichlet Fractional-Knapsack admission across
-        # all MoE layers (allocates ~1.45x to high-entropy cheap early layers L05-L14
-        # and ~0.75x to saturated Zipf-concentrated deep layers, worth +1.2 GB RAM).
+        # all MoE layers: Rank-1 (top layer_quota) -> L1 Metal Arena via fd_dir (0% UBC);
+        # disjoint Rank-2 (next ubc_quota) -> Exclusive XNU UBC L2 via fd_ubc (0 MB phys_footprint);
+        # Rank-3 tail -> fd_dir (never evicts Rank-2 from UBC).
         layer_quota = cache.layer_quota(akey)
+        ubc_quota = cache.ubc_layer_quota(akey)
+        fd_dir = self.fds[layer]
+        fd_ubc = self.ubc_fds.get(layer, fd_dir)
         cache.layer_routes[akey] += float(counts.sum())
         admit_set = None
-        if layer_quota is not None and cache.layer_used[akey] < layer_quota:
+        ubc_set: set[int] = set()
+        if (layer_quota is not None and cache.layer_used[akey] < layer_quota) or (
+            ubc_quota > 0 and fd_ubc != fd_dir
+        ):
             order_idx = sorted(
                 range(len(experts)),
                 key=lambda j: -(
@@ -1444,21 +1499,44 @@ class _Bank:
                     * (1.0 + _KNAPSACK_LATENCY_BYTES / (sizes[int(experts[j])] if self.mixed else sizes))
                 ),
             )
-            admit_set = set()
+            want_admit = layer_quota is not None and cache.layer_used[akey] < layer_quota
+            admit_set = set() if want_admit else None
             q_used = cache.layer_used[akey]
+            u_used = 0
             for j in order_idx:
                 e = int(experts[j])
                 cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
                 if (akey, e) in cache.hot:
                     continue
                 sz = sizes[e] if self.mixed else sizes
-                if q_used + sz <= layer_quota:
+                if want_admit and q_used + sz <= layer_quota:
                     admit_set.add(e)
                     q_used += sz
+                elif fd_ubc != fd_dir and u_used + sz <= ubc_quota:
+                    ubc_set.add(e)
+                    u_used += sz
         else:
             for j in range(len(experts)):
                 e = int(experts[j])
                 cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+
+        def submit(batch, buf):
+            host = np.asarray(buf)
+            start = 0
+            jobs = []
+            for k, (j_idx, pos, dst, n) in enumerate(batch):
+                cur_fd = fd_ubc if int(experts[j_idx]) in ubc_set else fd_dir
+                nxt_same = False
+                if k + 1 < len(batch):
+                    nj, npos, _, _ = batch[k + 1]
+                    nxt_fd = fd_ubc if int(experts[nj]) in ubc_set else fd_dir
+                    nxt_same = (npos == pos + n) and (nxt_fd == cur_fd)
+                if not nxt_same:
+                    _, origin, first, _ = batch[start]
+                    view = host[first // 4 : (dst + n) // 4]
+                    jobs.append(cache.pool.submit(_read_into, cur_fd, origin, view))
+                    start = k + 1
+            return jobs
 
         pending = [submit(batches[0][0], buffers[0])]
         try:
@@ -1491,6 +1569,7 @@ class _Bank:
     def start_prefill(self, layer, ids, buffers, limit):
         """Start streaming prefill NVMe reads asynchronously so I/O overlaps the layer's mixer."""
         cache = self.cache
+        cache.release_lookahead()
         if cache.jobs:
             cache.join()
         cache._unpin()
@@ -1549,17 +1628,59 @@ class _Bank:
                 used += n
             batches.append((batch, used))
 
+        layer_quota = cache.layer_quota(akey)
+        ubc_quota = cache.ubc_layer_quota(akey)
+        fd_dir = self.fds[layer]
+        fd_ubc = self.ubc_fds.get(layer, fd_dir)
+        cache.layer_routes[akey] += float(counts.sum())
+        admit_set = None
+        ubc_set: set[int] = set()
+        if (layer_quota is not None and cache.layer_used[akey] < layer_quota) or (
+            ubc_quota > 0 and fd_ubc != fd_dir
+        ):
+            order_idx = sorted(
+                range(len(experts)),
+                key=lambda j: -(
+                    (float(counts[j]) + 0.5)
+                    * (1.0 + _KNAPSACK_LATENCY_BYTES / (sizes[int(experts[j])] if self.mixed else sizes))
+                ),
+            )
+            want_admit = layer_quota is not None and cache.layer_used[akey] < layer_quota
+            admit_set = set() if want_admit else None
+            q_used = cache.layer_used[akey]
+            u_used = 0
+            for j in order_idx:
+                e = int(experts[j])
+                cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+                if (akey, e) in cache.hot:
+                    continue
+                sz = sizes[e] if self.mixed else sizes
+                if want_admit and q_used + sz <= layer_quota:
+                    admit_set.add(e)
+                    q_used += sz
+                elif fd_ubc != fd_dir and u_used + sz <= ubc_quota:
+                    ubc_set.add(e)
+                    u_used += sz
+        else:
+            for j in range(len(experts)):
+                e = int(experts[j])
+                cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+
         def submit(batch, buf):
             host = np.asarray(buf)
             start = 0
             jobs = []
-            for k, (_, pos, dst, n) in enumerate(batch):
-                if k + 1 == len(batch) or batch[k + 1][1] != pos + n:
+            for k, (j_idx, pos, dst, n) in enumerate(batch):
+                cur_fd = fd_ubc if int(experts[j_idx]) in ubc_set else fd_dir
+                nxt_same = False
+                if k + 1 < len(batch):
+                    nj, npos, _, _ = batch[k + 1]
+                    nxt_fd = fd_ubc if int(experts[nj]) in ubc_set else fd_dir
+                    nxt_same = (npos == pos + n) and (nxt_fd == cur_fd)
+                if not nxt_same:
                     _, origin, first, _ = batch[start]
                     view = host[first // 4 : (dst + n) // 4]
-                    jobs.append(
-                        cache.pool.submit(_read_into, self.fds[layer], origin, view)
-                    )
+                    jobs.append(cache.pool.submit(_read_into, cur_fd, origin, view))
                     start = k + 1
             return jobs
 
@@ -1573,33 +1694,6 @@ class _Bank:
             if pending:
                 wait([job for group in pending for job in group])
                 pending.clear()
-
-        layer_quota = cache.layer_quota(akey)
-        cache.layer_routes[akey] += float(counts.sum())
-        admit_set = None
-        if layer_quota is not None and cache.layer_used[akey] < layer_quota:
-            order_idx = sorted(
-                range(len(experts)),
-                key=lambda j: -(
-                    (float(counts[j]) + 0.5)
-                    * (1.0 + _KNAPSACK_LATENCY_BYTES / (sizes[int(experts[j])] if self.mixed else sizes))
-                ),
-            )
-            admit_set = set()
-            q_used = cache.layer_used[akey]
-            for j in order_idx:
-                e = int(experts[j])
-                cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
-                if (akey, e) in cache.hot:
-                    continue
-                sz = sizes[e] if self.mixed else sizes
-                if q_used + sz <= layer_quota:
-                    admit_set.add(e)
-                    q_used += sz
-        else:
-            for j in range(len(experts)):
-                e = int(experts[j])
-                cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
 
         def load_stream(_experts, _counts):
             def describe(subset, slab, words):
@@ -1671,8 +1765,9 @@ class _Bank:
                         mx.array(self._rate_np[i][seq_np]),
                     ), ()
         sequence = memoryview(ids).cast("B").cast("I")
+        fd = self.ubc_fds.get(i, self.fds[i])
         active, jobs = cache.prefetch(
-            akey, self.fds[i], self.sizes[i], sequence, self.file_offsets.get(i)
+            akey, fd, self.sizes[i], sequence, self.file_offsets.get(i)
         )
         if self.mixed:
             # Per-route descriptors point into one stable allocation, including
@@ -1717,7 +1812,9 @@ def _next_cache_capacity(end: int) -> int:
 
 def _resolve_live_kv_policy(prompt_len: int, prompt_cache) -> tuple[bool, str]:
     """Resolve `(enabled, mode)` for live long-context KV + split-plane indexer compression."""
-    if prompt_cache is not None or mx.default_device() != mx.gpu:
+    if mx.default_device() != mx.gpu:
+        return False, "off"
+    if prompt_cache is not None and not getattr(prompt_cache, "supports_live_kv", False):
         return False, "off"
     env = os.environ.get("LAMQ_M5_LIVE_KV_COMPRESS", "auto").strip().lower()
     if env in ("0", "false", "no", "off"):
@@ -1739,6 +1836,23 @@ def _resolve_live_kv_policy(prompt_len: int, prompt_cache) -> tuple[bool, str]:
     return False, "off"
 
 
+def _resolve_live_idx_policy(prompt_len: int, use_live_kv: bool, live_kv_mode: str) -> bool:
+    """Resolve whether to compress `idx_k` into `LiveSplitPlaneIndexer`.
+
+    Compressing `idx_k` saves only 15 B/key (17.7 MB @ 128K, 35.4 MB @ 256K across 9 layers)
+    while adding +24..30 ms/cycle vs raw FP8 `metal.index_topk`. Default `auto` keeps raw FP8
+    up to 256K and enables split-plane indexer compression at >=384K (`LAMQ_M5_LIVE_INDEXER`).
+    """
+    if not use_live_kv or live_kv_mode == "tans":
+        return False
+    env = os.environ.get("LAMQ_M5_LIVE_INDEXER", "auto").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("1", "true", "on", "yes"):
+        return True
+    return prompt_len >= 393216
+
+
 @dataclass
 class ModelState:
     position: int = 0
@@ -1752,15 +1866,37 @@ class ModelState:
     live_q_cov: dict = field(default_factory=dict)
     live_kv_enabled: bool = False
     live_kv_mode: str = "exact"
+    live_idx_enabled: bool = True
+    tree_meta: dict | None = None
 
     def check_batch(self, batch):
-        if self.cache and next(iter(self.cache.values())).shape[0] != batch:
-            raise ValueError("batch size does not match decoder state")
+        for k, v in self.cache.items():
+            if ".gpu_lru_" in k:
+                continue
+            if v.shape[0] != batch:
+                raise ValueError("batch size does not match decoder state")
+            break
 
     def snapshot(self):
-        # Cache writes replace immutable arrays. A shallow fork also rolls
-        # back GDP without retaining a history of all recurrent states.
-        return ModelState(self.position, self.cache.copy())
+        # Cache writes replace immutable arrays. Shallow-clone live KV wrappers so
+        # subsequent block appends never mutate a stored snapshot.
+        lkv = (
+            {
+                k: (v.shallow_clone() if hasattr(v, "shallow_clone") else v)
+                for k, v in self.live_kv.items()
+            }
+            if self.live_kv
+            else {}
+        )
+        return ModelState(
+            self.position,
+            self.cache.copy(),
+            live_kv=lkv,
+            live_idx=self.live_idx.copy() if self.live_idx else {},
+            live_kv_enabled=self.live_kv_enabled,
+            live_kv_mode=self.live_kv_mode,
+            live_idx_enabled=self.live_idx_enabled,
+        )
 
     def _live_offset_for_key(self, key: str) -> int | None:
         if self.live_kv:
@@ -1826,21 +1962,22 @@ class ModelState:
                 self.live_kv[pref] = live
 
             ik_key = pref + "indexer."
-            has_idx = (
-                use_split_idx
-                and ik_key in self.cache
+            has_raw_idx = (
+                ik_key in self.cache
                 and (ik_key + ".scale") in self.cache
                 and self.cache[ik_key].dtype == mx.uint8
                 and self.cache[ik_key + ".scale"].dtype == mx.uint8
                 and int(self.cache[ik_key].shape[0]) == 1
                 and int(self.cache[ik_key].shape[2]) == 128
             )
-            lidx = self.live_idx.get(pref) if has_idx else None
-            if has_idx and lidx is None:
+            compress_idx = use_split_idx and self.live_idx_enabled and has_raw_idx
+            lidx = self.live_idx.get(pref) if compress_idx else None
+            if compress_idx and lidx is None:
                 lidx = LiveSplitPlaneIndexer()
                 self.live_idx[pref] = lidx
 
-            tail_len = self.position - live.n_compressed
+            n_comp_before = live.n_compressed
+            tail_len = self.position - n_comp_before
             n_flush = ((tail_len - keep_tail) // 4096) * 4096
             if n_flush <= 0:
                 continue
@@ -1848,11 +1985,20 @@ class ModelState:
             ks_arr = self.cache[pref + "k.scale"]
             v_arr = self.cache[pref + "v"]
             vs_arr = self.cache[pref + "v.scale"]
-            ik_arr = self.cache[ik_key] if has_idx else None
-            iks_arr = self.cache[ik_key + ".scale"] if has_idx else None
+            ik_arr = self.cache[ik_key] if has_raw_idx else None
+            iks_arr = self.cache[ik_key + ".scale"] if has_raw_idx else None
 
-            if lidx is not None and ik_arr is not None and iks_arr is not None:
-                lidx.append_block(ik_arr[0, :n_flush], iks_arr[0, :n_flush])
+            if ik_arr is not None and iks_arr is not None:
+                if lidx is not None:
+                    ik_blk = ik_arr[0, :n_flush]
+                    iks_blk = iks_arr[0, :n_flush]
+                    lidx.append_block(ik_blk, iks_blk)
+                else:
+                    # Raw FP8 indexer stays unshrunk in `self.cache`; slice at global offset `n_comp_before`!
+                    ik_blk = ik_arr[0, n_comp_before : n_comp_before + n_flush]
+                    iks_blk = iks_arr[0, n_comp_before : n_comp_before + n_flush]
+            else:
+                ik_blk = iks_blk = None
 
             if mode == "tans":
                 live.append_block(
@@ -1872,8 +2018,8 @@ class ModelState:
                     ks_arr[0, :n_flush],
                     v_arr[0, :n_flush],
                     vs_arr[0, :n_flush],
-                    ik_arr[0, :n_flush] if ik_arr is not None else None,
-                    iks_arr[0, :n_flush] if iks_arr is not None else None,
+                    ik_blk,
+                    iks_blk,
                     q_cov=q_cov_np,
                 )
             else:
@@ -1882,8 +2028,8 @@ class ModelState:
                     ks_arr[0, :n_flush],
                     v_arr[0, :n_flush],
                     vs_arr[0, :n_flush],
-                    ik_arr[0, :n_flush] if ik_arr is not None else None,
-                    iks_arr[0, :n_flush] if iks_arr is not None else None,
+                    ik_blk,
+                    iks_blk,
                 )
 
             rem = tail_len - n_flush
@@ -1902,6 +2048,8 @@ class ModelState:
                     tail_slice = mx.pad(tail_slice, [(0, 0), (0, new_cap - rem), (0, 0)])
                 mx.eval(tail_slice)
                 self.cache[full_k] = tail_slice
+            if lidx is None and hasattr(live, "init_gpu_lru_cache"):
+                live.init_gpu_lru_cache(self.cache, pref)
             flushed_total += n_flush
         if flushed_total > 0:
             mx.clear_cache()
@@ -1979,6 +2127,34 @@ class ModelState:
         return store(name, x)
 
 
+def compact_dsa_tree_path(
+    state: ModelState, start_pos: int, path_nodes: list[int]
+) -> None:
+    """Compact accepted tree path nodes `[v_0, ..., v_{c-1}]` in-place across all DSA KV & indexer tails.
+
+    Zero-op when the primary DFS branch `[0, 1, ..., c-1]` is accepted. Respects
+    `state._live_offset_for_key(k)` so compressed `live_kv` / `live_idx` stores and
+    zero-sync GPU LRU caches (`< n_compressed`) remain 100% valid with zero invalidation.
+    """
+    c = len(path_nodes)
+    state.position = start_pos + c
+    if c <= 1 or path_nodes == list(range(c)):
+        return
+    rel_offs = mx.array(path_nodes, dtype=mx.uint32)
+    for k, arr in list(state.cache.items()):
+        if not k.endswith(_GROWABLE_CACHE_SUFFIXES):
+            continue
+        n_comp = state._live_offset_for_key(k) or 0
+        loc_start = start_pos - n_comp
+        if loc_start < 0:
+            raise ValueError(f"tree start_pos {start_pos} precedes compressed offset {n_comp}")
+        src_idx = rel_offs + mx.array(loc_start, dtype=mx.uint32)
+        gathered = arr[:, src_idx, :]
+        state.cache[k] = mx.slice_update(
+            arr, gathered, mx.array([loc_start], dtype=mx.uint32), [1]
+        )
+
+
 def _norm(x, weight, eps):
     return mx.fast.rms_norm(
         x.astype(mx.float32), weight.astype(mx.float32), eps
@@ -1990,6 +2166,8 @@ def _silu(x):
 
 
 class _Decoder(_Linears):
+    supports_tree_verify: bool = True
+
     def __init__(
         self,
         stack,
@@ -2029,16 +2207,25 @@ class _Decoder(_Linears):
         # sigmoid weights at every position.
         self.pairs = {}
         self.mixed_pairs = None
+        self.mixed_fiber128 = None
+        self.fiber128_rtr2 = None
         if self.bank.mixed:
             validate_books(self.tables)
             self.books = mx.stack([self.tables[r] for r in MIXED_RATES])
             self.mixed_pairs = metal.mixed_pair_tables(self.books)
-            mx.eval(self.books, self.mixed_pairs, metal.mixed_shifts())
+            self.mixed_fiber128 = metal.mixed_fiber128_tables(self.books)
+            to_eval = [self.books, self.mixed_pairs, metal.mixed_shifts()]
+            if self.mixed_fiber128 is not None:
+                to_eval.extend(self.mixed_fiber128)
+            mx.eval(*to_eval)
         else:
             for rate in set(self.bank.rates.values()):
                 pair = metal.paired_table(rate, self.tables.get(rate))
                 if pair is not None:
                     self.pairs[rate] = pair
+                if rate == "rtr2" and self.tables.get("rtr2") is not None:
+                    self.fiber128_rtr2 = metal.build_fiber128_table(self.tables["rtr2"])
+                    mx.eval(self.fiber128_rtr2)
         self.readers = {}
         self.writers = {}
         self.conv = {}
@@ -2064,6 +2251,8 @@ class _Decoder(_Linears):
                 )
         mx.eval(self.readers, self.writers, self.conv, self.pairs)
         self.graphs = {}
+        self._la_predictor = None
+        self._la_predictor_built = False
 
     def norm(self, x, name):
         return _norm(x, self.weights[name + ".weight"], self.c.norm_eps)
@@ -2191,7 +2380,30 @@ class _Decoder(_Linears):
             gate_in = (
                 gate_proj if gate_proj is not None else linear(x, p + "wo_gate")
             )
-            if save and t >= 5:
+            if state.tree_meta is not None:
+                z, wlog, flog, klog, elog = metal.gdp_tree_step_delta(
+                    q,
+                    kproj,
+                    vproj,
+                    window,
+                    conv,
+                    decay_in,
+                    w[p + "decay.A_log"],
+                    w[p + "decay.dt_bias"],
+                    beta_in,
+                    gate_in,
+                    w[p + "o_norm.weight"],
+                    acc,
+                    state.tree_meta["parents"],
+                    state.tree_meta["child_counts"],
+                    max_stack=int(state.tree_meta.get("max_stack", 2)),
+                )
+                if save:
+                    state.journal[key] = ("tree_win_delta", window, wlog)
+                    state.journal[p] = ("tree_delta", acc, flog, klog, elog)
+                state.cache[key], state.cache[p] = window, acc
+                return linear(z, p + "wo")
+            if save and t >= 2:
                 z, new_window, new_state, wlog, flog, klog, elog = metal.gdp_step_delta(
                     q,
                     kproj,
@@ -2348,17 +2560,39 @@ class _Decoder(_Linears):
             )
         return q, k, v, iq, ikeys, iw
 
-    def _sparse_mqa_layer(self, q, k, v, p, state, position, selected, cursor):
+    def _sparse_mqa_layer(
+        self, q, k, v, p, state, position, selected, cursor, *, tree_mask=None
+    ):
         live = state.live_kv.get(p) if state.live_kv else None
         if live is None or live.n_compressed == 0 or selected is None:
-            return metal.sparse_mqa(q, k, v, position, selected, cursor)
+            return metal.sparse_mqa(
+                q, k, v, position, selected, cursor, tree_mask=tree_mask
+            )
         lidx = state.live_idx.get(p) if state.live_idx else None
         t_q = int(q.shape[1])
         limit = position + t_q
+        ik_raw = None
+        if lidx is None and (p + "indexer.") in state.cache:
+            ik_raw = (state.cache[p + "indexer."][0], state.cache[p + "indexer..scale"][0])
+        # Zero-sync compiled GPU 8-way 4096-slot LRU fast path (`<=256K` raw FP8 `idx_k`, `T<=8`)!
+        if (
+            lidx is None
+            and t_q <= 8
+            and int(q.shape[0]) == 1
+            and int(q.shape[2]) == 16
+            and hasattr(live, "sparse_mqa_zerosync")
+            and (p + "gpu_lru_tags") in state.cache
+            and os.environ.get("LAMQ_M5_ZEROSYNC_KV", "1") != "0"
+        ):
+            limit_mx = (
+                mx.array([limit], mx.uint32)
+                if cursor is None
+                else (cursor.reshape(1).astype(mx.uint32) + mx.array([t_q], mx.uint32))
+            )
+            return live.sparse_mqa_zerosync(
+                q, k, v, selected, state.cache, p, limit_mx=limit_mx, ik_raw=ik_raw
+            )
         if hasattr(live, "sparse_mqa_fused"):
-            ik_raw = None
-            if lidx is None and (p + "indexer.") in state.cache:
-                ik_raw = (state.cache[p + "indexer."][0], state.cache[p + "indexer..scale"][0])
             return live.sparse_mqa_fused(
                 q, k, v, selected, limit=limit, indexer=lidx, ik_raw=ik_raw
             )
@@ -2423,7 +2657,14 @@ class _Decoder(_Linears):
     def _dsa(self, x, p, state, mode="full", previous=None, *, force_sparse: bool | None = None):
         b, t, _ = x.shape
         c = self.c
-        is_sparse = (state.position + t > c.index_topk) if force_sparse is None else force_sparse
+        tree_mask = state.tree_meta["tree_mask"] if state.tree_meta is not None else None
+        if force_sparse is not None:
+            is_sparse = force_sparse
+        elif tree_mask is not None:
+            # Ensure >= topk + 1 finite-score ancestors for every tree node before sparse top-K.
+            is_sparse = state.position >= c.index_topk
+        else:
+            is_sparse = state.position + t > c.index_topk
         need_index = mode == "full" and is_sparse
         q, k, v, iq, ikeys, iw = self._dsa_prep(
             x, p, state, mode=mode, need_index=need_index
@@ -2432,10 +2673,18 @@ class _Decoder(_Linears):
             if need_index:
                 lidx = state.live_idx.get(p) if state.live_idx else None
                 if lidx is not None and lidx.n_compressed > 0:
-                    indices = lidx.index_topk(iq, ikeys, iw, state.position, c.index_topk)
+                    indices = lidx.index_topk(
+                        iq, ikeys, iw, state.position, c.index_topk, tree_mask=tree_mask
+                    )
                 else:
                     indices = metal.index_topk(
-                        iq, ikeys, iw, state.position, c.index_topk, cursor=state.cursor
+                        iq,
+                        ikeys,
+                        iw,
+                        state.position,
+                        c.index_topk,
+                        cursor=state.cursor,
+                        tree_mask=tree_mask,
                     )
             else:
                 indices = None
@@ -2443,8 +2692,18 @@ class _Decoder(_Linears):
             indices = previous
         width = max(4, state.mixer_chunk)
         selected = None if mode == "off" else indices
-        if t <= width:
-            y = self._sparse_mqa_layer(q, k, v, p, state, state.position, selected, state.cursor)
+        if t <= width or tree_mask is not None:
+            y = self._sparse_mqa_layer(
+                q,
+                k,
+                v,
+                p,
+                state,
+                state.position,
+                selected,
+                state.cursor,
+                tree_mask=tree_mask,
+            )
         else:
             parts = []
             for start in range(0, t, width):
@@ -2530,7 +2789,13 @@ class _Decoder(_Linears):
                 blocks, rates = ids if offsets else records
                 records, ids = (self.bank.cache.slab, blocks, rates), None
             outputs = metal.mixed_moe(
-                latent, records, ids, self.books, self.c.expert_hidden, pairs=self.mixed_pairs
+                latent,
+                records,
+                ids,
+                self.books,
+                self.c.expert_hidden,
+                pairs=self.mixed_pairs,
+                fiber128=self.mixed_fiber128,
             )
         else:
             rate = self.bank.rates[i]
@@ -2543,6 +2808,7 @@ class _Decoder(_Linears):
                 self.c.expert_hidden,
                 pairs=self.pairs.get(rate),
                 offsets=offsets,
+                fiber128=self.fiber128_rtr2 if rate == "rtr2" else None,
             )
         if (
             latent.shape[-1] == 768
@@ -2607,14 +2873,23 @@ class _Decoder(_Linears):
         )
         return self.linear(z, p + "routed_expert_up_proj")
 
+    def _has_zerosync_live(self, state) -> bool:
+        return (
+            bool(state.live_kv)
+            and not state.live_idx
+            and os.environ.get("LAMQ_M5_ZEROSYNC_KV", "1") != "0"
+            and all((pref + "gpu_lru_tags") in state.cache for pref in state.live_kv)
+        )
+
     def _can_compile(self, t, state):
-        # Keep compiled decode active across ALL context lengths (1..1M).
-        # Live-compressed draft (1 DSA layer) runs eagerly; target keeps all 32 GDP + 28 MoE compiled!
+        # Keep compiled decode active across ALL context lengths (1..1M), including
+        # zero-sync GPU LRU live-KV for pinned MTP draft and resident decoders!
         end = state.position + t
         if t > 8 or not state.cache:
             return False
         if (self.draft or self.bank.cache is None) and (state.live_kv or state.live_idx):
-            return False
+            if not self._has_zerosync_live(state):
+                return False
         state.ensure_capacity(end)
         for k, a in state.cache.items():
             if not k.endswith(_GROWABLE_CACHE_SUFFIXES):
@@ -2625,12 +2900,21 @@ class _Decoder(_Linears):
                 return False
         return True
 
-    def run(self, x, state):
+    def run(
+        self,
+        x,
+        state,
+        *,
+        mrsp_probs: list[float] | None = None,
+        mrsp_tau: float = 0.45,
+    ):
         t = x.shape[1]
         if self.bank.cache is not None:
             try:
                 if x.shape[0] == 1 and self._can_compile(t, state):
-                    return self._stream_layers(x, state)
+                    return self._stream_layers(
+                        x, state, mrsp_probs=mrsp_probs, mrsp_tau=mrsp_tau
+                    )
                 return self._layers(x, state)
             except BaseException:
                 # The mixer can fail between route submission and the I/O join.
@@ -2638,24 +2922,67 @@ class _Decoder(_Linears):
                 raise
         if x.shape[0] * t > 8 or not self._can_compile(t, state):
             return self._layers(x, state)
-        sparse = state.position + t > self.c.index_topk
+        is_tree = state.tree_meta is not None
+        sparse = (
+            state.position >= self.c.index_topk
+            if is_tree
+            else (state.position + t > self.c.index_topk)
+        )
+        # Dense tree attention (`sparse=False`) slices `k_t[:, :pos + t]` with host `pos_i`;
+        # run eagerly when `is_tree and not sparse` (short <= 2K contexts only).
+        if is_tree and not sparse:
+            return self._layers(x, state)
         # Capacity changes retrace the graph. Within a capacity bucket the
         # only varying scalar is a device cursor used by K/V, indexer, and masking.
         save = state.journal is not None
-        gkey = ("resident_sparse" if sparse else "resident", save)
+        live_kv_ref = state.live_kv if self._has_zerosync_live(state) else {}
+        n_comp_sig = max((s.n_compressed for s in live_kv_ref.values()), default=0)
+        tree_stk = int(state.tree_meta.get("max_stack", 2)) if is_tree else None
+        gkey = ("resident_sparse" if sparse else "resident", save, n_comp_sig, tree_stk)
         if gkey not in self.graphs:
             decoder = weakref.proxy(self)
+            if tree_stk is not None:
+                def walk_tree(embeddings, cache, cursor, parents, child_counts, tree_mask):
+                    work = ModelState(
+                        0,
+                        cache.copy(),
+                        {} if save else None,
+                        cursor,
+                        live_kv=live_kv_ref,
+                        tree_meta={
+                            "parents": parents,
+                            "child_counts": child_counts,
+                            "tree_mask": tree_mask,
+                            "max_stack": tree_stk,
+                        },
+                    )
+                    h = decoder._layers(embeddings, work, force_sparse=sparse)
+                    return h, work.cache, work.journal or {}
 
-            def walk(embeddings, cache, cursor):
-                work = ModelState(0, cache.copy(), {} if save else None, cursor)
-                h = decoder._layers(embeddings, work, force_sparse=sparse)
-                return h, work.cache, work.journal or {}
+                self.graphs[gkey] = mx.compile(walk_tree)
+            else:
+                def walk(embeddings, cache, cursor):
+                    work = ModelState(
+                        0,
+                        cache.copy(),
+                        {} if save else None,
+                        cursor,
+                        live_kv=live_kv_ref,
+                    )
+                    h = decoder._layers(embeddings, work, force_sparse=sparse)
+                    return h, work.cache, work.journal or {}
 
-            self.graphs[gkey] = mx.compile(walk)
+                self.graphs[gkey] = mx.compile(walk)
         cursor = mx.array([state.position], mx.uint32)
         c_in = state.cache
         state.cache = {}
-        h, state.cache, history = self.graphs[gkey](x, c_in, cursor)
+        if is_tree:
+            tm = state.tree_meta
+            h, state.cache, history = self.graphs[gkey](
+                x, c_in, cursor, tm["parents"], tm["child_counts"], tm["tree_mask"]
+            )
+        else:
+            h, state.cache, history = self.graphs[gkey](x, c_in, cursor)
         del c_in
         if save:
             state.journal = history
@@ -2697,15 +3024,18 @@ class _Decoder(_Linears):
         sparse: bool = False,
         next_moe_i: int | None = None,
         next2_moe_i: int | None = None,
+        la_only_moe_i: int | None = None,
         is_last: bool = False,
         use_la: bool = False,
         live_dsa: bool = False,
+        tree_max_stack: int | None = None,
     ):
         # Trace only this layer's cache entries. Passing the whole decoder
         # state through each graph would cost quadratic Python tree walks.
         p = f"layers.{i}."
         p_next = f"layers.{next_moe_i}." if next_moe_i is not None else None
         p_next2 = f"layers.{next2_moe_i}." if next2_moe_i is not None else None
+        p_la_only = f"layers.{la_only_moe_i}." if la_only_moe_i is not None else None
         keys = tuple(k for k in state.cache if k.startswith(p))
         save = state.journal is not None
         decoder = weakref.proxy(self)
@@ -2735,11 +3065,13 @@ class _Decoder(_Linears):
                 if use_la and p_next2 is not None:
                     return streams, (ns, nids, nw, _la_scores(streams, p_next2))
                 return streams, (ns, nids, nw)
+            if use_la and p_la_only is not None:
+                return streams, (_la_scores(streams, p_la_only),)
             if is_last:
                 return decoder._read_norm(streams, "wide_residual_readout", "norm"), ()
             return streams, ()
 
-        if kind == "*" and sparse and live_dsa:
+        if kind == "*" and (live_dsa or (tree_max_stack is not None and not sparse)):
             def post_live(streams, shortcut):
                 values = ()
                 next_gate = ()
@@ -2755,6 +3087,8 @@ class _Decoder(_Linears):
                         next_gate = (ns, nids, nw, _la_scores(streams, p_next2))
                     else:
                         next_gate = (ns, nids, nw)
+                elif use_la and p_la_only is not None:
+                    next_gate = (_la_scores(streams, p_la_only),)
                 elif is_last:
                     streams = decoder._read_norm(streams, "wide_residual_readout", "norm")
                 return streams, values, next_gate
@@ -2762,8 +3096,72 @@ class _Decoder(_Linears):
             return ("dsa_live", keys, mx.compile(gate), mx.compile(post_live), mx.compile(finish))
 
         if kind == "*" and sparse:
+            attn_p = p + "attention."
+            live_kv_layer = (
+                {attn_p: state.live_kv[attn_p]}
+                if (not live_dsa and state.live_kv and attn_p in state.live_kv)
+                else {}
+            )
+
+            if tree_max_stack is not None:
+                def mix_dsa_tree(
+                    streams, cache, cursor, shortcut, prev_indices, parents, child_counts, tree_mask
+                ):
+                    work = ModelState(
+                        0,
+                        cache.copy(),
+                        {} if save else None,
+                        cursor,
+                        live_kv=live_kv_layer,
+                        tree_meta={
+                            "parents": parents,
+                            "child_counts": child_counts,
+                            "tree_mask": tree_mask,
+                            "max_stack": tree_max_stack,
+                        },
+                    )
+                    cache.clear()
+                    streams, new_indices = decoder._mixer(
+                        streams, i, kind, ffn, work, prev_indices, force_sparse=True
+                    )
+                    values = ()
+                    next_gate = ()
+                    if ffn == "E":
+                        xf = decoder._branch(streams, p + "ffn")
+                        shared = decoder._ffn(xf, p + "shared_experts.")
+                        latent = decoder.linear(shortcut, p + "routed_expert_down_proj")
+                        values = (shared, latent)
+                    elif p_next is not None:
+                        ns = decoder._shortcut(streams, p_next)
+                        nids, nw = decoder._gate(ns, p_next)
+                        if use_la and p_next2 is not None:
+                            next_gate = (ns, nids, nw, _la_scores(streams, p_next2))
+                        else:
+                            next_gate = (ns, nids, nw)
+                    elif use_la and p_la_only is not None:
+                        next_gate = (_la_scores(streams, p_la_only),)
+                    elif is_last:
+                        streams = decoder._read_norm(streams, "wide_residual_readout", "norm")
+                    return (
+                        streams,
+                        work.cache,
+                        work.journal or {},
+                        values,
+                        () if new_indices is None else new_indices,
+                        next_gate,
+                    )
+
+                return ("dsa_sparse", keys, mx.compile(gate), mx.compile(mix_dsa_tree), mx.compile(finish))
+
             def mix_dsa(streams, cache, cursor, shortcut, prev_indices):
-                work = ModelState(0, cache.copy(), {} if save else None, cursor)
+                work = ModelState(
+                    0,
+                    cache.copy(),
+                    {} if save else None,
+                    cursor,
+                    live_kv=live_kv_layer,
+                )
+                cache.clear()
                 streams, new_indices = decoder._mixer(
                     streams, i, kind, ffn, work, prev_indices, force_sparse=True
                 )
@@ -2781,6 +3179,8 @@ class _Decoder(_Linears):
                         next_gate = (ns, nids, nw, _la_scores(streams, p_next2))
                     else:
                         next_gate = (ns, nids, nw)
+                elif use_la and p_la_only is not None:
+                    next_gate = (_la_scores(streams, p_la_only),)
                 elif is_last:
                     streams = decoder._read_norm(streams, "wide_residual_readout", "norm")
                 return (
@@ -2794,8 +3194,47 @@ class _Decoder(_Linears):
 
             return ("dsa_sparse", keys, mx.compile(gate), mx.compile(mix_dsa), mx.compile(finish))
 
+        if tree_max_stack is not None:
+            def mix_tree(streams, cache, cursor, shortcut, parents, child_counts, tree_mask):
+                work = ModelState(
+                    0,
+                    cache.copy(),
+                    {} if save else None,
+                    cursor,
+                    tree_meta={
+                        "parents": parents,
+                        "child_counts": child_counts,
+                        "tree_mask": tree_mask,
+                        "max_stack": tree_max_stack,
+                    },
+                )
+                cache.clear()
+                streams, _ = decoder._mixer(streams, i, kind, ffn, work, force_sparse=False)
+                values = ()
+                next_gate = ()
+                if ffn == "E":
+                    x = decoder._branch(streams, p + "ffn")
+                    shared = decoder._ffn(x, p + "shared_experts.")
+                    latent = decoder.linear(shortcut, p + "routed_expert_down_proj")
+                    values = (shared, latent)
+                elif p_next is not None:
+                    ns = decoder._shortcut(streams, p_next)
+                    nids, nw = decoder._gate(ns, p_next)
+                    if use_la and p_next2 is not None:
+                        next_gate = (ns, nids, nw, _la_scores(streams, p_next2))
+                    else:
+                        next_gate = (ns, nids, nw)
+                elif use_la and p_la_only is not None:
+                    next_gate = (_la_scores(streams, p_la_only),)
+                elif is_last:
+                    streams = decoder._read_norm(streams, "wide_residual_readout", "norm")
+                return streams, work.cache, work.journal or {}, values, next_gate
+
+            return ("std", keys, mx.compile(gate), mx.compile(mix_tree), mx.compile(finish))
+
         def mix(streams, cache, cursor, shortcut):
             work = ModelState(0, cache.copy(), {} if save else None, cursor)
+            cache.clear()
             streams, _ = decoder._mixer(streams, i, kind, ffn, work, force_sparse=False)
             values = ()
             next_gate = ()
@@ -2811,32 +3250,64 @@ class _Decoder(_Linears):
                     next_gate = (ns, nids, nw, _la_scores(streams, p_next2))
                 else:
                     next_gate = (ns, nids, nw)
+            elif use_la and p_la_only is not None:
+                next_gate = (_la_scores(streams, p_la_only),)
             elif is_last:
                 streams = decoder._read_norm(streams, "wide_residual_readout", "norm")
             return streams, work.cache, work.journal or {}, values, next_gate
 
         return ("std", keys, mx.compile(gate), mx.compile(mix), mx.compile(finish))
 
-    def _stream_layers(self, x, state):
+    def _stream_layers(
+        self,
+        x,
+        state,
+        *,
+        mrsp_probs: list[float] | None = None,
+        mrsp_tau: float = 0.45,
+    ):
         c = self.c
         save = state.journal is not None
-        sparse = state.position + x.shape[1] > c.index_topk
+        is_tree = state.tree_meta is not None
+        tree_stk = int(state.tree_meta.get("max_stack", 2)) if is_tree else None
+        sparse = (
+            state.position >= c.index_topk
+            if is_tree
+            else (state.position + x.shape[1] > c.index_topk)
+        )
         cache_arena = self.bank.cache
         want_la = (
             cache_arena is not None
             and self.bank.mixed
             and cache_arena.slots is None
-            and cache_arena.capacity <= 9_000_000_000
+            and cache_arena.capacity <= 18_000_000_000
             and os.environ.get("LAMQ_M5_LOOKAHEAD", "1") != "0"
         )
-        ring = cache_arena.get_lookahead_ring(n_slots=56) if want_la else None
+        ring = cache_arena.get_lookahead_ring(n_slots=56, bank=self.bank) if want_la else None
         use_la = ring is not None
-        has_live = bool(state.live_kv or state.live_idx)
+        if use_la and hasattr(ring, "predictor") and ring.predictor is None:
+            if not self._la_predictor_built:
+                self._la_predictor_built = True
+                from .lookahead import OnlineLookaheadPredictor
+
+                self._la_predictor = OnlineLookaheadPredictor.from_decoder(self)
+            ring.predictor = self._la_predictor
+        has_live_eager = bool(state.live_idx) or (
+            bool(state.live_kv)
+            and (
+                os.environ.get("LAMQ_M5_ZEROSYNC_KV", "1") == "0"
+                or any((pref + "gpu_lru_tags") not in state.cache for pref in state.live_kv)
+            )
+        )
+        has_live_zerosync = bool(state.live_kv) and not has_live_eager
         gbase = "stream_la" if use_la else "stream"
-        if has_live:
+        if has_live_eager:
             gbase += "_live"
-        gkey = (gbase, save, sparse)
-        gdp_key = ("stream_gdp_la" if use_la else "stream_gdp", save)
+        elif has_live_zerosync:
+            n_comp_sig = max(s.n_compressed for s in state.live_kv.values())
+            gbase += f"_zkv{n_comp_sig}"
+        gkey = (gbase, save, sparse, tree_stk)
+        gdp_key = ("stream_gdp_la" if use_la else "stream_gdp", save, tree_stk)
         if gkey not in self.graphs:
             blocks = c.blocks
             n_blocks = len(blocks)
@@ -2847,6 +3318,19 @@ class _Decoder(_Linears):
             next2_moes = [
                 blocks[idx + 2][0]
                 if (idx + 2 < n_blocks and blocks[idx + 1][2] == "E" and blocks[idx + 2][2] == "E")
+                else None
+                for idx in range(n_blocks)
+            ]
+            # Unblind ALL 8 `*E` DSA+MoE layers (L5,12,21,30,39,48,57,64) by emitting k=+1
+            # lookahead scores across the preceding GDP-only `M*` block (0% -> calibrated LA!).
+            la_only_moes = [
+                blocks[idx + 2][0]
+                if (
+                    use_la
+                    and idx + 2 < n_blocks
+                    and blocks[idx + 1][2] == "*"
+                    and blocks[idx + 2][2] == "E"
+                )
                 else None
                 for idx in range(n_blocks)
             ]
@@ -2862,8 +3346,10 @@ class _Decoder(_Linears):
                         sparse=False,
                         next_moe_i=next_moes[idx],
                         next2_moe_i=next2_moes[idx],
+                        la_only_moe_i=la_only_moes[idx],
                         is_last=(idx == n_blocks - 1),
                         use_la=use_la,
+                        tree_max_stack=tree_stk,
                     )
                     for idx, (i, kind, ffn) in enumerate(blocks)
                     if kind == "M"
@@ -2882,20 +3368,48 @@ class _Decoder(_Linears):
                         sparse=sparse,
                         next_moe_i=next_moes[idx],
                         next2_moe_i=next2_moes[idx],
+                        la_only_moe_i=la_only_moes[idx],
                         is_last=(idx == n_blocks - 1),
                         use_la=use_la,
-                        live_dsa=has_live,
+                        live_dsa=has_live_eager,
+                        tree_max_stack=tree_stk,
                     )
                 )
-                plan.append((i, ffn, next_moes[idx], *entry))
+                plan.append((i, ffn, next_moes[idx], la_only_moes[idx], *entry))
             self.graphs[gkey] = plan
         cursor = mx.array([state.position], mx.uint32)
+        tree_args = (
+            (
+                state.tree_meta["parents"],
+                state.tree_meta["child_counts"],
+                state.tree_meta["tree_mask"],
+            )
+            if is_tree
+            else ()
+        )
         streams = mx.broadcast_to(x[..., None, :], (*x.shape[:-1], c.streams, c.dim))
         indices = ()
         pending_gate = ()
-        for i, ffn, next_moe_i, tag, keys, gate, stage1, finish in self.graphs[gkey]:
+        pending_la_only = None
+        cur_mrsp = (
+            list(mrsp_probs)
+            if (
+                not is_tree
+                and mrsp_probs is not None
+                and save
+                and ring is not None
+                and hasattr(ring, "check_absent")
+                and x.shape[1] >= 3
+                and len(mrsp_probs) == x.shape[1]
+                and os.environ.get("LAMQ_M5_MRSP", "1") != "0"
+            )
+            else None
+        )
+        mrsp_tail_misses = 0
+        for i, ffn, next_moe_i, la_only_i, tag, keys, gate, stage1, finish in self.graphs[gkey]:
             shortcut = ()
             la_scores = None
+            ids_np = None
             if ffn == "E":
                 if pending_gate:
                     if len(pending_gate) == 4:
@@ -2911,10 +3425,44 @@ class _Decoder(_Linears):
                     else:
                         shortcut, ids, weights = g_out
                         mx.async_eval(ids)
+            pre_resolved = None
             if tag == "dsa_live":
+                # Pre-mixer NVMe dispatch: `ids` are already ready, so overlap MoE SSD pread
+                # with the 8 DSA+MoE layers' live-KV + indexer compute!
+                if ffn == "E" and ring is not None:
+                    ids_np = np.asarray(ids)
+                    if cur_mrsp is not None and i in (5, 7, 9) and ids_np.shape[1] >= 3:
+                        prev_set = set(ids_np[0, :-1].reshape(-1).tolist())
+                        tail_only = np.array(
+                            [e for e in ids_np[0, -1].tolist() if e not in prev_set],
+                            dtype=np.int32,
+                        )
+                        if tail_only.size > 0:
+                            mrsp_tail_misses += int(np.sum(ring.check_absent(i, tail_only)))
+                        p_tail = cur_mrsp[-1]
+                        if (
+                            (i == 5 and mrsp_tail_misses >= 7 and p_tail < 0.65)
+                            or (
+                                i == 9
+                                and mrsp_tail_misses >= 16
+                                and p_tail < min(0.85, mrsp_tau * 1.45)
+                            )
+                        ):
+                            t_new = ids_np.shape[1] - 1
+                            ids_np = ids_np[:, :t_new]
+                            streams = streams[:, :t_new]
+                            weights = weights[:, :t_new]
+                            shortcut = shortcut[:, :t_new]
+                            if la_scores is not None:
+                                la_scores = la_scores[:, :t_new]
+                            if not isinstance(indices, tuple):
+                                indices = indices[:, :t_new]
+                            cur_mrsp = cur_mrsp[:t_new]
+                            mrsp_tail_misses = 0
+                    pre_resolved = ring.resolve_layer(i, self.bank, ids_np)
                 prev_idx = None if isinstance(indices, tuple) else indices
                 streams, new_idx = self._mixer(
-                    streams, i, "*", ffn, state, prev_idx, force_sparse=True
+                    streams, i, "*", ffn, state, prev_idx, force_sparse=sparse
                 )
                 indices = () if new_idx is None else new_idx
                 streams, values, next_gate = stage1(streams, shortcut)
@@ -2922,11 +3470,11 @@ class _Decoder(_Linears):
                 cache = {k: state.cache.pop(k) for k in keys}
                 if tag == "dsa_sparse":
                     streams, updates, history, values, indices, next_gate = stage1(
-                        streams, cache, cursor, shortcut, indices
+                        streams, cache, cursor, shortcut, indices, *tree_args
                     )
                 else:
                     streams, updates, history, values, next_gate = stage1(
-                        streams, cache, cursor, shortcut
+                        streams, cache, cursor, shortcut, *tree_args
                     )
                 del cache
                 state.cache.update(updates)
@@ -2937,34 +3485,97 @@ class _Decoder(_Linears):
             if ffn == "E":
                 mx.async_eval(streams, values, weights)
                 if ring is not None:
-                    offsets, la_futs, fb_jobs = ring.resolve_layer(
-                        i, self.bank, np.asarray(ids)
-                    )
-                    if la_scores is not None and next_moe_i is not None:
+                    if pre_resolved is not None:
+                        offsets, la_futs, fb_jobs = pre_resolved
+                    else:
+                        ids_np = np.asarray(ids)
+                        # Mid-Flight Routing-Aware Speculative Pruning (MRSP, Track 4 Section 6):
+                        # Drop cold-bomb tail tokens at L5/L9 BEFORE submitting their SSD reads!
+                        if cur_mrsp is not None and i in (5, 7, 9) and ids_np.shape[1] >= 3:
+                            prev_set = set(ids_np[0, :-1].reshape(-1).tolist())
+                            tail_only = np.array(
+                                [e for e in ids_np[0, -1].tolist() if e not in prev_set],
+                                dtype=np.int32,
+                            )
+                            if tail_only.size > 0:
+                                mrsp_tail_misses += int(
+                                    np.sum(ring.check_absent(i, tail_only))
+                                )
+                            p_tail = cur_mrsp[-1]
+                            if (
+                                (i == 5 and mrsp_tail_misses >= 7 and p_tail < 0.65)
+                                or (
+                                    i == 9
+                                    and mrsp_tail_misses >= 16
+                                    and p_tail < min(0.85, mrsp_tau * 1.45)
+                                )
+                            ):
+                                t_new = ids_np.shape[1] - 1
+                                ids_np = ids_np[:, :t_new]
+                                streams = streams[:, :t_new]
+                                weights = weights[:, :t_new]
+                                values = tuple(v[:, :t_new] for v in values)
+                                if la_scores is not None:
+                                    la_scores = la_scores[:, :t_new]
+                                if not isinstance(indices, tuple):
+                                    indices = indices[:, :t_new]
+                                cur_mrsp = cur_mrsp[:t_new]
+                                mrsp_tail_misses = 0
+                        offsets, la_futs, fb_jobs = ring.resolve_layer(
+                            i, self.bank, ids_np
+                        )
+                    # Post-Join Barrier Gating: finish P0 fallback reads before submitting P1 LA
+                    # so speculative reads never steal USB bandwidth from the critical path.
+                    ring.join_layer(la_futs, fb_jobs)
+                    if (
+                        la_scores is not None
+                        and next_moe_i is not None
+                        and not getattr(ring, "la_throttled", False)
+                    ):
                         ring.submit_lookahead(
                             next_moe_i,
                             self.bank,
                             np.asarray(la_scores).reshape(-1, c.experts),
                         )
-                    ring.join_layer(la_futs, fb_jobs)
-                    streams, pending_gate = finish(streams, *values, weights, offsets)
+                    streams, pg = finish(streams, *values, weights, offsets)
                 else:
                     offsets, jobs = self.bank.prefetch(i, ids, offsets=True)
                     if jobs:
                         self.bank.cache.join()
-                    streams, pending_gate = finish(streams, *values, weights, offsets)
-                if pending_gate:
+                    streams, pg = finish(streams, *values, weights, offsets)
+                if pg:
+                    if len(pg) == 1:
+                        pending_la_only = (la_only_i, pg[0])
+                        mx.async_eval(pg[0])
+                    else:
+                        pending_gate = pg
+                        if len(pending_gate) == 4:
+                            mx.async_eval(pending_gate[1], pending_gate[3])
+                        else:
+                            mx.async_eval(pending_gate[1])
+            elif next_gate:
+                if len(next_gate) == 1:
+                    pending_la_only = (la_only_i, next_gate[0])
+                    mx.async_eval(next_gate[0])
+                else:
+                    pending_gate = next_gate
                     if len(pending_gate) == 4:
                         mx.async_eval(pending_gate[1], pending_gate[3])
                     else:
                         mx.async_eval(pending_gate[1])
-            elif next_gate:
-                pending_gate = next_gate
-                if len(pending_gate) == 4:
-                    mx.async_eval(pending_gate[1], pending_gate[3])
-                else:
-                    mx.async_eval(pending_gate[1])
-        state.position += x.shape[1]
+                    # Inside M* block (L4,11,20,29,38,47,56,63): while M* GDP + *E DSA execute
+                    # on GPU, submit calibrated P1 lookahead for the upcoming `*E` DSA+MoE layer!
+                    if pending_la_only is not None and ring is not None:
+                        la_lyr, la_arr = pending_la_only
+                        pending_la_only = None
+                        if la_lyr is not None and not getattr(ring, "la_throttled", False):
+                            ring.submit_lookahead(
+                                la_lyr,
+                                self.bank,
+                                np.asarray(la_arr).reshape(-1, c.experts),
+                                is_dsa_target=True,
+                            )
+        state.position += streams.shape[1]
         return streams
 
     def run_pebble(
@@ -3305,6 +3916,7 @@ class _Decoder(_Linears):
             x.shape[0] == 1
             and x.shape[1] > 8
             and force_sparse is None
+            and state.tree_meta is None
             and os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
         ):
             return self._layers_pebble(x.shape[1], state, x=x)
@@ -3314,6 +3926,8 @@ class _Decoder(_Linears):
         base = state.position
         micro = max(4, state.mixer_chunk)
         width = micro * max(1, 2048 // micro)
+        if state.tree_meta is not None and t <= 16:
+            width = max(width, t)
         indices = [None] * ((t + width - 1) // width)
         stream_prefill = t > 8 and self.bank.cache is not None
         prefill_bufs = None
@@ -3438,12 +4052,14 @@ class _Decoder(_Linears):
         pos = state.position
         cursor = mx.array([pos], mx.uint32)
         sparse = pos + t > self.c.index_topk
-        gkey = "draft_sparse" if sparse else "draft"
+        live_kv_ref = state.live_kv if self._has_zerosync_live(state) else {}
+        n_comp_sig = max((s.n_compressed for s in live_kv_ref.values()), default=0)
+        gkey = ("draft_sparse" if sparse else "draft", n_comp_sig)
         if gkey not in self.graphs:
             decoder = weakref.proxy(self)
 
             def draft(x, h, cache, cursor):
-                work = ModelState(0, cache.copy(), cursor=cursor)
+                work = ModelState(0, cache.copy(), cursor=cursor, live_kv=live_kv_ref)
                 out = decoder._draft(x, h, work, force_sparse=sparse)
                 return out, work.cache
 
@@ -3470,12 +4086,14 @@ class _Decoder(_Linears):
         state.check_batch(embeddings.shape[0])
         t = embeddings.shape[1]
         if embeddings.shape[0] == 1 and self._can_compile(t, state):
-            gkey = "draft_kv_only"
+            live_kv_ref = state.live_kv if self._has_zerosync_live(state) else {}
+            n_comp_sig = max((s.n_compressed for s in live_kv_ref.values()), default=0)
+            gkey = ("draft_kv_only", n_comp_sig)
             if gkey not in self.graphs:
                 decoder = weakref.proxy(self)
 
                 def step(emb, hid, cache, cursor):
-                    work = ModelState(0, cache.copy(), cursor=cursor)
+                    work = ModelState(0, cache.copy(), cursor=cursor, live_kv=live_kv_ref)
                     decoder._kv_only_draft(emb, hid, work)
                     return work.cache
 
@@ -3904,9 +4522,18 @@ class M5RuntimeMLX:
                 sizes=sizes,
                 defer_reserve=True,
             )
+            # Pin 810 MB `mtp_rtr2` permanently when the target arena is >= 6 GB (24 GB+ Macs)
+            # so serial zero-lookahead draft misses never stall or evict hot target experts.
+            default_stream_mtp = (
+                "0"
+                if (self.cache is not None and self.cache.capacity >= 6_000_000_000)
+                else "1"
+            )
             stream_mtp = (
                 self.cache is not None
-                and os.environ.get("LAMQ_M5_STREAM_MTP", "1").strip().lower()
+                and os.environ.get("LAMQ_M5_STREAM_MTP", default_stream_mtp)
+                .strip()
+                .lower()
                 not in ("0", "false", "no", "off")
             )
             self.mtp = None
@@ -4136,7 +4763,22 @@ class M5RuntimeMLX:
             # and choose the GDP state and convolution window from that step.
             work.position = state.position + count
             for name, history in work.journal.items():
-                work.cache[name] = history[count - 1]
+                if isinstance(history, tuple) and history[0] == "delta":
+                    _, old_st, flog, klog, elog = history
+                    if count < int(flog.shape[0]) + 1:
+                        work.cache[name] = metal.gdp_replay_deltas(
+                            old_st, flog, klog, elog, count
+                        )
+                elif isinstance(history, tuple) and history[0] == "win_delta":
+                    _, old_win, wlog = history
+                    if count < int(wlog.shape[0]) + 1:
+                        work.cache[name] = mx.contiguous(
+                            mx.concatenate(
+                                [old_win, wlog[:count].swapaxes(0, 1)], axis=1
+                            )[:, count:]
+                        )
+                elif count < len(history):
+                    work.cache[name] = history[count - 1]
         work.journal = None
         return h[:, :count], work
 
@@ -4182,6 +4824,7 @@ class M5RuntimeMLX:
             state, draft = snapshot.target.snapshot(), snapshot.draft.snapshot()
             last = snapshot.hidden
         use_live_kv, live_kv_mode = _resolve_live_kv_policy(len(prompt), prompt_cache)
+        use_live_idx = _resolve_live_idx_policy(len(prompt), use_live_kv, live_kv_mode)
         if self.cache is not None and len(prompt) > 65536:
             self.cache.resize_for_context(
                 len(prompt), kv_compressed=(live_kv_mode if use_live_kv else False)
@@ -4190,6 +4833,7 @@ class M5RuntimeMLX:
         state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
         state.live_kv_enabled = use_live_kv
         state.live_kv_mode = live_kv_mode
+        state.live_idx_enabled = use_live_idx
         window = expert_window(chunk_size, self.cache, prompt_len=len(prompt))
         # When live KV compression is active, only pre-allocate one prefill window + keep_tail
         # instead of the full uncompressed prompt length (prevents multi-GB prefill peak spike!).
@@ -4199,6 +4843,7 @@ class M5RuntimeMLX:
         if use_mtp:
             draft.live_kv_enabled = use_live_kv
             draft.live_kv_mode = live_kv_mode
+            draft.live_idx_enabled = use_live_idx
             draft.min_capacity = max(draft.min_capacity, target_cap)
         checkpoint = checkpoint_prefix if prompt_cache is not None else None
         use_pebble = os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
@@ -4261,6 +4906,8 @@ class M5RuntimeMLX:
                 prompt_cache.store(
                     prompt[:end], Prefix(state.snapshot(), last, draft.snapshot())
                 )
+        if self.cache is not None and len(prompt) >= 64:
+            self.cache.rebalance_hot()
         return last, state, draft, cached
 
     def generate(
