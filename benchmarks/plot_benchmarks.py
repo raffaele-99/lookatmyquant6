@@ -40,10 +40,10 @@ class Run:
 
 
 # The raw runs in benchmarks/results/ are gitignored. Retain the MTP rates for clean checkouts.
-# lamq6 1fe06c1ba50beeb96cd2b6fb2d8e366e0adfd7b2
+# lamq6 860b11b8826ad1c71ecebc32a9ec50a1f326dbf3
 LAMQ6 = Run(
-    decode=(64.64, 62.63, 59.99, 58.68, 55.98, 48.96),
-    prefill=(706.0, 715.6, 702.8, 698.4, 656.2, 583.1),
+    decode=(65.62, 66.03, 71.60, 61.53, 63.51, 50.83),
+    prefill=(845.6, 771.5, 755.8, 732.5, 693.3, 613.8),
 )
 # Upstream v0.8.4 aa7247bad105d4e4c97624fc9c8fba9004060bc7 crashed during 256K decode.
 UPSTREAM = Run(
@@ -71,7 +71,7 @@ def _read_run(path: Path, snapshot: Run) -> Run:
         decode=tuple(
             None if row.get("status") == "SWAP_THRASH_ABORTED_DECODE" else rate(row, "mtp_decode_tps") for row in rows
         ),
-        prefill=tuple(rate(row, "mtp_prefill_tps") for row in rows),
+        prefill=tuple(rate(row, "prefill_tps" if "prefill_tps" in row else "mtp_prefill_tps") for row in rows),
     )
 
 
