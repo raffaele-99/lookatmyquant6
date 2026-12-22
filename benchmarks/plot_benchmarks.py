@@ -98,6 +98,46 @@ def _font(size: float, weight: str) -> ImageFont.FreeTypeFont:
     return font
 
 
+# Official Mistral sitting pixel mascot (13x13 grid from mistral.ai/images/cat/cat-sitting-*.gif).
+MISTRAL_MASCOT = (
+    "...A...A.....",
+    "...AA.AA.....",
+    "...AAAAA.....",
+    "...ABABA.....",
+    "..AAABAAA....",
+    "....CCCC.....",
+    "....ADAAA....",
+    "....AAAAA...A",
+    "....AAAAAA..A",
+    "....AAAAAA..A",
+    "...AAAAAAA.A.",
+    "...AAAAAAA.A.",
+    "AAAAAAAAAAA..",
+)
+
+
+def _draw_mistral_mascot(
+    draw: ImageDraw.ImageDraw, x: float, y: float, cell: float, palette: Palette
+) -> float:
+    colours = {
+        "A": palette.ink,
+        "B": palette.background,
+        "C": "#FA500F",
+        "D": "#FFC800",
+    }
+    step = round(cell * SCALE)
+    x0, y0 = round(x * SCALE), round(y * SCALE)
+    for row_idx, row in enumerate(MISTRAL_MASCOT):
+        for col_idx, ch in enumerate(row):
+            colour = colours.get(ch)
+            if colour is None:
+                continue
+            rx = x0 + col_idx * step
+            ry = y0 + row_idx * step
+            draw.rectangle((rx, ry, rx + step - 1, ry + step - 1), fill=colour)
+    return len(MISTRAL_MASCOT[0]) * step / SCALE
+
+
 def render_chart(
     out_path: Path = OUT_PATH,
     *,
@@ -110,6 +150,7 @@ def render_chart(
     upstream_name: str = "Upstream v0.8.4",
     missing_label: str = "Crashed",
     missing_muted: bool = False,
+    show_mistral_mascot: bool = False,
 ) -> None:
     if lamq6 is None:
         lamq6 = _read_run(results / "11.8GB_speed.json", LAMQ6)
@@ -134,8 +175,17 @@ def render_chart(
         x0, y0 = round(x * SCALE), round((y - thickness / 2) * SCALE)
         draw.rectangle((x0, y0, x0 + round(length * SCALE) - 1, y0 + thickness * SCALE - 1), fill=colour)
 
-    label(left, 36, "LamQ6 vs upstream", 28, "Semibold")
-    label(left, 70, subtitle, 16, colour=palette.muted)
+    title_x = left
+    sub_size = 16
+    if show_mistral_mascot:
+        cell = 3.5 if narrow else 4.0
+        mascot_y = 29.0 if narrow else 26.0
+        mascot_w = _draw_mistral_mascot(draw, left, mascot_y, cell, palette)
+        title_x = left + mascot_w + (12 if narrow else 16)
+        if narrow and _font(sub_size, "Regular").getlength(subtitle) / SCALE > (right - title_x):
+            sub_size = 14.5
+    label(title_x, 36, "LamQ6 vs upstream", 28, "Semibold")
+    label(title_x, 70, subtitle, sub_size, colour=palette.muted)
     legend = (("LamQ6", palette.accent), (upstream_name, palette.ink))
     legend_width = sum(_font(16, "Medium").getlength(name) / SCALE + 22 for name, _ in legend) + 26
     x, y = (left, 102) if narrow else (right - legend_width, 54)
@@ -197,6 +247,7 @@ def render_mistral5_charts(out_path: Path = MISTRAL5_OUT_PATH) -> None:
         upstream_name="Upstream 2de6663",
         missing_label="—",
         missing_muted=True,
+        show_mistral_mascot=True,
     )
     render_chart(out_path, palette=MISTRAL_LIGHT, **kwargs)
     render_chart(out_path.with_name("benchmarks-mistral5-dark.png"), palette=MISTRAL_DARK, **kwargs)
