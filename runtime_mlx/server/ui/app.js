@@ -42,6 +42,7 @@ let plannedSwitch = false;
 let pollTimer = null;
 let pollAbort = null;
 let searchAbort = null;
+let sysPromptTimer = null;
 let convSessionNonce = 0;
 let persistChain = Promise.resolve();
 
@@ -71,6 +72,7 @@ const store = createStore({
   concealed: false,
   turnCount: 0,
   hasDraft: false,
+  showReadReply: false,
   actionInFlight: false,
 });
 
@@ -100,6 +102,7 @@ const api = createApiClient({
 const chatView = createChatView(document.getElementById("log"), {
   onStartFreshWithDraft: () => chat.startNewChat(true),
   onOpenBudget: () => openSettingsBudget(),
+  onScrollStateChange: (scrolledUp) => store.set({ showReadReply: scrolledUp }),
 });
 
 const composer = createComposer(document.getElementById("composer-root"), {
@@ -157,6 +160,9 @@ const settingsDrawer = createSettingsDrawer({
     prefs = { ...prefs, ...partial };
     if ("theme" in partial) applyTheme(prefs.theme);
     savePrefs(prefs);
+    if ("systemPrompt" in partial) {
+      scheduleSystemPromptPatch(partial.systemPrompt);
+    }
   },
   onClose: () => {},
 });
@@ -219,6 +225,7 @@ const chat = createChatController({
     if (store.get().managementAvailable) pollStatusOnce();
   },
   onConversationCleared: () => {
+    clearSystemPromptTimer();
     ++convSessionNonce;
     store.set({ activeConversationId: null });
     saveActiveChatId("");
@@ -246,7 +253,7 @@ store.subscribe((state) => {
     toolsEnabled: state.toolsEnabled,
     isStreaming: state.isStreaming,
     concealed: state.concealed,
-    hasLatestReply: chatView.hasLatestReply(),
+    showReadReply: state.showReadReply,
   });
   chatView.syncEmpty({ connection: state.connection, turnCount: state.turnCount });
 });
@@ -313,6 +320,7 @@ function persistAuthKey(authKey) {
 function requireKey(attempted) {
   stopPolling();
   abortSearch();
+  clearSystemPromptTimer();
   closeAllDrawers();
   chat.concealIfAuthenticated();
   store.set({ conversations: [], conversationsTotal: 0 });
@@ -427,6 +435,27 @@ function patchActiveConversationMeta(patch) {
     });
 }
 
+function clearSystemPromptTimer() {
+  if (sysPromptTimer !== null) {
+    clearTimeout(sysPromptTimer);
+    sysPromptTimer = null;
+  }
+}
+
+function scheduleSystemPromptPatch(rawPrompt) {
+  clearSystemPromptTimer();
+  const state = store.get();
+  if (!state.conversationsAvailable || !state.activeConversationId) return;
+  const activeId = state.activeConversationId;
+  const sessionNonce = convSessionNonce;
+  const trimmed = String(rawPrompt || "").trim();
+  sysPromptTimer = setTimeout(() => {
+    sysPromptTimer = null;
+    if (sessionNonce !== convSessionNonce || store.get().activeConversationId !== activeId) return;
+    patchActiveConversationMeta({ system_prompt: trimmed });
+  }, 450);
+}
+
 function handleEffortChange(effort) {
   const normalized = normalizeEffortForModel(effort, getAvailableEfforts());
   prefs = { ...prefs, effort: normalized };
@@ -488,6 +517,7 @@ async function refreshConversations({ q = "", offset = 0, append = false, authKe
 
 async function handleSelectConversation(id, { silentMissing = false, authKey = null } = {}) {
   if (!id) return false;
+  clearSystemPromptTimer();
   const sessionNonce = ++convSessionNonce;
   try {
     const conv = await api.getConversation(id, { authKey });
@@ -542,6 +572,7 @@ async function handleDeleteConversation(id) {
     const nextTotal = Math.max(0, store.get().conversationsTotal - 1);
     store.set({ conversations: remaining, conversationsTotal: nextTotal });
     if (store.get().activeConversationId === id) {
+      clearSystemPromptTimer();
       ++convSessionNonce;
       store.set({ activeConversationId: null });
       saveActiveChatId("");
@@ -874,8 +905,10 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("pagehide", () => {
   stopPolling();
   abortSearch();
+  clearSystemPromptTimer();
   composer.closePopovers();
   chat.abortActive();
+  chatView.destroy();
 });
 
 settingsDrawer.validateBudget();

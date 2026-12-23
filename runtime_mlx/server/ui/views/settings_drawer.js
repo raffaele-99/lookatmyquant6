@@ -4,6 +4,7 @@ import {
   Badge,
   Button,
   Card,
+  KeyValueGrid,
   MeterBar,
   NumberField,
   Section,
@@ -332,7 +333,7 @@ export function createSettingsDrawer({
         ),
       );
     } else {
-      children.push(h("p", { className: "muted-note mono" }, "--prompt-cache-dir"));
+      children.push(KeyValueGrid([{ label: "Flag", value: "--prompt-cache-dir", mono: true }]));
     }
 
     cacheHost.replaceChildren(

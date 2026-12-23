@@ -294,13 +294,29 @@
 
 .msg.assistant details.think > summary,
 .msg.assistant details.stats > summary {
+  list-style: none;
   width: fit-content;
   min-height: max(30px, calc(var(--tap) - 6px));
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   padding: 4px 8px;
   margin-inline-start: -8px;
   border-radius: var(--r-sm);
+}
+
+.msg.assistant details.think > summary::-webkit-details-marker,
+.msg.assistant details.stats > summary::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure__chevron {
+  opacity: 0.7;
+  transition: transform 140ms ease;
+}
+
+.msg.assistant details[open] > summary .disclosure__chevron {
+  transform: rotate(180deg);
 }
 
 @media (hover: hover) {
@@ -515,7 +531,7 @@
     font-size: 12px;
   }
   .composer-pill--model {
-    max-width: 145px;
+    max-width: 178px;
   }
   .composer-pill__label--hide-xs {
     display: none;

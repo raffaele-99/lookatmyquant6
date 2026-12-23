@@ -136,7 +136,7 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
                 valueText: swapTotal > 0 ? `${fmtBytes(swapUsed)} / ${fmtBytes(swapTotal)}` : fmtBytes(swapUsed),
                 max: swapMax,
                 segments: [
-                  { value: swapUsed, tone: sTone === "danger" ? "danger" : sTone === "warn" ? "warn" : "swap" },
+                  { value: swapUsed, tone: sTone === "danger" ? "danger" : sTone === "warn" ? "warn" : "cached" },
                 ],
                 note: swapUsed > 0 && sysMem.swap_free_bytes > 0 ? `${fmtBytes(sysMem.swap_free_bytes)} free` : "",
               }),

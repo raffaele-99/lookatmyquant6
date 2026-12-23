@@ -1,6 +1,8 @@
-import { h } from "../lib/dom.js";
+import { h, icon } from "../lib/dom.js";
 import { renderReply } from "../lib/markdown.js";
 import { Button, ToolDisclosure, updateToolDisclosure } from "../primitives/index.js";
+
+const SCROLL_UP_THRESHOLD = 48;
 
 function hasRunningTool(turn) {
   if (!Array.isArray(turn?.steps)) return false;
@@ -28,17 +30,35 @@ export function describeTurn(turn) {
   }
 }
 
-export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget }) {
+export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onScrollStateChange = null }) {
   const emptyEl = h("div", { id: "empty", className: "column chat-empty-wrap", hidden: true });
   const msgsEl = h("div", { id: "msgs", className: "column chat-messages" });
   logEl.replaceChildren(emptyEl, msgsEl);
 
   let latestReplyEl = null;
+  let scrolledUp = false;
+
+  function computeScrolledUp() {
+    if (!latestReplyEl) return false;
+    return logEl.scrollHeight - logEl.clientHeight - logEl.scrollTop > SCROLL_UP_THRESHOLD;
+  }
+
+  function syncScrollState() {
+    const next = computeScrolledUp();
+    if (next !== scrolledUp) {
+      scrolledUp = next;
+      if (typeof onScrollStateChange === "function") onScrollStateChange(scrolledUp);
+    }
+  }
+
+  logEl.addEventListener("scroll", syncScrollState, { passive: true });
+  window.addEventListener("resize", syncScrollState, { passive: true });
 
   function updateScroll(change) {
     const follow = logEl.scrollHeight - logEl.clientHeight - logEl.scrollTop < 32;
     change();
     if (follow) logEl.scrollTop = logEl.scrollHeight;
+    syncScrollState();
   }
 
   function syncTools(turn, view) {
@@ -132,17 +152,28 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget }) {
     view.reply.classList.toggle("error", turn.state === "interrupted" || turn.state === "empty");
     view.statsValue.textContent = turn.usage || "";
     view.stats.hidden = !turn.usage;
+    syncScrollState();
   }
 
   function appendTurn(turn, hasCompleteTurns) {
     const prompt = h("article", { className: "msg user", "aria-label": "You" }, turn.prompt);
     const reasoning = h("div", { className: "reasoning-text" });
-    const think = h("details", { className: "think" }, h("summary", null, "Reasoning"), reasoning);
+    const think = h(
+      "details",
+      { className: "think" },
+      h("summary", null, "Reasoning", icon("chevron", "icon--sm disclosure__chevron")),
+      reasoning,
+    );
     const tools = h("div", { className: "tool-list", hidden: true });
     const body = h("div", { className: "body" });
     const notice = h("div", { className: "notice" });
     const statsValue = h("div", { className: "stats-value" });
-    const stats = h("details", { className: "stats" }, h("summary", null, "Usage"), statsValue);
+    const stats = h(
+      "details",
+      { className: "stats" },
+      h("summary", null, "Usage", icon("chevron", "icon--sm disclosure__chevron")),
+      statsValue,
+    );
     const reply = h(
       "article",
       { className: "msg assistant", "aria-label": "Assistant", tabIndex: -1 },
@@ -168,6 +199,7 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget }) {
     for (const turn of turns) appendTurn(turn, hasComplete);
     emptyEl.hidden = connection !== "ready" || turns.length !== 0;
     logEl.tabIndex = msgsEl.firstElementChild ? 0 : -1;
+    syncScrollState();
   }
 
   function syncEmpty({ connection, turnCount }) {
@@ -177,12 +209,14 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget }) {
 
   function scrollToBottom() {
     logEl.scrollTop = logEl.scrollHeight;
+    syncScrollState();
   }
 
   function scrollToLatestReply() {
     if (!latestReplyEl) return;
     latestReplyEl.scrollIntoView({ block: "start" });
     latestReplyEl.focus({ preventScroll: true });
+    syncScrollState();
   }
 
   return {
@@ -197,8 +231,14 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget }) {
     scrollToBottom,
     scrollToLatestReply,
     hasLatestReply: () => latestReplyEl !== null,
+    isScrolledUp: () => scrolledUp,
     clearLatestReply() {
       latestReplyEl = null;
+      syncScrollState();
+    },
+    destroy() {
+      logEl.removeEventListener("scroll", syncScrollState);
+      window.removeEventListener("resize", syncScrollState);
     },
   };
 }

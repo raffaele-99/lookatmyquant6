@@ -575,8 +575,14 @@
   right: 0;
 }
 
+.popover-panel--composer-top {
+  bottom: calc(100% + 10px);
+  left: 12px;
+}
+
 @media (max-width: 520px) {
-  .popover-panel--top-start {
+  .popover-panel--top-start,
+  .popover-panel--composer-top {
     left: 50%;
     transform: translateX(-50%);
     max-width: calc(100vw - 24px);
@@ -768,6 +774,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tool-fetch__url--plain {
+  color: var(--muted);
 }
 
 .tool-chip__preview {

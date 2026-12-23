@@ -2,11 +2,14 @@ import { h } from "../lib/dom.js";
 
 /**
  * Reusable CSS-anchored Popover (zero inline styles, strict listener teardown on close).
+ * When `detachedPanel` is true, caller mounts `panel` inside a higher relative container
+ * (e.g. `.composer`) so the popover floats cleanly above multi-line input areas.
  */
 export function createPopover({
   id,
   triggerEl,
   placement = "top-start",
+  detachedPanel = false,
   ariaLabel = "Options",
   onOpen = null,
   onClose = null,
@@ -21,7 +24,9 @@ export function createPopover({
     hidden: true,
   });
 
-  const anchor = h("span", { className: "popover-anchor" }, triggerEl, panel);
+  const anchor = detachedPanel
+    ? h("span", { className: "popover-anchor popover-anchor--detached" }, triggerEl)
+    : h("span", { className: "popover-anchor" }, triggerEl, panel);
 
   if (triggerEl) {
     triggerEl.setAttribute("aria-haspopup", "dialog");
@@ -31,11 +36,12 @@ export function createPopover({
 
   function onDocPointerDown(event) {
     if (!openState) return;
-    if (!anchor.isConnected) {
+    if (!anchor.isConnected || !panel.isConnected) {
       close();
       return;
     }
-    if (!anchor.contains(event.target)) {
+    const target = event.target;
+    if (!anchor.contains(target) && !panel.contains(target)) {
       close();
     }
   }

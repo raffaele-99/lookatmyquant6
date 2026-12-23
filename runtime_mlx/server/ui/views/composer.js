@@ -62,11 +62,13 @@ export function createComposer(rootEl, {
 
   const effortControl = createEffortControl({
     id: "composerEffort",
+    detachedPanel: true,
     onChange: (val) => {
       if (typeof onEffortChange === "function") onEffortChange(val);
     },
   });
 
+  const webToggleLabelEl = h("span", { className: "composer-pill__label--hide-xs" }, "Search");
   const webToggleBtn = h(
     "button",
     {
@@ -82,7 +84,7 @@ export function createComposer(rootEl, {
       },
     },
     icon("globe", "icon--sm"),
-    h("span", { className: "composer-pill__label--hide-xs" }, "Search"),
+    webToggleLabelEl,
   );
 
   const readReplyBtn = Button({
@@ -137,6 +139,7 @@ export function createComposer(rootEl, {
     h(
       "div",
       { className: "column composer" },
+      effortControl.panel,
       h("label", { className: "sr-only", for: "input" }, "Message"),
       input,
       sendErrorEl,
@@ -185,7 +188,7 @@ export function createComposer(rootEl, {
     toolsEnabled,
     isStreaming,
     concealed,
-    hasLatestReply,
+    showReadReply,
   }) {
     const phase = status?.phase;
     const tone = modelToneFor(connection, status);
@@ -233,6 +236,7 @@ export function createComposer(rootEl, {
     if (hasTools) {
       const active = Boolean(toolsEnabled);
       const searchReady = Boolean(toolsInfo?.web_search_ready);
+      webToggleLabelEl.textContent = searchReady ? "Search" : "Fetch";
       webToggleBtn.setAttribute("aria-pressed", String(active));
       webToggleBtn.className = `composer-pill composer-pill--toggle${active ? " composer-pill--active" : ""}`;
       webToggleBtn.disabled = isStreaming || Boolean(concealed);
@@ -247,7 +251,7 @@ export function createComposer(rootEl, {
     stopBtn.hidden = !isStreaming;
     sendBtn.disabled = isStreaming || connection !== "ready" || !input.value.trim();
     input.readOnly = isStreaming || Boolean(concealed);
-    readReplyBtn.hidden = !hasLatestReply;
+    readReplyBtn.hidden = !showReadReply;
   }
 
   return {

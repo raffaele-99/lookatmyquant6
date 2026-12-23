@@ -95,7 +95,7 @@ export function turnsToMessages(turns, { forStorage = false } = {}) {
 
       const results = Array.isArray(step.results) ? step.results : [];
       for (const res of results) {
-        if (res.status === "running" && !forStorage) continue;
+        if (res.status === "running") continue;
         const toolMsg = {
           role: "tool",
           tool_call_id: res.call_id,
@@ -155,10 +155,20 @@ export function messagesToTurns(messages) {
     const reasonParts = [];
     for (const s of current.steps) {
       if (s.reasoning) reasonParts.push(s.reasoning);
+      for (const r of s.results || []) {
+        if (r._missing || r.status === "running") {
+          r.status = "done";
+          r.ok = false;
+          if (!r.error) r.error = "Interrupted.";
+        }
+        delete r._missing;
+      }
     }
     if (current.finalReasoning) reasonParts.push(current.finalReasoning);
     current.reasoning = reasonParts.join("\n\n");
-    if (!current.state) {
+    if (current.state === "waiting") {
+      current.state = "reloaded";
+    } else if (!current.state) {
       current.state = current.answer.trim() ? "complete" : "empty";
     }
     turns.push(current);
@@ -216,6 +226,7 @@ export function messagesToTurns(messages) {
             content: "",
             error: null,
             details: null,
+            _missing: true,
           })),
         };
         current.steps.push(pendingStep);
@@ -249,10 +260,11 @@ export function messagesToTurns(messages) {
         };
         pendingStep.results.push(target);
       }
-      target.status = "done";
+      target._missing = false;
+      target.status = msg.details?.status === "running" ? "running" : "done";
       target.content = typeof msg.content === "string" ? msg.content : "";
       if (msg.details && typeof msg.details === "object") {
-        target.ok = msg.details.ok !== false;
+        target.ok = msg.details.ok !== false && target.status !== "running";
         target.error = typeof msg.details.error === "string" ? msg.details.error : null;
         target.details = msg.details;
       }

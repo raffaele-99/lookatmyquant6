@@ -415,6 +415,26 @@ const stored = turnsToMessages(turns, {{ forStorage: true }});
 const restored = messagesToTurns(stored);
 const apiHistory = buildConversationHistory(restored, "Be concise.");
 
+const interruptedReload = messagesToTurns([
+  {{ role: "user", content: "in flight" }},
+  {{
+    role: "assistant",
+    content: null,
+    tool_calls: [{{ id: "tc_open", type: "function", function: {{ name: "web_search", arguments: '{{"query":"pending"}}' }} }}],
+  }},
+  {{ role: "assistant", content: "", state: "waiting" }},
+]);
+const runningToolReload = messagesToTurns([
+  {{ role: "user", content: "in flight 2" }},
+  {{
+    role: "assistant",
+    content: null,
+    tool_calls: [{{ id: "tc_run", type: "function", function: {{ name: "web_fetch", arguments: '{{"url":"https://example.com"}}' }} }}],
+  }},
+  {{ role: "tool", tool_call_id: "tc_run", name: "web_fetch", content: "", details: {{ status: "running", ok: false }} }},
+  {{ role: "assistant", content: "", state: "waiting" }},
+]);
+
 const chunks = [
   'data: {{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"c1","type":"function","function":{{"name":"web_search","arguments":"{{\\\\\\"query\\\\\\":\\\\\\"hi\\\\\\"}}"}}}}]}}}}]}}\\n\\n',
   'data: {{"choices":[{{"delta":{{}},"finish_reason":"tool_calls"}}]}}\\n\\ndata: [DONE]\\n\\n',
@@ -455,6 +475,10 @@ print(JSON.stringify({{
   reason,
   streamCalls: streamAcc.finalize(),
   toolCallsState: completedTurnState({{ answer: "" }}, "tool_calls"),
+  reloadedState: interruptedReload[0]?.state,
+  reloadedToolRes: interruptedReload[0]?.steps?.[0]?.results?.[0],
+  runningToolState: runningToolReload[0]?.state,
+  runningToolRes: runningToolReload[0]?.steps?.[0]?.results?.[0],
 }}));
 """
         res = self._run_jsc_module(script)
@@ -471,6 +495,14 @@ print(JSON.stringify({{
         self.assertEqual(res["reason"], "tool_calls")
         self.assertEqual(res["streamCalls"][0]["function"]["name"], "web_search")
         self.assertEqual(res["toolCallsState"], "tool_calls")
+        self.assertEqual(res["reloadedState"], "reloaded")
+        self.assertEqual(res["reloadedToolRes"]["status"], "done")
+        self.assertFalse(res["reloadedToolRes"]["ok"])
+        self.assertEqual(res["reloadedToolRes"]["error"], "Interrupted.")
+        self.assertEqual(res["runningToolState"], "reloaded")
+        self.assertEqual(res["runningToolRes"]["status"], "done")
+        self.assertFalse(res["runningToolRes"]["ok"])
+        self.assertEqual(res["runningToolRes"]["error"], "Interrupted.")
 
     def test_tool_disclosure_security_and_popover_listener_cleanup(self):
         td_mod = (UI_DIR / "primitives" / "tool_disclosure.js").as_posix()
@@ -556,6 +588,29 @@ const fetchChip = ToolDisclosure({{
 const fetchLinks = fetchChip.collectLinks();
 const fetchText = fetchChip.textDump();
 
+const truncSearchChip = ToolDisclosure({{
+  name: "web_search",
+  argumentsText: '{{"query":"big query"}}',
+  status: "done",
+  ok: true,
+  content: JSON.stringify([{{ title: "First Hit", url: "https://example.com/1", description: "Compact" }}]) + "\\n\\n[Output truncated: showing 1 of 20 results (50.0KB limit)]",
+  details: {{ query: "big query", result_count: 1, truncated: true }},
+}});
+const truncSearchLinks = truncSearchChip.collectLinks();
+const truncSearchText = truncSearchChip.textDump();
+
+const failedFetchChip = ToolDisclosure({{
+  name: "web_fetch",
+  argumentsText: '{{"url":"http://169.254.169.254/latest/meta-data/"}}',
+  status: "done",
+  ok: false,
+  content: "web_fetch failed: blocked private IP",
+  error: "blocked private IP",
+  details: {{ url: "http://169.254.169.254/latest/meta-data/" }},
+}});
+const failedFetchLinks = failedFetchChip.collectLinks();
+const failedFetchText = failedFetchChip.textDump();
+
 const trigger = new FakeNode("button");
 const pop = createPopover({{ id: "p1", triggerEl: trigger }});
 pop.open();
@@ -568,6 +623,10 @@ print(JSON.stringify({{
   searchText,
   fetchLinks,
   fetchText,
+  truncSearchLinks,
+  truncSearchText,
+  failedFetchLinks,
+  failedFetchText,
   duringOpen,
   afterClose,
 }}));
@@ -586,6 +645,15 @@ print(JSON.stringify({{
             [{"href": "https://docs.example.com/page", "rel": "noopener noreferrer", "target": "_blank"}],
         )
         self.assertIn("Fetched docs.example.com", res["fetchText"])
+        self.assertEqual(
+            res["truncSearchLinks"],
+            [{"href": "https://example.com/1", "rel": "noopener noreferrer", "target": "_blank"}],
+        )
+        self.assertIn("First Hit", res["truncSearchText"])
+        self.assertIn("Truncated", res["truncSearchText"])
+        self.assertNotIn('{"title":', res["truncSearchText"])
+        self.assertEqual(res["failedFetchLinks"], [])
+        self.assertIn("blocked private IP", res["failedFetchText"])
         self.assertEqual(res["duringOpen"], {"doc": 1, "win": 1, "expanded": "true"})
         self.assertEqual(res["afterClose"], {"doc": 0, "win": 0, "expanded": "false"})
 
@@ -945,6 +1013,7 @@ print(JSON.stringify({{
   composerEffortText: byId.get("composerEffort")?.textDump(),
   webToggleHidden: byId.get("composerWebToggle")?.hidden,
   webTogglePressed: byId.get("composerWebToggle")?.attrs?.["aria-pressed"],
+  readReplyHidden: byId.get("readReply")?.hidden,
   idlePollDelay,
   memPollDelay,
   pollsScheduledOnHide: countAfterHide - countBeforeHide,
@@ -971,6 +1040,7 @@ print(JSON.stringify({{
         self.assertIn("High", res["composerEffortText"])
         self.assertFalse(res["webToggleHidden"])
         self.assertEqual(res["webTogglePressed"], "true")
+        self.assertTrue(res["readReplyHidden"])
         self.assertEqual(res["idlePollDelay"], 10000)
         self.assertEqual(res["memPollDelay"], 3500)
         self.assertEqual(res["pollsScheduledOnHide"], 0)

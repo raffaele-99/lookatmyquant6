@@ -574,8 +574,7 @@ class ChatBrowserTest(unittest.TestCase):
         expect(self.replies).to_have_text(["Partial answer", "New answer"])
         expect(self.page.locator("#announcer")).to_have_text("Reply ready.")
         self.assertEqual(self.requests.get(timeout=2)["messages"], [{"role": "user", "content": "new question"}])
-        self.page.get_by_role("button", name="Latest reply").click()
-        expect(self.page.locator(".msg.assistant").last).to_be_focused()
+        expect(self.page.locator("#readReply")).to_be_hidden()
 
         self.ask("too long")
         expect(self.page.locator("#sendError")).to_contain_text("Shorten your message.")

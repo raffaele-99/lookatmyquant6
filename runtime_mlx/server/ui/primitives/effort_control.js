@@ -5,7 +5,7 @@ import { createPopover } from "./popover.js";
 /**
  * Interactive Thinking / Effort pill + upward popover step selector for the composer toolbar.
  */
-export function createEffortControl({ id = "composerEffort", onChange } = {}) {
+export function createEffortControl({ id = "composerEffort", detachedPanel = false, onChange } = {}) {
   const labelEl = h("span", { className: "composer-pill__text" }, "High");
   const triggerBtn = h(
     "button",
@@ -24,7 +24,8 @@ export function createEffortControl({ id = "composerEffort", onChange } = {}) {
   const popover = createPopover({
     id: `${id}-popover`,
     triggerEl: triggerBtn,
-    placement: "top-start",
+    placement: detachedPanel ? "composer-top" : "top-start",
+    detachedPanel,
     ariaLabel: "Thinking effort",
   });
 
@@ -109,6 +110,7 @@ export function createEffortControl({ id = "composerEffort", onChange } = {}) {
 
   return {
     el: popover.el,
+    panel: popover.panel,
     triggerBtn,
     update,
     close: (opts) => popover.close(opts),
