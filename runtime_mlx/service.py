@@ -24,10 +24,12 @@ from .catalog import (
     MISTRAL5_AUTO_PRESETS,
     MISTRAL5_MANIFEST_FORMATS,
     Mistral5Variant,
+    MlxLmVariant,
     detect_hardware,
     is_mistral5_model,
     list_external_volumes,
     lookup_mistral5_variant,
+    lookup_mlx_lm_variant,
     lookup_variant,
     recommend_mistral5,
     recommend_qwen4,
@@ -257,6 +259,9 @@ def resolve_lamq6_command(cfg: ServiceConfig | None = None) -> list[str]:
 def build_serve_argv(cfg: ServiceConfig) -> list[str]:
     """Translate `ServiceConfig` into `lamq6 serve` CLI arguments."""
     is_nano = is_mistral5_model(cfg.model)
+    is_compact_mlx = (not is_nano) and (
+        lookup_mlx_lm_variant(cfg.model) is not None or "lfm3" in cfg.model.lower()
+    )
     argv = [
         cfg.model,
         "--host",
@@ -266,7 +271,7 @@ def build_serve_argv(cfg: ServiceConfig) -> list[str]:
         "--reasoning-effort",
         cfg.reasoning_effort,
     ]
-    if not is_nano:
+    if not is_nano and not is_compact_mlx:
         argv.extend(["--global-kv", cfg.global_kv])
     if cfg.model_id:
         argv.extend(["--model-id", cfg.model_id])
@@ -277,17 +282,17 @@ def build_serve_argv(cfg: ServiceConfig) -> list[str]:
             argv.extend(["--preset", cfg.preset.strip()])
         if cfg.cache_gb is not None and math.isfinite(cfg.cache_gb) and cfg.cache_gb >= 0.0:
             argv.extend(["--cache-gb", str(cfg.cache_gb)])
-    else:
+    elif not is_compact_mlx:
         if cfg.router_mode:
             argv.extend(["--router-mode", cfg.router_mode])
         if cfg.gpu_expert_cache_mb > 0:
             argv.extend(["--gpu-expert-cache-mb", str(int(cfg.gpu_expert_cache_mb))])
-    if cfg.drafter:
+    if cfg.drafter and not is_compact_mlx:
         if cfg.drafter == "none":
             argv.append("--no-mtp")
         else:
             argv.extend(["--drafter", cfg.drafter])
-    if not is_nano:
+    if not is_nano and not is_compact_mlx:
         if cfg.full_table:
             argv.append("--full-table")
         if cfg.swift_overlay:
@@ -653,6 +658,13 @@ def _apply_config_flags(cfg: ServiceConfig, args: argparse.Namespace) -> list[st
             cfg.full_table = False
             cfg.router_mode = None
             if getattr(args, "drafter", None) is None and cfg.drafter == "dflash2":
+                cfg.drafter = None
+        elif isinstance(resolved_var, MlxLmVariant):
+            cfg.model = resolved_var.repo_id
+            cfg.full_table = False
+            cfg.swift_overlay = False
+            cfg.router_mode = None
+            if getattr(args, "drafter", None) is None:
                 cfg.drafter = None
         elif resolved_var is not None:
             cfg.model = resolved_var.full_table_repo_id if cfg.full_table else resolved_var.repo_id

@@ -672,7 +672,7 @@ export function createComposer(rootEl, {
 
     modelDotHost.replaceChildren(StatusDot({ tone, pulse }));
     modelLabelEl.textContent = modelLabel;
-    const family = /^(Qwen4|Mistral 5)\b/i.exec(modelLabel)?.[1];
+    const family = /^(Qwen4|Mistral 5|LFM3|Gemma 4)\b/i.exec(modelLabel)?.[1];
     shortLabelEl.hidden = !family;
     shortLabelEl.textContent = family || "";
     modelBtn.title = fullModelId || modelLabel;

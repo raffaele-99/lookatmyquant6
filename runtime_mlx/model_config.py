@@ -68,6 +68,22 @@ MISTRAL5_DEFAULTS = ModelDefaults(
     default_reasoning_effort="medium",
 )
 
+# Liquid AI LFM3-1.7B official general/assistant sampling defaults (temp=0.1, top_p=1.0, top_k=50).
+LFM3_DEFAULTS = ModelDefaults(
+    family="lfm3",
+    default_context=131072,
+    sampling=SamplingDefaults(temp=0.1, top_p=1.0, top_k=50, min_p=0.0),
+    default_reasoning_effort="off",
+)
+
+# Generic compact MLX-LM checkpoints (e.g. Gemma 4 E4B, Ministral 3, LFM2.5).
+MLX_LM_DEFAULTS = ModelDefaults(
+    family="mlx_lm",
+    default_context=65536,
+    sampling=SamplingDefaults(temp=0.7, top_p=0.95, top_k=40, min_p=0.0),
+    default_reasoning_effort="off",
+)
+
 # Legacy / unrecognised checkpoints retain greedy decoding unless overridden.
 LEGACY_DEFAULTS = ModelDefaults(
     family="legacy",
@@ -81,24 +97,31 @@ MODEL_DEFAULTS_BY_FORMAT: dict[str, ModelDefaults] = {
     "qwen4-packed-1-split": QWEN4_DEFAULTS,
     "mistral5-nano-lamq-v1": MISTRAL5_DEFAULTS,
     "mistral5-nano-lamq-mixed-v1": MISTRAL5_DEFAULTS,
+    "mlx-lm": MLX_LM_DEFAULTS,
 }
 
 MODEL_DEFAULTS_BY_FAMILY: dict[str, ModelDefaults] = {
     "qwen4": QWEN4_DEFAULTS,
     "mistral5": MISTRAL5_DEFAULTS,
+    "lfm3": LFM3_DEFAULTS,
+    "mlx_lm": MLX_LM_DEFAULTS,
     "legacy": LEGACY_DEFAULTS,
 }
 
 
-def model_defaults_for_format(fmt: str | None) -> ModelDefaults:
+def model_defaults_for_format(fmt: str | None, *, model_type: str | None = None) -> ModelDefaults:
     """Return canonical `ModelDefaults` for a detected checkpoint format string."""
+    if fmt == "mlx-lm" and model_type:
+        by_type = MODEL_DEFAULTS_BY_FAMILY.get(model_type.strip().lower())
+        if by_type is not None:
+            return by_type
     if not fmt:
         return LEGACY_DEFAULTS
     return MODEL_DEFAULTS_BY_FORMAT.get(fmt, LEGACY_DEFAULTS)
 
 
 def model_defaults_for_family(family: str | None) -> ModelDefaults:
-    """Return canonical `ModelDefaults` for a model family (`qwen4`, `mistral5`, `legacy`)."""
+    """Return canonical `ModelDefaults` for a model family (`qwen4`, `mistral5`, `lfm3`, `mlx_lm`, `legacy`)."""
     if not family:
         return LEGACY_DEFAULTS
     return MODEL_DEFAULTS_BY_FAMILY.get(family.strip().lower(), LEGACY_DEFAULTS)

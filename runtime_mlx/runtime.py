@@ -102,8 +102,12 @@ def detect_format(path: str | Path) -> str:
             return mfmt
     if (directory / "lamq.json").exists():
         return "lamq"
+    from .common.mlx_lm_adapter import MLX_LM_FORMAT, is_mlx_lm_checkpoint
+
+    if is_mlx_lm_checkpoint(directory):
+        return MLX_LM_FORMAT
     raise FileNotFoundError(
-        f"no artifact.json, manifest.json (inkling2-packed, turbo4-packed-1, qwen4-packed-1, or mistral5-nano-lamq-*), or lamq.json found in {directory}"
+        f"no artifact.json, manifest.json (inkling2-packed, turbo4-packed-1, qwen4-packed-1, or mistral5-nano-lamq-*), lamq.json, or MLX config.json found in {directory}"
     )
 
 
@@ -186,6 +190,12 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
         info["default_mode_mlx"] = manifest.get("default_mode_mlx")
         info["default_mode_cuda"] = manifest.get("default_mode_cuda")
         info["separate_lm_head"] = True
+    elif fmt == "mlx-lm":
+        info["packed_bytes"] = sum(
+            f.stat().st_size for f in directory.glob("*.safetensors") if f.is_file()
+        )
+        info["quantization"] = config.get("quantization") or config.get("quantization_config")
+        info["separate_lm_head"] = text_cfg.get("tie_word_embeddings") is False
     else:
         meta = json.loads((directory / "lamq.json").read_text())
         weights = directory / "model.safetensors"
@@ -253,6 +263,11 @@ def load(
         raise ValueError("Pass the packed Qwen4 text model as the model and its drafter with --drafter")
     if fmt == "qwen4-vision-1":
         raise ValueError("Pass the packed Qwen4 text model as the model and the vision bundle with --vision")
+    if fmt == "mlx-lm":
+        from .common.mlx_lm_adapter import load_mlx_lm_model
+
+        model, tokenizer, _ = load_mlx_lm_model(directory)
+        return model, tokenizer
     if fmt == "opgraph-packed-1":
         from .legacy.q35 import fast_q35
 

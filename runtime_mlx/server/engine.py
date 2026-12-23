@@ -20,6 +20,14 @@ from ..common.capacity import (
     cancel_scope,
     normalize_capacity,
 )
+from ..common.mlx_lm_adapter import (
+    MLX_LM_FORMAT,
+    MlxLmPrefixCache,
+    detect_mlx_lm_model_type,
+    load_mlx_lm_model,
+    read_default_repetition_penalty,
+    stream_mlx_lm,
+)
 from ..mistral5 import FORMATS as NANO_FORMATS
 
 from .parsers import OutputParser, Qwen4OutputParser, SPECIAL
@@ -234,16 +242,19 @@ class Engine:
         self.args = args
         path = resolve_path(args.model)
         fmt = detect_format(path)
-        if fmt not in ("inkling2-packed", "qwen4-packed-1", *NANO_FORMATS):
+        if fmt not in ("inkling2-packed", "qwen4-packed-1", MLX_LM_FORMAT, *NANO_FORMATS):
             raise SystemExit(
                 f"lamq6 serve supports packed Inkling-2-Mini (inkling2-packed), Qwen4 "
-                f"(qwen4-packed-1 / qwen4-packed-1-split), and Mistral 5 Nano "
-                f"({', '.join(NANO_FORMATS)}) models; {args.model} is {fmt}"
+                f"(qwen4-packed-1 / qwen4-packed-1-split), Mistral 5 Nano "
+                f"({', '.join(NANO_FORMATS)}), and compact MLX-LM ({MLX_LM_FORMAT}) models; "
+                f"{args.model} is {fmt}"
             )
         from ..model_config import model_defaults_for_format
 
         self.fmt = fmt
-        defaults = model_defaults_for_format(fmt)
+        self.model_type = detect_mlx_lm_model_type(path) if fmt == MLX_LM_FORMAT else None
+        self.default_repetition_penalty = 1.0
+        defaults = model_defaults_for_format(fmt, model_type=self.model_type)
         self.model_defaults = defaults
         if getattr(args, "context", None) is None:
             if fmt in NANO_FORMATS:
@@ -251,6 +262,14 @@ class Engine:
                 params_path = path / "params.json"
                 if params_path.is_file():
                     max_pos = int(json.loads(params_path.read_bytes()).get("max_position_embeddings", defaults.default_context))
+                args.context = min(defaults.default_context, max_pos)
+            elif fmt == MLX_LM_FORMAT:
+                max_pos = defaults.default_context
+                cfg_path = path / "config.json"
+                if cfg_path.is_file():
+                    cfg_raw = json.loads(cfg_path.read_bytes())
+                    tc = cfg_raw.get("text_config", cfg_raw)
+                    max_pos = int(tc.get("max_position_embeddings", defaults.default_context))
                 args.context = min(defaults.default_context, max_pos)
             else:
                 args.context = defaults.default_context
@@ -269,6 +288,9 @@ class Engine:
             return
         if fmt == "qwen4-packed-1":
             self._load_qwen4(args, path)
+            return
+        if fmt == MLX_LM_FORMAT:
+            self._load_mlx_lm(args, path)
             return
         if getattr(args, "swift", False):
             raise ValueError("--swift requires a whole packed Qwen4 model")
@@ -447,6 +469,60 @@ class Engine:
             f"{time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB"
         )
 
+    def _load_mlx_lm(self, args: argparse.Namespace, path: Path) -> None:
+        import mlx.core as mx
+
+        if getattr(args, "swift", False):
+            raise ValueError("--swift requires a whole packed Qwen4 model")
+        if getattr(args, "global_kv", None) or getattr(args, "codec", "full") != "full":
+            raise ValueError("Compact MLX-LM models do not support --global-kv or --codec")
+
+        t0 = time.perf_counter()
+        model, tok, loaded_cfg = load_mlx_lm_model(path)
+        self.rt = None
+        self.m = model
+        self.tok = tok
+        inner = getattr(tok, "_tokenizer", None)
+        self.hf = inner if (inner is not None and hasattr(inner, "convert_tokens_to_ids")) else tok
+        self.drafter = None
+        self.ids = {}
+        self.model_type = str(loaded_cfg.get("model_type") or self.model_type or "").strip().lower() or None
+        self.default_repetition_penalty = read_default_repetition_penalty(path, self.model_type)
+        self.eos_ids = _collect_qwen4_eos_ids(path, self.tok, self.hf)
+        self.scheduler = None
+        self.max_concurrent = 1
+        self.vision_supported = False
+        try:
+            self.m.packed_dir = path
+            self.m.kv_mode = "fp16"
+        except Exception:
+            pass
+
+        max_pos = int(
+            getattr(getattr(self.m, "config", None), "max_position_embeddings", None)
+            or loaded_cfg.get("max_position_embeddings")
+            or args.context
+        )
+        if args.context > max_pos:
+            args.context = max_pos
+
+        self.prompt_cache = MlxLmPrefixCache() if (args.prompt_cache or args.prompt_cache is None) else None
+        raw_chunk = getattr(args, "prefill_chunk", None)
+        chunk_eff = int(raw_chunk) if (isinstance(raw_chunk, int) and raw_chunk > 0) else 2048
+        self.effective_prefill_chunk = chunk_eff
+
+        try:
+            ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
+            self._working_set_bytes = ws
+        except Exception:
+            pass
+
+        server_log(
+            f"loaded {args.model} (mlx-lm/{self.model_type or 'auto'}, kv=fp16, "
+            f"prefill_chunk={chunk_eff}, single-stream) in "
+            f"{time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB"
+        )
+
     def _load_inkling(self, args: argparse.Namespace, path: Path) -> None:
         import mlx.core as mx
 
@@ -547,7 +623,7 @@ class Engine:
         if callable(encode_fn):
             try:
                 probe_msgs = [{"role": "user", "content": "hi"}]
-                probe_kw = {k: v for k, v in kw_sample.items() if k in ("reasoning_effort",)}
+                probe_kw = {k: v for k, v in kw_sample.items() if k in ("reasoning_effort", "enable_thinking")}
                 rendered = tok.apply_chat_template(probe_msgs, tokenize=False, add_generation_prompt=True, **probe_kw)
                 if isinstance(rendered, str):
                     direct = tok.apply_chat_template(probe_msgs, tokenize=True, add_generation_prompt=True, **probe_kw)
@@ -655,12 +731,21 @@ class Engine:
             effort = _number({"reasoning_effort": effort}, "reasoning_effort", self.args.reasoning_effort, low=0, high=0.99)
         if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
             effort = _qwen4_effort(effort)
+        elif getattr(self, "fmt", None) == MLX_LM_FORMAT and getattr(self, "model_type", None) == "lfm3":
+            effort = "off" if effort in ("off", "none") else "high"
         elif effort == "off":
             effort = "none"
         add_prompt = req.get("add_generation_prompt", True)
         if type(add_prompt) is not bool:
             raise RequestError(400, "add_generation_prompt must be a boolean")
-        kw: dict[str, Any] = dict(tokenize=tokenize, add_generation_prompt=add_prompt, reasoning_effort=effort)
+        if getattr(self, "fmt", None) == MLX_LM_FORMAT and getattr(self, "model_type", None) == "lfm3":
+            kw: dict[str, Any] = dict(
+                tokenize=tokenize,
+                add_generation_prompt=add_prompt,
+                enable_thinking=(effort != "off"),
+            )
+        else:
+            kw = dict(tokenize=tokenize, add_generation_prompt=add_prompt, reasoning_effort=effort)
         if tools:
             kw["tools"] = tools
         try:
@@ -849,13 +934,16 @@ class Engine:
         if max_tokens is None:
             max_tokens = remaining
         vocab_size = (
-            self.m.config.vocab_size
-            if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1"
+            int(self.m.config.vocab_size)
+            if getattr(self, "fmt", "inkling2-packed") in ("qwen4-packed-1", MLX_LM_FORMAT)
             else self.m.lm_head.order_mx.size
         )
         from ..model_config import model_defaults_for_format
 
-        sdef = model_defaults_for_format(getattr(self, "fmt", None)).sampling.resolve(
+        sdef = model_defaults_for_format(
+            getattr(self, "fmt", None),
+            model_type=getattr(self, "model_type", None),
+        ).sampling.resolve(
             temp=getattr(self.args, "temp", None),
             top_p=getattr(self.args, "top_p", None),
             top_k=getattr(self.args, "top_k", None),
@@ -870,6 +958,14 @@ class Engine:
             "temp": _number(req, "temperature", sdef.temp, low=0, high=2),
             "top_p": _number(req, "top_p", sdef.top_p, low=0, high=1),
             "top_k": min(_number(req, "top_k", sdef.top_k, low=0, integer=True), vocab_size),
+            "min_p": _number(req, "min_p", sdef.min_p, low=0, high=1),
+            "repetition_penalty": _number(
+                req,
+                "repetition_penalty",
+                getattr(self, "default_repetition_penalty", 1.0),
+                low=0.5,
+                high=2.0,
+            ),
             "seed": _number(
                 req,
                 "seed",
@@ -1106,9 +1202,108 @@ class Engine:
         }
         return usage, finish
 
+    def _run_mlx_lm(
+        self,
+        job: dict,
+        emit: Callable[[str, Any], None],
+        gone: Callable[[], bool],
+    ) -> tuple[dict, str]:
+        import mlx.core as mx
+
+        ids = job["ids"]
+        if gone():
+            raise ClientGone()
+        stats: dict[str, Any] = {}
+        mx.reset_peak_memory()
+        t0 = time.perf_counter()
+        slept_s = 0.0
+        cap_ctrl = None if job.get("bypass_capacity") else getattr(self, "capacity_controller", None)
+        cap_ctx = cap_ctrl.scope(cancel_check=gone) if cap_ctrl is not None else cancel_scope(gone)
+
+        def _pace(step_dt: float) -> float:
+            nonlocal slept_s
+            if cap_ctrl is not None and cap_ctrl.capacity < 100:
+                dt = cap_ctrl.pace(step_dt, sync_fn=mx.synchronize, cancel_check=gone)
+                slept_s += dt
+                return dt
+            return 0.0
+
+        starts_in_think = (
+            getattr(self, "model_type", None) == "lfm3" and job["effort"] not in ("off", "none")
+        )
+        parser = Qwen4OutputParser(
+            self.hf,
+            self.eos_ids,
+            job["tool_names"],
+            starts_in_think=starts_in_think,
+            tool_schemas=job.get("tool_schemas"),
+        )
+        n_gen, finish = 0, None
+        gen = None
+        with cap_ctx:
+            try:
+                gen = stream_mlx_lm(
+                    self.m,
+                    ids,
+                    max_tokens=job["max_tokens"],
+                    eos_ids=self.eos_ids,
+                    temp=job["temp"],
+                    top_p=job["top_p"],
+                    top_k=job["top_k"],
+                    min_p=job.get("min_p", 0.0),
+                    repetition_penalty=job.get("repetition_penalty", getattr(self, "default_repetition_penalty", 1.0)),
+                    seed=job.get("seed"),
+                    prefill_step_size=int(getattr(self, "effective_prefill_chunk", None) or 2048),
+                    prompt_cache=self.prompt_cache if job["use_cache"] else None,
+                    stats_out=stats,
+                    cancel_check=gone,
+                    pace_fn=_pace,
+                )
+                for tok_id in gen:
+                    n_gen += 1
+                    for ev in parser.feed(int(tok_id)):
+                        emit(*ev)
+                    if parser.done or n_gen >= job["max_tokens"]:
+                        break
+                for ev in parser.close():
+                    emit(*ev)
+                finish = parser.finish if parser.done else "length"
+            except InferenceCancelled:
+                raise ClientGone()
+            finally:
+                if gen is not None:
+                    gen.close()
+                active_elapsed = max(0.0, time.perf_counter() - t0 - slept_s)
+                reused = int(stats.get("prompt_cached_tokens", 0) or 0)
+                prompt_s = float(stats.get("prompt_s", 0.0) or 0.0)
+                decode_s = float(stats.get("decode_s", 0.0) or 0.0)
+                if n_gen > 1 and decode_s > 0.0:
+                    gen_tps = (n_gen - 1) / decode_s
+                else:
+                    gen_tps = n_gen / max(active_elapsed - prompt_s, 1e-9)
+                if n_gen > 0:
+                    self.last_generation_tps = gen_tps
+                server_log(
+                    f"prompt {len(ids)} tok (cached {reused}, prefill {prompt_s:.1f}s) | gen {n_gen} tok "
+                    f"({gen_tps:.1f} tok/s) | effort {job['effort']} temp {job['temp']} | "
+                    f"{finish or 'aborted'} | peak {mx.get_peak_memory() / 1e9:.2f} GB"
+                )
+                if int(mx.get_cache_memory()) >= (512 << 20):
+                    mx.clear_cache()
+
+        usage = {
+            "prompt_tokens": len(ids),
+            "completion_tokens": n_gen,
+            "total_tokens": len(ids) + n_gen,
+            "prompt_tokens_details": {"cached_tokens": reused},
+        }
+        return usage, finish
+
     def _run(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
         if getattr(self, "fmt", "inkling2-packed") in NANO_FORMATS:
             return self._run_mistral5(job, emit, gone)
+        if getattr(self, "fmt", None) == MLX_LM_FORMAT:
+            return self._run_mlx_lm(job, emit, gone)
         import mlx.core as mx
 
         ids = job["ids"]

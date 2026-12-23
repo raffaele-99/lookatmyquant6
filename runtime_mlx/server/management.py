@@ -15,15 +15,19 @@ from ..catalog import (
     MISTRAL5_AUTO_PRESETS,
     MISTRAL5_CATALOG,
     QWEN4_CATALOG,
+    SMALL_MLX_CATALOG,
     Mistral5Variant,
+    MlxLmVariant,
     Qwen4Variant,
     detect_hardware,
     fit_rating,
     hf_home_dir,
     is_mistral5_model,
     lookup_mistral5_variant,
+    lookup_mlx_lm_variant,
     lookup_variant,
     mistral5_fit_rating,
+    mlx_lm_fit_rating,
     recommend_mistral5,
     recommend_mistral5_preset,
     recommend_qwen4,
@@ -32,13 +36,16 @@ from ..catalog import (
     swift_overlays_dir,
 )
 from ..common.capacity import VALID_CAPACITIES, normalize_capacity
+from ..common.mlx_lm_adapter import MLX_LM_FORMAT, detect_mlx_lm_model_type
 from ..common.sysmem import read_system_memory
 from ..mistral5 import FORMATS as NANO_FORMATS
 from ..model_config import ModelDefaults, model_defaults_for_family, model_defaults_for_format
 from ..service import ServiceConfig, check_external_volumes
 from .protocols import EFFORTS, RequestError, _qwen4_effort, server_log
 
-SUPPORTED_SERVE_FORMATS: frozenset[str] = frozenset({"inkling2-packed", "qwen4-packed-1", *NANO_FORMATS})
+SUPPORTED_SERVE_FORMATS: frozenset[str] = frozenset(
+    {"inkling2-packed", "qwen4-packed-1", MLX_LM_FORMAT, *NANO_FORMATS}
+)
 TRANSITION_PHASES: frozenset[str] = frozenset({"starting", "downloading", "loading", "warming_up", "unloading"})
 
 _MUTABLE_SETTING_KEYS: frozenset[str] = frozenset({
@@ -126,6 +133,10 @@ def _available_efforts_for_engine(engine: Any) -> list[str]:
         return list(dict.fromkeys(map(_qwen4_effort, EFFORTS)))
     if fmt in NANO_FORMATS:
         return ["low", "high", "max"]
+    if fmt == MLX_LM_FORMAT:
+        if getattr(engine, "model_type", None) == "lfm3":
+            return ["off", "high"]
+        return ["off"]
     return list(EFFORTS)
 
 
@@ -141,6 +152,10 @@ def _normalize_effort_for_engine(effort: str, engine: Any) -> str:
             return normalize_effort(effort)
         except ValueError:
             return "high"
+    if fmt == MLX_LM_FORMAT:
+        if getattr(engine, "model_type", None) == "lfm3":
+            return "off" if effort in ("off", "none") else "high"
+        return "off"
     return effort
 
 
@@ -232,7 +247,7 @@ class RuntimeSettings:
         if args is None:
             return
         fmt = getattr(engine, "fmt", None)
-        defaults = model_defaults_for_format(fmt)
+        defaults = model_defaults_for_format(fmt, model_type=getattr(engine, "model_type", None))
         max_ctx = _engine_max_context(engine)
         with self._lock:
             eff = defaults.sampling.resolve(
@@ -257,12 +272,20 @@ class RuntimeSettings:
 
     def _model_defaults(self, engine: Any, model_spec: str | None) -> ModelDefaults:
         if engine is not None:
-            return model_defaults_for_format(getattr(engine, "fmt", None))
+            return model_defaults_for_format(
+                getattr(engine, "fmt", None),
+                model_type=getattr(engine, "model_type", None),
+            )
         if model_spec:
+            mlx_var = lookup_mlx_lm_variant(model_spec)
+            if mlx_var is not None:
+                return mlx_var.defaults
             if is_mistral5_model(model_spec):
                 return model_defaults_for_family("mistral5")
             if lookup_variant(model_spec) is not None or "qwen4" in model_spec.lower():
                 return model_defaults_for_family("qwen4")
+            if "lfm3" in model_spec.lower():
+                return model_defaults_for_family("lfm3")
         return model_defaults_for_family("legacy")
 
     def snapshot(self, state: Any) -> dict[str, Any]:
@@ -503,6 +526,11 @@ def _detect_local_family(path: Path) -> str:
                 return "qwen4"
         except (OSError, ValueError, TypeError):
             pass
+    mtype = detect_mlx_lm_model_type(path)
+    if mtype == "lfm3":
+        return "lfm3"
+    if mtype is not None:
+        return "mlx_lm"
     if is_mistral5_model(str(path)):
         return "mistral5"
     return "qwen4" if "qwen4" in path.name.lower() else "legacy"
@@ -639,6 +667,46 @@ def build_catalog_payload(
             "recommended_router_mode": None,
             "hardware_fit": mistral5_fit_rating(variant, hw.total_ram_gb),
             "recommended": variant.repo_id == rec_m5.repo_id,
+            "active": is_active,
+            "defaults": variant.defaults.to_dict(),
+        })
+
+    for variant in SMALL_MLX_CATALOG:
+        info = local_scan.get(variant.repo_id, {})
+        downloaded = bool(info.get("downloaded"))
+        is_active = _matches_active_variant(
+            active_ref,
+            active_path,
+            (variant.repo_id,),
+            (info.get("snapshot_path"),),
+        )
+        matched_active = matched_active or is_active
+        models.append({
+            "id": variant.repo_id,
+            "load_ref": variant.repo_id,
+            "family": variant.family,
+            "source": "catalog",
+            "short_name": variant.short_name,
+            "display_name": variant.display_name,
+            "summary": variant.summary,
+            "is_split": False,
+            "downloaded": downloaded,
+            "compact_downloaded": downloaded,
+            "full_table_repo_id": None,
+            "full_table_downloaded": False,
+            "disk_bytes": int(info.get("size_bytes", 0) or 0),
+            "estimated_disk_gb": variant.disk_gb,
+            "estimated_ram_gb": variant.peak_memory_gb,
+            "resident_ram_gb": variant.peak_memory_gb,
+            "swift_ram_gb": None,
+            "supports_swift": False,
+            "swift_overlay_ready": False,
+            "recommended_preset": None,
+            "available_presets": [],
+            "preset_memory_gb": {},
+            "recommended_router_mode": None,
+            "hardware_fit": mlx_lm_fit_rating(variant, hw.total_ram_gb),
+            "recommended": False,
             "active": is_active,
             "defaults": variant.defaults.to_dict(),
         })
@@ -816,7 +884,11 @@ class ModelLifecycleManager:
 
         init_model = str(getattr(base_args, "model", "") or "").strip()
         if init_model and Path(init_model).expanduser().is_dir():
-            if lookup_variant(init_model) is None and lookup_mistral5_variant(init_model) is None:
+            if (
+                lookup_variant(init_model) is None
+                and lookup_mistral5_variant(init_model) is None
+                and lookup_mlx_lm_variant(init_model) is None
+            ):
                 self.known_local_paths.append(str(Path(init_model).expanduser()))
 
     def register_engine(self, engine: Any) -> None:
@@ -909,7 +981,7 @@ class ModelLifecycleManager:
                 raise RequestError(400, "drafter must be a non-empty string or null")
             drafter = drafter.strip()
 
-        variant: Qwen4Variant | Mistral5Variant | None = resolve_variant_shorthand(cleaned)
+        variant: Qwen4Variant | Mistral5Variant | MlxLmVariant | None = resolve_variant_shorthand(cleaned)
         if variant is not None:
             if isinstance(variant, Qwen4Variant) and cleaned == variant.full_table_repo_id:
                 target_spec = variant.full_table_repo_id
@@ -944,7 +1016,12 @@ class ModelLifecycleManager:
                     "model_not_downloaded",
                 )
             key = str(local_path)
-            if lookup_variant(key) is None and lookup_mistral5_variant(key) is None and key not in self.known_local_paths:
+            if (
+                lookup_variant(key) is None
+                and lookup_mistral5_variant(key) is None
+                and lookup_mlx_lm_variant(key) is None
+                and key not in self.known_local_paths
+            ):
                 if len(self.known_local_paths) >= _MAX_KNOWN_LOCAL_PATHS:
                     del self.known_local_paths[0]
                 self.known_local_paths.append(key)
@@ -978,16 +1055,22 @@ class ModelLifecycleManager:
                     )
 
         is_nano = (detected_fmt in NANO_FORMATS) if detected_fmt is not None else is_mistral5_model(target_spec)
+        is_mlx_lm = (detected_fmt == MLX_LM_FORMAT) or isinstance(variant, MlxLmVariant)
         if is_nano and swift:
             raise RequestError(400, "Swift BF16 attention overlay is not supported on Mistral 5 Nano")
         if is_nano and global_kv is not None:
             raise RequestError(400, "Mistral 5 Nano uses native FP8 KV cache and does not support global_kv")
+        if is_mlx_lm and swift:
+            raise RequestError(400, "Swift BF16 attention overlay is only supported on whole Qwen4 models")
+        if is_mlx_lm and global_kv is not None:
+            raise RequestError(400, "Compact MLX-LM models do not support global_kv")
 
         return {
             "target_spec": target_spec,
             "model_id_override": model_id_override,
             "variant": variant,
             "is_nano": is_nano,
+            "is_mlx_lm": is_mlx_lm,
             "swift": swift,
             "preset": preset,
             "router_mode": router_mode,
@@ -1004,7 +1087,7 @@ class ModelLifecycleManager:
         args.swift = bool(plan["swift"])
         args.capacity = self.state.capacity
 
-        # Reset family-specific load parameters so Qwen4 <-> Mistral 5 switches never leak incompatible flags.
+        # Reset family-specific load parameters so Qwen4 <-> Mistral 5 <-> MLX-LM switches never leak incompatible flags.
         if plan["is_nano"]:
             args.global_kv = None
             args.swift = False
@@ -1021,6 +1104,16 @@ class ModelLifecycleManager:
                 args.drafter = None
             else:
                 args.drafter = raw_drafter
+        elif plan.get("is_mlx_lm"):
+            args.global_kv = None
+            args.swift = False
+            args.router_mode = None
+            args.gpu_expert_cache_mb = None
+            args.ple_table = None
+            args.ple_ram_mb = 0.0
+            args.preset = "auto"
+            args.cache_gb = None
+            args.drafter = False
         else:
             args.preset = "auto"
             args.cache_gb = None
@@ -1038,12 +1131,17 @@ class ModelLifecycleManager:
                 args.drafter = raw_drafter
 
         # Apply raw live overrides (leaving un-overridden fields None so Engine._load resolves family defaults).
-        # Avoid carrying a larger Qwen4 context default into Mistral 5 Nano unless explicitly requested in load payload.
+        # Avoid carrying a larger Qwen4 context default into smaller-context models unless explicitly requested.
         ctx_override = plan["context"]
         if ctx_override is None and self.state.settings.context_override is not None:
             if plan["is_nano"]:
                 nano_default = model_defaults_for_family("mistral5").default_context
                 ctx_override = min(self.state.settings.context_override, nano_default)
+            elif plan.get("is_mlx_lm"):
+                var = plan.get("variant")
+                fam = var.family if isinstance(var, MlxLmVariant) else "mlx_lm"
+                mlx_default = model_defaults_for_family(fam).default_context
+                ctx_override = min(self.state.settings.context_override, mlx_default)
             else:
                 ctx_override = self.state.settings.context_override
         self.state.settings.apply_to_load_args(args, context_override=ctx_override)

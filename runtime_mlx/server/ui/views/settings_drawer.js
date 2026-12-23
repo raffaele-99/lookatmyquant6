@@ -914,11 +914,16 @@ export function createSettingsDrawer({
 
     const md = settings.sampling?.model_defaults || settings.model_defaults?.sampling || {};
     const ov = settings.sampling?.overrides || {};
-    const familyLabel = settings.model_defaults?.family === "mistral5"
+    const fam = settings.model_defaults?.family;
+    const familyLabel = fam === "mistral5"
       ? "Mistral 5 defaults"
-      : settings.model_defaults?.family === "qwen4"
+      : fam === "qwen4"
         ? "Qwen4 defaults"
-        : "Defaults";
+        : fam === "lfm3"
+          ? "LFM3 defaults"
+          : fam === "mlx_lm"
+            ? "MLX defaults"
+            : "Defaults";
     const hasOverrides = ov.temp != null || ov.top_p != null || ov.top_k != null || ov.min_p != null;
     latestHasOverrides = hasOverrides;
 

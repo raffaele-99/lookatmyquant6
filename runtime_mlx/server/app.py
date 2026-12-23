@@ -115,7 +115,7 @@ def _prompt_cache_telemetry(engine: Any) -> dict[str, Any]:
         return {"enabled": False, "dir": None, "budget_gb": 0.0, "used_bytes": 0, "snapshot_count": 0, "memory_entries": 0}
     cache_dir = getattr(pc, "cache_dir", None)
     entries = getattr(pc, "_entries", None)
-    mem_entries = len(entries) if isinstance(entries, list) else 0
+    mem_entries = len(entries) if isinstance(entries, list) else int(getattr(pc, "memory_entries", 0) or 0)
     max_disk_gb = getattr(pc, "max_disk_gb", None)
     if max_disk_gb is not None:
         budget_gb = float(max_disk_gb or 0.0)

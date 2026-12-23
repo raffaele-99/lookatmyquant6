@@ -23,7 +23,7 @@ Top-level modules in `runtime_mlx/` handle CLI dispatch, runtime loading, hardwa
 
 Subpackages under `runtime_mlx/`:
 
-- `runtime_mlx/common/`: Shared Metal kernels, `Fiber128-Triple` stages, codecs, priority `pread` pool, KKT quotas, lookahead, speculative helpers, and streaming I/O. `sysmem.py` reads host RAM, swap, and macOS VM pressure via Mach `host_statistics64` and `sysctlbyname`.
+- `runtime_mlx/common/`: Shared Metal kernels, `Fiber128-Triple` stages, codecs, priority `pread` pool, KKT quotas, lookahead, speculative helpers, and streaming I/O. `sysmem.py` reads host RAM, swap, and macOS VM pressure via Mach `host_statistics64` and `sysctlbyname`. `mlx_lm_adapter.py` loads compact MLX checkpoints including native `LFM3`.
 - `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model orchestration, layers, Metal kernels, `SympQ-E8` live KV, disk prompt cache, drafters, split MoE, and vision encoder.
 - `runtime_mlx/mistral5/`: `Mistral 5 Nano` layers, Metal and MPP kernels, spine repacking, Tekken tokenizer, speculative drafting, prompt cache, KV codecs, and vision.
 - `runtime_mlx/server/`: Modular HTTP server, management, conversation, tool, and resumable run APIs, plus the static Web UI (`ui/`).

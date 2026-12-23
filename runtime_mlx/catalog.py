@@ -243,6 +243,60 @@ _MISTRAL5_BY_LEAF = {v.repo_id.rsplit("/", 1)[-1]: v for v in MISTRAL5_CATALOG}
 
 
 @dataclass(frozen=True)
+class MlxLmVariant:
+    """One curated compact `mlx-lm` checkpoint edition for fast everyday assistant chat."""
+
+    repo_id: str
+    short_name: str
+    display_name: str
+    peak_memory_gb: float
+    disk_gb: float
+    family: str
+    summary: str
+    supports_vision: bool = False
+
+    @property
+    def defaults(self) -> ModelDefaults:
+        return model_defaults_for_family(self.family)
+
+    @property
+    def is_split(self) -> bool:
+        return False
+
+    @property
+    def supports_swift(self) -> bool:
+        return False
+
+    @property
+    def full_table_repo_id(self) -> str:
+        return self.repo_id
+
+    @property
+    def default_router_mode(self) -> str | None:
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+SMALL_MLX_CATALOG: tuple[MlxLmVariant, ...] = (
+    MlxLmVariant(
+        repo_id="LiquidAI/LFM3-1.7B-MLX-8bit",
+        short_name="LFM3 1.7B",
+        display_name="LFM3 1.7B (8-bit MLX)",
+        peak_memory_gb=2.2,
+        disk_gb=1.86,
+        family="lfm3",
+        summary="Compact 1.7B tri-hybrid assistant in 8-bit MLX. Fast everyday replies and tool use in ~2 GB RAM.",
+        supports_vision=False,
+    ),
+)
+
+_MLX_LM_BY_REPO = {v.repo_id: v for v in SMALL_MLX_CATALOG}
+_MLX_LM_BY_LEAF = {v.repo_id.rsplit("/", 1)[-1]: v for v in SMALL_MLX_CATALOG}
+
+
+@dataclass(frozen=True)
 class HardwareProfile:
     chip: str
     total_ram_bytes: int
@@ -375,6 +429,30 @@ def lookup_mistral5_variant(repo_id: str) -> Mistral5Variant | None:
     return _MISTRAL5_BY_LEAF.get(leaf)
 
 
+def lookup_mlx_lm_variant(repo_id: str) -> MlxLmVariant | None:
+    """Look up a curated compact `mlx-lm` edition by HF repo ID or directory basename."""
+    cleaned = repo_id.strip().rstrip("/")
+    if not cleaned:
+        return None
+    direct = _MLX_LM_BY_REPO.get(cleaned)
+    if direct is not None:
+        return direct
+    leaf = cleaned.rsplit("/", 1)[-1]
+    return _MLX_LM_BY_LEAF.get(leaf)
+
+
+def mlx_lm_fit_rating(variant: MlxLmVariant, ram_gb: float) -> str:
+    """Rate how comfortably a compact MLX `variant` fits in `ram_gb` GiB of unified memory."""
+    margin = ram_gb - variant.peak_memory_gb
+    if margin >= 6.0:
+        return "ideal"
+    if margin >= 2.5:
+        return "fits"
+    if margin >= 0.8:
+        return "tight"
+    return "too_large"
+
+
 def is_mistral5_model(model_ref: str) -> bool:
     """Return True if `model_ref` refers to a Mistral 5 Nano (NemoChonk) checkpoint."""
     cleaned = str(model_ref or "").strip()
@@ -434,14 +512,17 @@ def recommend_mistral5(ram_gb: float | None = None) -> tuple[Mistral5Variant, st
     return variant, recommend_mistral5_preset(variant, ram_gb)
 
 
-def resolve_variant_shorthand(spec: str) -> Qwen4Variant | Mistral5Variant | None:
-    """Resolve a friendly checkpoint shorthand (`18.6gb`, `14gb`, `nano-24gb`, `mistral5-32gb`, etc.) or repo ID."""
+def resolve_variant_shorthand(spec: str) -> Qwen4Variant | Mistral5Variant | MlxLmVariant | None:
+    """Resolve a friendly checkpoint shorthand (`18.6gb`, `14gb`, `nano-24gb`, `lfm3`, etc.) or repo ID."""
     direct = lookup_variant(spec)
     if direct is not None:
         return direct
     direct_m5 = lookup_mistral5_variant(spec)
     if direct_m5 is not None:
         return direct_m5
+    direct_mlx = lookup_mlx_lm_variant(spec)
+    if direct_mlx is not None:
+        return direct_mlx
     key = spec.strip().lower().replace(" ", "").replace("_", "-")
     if not key:
         return None
@@ -493,7 +574,16 @@ def resolve_variant_shorthand(spec: str) -> Qwen4Variant | Mistral5Variant | Non
         "m5-24gb": "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
     }
     mistral5_repo = mistral5_aliases.get(key)
-    return _MISTRAL5_BY_REPO.get(mistral5_repo) if mistral5_repo else None
+    if mistral5_repo:
+        return _MISTRAL5_BY_REPO.get(mistral5_repo)
+    mlx_aliases: dict[str, str] = {
+        "lfm3": "LiquidAI/LFM3-1.7B-MLX-8bit",
+        "lfm3-1.7b": "LiquidAI/LFM3-1.7B-MLX-8bit",
+        "lfm3-8bit": "LiquidAI/LFM3-1.7B-MLX-8bit",
+        "lfm3-1.7b-8bit": "LiquidAI/LFM3-1.7B-MLX-8bit",
+    }
+    mlx_repo = mlx_aliases.get(key)
+    return _MLX_LM_BY_REPO.get(mlx_repo) if mlx_repo else None
 
 
 def hf_home_dir(hf_home: str | Path | None = None) -> Path:
@@ -579,8 +669,38 @@ def _scan_repo_cache(hub: Path, repo_id: str) -> tuple[Path | None, int]:
     return snapshot_path, size_bytes
 
 
+def _scan_mlx_repo_cache(hub: Path, repo_id: str) -> tuple[Path | None, int]:
+    """Return `(latest_snapshot_path, total_blob_bytes)` for a cached MLX safetensors HF repo."""
+    repo_dir = hub / _repo_cache_dir_name(repo_id)
+    snaps_dir = repo_dir / "snapshots"
+    snapshot_path: Path | None = None
+    if snaps_dir.is_dir():
+        for child in sorted(snaps_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if (
+                child.is_dir()
+                and (child / "config.json").is_file()
+                and (
+                    (child / "model.safetensors").exists()
+                    or (child / "model.safetensors.index.json").exists()
+                    or any(child.glob("*.safetensors"))
+                )
+            ):
+                snapshot_path = child
+                break
+    size_bytes = 0
+    blobs_dir = repo_dir / "blobs"
+    if blobs_dir.is_dir():
+        for bf in blobs_dir.iterdir():
+            if bf.is_file() and not bf.name.endswith(".incomplete"):
+                try:
+                    size_bytes += bf.stat().st_size
+                except OSError:
+                    pass
+    return snapshot_path, size_bytes
+
+
 def scan_local_models(hf_home: str | Path | None = None) -> dict[str, dict[str, Any]]:
-    """Inspect local Hugging Face cache for downloaded Qwen4 and Mistral 5 Nano catalog editions."""
+    """Inspect local Hugging Face cache for downloaded Qwen4, Mistral 5 Nano, and compact MLX editions."""
     hub = hf_hub_dir(hf_home)
     overlays_root = swift_overlays_dir(hf_home)
     results: dict[str, dict[str, Any]] = {}
@@ -602,6 +722,17 @@ def scan_local_models(hf_home: str | Path | None = None) -> dict[str, dict[str, 
     for variant in MISTRAL5_CATALOG:
         rid = variant.repo_id
         snapshot_path, size_bytes = _scan_repo_cache(hub, rid)
+        results[rid] = {
+            "downloaded": snapshot_path is not None,
+            "size_bytes": size_bytes,
+            "snapshot_path": str(snapshot_path) if snapshot_path is not None else None,
+            "swift_overlay_ready": False,
+            "swift_overlay_bytes": 0,
+            "swift_overlay_path": None,
+        }
+    for variant in SMALL_MLX_CATALOG:
+        rid = variant.repo_id
+        snapshot_path, size_bytes = _scan_mlx_repo_cache(hub, rid)
         results[rid] = {
             "downloaded": snapshot_path is not None,
             "size_bytes": size_bytes,
