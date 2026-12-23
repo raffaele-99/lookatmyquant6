@@ -9,6 +9,8 @@ strictly O(1) bounded memory.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import copy
 import json
 import math
@@ -22,6 +24,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from ..mistral5 import FORMATS as NANO_FORMATS
 from .conversations import MAX_SYSTEM_PROMPT_CHARS, _validate_id
 from .management import TRANSITION_PHASES
 from .protocols import EFFORTS, ClientGone, RequestError, request_tools, server_log
@@ -30,11 +33,26 @@ MAX_TOOL_ROUNDS = 8
 MAX_EVENT_RING = 2048
 MAX_FINISHED_RUNS = 8
 MAX_PROMPT_CHARS = 512 * 1024
+MAX_ATTACHMENTS_PER_TURN = 8
+MAX_TEXT_ATTACHMENT_BYTES = 256 * 1024
+MAX_ATTACHMENT_NAME_CHARS = 256
+MAX_ATTACHMENT_MIME_CHARS = 128
 SSE_KEEPALIVE_INTERVAL = 10.0
 SSE_POLL_INTERVAL = 0.25
 
 TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "length", "cancelled", "error"})
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ATT_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_ALLOWED_IMAGE_MIMES: frozenset[str] = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "image/gif",
+})
+_ALLOWED_IMAGE_DATA_HEADERS: dict[str, str] = {
+    f"data:{mime};base64": mime for mime in _ALLOWED_IMAGE_MIMES
+}
 _RUN_REQUEST_KEYS: frozenset[str] = frozenset({
     "prompt",
     "model",
@@ -44,6 +62,7 @@ _RUN_REQUEST_KEYS: frozenset[str] = frozenset({
     "tools_enabled",
     "use_tools",
     "tools",
+    "attachments",
     "rewind_to_turn",
     "temperature",
     "top_p",
@@ -76,6 +95,188 @@ def validate_run_id(run_id: Any) -> str:
     if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
         raise RequestError(400, "invalid run id")
     return run_id
+
+
+def engine_vision_supported(engine: Any) -> bool:
+    """Return True when the loaded engine can process multimodal image inputs."""
+    if engine is None:
+        return False
+    explicit = getattr(engine, "vision_supported", None)
+    if isinstance(explicit, bool):
+        return explicit
+    fmt = getattr(engine, "fmt", None)
+    if fmt == "qwen4-packed-1" or getattr(engine, "is_qwen4", False):
+        rt = getattr(engine, "rt", None)
+        if rt is not None:
+            return getattr(rt, "vision", None) is not None
+        return True
+    if fmt in NANO_FORMATS:
+        model_obj = getattr(engine, "m", None)
+        return (
+            getattr(model_obj, "vision", None) is not None
+            and getattr(engine, "_nano_vision_config", None) is not None
+        )
+    return False
+
+
+def _validate_attachments(raw: Any) -> list[dict[str, Any]]:
+    """Validate optional multimodal image and text file attachments for a turn."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise RequestError(400, "attachments must be an array or null")
+    if len(raw) > MAX_ATTACHMENTS_PER_TURN:
+        raise RequestError(400, f"attachments cannot exceed {MAX_ATTACHMENTS_PER_TURN} items")
+
+    from ..vision_common import MAX_IMAGE_BYTES
+
+    max_b64_chars = 4 * ((MAX_IMAGE_BYTES + 2) // 3)
+    validated: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise RequestError(400, f"attachments[{idx}] must be an object")
+        kind = item.get("kind")
+        if kind not in ("image", "text"):
+            raise RequestError(400, f"attachments[{idx}].kind must be 'image' or 'text'")
+
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str):
+            raise RequestError(400, f"attachments[{idx}].name must be a non-empty string")
+        clean_name = _ATT_CTRL_RE.sub(" ", raw_name).strip()
+        if not clean_name:
+            raise RequestError(400, f"attachments[{idx}].name must be a non-empty string")
+        if len(clean_name) > MAX_ATTACHMENT_NAME_CHARS:
+            raise RequestError(400, f"attachments[{idx}].name exceeds {MAX_ATTACHMENT_NAME_CHARS} characters")
+
+        raw_mime = item.get("mime_type")
+        if not isinstance(raw_mime, str):
+            raise RequestError(400, f"attachments[{idx}].mime_type must be a non-empty string")
+        clean_mime = _ATT_CTRL_RE.sub("", raw_mime).strip().lower()
+        if not clean_mime:
+            raise RequestError(400, f"attachments[{idx}].mime_type must be a non-empty string")
+        if len(clean_mime) > MAX_ATTACHMENT_MIME_CHARS:
+            raise RequestError(400, f"attachments[{idx}].mime_type exceeds {MAX_ATTACHMENT_MIME_CHARS} characters")
+
+        if "size_bytes" in item and item["size_bytes"] is not None:
+            raw_sz = item["size_bytes"]
+            if isinstance(raw_sz, bool) or not isinstance(raw_sz, int) or raw_sz < 0:
+                raise RequestError(400, f"attachments[{idx}].size_bytes must be a non-negative integer")
+
+        if kind == "image":
+            if clean_mime not in _ALLOWED_IMAGE_MIMES:
+                raise RequestError(
+                    400,
+                    f"attachments[{idx}].mime_type must be one of image/png, image/jpeg, image/webp, image/gif",
+                )
+            data_url = item.get("data_url")
+            if not isinstance(data_url, str) or not data_url:
+                raise RequestError(400, f"attachments[{idx}].data_url must be a non-empty base64 image data URL")
+            header, sep, b64_payload = data_url.partition(",")
+            hdr_mime = _ALLOWED_IMAGE_DATA_HEADERS.get(header.lower()) if sep == "," else None
+            if hdr_mime is None:
+                raise RequestError(
+                    400,
+                    f"attachments[{idx}].data_url must start with data:image/(png|jpeg|jpg|webp|gif);base64,",
+                )
+            if not b64_payload:
+                raise RequestError(400, f"attachments[{idx}].data_url has empty base64 payload")
+            if len(b64_payload) > max_b64_chars:
+                raise RequestError(400, f"attachments[{idx}] image exceeds {MAX_IMAGE_BYTES} bytes")
+            try:
+                raw_bytes = base64.b64decode(b64_payload, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise RequestError(400, f"attachments[{idx}].data_url has invalid base64 image data") from exc
+            if not raw_bytes:
+                raise RequestError(400, f"attachments[{idx}].data_url has empty image data")
+            if len(raw_bytes) > MAX_IMAGE_BYTES:
+                raise RequestError(400, f"attachments[{idx}] image exceeds {MAX_IMAGE_BYTES} bytes")
+            validated.append({
+                "kind": "image",
+                "name": clean_name,
+                "mime_type": clean_mime,
+                "data_url": data_url,
+                "size_bytes": len(raw_bytes),
+            })
+        else:
+            text_val = item.get("text")
+            if not isinstance(text_val, str):
+                raise RequestError(400, f"attachments[{idx}].text must be a string")
+            try:
+                encoded = text_val.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise RequestError(400, f"attachments[{idx}].text must be valid UTF-8") from exc
+            if len(encoded) > MAX_TEXT_ATTACHMENT_BYTES:
+                raise RequestError(400, f"attachments[{idx}] text exceeds {MAX_TEXT_ATTACHMENT_BYTES} bytes")
+            validated.append({
+                "kind": "text",
+                "name": clean_name,
+                "mime_type": clean_mime,
+                "text": text_val,
+                "size_bytes": len(encoded),
+            })
+    return validated
+
+
+def _format_file_block(name: str, text: str) -> str:
+    safe_name = _ATT_CTRL_RE.sub(" ", name).replace('"', "'").strip() or "attachment.txt"
+    body = text if not text or text.endswith("\n") else f"{text}\n"
+    return f'<file name="{safe_name}">\n{body}</file>'
+
+
+def _build_user_model_content(
+    prompt: Any,
+    attachments: list[dict[str, Any]] | None,
+    *,
+    allow_images: bool = True,
+) -> Any:
+    """Build OpenAI model-input `content` combining user text, `<file>` blocks, and `image_url` parts."""
+    att_list = [a for a in (attachments or ()) if isinstance(a, dict)]
+    if not att_list:
+        return copy.deepcopy(prompt)
+
+    file_blocks: list[str] = []
+    image_atts: list[dict[str, Any]] = []
+    for att in att_list:
+        kind = att.get("kind")
+        if kind == "text" and isinstance(att.get("text"), str):
+            name = str(att.get("name") or "attachment.txt")
+            file_blocks.append(_format_file_block(name, att["text"]))
+        elif kind == "image" and isinstance(att.get("data_url"), str) and att["data_url"]:
+            image_atts.append(att)
+
+    if isinstance(prompt, list):
+        parts = copy.deepcopy(prompt)
+        if file_blocks:
+            parts.append({"type": "text", "text": "\n\n".join(file_blocks)})
+        for att in image_atts:
+            if allow_images:
+                parts.append({"type": "image_url", "image_url": {"url": att["data_url"]}})
+            else:
+                name = str(att.get("name") or "image")
+                parts.append({"type": "text", "text": f"[Attached image: {name}]"})
+        return parts
+
+    base_text = prompt if isinstance(prompt, str) else ""
+    text_segments: list[str] = []
+    if base_text.strip():
+        text_segments.append(base_text)
+    text_segments.extend(file_blocks)
+
+    if not image_atts:
+        return "\n\n".join(text_segments) if text_segments else base_text
+
+    if not allow_images:
+        for att in image_atts:
+            name = str(att.get("name") or "image")
+            text_segments.append(f"[Attached image: {name}]")
+        return "\n\n".join(text_segments)
+
+    parts_out: list[dict[str, Any]] = []
+    if text_segments:
+        parts_out.append({"type": "text", "text": "\n\n".join(text_segments)})
+    for att in image_atts:
+        parts_out.append({"type": "image_url", "image_url": {"url": att["data_url"]}})
+    return parts_out
 
 
 def _validate_optional_float(
@@ -225,6 +426,8 @@ def _match_tool_step(
 def _build_history_messages(
     stored_messages: list[dict[str, Any]],
     system_prompt: str | None,
+    *,
+    allow_images: bool = True,
 ) -> list[dict[str, Any]]:
     """Build clean OpenAI model-history messages from stored conversation messages."""
     history: list[dict[str, Any]] = []
@@ -242,7 +445,9 @@ def _build_history_messages(
     for turn in turns:
         user_msg = turn[0]
         user_content = user_msg.get("content")
-        if not _has_non_empty_content(user_content):
+        raw_atts = user_msg.get("attachments")
+        user_atts = raw_atts if isinstance(raw_atts, list) else []
+        if not _has_non_empty_content(user_content) and not user_atts:
             continue
 
         body = turn[1:]
@@ -259,7 +464,12 @@ def _build_history_messages(
         else:
             turn_state = "interrupted"
 
-        history.append({"role": "user", "content": copy.deepcopy(user_content)})
+        model_user_content = _build_user_model_content(
+            user_content,
+            user_atts,
+            allow_images=allow_images,
+        )
+        history.append({"role": "user", "content": model_user_content})
 
         idx = 0
         n_body = len(body)
@@ -366,9 +576,13 @@ def _build_turn_stored_messages(
     usage: dict[str, Any] | None,
     state: str,
     error: str | None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build canonical OpenAI-compatible stored messages for one agent turn."""
-    messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+    user_msg: dict[str, Any] = {"role": "user", "content": prompt}
+    if attachments:
+        user_msg["attachments"] = copy.deepcopy(attachments)
+    messages: list[dict[str, Any]] = [user_msg]
     messages.extend(_steps_to_stored_messages(steps))
     final_msg: dict[str, Any] = {
         "role": "assistant",
@@ -451,12 +665,14 @@ class AgentRun:
         conversation_id: str,
         model_id: str,
         prompt: str,
+        attachments: list[dict[str, Any]] | None = None,
         max_event_ring: int = MAX_EVENT_RING,
     ) -> None:
         self.run_id = f"run_{secrets.token_hex(12)}"
         self.conversation_id = conversation_id
         self.model_id = model_id
         self.prompt = prompt
+        self.attachments: list[dict[str, Any]] = copy.deepcopy(attachments) if attachments else []
         self.started_at = round(time.time(), 3)
         self.started_mono = time.monotonic()
         self.cancel_event = threading.Event()
@@ -468,9 +684,11 @@ class AgentRun:
         self._finish_reason: str | None = None
         self._error: str | None = None
         self._finished_at: float | None = None
+        self._finished_mono: float | None = None
         self._round = 0
         self._round_reasonings: list[str] = []
         self._cur_round_reasoning = ""
+        self._pending_reasoning_sep = False
         self._answer = ""
         self._steps: list[dict[str, Any]] = []
         self._usage: dict[str, Any] | None = None
@@ -503,6 +721,7 @@ class AgentRun:
         return "\n\n".join(parts)
 
     def _snapshot_locked(self) -> dict[str, Any]:
+        end_mono = self._finished_mono if self._finished_mono is not None else time.monotonic()
         return {
             "run_id": self.run_id,
             "conversation_id": self.conversation_id,
@@ -511,6 +730,7 @@ class AgentRun:
             "seq": self._next_seq,
             "round": self._round,
             "prompt": self.prompt,
+            "attachments": copy.deepcopy(self.attachments),
             "reasoning": self._combined_reasoning_locked(),
             "final_reasoning": self._cur_round_reasoning,
             "answer": self._answer,
@@ -520,6 +740,7 @@ class AgentRun:
             "error": self._error,
             "started_at": self.started_at,
             "finished_at": self._finished_at,
+            "elapsed_ms": max(0, int(round((end_mono - self.started_mono) * 1000.0))),
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -557,6 +778,7 @@ class AgentRun:
                     "run_id": self.run_id,
                     "conversation_id": self.conversation_id,
                     "model_id": self.model_id,
+                    "started_at": self.started_at,
                 },
             )
             self._cond.notify_all()
@@ -566,6 +788,9 @@ class AgentRun:
         with self._cond:
             self._round = round_idx
             if channel == "reasoning":
+                if self._pending_reasoning_sep and self._cur_round_reasoning:
+                    self._cur_round_reasoning += "\n\n"
+                self._pending_reasoning_sep = False
                 self._cur_round_reasoning += text
             else:
                 self._answer += text
@@ -582,17 +807,22 @@ class AgentRun:
         round_content: str,
         round_reasoning: str,
         calls: list[dict[str, Any]],
+        *,
+        round_elapsed_ms: int | None = None,
     ) -> int:
         with self._cond:
             self._round = round_idx
             if round_reasoning:
                 self._round_reasonings.append(round_reasoning)
             self._cur_round_reasoning = ""
+            self._pending_reasoning_sep = False
             self._answer = ""
             step_index = len(self._steps)
-            step = {
+            step_started_at = round(time.time(), 3)
+            step: dict[str, Any] = {
                 "round": round_idx,
                 "step_index": step_index,
+                "started_at": step_started_at,
                 "content": round_content,
                 "reasoning": round_reasoning,
                 "tool_calls": copy.deepcopy(calls),
@@ -610,6 +840,8 @@ class AgentRun:
                     for c in calls
                 ],
             }
+            if round_elapsed_ms is not None:
+                step["round_elapsed_ms"] = max(0, int(round_elapsed_ms))
             self._steps.append(step)
             for c in calls:
                 self._append_event_locked(
@@ -617,6 +849,7 @@ class AgentRun:
                     {
                         "round": round_idx,
                         "step_index": step_index,
+                        "started_at": step_started_at,
                         "call_id": c["id"],
                         "name": c["function"]["name"],
                         "arguments": c["function"]["arguments"],
@@ -633,6 +866,7 @@ class AgentRun:
         result: dict[str, Any],
     ) -> None:
         with self._cond:
+            finished_at = round(time.time(), 3)
             if 0 <= step_index < len(self._steps):
                 results = self._steps[step_index]["results"]
                 if 0 <= result_idx < len(results):
@@ -642,11 +876,13 @@ class AgentRun:
                     target["content"] = str(result.get("content", ""))
                     target["error"] = result.get("error")
                     target["details"] = copy.deepcopy(result.get("details"))
+                    target["finished_at"] = finished_at
             self._append_event_locked(
                 "tool_result",
                 {
                     "round": round_idx,
                     "step_index": step_index,
+                    "finished_at": finished_at,
                     "call_id": str(result.get("call_id") or ""),
                     "name": str(result.get("name") or ""),
                     "ok": bool(result.get("ok", False)),
@@ -666,13 +902,11 @@ class AgentRun:
             )
             self._cond.notify_all()
 
-    def reset_round_buffers(self, round_idx: int, round_reasoning: str) -> None:
-        """Archive a rejected round's reasoning and clear answer buffers before a retry synthesis pass."""
+    def reset_round_buffers(self, round_idx: int, _round_reasoning: str = "") -> None:
+        """Clear partial answer buffer and mark reasoning separator before a recovery synthesis pass."""
         with self._lock:
             self._round = round_idx
-            if round_reasoning:
-                self._round_reasonings.append(round_reasoning)
-            self._cur_round_reasoning = ""
+            self._pending_reasoning_sep = bool(self._cur_round_reasoning)
             self._answer = ""
 
     def finalize_running_tools(self, reason: str) -> None:
@@ -702,6 +936,7 @@ class AgentRun:
             self._finish_reason = finish_reason
             self._error = error
             self._finished_at = round(time.time(), 3)
+            self._finished_mono = time.monotonic()
             if usage is not None:
                 self._usage = copy.deepcopy(usage)
 
@@ -876,12 +1111,21 @@ class RunManager:
         if unknown:
             raise RequestError(400, f"unknown run field(s): {', '.join(unknown)}")
 
+        attachments = _validate_attachments(payload.get("attachments"))
+
         raw_prompt = payload.get("prompt")
-        if not isinstance(raw_prompt, str) or not raw_prompt.strip():
-            raise RequestError(400, "prompt must be a non-empty string")
-        prompt = raw_prompt.strip()
-        if len(prompt) > MAX_PROMPT_CHARS:
-            raise RequestError(413, f"prompt exceeds {MAX_PROMPT_CHARS} characters")
+        if raw_prompt is None:
+            if not attachments:
+                raise RequestError(400, "prompt must be a non-empty string")
+            prompt = ""
+        elif not isinstance(raw_prompt, str):
+            raise RequestError(400, "prompt must be a string")
+        else:
+            prompt = raw_prompt.strip()
+            if not prompt and not attachments:
+                raise RequestError(400, "prompt must be a non-empty string")
+            if len(prompt) > MAX_PROMPT_CHARS:
+                raise RequestError(413, f"prompt exceeds {MAX_PROMPT_CHARS} characters")
 
         req_model = payload.get("model")
         if req_model is not None and (not isinstance(req_model, str) or not req_model.strip()):
@@ -940,6 +1184,7 @@ class RunManager:
 
         return {
             "prompt": prompt,
+            "attachments": attachments,
             "model": req_model,
             "reasoning_effort": req_effort,
             "max_tokens": max_tokens,
@@ -1006,6 +1251,10 @@ class RunManager:
         if state.phase == "error":
             raise RequestError(503, state.error or "model failed to load", "server_error")
 
+        has_image_attachments = any(a["kind"] == "image" for a in parsed["attachments"])
+        if has_image_attachments and state.is_ready and state.engine is not None and not engine_vision_supported(state.engine):
+            raise RequestError(400, "active model does not support image attachments", "vision_not_supported")
+
         resolved_model_id = parsed["model"] or model_id
         if resolved_model_id not in model_ids:
             if has_origin:
@@ -1062,12 +1311,16 @@ class RunManager:
             if state.phase in TRANSITION_PHASES or not state.is_ready or state.engine is None or state.active_requests > 0:
                 sem.release()
                 raise RequestError(409, "model is busy", "server_overloaded")
+            if has_image_attachments and not engine_vision_supported(state.engine):
+                sem.release()
+                raise RequestError(400, "active model does not support image attachments", "vision_not_supported")
 
             eng = state.engine
             run = AgentRun(
                 conversation_id=cid,
                 model_id=resolved_model_id,
                 prompt=parsed["prompt"],
+                attachments=parsed["attachments"],
                 max_event_ring=self._max_event_ring,
             )
             self._active_run = run
@@ -1084,8 +1337,14 @@ class RunManager:
                 prefix_messages = _truncate_messages_to_turn(stored_messages, parsed["rewind_to_turn"])
             else:
                 prefix_messages = copy.deepcopy(stored_messages)
-            base_history = _build_history_messages(prefix_messages, eff_sys)
-            round0_msgs = [*base_history, {"role": "user", "content": parsed["prompt"]}]
+            allow_images = engine_vision_supported(eng)
+            base_history = _build_history_messages(prefix_messages, eff_sys, allow_images=allow_images)
+            turn_user_content = _build_user_model_content(
+                parsed["prompt"],
+                parsed["attachments"],
+                allow_images=allow_images,
+            )
+            round0_msgs = [*base_history, {"role": "user", "content": turn_user_content}]
             round_tools = eff_tools if self._max_tool_rounds > 0 else []
             round0_req = self._build_round_request(
                 model_id=resolved_model_id,
@@ -1099,7 +1358,14 @@ class RunManager:
             round0_job = eng.prepare(round0_req)
 
             init_messages = prefix_messages + _build_turn_stored_messages(
-                parsed["prompt"], [], "", "", None, "waiting", None
+                parsed["prompt"],
+                [],
+                "",
+                "",
+                None,
+                "waiting",
+                None,
+                attachments=parsed["attachments"],
             )
             start_patch: dict[str, Any] = {
                 "model_id": resolved_model_id,
@@ -1126,6 +1392,7 @@ class RunManager:
                     "round0_job": round0_job,
                     "prefix_messages": prefix_messages,
                     "base_history": base_history,
+                    "turn_user_content": turn_user_content,
                     "effort": eff_effort,
                     "max_tokens": parsed["max_tokens"],
                     "sampling": parsed["sampling"],
@@ -1175,6 +1442,7 @@ class RunManager:
             usage,
             state_label,
             error,
+            attachments=run.attachments,
         )
         try:
             conversation_store.update_conversation(conversation_id, {"messages": msgs})
@@ -1289,6 +1557,7 @@ class RunManager:
         round0_job: dict[str, Any],
         prefix_messages: list[dict[str, Any]],
         base_history: list[dict[str, Any]],
+        turn_user_content: Any,
         effort: str | None,
         max_tokens: int | None,
         sampling: dict[str, Any],
@@ -1307,10 +1576,11 @@ class RunManager:
         try:
             max_total_rounds = self._max_tool_rounds + 2 if self._max_tool_rounds > 0 else 1
             for round_idx in range(max_total_rounds):
+                round_started_mono = run.started_mono if round_idx == 0 else time.monotonic()
                 if round_idx > 0:
                     if run.cancel_event.is_set():
                         raise ClientGone()
-                    round_msgs = [*base_history, {"role": "user", "content": run.prompt}, *round_oai_messages]
+                    round_msgs = [*base_history, {"role": "user", "content": copy.deepcopy(turn_user_content)}, *round_oai_messages]
                     # Keep `tools` identical on every round so the KV prefix cache stays warm
                     # and output parsers still intercept any stray tool calls.
                     round_req = self._build_round_request(
@@ -1500,7 +1770,14 @@ class RunManager:
                         })
                     continue
 
-                step_index = run.begin_tool_step(round_idx, round_content, round_reasoning, normalized_calls)
+                step_elapsed_ms = max(0, int(round((time.monotonic() - round_started_mono) * 1000.0)))
+                step_index = run.begin_tool_step(
+                    round_idx,
+                    round_content,
+                    round_reasoning,
+                    normalized_calls,
+                    round_elapsed_ms=step_elapsed_ms,
+                )
                 results = self._execute_round_tools(
                     run=run,
                     round_idx=round_idx,
@@ -1594,13 +1871,16 @@ class RunManager:
 
 __all__ = [
     "AgentRun",
+    "MAX_ATTACHMENTS_PER_TURN",
     "MAX_EVENT_RING",
     "MAX_FINISHED_RUNS",
     "MAX_PROMPT_CHARS",
+    "MAX_TEXT_ATTACHMENT_BYTES",
     "MAX_TOOL_ROUNDS",
     "RunManager",
     "SSE_KEEPALIVE_INTERVAL",
     "SSE_POLL_INTERVAL",
     "TERMINAL_STATUSES",
+    "engine_vision_supported",
     "validate_run_id",
 ]

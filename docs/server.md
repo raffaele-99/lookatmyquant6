@@ -60,9 +60,9 @@ Tool calling supports `"tool_choice": "auto"` and `"none"`. Forced tool selectio
 
 ### Utility and UI Endpoints
 
-- `GET /v1/models`: Return the active model ID, `context_length`, and reasoning metadata. Includes alias `Qwen4` or `Mistral5-Nano`. Returns an empty list when unloaded.
+- `GET /v1/models`: Return the active model ID, `context_length`, `vision_supported`, and reasoning metadata. Includes alias `Qwen4` or `Mistral5-Nano`. Returns an empty list when unloaded.
 - `GET /health`: Return HTTP 200 with `{"status": "ok"}` when ready. Returns HTTP 503 with the active phase otherwise.
-- `GET /v1/status`: Return lifecycle `phase`, `management_enabled`, download progress, MLX `memory`, `system_memory`, speed, capacity, and cache statistics.
+- `GET /v1/status`: Return lifecycle `phase`, `management_enabled`, `vision_supported`, download progress, MLX `memory`, `system_memory`, speed, capacity, and cache statistics.
 - `POST /apply-template`: Render chat messages with the model chat template.
 - `POST /tokenize`: Convert input text to token IDs.
 - `GET /` and `GET /ui`: Serve `index.html` for the browser Web UI when `--ui` is set.
@@ -102,16 +102,16 @@ Set `reset_sampling` to `true` to clear all sampling overrides at once.
 These UI-agnostic REST endpoints persist chat threads in a local SQLite WAL database.
 They work on any authorised connection, including while no model is loaded.
 
-- `GET /v1/conversations`: List conversation summaries ordered by newest update, omitting `messages`. Supports `limit`, `offset`, and `q`.
+- `GET /v1/conversations`: List conversation summaries with pinned chats first, ordered by newest update, omitting `messages`. Supports `limit`, `offset`, and `q`.
 - `POST /v1/conversations`: Create a persisted conversation and return HTTP 201 with the full record.
 - `GET /v1/conversations/{id}`: Return one full conversation record, including `system_prompt` and `messages`.
-- `PATCH /v1/conversations/{id}`: Partially update `title`, `messages`, `model_id`, `reasoning_effort`, `system_prompt`, or `tools_enabled`.
+- `PATCH /v1/conversations/{id}`: Partially update `title`, `pinned`, `messages`, `model_id`, `reasoning_effort`, `system_prompt`, or `tools_enabled`.
 - `DELETE /v1/conversations/{id}`: Delete a stored conversation and return `{"deleted": true, "id": "..."}`.
 
 `GET /v1/conversations` accepts `limit` from `1` to `200` with a default of `50`.
 Pass `q` to filter conversations by `title` or `preview` substring.
 The server derives `title` from the first user message when you omit an explicit title.
-Each conversation holds up to 500 messages and 4 MiB of JSON.
+Each conversation holds up to 500 messages and 16 MiB of JSON.
 The store uses short-lived SQLite connections with zero background threads.
 By default, macOS stores conversations at `~/Library/Application Support/LookAtMyQuant-6/conversations.sqlite3`.
 Override the database path with [`LAMQ_CHATS_DB`](cli.md#server-and-web-tools).
@@ -153,8 +153,12 @@ Each run persists progress to SQLite at startup, after each tool round, and on c
 - `GET /v1/runs/{run_id}/events`: Stream chunked SSE events from `?after=N` or `Last-Event-ID`. Client disconnect never cancels the run.
 - `POST /v1/runs/{run_id}/cancel`: Request cooperative cancellation of an active run. Calls on finished runs are idempotent.
 
-`POST /v1/conversations/{id}/runs` requires a non-empty `prompt` of up to 524,288 characters.
-Optional fields include `model`, `reasoning_effort`, `max_tokens`, `system_prompt`, `tools_enabled`, `use_tools`, `tools`, `rewind_to_turn`, and sampling overrides.
+`POST /v1/conversations/{id}/runs` accepts a `prompt` of up to 524,288 characters and optional `attachments`.
+You may omit `prompt` or leave it empty when `attachments` is non-empty.
+Each turn accepts up to 8 attachments with `kind` set to `image` or `text`.
+Image attachments require base64 `png`, `jpeg`, `webp`, or `gif` data URLs on a vision-capable model.
+Text attachments accept up to 256 KiB of UTF-8 text and inject as `<file>` blocks.
+Optional fields include `model`, `reasoning_effort`, `max_tokens`, `system_prompt`, `tools_enabled`, `use_tools`, `tools`, `rewind_to_turn`, `attachments`, and sampling overrides.
 Set `rewind_to_turn` to a turn index to truncate later turns atomically before starting the run.
 Out-of-range `rewind_to_turn` values return HTTP 400.
 Rewinding to turn `0` refreshes an unlocked auto-title from the new prompt.
@@ -259,7 +263,7 @@ Use [`--gpu-expert-cache-mb`](cli.md#model-and-memory) on split checkpoints to c
 
 ## Resource Limits and Security
 
-- Maximum JSON request body size is 1 MiB. `/v1/conversations` allows 4 MiB and `/v1/tools/execute` allows 64 KiB.
+- Maximum JSON request body size is 1 MiB. `/v1/conversations` and run creation allow 16 MiB, while `/v1/tools/execute` allows 64 KiB.
 - When the server is busy, new requests receive HTTP 503.
 - At model load, the server sets `mx.set_cache_limit(512 MiB)` and wires Metal weights within the OS working-set limit.
 - Under memory pressure or after large cold prefills, the server runs `gc.collect()` and `mx.clear_cache()`.

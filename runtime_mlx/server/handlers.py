@@ -34,12 +34,13 @@ from .protocols import (
     responses_to_openai,
     server_log,
 )
+from .runs import engine_vision_supported
 from .sse import SSEWriter, stream_anthropic_message, stream_chat_completion, stream_responses_api
 from .static_ui import UI_DIR, UI_HEADERS, UI_PAGE, read_ui_asset
 
 MAX_REQUEST_BYTES = 1 << 20
 MAX_TOOL_REQUEST_BYTES = 64 * 1024
-MAX_CONVERSATION_REQUEST_BYTES = 4 * 1024 * 1024
+MAX_CONVERSATION_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_CONNECTIONS = 64
 REQUEST_TIMEOUT = 15
 _TOOL_DISCONNECT_JOIN_TIMEOUT = 2.0
@@ -540,6 +541,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "created": int(time.time()),
                 "owned_by": "lamq6",
                 "context_length": eng.args.context,
+                "vision_supported": engine_vision_supported(eng),
             }
             eng_fmt = getattr(eng, "fmt", None)
             if eng_fmt == "qwen4-packed-1":
@@ -961,7 +963,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._json(200, deleted)
 
     def _handle_run_create(self, cid: str) -> None:
-        req = self._read_json_body(MAX_REQUEST_BYTES)
+        req = self._read_json_body(MAX_CONVERSATION_REQUEST_BYTES)
         if req is None:
             return
         self._disarm_deadline()

@@ -40,6 +40,7 @@ from .management import (
     _offline_prompt_cache_telemetry,
 )
 from .protocols import EFFORTS, _is_loopback, server_log
+from .runs import engine_vision_supported
 
 DEFAULT_PORT = 5267
 
@@ -531,6 +532,7 @@ class ServerState:
             "ui_enabled": ui_enabled,
             "management_enabled": management_enabled,
             "context_length": getattr(args, "context", None) if args is not None else None,
+            "vision_supported": engine_vision_supported(engine),
             "kv_mode": kv_mode,
             "embed_mode": embed_mode,
             "prefill_chunk": prefill_chunk,

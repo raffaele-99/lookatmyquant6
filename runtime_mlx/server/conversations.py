@@ -23,7 +23,7 @@ from typing import Any
 from .protocols import RequestError
 
 APP_NAME = "LookAtMyQuant-6"
-MAX_CONVERSATION_BYTES = 4 * 1024 * 1024
+MAX_CONVERSATION_BYTES = 16 * 1024 * 1024
 MAX_MESSAGES_PER_CONVERSATION = 500
 MAX_TITLE_CHARS = 200
 AUTO_TITLE_MAX_CHARS = 64
@@ -38,6 +38,7 @@ MAX_LIST_LIMIT = 200
 VALID_ROLES: frozenset[str] = frozenset({"system", "developer", "user", "assistant", "tool"})
 MUTABLE_FIELDS: frozenset[str] = frozenset({
     "title",
+    "pinned",
     "messages",
     "model_id",
     "reasoning_effort",
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL DEFAULT '',
     title_locked INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
     model_id TEXT,
     reasoning_effort TEXT,
     system_prompt TEXT,
@@ -67,6 +69,17 @@ CREATE TABLE IF NOT EXISTS conversations (
 CREATE INDEX IF NOT EXISTS idx_conversations_updated
     ON conversations (updated_at DESC, id DESC);
 """
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Apply additive idempotent migrations for existing SQLite conversation databases."""
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+    if "pinned" not in cols:
+        conn.execute("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_conversations_pinned_updated "
+        "ON conversations (pinned DESC, updated_at DESC, id DESC)"
+    )
 
 
 def default_conversations_db_path() -> Path:
@@ -116,12 +129,26 @@ def _extract_message_text(content: Any) -> str:
     return ""
 
 
+def _extract_attachment_label(msg: dict[str, Any]) -> str:
+    atts = msg.get("attachments")
+    if not isinstance(atts, list):
+        return ""
+    for item in atts:
+        if isinstance(item, dict):
+            name = item.get("name")
+            if isinstance(name, str):
+                cleaned = _clean_single_line(name)
+                if cleaned:
+                    return cleaned
+    return ""
+
+
 def derive_title(messages: list[dict[str, Any]]) -> str:
     """Derive a concise conversation title from the first non-empty user message."""
     for msg in messages:
         if msg.get("role") != "user":
             continue
-        text = _extract_message_text(msg.get("content"))
+        text = _extract_message_text(msg.get("content")) or _extract_attachment_label(msg)
         if text:
             return _truncate_word_boundary(text, AUTO_TITLE_MAX_CHARS)
     return ""
@@ -131,7 +158,7 @@ def _derive_preview(messages: list[dict[str, Any]]) -> str:
     for msg in reversed(messages):
         if msg.get("role") not in ("assistant", "user"):
             continue
-        text = _extract_message_text(msg.get("content"))
+        text = _extract_message_text(msg.get("content")) or _extract_attachment_label(msg)
         if text:
             return _truncate_word_boundary(text, PREVIEW_MAX_CHARS)
     return ""
@@ -193,6 +220,8 @@ def _validate_messages(raw: Any) -> tuple[list[dict[str, Any]], str]:
             raise RequestError(400, f"messages[{idx}].tool_calls must be an array or null")
         if "usage" in item and item["usage"] is not None and not isinstance(item["usage"], dict):
             raise RequestError(400, f"messages[{idx}].usage must be an object or null")
+        if "attachments" in item and item["attachments"] is not None and not isinstance(item["attachments"], list):
+            raise RequestError(400, f"messages[{idx}].attachments must be an array or null")
 
     try:
         serialized = json.dumps(raw, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -210,6 +239,7 @@ def _summary_from_row(row: sqlite3.Row) -> dict[str, Any]:
         "id": row["id"],
         "title": row["title"],
         "title_locked": bool(row["title_locked"]),
+        "pinned": bool(row["pinned"]),
         "model_id": row["model_id"],
         "reasoning_effort": row["reasoning_effort"],
         "tools_enabled": bool(row["tools_enabled"]),
@@ -263,6 +293,7 @@ class ConversationStore:
             if self._is_memory:
                 conn = self._open_connection()
                 conn.executescript(_SCHEMA_SQL)
+                _migrate_schema(conn)
                 self._mem_conn = conn
                 return
 
@@ -279,6 +310,7 @@ class ConversationStore:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.executescript(_SCHEMA_SQL)
+                _migrate_schema(conn)
             if not existed:
                 try:
                     os.chmod(self._db_path, 0o600)
@@ -350,19 +382,19 @@ class ConversationStore:
                     where = "WHERE LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(preview) LIKE ? ESCAPE '\\'"
                     total = int(conn.execute(f"SELECT COUNT(*) FROM conversations {where}", (search, search)).fetchone()[0])
                     rows = conn.execute(
-                        f"SELECT id, title, title_locked, model_id, reasoning_effort, tools_enabled, "
+                        f"SELECT id, title, title_locked, pinned, model_id, reasoning_effort, tools_enabled, "
                         f"message_count, preview, created_at, updated_at "
                         f"FROM conversations {where} "
-                        f"ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                        f"ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?",
                         (search, search, limit, offset),
                     ).fetchall()
                 else:
                     total = int(conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0])
                     rows = conn.execute(
-                        "SELECT id, title, title_locked, model_id, reasoning_effort, tools_enabled, "
+                        "SELECT id, title, title_locked, pinned, model_id, reasoning_effort, tools_enabled, "
                         "message_count, preview, created_at, updated_at "
                         "FROM conversations "
-                        "ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                        "ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?",
                         (limit, offset),
                     ).fetchall()
 
@@ -401,6 +433,14 @@ class ConversationStore:
             max_len=MAX_SYSTEM_PROMPT_CHARS,
             empty_as_none=False,
         )
+        raw_pinned = data.get("pinned", False)
+        if raw_pinned is None:
+            pinned = False
+        elif isinstance(raw_pinned, bool):
+            pinned = raw_pinned
+        else:
+            raise RequestError(400, "pinned must be a boolean or null")
+
         raw_tools = data.get("tools_enabled", True)
         if raw_tools is None:
             tools_enabled = True
@@ -420,13 +460,14 @@ class ConversationStore:
                 try:
                     conn.execute(
                         "INSERT INTO conversations ("
-                        "id, title, title_locked, model_id, reasoning_effort, system_prompt, "
+                        "id, title, title_locked, pinned, model_id, reasoning_effort, system_prompt, "
                         "tools_enabled, messages_json, message_count, preview, created_at, updated_at"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             conv_id,
                             title,
                             int(title_locked),
+                            int(pinned),
                             model_id,
                             reasoning_effort,
                             system_prompt,
@@ -447,6 +488,7 @@ class ConversationStore:
             "id": conv_id,
             "title": title,
             "title_locked": title_locked,
+            "pinned": pinned,
             "model_id": model_id,
             "reasoning_effort": reasoning_effort,
             "tools_enabled": tools_enabled,
@@ -464,7 +506,7 @@ class ConversationStore:
         with self._lock:
             with self._connect() as conn:
                 row = conn.execute(
-                    "SELECT id, title, title_locked, model_id, reasoning_effort, system_prompt, "
+                    "SELECT id, title, title_locked, pinned, model_id, reasoning_effort, system_prompt, "
                     "tools_enabled, messages_json, message_count, preview, created_at, updated_at "
                     "FROM conversations WHERE id = ?",
                     (cid,),
@@ -487,7 +529,7 @@ class ConversationStore:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     row = conn.execute(
-                        "SELECT id, title, title_locked, model_id, reasoning_effort, system_prompt, "
+                        "SELECT id, title, title_locked, pinned, model_id, reasoning_effort, system_prompt, "
                         "tools_enabled, messages_json, message_count, preview, created_at, updated_at "
                         "FROM conversations WHERE id = ?",
                         (cid,),
@@ -498,6 +540,7 @@ class ConversationStore:
 
                     title = str(row["title"])
                     title_locked = bool(row["title_locked"])
+                    pinned = bool(row["pinned"])
                     model_id = row["model_id"]
                     reasoning_effort = row["reasoning_effort"]
                     system_prompt = row["system_prompt"]
@@ -549,6 +592,14 @@ class ConversationStore:
                             max_len=MAX_SYSTEM_PROMPT_CHARS,
                             empty_as_none=False,
                         )
+                    if "pinned" in payload:
+                        raw_pinned = payload["pinned"]
+                        if raw_pinned is None:
+                            pass
+                        elif isinstance(raw_pinned, bool):
+                            pinned = raw_pinned
+                        else:
+                            raise RequestError(400, "pinned must be a boolean or null")
                     if "tools_enabled" in payload:
                         raw_tools = payload["tools_enabled"]
                         if raw_tools is None:
@@ -559,18 +610,22 @@ class ConversationStore:
                             raise RequestError(400, "tools_enabled must be a boolean or null")
 
                     prev_updated = float(row["updated_at"])
-                    now = round(time.time(), 3)
-                    updated_at = now if now >= prev_updated else prev_updated
+                    if set(payload) == {"pinned"}:
+                        updated_at = prev_updated
+                    else:
+                        now = round(time.time(), 3)
+                        updated_at = now if now >= prev_updated else prev_updated
 
                     conn.execute(
                         "UPDATE conversations SET "
-                        "title = ?, title_locked = ?, model_id = ?, reasoning_effort = ?, "
+                        "title = ?, title_locked = ?, pinned = ?, model_id = ?, reasoning_effort = ?, "
                         "system_prompt = ?, tools_enabled = ?, messages_json = ?, "
                         "message_count = ?, preview = ?, updated_at = ? "
                         "WHERE id = ?",
                         (
                             title,
                             int(title_locked),
+                            int(pinned),
                             model_id,
                             reasoning_effort,
                             system_prompt,
@@ -600,6 +655,7 @@ class ConversationStore:
             "id": cid,
             "title": title,
             "title_locked": title_locked,
+            "pinned": pinned,
             "model_id": model_id,
             "reasoning_effort": reasoning_effort,
             "tools_enabled": tools_enabled,

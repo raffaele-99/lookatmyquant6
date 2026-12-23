@@ -14,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from runtime_mlx.mistral5.tokenizer import Tekken
 from runtime_mlx.server import (
     MAX_TOOL_ROUNDS,
@@ -27,10 +29,16 @@ from runtime_mlx.server import (
     add_serve_args,
     make_handler,
 )
-from runtime_mlx.server.conversations import ConversationStore
+from runtime_mlx.server.conversations import MAX_CONVERSATION_BYTES, ConversationStore
 from runtime_mlx.server.parsers import Qwen4OutputParser
 from runtime_mlx.server.protocols import normalize_messages, request_tools
-from runtime_mlx.server.runs import _TOOL_LIMIT_NOTICE, _TOOL_LIMIT_REJECT_CONTENT, _build_history_messages
+from runtime_mlx.server.runs import (
+    MAX_TEXT_ATTACHMENT_BYTES,
+    _TOOL_LIMIT_NOTICE,
+    _TOOL_LIMIT_REJECT_CONTENT,
+    _build_history_messages,
+    engine_vision_supported,
+)
 
 
 def _req(
@@ -1590,3 +1598,423 @@ def test_rewind_to_turn_atomic_truncation_validation_and_auto_title(tmp_path: Pa
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_chronological_step_reasoning_and_timestamps(tmp_path: Path) -> None:
+    """Verify exact per-round reasoning attribution, chronological SSE events, and step/run timestamps."""
+    def round_fn(job, emit, _gone):
+        idx = job["round_call"]
+        if idx == 0:
+            emit("reasoning", "R0-think-a ")
+            emit("reasoning", "R0-think-b")
+            emit("tool", {"id": "c0", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"q0"}'}})
+            return {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, "tool_calls"
+        if idx == 1:
+            emit("reasoning", "R1-think")
+            emit("tool", {"id": "c1", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://example.com"}'}})
+            return {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}, "tool_calls"
+        emit("reasoning", "R2-final-think")
+        emit("content", "Chronological answer.")
+        return {"prompt_tokens": 30, "completion_tokens": 6, "total_tokens": 36}, "stop"
+
+    srv, _, _ = _start_server(tmp_path, engine=_ScriptedEngine(round_fn))
+    try:
+        port = srv.server_port
+        cid = json.loads(_req(port, "POST", "/v1/conversations")[2])["id"]
+        st_r, _, raw_r = _req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "timeline check"})
+        assert st_r == 202
+        snap0 = json.loads(raw_r)
+        run_id = snap0["run_id"]
+        assert isinstance(snap0["started_at"], float)
+        assert isinstance(snap0["elapsed_ms"], int) and snap0["elapsed_ms"] >= 0
+
+        st_ev, _, evs = _read_all_sse(port, f"/v1/runs/{run_id}/events")
+        assert st_ev == 200
+        # Verify chronological event sequence (snapshot or run_started + ordered round deltas/tools + done).
+        if evs[0]["event"] == "run_started":
+            assert isinstance(evs[0]["data"]["started_at"], float)
+            timeline = [
+                (e["event"], e["data"].get("round"), e["data"].get("channel"))
+                for e in evs
+                if e["event"] in ("delta", "tool_start", "tool_result")
+            ]
+            assert timeline == [
+                ("delta", 0, "reasoning"),
+                ("delta", 0, "reasoning"),
+                ("tool_start", 0, None),
+                ("tool_result", 0, None),
+                ("delta", 1, "reasoning"),
+                ("tool_start", 1, None),
+                ("tool_result", 1, None),
+                ("delta", 2, "reasoning"),
+                ("delta", 2, "content"),
+            ]
+
+        final_snap = _wait_run_terminal(port, run_id)
+        assert final_snap["status"] == "completed"
+        assert isinstance(final_snap["finished_at"], float)
+        assert isinstance(final_snap["elapsed_ms"], int) and final_snap["elapsed_ms"] >= 0
+        assert len(final_snap["steps"]) == 2
+        assert final_snap["steps"][0]["reasoning"] == "R0-think-a R0-think-b"
+        assert final_snap["steps"][1]["reasoning"] == "R1-think"
+        assert final_snap["final_reasoning"] == "R2-final-think"
+        assert final_snap["reasoning"] == "R0-think-a R0-think-b\n\nR1-think\n\nR2-final-think"
+        for step in final_snap["steps"]:
+            assert isinstance(step["started_at"], float)
+            assert isinstance(step["round_elapsed_ms"], int) and step["round_elapsed_ms"] >= 0
+            assert isinstance(step["results"][0]["finished_at"], float)
+
+        # Verify SQLite keeps each round's reasoning attached strictly to its own message.
+        conv = json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])
+        msgs = conv["messages"]
+        assert [m["role"] for m in msgs] == ["user", "assistant", "tool", "assistant", "tool", "assistant"]
+        assert msgs[1]["reasoning"] == "R0-think-a R0-think-b"
+        assert msgs[3]["reasoning"] == "R1-think"
+        assert msgs[5]["reasoning"] == "R2-final-think"
+        assert msgs[5]["content"] == "Chronological answer."
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_vision_supported_status_and_models_across_engines(tmp_path: Path) -> None:
+    """Verify `vision_supported` accuracy across Qwen4, Mistral 5 Nano (with/without Pixtral), Inkling, and unloaded."""
+    assert engine_vision_supported(None) is False
+    assert engine_vision_supported(SimpleNamespace(fmt="qwen4-packed-1", rt=SimpleNamespace(vision=object()))) is True
+    assert engine_vision_supported(SimpleNamespace(fmt="qwen4-packed-1", rt=SimpleNamespace(vision=None))) is False
+    assert engine_vision_supported(SimpleNamespace(fmt="mistral5-nano-lamq-v1", m=SimpleNamespace(vision=None), _nano_vision_config={})) is False
+    assert engine_vision_supported(SimpleNamespace(fmt="mistral5-nano-lamq-v1", m=SimpleNamespace(vision=object()), _nano_vision_config={})) is True
+    assert engine_vision_supported(SimpleNamespace(fmt="inkling2-packed")) is False
+
+    # 1. Vision-capable Qwen4 server reports `vision_supported: True` on both `/v1/status` and `/v1/models`.
+    eng_vis = _ScriptedEngine(lambda _j, emit, _g: (emit("content", "ok"), ({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, "stop"))[1])
+    srv_vis, _, _ = _start_server(tmp_path / "vis", engine=eng_vis)
+    try:
+        port = srv_vis.server_port
+        status_vis = json.loads(_req(port, "GET", "/v1/status")[2])
+        models_vis = json.loads(_req(port, "GET", "/v1/models")[2])
+        assert status_vis["vision_supported"] is True
+        assert all(m["vision_supported"] is True for m in models_vis["data"])
+    finally:
+        srv_vis.shutdown()
+        srv_vis.server_close()
+
+    # 2. Non-vision Mistral 5 Nano (no Pixtral companion) reports `vision_supported: False` on `/v1/status` & `/v1/models`.
+    eng_novis = _ScriptedEngine(lambda _j, emit, _g: (emit("content", "ok"), ({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, "stop"))[1])
+    eng_novis.fmt = "mistral5-nano-lamq-v1"
+    eng_novis.m = SimpleNamespace(vision=None)
+    eng_novis._nano_vision_config = {}
+    srv_novis, _, _ = _start_server(tmp_path / "novis", engine=eng_novis)
+    try:
+        port = srv_novis.server_port
+        status_nv = json.loads(_req(port, "GET", "/v1/status")[2])
+        models_nv = json.loads(_req(port, "GET", "/v1/models")[2])
+        assert status_nv["vision_supported"] is False
+        assert all(m["vision_supported"] is False for m in models_nv["data"])
+    finally:
+        srv_novis.shutdown()
+        srv_novis.server_close()
+
+    # 3. Unloaded server reports `vision_supported: False` on `/v1/status`.
+    srv_un, _, _ = _start_server(tmp_path / "unloaded", engine=None, phase="unloaded")
+    try:
+        status_un = json.loads(_req(srv_un.server_port, "GET", "/v1/status")[2])
+        assert status_un["vision_supported"] is False
+    finally:
+        srv_un.shutdown()
+        srv_un.server_close()
+
+
+def test_multimodal_and_text_attachments_runs_history_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify image/text attachments, empty-prompt turns, history reconstruction, vision guard, and 16 MiB budget."""
+    assert MAX_CONVERSATION_BYTES == 16 * 1024 * 1024
+    # Minimal valid 1x1 PNG encoded as base64 data URL.
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    png_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+    img_att = {"kind": "image", "name": "diagram.png", "mime_type": "image/png", "data_url": png_url, "size_bytes": len(png_bytes)}
+    txt_att = {"kind": "text", "name": "notes.py", "mime_type": "text/x-python", "text": "value = 42\n", "size_bytes": 11}
+
+    def round_fn(job, emit, _gone):
+        call_num = job["round_call"]
+        if call_num == 0 and job["req"].get("tools"):
+            emit("tool", {"id": "c_att", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"diagram"}'}})
+            return {"prompt_tokens": 40, "completion_tokens": 5, "total_tokens": 45}, "tool_calls"
+        emit("content", f"seen-{call_num}")
+        return {"prompt_tokens": 60, "completion_tokens": 4, "total_tokens": 64}, "stop"
+
+    eng = _ScriptedEngine(round_fn)
+    srv, _, _ = _start_server(tmp_path / "vis", engine=eng)
+    try:
+        port = srv.server_port
+        cid = json.loads(_req(port, "POST", "/v1/conversations")[2])["id"]
+
+        # 1. Combined prompt + text file + image attachment across a 2-round tool loop.
+        st_r, _, raw_r = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "Inspect both", "attachments": [txt_att, img_att]},
+        )
+        assert st_r == 202, raw_r
+        snap0 = json.loads(raw_r)
+        assert len(snap0["attachments"]) == 2
+        done = _wait_run_terminal(port, snap0["run_id"])
+        assert done["status"] == "completed"
+
+        # Round 0 AND Round 1 received the exact same multimodal + `<file>` user content!
+        expected_user_content = [
+            {"type": "text", "text": 'Inspect both\n\n<file name="notes.py">\nvalue = 42\n</file>'},
+            {"type": "image_url", "image_url": {"url": png_url}},
+        ]
+        assert eng.prepared_reqs[0]["messages"][-1] == {"role": "user", "content": expected_user_content}
+        assert eng.prepared_reqs[1]["messages"][0] == {"role": "user", "content": expected_user_content}
+        extracted_imgs: list[str] = []
+        norm_check = normalize_messages(eng.prepared_reqs[0]["messages"], images=extracted_imgs)
+        assert extracted_imgs == [png_url] and '<file name="notes.py">' in norm_check[0]["content"]
+
+        # SQLite keeps stored `user.content` as clean prompt text + structured `attachments` metadata.
+        conv = json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])
+        assert conv["messages"][0]["content"] == "Inspect both"
+        assert [a["name"] for a in conv["messages"][0]["attachments"]] == ["notes.py", "diagram.png"]
+
+        # 2. Turn 1 follow-up reconstructs Turn 0's multimodal `image_url` + `<file>` blocks in history!
+        st_r2, _, raw_r2 = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "Follow up", "tools_enabled": False},
+        )
+        assert st_r2 == 202
+        _wait_run_terminal(port, json.loads(raw_r2)["run_id"])
+        turn1_msgs = eng.prepared_reqs[-1]["messages"]
+        assert turn1_msgs[0] == {"role": "user", "content": expected_user_content}
+        assert turn1_msgs[-1] == {"role": "user", "content": "Follow up"}
+
+        # 3. Attachment-only turns (empty `prompt: ""` for image; omitted `prompt` for text) succeed and auto-title!
+        cid_img_only = json.loads(_req(port, "POST", "/v1/conversations")[2])["id"]
+        st_io, _, raw_io = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid_img_only}/runs",
+            body={"prompt": "", "attachments": [img_att], "tools_enabled": False},
+        )
+        assert st_io == 202, raw_io
+        _wait_run_terminal(port, json.loads(raw_io)["run_id"])
+        assert eng.prepared_reqs[-1]["messages"][-1] == {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": png_url}}],
+        }
+        conv_io = json.loads(_req(port, "GET", f"/v1/conversations/{cid_img_only}")[2])
+        assert conv_io["title"] == "diagram.png"
+        assert conv_io["messages"][0]["content"] == ""
+        assert len(conv_io["messages"][0]["attachments"]) == 1
+
+        # Follow-up after image-only Turn 0 retains Turn 0 (not skipped as empty prompt!).
+        st_io2, _, raw_io2 = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid_img_only}/runs",
+            body={"prompt": "What color?", "tools_enabled": False},
+        )
+        assert st_io2 == 202
+        _wait_run_terminal(port, json.loads(raw_io2)["run_id"])
+        assert eng.prepared_reqs[-1]["messages"][0] == {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": png_url}}],
+        }
+
+        cid_txt_only = json.loads(_req(port, "POST", "/v1/conversations")[2])["id"]
+        st_to, _, raw_to = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid_txt_only}/runs",
+            body={"attachments": [txt_att], "tools_enabled": False},
+        )
+        assert st_to == 202, raw_to
+        _wait_run_terminal(port, json.loads(raw_to)["run_id"])
+        assert eng.prepared_reqs[-1]["messages"][-1] == {
+            "role": "user",
+            "content": '<file name="notes.py">\nvalue = 42\n</file>',
+        }
+        conv_to = json.loads(_req(port, "GET", f"/v1/conversations/{cid_txt_only}")[2])
+        assert conv_to["title"] == "notes.py"
+
+        # 4. Payload validation errors (all return 400).
+        assert _req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "", "attachments": []})[0] == 400
+        assert _req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "hi", "attachments": [txt_att] * 9})[0] == 400
+        assert _req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "hi", "attachments": [{"kind": "pdf", "name": "a.pdf", "mime_type": "application/pdf"}]})[0] == 400
+        bad_svg = {**img_att, "mime_type": "image/svg+xml", "data_url": "data:image/svg+xml;base64,PHN2Zz4="}
+        assert _req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "hi", "attachments": [bad_svg]})[0] == 400
+        bad_b64 = {**img_att, "data_url": "data:image/png;base64,!!!not-base64!!!"}
+        assert _req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "hi", "attachments": [bad_b64]})[0] == 400
+        too_big_txt = {**txt_att, "text": "a" * (MAX_TEXT_ATTACHMENT_BYTES + 1)}
+        assert _req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "hi", "attachments": [too_big_txt]})[0] == 400
+
+        import runtime_mlx.vision_common as vc
+
+        monkeypatch.setattr(vc, "MAX_IMAGE_BYTES", 16)
+        assert _req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "hi", "attachments": [img_att]})[0] == 400
+        monkeypatch.undo()
+
+        # 5. Image payload > 4 MiB (< 16 MiB) persists cleanly in SQLite without false 413!
+        big_raw = b"\x00" * (4 * 1024 * 1024)
+        big_url = "data:image/jpeg;base64," + base64.b64encode(big_raw).decode("ascii")
+        big_img = {"kind": "image", "name": "large.jpg", "mime_type": "image/jpeg", "data_url": big_url}
+        cid_big = json.loads(_req(port, "POST", "/v1/conversations")[2])["id"]
+        st_big, _, raw_big = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid_big}/runs",
+            body={"prompt": "large photo", "attachments": [big_img], "tools_enabled": False},
+        )
+        assert st_big == 202, raw_big
+        _wait_run_terminal(port, json.loads(raw_big)["run_id"])
+        conv_big = json.loads(_req(port, "GET", f"/v1/conversations/{cid_big}")[2])
+        assert conv_big["messages"][0]["attachments"][0]["size_bytes"] == len(big_raw)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 6. Non-vision model rejects image attachments with 400 `vision_not_supported`, accepts text attachments,
+    #    and degrades historical image attachments safely on text-only follow-ups!
+    eng_nv = _ScriptedEngine(lambda _j, emit, _g: (emit("content", "nv-ok"), ({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}, "stop"))[1])
+    eng_nv.fmt = "inkling2-packed"
+    srv_nv, _, _ = _start_server(tmp_path / "novis", engine=eng_nv)
+    try:
+        port = srv_nv.server_port
+        cid = json.loads(_req(port, "POST", "/v1/conversations")[2])["id"]
+
+        st_rej, _, raw_rej = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "see image", "attachments": [img_att], "tools_enabled": False},
+        )
+        assert st_rej == 400
+        assert json.loads(raw_rej)["error"]["type"] == "vision_not_supported"
+        assert json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])["messages"] == []
+
+        # Text attachment still works on non-vision model!
+        st_txt, _, raw_txt = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "read code", "attachments": [txt_att], "tools_enabled": False},
+        )
+        assert st_txt == 202
+        _wait_run_terminal(port, json.loads(raw_txt)["run_id"])
+
+        # Seed a conversation whose Turn 0 had an image attachment and verify non-vision follow-up degrades cleanly.
+        cid_hist = json.loads(
+            _req(
+                port,
+                "POST",
+                "/v1/conversations",
+                body={
+                    "messages": [
+                        {"role": "user", "content": "Look at this", "attachments": [img_att]},
+                        {"role": "assistant", "content": "It is a diagram.", "state": "complete"},
+                    ]
+                },
+            )[2]
+        )["id"]
+        st_f, _, raw_f = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid_hist}/runs",
+            body={"prompt": "Summarize text only", "tools_enabled": False},
+        )
+        assert st_f == 202
+        _wait_run_terminal(port, json.loads(raw_f)["run_id"])
+        hist_user = eng_nv.prepared_reqs[-1]["messages"][0]
+        assert isinstance(hist_user["content"], str)
+        assert "[Attached image: diagram.png]" in hist_user["content"]
+    finally:
+        srv_nv.shutdown()
+        srv_nv.server_close()
+
+
+def test_conversation_pinned_sorting_and_legacy_db_migration(tmp_path: Path) -> None:
+    """Verify `pinned` boolean on conversations, top-first ordering, validation, and safe ALTER TABLE migration."""
+    import sqlite3
+
+    # 1. Create a legacy SQLite DB lacking the `pinned` column and confirm safe migration!
+    legacy_db = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(str(legacy_db)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                title_locked INTEGER NOT NULL DEFAULT 0,
+                model_id TEXT,
+                reasoning_effort TEXT,
+                system_prompt TEXT,
+                tools_enabled INTEGER NOT NULL DEFAULT 1,
+                messages_json TEXT NOT NULL DEFAULT '[]',
+                message_count INTEGER NOT NULL DEFAULT 0,
+                preview TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            INSERT INTO conversations (id, title, title_locked, messages_json, message_count, preview, created_at, updated_at)
+            VALUES ('chat_legacy_old', 'Legacy Chat', 1, '[]', 0, '', 100.0, 100.0);
+            """
+        )
+
+    store = ConversationStore(legacy_db)
+    try:
+        migrated = store.get_conversation("chat_legacy_old")
+        assert migrated["pinned"] is False
+
+        # Create two newer chats and verify pinning `chat_legacy_old` keeps it at the top of list summaries!
+        c_mid = store.create_conversation({"title": "Middle Chat"})
+        time.sleep(0.005)
+        c_new = store.create_conversation({"title": "Newest Chat"})
+
+        assert [c["id"] for c in store.list_conversations()["data"]] == [c_new["id"], c_mid["id"], "chat_legacy_old"]
+
+        pinned_rec = store.update_conversation("chat_legacy_old", {"pinned": True})
+        assert pinned_rec["pinned"] is True
+        listing = store.list_conversations()["data"]
+        assert [c["id"] for c in listing] == ["chat_legacy_old", c_new["id"], c_mid["id"]]
+        assert [c["pinned"] for c in listing] == [True, False, False]
+
+        # Pinning via PATCH /v1/conversations/{id} and unpinning via HTTP works + rejects non-bool 400.
+        eng = _ScriptedEngine(lambda _j, emit, _g: (emit("content", "ok"), ({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, "stop"))[1])
+        handler = make_handler(
+            eng,
+            "qwen4-test",
+            conversation_store=store,
+            run_manager=RunManager(poll_interval=0.02),
+            tool_executor=_StubToolExecutor(),
+        )
+        srv = BoundedHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            port = srv.server_port
+            assert _req(port, "PATCH", f"/v1/conversations/{c_mid['id']}", body={"pinned": "yes"})[0] == 400
+            st_p, _, raw_p = _req(port, "PATCH", f"/v1/conversations/{c_mid['id']}", body={"pinned": True})
+            assert st_p == 200 and json.loads(raw_p)["pinned"] is True
+
+            # Both pinned chats appear ahead of unpinned newest chat (newest pinned first).
+            ids = [c["id"] for c in json.loads(_req(port, "GET", "/v1/conversations")[2])["data"]]
+            assert ids == [c_mid["id"], "chat_legacy_old", c_new["id"]]
+
+            # Unpinning restores recency order.
+            st_u, _, raw_u = _req(port, "PATCH", f"/v1/conversations/{c_mid['id']}", body={"pinned": False})
+            assert st_u == 200 and json.loads(raw_u)["pinned"] is False
+            ids2 = [c["id"] for c in json.loads(_req(port, "GET", "/v1/conversations")[2])["data"]]
+            assert ids2 == ["chat_legacy_old", c_new["id"], c_mid["id"]]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    finally:
+        store.close()
