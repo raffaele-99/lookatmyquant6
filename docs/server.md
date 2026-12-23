@@ -118,11 +118,11 @@ Override the database path with [`LAMQ_CHATS_DB`](cli.md#server-and-web-tools).
 
 ### Tools API
 
-These UI-agnostic REST endpoints expose token-minimising `web_search` and `web_fetch` tools for chat clients and agents.
+These UI-agnostic REST endpoints expose token-minimising web and local connector tools for chat clients and agents.
 They run on an independent concurrency pool of 4 workers and work while unloaded.
 
-- `GET /v1/tools`: Return tool availability, backend metadata, `web_search_ready`, and OpenAI function schemas in `openai_tools`.
-- `POST /v1/tools/execute`: Execute `web_search` or `web_fetch` with `name`, `arguments`, and optional `call_id`.
+- `GET /v1/tools`: Return tool availability, `connector` labels, `connectors` summary, `web_search_ready`, and `openai_tools`.
+- `POST /v1/tools/execute`: Execute an enabled web, Mail, or Local Folders tool with `name`, `arguments`, and optional `call_id`.
 
 `POST /v1/tools/execute` returns `call_id`, `name`, `ok`, `content`, `error`, and `details`.
 Exceeding concurrent tool capacity returns HTTP 429.
@@ -142,6 +142,22 @@ Blocked ranges include loopback, private, link-local, CGNAT, Tailscale, multicas
 `web_fetch` pins connections to the validated IP with TLS SNI checks and re-validates up to 5 redirects.
 Fetches cap wire reads at 5 MiB, decompressed output at 10 MiB, and total runtime at 30 seconds.
 
+### Integrations API
+
+These endpoints configure optional, read-only on-device connectors for Mail (IMAP) and Local Folders.
+Configuration persists in `integrations.json` with `0o600` permissions beside `config.json`.
+Override the file path with `LAMQ_INTEGRATIONS_PATH`.
+
+- `GET /v1/integrations`: Return current Mail and Local Folders settings and availability. Stored passwords are never returned.
+- `PATCH /v1/integrations`: Update Mail or Local Folders settings on loopback. Also accepts `POST /v1/integrations`.
+- `POST /v1/integrations/test`: Test Mail IMAP login or Local Folders readability on loopback.
+
+Mail defaults to Proton Mail Bridge on `127.0.0.1:1143` using `STARTTLS`.
+Mail opens mailboxes read-only with `EXAMINE` and reads messages with `BODY.PEEK[]`.
+Remote IMAP hosts always require TLS with certificate verification.
+Local Folders is disabled by default and restricts reads to allowlisted directories.
+Enabled connectors expose `mail_list_folders`, `mail_search`, `mail_read`, `files_search`, and `files_read` through `/v1/tools`.
+
 ### Resumable Runs API
 
 These UI-agnostic REST endpoints run multi-round agent turns in the background, detached from client sockets.
@@ -158,7 +174,8 @@ You may omit `prompt` or leave it empty when `attachments` is non-empty.
 Each turn accepts up to 8 attachments with `kind` set to `image` or `text`.
 Image attachments require base64 `png`, `jpeg`, `webp`, or `gif` data URLs on a vision-capable model.
 Text attachments accept up to 256 KiB of UTF-8 text and inject as `<file>` blocks.
-Optional fields include `model`, `reasoning_effort`, `max_tokens`, `system_prompt`, `tools_enabled`, `use_tools`, `tools`, `rewind_to_turn`, `attachments`, and sampling overrides.
+Optional fields include `model`, `reasoning_effort`, `max_tokens`, `system_prompt`, `tools_enabled`, `use_tools`, `tools`, `enabled_connectors`, `rewind_to_turn`, `attachments`, and sampling overrides.
+Pass `enabled_connectors` with any subset of `web`, `mail`, and `folders` to scope tools per run.
 Set `rewind_to_turn` to a turn index to truncate later turns atomically before starting the run.
 Out-of-range `rewind_to_turn` values return HTTP 400.
 Rewinding to turn `0` refreshes an unlocked auto-title from the new prompt.

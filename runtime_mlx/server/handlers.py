@@ -194,6 +194,7 @@ class ServerContext:
     hf_home: str | None = None
     conversation_store: Any = None
     tool_executor: Any = None
+    connector_manager: Any = None
     run_manager: Any = None
     _sem_lock: threading.Lock = field(default_factory=threading.Lock)
     _sem_holder: list[tuple[int, threading.BoundedSemaphore]] = field(default_factory=list)
@@ -243,6 +244,111 @@ class ServerContext:
 
                 self.tool_executor = WebToolExecutor()
             return self.tool_executor
+
+    def get_connector_manager(self) -> Any:
+        """Lazily initialize the read-only local connector manager."""
+        if self.connector_manager is not None:
+            return self.connector_manager
+        with self._aux_lock:
+            if self.connector_manager is None:
+                from .connectors import ConnectorManager
+
+                self.connector_manager = ConnectorManager()
+            return self.connector_manager
+
+    def describe_all_tools(self) -> dict[str, Any]:
+        """Merge web tool descriptors with local connector tools and availability summary."""
+        web_desc = self.get_tool_executor().describe()
+        web_desc_dict = web_desc if isinstance(web_desc, dict) else {}
+        raw_web_tools = web_desc_dict.get("tools")
+        web_search_ready = bool(web_desc_dict.get("web_search_ready", False))
+
+        merged_tools: list[dict[str, Any]] = []
+        if isinstance(raw_web_tools, list):
+            for entry in raw_web_tools:
+                if isinstance(entry, dict):
+                    item = dict(entry)
+                    item.setdefault("connector", "web")
+                    merged_tools.append(item)
+        else:
+            for schema in web_desc_dict.get("openai_tools") or ():
+                if not isinstance(schema, dict):
+                    continue
+                fn = schema.get("function") if isinstance(schema.get("function"), dict) else {}
+                name = str(fn.get("name") or "")
+                if not name:
+                    continue
+                merged_tools.append({
+                    "name": name,
+                    "connector": "web",
+                    "available": True,
+                    "backend": "stub",
+                    "reason": None,
+                    "schema": schema,
+                })
+
+        conn_mgr = self.get_connector_manager()
+        for entry in conn_mgr.connector_tool_entries():
+            if isinstance(entry, dict):
+                merged_tools.append(dict(entry))
+
+        openai_tools = [
+            entry["schema"]
+            for entry in merged_tools
+            if entry.get("available") and isinstance(entry.get("schema"), dict)
+        ]
+        conn_status = conn_mgr.connector_status()
+        web_avail = any(
+            entry.get("connector") == "web" and entry.get("available")
+            for entry in merged_tools
+        )
+        connectors_summary: dict[str, Any] = {
+            "web": {
+                "enabled": True,
+                "available": web_avail,
+                "web_search_ready": web_search_ready,
+                "reason": None if web_avail else "Web tools are unavailable",
+            },
+            "mail": conn_status.get(
+                "mail",
+                {"enabled": False, "available": False, "reason": "Mail connector is disabled"},
+            ),
+            "folders": conn_status.get(
+                "folders",
+                {"enabled": False, "available": False, "reason": "Local Folders connector is disabled"},
+            ),
+        }
+        return {
+            "object": "list",
+            "tools": merged_tools,
+            "openai_tools": openai_tools,
+            "web_search_ready": web_search_ready,
+            "connectors": connectors_summary,
+        }
+
+    def execute_tool(
+        self,
+        name: str,
+        arguments: Any,
+        *,
+        call_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a tool execution to the local connector manager or web tool executor."""
+        conn_mgr = self.get_connector_manager()
+        if conn_mgr.has_tool(name):
+            return conn_mgr.execute(
+                name,
+                arguments,
+                call_id=call_id,
+                cancel_event=cancel_event,
+            )
+        return self.get_tool_executor().execute(
+            name,
+            arguments,
+            call_id=call_id,
+            cancel_event=cancel_event,
+        )
 
     def get_tool_semaphore(self) -> threading.BoundedSemaphore:
         """Return the bounded tool concurrency semaphore (completely independent of model generation)."""
@@ -503,6 +609,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._json(200, state.settings.snapshot(state))
         elif path in ("/v1/tools", "/tools"):
             self._handle_tools_list()
+        elif path in ("/v1/integrations", "/integrations"):
+            self._handle_integrations_get()
         elif path in ("/v1/conversations", "/conversations"):
             self._handle_conversations_list(query)
         elif raw_path.startswith(("/v1/conversations/", "/conversations/")):
@@ -754,7 +862,7 @@ class RequestHandler(BaseHTTPRequestHandler):
     def _handle_tools_list(self) -> None:
         self._disarm_deadline()
         try:
-            payload = self.ctx.get_tool_executor().describe()
+            payload = self.ctx.describe_all_tools()
         except RequestError as exc:
             self._error(exc.status, exc.message, exc.etype)
             return
@@ -763,6 +871,75 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(500, "server error", "server_error")
             return
         self._json(200, payload)
+
+    def _handle_integrations_get(self) -> None:
+        self._disarm_deadline()
+        try:
+            payload = self.ctx.get_connector_manager().describe_integrations()
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(200, payload)
+
+    def _handle_integrations_patch(self) -> None:
+        if not self.ctx.loopback:
+            self._error(403, "integrations management is available on loopback only")
+            return
+        req = self._read_json_body(16384)
+        if req is None:
+            return
+        self._disarm_deadline()
+        try:
+            updated = self.ctx.get_connector_manager().update_integrations(req)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(200, updated)
+
+    def _handle_integrations_test(self) -> None:
+        if not self.ctx.loopback:
+            self._error(403, "integrations management is available on loopback only")
+            return
+        req = self._read_json_body(16384)
+        if req is None:
+            return
+        self._disarm_deadline()
+        connector = req.get("connector")
+        if not isinstance(connector, str) or not connector.strip():
+            self._error(400, "connector must be 'mail' or 'folders'")
+            return
+        override: dict[str, Any] | None
+        if "config" in req:
+            raw_cfg = req["config"]
+            if raw_cfg is not None and not isinstance(raw_cfg, dict):
+                self._error(400, "config must be an object or null")
+                return
+            extra = [k for k in req if k not in ("connector", "config")]
+            if extra:
+                self._error(400, f"unknown test field(s): {', '.join(sorted(extra))}")
+                return
+            override = raw_cfg
+        else:
+            rest = {k: v for k, v in req.items() if k != "connector"}
+            override = rest if rest else None
+        try:
+            result = self.ctx.get_connector_manager().test_integration(connector.strip(), override=override)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(200, result)
 
     def _handle_tool_execute(self) -> None:
         req = self._read_json_body(MAX_TOOL_REQUEST_BYTES)
@@ -783,7 +960,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         arguments = req.get("arguments")
 
-        tool_exec = self.ctx.get_tool_executor()
         tool_sem = self.ctx.get_tool_semaphore()
         if not tool_sem.acquire(blocking=False):
             self._error(429, "too many concurrent tool executions", "rate_limit_error")
@@ -795,7 +971,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
         def _run_tool() -> None:
             try:
-                outcome[0] = tool_exec.execute(
+                outcome[0] = self.ctx.execute_tool(
                     name.strip(),
                     arguments,
                     call_id=call_id,
@@ -979,6 +1155,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 get_semaphore=self.ctx.get_semaphore,
                 conversation_store=self.ctx.get_conversation_store(),
                 tool_executor=self.ctx.get_tool_executor(),
+                connector_manager=self.ctx.get_connector_manager(),
+                describe_tools_fn=self.ctx.describe_all_tools,
                 get_tool_semaphore=self.ctx.get_tool_semaphore,
             )
         except RequestError as exc:
@@ -1105,6 +1283,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         if path in ("/v1/settings", "/settings"):
             self._handle_settings_patch()
             return
+        if path in ("/v1/integrations", "/integrations"):
+            self._handle_integrations_patch()
+            return
         if raw_path.startswith(("/v1/conversations/", "/conversations/")):
             self._handle_conversation_patch(raw_path)
             return
@@ -1176,6 +1357,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if path in ("/v1/settings", "/settings"):
             self._handle_settings_patch()
+            return
+        if path in ("/v1/integrations", "/integrations"):
+            self._handle_integrations_patch()
+            return
+        if path in ("/v1/integrations/test", "/integrations/test"):
+            self._handle_integrations_test()
             return
         if path in ("/v1/model/unload", "/model/unload"):
             self._handle_model_unload()
@@ -1339,6 +1526,7 @@ def make_handler(
     hf_home: str | None = None,
     conversation_store: Any = None,
     tool_executor: Any = None,
+    connector_manager: Any = None,
     run_manager: Any = None,
 ):
     """Bind HTTP transport to an engine (or early-bind `ServerState` whose engine attaches after load)."""
@@ -1372,6 +1560,7 @@ def make_handler(
         hf_home=hf_home,
         conversation_store=conversation_store,
         tool_executor=tool_executor,
+        connector_manager=connector_manager,
         run_manager=run_manager,
     )
     if state.engine is not None:

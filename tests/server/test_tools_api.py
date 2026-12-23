@@ -7,9 +7,11 @@ import json
 import socket
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 from runtime_mlx.server import BoundedHTTPServer, RequestError, ServerState, make_handler
+from runtime_mlx.server.connectors import ConnectorManager
 from runtime_mlx.server.web_tools import WebToolExecutor, WebToolsConfig
 
 
@@ -44,6 +46,7 @@ def _start_server(
     ui: bool = False,
     api_key: str | None = None,
     loopback: bool = True,
+    connector_manager: object | None = None,
 ) -> BoundedHTTPServer:
     state = ServerState(
         model=None if phase == "unloaded" else "qwen4-test",
@@ -62,16 +65,18 @@ def _start_server(
         ui=ui,
         state=state,
         tool_executor=tool_executor,
+        connector_manager=connector_manager,
     )
     srv = BoundedHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
 
-def test_tools_list_validation_and_ssrf_returns_200_error_result() -> None:
+def test_tools_list_validation_and_ssrf_returns_200_error_result(tmp_path: Path) -> None:
     cfg = WebToolsConfig(env={"LAMQ_SEARCH_NO_BX_CONFIG": "1"}, which=lambda _name: None)
     executor = WebToolExecutor(config=cfg)
-    srv = _start_server(executor, phase="unloaded")
+    conn_mgr = ConnectorManager(config_path=tmp_path / "integrations.json", env={})
+    srv = _start_server(executor, phase="unloaded", connector_manager=conn_mgr)
     try:
         port = srv.server_port
 
@@ -83,7 +88,27 @@ def test_tools_list_validation_and_ssrf_returns_200_error_result() -> None:
             assert data["object"] == "list"
             assert data["web_search_ready"] is False
             names = [t["name"] for t in data["tools"]]
-            assert names == ["web_search", "web_fetch"]
+            assert names == [
+                "web_search",
+                "web_fetch",
+                "mail_list_folders",
+                "mail_search",
+                "mail_read",
+                "files_search",
+                "files_read",
+            ]
+            assert [t["connector"] for t in data["tools"]] == [
+                "web",
+                "web",
+                "mail",
+                "mail",
+                "mail",
+                "folders",
+                "folders",
+            ]
+            assert set(data["connectors"]) == {"web", "mail", "folders"}
+            assert data["connectors"]["mail"]["enabled"] is False
+            assert data["connectors"]["folders"]["enabled"] is False
             # Only available tools (web_fetch) appear in openai_tools.
             assert [t["function"]["name"] for t in data["openai_tools"]] == ["web_fetch"]
 

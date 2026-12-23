@@ -29,6 +29,7 @@ from runtime_mlx.server import (
     add_serve_args,
     make_handler,
 )
+from runtime_mlx.server.connectors import ConnectorManager
 from runtime_mlx.server.conversations import MAX_CONVERSATION_BYTES, ConversationStore
 from runtime_mlx.server.parsers import Qwen4OutputParser
 from runtime_mlx.server.protocols import normalize_messages, request_tools
@@ -250,6 +251,7 @@ def _start_server(
     *,
     engine: Any,
     tool_executor: Any = None,
+    connector_manager: Any = None,
     run_manager: RunManager | None = None,
     phase: str = "ready",
     ui: bool = False,
@@ -261,6 +263,7 @@ def _start_server(
     store = ConversationStore(tmp_path / "runs.sqlite3")
     mgr = run_manager or RunManager(poll_interval=0.02)
     t_exec = tool_executor or _StubToolExecutor()
+    c_mgr = connector_manager or ConnectorManager(config_path=tmp_path / "integrations.json", env={})
     if state is None:
         state = ServerState(
             model=None if phase == "unloaded" else "qwen4-test",
@@ -281,6 +284,7 @@ def _start_server(
         lifecycle=lifecycle,
         conversation_store=store,
         tool_executor=t_exec,
+        connector_manager=c_mgr,
         run_manager=mgr,
     )
     srv = BoundedHTTPServer(("127.0.0.1", 0), handler)
@@ -2018,3 +2022,160 @@ def test_conversation_pinned_sorting_and_legacy_db_migration(tmp_path: Path) -> 
             srv.server_close()
     finally:
         store.close()
+
+
+def test_integrations_api_tools_merge_and_run_dispatch(tmp_path: Path) -> None:
+    """Verify `/v1/integrations*`, merged `/v1/tools`, `/v1/tools/execute`, `enabled_connectors`, and loopback/auth guards."""
+    notes_dir = tmp_path / "notes"
+    notes_dir.mkdir()
+    (notes_dir / "roadmap.md").write_text("# Roadmap\nLaunch local connectors cleanly.\n", encoding="utf-8")
+
+    def round_fn(job, emit, _gone):
+        req = job["req"]
+        tool_names = [t["function"]["name"] for t in (req.get("tools") or [])]
+        if job["round_call"] == 0 and "files_search" in tool_names:
+            emit("tool", {"id": "c_fs", "type": "function", "function": {"name": "files_search", "arguments": '{"query":"connectors"}'}})
+            return {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}, "tool_calls"
+        if job["round_call"] == 1 and "files_read" in tool_names:
+            emit("tool", {"id": "c_fr", "type": "function", "function": {"name": "files_read", "arguments": json.dumps({"path": str(notes_dir / "roadmap.md")})}})
+            return {"prompt_tokens": 35, "completion_tokens": 5, "total_tokens": 40}, "tool_calls"
+        emit("content", f"tools={','.join(tool_names)}")
+        return {"prompt_tokens": 50, "completion_tokens": 4, "total_tokens": 54}, "stop"
+
+    eng = _ScriptedEngine(round_fn)
+    conn_mgr = ConnectorManager(config_path=tmp_path / "integrations.json", env={})
+    srv, _, _ = _start_server(tmp_path / "loop", engine=eng, connector_manager=conn_mgr, ui=True, loopback=True)
+    try:
+        port = srv.server_port
+
+        # 1. GET /v1/integrations returns disabled defaults with password masked.
+        st_g, _, raw_g = _req(port, "GET", "/v1/integrations")
+        assert st_g == 200
+        init_cfg = json.loads(raw_g)
+        assert init_cfg["mail"]["enabled"] is False and init_cfg["mail"]["has_password"] is False
+        assert "password" not in init_cfg["mail"]
+        assert init_cfg["folders"]["enabled"] is False and init_cfg["folders"]["folders"] == []
+
+        # 2. PATCH /v1/integrations enables Local Folders & saves masked Mail password (never echoed back!).
+        st_p, _, raw_p = _req(
+            port,
+            "PATCH",
+            "/v1/integrations",
+            body={
+                "folders": {"enabled": True, "folders": [str(notes_dir)]},
+                "mail": {"enabled": False, "host": "127.0.0.1", "port": 1143, "username": "me@example.com", "password": "secret-bridge-pw"},
+            },
+        )
+        assert st_p == 200, raw_p
+        patched = json.loads(raw_p)
+        assert patched["folders"]["enabled"] is True and patched["folders"]["available"] is True
+        assert patched["mail"]["has_password"] is True and "password" not in patched["mail"]
+        assert b"secret-bridge-pw" not in raw_p
+
+        # 3. POST /v1/integrations/test validates Local Folders (saved and override) and rejects invalid connector.
+        st_tf, _, raw_tf = _req(port, "POST", "/v1/integrations/test", body={"connector": "folders"})
+        assert st_tf == 200 and json.loads(raw_tf)["ok"] is True
+        st_tfo, _, raw_tfo = _req(
+            port,
+            "POST",
+            "/v1/integrations/test",
+            body={"connector": "folders", "config": {"folders": [str(tmp_path / "missing_dir")]}},
+        )
+        assert st_tfo == 200 and json.loads(raw_tfo)["ok"] is False
+        assert _req(port, "POST", "/v1/integrations/test", body={"connector": "unknown"})[0] == 400
+
+        # 4. GET /v1/tools merges web + connector tools with `connector` labels & `connectors` summary.
+        st_tl, _, raw_tl = _req(port, "GET", "/v1/tools")
+        assert st_tl == 200
+        tools_body = json.loads(raw_tl)
+        assert set(tools_body["connectors"]) == {"web", "mail", "folders"}
+        assert tools_body["connectors"]["folders"]["available"] is True
+        assert tools_body["connectors"]["mail"]["available"] is False
+        oai_names = [t["function"]["name"] for t in tools_body["openai_tools"]]
+        assert oai_names == ["web_search", "web_fetch", "files_search", "files_read"]
+
+        # 5. POST /v1/tools/execute dispatches local connector tools cleanly!
+        st_ex, _, raw_ex = _req(
+            port,
+            "POST",
+            "/v1/tools/execute",
+            body={"name": "files_search", "arguments": {"query": "connectors"}, "call_id": "c_exec"},
+        )
+        assert st_ex == 200, raw_ex
+        ex_res = json.loads(raw_ex)
+        assert ex_res["ok"] is True and ex_res["name"] == "files_search" and "roadmap.md" in ex_res["content"]
+
+        # 6. Run with `enabled_connectors: ["files"]` (alias for `"folders"`) scopes tools strictly to files_* and executes multi-round!
+        cid = json.loads(_req(port, "POST", "/v1/conversations")[2])["id"]
+        st_r, _, raw_r = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "Read my roadmap", "enabled_connectors": ["files"]},
+        )
+        assert st_r == 202, raw_r
+        done = _wait_run_terminal(port, json.loads(raw_r)["run_id"])
+        assert done["status"] == "completed"
+        assert done["answer"] == "tools=files_search,files_read"
+        assert len(done["steps"]) == 2
+        assert done["steps"][0]["results"][0]["ok"] is True
+        assert "Launch local connectors cleanly." in done["steps"][1]["results"][0]["content"]
+        assert [t["function"]["name"] for t in eng.prepared_reqs[0]["tools"]] == ["files_search", "files_read"]
+
+        # 7. `enabled_connectors: ["web"]` excludes files_*; `enabled_connectors: []` disables tools; bogus -> 400.
+        st_w, _, raw_w = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "Web only", "enabled_connectors": ["web"]},
+        )
+        assert st_w == 202
+        done_w = _wait_run_terminal(port, json.loads(raw_w)["run_id"])
+        assert done_w["answer"] == "tools=web_search,web_fetch"
+
+        st_none, _, raw_none = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "No tools", "enabled_connectors": []},
+        )
+        assert st_none == 202
+        done_none = _wait_run_terminal(port, json.loads(raw_none)["run_id"])
+        assert done_none["answer"] == "tools="
+        assert "tools" not in eng.prepared_reqs[-1]
+
+        assert _req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "x", "enabled_connectors": ["bogus"]})[0] == 400
+
+        # 8. Tailscale Serve same-origin allowed; cross-site/spoofed blocked 403 on `/v1/integrations*`.
+        ts_base = {"Host": "mac-mini.tail1234.ts.net", "X-Forwarded-Proto": "https", "Tailscale-User-Login": "user@example.com"}
+        ts_same = {**ts_base, "Origin": "https://mac-mini.tail1234.ts.net", "Sec-Fetch-Site": "same-origin"}
+        evil = {**ts_base, "Origin": "https://evil.example.com", "Sec-Fetch-Site": "cross-site"}
+        assert _req(port, "GET", "/v1/integrations", headers=ts_same)[0] == 200
+        assert _req(port, "PATCH", "/v1/integrations", body={"folders": {"enabled": True}}, headers=ts_same)[0] == 200
+        assert _req(port, "POST", "/v1/integrations/test", body={"connector": "folders"}, headers=ts_same)[0] == 200
+        assert _req(port, "GET", "/v1/integrations", headers=evil)[0] == 403
+        assert _req(port, "PATCH", "/v1/integrations", body={"folders": {"enabled": False}}, headers=evil)[0] == 403
+        assert _req(port, "POST", "/v1/integrations/test", body={"connector": "folders"}, headers=evil)[0] == 403
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 9. Off-loopback server enforces API key on GET and blocks PATCH / test with 403!
+    srv_net, _, _ = _start_server(
+        tmp_path / "net",
+        engine=_ScriptedEngine(round_fn),
+        connector_manager=ConnectorManager(config_path=tmp_path / "net_integrations.json", env={}),
+        ui=True,
+        loopback=False,
+        api_key="int-secret",
+    )
+    try:
+        port = srv_net.server_port
+        auth = {"Authorization": "Bearer int-secret"}
+        assert _req(port, "GET", "/v1/integrations")[0] == 401
+        assert _req(port, "GET", "/v1/integrations", headers=auth)[0] == 200
+        assert _req(port, "PATCH", "/v1/integrations", body={"folders": {"enabled": True}}, headers=auth)[0] == 403
+        assert _req(port, "POST", "/v1/integrations/test", body={"connector": "folders"}, headers=auth)[0] == 403
+    finally:
+        srv_net.shutdown()
+        srv_net.server_close()

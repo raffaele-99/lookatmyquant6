@@ -53,6 +53,7 @@ _ALLOWED_IMAGE_MIMES: frozenset[str] = frozenset({
 _ALLOWED_IMAGE_DATA_HEADERS: dict[str, str] = {
     f"data:{mime};base64": mime for mime in _ALLOWED_IMAGE_MIMES
 }
+_VALID_CONNECTORS: frozenset[str] = frozenset({"web", "mail", "folders"})
 _RUN_REQUEST_KEYS: frozenset[str] = frozenset({
     "prompt",
     "model",
@@ -62,6 +63,7 @@ _RUN_REQUEST_KEYS: frozenset[str] = frozenset({
     "tools_enabled",
     "use_tools",
     "tools",
+    "enabled_connectors",
     "attachments",
     "rewind_to_turn",
     "temperature",
@@ -1163,6 +1165,24 @@ class RunManager:
         if has_explicit_tools:
             validated_tools, _ = request_tools({"tools": payload["tools"]})
 
+        raw_ec = payload.get("enabled_connectors") if "enabled_connectors" in payload else None
+        enabled_connectors: list[str] | None = None
+        if raw_ec is not None:
+            if not isinstance(raw_ec, list):
+                raise RequestError(400, "enabled_connectors must be an array of connector names or null")
+            normalized_ec: list[str] = []
+            for idx, item in enumerate(raw_ec):
+                if not isinstance(item, str):
+                    raise RequestError(400, f"enabled_connectors[{idx}] must be a string")
+                key = item.strip().lower()
+                if key == "files":
+                    key = "folders"
+                if key not in _VALID_CONNECTORS:
+                    raise RequestError(400, f"enabled_connectors[{idx}] must be one of: web, mail, folders")
+                if key not in normalized_ec:
+                    normalized_ec.append(key)
+            enabled_connectors = normalized_ec
+
         rewind_to_turn = _validate_optional_int(payload, "rewind_to_turn", low=0)
 
         sampling: dict[str, Any] = {}
@@ -1193,6 +1213,7 @@ class RunManager:
             "tools_enabled": req_tools_enabled,
             "has_explicit_tools": has_explicit_tools,
             "tools": validated_tools,
+            "enabled_connectors": enabled_connectors,
             "rewind_to_turn": rewind_to_turn,
             "sampling": sampling,
         }
@@ -1238,6 +1259,8 @@ class RunManager:
         conversation_store: Any,
         tool_executor: Any,
         get_tool_semaphore: Callable[[], threading.BoundedSemaphore],
+        connector_manager: Any = None,
+        describe_tools_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Validate, preflight round 0, persist user turn, and spawn the background run worker."""
         cid = _validate_id(conversation_id)
@@ -1267,19 +1290,47 @@ class RunManager:
             eff_effort = conv_effort.strip().lower()
 
         eff_sys = parsed["system_prompt"] if parsed["has_system_prompt"] else conv.get("system_prompt")
-        eff_tools_enabled = (
-            parsed["tools_enabled"]
-            if parsed["tools_enabled"] is not None
-            else bool(conv.get("tools_enabled", True))
-        )
+        req_connectors = parsed["enabled_connectors"]
+        if parsed["tools_enabled"] is not None:
+            eff_tools_enabled = bool(parsed["tools_enabled"])
+        elif req_connectors is not None:
+            eff_tools_enabled = bool(req_connectors)
+        else:
+            eff_tools_enabled = bool(conv.get("tools_enabled", True))
+
         if not eff_tools_enabled:
             eff_tools: list[dict[str, Any]] = []
         elif parsed["has_explicit_tools"]:
             eff_tools = list(parsed["tools"] or [])
         else:
-            desc = tool_executor.describe()
-            raw_tools = desc.get("openai_tools") if isinstance(desc, dict) else []
-            eff_tools = list(raw_tools) if isinstance(raw_tools, list) else []
+            desc = describe_tools_fn() if callable(describe_tools_fn) else tool_executor.describe()
+            desc_dict = desc if isinstance(desc, dict) else {}
+            if req_connectors is not None:
+                allowed_conns = set(req_connectors)
+                raw_entries = desc_dict.get("tools")
+                if isinstance(raw_entries, list):
+                    eff_tools = [
+                        entry["schema"]
+                        for entry in raw_entries
+                        if isinstance(entry, dict)
+                        and entry.get("available")
+                        and entry.get("connector", "web") in allowed_conns
+                        and isinstance(entry.get("schema"), dict)
+                    ]
+                else:
+                    raw_oai = desc_dict.get("openai_tools")
+                    eff_tools = list(raw_oai) if ("web" in allowed_conns and isinstance(raw_oai, list)) else []
+            else:
+                raw_tools = desc_dict.get("openai_tools")
+                eff_tools = list(raw_tools) if isinstance(raw_tools, list) else []
+        allowed_tool_names: frozenset[str] = frozenset(
+            str(t["function"]["name"])
+            for t in eff_tools
+            if isinstance(t, dict)
+            and isinstance(t.get("function"), dict)
+            and isinstance(t["function"].get("name"), str)
+            and t["function"]["name"]
+        )
 
         # Atomically check server readiness, single active run, and acquire generation semaphore.
         sem: threading.BoundedSemaphore | None = None
@@ -1400,6 +1451,8 @@ class RunManager:
                     "loopback": loopback,
                     "conversation_store": conversation_store,
                     "tool_executor": tool_executor,
+                    "connector_manager": connector_manager,
+                    "allowed_tool_names": allowed_tool_names,
                     "get_tool_semaphore": get_tool_semaphore,
                 },
                 name=f"lamq6-run-{run.run_id[-8:]}",
@@ -1460,6 +1513,8 @@ class RunManager:
         step_index: int,
         calls: list[dict[str, Any]],
         tool_executor: Any,
+        connector_manager: Any = None,
+        allowed_tool_names: frozenset[str] | None = None,
         get_tool_semaphore: Callable[[], threading.BoundedSemaphore],
     ) -> list[dict[str, Any]]:
         """Execute a round's tool calls with bounded parallelism and cooperative cancellation."""
@@ -1471,26 +1526,43 @@ class RunManager:
             args_str = call["function"]["arguments"]
             acquired = False
             try:
-                while not run.cancel_event.is_set():
-                    if tool_sem.acquire(timeout=0.05):
-                        acquired = True
-                        break
-                if not acquired:
+                if allowed_tool_names is not None and name not in allowed_tool_names:
                     raw_res: Any = {
                         "call_id": call_id,
                         "name": name,
                         "ok": False,
-                        "content": f"{name} failed: aborted",
-                        "error": "aborted",
-                        "details": {"aborted": True},
+                        "content": f"{name} failed: tool is not enabled for this run",
+                        "error": "tool is not enabled for this run",
+                        "details": {},
                     }
                 else:
-                    raw_res = tool_executor.execute(
-                        name,
-                        args_str,
-                        call_id=call_id,
-                        cancel_event=run.cancel_event,
-                    )
+                    while not run.cancel_event.is_set():
+                        if tool_sem.acquire(timeout=0.05):
+                            acquired = True
+                            break
+                    if not acquired:
+                        raw_res = {
+                            "call_id": call_id,
+                            "name": name,
+                            "ok": False,
+                            "content": f"{name} failed: aborted",
+                            "error": "aborted",
+                            "details": {"aborted": True},
+                        }
+                    elif connector_manager is not None and connector_manager.has_tool(name):
+                        raw_res = connector_manager.execute(
+                            name,
+                            args_str,
+                            call_id=call_id,
+                            cancel_event=run.cancel_event,
+                        )
+                    else:
+                        raw_res = tool_executor.execute(
+                            name,
+                            args_str,
+                            call_id=call_id,
+                            cancel_event=run.cancel_event,
+                        )
             except RequestError as exc:
                 raw_res = {
                     "call_id": call_id,
@@ -1565,6 +1637,8 @@ class RunManager:
         loopback: bool,
         conversation_store: Any,
         tool_executor: Any,
+        connector_manager: Any = None,
+        allowed_tool_names: frozenset[str] | None = None,
         get_tool_semaphore: Callable[[], threading.BoundedSemaphore],
     ) -> None:
         sem_held = True
@@ -1784,6 +1858,8 @@ class RunManager:
                     step_index=step_index,
                     calls=normalized_calls,
                     tool_executor=tool_executor,
+                    connector_manager=connector_manager,
+                    allowed_tool_names=allowed_tool_names,
                     get_tool_semaphore=get_tool_semaphore,
                 )
 
