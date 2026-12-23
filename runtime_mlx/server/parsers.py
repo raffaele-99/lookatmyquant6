@@ -25,6 +25,7 @@ _QWEN4_FUNC_RE = re.compile(r"<function=([^>\n]+)>\s*(.*?)\s*</function>", re.DO
 _QWEN4_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
 _THINK_END_TAGS = ("</think>",)
 _TEXT_OPEN_TAGS = ("<think>", "<tool_call>")
+_TEXT_OPEN_TAGS_NO_TOOLS = ("<think>",)
 
 
 def _reject_json_constant(value: str):
@@ -238,10 +239,12 @@ class Qwen4OutputParser:
         tool_names: set[str],
         *,
         starts_in_think: bool = True,
+        tool_schemas: dict[str, dict[str, Any]] | None = None,
     ):
         self.tok = tokenizer
         self.eos_ids = set(eos_ids)
         self.tool_names = set(tool_names)
+        self.tool_schemas = dict(tool_schemas) if tool_schemas else {}
         self.state = "thinking" if starts_in_think else "text"
         self.pending: list[int] = []
         self.buf = ""
@@ -291,37 +294,53 @@ class Qwen4OutputParser:
         if s:
             self._append_decoded(s)
 
+    def _param_is_string(self, func_name: str, param_name: str) -> bool:
+        schema = self.tool_schemas.get(func_name)
+        if not isinstance(schema, dict):
+            return False
+        params = schema.get("parameters") if isinstance(schema.get("parameters"), dict) else schema
+        props = params.get("properties") if isinstance(params, dict) else None
+        prop = props.get(param_name) if isinstance(props, dict) else None
+        return isinstance(prop, dict) and prop.get("type") == "string"
+
     def _parse_tool_body(self, body: str, out: list) -> None:
         if not self.tool_names:
             return
         body_s = body.strip()
         if not body_s:
             return
-        match = _QWEN4_FUNC_RE.search(body_s)
-        if match is not None:
-            name, args = self._parse_xml_tool(match)
-        else:
-            parsed = self._parse_json_tool(body_s)
-            if parsed is None:
-                return
-            name, args = parsed
+        matches = list(_QWEN4_FUNC_RE.finditer(body_s))
+        if matches:
+            for match in matches:
+                name, args = self._parse_xml_tool(match)
+                event = _make_tool_call_event(name, args, self.tool_names)
+                if event is not None:
+                    out.append(event)
+                    self.finish = "tool_calls"
+            return
+        parsed = self._parse_json_tool(body_s)
+        if parsed is None:
+            return
+        name, args = parsed
         event = _make_tool_call_event(name, args, self.tool_names)
         if event is None:
             return
         out.append(event)
         self.finish = "tool_calls"
 
-    @staticmethod
-    def _parse_xml_tool(match: re.Match[str]) -> tuple[str, dict[str, Any]]:
+    def _parse_xml_tool(self, match: re.Match[str]) -> tuple[str, dict[str, Any]]:
         name = match.group(1).strip()
         args: dict[str, Any] = {}
         for pm in _QWEN4_PARAM_RE.finditer(match.group(2)):
             key = pm.group(1).strip()
             raw_val = pm.group(2)
-            try:
-                val = json.loads(raw_val, parse_constant=_reject_json_constant)
-            except (ValueError, RecursionError):
-                val = raw_val
+            if self._param_is_string(name, key):
+                val: Any = raw_val
+            else:
+                try:
+                    val = json.loads(raw_val, parse_constant=_reject_json_constant)
+                except (ValueError, RecursionError):
+                    val = raw_val
             args[key] = val
         return name, args
 
@@ -356,7 +375,7 @@ class Qwen4OutputParser:
 
     def _drain_text(self, out: list, *, final: bool) -> bool:
         t_idx = self.buf.find("<think>")
-        tc_idx = self.buf.find("<tool_call>")
+        tc_idx = self.buf.find("<tool_call>") if self.tool_names else -1
         candidates = [(i, tag) for i, tag in ((t_idx, "<think>"), (tc_idx, "<tool_call>")) if i != -1]
         if candidates:
             idx, tag = min(candidates, key=lambda x: x[0])
@@ -368,7 +387,8 @@ class Qwen4OutputParser:
             else:
                 self.state = "tool"
             return True
-        hold = 0 if final else _trailing_partial_tag_len(self.buf, _TEXT_OPEN_TAGS)
+        open_tags = _TEXT_OPEN_TAGS if self.tool_names else _TEXT_OPEN_TAGS_NO_TOOLS
+        hold = 0 if final else _trailing_partial_tag_len(self.buf, open_tags)
         emit_s = self.buf[: len(self.buf) - hold]
         if emit_s:
             out.append(("content", emit_s))
@@ -422,14 +442,17 @@ class Qwen4OutputParser:
             self.state = "thinking"
             return True
         if self.tool_start_id is not None and t == self.tool_start_id:
+            if not self.tool_names or self.state == "thinking":
+                return False
             self._flush_pending_to_buf()
             self._drain(out, final=True)
             self.state = "tool"
             return True
         if self.tool_end_id is not None and t == self.tool_end_id:
+            if self.state != "tool":
+                return False
             self._flush_pending_to_buf()
-            if self.state == "tool":
-                self._finish_tool(self.tool_buf.getvalue(), out)
+            self._finish_tool(self.tool_buf.getvalue(), out)
             return True
         return False
 

@@ -67,10 +67,13 @@ _HOST_VM_INFO64_COUNT = ctypes.sizeof(_VMStatistics64) // ctypes.sizeof(ctypes.c
 
 _LIBSYSTEM: Any = None
 _LIBSYSTEM_CHECKED = False
+_MACH_HOST_PORT: int = 0
+_HW_TOTAL_BYTES: int = 0
+_HW_PAGE_SIZE: int = 16384
 
 
 def _load_libsystem() -> Any:
-    global _LIBSYSTEM, _LIBSYSTEM_CHECKED
+    global _LIBSYSTEM, _LIBSYSTEM_CHECKED, _MACH_HOST_PORT, _HW_TOTAL_BYTES, _HW_PAGE_SIZE
     if _LIBSYSTEM_CHECKED:
         return _LIBSYSTEM
     _LIBSYSTEM_CHECKED = True
@@ -95,6 +98,11 @@ def _load_libsystem() -> Any:
             ctypes.c_size_t,
         ]
         lib.sysctlbyname.restype = ctypes.c_int
+        # Cache the host send right and immutable hardware constants once so polling
+        # never leaks Mach port user references (`mach_host_self` increments urefs).
+        _MACH_HOST_PORT = int(lib.mach_host_self())
+        _HW_TOTAL_BYTES = _sysctl_u64(lib, b"hw.memsize")
+        _HW_PAGE_SIZE = _sysctl_u64(lib, b"hw.pagesize") or 16384
         _LIBSYSTEM = lib
     except Exception:
         _LIBSYSTEM = None
@@ -144,13 +152,13 @@ def _read_darwin_memory() -> SystemMemory | None:
     if lib is None:
         return None
     try:
-        total_bytes = _sysctl_u64(lib, b"hw.memsize")
-        page_size = _sysctl_u64(lib, b"hw.pagesize") or 16384
+        total_bytes = _HW_TOTAL_BYTES or _sysctl_u64(lib, b"hw.memsize")
+        page_size = _HW_PAGE_SIZE or _sysctl_u64(lib, b"hw.pagesize") or 16384
 
         vm = _VMStatistics64()
         count = ctypes.c_uint32(_HOST_VM_INFO64_COUNT)
         rc_vm = lib.host_statistics64(
-            lib.mach_host_self(),
+            _MACH_HOST_PORT,
             _HOST_VM_INFO64,
             ctypes.byref(vm),
             ctypes.byref(count),

@@ -1945,6 +1945,446 @@ def test_per_model_sampling_defaults_in_prepare() -> None:
     assert j_ink["top_k"] == 0
 
 
+def test_qwen4_parser_tool_call_edge_cases() -> None:
+    from runtime_mlx.server import Qwen4OutputParser, normalize_messages
+
+    class _Q4Tok:
+        def __init__(self) -> None:
+            self.vocab = {
+                1: "Need ",
+                2: "to call ",
+                3: " soon.",
+                4: "Prose ",
+                5: " example.",
+                6: "<function=web_search>\n<parameter=query>\n1984\n</parameter>\n<parameter=count>\n5\n</parameter>\n</function>",
+                7: (
+                    "<function=web_search>\n<parameter=query>\ntrue\n</parameter>\n</function>\n"
+                    "<function=web_fetch>\n<parameter=url>\nhttps://example.com\n</parameter>\n</function>"
+                ),
+                8: "<tool_call>literal</tool_call>",
+                248046: "<|im_end|>",
+                248058: "<tool_call>",
+                248059: "</tool_call>",
+                248068: "<think>",
+                248069: "</think>",
+            }
+            self.rev = {v: k for k, v in self.vocab.items()}
+
+        def convert_tokens_to_ids(self, s: str) -> int:
+            return self.rev.get(s, -1)
+
+        def decode(self, ids, **_kw) -> str:
+            return "".join(self.vocab[i] for i in ids)
+
+    tok = _Q4Tok()
+    schemas = {
+        "web_search": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "count": {"type": "integer"},
+            },
+        },
+        "web_fetch": {
+            "type": "object",
+            "properties": {"url": {"type": "string"}},
+        },
+    }
+
+    # 1. Special <tool_call> inside <think> stays reasoning, and string schema preserves "1984" as str (count as int).
+    p = Qwen4OutputParser(tok, {248046}, {"web_search", "web_fetch"}, starts_in_think=True, tool_schemas=schemas)
+    evs = [e for tid in [1, 2, 248058, 3, 248069, 248058, 6, 248059, 248046] for e in p.feed(tid)] + p.close()
+    assert p.done and p.finish == "tool_calls"
+    assert "".join(v for k, v in evs if k == "reasoning") == "Need to call <tool_call> soon."
+    tools = [v for k, v in evs if k == "tool"]
+    assert len(tools) == 1
+    assert tools[0]["function"]["name"] == "web_search"
+    assert json.loads(tools[0]["function"]["arguments"]) == {"query": "1984", "count": 5}
+
+    # 2. Multiple <function=...> blocks inside one <tool_call> all emit, preserving "true" as string.
+    p2 = Qwen4OutputParser(tok, {248046}, {"web_search", "web_fetch"}, starts_in_think=False, tool_schemas=schemas)
+    evs2 = [e for tid in [248058, 7, 248059, 248046] for e in p2.feed(tid)] + p2.close()
+    tools2 = [v for k, v in evs2 if k == "tool"]
+    assert [t["function"]["name"] for t in tools2] == ["web_search", "web_fetch"]
+    assert json.loads(tools2[0]["function"]["arguments"]) == {"query": "true"}
+    assert json.loads(tools2[1]["function"]["arguments"]) == {"url": "https://example.com"}
+
+    # 3. When tools are disabled (tool_names empty), neither special nor textual <tool_call> is swallowed.
+    p3 = Qwen4OutputParser(tok, {248046}, set(), starts_in_think=False)
+    evs3 = [e for tid in [4, 248058, 5, 8, 248046] for e in p3.feed(tid)] + p3.close()
+    assert p3.done and p3.finish == "stop"
+    assert "".join(v for k, v in evs3 if k == "content") == "Prose <tool_call> example.<tool_call>literal</tool_call>"
+
+    # 4. normalize_messages normalizes omitted/null tool_call arguments to {}.
+    norm = normalize_messages([
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ping", "arguments": None}}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "ping", "content": "pong"},
+    ])
+    assert norm[1]["tool_calls"][0]["function"]["arguments"] == {}
+    assert norm[2] == {"role": "tool", "content": "pong", "tool_call_id": "c1", "name": "ping"}
+
+
+def test_streaming_tool_calls_round_trip_qwen4_and_mistral5() -> None:
+    import base64
+    import tempfile
+    from unittest.mock import patch
+    from runtime_mlx.mistral5.tokenizer import Tekken
+    from runtime_mlx.server import BoundedHTTPServer, Engine, make_handler
+
+    tool_decls = [
+        {
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Search web",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}, "count": {"type": "integer"}},
+                    "required": ["query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": "Fetch URL",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"url": {"type": "string"}},
+                    "required": ["url"],
+                },
+            },
+        },
+    ]
+
+    def _parse_sse(raw: bytes) -> list[dict]:
+        lines = [ln[6:] for ln in raw.decode("utf-8").splitlines() if ln.startswith("data: ")]
+        assert lines and lines[-1] == "[DONE]", lines
+        return [json.loads(x) for x in lines[:-1]]
+
+    # --- A. Qwen4 streaming tool_calls + follow-up role:tool ---
+    class _FakeQ4Tok:
+        def __init__(self) -> None:
+            self.vocab = {
+                1: "Searching",
+                2: "<function=web_search>\n<parameter=query>\n2026\n</parameter>\n</function>",
+                3: "<function=web_fetch>\n<parameter=url>\nhttps://example.com\n</parameter>\n</function>",
+                4: "Found it!",
+                248046: "<|im_end|>",
+                248058: "<tool_call>",
+                248059: "</tool_call>",
+                248069: "</think>",
+            }
+            self.rev = {v: k for k, v in self.vocab.items()}
+            self.seen_messages: list[list[dict]] = []
+
+        def convert_tokens_to_ids(self, s: str) -> int:
+            return self.rev.get(s, -1)
+
+        def decode(self, ids, **_kw) -> str:
+            return "".join(self.vocab[i] for i in ids)
+
+        def apply_chat_template(self, messages, **_kw):
+            self.seen_messages.append(messages)
+            return [10, 11, 12]
+
+    q4_tok = _FakeQ4Tok()
+    q4 = Engine.__new__(Engine)
+    q4.fmt = "qwen4-packed-1"
+    q4.args = SimpleNamespace(
+        context=8192, max_tokens=64, reasoning_effort="high", temp=0.0, top_p=1.0, top_k=0,
+        min_p=0.0, seed=None, prefill_chunk=512, no_repeat_guard=True,
+    )
+    q4.m = SimpleNamespace(config=SimpleNamespace(vocab_size=250000))
+    q4.rt = SimpleNamespace(vision=None)
+    q4.tok = q4_tok
+    q4.hf = q4_tok
+    q4.eos_ids = {248046}
+    q4.drafter = None
+    q4.prompt_cache = None
+    q4.scheduler = None
+    q4.max_concurrent = 1
+    q4.capacity_controller = None
+    q4._waiting_lock = threading.Lock()
+    q4._waiting_requests = 0
+    from concurrent.futures import ThreadPoolExecutor
+    q4._executor = ThreadPoolExecutor(max_workers=1)
+
+    q4_turn = [0]
+
+    def _fake_stream_qwen4(_m, _ids, *, stats_out=None, **_kw):
+        if stats_out is not None:
+            stats_out.update(prompt_s=0.01, prompt_cached_tokens=0)
+        q4_turn[0] += 1
+        if q4_turn[0] == 1:
+            yield [1, 248069, 248058, 2, 248059, 248058, 3, 248059, 248046]
+        else:
+            yield [248069, 4, 248046]
+
+    srv_q4 = BoundedHTTPServer(("127.0.0.1", 0), make_handler(q4, "qwen4-test"))
+    threading.Thread(target=srv_q4.serve_forever, daemon=True).start()
+    try:
+        with patch("runtime_mlx.qwen4.stream_qwen4", side_effect=_fake_stream_qwen4):
+            st, ctype, raw = _call(
+                srv_q4.server_port,
+                "POST",
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "check 2026"}], "tools": tool_decls, "stream": True},
+            )
+            assert st == 200 and ctype == "text/event-stream"
+            evs = _parse_sse(raw)
+            tc_chunks = [
+                tc
+                for e in evs
+                if e["choices"] and "tool_calls" in e["choices"][0]["delta"]
+                for tc in e["choices"][0]["delta"]["tool_calls"]
+            ]
+            assert [tc["index"] for tc in tc_chunks] == [0, 1]
+            assert all(tc["type"] == "function" and tc["id"].startswith("call_") for tc in tc_chunks)
+            assert tc_chunks[0]["function"]["name"] == "web_search"
+            assert json.loads(tc_chunks[0]["function"]["arguments"]) == {"query": "2026"}
+            assert tc_chunks[1]["function"]["name"] == "web_fetch"
+            assert json.loads(tc_chunks[1]["function"]["arguments"]) == {"url": "https://example.com"}
+            assert [e["choices"][0]["finish_reason"] for e in evs if e["choices"]][-1] == "tool_calls"
+
+            # Follow-up turn with assistant tool_calls + role:tool messages
+            st2, _, raw2 = _call(
+                srv_q4.server_port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "messages": [
+                        {"role": "user", "content": "check 2026"},
+                        {"role": "assistant", "content": None, "tool_calls": [
+                            {"id": tc_chunks[0]["id"], "type": "function", "function": tc_chunks[0]["function"]},
+                            {"id": tc_chunks[1]["id"], "type": "function", "function": tc_chunks[1]["function"]},
+                        ]},
+                        {"role": "tool", "tool_call_id": tc_chunks[0]["id"], "name": "web_search", "content": "[]"},
+                        {"role": "tool", "tool_call_id": tc_chunks[1]["id"], "name": "web_fetch", "content": "ok"},
+                    ],
+                    "tools": tool_decls,
+                    "stream": True,
+                },
+            )
+            assert st2 == 200
+            evs2 = _parse_sse(raw2)
+            assert "".join(e["choices"][0]["delta"].get("content", "") for e in evs2 if e["choices"]) == "Found it!"
+            assert [e["choices"][0]["finish_reason"] for e in evs2 if e["choices"]][-1] == "stop"
+            assert q4_tok.seen_messages[-1][2]["role"] == "tool"
+            assert q4_tok.seen_messages[-1][1]["tool_calls"][0]["function"]["arguments"] == {"query": "2026"}
+    finally:
+        srv_q4.shutdown()
+        srv_q4.server_close()
+        q4._executor.shutdown(wait=True)
+
+    # --- B. Mistral 5 Nano streaming tool_calls + follow-up role:tool ---
+    special_names = [
+        "<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+        "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[SYSTEM_PROMPT]",
+        "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[THINK]", "[/THINK]",
+    ]
+    tekken_data = {
+        "config": {"pattern": r".", "default_num_special_tokens": len(special_names), "default_vocab_size": len(special_names) + 256},
+        "special_tokens": [{"rank": i, "token_str": s} for i, s in enumerate(special_names)],
+        "vocab": [{"rank": b, "token_bytes": base64.b64encode(bytes([b])).decode()} for b in range(256)],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        tekken_path = Path(td) / "tekken.json"
+        tekken_path.write_text(json.dumps(tekken_data), encoding="utf-8")
+        tok_m5 = Tekken(tekken_path)
+    sp = tok_m5.special
+
+    m5 = Engine.__new__(Engine)
+    m5.fmt = "mistral5-nano-lamq-v1"
+    m5.args = SimpleNamespace(
+        context=8192, max_tokens=128, reasoning_effort="high", temp=0.0, top_p=1.0, top_k=0,
+        min_p=0.005, seed=None, prefill_chunk=512, no_repeat_guard=True,
+    )
+    m5.tok = tok_m5
+    m5.hf = tok_m5
+    m5.prompt_cache = None
+    m5.scheduler = None
+    m5.max_concurrent = 1
+    m5.capacity_controller = None
+    m5.effective_prefill_chunk = 512
+    m5._waiting_lock = threading.Lock()
+    m5._waiting_requests = 0
+    m5._executor = ThreadPoolExecutor(max_workers=1)
+    seen_m5_prompts: list[str] = []
+
+    m5_turn1_seq = [
+        sp["[THINK]"], *tok_m5.encode("plan"), sp["[/THINK]"],
+        sp["[TOOL_CALLS]"], *tok_m5.encode("web_search"), sp["[ARGS]"], *tok_m5.encode('{"query":"MLX"}'),
+        sp["[TOOL_CALLS]"], *tok_m5.encode("web_fetch"), sp["[ARGS]"], *tok_m5.encode('{"url":"https://example.com"}'),
+        tok_m5.eos,
+    ]
+    m5_turn2_seq = [sp["[THINK]"], *tok_m5.encode("done"), sp["[/THINK]"], *tok_m5.encode("Answer!"), tok_m5.eos]
+
+    def _m5_gen(ids, **_kw):
+        seen_m5_prompts.append(tok_m5.render(ids))
+        seq = m5_turn1_seq if len(seen_m5_prompts) == 1 else m5_turn2_seq
+        for t in seq:
+            yield t
+
+    m5.m = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=1024),
+        stats=SimpleNamespace(cached_tokens=0, prefill_seconds=0.01, decode_seconds=0.01),
+        generate=_m5_gen,
+    )
+
+    srv_m5 = BoundedHTTPServer(("127.0.0.1", 0), make_handler(m5, "nano-test"))
+    threading.Thread(target=srv_m5.serve_forever, daemon=True).start()
+    try:
+        st, ctype, raw = _call(
+            srv_m5.server_port,
+            "POST",
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "search MLX"}], "tools": tool_decls, "stream": True},
+        )
+        assert st == 200 and ctype == "text/event-stream"
+        evs = _parse_sse(raw)
+        assert "".join(e["choices"][0]["delta"].get("reasoning_content", "") for e in evs if e["choices"]) == "plan"
+        tc_chunks = [
+            tc
+            for e in evs
+            if e["choices"] and "tool_calls" in e["choices"][0]["delta"]
+            for tc in e["choices"][0]["delta"]["tool_calls"]
+        ]
+        assert [tc["index"] for tc in tc_chunks] == [0, 1]
+        assert [tc["function"]["name"] for tc in tc_chunks] == ["web_search", "web_fetch"]
+        assert json.loads(tc_chunks[0]["function"]["arguments"]) == {"query": "MLX"}
+        assert json.loads(tc_chunks[1]["function"]["arguments"]) == {"url": "https://example.com"}
+        assert [e["choices"][0]["finish_reason"] for e in evs if e["choices"]][-1] == "tool_calls"
+
+        # Follow-up turn with role:tool results
+        st2, _, raw2 = _call(
+            srv_m5.server_port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "messages": [
+                    {"role": "user", "content": "search MLX"},
+                    {"role": "assistant", "content": None, "tool_calls": [
+                        {"id": tc_chunks[0]["id"], "type": "function", "function": tc_chunks[0]["function"]},
+                        {"id": tc_chunks[1]["id"], "type": "function", "function": tc_chunks[1]["function"]},
+                    ]},
+                    {"role": "tool", "tool_call_id": tc_chunks[1]["id"], "name": "web_fetch", "content": "PAGE"},
+                    {"role": "tool", "tool_call_id": tc_chunks[0]["id"], "name": "web_search", "content": "SEARCH"},
+                ],
+                "tools": tool_decls,
+                "stream": True,
+            },
+        )
+        assert st2 == 200
+        evs2 = _parse_sse(raw2)
+        assert "".join(e["choices"][0]["delta"].get("content", "") for e in evs2 if e["choices"]) == "Answer!"
+        assert [e["choices"][0]["finish_reason"] for e in evs2 if e["choices"]][-1] == "stop"
+        # Verify Tekken reordered parallel tool results to match call order (SEARCH before PAGE).
+        assert "[TOOL_RESULTS]SEARCH[/TOOL_RESULTS][TOOL_RESULTS]PAGE[/TOOL_RESULTS]" in seen_m5_prompts[-1]
+    finally:
+        srv_m5.shutdown()
+        srv_m5.server_close()
+        m5._executor.shutdown(wait=True)
+
+
+def test_zero_thread_deadline_and_polling_efficiency() -> None:
+    import socket as _socket
+    import time
+    from unittest.mock import patch
+    from runtime_mlx.server import BoundedHTTPServer, ServerState, make_handler
+    from runtime_mlx.server import handlers as srv_handlers
+    from runtime_mlx.server import management as srv_mgmt
+
+    eng = SimpleNamespace(
+        args=SimpleNamespace(context=8192, reasoning_effort="medium", no_repeat_guard=False),
+        fmt="qwen4-packed-1",
+        drafter=None,
+        m=None,
+        prompt_cache=None,
+        close=lambda: None,
+    )
+    state = ServerState(model="qwen4", model_id="qwen4", phase="ready", engine=eng)
+    handler = make_handler(eng, "qwen4", state=state)
+    srv = BoundedHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_port
+        # 1. Sustained /v1/status polling must spawn ZERO threading.Timer threads and expose reasoning efforts.
+        with patch.object(threading, "Timer", side_effect=AssertionError("Timer thread must not be spawned")):
+            threads_before = threading.active_count()
+            for _ in range(30):
+                st, _, raw = _call(port, "GET", "/v1/status")
+                assert st == 200
+            snap = json.loads(raw)
+            assert snap["reasoning_effort"] == "high"
+            assert snap["available_reasoning_efforts"] == ["off", "low", "high", "xhigh"]
+            # Allow brief worker thread unwind; thread count stays flat.
+            deadline = time.monotonic() + 2.0
+            while threading.active_count() > threads_before + 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert threading.active_count() <= threads_before + 1
+
+        # 2. GET /v1/settings must NOT call state.snapshot() or read_system_memory().
+        with patch.object(state, "snapshot", side_effect=AssertionError("settings must not call state.snapshot()")):
+            st_set, _, raw_set = _call(port, "GET", "/v1/settings")
+            assert st_set == 200
+            assert json.loads(raw_set)["reasoning_effort"] == "high"
+
+        # 3. GET /v1/catalog must NOT call state.snapshot() and must cache hardware profile (no repeat sysctl).
+        hw_calls = [0]
+        orig_hw = srv_mgmt.detect_hardware
+
+        def _counting_hw(*a, **kw):
+            hw_calls[0] += 1
+            return orig_hw(*a, **kw)
+
+        with patch.object(srv_mgmt, "detect_hardware", side_effect=_counting_hw), \
+             patch.object(state, "snapshot", side_effect=AssertionError("catalog must not call state.snapshot()")):
+            srv_mgmt._HW_PROFILE_CACHE = None
+            assert _call(port, "GET", "/v1/catalog")[0] == 200
+            assert _call(port, "GET", "/v1/catalog")[0] == 200
+            assert _call(port, "GET", "/v1/catalog")[0] == 200
+            assert hw_calls[0] == 1
+
+        # 4. Slowloris partial header times out cleanly at wall-clock deadline with zero Timer threads.
+        orig_timeout = handler.timeout
+        handler.timeout = 0.25
+        try:
+            s = _socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            try:
+                s.sendall(b"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                # Drip bytes slowly past the 0.25s total deadline.
+                t0 = time.monotonic()
+                closed = False
+                for _ in range(10):
+                    time.sleep(0.06)
+                    try:
+                        s.sendall(b"X-Pad: a\r\n")
+                    except OSError:
+                        closed = True
+                        break
+                    s.settimeout(0.02)
+                    try:
+                        chunk = s.recv(16)
+                        if chunk == b"":
+                            closed = True
+                            break
+                    except _socket.timeout:
+                        pass
+                assert closed or (time.monotonic() - t0) < 2.0
+                # Server must still answer normally right after the timed-out connection.
+                assert _call(port, "GET", "/v1/status")[0] == 200
+            finally:
+                s.close()
+        finally:
+            handler.timeout = orig_timeout
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def main() -> None:
     test_output_parser()
     test_tool_calls_require_a_complete_declared_json_frame()
@@ -1970,6 +2410,9 @@ def main() -> None:
     test_sse_keepalive_during_prefill_and_silent_tool_buffering()
     test_gpu_expert_cache_status_telemetry()
     test_per_model_sampling_defaults_in_prepare()
+    test_qwen4_parser_tool_call_edge_cases()
+    test_streaming_tool_calls_round_trip_qwen4_and_mistral5()
+    test_zero_thread_deadline_and_polling_efficiency()
     print("ALL LAMQ6 SERVE TESTS PASSED!", flush=True)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import io
 import json
 import re
 import select
@@ -14,7 +15,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from ..common.capacity import normalize_capacity
 from ..common.sysmem import read_system_memory
@@ -37,8 +38,11 @@ from .sse import SSEWriter, stream_anthropic_message, stream_chat_completion, st
 from .static_ui import UI_DIR, UI_HEADERS, UI_PAGE, read_ui_asset
 
 MAX_REQUEST_BYTES = 1 << 20
+MAX_TOOL_REQUEST_BYTES = 64 * 1024
+MAX_CONVERSATION_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_CONNECTIONS = 64
 REQUEST_TIMEOUT = 15
+_TOOL_EXECUTE_KEYS: frozenset[str] = frozenset({"name", "arguments", "call_id"})
 MODEL_ALIAS = "Qwen4"
 NANO_MODEL_ALIAS = "Mistral5-Nano"
 _HTTP_AUTHORITY = re.compile(r"(?:[A-Za-z0-9._-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]+)?")
@@ -76,6 +80,51 @@ def _is_tailscale_host(hostname: str | None) -> bool:
     return all(bool(lbl) and not lbl.startswith("-") and not lbl.endswith("-") for lbl in labels)
 
 
+def _parse_conversation_item_id(raw_path: str) -> str | None:
+    """Extract `{id}` from `/v1/conversations/{id}` or `/conversations/{id}`, returning `None` if not an item route."""
+    cleaned = raw_path[:-1] if raw_path.endswith("/") and len(raw_path) > 1 else raw_path
+    for prefix in ("/v1/conversations/", "/conversations/"):
+        if cleaned.startswith(prefix):
+            tail = cleaned[len(prefix) :]
+            if not tail or "/" in tail:
+                return None
+            decoded = unquote(tail)
+            if "/" in decoded or "\x00" in decoded:
+                raise RequestError(400, "invalid conversation id")
+            return decoded
+    return None
+
+
+class _DeadlineSocketIO(io.RawIOBase):
+    """Raw socket reader enforcing a total wall-clock request deadline with zero Timer threads."""
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._sock = sock
+        self._deadline: float | None = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def disarm(self, socket_timeout: float | None = REQUEST_TIMEOUT) -> None:
+        self._deadline = None
+        try:
+            self._sock.settimeout(socket_timeout)
+        except OSError:
+            pass
+
+    def readinto(self, b: Any) -> int:
+        dl = self._deadline
+        if dl is not None:
+            rem = dl - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError("request deadline exceeded")
+            self._sock.settimeout(rem)
+        try:
+            return self._sock.recv_into(b)
+        except (TimeoutError, socket.timeout) as exc:
+            raise TimeoutError("request deadline exceeded") from exc
+
+
 @dataclass
 class ServerContext:
     """Immutable configuration and shared admission state bound to a `RequestHandler` class."""
@@ -90,8 +139,12 @@ class ServerContext:
     clear_cache_fn: Callable[[Any], dict[str, int]]
     lifecycle: Any = None
     hf_home: str | None = None
+    conversation_store: Any = None
+    tool_executor: Any = None
     _sem_lock: threading.Lock = field(default_factory=threading.Lock)
     _sem_holder: list[tuple[int, threading.BoundedSemaphore]] = field(default_factory=list)
+    _aux_lock: threading.Lock = field(default_factory=threading.Lock)
+    _tool_sem_holder: list[tuple[int, threading.BoundedSemaphore]] = field(default_factory=list)
 
     @property
     def current_model_id(self) -> str:
@@ -115,6 +168,52 @@ class ServerContext:
                 self._sem_holder[:] = [(mc, threading.BoundedSemaphore(mc))]
             return self._sem_holder[0][1]
 
+    def get_conversation_store(self) -> Any:
+        """Lazily initialize the SQLite conversation store on first `/v1/conversations` request."""
+        if self.conversation_store is not None:
+            return self.conversation_store
+        with self._aux_lock:
+            if self.conversation_store is None:
+                from .conversations import ConversationStore
+
+                self.conversation_store = ConversationStore()
+            return self.conversation_store
+
+    def get_tool_executor(self) -> Any:
+        """Lazily initialize the web tool executor on first `/v1/tools` request."""
+        if self.tool_executor is not None:
+            return self.tool_executor
+        with self._aux_lock:
+            if self.tool_executor is None:
+                from .web_tools import WebToolExecutor
+
+                self.tool_executor = WebToolExecutor()
+            return self.tool_executor
+
+    def get_tool_semaphore(self) -> threading.BoundedSemaphore:
+        """Return the bounded tool concurrency semaphore (completely independent of model generation)."""
+        executor = self.get_tool_executor()
+        raw_mc = getattr(executor, "max_concurrent", None)
+        if raw_mc is None:
+            raw_mc = getattr(executor, "_max_concurrent", 4)
+        mc = max(1, int(raw_mc or 4))
+        with self._aux_lock:
+            if not self._tool_sem_holder or self._tool_sem_holder[0][0] != mc:
+                self._tool_sem_holder[:] = [(mc, threading.BoundedSemaphore(mc))]
+            return self._tool_sem_holder[0][1]
+
+    def close(self) -> None:
+        """Close optional auxiliary resources cleanly on server shutdown."""
+        with self._aux_lock:
+            store = self.conversation_store
+        if store is not None:
+            close_fn = getattr(store, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     @staticmethod
     def max_body_for(eng: Any) -> int:
         max_body = MAX_REQUEST_BYTES
@@ -134,20 +233,32 @@ class RequestHandler(BaseHTTPRequestHandler):
     timeout = REQUEST_TIMEOUT
     ctx: ServerContext  # Bound on per-server subclass by `make_handler`.
 
-    def handle(self) -> None:
-        def expire() -> None:
-            try:
-                self.connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+    def setup(self) -> None:
+        super().setup()
+        old_rfile = self.rfile
+        try:
+            old_rfile.close()
+        except Exception:
+            pass
+        self._deadline_io = _DeadlineSocketIO(
+            self.connection,
+            time.monotonic() + float(self.timeout or REQUEST_TIMEOUT),
+        )
+        buf_sz = self.rbufsize if self.rbufsize > 0 else io.DEFAULT_BUFFER_SIZE
+        self.rfile = io.BufferedReader(self._deadline_io, buffer_size=buf_sz)
 
-        deadline = self._deadline = threading.Timer(REQUEST_TIMEOUT, expire)
-        deadline.daemon = True
-        deadline.start()
+    def _disarm_deadline(self, socket_timeout: float | None = REQUEST_TIMEOUT) -> None:
+        dio = getattr(self, "_deadline_io", None)
+        if dio is not None:
+            dio.disarm(socket_timeout)
+
+    def handle(self) -> None:
         try:
             self.handle_one_request()
+        except (TimeoutError, socket.timeout, OSError):
+            pass
         finally:
-            deadline.cancel()
+            self._disarm_deadline()
             self.close_connection = True
 
     def log_message(self, fmt, *a) -> None:
@@ -300,6 +411,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._json(200, {"capacity": state.capacity})
         elif path in ("/v1/settings", "/settings"):
             self._json(200, state.settings.snapshot(state))
+        elif path in ("/v1/tools", "/tools"):
+            self._handle_tools_list()
+        elif path in ("/v1/conversations", "/conversations"):
+            self._handle_conversations_list(query)
+        elif raw_path.startswith(("/v1/conversations/", "/conversations/")):
+            self._handle_conversation_get(raw_path)
         elif path in ("/v1/catalog", "/catalog"):
             qs = parse_qs(query, keep_blank_values=False)
             dl_only_vals = qs.get("downloaded_only", [])
@@ -398,7 +515,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         req = self._read_json_body(4096)
         if req is None:
             return
-        self._deadline.cancel()
+        self._disarm_deadline()
         if "capacity" not in req:
             self._error(400, "missing required field: capacity")
             return
@@ -418,7 +535,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         req = self._read_json_body(16384)
         if req is None:
             return
-        self._deadline.cancel()
+        self._disarm_deadline()
         try:
             updated = self.ctx.state.settings.patch(self.ctx.state, req)
         except RequestError as exc:
@@ -442,7 +559,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 req = self._read_json_body(4096)
                 if req is None:
                     return
-        self._deadline.cancel()
+        self._disarm_deadline()
         sem = self.ctx.get_semaphore()
         if self.ctx.lifecycle is not None:
             try:
@@ -511,7 +628,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         req = self._read_json_body(16384)
         if req is None:
             return
-        self._deadline.cancel()
+        self._disarm_deadline()
         if self.ctx.lifecycle is None:
             self._error(501, "model loading lifecycle is not configured on this server", "not_implemented")
             return
@@ -527,14 +644,229 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         self._json(202, res)
 
+    def _handle_tools_list(self) -> None:
+        self._disarm_deadline()
+        try:
+            payload = self.ctx.get_tool_executor().describe()
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(200, payload)
+
+    def _handle_tool_execute(self) -> None:
+        req = self._read_json_body(MAX_TOOL_REQUEST_BYTES)
+        if req is None:
+            return
+        self._disarm_deadline()
+        unknown = [k for k in req if k not in _TOOL_EXECUTE_KEYS]
+        if unknown:
+            self._error(400, f"unknown tool execution field(s): {', '.join(sorted(unknown))}")
+            return
+        name = req.get("name")
+        if not isinstance(name, str) or not name.strip():
+            self._error(400, "name must be a non-empty string")
+            return
+        call_id = req.get("call_id")
+        if call_id is not None and not isinstance(call_id, str):
+            self._error(400, "call_id must be a string or null")
+            return
+        arguments = req.get("arguments")
+
+        tool_exec = self.ctx.get_tool_executor()
+        tool_sem = self.ctx.get_tool_semaphore()
+        if not tool_sem.acquire(blocking=False):
+            self._error(429, "too many concurrent tool executions", "rate_limit_error")
+            return
+
+        cancel_event = threading.Event()
+        done = threading.Event()
+        outcome: list[Any] = [None, None]  # [result, exc]
+
+        def _run_tool() -> None:
+            try:
+                outcome[0] = tool_exec.execute(
+                    name.strip(),
+                    arguments,
+                    call_id=call_id,
+                    cancel_event=cancel_event,
+                )
+            except BaseException as exc:
+                outcome[1] = exc
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=_run_tool, name="lamq6-tool-exec", daemon=True)
+        try:
+            worker.start()
+            while not done.wait(0.15):
+                if self._gone():
+                    cancel_event.set()
+                    worker.join(timeout=2.0)
+                    self.close_connection = True
+                    return
+            worker.join()
+        finally:
+            tool_sem.release()
+
+        exc = outcome[1]
+        if exc is not None:
+            if isinstance(exc, RequestError):
+                self._error(exc.status, exc.message, exc.etype)
+            else:
+                traceback.print_exc()
+                self._error(500, "server error", "server_error")
+            return
+        self._json(200, outcome[0])
+
+    def _handle_conversations_list(self, query: str) -> None:
+        self._disarm_deadline()
+        qs = parse_qs(query, keep_blank_values=False)
+        limit = 50
+        offset = 0
+        q: str | None = None
+        if "limit" in qs:
+            raw_limit = qs["limit"][0].strip()
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                self._error(400, "limit must be an integer between 1 and 200")
+                return
+            if limit < 1 or limit > 200:
+                self._error(400, "limit must be an integer between 1 and 200")
+                return
+        if "offset" in qs:
+            raw_offset = qs["offset"][0].strip()
+            try:
+                offset = int(raw_offset)
+            except ValueError:
+                self._error(400, "offset must be a non-negative integer")
+                return
+            if offset < 0:
+                self._error(400, "offset must be a non-negative integer")
+                return
+        if "q" in qs:
+            q = qs["q"][0]
+        try:
+            payload = self.ctx.get_conversation_store().list_conversations(limit=limit, offset=offset, q=q)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(200, payload)
+
+    def _handle_conversation_create(self) -> None:
+        req = self._read_optional_json_body(MAX_CONVERSATION_REQUEST_BYTES)
+        if req is None:
+            return
+        self._disarm_deadline()
+        try:
+            created = self.ctx.get_conversation_store().create_conversation(req)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(201, created)
+
+    def _handle_conversation_get(self, raw_path: str) -> None:
+        self._disarm_deadline()
+        try:
+            cid = _parse_conversation_item_id(raw_path)
+            if cid is None:
+                self._error(404, f"not found: {self.path}")
+                return
+            payload = self.ctx.get_conversation_store().get_conversation(cid)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(200, payload)
+
+    def _handle_conversation_patch(self, raw_path: str) -> None:
+        try:
+            cid = _parse_conversation_item_id(raw_path)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        if cid is None:
+            self._error(404, "endpoint not found")
+            return
+        req = self._read_json_body(MAX_CONVERSATION_REQUEST_BYTES)
+        if req is None:
+            return
+        self._disarm_deadline()
+        try:
+            updated = self.ctx.get_conversation_store().update_conversation(cid, req)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(200, updated)
+
+    def _handle_conversation_delete(self, raw_path: str) -> None:
+        self._disarm_deadline()
+        try:
+            cid = _parse_conversation_item_id(raw_path)
+            if cid is None:
+                self._error(404, "endpoint not found")
+                return
+            deleted = self.ctx.get_conversation_store().delete_conversation(cid)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(200, deleted)
+
     def do_PATCH(self) -> None:
         if not self._authorized():
             return
-        path = self.path.split("?", 1)[0].rstrip("/")
+        raw_path = self.path.split("?", 1)[0]
+        path = raw_path.rstrip("/")
         if path in ("/v1/settings", "/settings"):
             self._handle_settings_patch()
             return
+        if raw_path.startswith(("/v1/conversations/", "/conversations/")):
+            self._handle_conversation_patch(raw_path)
+            return
         self._error(404, "endpoint not found")
+
+    def do_DELETE(self) -> None:
+        if not self._authorized():
+            return
+        raw_path = self.path.split("?", 1)[0]
+        if raw_path.startswith(("/v1/conversations/", "/conversations/")):
+            self._handle_conversation_delete(raw_path)
+            return
+        self._error(404, "endpoint not found")
+
+    def _read_optional_json_body(self, max_bytes: int) -> dict[str, Any] | None:
+        if self.headers.get_all("Transfer-Encoding"):
+            self._error(400, "Transfer-Encoding is not supported")
+            return None
+        lengths = self.headers.get_all("Content-Length", [])
+        if not lengths:
+            return {}
+        if len(lengths) == 1 and lengths[0].isascii() and lengths[0].isdigit() and int(lengths[0]) == 0:
+            return {}
+        return self._read_json_body(max_bytes)
 
     def _read_json_body(self, max_bytes: int) -> dict[str, Any] | None:
         lengths = self.headers.get_all("Content-Length", [])
@@ -573,7 +905,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?", 1)[0].rstrip("/")
         if path in ("/v1/cache/clear", "/cache/clear"):
-            self._deadline.cancel()
+            self._disarm_deadline()
             self._handle_cache_clear()
             return
         if path in ("/v1/capacity", "/capacity"):
@@ -587,6 +919,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if path in ("/v1/model/load", "/model/load"):
             self._handle_model_load()
+            return
+        if path in ("/v1/tools/execute", "/tools/execute"):
+            self._handle_tool_execute()
+            return
+        if path in ("/v1/conversations", "/conversations"):
+            self._handle_conversation_create()
             return
 
         utility = _UTILITY_ROUTES.get(path)
@@ -612,7 +950,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         req = self._read_json_body(MAX_REQUEST_BYTES if utility is not None else self.ctx.max_body_for(eng))
         if req is None:
             return
-        self._deadline.cancel()
+        self._disarm_deadline()
 
         model_id = req.get("model", self.ctx.current_model_id)
         if model_id not in self.ctx.model_ids:
@@ -714,6 +1052,8 @@ def make_handler(
     ui_dir: Path | None = None,
     lifecycle: Any = None,
     hf_home: str | None = None,
+    conversation_store: Any = None,
+    tool_executor: Any = None,
 ):
     """Bind HTTP transport to an engine (or early-bind `ServerState` whose engine attaches after load)."""
     if not loopback and not api_key:
@@ -744,6 +1084,8 @@ def make_handler(
         clear_cache_fn=clear_engine_prompt_cache,
         lifecycle=lifecycle,
         hf_home=hf_home,
+        conversation_store=conversation_store,
+        tool_executor=tool_executor,
     )
     if state.engine is not None:
         context.get_semaphore()

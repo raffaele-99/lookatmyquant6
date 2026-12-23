@@ -89,6 +89,37 @@ def test_proc_meminfo_fallback_parser(tmp_path: Path) -> None:
     assert snap.free_percent == 38
 
 
+def test_darwin_mach_host_port_refcount_does_not_leak() -> None:
+    if sys.platform != "darwin":
+        return
+    # Warm up one-time libSystem + host port initialization.
+    snap0 = read_system_memory()
+    assert snap0.total_bytes > 0
+
+    from runtime_mlx.common import sysmem as sm
+
+    lib = sm._load_libsystem()
+    assert lib is not None and sm._MACH_HOST_PORT > 0
+    lib.mach_port_get_refs.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.mach_port_get_refs.restype = ctypes.c_int
+    task_port = ctypes.c_uint32.in_dll(lib, "mach_task_self_").value
+    refs_before = ctypes.c_uint32(0)
+    assert lib.mach_port_get_refs(task_port, sm._MACH_HOST_PORT, 0, ctypes.byref(refs_before)) == 0
+
+    for _ in range(200):
+        s = read_system_memory()
+        assert s.total_bytes == snap0.total_bytes
+
+    refs_after = ctypes.c_uint32(0)
+    assert lib.mach_port_get_refs(task_port, sm._MACH_HOST_PORT, 0, ctypes.byref(refs_after)) == 0
+    assert refs_after.value == refs_before.value
+
+
 def test_import_runtime_mlx_does_not_require_mlx() -> None:
     script = (
         "import sys; "

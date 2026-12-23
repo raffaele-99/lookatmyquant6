@@ -35,6 +35,7 @@ from .protocols import (
     normalize_messages,
     request_tools,
     server_log,
+    tool_parameter_schemas,
 )
 
 
@@ -780,6 +781,7 @@ class Engine:
             "ids": ids,
             "effort": effort,
             "tool_names": tool_names,
+            "tool_schemas": tool_parameter_schemas(req.get("tools")) if tool_names else {},
             "max_tokens": min(max_tokens, remaining),
             "temp": temp if top_p else 0.0,
             "min_p": min_p,
@@ -863,6 +865,7 @@ class Engine:
             "ids": ids,
             "effort": effort,
             "tool_names": tool_names,
+            "tool_schemas": tool_parameter_schemas(req.get("tools")) if tool_names else {},
             "max_tokens": min(max_tokens, remaining),
             "temp": _number(req, "temperature", sdef.temp, low=0, high=2),
             "top_p": _number(req, "top_p", sdef.top_p, low=0, high=1),
@@ -1141,7 +1144,11 @@ class Engine:
                 )
                 del visual
                 parser: Any = Qwen4OutputParser(
-                    self.hf, self.eos_ids, job["tool_names"], starts_in_think=(job["effort"] != "off")
+                    self.hf,
+                    self.eos_ids,
+                    job["tool_names"],
+                    starts_in_think=(job["effort"] != "off"),
+                    tool_schemas=job.get("tool_schemas"),
                 )
             else:
                 from ..legacy.inkling import stream_dspark, stream_serial
@@ -1170,7 +1177,7 @@ class Engine:
                             break
                     if parser.done or n_gen >= job["max_tokens"]:
                         break
-                    if time.perf_counter() - last_check > 2.0:
+                    if time.perf_counter() - last_check > 0.25:
                         last_check = time.perf_counter()
                         if gone():
                             raise ClientGone()

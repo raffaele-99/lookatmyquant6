@@ -66,6 +66,40 @@ _LOAD_REQUEST_KEYS: frozenset[str] = frozenset({
     "allow_download",
 })
 _MISTRAL5_UI_PRESETS: tuple[str, ...] = ("auto", "all", "24gb_mac", "16gb", "12gb")
+_MAX_KNOWN_LOCAL_PATHS = 64
+_HW_PROFILE_LOCK = threading.Lock()
+_HW_PROFILE_CACHE: tuple[Any, Any] | None = None
+
+
+def _cached_hardware_profile() -> Any:
+    """Cache the immutable host hardware profile per `detect_hardware` function to avoid `sysctl` subprocesses."""
+    global _HW_PROFILE_CACHE
+    fn = detect_hardware
+    cached = _HW_PROFILE_CACHE
+    if cached is not None and cached[0] is fn:
+        return cached[1]
+    hw = fn(use_mlx=False)
+    with _HW_PROFILE_LOCK:
+        if _HW_PROFILE_CACHE is None or _HW_PROFILE_CACHE[0] is not fn:
+            _HW_PROFILE_CACHE = (fn, hw)
+        return _HW_PROFILE_CACHE[1]
+
+
+def _engine_drafter_name(engine: Any, args: Any, is_nano: bool) -> str | None:
+    """Resolve the human-readable active drafter identifier for telemetry payloads."""
+    if engine is None:
+        return None
+    eng_drafter = getattr(engine, "drafter", None)
+    if eng_drafter is None:
+        return "none"
+    if getattr(eng_drafter, "is_dflash2", False):
+        return "dflash2"
+    if is_nano:
+        raw_d = getattr(args, "drafter", None) if args is not None else None
+        if raw_d in ("mtp_rtr2", "mtp_stock"):
+            return str(raw_d)
+        return str(getattr(args, "mtp_variant", "mtp_rtr2") or "mtp_rtr2")
+    return "mtp"
 
 
 def _default_repeat_guard(no_repeat_guard: bool = False) -> bool:
@@ -272,7 +306,12 @@ class RuntimeSettings:
         if router_mode is None and args is not None and not is_nano:
             router_mode = getattr(args, "router_mode", None)
 
-        status_snap = state.snapshot()
+        swift_overlay = bool(getattr(state, "swift_overlay", False))
+        manifest = getattr(model_obj, "manifest", None) if model_obj is not None else None
+        if isinstance(manifest, dict) and manifest.get("weight_overlay") is not None:
+            swift_overlay = True
+        drafter_name = _engine_drafter_name(engine, args, is_nano)
+
         pc_info = _prompt_cache_telemetry(engine)
         if not pc_info["enabled"]:
             cfg_dir = getattr(state, "prompt_cache_dir", None)
@@ -302,8 +341,8 @@ class RuntimeSettings:
                 "preset": preset,
                 "router_mode": router_mode,
                 "kv_mode": kv_mode,
-                "swift_overlay": bool(status_snap.get("swift_overlay", False)),
-                "drafter": status_snap.get("drafter"),
+                "swift_overlay": swift_overlay,
+                "drafter": drafter_name,
             },
             "prompt_cache": pc_info,
         }
@@ -479,7 +518,7 @@ def build_catalog_payload(
     """Project `runtime_mlx/catalog.py`, local downloads, and system RAM headroom for `GET /v1/catalog`."""
     from .app import _mlx_telemetry
 
-    hw = detect_hardware(use_mlx=False)
+    hw = _cached_hardware_profile()
     dev_name, mlx_mem = _mlx_telemetry()
     sys_mem = read_system_memory()
     mlx_active = int(mlx_mem.get("active_bytes", 0) or 0)
@@ -496,7 +535,11 @@ def build_catalog_payload(
     rec_q4, _ = recommend_qwen4(hw.total_ram_gb)
     rec_m5, _ = recommend_mistral5(hw.total_ram_gb)
 
-    snap = state.snapshot()
+    meta_fn = getattr(state, "catalog_meta", None)
+    if callable(meta_fn):
+        snap = meta_fn()
+    else:
+        snap = state.snapshot()
     active_ref = snap.get("model") or snap.get("target_model")
     active_path = snap.get("model_path")
 
@@ -902,6 +945,8 @@ class ModelLifecycleManager:
                 )
             key = str(local_path)
             if lookup_variant(key) is None and lookup_mistral5_variant(key) is None and key not in self.known_local_paths:
+                if len(self.known_local_paths) >= _MAX_KNOWN_LOCAL_PATHS:
+                    del self.known_local_paths[0]
                 self.known_local_paths.append(key)
         else:
             local_snap = _find_cached_hf_snapshot(target_spec, self._effective_hf_home())
@@ -1163,6 +1208,10 @@ class ModelLifecycleManager:
                         gc.collect()
                     self.state.set_phase("error", error=str(exc))
                     server_log(f"model load failed ({target_spec}): {exc}")
+                finally:
+                    with self._lock:
+                        if self._worker is threading.current_thread():
+                            self._worker = None
 
             worker = threading.Thread(target=_worker_fn, name="lamq6-model-loader", daemon=True)
             self._worker = worker

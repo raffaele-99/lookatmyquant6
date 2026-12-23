@@ -25,7 +25,9 @@ class SSEWriter:
         self.broken = threading.Event()
         self._keepalive_interval = self.KEEPALIVE_INTERVAL if keepalive_interval is None else float(keepalive_interval)
         self._last_write = time.monotonic()
-        self._keepalive = threading.Thread(target=self._keepalive_loop, daemon=True)
+        self._keepalive: threading.Thread | None = (
+            threading.Thread(target=self._keepalive_loop, daemon=True) if self._keepalive_interval > 0 else None
+        )
         handler.send_response(200)
         for key, val in (
             ("Content-Type", "text/event-stream"),
@@ -54,8 +56,10 @@ class SSEWriter:
 
     def _stop_keepalive(self) -> None:
         self._done.set()
-        if self._keepalive.ident is not None:
-            self._keepalive.join()
+        ka = self._keepalive
+        if ka is not None and ka.ident is not None:
+            ka.join(timeout=5.0)
+        self._keepalive = None
 
     def _keepalive_loop(self) -> None:
         interval = self._keepalive_interval
@@ -94,7 +98,8 @@ class SSEWriter:
         """Drive `eng.run` with keepalive, disconnect handling, and clean teardown."""
         try:
             on_start()
-            self._keepalive.start()
+            if self._keepalive is not None:
+                self._keepalive.start()
             usage, finish = eng.run(job, emit, lambda: self.broken.is_set() or self._handler._gone())
             self.started.set()
             self._stop_keepalive()

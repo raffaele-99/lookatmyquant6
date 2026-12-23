@@ -106,6 +106,24 @@ def request_tools(req: dict) -> tuple[list, set[str]]:
     return tools or [], tool_names
 
 
+def tool_parameter_schemas(tools: Any) -> dict[str, dict[str, Any]]:
+    """Extract `{function_name: parameters_schema}` mapping from validated OpenAI tool declarations."""
+    schemas: dict[str, dict[str, Any]] = {}
+    if not isinstance(tools, list):
+        return schemas
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            continue
+        fn = tool.get("function")
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        params = fn.get("parameters")
+        if isinstance(name, str) and name and isinstance(params, dict):
+            schemas[name] = params
+    return schemas
+
+
 def _image_source(part: dict[str, Any]) -> str:
     source = part.get("source")
     if isinstance(source, dict) and source.get("type") == "base64":
@@ -175,7 +193,9 @@ def _normalize_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
             raise RequestError(400, "each tool call requires a function object")
         fn = tc["function"]
         args = fn.get("arguments")
-        if isinstance(args, str):
+        if args is None:
+            args = {}
+        elif isinstance(args, str):
             try:
                 args = json.loads(args) if args.strip() else {}
             except (ValueError, RecursionError):

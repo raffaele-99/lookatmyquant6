@@ -65,6 +65,7 @@ from .protocols import (
     normalize_messages,
     request_tools,
     responses_to_openai,
+    tool_parameter_schemas,
 )
 
 
@@ -124,4 +125,5 @@ __all__ = [
     "resolve_ui_asset",
     "responses_to_openai",
     "serve",
+    "tool_parameter_schemas",
 ]

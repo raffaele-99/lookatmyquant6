@@ -31,7 +31,14 @@ from ..qwen4.codec import PLETableResolutionError
 
 from .engine import Engine
 from .handlers import MAX_CONNECTIONS, make_handler
-from .management import ModelLifecycleManager, RuntimeSettings, _offline_prompt_cache_telemetry
+from .management import (
+    ModelLifecycleManager,
+    RuntimeSettings,
+    _available_efforts_for_engine,
+    _engine_drafter_name,
+    _normalize_effort_for_engine,
+    _offline_prompt_cache_telemetry,
+)
 from .protocols import EFFORTS, _is_loopback, server_log
 
 DEFAULT_PORT = 5267
@@ -397,6 +404,29 @@ class ServerState:
             if tps is not None and tps > 0:
                 self.last_generation_tps = round(float(tps), 2)
 
+    def catalog_meta(self) -> dict[str, Any]:
+        """Return lightweight model identity fields without invoking MLX or Mach memory telemetry."""
+        with self._lock:
+            phase = self.phase
+            model_spec = self.model
+            model_id = self.model_id
+            target_model = self.target_model
+            engine = self.engine
+        model_obj = getattr(engine, "m", None) if engine is not None else None
+        fmt = getattr(engine, "fmt", None) if engine is not None else None
+        packed_dir = getattr(model_obj, "packed_dir", None) if model_obj is not None else None
+        if packed_dir is None and fmt in NANO_FORMATS and model_obj is not None:
+            cpaths = getattr(model_obj, "cache_paths", None)
+            if cpaths:
+                packed_dir = cpaths[0]
+        return {
+            "model": model_spec,
+            "model_id": model_id,
+            "target_model": target_model,
+            "model_path": str(packed_dir) if packed_dir is not None else None,
+            "phase": phase,
+        }
+
     def snapshot(self) -> dict[str, Any]:
         """Return a JSON-serializable `/v1/status` payload."""
         with self._lock:
@@ -462,21 +492,11 @@ class ServerState:
         if router_mode is None and args is not None and not is_nano:
             router_mode = getattr(args, "router_mode", None)
 
-        drafter_name: str | None = None
-        if engine is not None:
-            eng_drafter = getattr(engine, "drafter", None)
-            if eng_drafter is None:
-                drafter_name = "none"
-            elif getattr(eng_drafter, "is_dflash2", False):
-                drafter_name = "dflash2"
-            elif is_nano:
-                raw_d = getattr(args, "drafter", None) if args is not None else None
-                if raw_d in ("mtp_rtr2", "mtp_stock"):
-                    drafter_name = str(raw_d)
-                else:
-                    drafter_name = str(getattr(args, "mtp_variant", "mtp_rtr2") or "mtp_rtr2")
-            else:
-                drafter_name = "mtp"
+        drafter_name = _engine_drafter_name(engine, args, is_nano)
+        with self.settings._lock:
+            raw_effort = self.settings.reasoning_effort
+        avail_efforts = _available_efforts_for_engine(engine)
+        norm_effort = _normalize_effort_for_engine(raw_effort, engine)
 
         pc_info = _prompt_cache_telemetry(engine)
         if not pc_info["enabled"] and cfg_pc_dir:
@@ -503,6 +523,8 @@ class ServerState:
             "preset": preset_name,
             "router_mode": router_mode,
             "drafter": drafter_name,
+            "reasoning_effort": norm_effort,
+            "available_reasoning_efforts": avail_efforts,
             "device_name": dev_name,
             "host": host,
             "port": port,
@@ -717,6 +739,15 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._connections.release()
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            ctx = getattr(self.RequestHandlerClass, "ctx", None)
+            close_fn = getattr(ctx, "close", None)
+            if callable(close_fn):
+                close_fn()
 
 
 def add_serve_args(p: argparse.ArgumentParser) -> None:
@@ -964,6 +995,7 @@ def serve(args: argparse.Namespace) -> int:
             _restore_signals(prev_signals)
             loader.join(timeout=5.0)
             lifecycle.close_all()
+            handler.ctx.close()
 
     if load_error:
         raise load_error[0]
