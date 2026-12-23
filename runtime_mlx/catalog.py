@@ -281,6 +281,16 @@ class MlxLmVariant:
 
 SMALL_MLX_CATALOG: tuple[MlxLmVariant, ...] = (
     MlxLmVariant(
+        repo_id="FermionResearch/Neutrino-2",
+        short_name="Neutrino-2",
+        display_name="Neutrino-2 (4.8 GB)",
+        peak_memory_gb=6.3,
+        disk_gb=4.64,
+        family="neutrino2",
+        summary="26.4B looped reasoning model in 4.8 GB with Fermion-KV (131K context) and speculative draft head.",
+        supports_vision=False,
+    ),
+    MlxLmVariant(
         repo_id="LiquidAI/LFM3-1.7B-MLX-8bit",
         short_name="LFM3 1.7B",
         display_name="LFM3 1.7B (8-bit MLX)",
@@ -581,6 +591,8 @@ def resolve_variant_shorthand(spec: str) -> Qwen4Variant | Mistral5Variant | Mlx
         "lfm3-1.7b": "LiquidAI/LFM3-1.7B-MLX-8bit",
         "lfm3-8bit": "LiquidAI/LFM3-1.7B-MLX-8bit",
         "lfm3-1.7b-8bit": "LiquidAI/LFM3-1.7B-MLX-8bit",
+        "neutrino2": "FermionResearch/Neutrino-2",
+        "neutrino-2": "FermionResearch/Neutrino-2",
     }
     mlx_repo = mlx_aliases.get(key)
     return _MLX_LM_BY_REPO.get(mlx_repo) if mlx_repo else None
@@ -670,15 +682,19 @@ def _scan_repo_cache(hub: Path, repo_id: str) -> tuple[Path | None, int]:
 
 
 def _scan_mlx_repo_cache(hub: Path, repo_id: str) -> tuple[Path | None, int]:
-    """Return `(latest_snapshot_path, total_blob_bytes)` for a cached MLX safetensors HF repo."""
+    """Return `(latest_snapshot_path, total_blob_bytes)` for a cached compact HF repo."""
     repo_dir = hub / _repo_cache_dir_name(repo_id)
     snaps_dir = repo_dir / "snapshots"
     snapshot_path: Path | None = None
     if snaps_dir.is_dir():
         for child in sorted(snaps_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if not child.is_dir():
+                continue
+            if (child / "neutrino-2-mac.weights").is_file():
+                snapshot_path = child
+                break
             if (
-                child.is_dir()
-                and (child / "config.json").is_file()
+                (child / "config.json").is_file()
                 and (
                     (child / "model.safetensors").exists()
                     or (child / "model.safetensors.index.json").exists()

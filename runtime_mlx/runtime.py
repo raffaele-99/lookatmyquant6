@@ -102,6 +102,8 @@ def detect_format(path: str | Path) -> str:
             return mfmt
     if (directory / "lamq.json").exists():
         return "lamq"
+    if (directory / "neutrino-2-mac.weights").is_file():
+        return "fermion-neutrino2"
     from .common.mlx_lm_adapter import MLX_LM_FORMAT, is_mlx_lm_checkpoint
 
     if is_mlx_lm_checkpoint(directory):

@@ -101,6 +101,9 @@ def _engine_drafter_name(engine: Any, args: Any, is_nano: bool) -> str | None:
         return "none"
     if getattr(eng_drafter, "is_dflash2", False):
         return "dflash2"
+    explicit_name = getattr(eng_drafter, "name", None)
+    if isinstance(explicit_name, str) and explicit_name:
+        return explicit_name
     if is_nano:
         raw_d = getattr(args, "drafter", None) if args is not None else None
         if raw_d in ("mtp_rtr2", "mtp_stock"):
@@ -137,6 +140,8 @@ def _available_efforts_for_engine(engine: Any) -> list[str]:
         if getattr(engine, "model_type", None) == "lfm3":
             return ["off", "high"]
         return ["off"]
+    if fmt == "fermion-neutrino2":
+        return ["off", "low", "medium", "high", "xhigh"]
     return list(EFFORTS)
 
 
@@ -156,6 +161,13 @@ def _normalize_effort_for_engine(effort: str, engine: Any) -> str:
         if getattr(engine, "model_type", None) == "lfm3":
             return "off" if effort in ("off", "none") else "high"
         return "off"
+    if fmt == "fermion-neutrino2":
+        from .fermion_engine import normalize_neutrino2_effort
+
+        try:
+            return normalize_neutrino2_effort(effort)
+        except RequestError:
+            return "medium"
     return effort
 
 
@@ -286,6 +298,8 @@ class RuntimeSettings:
                 return model_defaults_for_family("qwen4")
             if "lfm3" in model_spec.lower():
                 return model_defaults_for_family("lfm3")
+            if "neutrino-2" in model_spec.lower() or "neutrino2" in model_spec.lower():
+                return model_defaults_for_family("neutrino2")
         return model_defaults_for_family("legacy")
 
     def snapshot(self, state: Any) -> dict[str, Any]:
@@ -526,6 +540,8 @@ def _detect_local_family(path: Path) -> str:
                 return "qwen4"
         except (OSError, ValueError, TypeError):
             pass
+    if (path / "neutrino-2-mac.weights").is_file():
+        return "neutrino2"
     mtype = detect_mlx_lm_model_type(path)
     if mtype == "lfm3":
         return "lfm3"
@@ -674,6 +690,11 @@ def build_catalog_payload(
     for variant in SMALL_MLX_CATALOG:
         info = local_scan.get(variant.repo_id, {})
         downloaded = bool(info.get("downloaded"))
+        if variant.family == "neutrino2" and not downloaded:
+            from .fermion_engine import find_fermion_binary
+
+            if find_fermion_binary(resolved_hf_home) is None:
+                continue
         is_active = _matches_active_variant(
             active_ref,
             active_path,
@@ -1055,7 +1076,7 @@ class ModelLifecycleManager:
                     )
 
         is_nano = (detected_fmt in NANO_FORMATS) if detected_fmt is not None else is_mistral5_model(target_spec)
-        is_mlx_lm = (detected_fmt == MLX_LM_FORMAT) or isinstance(variant, MlxLmVariant)
+        is_mlx_lm = (detected_fmt in (MLX_LM_FORMAT, "fermion-neutrino2")) or isinstance(variant, MlxLmVariant)
         if is_nano and swift:
             raise RequestError(400, "Swift BF16 attention overlay is not supported on Mistral 5 Nano")
         if is_nano and global_kv is not None:

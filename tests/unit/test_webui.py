@@ -4725,6 +4725,94 @@ print(JSON.stringify({{
             ],
         )
 
+    def test_auth_gate_hidden_when_unloaded_on_managed_server(self) -> None:
+        """Unloaded state on a managed server does not cover the chat with a floating banner."""
+        gate_mod = (UI_DIR / "views" / "auth_gate.js").as_posix()
+        script = f"""
+class El {{
+  constructor(tag, id = "") {{
+    this.localName = tag ? tag.toLowerCase() : "";
+    this.tagName = tag;
+    this.id = id;
+    this.className = "";
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+  }}
+  get textContent() {{ return this.textDump(); }}
+  set textContent(v) {{ this.children = v ? [String(v)] : []; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); if (k === "id") this.id = String(v); if (k === "class") this.className = String(v); }}
+  addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof El) this.children.push(item);
+      else if (item !== null && item !== undefined) this.children.push(String(item));
+    }}
+  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+  querySelector(sel) {{
+    if (sel.startsWith("#") && this.id === sel.slice(1)) return this;
+    for (const c of this.children) {{
+      if (c instanceof El) {{ const h = c.querySelector(sel); if (h) return h; }}
+    }}
+    return null;
+  }}
+  textDump() {{
+    const parts = [];
+    for (const c of this.children) parts.push(c instanceof El ? c.textDump() : String(c));
+    return parts.filter(Boolean).join(" ");
+  }}
+}}
+globalThis.Node = El;
+globalThis.HTMLElement = El;
+globalThis.document = {{
+  activeElement: null,
+  createElement: (t) => new El(t),
+  createElementNS: (_ns, t) => new El(t),
+  createTextNode: (s) => String(s),
+}};
+import {{ createAuthGate }} from "{gate_mod}";
+
+const root = new El("div", "gate");
+const gate = createAuthGate(root, {{
+  canSendKey: true,
+  initialKey: "",
+  onKeyInput() {{}},
+  onReconnect() {{}},
+  onOpenModels() {{}},
+}});
+gate.render({{ connection: "unloaded", gateMessage: "No model loaded.", showKeyInput: false, status: {{ phase: "unloaded" }}, managementAvailable: true }});
+const hiddenWhenManagedUnloaded = root.hidden;
+
+gate.render({{ connection: "unloaded", gateMessage: "No model loaded.", showKeyInput: false, status: {{ phase: "unloaded" }}, managementAvailable: false }});
+const hiddenWhenUnmanagedUnloaded = root.hidden;
+
+gate.render({{ connection: "error", gateMessage: "Load failed.", showKeyInput: false, status: {{ phase: "error" }}, managementAvailable: true }});
+const hiddenWhenError = root.hidden;
+const chooseVisibleOnError = !root.querySelector("#gateChooseModel").hidden;
+
+gate.render({{ connection: "loading", gateMessage: "Loading…", showKeyInput: false, status: {{ phase: "loading" }}, managementAvailable: true }});
+const hiddenWhenLoading = root.hidden;
+
+print(JSON.stringify({{
+  hiddenWhenManagedUnloaded,
+  hiddenWhenUnmanagedUnloaded,
+  hiddenWhenError,
+  chooseVisibleOnError,
+  hiddenWhenLoading,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertTrue(res["hiddenWhenManagedUnloaded"])
+        self.assertFalse(res["hiddenWhenUnmanagedUnloaded"])
+        self.assertFalse(res["hiddenWhenError"])
+        self.assertTrue(res["chooseVisibleOnError"])
+        self.assertFalse(res["hiddenWhenLoading"])
+
 
 if __name__ == "__main__":
     unittest.main()

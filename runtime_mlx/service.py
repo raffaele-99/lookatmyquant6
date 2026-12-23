@@ -260,7 +260,10 @@ def build_serve_argv(cfg: ServiceConfig) -> list[str]:
     """Translate `ServiceConfig` into `lamq6 serve` CLI arguments."""
     is_nano = is_mistral5_model(cfg.model)
     is_compact_mlx = (not is_nano) and (
-        lookup_mlx_lm_variant(cfg.model) is not None or "lfm3" in cfg.model.lower()
+        lookup_mlx_lm_variant(cfg.model) is not None
+        or "lfm3" in cfg.model.lower()
+        or "neutrino-2" in cfg.model.lower()
+        or "neutrino2" in cfg.model.lower()
     )
     argv = [
         cfg.model,

@@ -95,6 +95,16 @@ def _collect_qwen4_eos_ids(path: Path, tok: Any, hf: Any) -> set[int]:
 class Engine:
     """Loads the model once and serves either continuous-batched (`--max-batch > 1`) or single-stream requests."""
 
+    def __new__(cls, args: argparse.Namespace | None = None, *_a: Any, **_kw: Any):
+        if cls is Engine and args is not None:
+            raw_model = getattr(args, "model", None)
+            if raw_model:
+                from .fermion_engine import FermionNeutrino2Engine, is_neutrino2_checkpoint
+
+                if is_neutrino2_checkpoint(raw_model):
+                    return FermionNeutrino2Engine(args)
+        return super().__new__(cls)
+
     def __init__(self, args: argparse.Namespace):
         # MLX arrays carry stream handles bound to their creating thread; run all MLX work on one executor thread.
         self.scheduler = None

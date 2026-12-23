@@ -152,6 +152,11 @@ def clear_engine_prompt_cache(engine: Any) -> dict[str, int]:
     """Delete disk prompt-cache files and clear in-memory and live hot snapshots on an idle engine."""
     pc = getattr(engine, "prompt_cache", None) if engine is not None else None
     if pc is None:
+        clear_fn = getattr(engine, "clear_cache", None) if engine is not None else None
+        if callable(clear_fn):
+            res = clear_fn()
+            if isinstance(res, dict):
+                return res
         return {"cleared_bytes": 0, "removed_files": 0}
 
     if hasattr(pc, "cancel_pending_disk"):
@@ -644,6 +649,8 @@ def resolve_model_with_progress(
         cache_kw: dict[str, Any] = {}
         if hf_home is not None:
             cache_kw["cache_dir"] = str(hf_hub_dir(hf_home))
+        if model_spec in ("FermionResearch/Neutrino-2", "FermionResearch/Neutrino-2-Draft"):
+            cache_kw["ignore_patterns"] = ["*-server.weights"]
 
         resolved = None
         try:
@@ -668,6 +675,9 @@ def resolve_model_with_progress(
             try:
                 info = HfApi().model_info(model_spec, files_metadata=True)
                 for sib in getattr(info, "siblings", None) or ():
+                    rf = str(getattr(sib, "rfilename", "") or "")
+                    if cache_kw.get("ignore_patterns") and rf.endswith("-server.weights"):
+                        continue
                     sz = getattr(sib, "size", None)
                     if isinstance(sz, int) and sz > 0:
                         total_bytes += sz

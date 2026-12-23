@@ -59,7 +59,7 @@ export function createAuthGate(rootEl, {
   function render(state) {
     const { connection, gateMessage, showKeyInput, status, managementAvailable } = state;
 
-    if (connection === "ready") {
+    if (connection === "ready" || (connection === "unloaded" && managementAvailable)) {
       rootEl.hidden = true;
       return;
     }

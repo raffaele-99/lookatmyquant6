@@ -76,6 +76,14 @@ LFM3_DEFAULTS = ModelDefaults(
     default_reasoning_effort="off",
 )
 
+# Fermion Research Neutrino-2 official sampling defaults (temp=0.6, top_p=0.95, effort=medium).
+NEUTRINO2_DEFAULTS = ModelDefaults(
+    family="neutrino2",
+    default_context=131072,
+    sampling=SamplingDefaults(temp=0.6, top_p=0.95, top_k=0, min_p=0.0),
+    default_reasoning_effort="medium",
+)
+
 # Generic compact MLX-LM checkpoints.
 MLX_LM_DEFAULTS = ModelDefaults(
     family="mlx_lm",
@@ -98,12 +106,14 @@ MODEL_DEFAULTS_BY_FORMAT: dict[str, ModelDefaults] = {
     "mistral5-nano-lamq-v1": MISTRAL5_DEFAULTS,
     "mistral5-nano-lamq-mixed-v1": MISTRAL5_DEFAULTS,
     "mlx-lm": MLX_LM_DEFAULTS,
+    "fermion-neutrino2": NEUTRINO2_DEFAULTS,
 }
 
 MODEL_DEFAULTS_BY_FAMILY: dict[str, ModelDefaults] = {
     "qwen4": QWEN4_DEFAULTS,
     "mistral5": MISTRAL5_DEFAULTS,
     "lfm3": LFM3_DEFAULTS,
+    "neutrino2": NEUTRINO2_DEFAULTS,
     "mlx_lm": MLX_LM_DEFAULTS,
     "legacy": LEGACY_DEFAULTS,
 }
