@@ -90,7 +90,7 @@ Read endpoints work on any authorised connection. Mutating management endpoints 
 `POST /v1/model/load` requires `model`.
 Optional load fields include `model_id`, `swift`, `preset`, `router_mode`, `context`, `global_kv`, `drafter`, and `allow_download`.
 Uncached repositories return HTTP 400 unless `allow_download` is `true`.
-Active generation or an in-progress model transition causes `/v1/model/load` and `/v1/model/unload` to return HTTP 409.
+Active generation, an active run, or a model transition causes `/v1/model/load` and `/v1/model/unload` to return HTTP 409.
 While unloaded, inference routes return HTTP 503 with error type `model_unloaded`.
 
 `PATCH /v1/settings` accepts `capacity`, `reasoning_effort`, `repeat_guard`, `temp`, `top_p`, `top_k`, `min_p`, `reset_sampling`, `max_tokens`, `seed`, and `context_length`.
@@ -142,6 +142,39 @@ Blocked ranges include loopback, private, link-local, CGNAT, Tailscale, multicas
 `web_fetch` pins connections to the validated IP with TLS SNI checks and re-validates up to 5 redirects.
 Fetches cap wire reads at 5 MiB, decompressed output at 10 MiB, and total runtime at 30 seconds.
 
+### Resumable Runs API
+
+These UI-agnostic REST endpoints run multi-round agent turns in the background, detached from client sockets.
+Each run persists progress to SQLite at startup, after each tool round, and on completion.
+
+- `POST /v1/conversations/{id}/runs`: Start a background multi-round run and return HTTP 202 with its initial snapshot.
+- `GET /v1/conversations/{id}/runs/active`: Return `{"active_run": ...}` with the active run snapshot, or `null` when idle.
+- `GET /v1/runs/{run_id}`: Return a live or recently finished run snapshot with `status`, `seq`, `answer`, `reasoning`, `steps`, and `usage`.
+- `GET /v1/runs/{run_id}/events`: Stream chunked SSE events from `?after=N` or `Last-Event-ID`. Client disconnect never cancels the run.
+- `POST /v1/runs/{run_id}/cancel`: Request cooperative cancellation of an active run. Calls on finished runs are idempotent.
+
+`POST /v1/conversations/{id}/runs` requires a non-empty `prompt` of up to 524,288 characters.
+Optional fields include `model`, `reasoning_effort`, `max_tokens`, `system_prompt`, `tools_enabled`, `use_tools`, `tools`, and sampling overrides.
+Sampling overrides accept `temperature`, `top_p`, `top_k`, `min_p`, and `seed`.
+When tools are enabled, the server executes up to 6 tool rounds before producing the final reply.
+`GET /v1/conversations` adds `active_run_id` and `has_active_run` to each summary item.
+`GET /v1/conversations/{id}` includes `active_run` with the active snapshot or `null`.
+
+`GET /v1/runs/{run_id}/events` emits ordered `run_started`, `snapshot`, `delta`, `tool_start`, `tool_result`, `usage`, and terminal events.
+Terminal event types are `done`, `cancelled`, and `error`.
+Pass `?after=N` or `Last-Event-ID` to resume after sequence `N` without missing events.
+Each run keeps a bounded 2,048-event ring.
+When a subscriber joins late or falls behind the ring, the stream sends a `snapshot` event first.
+Idle streams send `: keepalive` comments every 10 seconds.
+The server keeps the latest 8 finished runs in memory.
+Each finished run compacts its event ring once all subscribers detach.
+
+Only one background run executes at a time.
+Starting a run while unloaded returns HTTP 503.
+Starting a run while another run, direct generation, or a model transition is active returns HTTP 409.
+While a run is active, `/v1/model/load`, `/v1/model/unload`, and `/v1/cache/clear` return HTTP 409.
+Deleting a conversation or patching its `messages` field during an active run also returns HTTP 409.
+
 ### Web UI
 
 Pass `--ui` to mount the built-in Web UI at `/`, `/ui`, and `/ui/*`.
@@ -157,8 +190,12 @@ Besides streaming chat, the Web UI includes four drawers:
 - **Settings:** Adjust live capacity, reasoning effort, repeat guard, sampling overrides, context limit, chat preferences, and disk prompt cache.
 
 The composer includes inline controls for the active model, per-chat reasoning effort, and web search or fetch.
-With web tools enabled, the browser executes model tool calls via `/v1/tools/execute` for up to 6 rounds.
+Chat turns execute as server-managed background runs via `/v1/conversations/{id}/runs`.
+The browser reattaches automatically across reloads, tab switches, and devices.
+If runs are unavailable, the browser falls back to `/v1/chat/completions` and `/v1/tools/execute` for up to 6 rounds.
 Each turn shows collapsible tool-call disclosures with queries, fetched URLs, and result previews.
+On touch devices, edge swipes open the Chats drawer and drawer swipes dismiss open panels.
+Row swipes inside the Chats drawer reveal rename and delete actions.
 
 Chats persist in SQLite across devices and reloads.
 The browser falls back to `sessionStorage` if `/v1/conversations` is unavailable.

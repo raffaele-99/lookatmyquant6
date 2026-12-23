@@ -26,7 +26,7 @@ Subpackages under `runtime_mlx/`:
 - `runtime_mlx/common/`: Shared Metal kernels, `Fiber128-Triple` stages, codecs, priority `pread` pool, KKT quotas, lookahead, speculative helpers, and streaming I/O. `sysmem.py` reads host RAM, swap, and macOS VM pressure via Mach `host_statistics64` and `sysctlbyname`.
 - `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model orchestration, layers, Metal kernels, `SympQ-E8` live KV, disk prompt cache, drafters, split MoE, and vision encoder.
 - `runtime_mlx/mistral5/`: `Mistral 5 Nano` layers, Metal and MPP kernels, spine repacking, Tekken tokenizer, speculative drafting, prompt cache, KV codecs, and vision.
-- `runtime_mlx/server/`: Modular HTTP server package, REST management, conversation, and tool APIs, and static Web UI (`ui/`).
+- `runtime_mlx/server/`: Modular HTTP server, management, conversation, tool, and resumable run APIs, plus the static Web UI (`ui/`).
 - `runtime_mlx/legacy/`: Upstream non-Qwen4 MLX backends for Inkling, Qwen3.5, Turbo4, Gemma 4, and Sentinel.
 
 Server modules under `runtime_mlx/server/` implement the routes documented in [HTTP Server](server.md#endpoints):
@@ -36,13 +36,16 @@ Server modules under `runtime_mlx/server/` implement the routes documented in [H
 - `management.py`: Live `RuntimeSettings`, catalogue projection, and thread-safe `ModelLifecycleManager` for model unload and switch workflows.
 - `conversations.py`: Thread-safe SQLite WAL `ConversationStore` backing `/v1/conversations`.
 - `web_tools.py`: `WebToolExecutor` implementing `web_search`, `web_fetch`, and SSRF guards for `/v1/tools`.
+- `runs.py`: `RunManager` and `AgentRun` coordinating background multi-round runs, SQLite persistence, and bounded SSE replay.
 - `static_ui.py`: Allowlisted static asset resolver for `/` and `/ui/*` with traversal guards and strict CSP headers.
 - `ui/`: Zero-build ES module Web UI for chat and remote management. Contains `index.html`, `app.js`, `lib/`, `primitives/`, `styles/`, and `views/`.
+  - `ui/lib/gestures.js`: Strict-CSP touch gesture arbitration, drawer drag physics, swipe-to-reveal row trays, and press feedback.
+  - `ui/lib/viewport.js`: Visual viewport keyboard compensation, reduced-motion observers, and WAAPI motion slots.
 
 Test suites under `tests/`:
 
-- `tests/unit/`: CLI, shared MLX primitives, system memory telemetry, HTTP server, macOS service CLI, and Web UI tests.
-- `tests/server/`: REST management API, model lifecycle, and Tailscale Serve host and origin security tests. Also covers conversations and web tools in `test_conversations.py`, `test_conversations_api.py`, `test_web_tools.py`, and `test_tools_api.py`.
+- `tests/unit/`: CLI, shared MLX primitives, system memory telemetry, HTTP server, macOS service CLI, and Web UI tests. Covers Web UI touch gestures, drawer physics, and viewport handling in `test_webui_gestures.py`.
+- `tests/server/`: REST management API, model lifecycle, and Tailscale Serve host and origin security tests. Also covers conversations, web tools, and resumable runs in `test_conversations.py`, `test_conversations_api.py`, `test_web_tools.py`, `test_tools_api.py`, and `test_runs_api.py`.
 - `tests/qwen4/`: End-to-end synthetic MLX Qwen4, MTP, table selection, vision variant, and periodic MoE tests.
 - `tests/mistral5/`: Pure-MLX Mistral 5 Nano kernel, MPP prefill, >2K compiled decode, repack, speculative, and server tests.
 - `tests/legacy/`: Compatibility tests for legacy MLX backends.
