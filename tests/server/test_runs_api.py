@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import http.client
 import json
 import os
@@ -13,7 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from runtime_mlx.mistral5.tokenizer import Tekken
 from runtime_mlx.server import (
+    MAX_TOOL_ROUNDS,
     BoundedHTTPServer,
     ClientGone,
     ModelLifecycleManager,
@@ -25,6 +28,9 @@ from runtime_mlx.server import (
     make_handler,
 )
 from runtime_mlx.server.conversations import ConversationStore
+from runtime_mlx.server.parsers import Qwen4OutputParser
+from runtime_mlx.server.protocols import normalize_messages, request_tools
+from runtime_mlx.server.runs import _TOOL_LIMIT_NOTICE, _TOOL_LIMIT_REJECT_CONTENT, _build_history_messages
 
 
 def _req(
@@ -679,18 +685,84 @@ def test_explicit_cancel_stops_prefill_decode_and_inflight_tools(tmp_path: Path)
         srv2.server_close()
 
 
-def test_max_tool_rounds_forces_final_synthesis_without_tools(tmp_path: Path) -> None:
-    """After MAX_TOOL_ROUNDS tool rounds, final round omits `tools` so model synthesizes an answer."""
-    def round_fn(job, emit, _gone):
-        if job["req"].get("tools"):
+def _write_compact_tekken(path: Path) -> Tekken:
+    """Write a compact byte-level Tekken v15 tokenizer JSON for real alternation validation."""
+    special_names = [
+        "<unk>",
+        "<s>",
+        "</s>",
+        "[INST]",
+        "[/INST]",
+        "[AVAILABLE_TOOLS]",
+        "[/AVAILABLE_TOOLS]",
+        "[TOOL_RESULTS]",
+        "[/TOOL_RESULTS]",
+        "[TOOL_CALLS]",
+        "[ARGS]",
+        "[SYSTEM_PROMPT]",
+        "[/SYSTEM_PROMPT]",
+        "[MODEL_SETTINGS]",
+        "[/MODEL_SETTINGS]",
+        "[THINK]",
+        "[/THINK]",
+    ]
+    num_special = 32
+    specials = [{"rank": i, "token_str": name, "is_control": True} for i, name in enumerate(special_names)]
+    for i in range(len(special_names), num_special):
+        specials.append({"rank": i, "token_str": f"<SPECIAL_{i}>", "is_control": True})
+    vocab = [
+        {
+            "rank": i,
+            "token_bytes": base64.b64encode(bytes([i])).decode("ascii"),
+            "token_str": chr(i) if 32 <= i < 127 else None,
+        }
+        for i in range(256)
+    ]
+    path.write_text(
+        json.dumps({
+            "config": {
+                "pattern": r".|\n",
+                "default_vocab_size": num_special + 256,
+                "default_num_special_tokens": num_special,
+            },
+            "special_tokens": specials,
+            "vocab": vocab,
+        }),
+        encoding="utf-8",
+    )
+    return Tekken(path)
+
+
+class _SimplePieceTokenizer:
+    """Minimal token-ID codec for driving real `Qwen4OutputParser` in unit tests."""
+
+    def __init__(self, pieces: list[str]) -> None:
+        self._pieces = list(pieces)
+        self._to_id = {p: i for i, p in enumerate(self._pieces)}
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return self._to_id.get(token, -1)
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        return "".join(self._pieces[i] for i in ids)
+
+
+def test_max_tool_rounds_preserves_tools_notice_and_blocks_stray_xml(tmp_path: Path) -> None:
+    """Tools stay identical across all rounds (preserving KV cache), tool-limit notice is injected, and stray XML never leaks."""
+    assert MAX_TOOL_ROUNDS == 8
+
+    # Subtest A: Happy synthesis on Round M sees identical `tools` + tool-limit notice (not stored in SQLite).
+    def round_happy(job, emit, _gone):
+        if job["round_call"] < 2:
             emit("tool", {"id": f"c_{job['round_call']}", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"loop"}'}})
             return {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}, "tool_calls"
         emit("content", "Final synthesis.")
         return {"prompt_tokens": 40, "completion_tokens": 4, "total_tokens": 44}, "stop"
 
-    eng = _ScriptedEngine(round_fn)
+    eng = _ScriptedEngine(round_happy)
+    tools = _StubToolExecutor()
     mgr = RunManager(max_tool_rounds=2, poll_interval=0.02)
-    srv, _, _ = _start_server(tmp_path, engine=eng, run_manager=mgr)
+    srv, _, _ = _start_server(tmp_path / "happy", engine=eng, tool_executor=tools, run_manager=mgr)
     try:
         port = srv.server_port
         cid = json.loads(_req(port, "POST", "/v1/conversations")[2])["id"]
@@ -700,12 +772,116 @@ def test_max_tool_rounds_forces_final_synthesis_without_tools(tmp_path: Path) ->
         assert done["answer"] == "Final synthesis."
         assert len(done["steps"]) == 2
         assert len(eng.prepared_reqs) == 3
-        assert "tools" in eng.prepared_reqs[0]
-        assert "tools" in eng.prepared_reqs[1]
-        assert "tools" not in eng.prepared_reqs[2]
+        # `tools` MUST remain identical across every round so KV prefix cache never invalidates!
+        assert eng.prepared_reqs[0]["tools"] == eng.prepared_reqs[1]["tools"] == eng.prepared_reqs[2]["tools"]
+        assert eng.prepared_reqs[0]["tool_choice"] == eng.prepared_reqs[2]["tool_choice"] == "auto"
+        # Round 1 tool result has NO limit notice; Round 2's last tool result DOES carry the limit notice.
+        assert _TOOL_LIMIT_NOTICE not in eng.prepared_reqs[1]["messages"][-1]["content"]
+        assert eng.prepared_reqs[2]["messages"][-1]["role"] == "tool"
+        assert eng.prepared_reqs[2]["messages"][-1]["content"].endswith(_TOOL_LIMIT_NOTICE)
+        # SQLite persisted tool output stays clean without synthetic model instructions.
+        conv = json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])
+        stored_tool_msgs = [m for m in conv["messages"] if m["role"] == "tool"]
+        assert len(stored_tool_msgs) == 2
+        assert all(_TOOL_LIMIT_NOTICE not in m["content"] for m in stored_tool_msgs)
     finally:
         srv.shutdown()
         srv.server_close()
+
+    # Subtest B: Real Qwen4OutputParser intercepts stray `<tool_call>` on Round M because `tools` stayed intact;
+    # stray call is NOT executed, synthetic rejection triggers 1 recovery synthesis pass, and ZERO raw XML leaks!
+    xml_pieces = [
+        "<think>",
+        "Need one more lookup.",
+        "</think>",
+        "<tool_call>",
+        "\n<function=web_search>\n<parameter=query>extra</parameter>\n</function>\n",
+        "</tool_call>",
+        "<|im_end|>",
+    ]
+    piece_tok = _SimplePieceTokenizer(xml_pieces)
+
+    def _run_qwen4_xml_through_parser(req: dict[str, Any], emit) -> str:
+        _, tool_names = request_tools(req)
+        parser = Qwen4OutputParser(piece_tok, {6}, tool_names, starts_in_think=False)
+        for tid in range(len(xml_pieces)):
+            for kind, payload in parser.feed(tid):
+                emit(kind, payload)
+        for kind, payload in parser.close():
+            emit(kind, payload)
+        return parser.finish
+
+    def round_stray_recovered(job, emit, _gone):
+        call_num = job["round_call"]
+        if call_num < 2:
+            emit("tool", {"id": f"c_{call_num}", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"step"}'}})
+            return {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}, "tool_calls"
+        if call_num == 2:
+            # Emit real Qwen4 `<tool_call>` tokens on final synthesis round.
+            finish = _run_qwen4_xml_through_parser(job["req"], emit)
+            return {"prompt_tokens": 50, "completion_tokens": 6, "total_tokens": 56}, finish
+        emit("content", "Recovered direct answer.")
+        return {"prompt_tokens": 70, "completion_tokens": 4, "total_tokens": 74}, "stop"
+
+    eng_b = _ScriptedEngine(round_stray_recovered)
+    tools_b = _StubToolExecutor()
+    mgr_b = RunManager(max_tool_rounds=2, poll_interval=0.02)
+    srv_b, _, _ = _start_server(tmp_path / "recover", engine=eng_b, tool_executor=tools_b, run_manager=mgr_b)
+    try:
+        port = srv_b.server_port
+        cid = json.loads(_req(port, "POST", "/v1/conversations")[2])["id"]
+        run_id = json.loads(_req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "search deep"})[2])["run_id"]
+        done = _wait_run_terminal(port, run_id)
+        assert done["status"] == "completed"
+        assert done["answer"] == "Recovered direct answer."
+        assert "<tool_call>" not in done["answer"]
+        assert len(done["steps"]) == 2
+        assert len(tools_b.calls) == 2  # Stray Round-2 tool call was NEVER executed!
+        assert len(eng_b.prepared_reqs) == 4
+        # `tools` stayed identical across ALL 4 rounds (including recovery pass).
+        assert (
+            eng_b.prepared_reqs[0]["tools"]
+            == eng_b.prepared_reqs[1]["tools"]
+            == eng_b.prepared_reqs[2]["tools"]
+            == eng_b.prepared_reqs[3]["tools"]
+        )
+        # Round 3 received the synthetic rejection tool message.
+        last_tool_msg = eng_b.prepared_reqs[3]["messages"][-1]
+        assert last_tool_msg["role"] == "tool"
+        assert last_tool_msg["content"] == _TOOL_LIMIT_REJECT_CONTENT
+    finally:
+        srv_b.shutdown()
+        srv_b.server_close()
+
+    # Subtest C: If model STILL emits stray `<tool_call>` (or empty text) on recovery pass, surface clean error & zero XML!
+    def round_stray_exhausted(job, emit, _gone):
+        call_num = job["round_call"]
+        if call_num < 2:
+            emit("tool", {"id": f"c_{call_num}", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"step"}'}})
+            return {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}, "tool_calls"
+        finish = _run_qwen4_xml_through_parser(job["req"], emit)
+        return {"prompt_tokens": 60, "completion_tokens": 6, "total_tokens": 66}, finish
+
+    eng_c = _ScriptedEngine(round_stray_exhausted)
+    tools_c = _StubToolExecutor()
+    mgr_c = RunManager(max_tool_rounds=2, poll_interval=0.02)
+    srv_c, _, _ = _start_server(tmp_path / "exhausted", engine=eng_c, tool_executor=tools_c, run_manager=mgr_c)
+    try:
+        port = srv_c.server_port
+        cid = json.loads(_req(port, "POST", "/v1/conversations")[2])["id"]
+        run_id = json.loads(_req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "infinite tool loop"})[2])["run_id"]
+        done = _wait_run_terminal(port, run_id)
+        assert done["status"] == "error"
+        assert "Tool limit reached" in (done["error"] or "")
+        assert done["answer"] == ""
+        assert "<tool_call>" not in done["answer"]
+        assert len(tools_c.calls) == 2
+        conv_c = json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])
+        assert conv_c["messages"][-1]["state"] == "error"
+        assert "<tool_call>" not in (conv_c["messages"][-1]["content"] or "")
+    finally:
+        srv_c.shutdown()
+        srv_c.server_close()
 
 
 def test_lifecycle_guards_errors_validation_and_chat_completions_untouched(tmp_path: Path) -> None:
@@ -1055,3 +1231,362 @@ def test_eviction_delta_compaction_shutdown_and_zero_thread_fd_leak(tmp_path: Pa
         srv_close.server_close()
     assert cancelled.is_set()
     assert not mgr_close.has_active_run()
+
+
+def test_interrupted_multi_tool_turn_retained_and_tekken_safe(tmp_path: Path) -> None:
+    """Interrupted/stopped/cancelled/error/limit/reloaded turns stay in history with valid Tekken/Qwen4 alternation."""
+    tekken = _write_compact_tekken(tmp_path / "tekken.json")
+    stub_tools = _StubToolExecutor().describe()["openai_tools"]
+
+    def simple_round(_job, emit, _gone):
+        emit("content", "Retried with full context.")
+        return {"prompt_tokens": 90, "completion_tokens": 5, "total_tokens": 95}, "stop"
+
+    eng = _ScriptedEngine(simple_round)
+    srv, _, _ = _start_server(tmp_path / "srv", engine=eng)
+    try:
+        port = srv.server_port
+
+        # Production regression: Turn 0 completed 4 web tool calls (2 rounds of 2) then was interrupted with empty content.
+        interrupted_turn0 = [
+            {"role": "user", "content": "Find latest MLX release and benchmark numbers"},
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning": "Search MLX releases first.",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"mlx release"}'}},
+                    {"id": "call_2", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"mlx benchmark"}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "web_search", "content": "MLX v0.25 release notes", "details": {"ok": True}},
+            {"role": "tool", "tool_call_id": "call_2", "name": "web_search", "content": "M4 Max 546 GB/s", "details": {"ok": True}},
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning": "Fetch both pages.",
+                "tool_calls": [
+                    {"id": "call_3", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://example.com/1"}'}},
+                    {"id": "call_4", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://example.com/2"}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_3", "name": "web_fetch", "content": "Release page details", "details": {"ok": True}},
+            {"role": "tool", "tool_call_id": "call_4", "name": "web_fetch", "content": "Benchmark page details", "details": {"ok": True}},
+            {"role": "assistant", "content": "", "state": "interrupted"},
+        ]
+        st_c, _, raw_c = _req(port, "POST", "/v1/conversations", body={"messages": interrupted_turn0})
+        assert st_c == 201
+        cid = json.loads(raw_c)["id"]
+
+        # Follow-up "try again" MUST receive full Turn 0 prompt, all 4 tool pairs, factual placeholder, and "try again"!
+        st_r, _, raw_r = _req(port, "POST", f"/v1/conversations/{cid}/runs", body={"prompt": "try again"})
+        assert st_r == 202
+        done = _wait_run_terminal(port, json.loads(raw_r)["run_id"])
+        assert done["status"] == "completed"
+
+        sent_msgs = eng.prepared_reqs[0]["messages"]
+        assert [m["role"] for m in sent_msgs] == [
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+            "assistant",
+            "tool",
+            "tool",
+            "assistant",
+            "user",
+        ]
+        assert sent_msgs[0]["content"] == "Find latest MLX release and benchmark numbers"
+        assert [tc["id"] for tc in sent_msgs[1]["tool_calls"]] == ["call_1", "call_2"]
+        assert [tc["id"] for tc in sent_msgs[4]["tool_calls"]] == ["call_3", "call_4"]
+        assert sent_msgs[7]["content"] == "[Response interrupted before completion.]"
+        assert sent_msgs[8]["content"] == "try again"
+
+        # Verify Mistral 5 Nano `Tekken.chat` and OpenAI `normalize_messages` accept the exact history without error.
+        norm_msgs = normalize_messages(sent_msgs)
+        token_ids = tekken.chat(norm_msgs, effort="high", tools=stub_tools)
+        rendered = tekken.render(token_ids)
+        assert "[Response interrupted before completion.]</s>[INST]try again[/INST]" in rendered
+        assert rendered.count("[TOOL_CALLS]") == 4
+        assert rendered.count("[TOOL_RESULTS]") == 4
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Verify placeholders, partial content retention, missing final assistant, active waiting skip, and empty prompt skip.
+    stored_mixed = [
+        {"role": "system", "content": "System instructions"},
+        {"role": "user", "content": "   "},
+        {"role": "assistant", "content": "orphan broken turn", "state": "complete"},
+        {"role": "user", "content": "q-reloaded"},
+        {"role": "assistant", "content": "", "state": "reloaded"},
+        {"role": "user", "content": "q-stopped-empty"},
+        {"role": "assistant", "content": "", "state": "stopped"},
+        {"role": "user", "content": "q-cancelled-partial"},
+        {"role": "assistant", "content": "Partial answer before cancel.", "state": "cancelled"},
+        {"role": "user", "content": "q-error"},
+        {"role": "assistant", "content": "", "state": "error", "error": "boom"},
+        {"role": "user", "content": "q-limit-empty"},
+        {"role": "assistant", "content": "", "state": "limit"},
+        {"role": "user", "content": "q-limit-partial"},
+        {"role": "assistant", "content": "Partial reply at limit.", "state": "limit"},
+        {"role": "user", "content": "q-no-final-asst"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "c_ok", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"x"}'}}],
+        },
+        {"role": "tool", "tool_call_id": "c_ok", "name": "web_search", "content": "ok"},
+        {"role": "user", "content": "q-active-waiting"},
+        {"role": "assistant", "content": "", "state": "waiting"},
+    ]
+    hist = _build_history_messages(stored_mixed, None)
+    assert [m["role"] for m in hist] == [
+        "system",
+        "user", "assistant",  # reloaded
+        "user", "assistant",  # stopped empty
+        "user", "assistant",  # cancelled partial
+        "user", "assistant",  # error
+        "user", "assistant",  # limit empty
+        "user", "assistant",  # limit partial
+        "user", "assistant", "tool", "assistant",  # missing final assistant -> placeholder
+    ]
+    assert hist[2]["content"] == "[Response interrupted before completion.]"
+    assert hist[4]["content"] == "[Response stopped by user.]"
+    assert hist[6]["content"] == "Partial answer before cancel."
+    assert hist[8]["content"] == "[Response ended with an error.]"
+    assert hist[10]["content"] == "[Response reached length limit.]"
+    assert hist[12]["content"] == "Partial reply at limit."
+    assert hist[16]["content"] == "[Response interrupted before completion.]"
+    assert all(m.get("content") != "q-active-waiting" for m in hist)
+
+    # Confirm Mistral 5 Nano `Tekken.chat` encodes the whole mixed history cleanly before a new user turn.
+    full_for_model = [*hist, {"role": "user", "content": "continue"}]
+    ids = tekken.chat(normalize_messages(full_for_model), effort="high", tools=stub_tools)
+    assert len(ids) > 10
+
+
+def test_dangling_and_running_tool_calls_stripped_in_history(tmp_path: Path) -> None:
+    """Unmatched, running, or orphaned tool calls are stripped so Tekken and Qwen4 never see dangling calls."""
+    tekken = _write_compact_tekken(tmp_path / "tekken.json")
+    stub_tools = _StubToolExecutor().describe()["openai_tools"]
+
+    stored = [
+        {"role": "user", "content": "Research topic"},
+        # Step 1: call_1 completed, call_2 missing (dangling), plus an extra orphan tool message.
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"a"}'}},
+                {"id": "call_2", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://a.example"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "name": "web_search", "content": "found A", "details": {"ok": True}},
+        {"role": "tool", "tool_call_id": "call_orphan", "name": "web_search", "content": "stray"},
+        # Step 2: call_3 completed, call_4 still marked running -> only call_3 kept!
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_3", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"b"}'}},
+                {"id": "call_4", "type": "function", "function": {"name": "web_fetch", "arguments": '{"url":"https://b.example"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_3", "name": "web_search", "content": "found B", "details": {"ok": True}},
+        {"role": "tool", "tool_call_id": "call_4", "name": "web_fetch", "content": "", "details": {"status": "running"}},
+        # Step 3: call_5 has ZERO matching tool results -> entire assistant(tool_calls) step dropped!
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_5", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"c"}'}},
+            ],
+        },
+        {"role": "assistant", "content": "", "state": "interrupted"},
+    ]
+
+    hist = _build_history_messages(stored, None)
+    assert [m["role"] for m in hist] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert [tc["id"] for tc in hist[1]["tool_calls"]] == ["call_1"]
+    assert hist[2]["tool_call_id"] == "call_1"
+    assert [tc["id"] for tc in hist[3]["tool_calls"]] == ["call_3"]
+    assert hist[4]["tool_call_id"] == "call_3"
+    assert hist[5]["content"] == "[Response interrupted before completion.]"
+
+    # Verify Tekken encodes cleanly with exact 1-to-1 tool call / result counts.
+    full_msgs = [*hist, {"role": "user", "content": "try again"}]
+    rendered = tekken.render(tekken.chat(normalize_messages(full_msgs), effort="high", tools=stub_tools))
+    assert rendered.count("[TOOL_CALLS]") == 2
+    assert rendered.count("[TOOL_RESULTS]") == 2
+
+
+def test_rewind_to_turn_atomic_truncation_validation_and_auto_title(tmp_path: Path) -> None:
+    """Verify `rewind_to_turn=0`, `rewind_to_turn=k`, validation 400s, preflight atomicity, and auto-title refresh."""
+    def round_fn(job, emit, _gone):
+        prompt = job["req"]["messages"][-1]["content"]
+        emit("content", f"reply:{prompt}")
+        return {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}, "stop"
+
+    def prepare_fn(idx, req):
+        if req["messages"][-1]["content"] == "preflight-overflow":
+            raise RequestError(400, "prompt exceeds context", "exceed_context_size_error")
+        return {"round_call": idx, "req": req}
+
+    eng = _ScriptedEngine(round_fn, prepare_fn=prepare_fn)
+    srv, _, _ = _start_server(tmp_path, engine=eng)
+    try:
+        port = srv.server_port
+
+        # Seed untitled conversation with leading system message + 3 turns (Turn 1 includes a tool step).
+        seed_msgs = [
+            {"role": "system", "content": "Inline system rule"},
+            {"role": "user", "content": "Original Turn Zero Prompt"},
+            {"role": "assistant", "content": "Answer zero", "state": "complete"},
+            {"role": "user", "content": "Original Turn One Prompt"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": '{"query":"q"}'}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "name": "web_search", "content": "res1", "details": {"ok": True}},
+            {"role": "assistant", "content": "Answer one", "state": "complete"},
+            {"role": "user", "content": "Original Turn Two Prompt"},
+            {"role": "assistant", "content": "Answer two", "state": "complete"},
+        ]
+        st_c, _, raw_c = _req(port, "POST", "/v1/conversations", body={"messages": seed_msgs})
+        assert st_c == 201
+        created = json.loads(raw_c)
+        cid = created["id"]
+        assert created["title"] == "Original Turn Zero Prompt"
+        assert created["title_locked"] is False
+
+        # Invalid `rewind_to_turn` values return 400 and leave stored messages untouched.
+        for bad_val in (-1, 4, "0", True, 1.5):
+            st_bad, _, _ = _req(
+                port,
+                "POST",
+                f"/v1/conversations/{cid}/runs",
+                body={"prompt": "nope", "rewind_to_turn": bad_val, "tools_enabled": False},
+            )
+            assert st_bad == 400, f"expected 400 for rewind_to_turn={bad_val!r}"
+        assert len(json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])["messages"]) == len(seed_msgs)
+
+        # `rewind_to_turn == len(existing_turns)` (3) is valid and appends Turn 3 without dropping prior turns.
+        st_r3, _, raw_r3 = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "Turn Three Prompt", "rewind_to_turn": 3, "tools_enabled": False},
+        )
+        assert st_r3 == 202
+        _wait_run_terminal(port, json.loads(raw_r3)["run_id"])
+        conv_after_3 = json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])
+        assert [m["content"] for m in conv_after_3["messages"] if m["role"] == "user"] == [
+            "Original Turn Zero Prompt",
+            "Original Turn One Prompt",
+            "Original Turn Two Prompt",
+            "Turn Three Prompt",
+        ]
+
+        # `rewind_to_turn=1` keeps leading system + Turn 0 and atomically replaces Turns 1..3!
+        st_r1, _, raw_r1 = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "Edited Turn One", "rewind_to_turn": 1, "tools_enabled": False},
+        )
+        assert st_r1 == 202
+        _wait_run_terminal(port, json.loads(raw_r1)["run_id"])
+        req_r1_msgs = eng.prepared_reqs[-1]["messages"]
+        assert req_r1_msgs == [
+            {"role": "system", "content": "Inline system rule"},
+            {"role": "user", "content": "Original Turn Zero Prompt"},
+            {"role": "assistant", "content": "Answer zero"},
+            {"role": "user", "content": "Edited Turn One"},
+        ]
+        conv_r1 = json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])
+        assert conv_r1["title"] == "Original Turn Zero Prompt"
+        assert conv_r1["title_locked"] is False
+        assert [(m["role"], m["content"]) for m in conv_r1["messages"]] == [
+            ("system", "Inline system rule"),
+            ("user", "Original Turn Zero Prompt"),
+            ("assistant", "Answer zero"),
+            ("user", "Edited Turn One"),
+            ("assistant", "reply:Edited Turn One"),
+        ]
+
+        # Preflight failure on `rewind_to_turn=0` MUST leave SQLite messages completely untouched (atomicity)!
+        st_ovf, _, _ = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "preflight-overflow", "rewind_to_turn": 0, "tools_enabled": False},
+        )
+        assert st_ovf == 400
+        assert json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])["messages"] == conv_r1["messages"]
+
+        # `rewind_to_turn=0` truncates ALL prior turns, preserves leading `system`, and refreshes unlocked auto-title!
+        st_r0, _, raw_r0 = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "Fresh Turn Zero Prompt", "rewind_to_turn": 0, "tools_enabled": False},
+        )
+        assert st_r0 == 202
+        _wait_run_terminal(port, json.loads(raw_r0)["run_id"])
+        req_r0_msgs = eng.prepared_reqs[-1]["messages"]
+        assert req_r0_msgs == [
+            {"role": "system", "content": "Inline system rule"},
+            {"role": "user", "content": "Fresh Turn Zero Prompt"},
+        ]
+        conv_r0 = json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])
+        assert conv_r0["title"] == "Fresh Turn Zero Prompt"
+        assert conv_r0["title_locked"] is False
+        assert [(m["role"], m["content"]) for m in conv_r0["messages"]] == [
+            ("system", "Inline system rule"),
+            ("user", "Fresh Turn Zero Prompt"),
+            ("assistant", "reply:Fresh Turn Zero Prompt"),
+        ]
+
+        # When `title_locked` is True, `rewind_to_turn=0` MUST preserve the user's locked title!
+        assert _req(port, "PATCH", f"/v1/conversations/{cid}", body={"title": "Pinned Title"})[0] == 200
+        st_r0_locked, _, raw_r0_locked = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid}/runs",
+            body={"prompt": "Another Turn Zero", "rewind_to_turn": 0, "tools_enabled": False},
+        )
+        assert st_r0_locked == 202
+        _wait_run_terminal(port, json.loads(raw_r0_locked)["run_id"])
+        conv_locked = json.loads(_req(port, "GET", f"/v1/conversations/{cid}")[2])
+        assert conv_locked["title"] == "Pinned Title"
+        assert conv_locked["title_locked"] is True
+        assert [m["content"] for m in conv_locked["messages"] if m["role"] == "user"] == ["Another Turn Zero"]
+
+        # Empty conversation with leading `developer` message: `rewind_to_turn=0` succeeds, `rewind_to_turn=1` returns 400.
+        cid_dev = json.loads(
+            _req(port, "POST", "/v1/conversations", body={"messages": [{"role": "developer", "content": "Dev policy"}]})[2]
+        )["id"]
+        assert _req(port, "POST", f"/v1/conversations/{cid_dev}/runs", body={"prompt": "hi", "rewind_to_turn": 1})[0] == 400
+        st_dev, _, raw_dev = _req(
+            port,
+            "POST",
+            f"/v1/conversations/{cid_dev}/runs",
+            body={"prompt": "First prompt", "rewind_to_turn": 0, "tools_enabled": False},
+        )
+        assert st_dev == 202
+        _wait_run_terminal(port, json.loads(raw_dev)["run_id"])
+        conv_dev = json.loads(_req(port, "GET", f"/v1/conversations/{cid_dev}")[2])
+        assert conv_dev["messages"][0] == {"role": "developer", "content": "Dev policy"}
+        assert conv_dev["title"] == "First prompt"
+    finally:
+        srv.shutdown()
+        srv.server_close()

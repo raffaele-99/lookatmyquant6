@@ -525,8 +525,10 @@ class ConversationStore:
                                 except Exception:
                                     messages_list = []
                             title = derive_title(messages_list)
-                    elif not title_locked and not title and messages_list is not None:
-                        title = derive_title(messages_list)
+                    elif not title_locked and messages_list is not None:
+                        derived = derive_title(messages_list)
+                        if derived or not title:
+                            title = derived
 
                     if "model_id" in payload:
                         model_id = _validate_optional_str(

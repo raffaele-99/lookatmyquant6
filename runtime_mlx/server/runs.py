@@ -26,7 +26,7 @@ from .conversations import MAX_SYSTEM_PROMPT_CHARS, _validate_id
 from .management import TRANSITION_PHASES
 from .protocols import EFFORTS, ClientGone, RequestError, request_tools, server_log
 
-MAX_TOOL_ROUNDS = 6
+MAX_TOOL_ROUNDS = 8
 MAX_EVENT_RING = 2048
 MAX_FINISHED_RUNS = 8
 MAX_PROMPT_CHARS = 512 * 1024
@@ -44,12 +44,31 @@ _RUN_REQUEST_KEYS: frozenset[str] = frozenset({
     "tools_enabled",
     "use_tools",
     "tools",
+    "rewind_to_turn",
     "temperature",
     "top_p",
     "top_k",
     "min_p",
     "seed",
 })
+_TURN_STATE_PLACEHOLDERS: dict[str, str] = {
+    "interrupted": "[Response interrupted before completion.]",
+    "reloaded": "[Response interrupted before completion.]",
+    "stopped": "[Response stopped by user.]",
+    "cancelled": "[Response stopped by user.]",
+    "error": "[Response ended with an error.]",
+    "limit": "[Response reached length limit.]",
+    "empty": "[No response produced.]",
+}
+_TOOL_LIMIT_NOTICE = (
+    "\n\n[Tool limit reached. Do not call any more tools. "
+    "Answer the user directly now using the information gathered above.]"
+)
+_TOOL_LIMIT_REJECT_CONTENT = (
+    "Tool call rejected: tool limit reached. "
+    "Provide your final answer directly now without calling any tools."
+)
+_TOOL_LIMIT_EXHAUSTED_ERROR = "Tool limit reached without a final text response."
 
 
 def validate_run_id(run_id: Any) -> str:
@@ -95,6 +114,114 @@ def _validate_optional_int(
     return val
 
 
+def _partition_stored_messages(
+    stored_messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]]]:
+    """Split stored messages into leading `system`/`developer` messages and user-anchored turns."""
+    leading_system: list[dict[str, Any]] = []
+    turns: list[list[dict[str, Any]]] = []
+    current_turn: list[dict[str, Any]] | None = None
+    for msg in stored_messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role in ("system", "developer"):
+            if not turns and current_turn is None:
+                leading_system.append(msg)
+            elif current_turn is not None:
+                current_turn.append(msg)
+            continue
+        if role == "user":
+            if current_turn is not None:
+                turns.append(current_turn)
+            current_turn = [msg]
+        elif current_turn is not None and role in ("assistant", "tool"):
+            current_turn.append(msg)
+    if current_turn is not None:
+        turns.append(current_turn)
+    return leading_system, turns
+
+
+def _truncate_messages_to_turn(
+    stored_messages: list[dict[str, Any]],
+    rewind_to_turn: int,
+) -> list[dict[str, Any]]:
+    """Validate `rewind_to_turn` against user-anchored turns and return truncated messages."""
+    leading_system, turns = _partition_stored_messages(stored_messages)
+    if rewind_to_turn < 0 or rewind_to_turn > len(turns):
+        raise RequestError(400, f"rewind_to_turn must be in [0, {len(turns)}]")
+    truncated: list[dict[str, Any]] = copy.deepcopy(leading_system)
+    for turn in turns[:rewind_to_turn]:
+        truncated.extend(copy.deepcopy(turn))
+    return truncated
+
+
+def _has_non_empty_content(content: Any) -> bool:
+    """Return True when message content contains non-whitespace text or image parts."""
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, str) and item.strip():
+                return True
+            if isinstance(item, dict):
+                if item.get("type") in ("image", "image_url", "input_image"):
+                    return True
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    return True
+    return False
+
+
+def _is_valid_tool_call(tc: Any) -> bool:
+    if not isinstance(tc, dict):
+        return False
+    fn = tc.get("function")
+    return isinstance(fn, dict) and isinstance(fn.get("name"), str) and bool(fn["name"].strip())
+
+
+def _is_completed_tool_msg(msg: dict[str, Any]) -> bool:
+    if msg.get("role") != "tool":
+        return False
+    details = msg.get("details")
+    if isinstance(details, dict) and details.get("status") == "running":
+        return False
+    return True
+
+
+def _match_tool_step(
+    tool_calls: list[Any],
+    tool_msgs: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Pair valid tool calls with matching completed `role: 'tool'` results, dropping dangling calls."""
+    completed = [m for m in tool_msgs if _is_completed_tool_msg(m)]
+    used: set[int] = set()
+    matched: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for tc in tool_calls:
+        if not _is_valid_tool_call(tc):
+            continue
+        tc_id = tc.get("id")
+        tc_name = tc["function"]["name"]
+        match_idx: int | None = None
+        if isinstance(tc_id, str) and tc_id:
+            for idx, tmsg in enumerate(completed):
+                if idx not in used and tmsg.get("tool_call_id") == tc_id:
+                    match_idx = idx
+                    break
+        else:
+            for idx, tmsg in enumerate(completed):
+                if idx in used or tmsg.get("tool_call_id"):
+                    continue
+                tname = tmsg.get("name")
+                if not tname or tname == tc_name:
+                    match_idx = idx
+                    break
+        if match_idx is not None:
+            used.add(match_idx)
+            matched.append((tc, completed[match_idx]))
+    return matched
+
+
 def _build_history_messages(
     stored_messages: list[dict[str, Any]],
     system_prompt: str | None,
@@ -105,67 +232,92 @@ def _build_history_messages(
     if has_explicit_sys:
         history.append({"role": "system", "content": system_prompt})
 
-    # Partition messages into turns anchored at each user message.
-    turns: list[list[dict[str, Any]]] = []
-    current_turn: list[dict[str, Any]] | None = None
-    for msg in stored_messages:
-        if not isinstance(msg, dict):
-            continue
-        role = msg.get("role")
-        if role in ("system", "developer"):
-            if not has_explicit_sys and not turns and current_turn is None:
-                content = msg.get("content")
-                if isinstance(content, str) and content:
-                    history.append({"role": "system", "content": content})
-            continue
-        if role == "user":
-            if current_turn is not None:
-                turns.append(current_turn)
-            current_turn = [msg]
-        elif current_turn is not None and role in ("assistant", "tool"):
-            current_turn.append(msg)
-    if current_turn is not None:
-        turns.append(current_turn)
+    leading_system, turns = _partition_stored_messages(stored_messages)
+    if not has_explicit_sys:
+        for msg in leading_system:
+            content = msg.get("content")
+            if isinstance(content, str) and content:
+                history.append({"role": "system", "content": content})
 
     for turn in turns:
-        # Include only completed turns (or standard OpenAI turns with no storage `state` field).
+        user_msg = turn[0]
+        user_content = user_msg.get("content")
+        if not _has_non_empty_content(user_content):
+            continue
+
+        body = turn[1:]
         final_assistant: dict[str, Any] | None = None
-        for msg in reversed(turn[1:]):
+        for msg in reversed(body):
             if msg.get("role") == "assistant" and not msg.get("tool_calls"):
                 final_assistant = msg
                 break
-        if final_assistant is None:
-            continue
-        turn_state = final_assistant.get("state")
-        if turn_state not in (None, "", "complete"):
-            continue
 
-        user_msg = turn[0]
-        history.append({"role": "user", "content": user_msg.get("content", "")})
-        for msg in turn[1:]:
+        if final_assistant is not None:
+            turn_state = final_assistant.get("state")
+            if turn_state == "waiting":
+                continue
+        else:
+            turn_state = "interrupted"
+
+        history.append({"role": "user", "content": copy.deepcopy(user_content)})
+
+        idx = 0
+        n_body = len(body)
+        while idx < n_body:
+            msg = body[idx]
             role = msg.get("role")
-            if role == "assistant":
-                tcalls = msg.get("tool_calls")
-                out_m: dict[str, Any] = {
-                    "role": "assistant",
-                    "content": msg.get("content") if msg.get("content") is not None else "",
-                }
-                if isinstance(tcalls, list) and tcalls:
-                    out_m["tool_calls"] = copy.deepcopy(tcalls)
-                rc = msg.get("reasoning_content") or msg.get("reasoning")
-                if isinstance(rc, str) and rc:
-                    out_m["reasoning_content"] = rc
-                history.append(out_m)
-            elif role == "tool":
-                out_t: dict[str, Any] = {
-                    "role": "tool",
-                    "content": msg.get("content") if isinstance(msg.get("content"), str) else "",
-                }
-                if msg.get("tool_call_id"):
-                    out_t["tool_call_id"] = msg["tool_call_id"]
-                if msg.get("name"):
-                    out_t["name"] = msg["name"]
-                history.append(out_t)
+            tcalls = msg.get("tool_calls")
+            if role == "assistant" and isinstance(tcalls, list) and tcalls:
+                j = idx + 1
+                following_tools: list[dict[str, Any]] = []
+                while j < n_body and body[j].get("role") == "tool":
+                    following_tools.append(body[j])
+                    j += 1
+                matched = _match_tool_step(tcalls, following_tools)
+                if matched:
+                    out_m: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": copy.deepcopy(msg["content"]) if msg.get("content") is not None else "",
+                        "tool_calls": [copy.deepcopy(tc) for tc, _ in matched],
+                    }
+                    rc = msg.get("reasoning_content") or msg.get("reasoning")
+                    if isinstance(rc, str) and rc:
+                        out_m["reasoning_content"] = rc
+                    history.append(out_m)
+                    for _, tmsg in matched:
+                        out_t: dict[str, Any] = {
+                            "role": "tool",
+                            "content": tmsg.get("content") if isinstance(tmsg.get("content"), str) else "",
+                        }
+                        if tmsg.get("tool_call_id"):
+                            out_t["tool_call_id"] = tmsg["tool_call_id"]
+                        if tmsg.get("name"):
+                            out_t["name"] = tmsg["name"]
+                        history.append(out_t)
+                idx = j
+                continue
+            idx += 1
+
+        raw_final = final_assistant.get("content") if final_assistant is not None else None
+        if _has_non_empty_content(raw_final):
+            final_content: Any = copy.deepcopy(raw_final)
+        elif turn_state in (None, "", "complete"):
+            final_content = raw_final if isinstance(raw_final, str) else ""
+        else:
+            final_content = _TURN_STATE_PLACEHOLDERS.get(
+                str(turn_state),
+                "[Response interrupted before completion.]",
+            )
+
+        final_out: dict[str, Any] = {
+            "role": "assistant",
+            "content": final_content,
+        }
+        if final_assistant is not None:
+            rc = final_assistant.get("reasoning_content") or final_assistant.get("reasoning")
+            if isinstance(rc, str) and rc:
+                final_out["reasoning_content"] = rc
+        history.append(final_out)
 
     return history
 
@@ -514,6 +666,15 @@ class AgentRun:
             )
             self._cond.notify_all()
 
+    def reset_round_buffers(self, round_idx: int, round_reasoning: str) -> None:
+        """Archive a rejected round's reasoning and clear answer buffers before a retry synthesis pass."""
+        with self._lock:
+            self._round = round_idx
+            if round_reasoning:
+                self._round_reasonings.append(round_reasoning)
+            self._cur_round_reasoning = ""
+            self._answer = ""
+
     def finalize_running_tools(self, reason: str) -> None:
         """Mark any still-running tool placeholders as terminated before persisting cancellation/error."""
         with self._lock:
@@ -758,6 +919,8 @@ class RunManager:
         if has_explicit_tools:
             validated_tools, _ = request_tools({"tools": payload["tools"]})
 
+        rewind_to_turn = _validate_optional_int(payload, "rewind_to_turn", low=0)
+
         sampling: dict[str, Any] = {}
         temp = _validate_optional_float(payload, "temperature", low=0.0, high=2.0)
         if temp is not None:
@@ -785,6 +948,7 @@ class RunManager:
             "tools_enabled": req_tools_enabled,
             "has_explicit_tools": has_explicit_tools,
             "tools": validated_tools,
+            "rewind_to_turn": rewind_to_turn,
             "sampling": sampling,
         }
 
@@ -834,6 +998,8 @@ class RunManager:
         cid = _validate_id(conversation_id)
         parsed = self._validate_start_payload(payload)
         conv = conversation_store.get_conversation(cid)
+        if parsed["rewind_to_turn"] is not None:
+            _truncate_messages_to_turn(conv.get("messages") or [], parsed["rewind_to_turn"])
 
         if state.phase == "unloaded":
             raise RequestError(503, "no model loaded", "model_unloaded")
@@ -911,16 +1077,23 @@ class RunManager:
 
         # Preflight round 0, persist user turn, and spawn worker (roll back cleanly on any error).
         try:
-            prefix_messages = copy.deepcopy(conv.get("messages") or [])
+            # Re-read under active-run exclusivity so message truncation is race-free and atomic.
+            conv = conversation_store.get_conversation(cid)
+            stored_messages = conv.get("messages") or []
+            if parsed["rewind_to_turn"] is not None:
+                prefix_messages = _truncate_messages_to_turn(stored_messages, parsed["rewind_to_turn"])
+            else:
+                prefix_messages = copy.deepcopy(stored_messages)
             base_history = _build_history_messages(prefix_messages, eff_sys)
             round0_msgs = [*base_history, {"role": "user", "content": parsed["prompt"]}]
+            round_tools = eff_tools if self._max_tool_rounds > 0 else []
             round0_req = self._build_round_request(
                 model_id=resolved_model_id,
                 messages=round0_msgs,
                 effort=eff_effort,
                 max_tokens=parsed["max_tokens"],
                 sampling=parsed["sampling"],
-                tools=eff_tools if self._max_tool_rounds > 0 else [],
+                tools=round_tools,
                 loopback=loopback,
             )
             round0_job = eng.prepare(round0_req)
@@ -956,7 +1129,7 @@ class RunManager:
                     "effort": eff_effort,
                     "max_tokens": parsed["max_tokens"],
                     "sampling": parsed["sampling"],
-                    "tools": eff_tools,
+                    "tools": round_tools,
                     "loopback": loopback,
                     "conversation_store": conversation_store,
                     "tool_executor": tool_executor,
@@ -1132,19 +1305,21 @@ class RunManager:
         current_job: dict[str, Any] = round0_job
 
         try:
-            for round_idx in range(self._max_tool_rounds + 1):
+            max_total_rounds = self._max_tool_rounds + 2 if self._max_tool_rounds > 0 else 1
+            for round_idx in range(max_total_rounds):
                 if round_idx > 0:
                     if run.cancel_event.is_set():
                         raise ClientGone()
                     round_msgs = [*base_history, {"role": "user", "content": run.prompt}, *round_oai_messages]
-                    round_tools = tools if round_idx < self._max_tool_rounds else []
+                    # Keep `tools` identical on every round so the KV prefix cache stays warm
+                    # and output parsers still intercept any stray tool calls.
                     round_req = self._build_round_request(
                         model_id=run.model_id,
                         messages=round_msgs,
                         effort=effort,
                         max_tokens=max_tokens,
                         sampling=sampling,
-                        tools=round_tools,
+                        tools=tools,
                         loopback=loopback,
                     )
                     current_job = eng.prepare(round_req)
@@ -1239,13 +1414,39 @@ class RunManager:
 
                 round_content = "".join(round_content_parts)
                 round_reasoning = "".join(round_reasoning_parts)
-                wants_tools = (
-                    bool(normalized_calls)
-                    and (finish == "tool_calls" or not round_content.strip())
-                    and round_idx < self._max_tool_rounds
-                )
+                is_recovery_pass = round_idx > self._max_tool_rounds
 
-                if not wants_tools:
+                if is_recovery_pass:
+                    if round_content.strip():
+                        term_status = "length" if finish == "length" else "completed"
+                        msg_state = "limit" if finish == "length" else "complete"
+                        self._persist_run_state(
+                            conversation_store,
+                            run.conversation_id,
+                            prefix_messages,
+                            run,
+                            state_label=msg_state,
+                        )
+                        run.finish(term_status, finish_reason=finish, usage=formatted_usage)
+                        return
+                    self._persist_run_state(
+                        conversation_store,
+                        run.conversation_id,
+                        prefix_messages,
+                        run,
+                        state_label="error",
+                        error=_TOOL_LIMIT_EXHAUSTED_ERROR,
+                    )
+                    run.finish(
+                        "error",
+                        finish_reason="error",
+                        error=_TOOL_LIMIT_EXHAUSTED_ERROR,
+                        usage=formatted_usage,
+                    )
+                    return
+
+                has_tool_calls = bool(normalized_calls) and (finish == "tool_calls" or not round_content.strip())
+                if not has_tool_calls:
                     term_status = "length" if finish == "length" else "completed"
                     msg_state = (
                         "limit"
@@ -1261,6 +1462,43 @@ class RunManager:
                     )
                     run.finish(term_status, finish_reason=finish, usage=formatted_usage)
                     return
+
+                if round_idx == self._max_tool_rounds:
+                    # Stray tool call on the final synthesis round: reject without executing
+                    # and run one recovery synthesis pass so raw XML never leaks into `answer`.
+                    if self._max_tool_rounds == 0:
+                        self._persist_run_state(
+                            conversation_store,
+                            run.conversation_id,
+                            prefix_messages,
+                            run,
+                            state_label="error",
+                            error=_TOOL_LIMIT_EXHAUSTED_ERROR,
+                        )
+                        run.finish(
+                            "error",
+                            finish_reason="error",
+                            error=_TOOL_LIMIT_EXHAUSTED_ERROR,
+                            usage=formatted_usage,
+                        )
+                        return
+                    run.reset_round_buffers(round_idx, round_reasoning)
+                    rejected_step_msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": round_content or "",
+                        "tool_calls": copy.deepcopy(normalized_calls),
+                    }
+                    if round_reasoning:
+                        rejected_step_msg["reasoning_content"] = round_reasoning
+                    round_oai_messages.append(rejected_step_msg)
+                    for call in normalized_calls:
+                        round_oai_messages.append({
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "name": call["function"]["name"],
+                            "content": _TOOL_LIMIT_REJECT_CONTENT,
+                        })
+                    continue
 
                 step_index = run.begin_tool_step(round_idx, round_content, round_reasoning, normalized_calls)
                 results = self._execute_round_tools(
@@ -1283,12 +1521,16 @@ class RunManager:
                 if round_reasoning:
                     assistant_step_msg["reasoning_content"] = round_reasoning
                 round_oai_messages.append(assistant_step_msg)
-                for res in results:
+                is_last_tool_round = round_idx == self._max_tool_rounds - 1
+                for res_idx, res in enumerate(results):
+                    tool_content = res["content"]
+                    if is_last_tool_round and res_idx == len(results) - 1:
+                        tool_content = f"{tool_content}{_TOOL_LIMIT_NOTICE}"
                     round_oai_messages.append({
                         "role": "tool",
                         "tool_call_id": res["call_id"],
                         "name": res["name"],
-                        "content": res["content"],
+                        "content": tool_content,
                     })
 
                 self._persist_run_state(

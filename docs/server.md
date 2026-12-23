@@ -154,9 +154,12 @@ Each run persists progress to SQLite at startup, after each tool round, and on c
 - `POST /v1/runs/{run_id}/cancel`: Request cooperative cancellation of an active run. Calls on finished runs are idempotent.
 
 `POST /v1/conversations/{id}/runs` requires a non-empty `prompt` of up to 524,288 characters.
-Optional fields include `model`, `reasoning_effort`, `max_tokens`, `system_prompt`, `tools_enabled`, `use_tools`, `tools`, and sampling overrides.
+Optional fields include `model`, `reasoning_effort`, `max_tokens`, `system_prompt`, `tools_enabled`, `use_tools`, `tools`, `rewind_to_turn`, and sampling overrides.
+Set `rewind_to_turn` to a turn index to truncate later turns atomically before starting the run.
+Out-of-range `rewind_to_turn` values return HTTP 400.
+Rewinding to turn `0` refreshes an unlocked auto-title from the new prompt.
 Sampling overrides accept `temperature`, `top_p`, `top_k`, `min_p`, and `seed`.
-When tools are enabled, the server executes up to 6 tool rounds before producing the final reply.
+When tools are enabled, the server executes up to 8 tool rounds before producing the final reply.
 `GET /v1/conversations` adds `active_run_id` and `has_active_run` to each summary item.
 `GET /v1/conversations/{id}` includes `active_run` with the active snapshot or `null`.
 
