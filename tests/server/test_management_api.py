@@ -1,4 +1,4 @@
-"""Integration tests for server management APIs: sysmem telemetry, catalog, unload/load lifecycle, settings, and static UI."""
+"""Integration tests for server management APIs: system memory, catalogue, model lifecycle, and settings."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from runtime_mlx.catalog import MISTRAL5_CATALOG, QWEN4_CATALOG
 from runtime_mlx.server import (
     BoundedHTTPServer,
@@ -20,6 +22,7 @@ from runtime_mlx.server import (
     add_serve_args,
     make_handler,
 )
+from runtime_mlx.server.management import engine_vision_supported
 
 
 def _call(
@@ -519,88 +522,34 @@ def test_live_runtime_settings_patch_validation_and_reset(tmp_path: Path) -> Non
         srv_net.server_close()
 
 
-def test_static_ui_mount_mime_csp_and_traversal_defense(tmp_path: Path) -> None:
-    ui_dir = tmp_path / "ui"
-    (ui_dir / "styles").mkdir(parents=True)
-    (ui_dir / "lib").mkdir(parents=True)
-    (ui_dir / "index.html").write_text("<!doctype html><title>UI</title>", encoding="utf-8")
-    (ui_dir / "app.js").write_text("console.log('ok');\n", encoding="utf-8")
-    (ui_dir / "styles" / "tokens.css").write_text(":root { --fg: #111; }\n", encoding="utf-8")
-    (ui_dir / "favicon.svg").write_text("<svg></svg>", encoding="utf-8")
-    (ui_dir / ".secret").write_text("nope", encoding="utf-8")
-    (ui_dir / "helper.py").write_text("print('no')\n", encoding="utf-8")
-
-    outside = tmp_path / "outside.js"
-    outside.write_text("secret", encoding="utf-8")
-    (ui_dir / "escape.js").symlink_to(outside)
-
-    eng = StubEngine(_make_base_args("m"))
-    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(eng, "m", ui=True, ui_dir=ui_dir))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        port = srv.server_port
-        for route, expected_mime in (
-            ("/", "text/html; charset=utf-8"),
-            ("/ui", "text/html; charset=utf-8"),
-            ("/ui/", "text/html; charset=utf-8"),
-            ("/ui/app.js", "application/javascript; charset=utf-8"),
-            ("/ui/app.js?v=2", "application/javascript; charset=utf-8"),
-            ("/ui/styles/tokens.css", "text/css; charset=utf-8"),
-            ("/ui/favicon.svg", "image/svg+xml"),
-        ):
-            st, hdrs, _ = _call(port, "GET", route)
-            assert st == 200, (route, st)
-            assert hdrs["content-type"] == expected_mime
-            assert "script-src 'self'" in hdrs["content-security-policy"]
-            assert hdrs["x-content-type-options"] == "nosniff"
-
-        for bad_route in (
-            "/ui/../outside.js",
-            "/ui/..%2foutside.js",
-            "/ui/%2e%2e/outside.js",
-            "/ui/styles/../../outside.js",
-            "/ui/.secret",
-            "/ui/helper.py",
-            "/ui/escape.js",
-            "/ui/missing.js",
-            "/ui/styles\\tokens.css",
-        ):
-            st, _, _ = _call(port, "GET", bad_route)
-            assert st == 404, (bad_route, st)
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def test_static_ui_concurrent_es_module_burst() -> None:
-    """Simultaneous HTTP/2-style proxy fan-out for all UI assets must not drop sockets (502)."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    from runtime_mlx.server.static_ui import UI_DIR
-
-    assets = sorted(
-        f"/ui/{p.relative_to(UI_DIR).as_posix()}"
-        for p in UI_DIR.rglob("*")
-        if p.is_file() and p.suffix in {".js", ".css", ".svg", ".html"}
-    )
-    assert len(assets) >= 25, len(assets)
-
-    eng = StubEngine(_make_base_args("m"))
-    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(eng, "m", ui=True))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        port = srv.server_port
-        barrier = threading.Barrier(len(assets))
-
-        def _fetch(route: str) -> tuple[str, int]:
-            barrier.wait(timeout=5.0)
-            st, _, _ = _call(port, "GET", route)
-            return route, st
-
-        with ThreadPoolExecutor(max_workers=len(assets)) as pool:
-            results = list(pool.map(_fetch, assets))
-        failed = [(route, st) for route, st in results if st != 200]
-        assert not failed, f"dropped or failed static UI requests under burst: {failed}"
-    finally:
-        srv.shutdown()
-        srv.server_close()
+@pytest.mark.parametrize(
+    ("engine", "supported"),
+    [
+        (None, False),
+        (SimpleNamespace(fmt="qwen4-packed-1", rt=SimpleNamespace(vision=object())), True),
+        (SimpleNamespace(fmt="qwen4-packed-1", rt=SimpleNamespace(vision=None)), False),
+        (SimpleNamespace(fmt="mistral5-nano-lamq-v1", m=SimpleNamespace(vision=None), _nano_vision_config={}), False),
+        (SimpleNamespace(fmt="mistral5-nano-lamq-v1", m=SimpleNamespace(vision=object()), _nano_vision_config={}), True),
+        (SimpleNamespace(fmt="mistral5-nano-lamq-v1", m=SimpleNamespace(vision=object())), False),
+        (SimpleNamespace(fmt="inkling2-packed"), False),
+        (SimpleNamespace(fmt="qwen4-packed-1", vision_supported=False), False),
+        (SimpleNamespace(vision_supported=True), True),
+    ],
+)
+def test_vision_supported_status_and_models_across_engines(engine, supported: bool) -> None:
+    """Check that status and every model alias report the same vision capability."""
+    assert engine_vision_supported(engine) is supported
+    if engine is not None:
+        engine.args = SimpleNamespace(context=4096)
+    state = ServerState(engine=engine, phase="ready" if engine is not None else "unloaded")
+    with BoundedHTTPServer(("127.0.0.1", 0), make_handler(engine, "test", state=state)) as server:
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        try:
+            status = json.loads(_call(server.server_port, "GET", "/v1/status")[2])
+            assert status["vision_supported"] is supported
+            assert "ui_enabled" not in status
+            models = json.loads(_call(server.server_port, "GET", "/v1/models")[2])["data"]
+            assert bool(models) is (engine is not None)
+            assert all(model["vision_supported"] is supported for model in models)
+        finally:
+            server.shutdown()

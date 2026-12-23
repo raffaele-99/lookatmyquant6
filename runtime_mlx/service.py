@@ -78,7 +78,6 @@ class ServiceConfig:
     model_id: str | None = None
     host: str = "127.0.0.1"
     port: int = DEFAULT_PORT
-    ui: bool = True
     context: int | None = 262144
     global_kv: str = "q8_0"
     reasoning_effort: str = "medium"
@@ -311,8 +310,6 @@ def build_serve_argv(cfg: ServiceConfig) -> list[str]:
     if cfg.prompt_cache_dir:
         argv.extend(["--prompt-cache", "0", "--prompt-cache-dir", str(Path(cfg.prompt_cache_dir).expanduser())])
         argv.extend(["--prompt-cache-gb", str(cfg.prompt_cache_gb)])
-    if cfg.ui:
-        argv.append("--ui")
     return argv
 
 
@@ -762,9 +759,6 @@ def _apply_config_flags(cfg: ServiceConfig, args: argparse.Namespace) -> list[st
         getattr(args, "prompt_cache_dir", None) is not None and _volume_root_for_path(cfg.prompt_cache_dir)
     ):
         cfg.require_external_volume = True
-    if getattr(args, "ui", None) is not None:
-        cfg.ui = bool(args.ui)
-        changed.append("ui")
     if getattr(args, "start_on_login", None) is not None:
         cfg.start_on_login = bool(args.start_on_login)
         changed.append("start_on_login")
@@ -1060,8 +1054,6 @@ def _render_status_text(cfg: ServiceConfig, payload: dict[str, Any]) -> str:
         f"Manager:      {mgr_line}",
         f"Endpoint:     {payload['endpoint']}",
     ]
-    if cfg.ui and live is not None:
-        lines.append(f"Chat UI:      {_http_base_url(cfg)}/")
     if ts.get("installed"):
         if ts.get("is_serving") and ts.get("api_base_url"):
             lines.append(f"Tailscale:    {ts['api_base_url']} (on)")
@@ -1494,7 +1486,6 @@ def _add_shared_config_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prompt-cache-dir", default=None, help="opt-in directory for disk prompt cache (off by default)")
     parser.add_argument("--prompt-cache-gb", type=float, default=None, help="disk prompt cache budget in GiB (default 20)")
     parser.add_argument("--require-external-volume", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--ui", action=argparse.BooleanOptionalAction, default=None, help="enable browser chat page at /")
     parser.add_argument("--start-on-login", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--auto-start", action=argparse.BooleanOptionalAction, default=None, help="auto-load model when menu bar app launches")
     parser.add_argument("--keep-running", action=argparse.BooleanOptionalAction, default=None, help="keep server running via LaunchAgent when menu bar app quits")

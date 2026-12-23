@@ -76,14 +76,6 @@ struct GeneralTab: View {
                             .controlSize(.small)
                     }
                 }
-
-                Toggle("Browser Chat UI", isOn: Binding(
-                    get: { serverManager.config.ui },
-                    set: { value in
-                        serverManager.config.ui = value
-                        serverManager.saveConfig()
-                    }
-                ))
             }
 
             Section("CLI") {

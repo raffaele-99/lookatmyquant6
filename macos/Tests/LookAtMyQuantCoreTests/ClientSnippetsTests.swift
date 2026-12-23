@@ -10,7 +10,7 @@ final class ClientSnippetsTests: XCTestCase {
             modelId: "Qwen4-35B-A3B-LookAtMyQuant-14.0GB"
         )
         let ids = Set(snippets.map(\.id))
-        XCTAssertEqual(ids, ["claude-code", "codex-cli", "openai-python", "curl", "browser-chat"])
+        XCTAssertEqual(ids, ["claude-code", "codex-cli", "openai-python", "curl"])
 
         let claude = snippets.first { $0.id == "claude-code" }
         XCTAssertTrue(claude?.code.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:5267") == true)
@@ -23,26 +23,21 @@ final class ClientSnippetsTests: XCTestCase {
         let openai = snippets.first { $0.id == "openai-python" }
         XCTAssertTrue(openai?.code.contains("base_url=\"http://127.0.0.1:5267/v1\"") == true)
 
-        let browser = snippets.first { $0.id == "browser-chat" }
-        XCTAssertEqual(browser?.code, "http://127.0.0.1:5267/")
+        let curl = snippets.first { $0.id == "curl" }
+        XCTAssertTrue(curl?.code.hasPrefix("curl http://127.0.0.1:5267/v1/chat/completions ") == true)
     }
 
     func testNormalizesWildcardHostToLoopback() {
-        let snippets = ClientSnippets.all(host: "0.0.0.0", port: 9100, modelId: "test-model")
-        let browser = snippets.first { $0.id == "browser-chat" }
-        XCTAssertEqual(browser?.code, "http://127.0.0.1:9100/")
-
-        let ipv6Wildcard = ClientSnippets.all(host: "::", port: 9100, modelId: "test-model")
-        XCTAssertEqual(ipv6Wildcard.first { $0.id == "browser-chat" }?.code, "http://[::1]:9100/")
-
-        let ipv6Loopback = ClientSnippets.all(host: "::1", port: 9100, modelId: "test-model")
-        XCTAssertEqual(ipv6Loopback.first { $0.id == "browser-chat" }?.code, "http://[::1]:9100/")
-        XCTAssertTrue(ipv6Loopback.first { $0.id == "codex-cli" }?.code.contains("http://[::1]:9100/v1") == true)
-
-        var cfg = AppConfig(host: "::", port: 9100)
-        XCTAssertEqual(cfg.apiBaseURLString, "http://[::1]:9100/v1")
-        cfg.host = "::1"
-        XCTAssertEqual(cfg.apiBaseURLString, "http://[::1]:9100/v1")
+        for (host, loopback) in [("0.0.0.0", "127.0.0.1"), ("::", "[::1]"), ("::1", "[::1]")] {
+            let config = AppConfig(host: host, port: 9100)
+            let base = "http://\(loopback):9100"
+            XCTAssertEqual(config.apiBaseURLString, "\(base)/v1")
+            let snippets = ClientSnippets.all(host: host, port: config.port, modelId: "test-model")
+            for snippet in snippets {
+                let expected = snippet.id == "claude-code" ? base : config.apiBaseURLString
+                XCTAssertTrue(snippet.code.contains(expected), "\(snippet.id) should use \(expected)")
+            }
+        }
     }
 
     func testExecutableLocatorFindsConfiguredExecutable() throws {

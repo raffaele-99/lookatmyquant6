@@ -12,7 +12,7 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(config.host, "127.0.0.1")
         XCTAssertEqual(config.port, 5267)
         XCTAssertEqual(AppConfig.defaultPort, 5267)
-        XCTAssertTrue(config.ui)
+        XCTAssertEqual(config.apiBaseURLString, "http://127.0.0.1:5267/v1")
         XCTAssertEqual(config.context, 262_144)
         XCTAssertEqual(config.globalKv, "q8_0")
         XCTAssertEqual(config.reasoningEffort, "medium")
@@ -81,7 +81,6 @@ final class AppConfigTests: XCTestCase {
             "model_id",
             "host",
             "port",
-            "ui",
             "context",
             "global_kv",
             "reasoning_effort",
@@ -110,18 +109,34 @@ final class AppConfigTests: XCTestCase {
         XCTAssertTrue(rawObject["lamq6_bin"] is NSNull)
     }
 
+    func testLegacyConfigPreservesServerSettingsAndDropsRetiredKey() throws {
+        for value in [true, false] {
+            let json = """
+            {"ui": \(value), "port": 8123, "model_id": "local", "onboarding_completed": true}
+            """
+            let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
+            XCTAssertEqual(config, AppConfig(onboardingCompleted: true, modelId: "local", port: 8123))
+            XCTAssertEqual(config.buildServeArguments(), [
+                "serve", AppConfig.defaultModel, "--host", "127.0.0.1", "--port", "8123",
+                "--context", "262144", "--global-kv", "q8_0", "--reasoning-effort", "medium",
+                "--model-id", "local",
+            ])
+            let data = try JSONEncoder().encode(config)
+            let saved = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertNil(saved["ui"])
+        }
+    }
+
     func testDefensiveDecodingMissingAndExtraKeys() throws {
         let partialJSON = """
         {
           "port": 8123,
-          "ui": false,
           "future_unknown_field": "ignored"
         }
         """
         let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(partialJSON.utf8))
         XCTAssertEqual(decoded.schemaVersion, 1)
         XCTAssertEqual(decoded.port, 8123)
-        XCTAssertFalse(decoded.ui)
         XCTAssertEqual(decoded.host, "127.0.0.1")
         XCTAssertEqual(decoded.context, 262_144)
         XCTAssertEqual(decoded.globalKv, "q8_0")
@@ -168,7 +183,6 @@ final class AppConfigTests: XCTestCase {
         XCTAssertFalse(argsWithoutCache.contains("--gpu-expert-cache-mb"))
         XCTAssertFalse(argsWithoutCache.contains("--drafter"))
         XCTAssertFalse(argsWithoutCache.contains("--capacity"))
-        XCTAssertTrue(argsWithoutCache.contains("--ui"))
         XCTAssertTrue(argsWithoutCache.contains("q8_0"))
         XCTAssertEqual(config.effectiveServedModelId, "Qwen4-35B-A3B-LookAtMyQuant-14.0GB")
 
@@ -240,7 +254,6 @@ final class AppConfigTests: XCTestCase {
         XCTAssertTrue(argsAuto.contains("--capacity"))
         XCTAssertTrue(argsAuto.contains("80"))
         XCTAssertTrue(argsAuto.contains("--prompt-cache-dir"))
-        XCTAssertTrue(argsAuto.contains("--ui"))
 
         // Effective served model ID never prepends Swift- for Mistral 5 Nano
         config.modelId = nil

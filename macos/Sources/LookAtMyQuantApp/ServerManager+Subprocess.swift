@@ -198,10 +198,6 @@ extension ServerManager {
 
     // MARK: - Actions & Utilities
 
-    public func openChatInBrowser() {
-        NSWorkspace.shared.open(config.chatURL)
-    }
-
     public func copyAPIURL() {
         copyToPasteboard(config.apiBaseURLString, notice: "Copied \(config.apiBaseURLString)")
     }

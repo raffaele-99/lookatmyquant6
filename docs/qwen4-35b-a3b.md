@@ -19,7 +19,7 @@ For throughput and accuracy measurements, see [Benchmarks](benchmarks.md).
 
 ## Checkpoints
 
-Each tier ships in two storage editions with the same runtime memory usage:
+Each tier ships in two storage editions with the same runtime memory usage.
 
 - **Compact (default):** Bundles a 6.88 GB compressed n-gram table streamed via `mmap`.
 - **FullTable:** Uses the shared 40.96 GB BF16 n-gram table ([`Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-ngram-bf16)). Enable with a `-FullTable` repo or `--full-table`. Lowers held-out PopQA and SimpleQA factual KL by 5.6% to 27.1%.
@@ -36,35 +36,35 @@ Each tier ships in two storage editions with the same runtime memory usage:
 
 ### Disk-Streaming Splits (`qwen4-packed-1-split`)
 
-Split checkpoints keep dense layers, the output head, and hot routed experts in memory. Cold experts stream from read-only files through a reusable staging ring. The host LRU cache defaults to `0 MiB`.
+Split checkpoints keep dense layers, the output head, and hot routed experts in memory.
 
 - `5.3 GB` split: 1,956 hot experts in 4.59 GB memory.
 - `3.5 GB` split: 644 hot experts in 2.79 GB memory.
 
-Select routing behaviour with `--router-mode stock|balanced|fast`. Pass `--gpu-expert-cache-mb MB` to enable a dynamic GPU LRU expert pool. Split caching, pebbled prefill, and I/O details live in [Architecture](architecture.md#split-moe-and-n-gram-table-streaming).
+Use the [model and memory options](cli.md#model-and-memory) to configure routing and GPU cache size.
+See [Split-MoE and N-Gram Table Streaming](architecture.md#split-moe-and-n-gram-table-streaming) for cold expert reads.
 
 ### Native MTP Drafter
 
 Repository: [`Qwen4-35B-A3B-LookAtMyQuant-mtp`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-mtp) (373.6 MB, 3-bit `rtr3`).
 
-- Loads automatically on whole checkpoints and GPU-cached split checkpoints.
-- Uses `q8_0` drafter KV cache by default (override with `LAMQ_QWEN4_MTP_KV`).
-- Pass `--no-mtp` to disable, or `--mtp` to enable on uncached splits.
-- Adapts draft depth automatically (`1` to `7` on whole packs, `1` to `6` on splits). Pass `--draft-steps N` to lock a fixed length.
+The runtime loads MTP automatically on whole checkpoints and GPU-cached splits.
+See [Speculative Decoding](cli.md#speculative-decoding) for drafter options.
+See [Architecture](architecture.md#speculative-prompt-lookup-dinkelbach-mtp-and-resident-tree-verification) for adaptive draft depth.
 
 ### DFlash2 Drafter
 
 Repository: [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) (5-layer parallel block-diffusion drafter).
 
-- Enable with `--dflash2` or `--drafter dflash2`.
-- Uses a bounded 2,048-token sliding-window ring KV cache (`<= 10.6 MB` at 256K).
-- Outperforms native MTP on short whole-pack contexts (`4K` and `16K`).
+Use `--dflash2` or `--drafter dflash2` to select the [parallel drafter](architecture.md#dflash2-parallel-block-diffusion-drafting).
+Its 2,048-token sliding-window KV cache uses at most 10.6 MB at 256K.
+DFlash2 exceeds native MTP throughput on short whole-checkpoint contexts at 4K and 16K.
 
 ### Vision Encoder
 
 Repository: [`Qwen4-35B-A3B-LookAtMyQuant-vision`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-vision).
 
-The vision encoder downloads on demand when `--image` is passed. Select a tier with `--vision` and residency with `--vision-mode auto|offload|stream|resident|cpu`.
+The first [image request](cli.md#vision) downloads the selected encoder.
 
 | Tier | Size (MB) |
 |---|---:|
@@ -93,14 +93,14 @@ lamq6 serve shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-11.8GB --swift
 
 ## Memory Requirements
 
-Base active memory for `14.0GB` with native MTP loaded:
+The `14.0GB` checkpoint with native MTP uses the following base memory.
 
 - Streamed embeddings (`LAMQ_QWEN4_GPU_EMBED=0`): ~14.70 GB.
 - GPU-resident embeddings (`LAMQ_QWEN4_GPU_EMBED=1`): ~15.72 GB.
 
 See [Hardware-Aware Defaults](cli.md#hardware-aware-defaults) for automatic selection by Mac RAM.
 
-Approximate KV cache size by context length:
+The table gives approximate KV cache sizes by context length.
 
 | Context Length | `--global-kv q8_0` (Default) | `SympQ-E8` Live KV (`auto`) | `--global-kv q4_0` |
 |---|---:|---:|---:|
@@ -111,6 +111,11 @@ Approximate KV cache size by context length:
 
 `SympQ-E8` live KV (`~1.84x` vs `q8_0`) activates automatically when pending KV exceeds 88% of the Metal working set. Override with `LAMQ_QWEN4_LIVE_KV=e8|off`.
 
-A 24 GB Mac has a 19.07 GB default Metal working set. On 24 GB unified memory, `11.8 GB` reaches 256K with native MTP (`16.66 GB` peak) and `DFlash2` (`16.03 GB` peak). `14.0 GB` activates `SympQ-E8` automatically to fit 256K with native MTP. `3.5+17.1 GB` with a 4 GB GPU expert cache reaches 256K with native MTP at `11.85 GB` peak.
+A 24 GB Mac has a 19.07 GB default Metal working set.
+At 256K, the `11.8 GB` checkpoint peaks at 16.66 GB with native MTP.
+The same checkpoint peaks at 16.03 GB with `DFlash2`.
+The `14.0 GB` checkpoint activates `SympQ-E8` automatically to fit 256K with native MTP.
+The `3.5+17.1 GB` split reaches 256K with native MTP and a 4 GB GPU expert cache.
+Its peak is 11.85 GB.
 
 For CLI flags and server setup, see [CLI Reference](cli.md) and [HTTP Server](server.md).

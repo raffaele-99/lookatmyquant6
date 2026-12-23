@@ -1,4 +1,4 @@
-"""Tests for `lamq serve` (runtime_mlx/server.py) that need no model weights."""
+"""Tests for `lamq6 serve` that need no model weights."""
 from __future__ import annotations
 
 import http.client
@@ -245,10 +245,9 @@ def test_qwen4_alias_follows_the_current_model() -> None:
         engine = FakeEngine()
         engine.fmt = "qwen4-packed-1"
         engine.args = SimpleNamespace(context=context, reasoning_effort=effort)
-        with BoundedHTTPServer(("127.0.0.1", 0), make_handler(engine, primary, ui=True)) as srv:
+        with BoundedHTTPServer(("127.0.0.1", 0), make_handler(engine, primary)) as srv:
             threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
             port = srv.server_port
-            origin = {"Origin": f"http://127.0.0.1:{port}"}
             try:
                 for path in ("/models", "/v1/models"):
                     models = json.loads(_call(port, "GET", path)[2])["data"]
@@ -263,9 +262,9 @@ def test_qwen4_alias_follows_the_current_model() -> None:
                 for route, body in (("chat/completions", messages), ("messages", messages), ("responses", {"input": "hi"})):
                     path = f"/v1/{route}"
                     req = dict(body, model="Qwen4")
-                    status, _, raw = _call(port, "POST", path, req, origin)
+                    status, _, raw = _call(port, "POST", path, req)
                     assert status == 200 and json.loads(raw)["model"] == "Qwen4"
-                    status, _, raw = _call(port, "POST", path, dict(req, stream=True), origin)
+                    status, _, raw = _call(port, "POST", path, dict(req, stream=True))
                     assert status == 200
                     events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: {")]
                     first = events[0]
@@ -275,7 +274,6 @@ def test_qwen4_alias_follows_the_current_model() -> None:
                 for name in (primary, "unknown"):
                     status, _, raw = _call(port, "POST", "/v1/chat/completions", dict(messages, model=name))
                     assert status == 200 and json.loads(raw)["model"] == primary
-                assert _call(port, "POST", "/v1/chat/completions", dict(messages, model="stale"), origin)[0] == 409
             finally:
                 srv.shutdown()
 
@@ -324,118 +322,25 @@ def test_network_auth_and_generation_admission():
         srv.server_close()
 
 
-def test_ui_page_and_same_origin_requests(tmp_path):
-    from runtime_mlx.server import UI_DIR, UI_PAGE
-
+def test_inference_only_routes_and_origin_checks() -> None:
     job = {"messages": [{"role": "user", "content": "hi"}]}
-    if UI_PAGE.is_file():
-        ui_dir = UI_DIR
-    else:
-        ui_dir = tmp_path / "ui"
-        ui_dir.mkdir()
-        (ui_dir / "index.html").write_text(
-            '<!doctype html><html><head></head><body><script type="module" src="/ui/app.js"></script></body></html>',
-            encoding="utf-8",
-        )
-        (ui_dir / "app.js").write_text("export const ok = true;\n", encoding="utf-8")
-
-    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test", ui_dir=ui_dir))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    port = srv.server_port
-    own = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
-    try:
-        # Without --ui nothing changes: no page, no /ui assets, and even this server's own origin is refused.
-        assert _call(port, "GET", "/")[0] == 404
-        assert _call(port, "GET", "/ui/app.js")[0] == 404
-        assert _call(port, "POST", "/v1/chat/completions", job, own)[0] == 403
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test", ui=True, ui_dir=ui_dir))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    port = srv.server_port
-    own = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
-    try:
-        st, ctype, page = _call(port, "GET", "/")
-        assert st == 200 and ctype == "text/html; charset=utf-8" and b"/ui/app.js" in page
-        st_js, ctype_js, _ = _call(port, "GET", "/ui/app.js", headers=own)
-        assert st_js == 200 and ctype_js == "application/javascript; charset=utf-8"
-        # Verify UI page uses Referrer-Policy: same-origin and strict script-src 'self' CSP.
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    with BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test")) as srv:
+        threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+        port = srv.server_port
         try:
-            conn.request("GET", "/")
-            resp = conn.getresponse()
-            resp.read()
-            assert resp.getheader("Referrer-Policy") == "same-origin"
-            csp = resp.getheader("Content-Security-Policy") or ""
-            assert "script-src 'self'" in csp and "unsafe-inline" not in csp
+            for path in ("/", "/chat", "/ui/app.js", "/v1/tools", "/v1/integrations", "/v1/conversations", "/v1/runs/1"):
+                assert _call(port, "GET", path)[0] == 404, path
+            for path in ("/v1/tools/execute", "/v1/integrations/test", "/v1/conversations/1/runs", "/v1/runs/1/cancel"):
+                assert _call(port, "POST", path, {})[0] == 404, path
+            for path in ("/v1/conversations/1", "/v1/integrations"):
+                assert _call(port, "PATCH", path, {})[0] == 404, path
+            for origin in ("null", "https://example.invalid", f"http://127.0.0.1:{port}"):
+                headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+                assert _call(port, "POST", "/v1/chat/completions", job, headers)[0] == 403
+            assert _call(port, "GET", "/v1/models", headers={"Host": f"[::1]:{port}"})[0] == 200
+            assert _call(port, "GET", "/health", headers={"Host": "127.0.0.1:99999"})[0] == 403
         finally:
-            conn.close()
-        assert _call(port, "GET", "/", headers={"Host": "example.invalid"})[0] == 403
-
-        st, _, data = _call(port, "POST", "/v1/chat/completions", job, own)
-        assert st == 200 and json.loads(data)["choices"][0]["message"]["content"] == "Hello world"
-        # Safari/WebKit same-origin POST fallback when Origin is stripped to "null" alongside unforgeable Sec-Fetch-Site: same-origin
-        assert _call(port, "POST", "/v1/chat/completions", job, {"Origin": "null", "Sec-Fetch-Site": "same-origin"})[0] == 200
-        assert _call(port, "POST", "/v1/chat/completions", job, {"Origin": "null", "Sec-Fetch-Site": "Same-Origin"})[0] == 200
-        assert _call(port, "POST", "/v1/chat/completions", {**job, "model": "test"}, own)[0] == 200
-        old_chat = {**job, "model": "previous-model"}
-        st, _, data = _call(port, "POST", "/v1/chat/completions", old_chat, own)
-        assert st == 409 and json.loads(data)["error"]["type"] == "model_changed"
-        assert _call(port, "POST", "/v1/chat/completions", old_chat)[0] == 200
-        assert _call(port, "GET", "/v1/models", headers={"Origin": f"http://127.0.0.1:{port}"})[0] == 200
-        ipv6 = {"Host": f"[::1]:{port}", "Origin": f"http://[::1]:{port}"}
-        assert _call(port, "GET", "/v1/models", headers=ipv6)[0] == 200
-
-        refused = [
-            {"Origin": "https://example.invalid"},
-            {"Origin": "null"},
-            {"Origin": "null", "Sec-Fetch-Site": "cross-site"},
-            {"Origin": "null", "Sec-Fetch-Site": "same-site"},
-            {"Origin": "null", "Sec-Fetch-Site": "none"},
-            {"Origin": f"https://127.0.0.1:{port}"},
-            {"Origin": f"http://localhost:{port}"},  # does not name the Host the request was sent to
-            {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "cross-site"},
-            {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-site"},
-            # A rebinding name: Origin and Host agree, but the Host is not loopback.
-            {"Origin": f"http://rebind.example.invalid:{port}", "Host": f"rebind.example.invalid:{port}"},
-        ]
-        for headers in refused:
-            assert _call(port, "POST", "/v1/chat/completions", job, headers)[0] == 403, headers
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    # On a network listener the page loads without the key, but its API calls still need it.
-    srv = BoundedHTTPServer(
-        ("127.0.0.1", 0),
-        make_handler(FakeEngine(), "test", api_key="test-key", loopback=False, ui=True, ui_dir=ui_dir),
-    )
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    port = srv.server_port
-    own = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
-    try:
-        assert _call(port, "GET", "/")[0] == 200
-        assert _call(port, "POST", "/v1/chat/completions", job, own)[0] == 401
-        assert _call(port, "POST", "/v1/chat/completions", job, {**own, "Authorization": "Bearer test-key"})[0] == 200
-        assert _call(port, "GET", "/health", headers={"Origin": "https://example.invalid", "Authorization": "Bearer test-key"})[0] == 403
-
-        # A TLS proxy preserves the browser's Host while forwarding HTTP to the backend.
-        public = {"Host": "chat.example.test:8443", "Origin": "https://chat.example.test:8443",
-                  "Sec-Fetch-Site": "same-origin"}
-        auth = {"Authorization": "Bearer test-key"}
-        assert _call(port, "GET", "/", headers={"Host": public["Host"]})[0] == 200
-        assert _call(port, "POST", "/v1/chat/completions", job, public)[0] == 401
-        assert _call(port, "POST", "/v1/chat/completions", job, {**public, **auth})[0] == 200
-        default_tls = {"Host": "chat.example.test:443", "Origin": "https://chat.example.test"}
-        assert _call(port, "GET", "/v1/models", headers={**default_tls, **auth})[0] == 200
-        for origin in ("http://chat.example.test:8443", "https://chat.example.test", "https://other.example.test:8443"):
-            assert _call(port, "POST", "/v1/chat/completions", job, {**public, **auth, "Origin": origin})[0] == 403
-        assert _call(port, "GET", "/health", headers={"Host": public["Host"], **auth})[0] == 200
-    finally:
-        srv.shutdown()
-        srv.server_close()
+            srv.shutdown()
 
 
 def test_engine_keeps_a_model_thread_across_clients():
@@ -1257,12 +1162,11 @@ def test_status_lifecycle_and_cache_clear() -> None:
             model_id="qwen4-test",
             host="127.0.0.1",
             port=0,
-            ui_enabled=True,
             phase="downloading",
         )
         state.set_download(active=True, completed_bytes=500, total_bytes=1000, current_file="shard-0.safetensors")
 
-        srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(None, "qwen4-test", ui=True, state=state))
+        srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(None, "qwen4-test", state=state))
         state.port = srv.server_port
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         port = srv.server_port
@@ -2395,7 +2299,7 @@ def main() -> None:
     test_normalize_messages()
     test_http_round_trip()
     test_network_auth_and_generation_admission()
-    test_ui_page_and_same_origin_requests()
+    test_inference_only_routes_and_origin_checks()
     test_engine_keeps_a_model_thread_across_clients()
     test_anthropic_messages_endpoint()
     test_openai_responses_endpoint()

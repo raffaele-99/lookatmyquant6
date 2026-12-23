@@ -99,13 +99,6 @@ public enum ClientSnippets {
                   }'
                 """
             ),
-            ClientSnippet(
-                id: "browser-chat",
-                title: "Browser Chat",
-                subtitle: "Web UI",
-                iconName: "globe",
-                code: "\(baseURL)/"
-            ),
         ]
     }
 }

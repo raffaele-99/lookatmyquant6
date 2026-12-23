@@ -172,7 +172,6 @@ public struct ServerStatus: Codable, Equatable, Sendable {
     public let deviceName: String?
     public let host: String?
     public let port: Int?
-    public let uiEnabled: Bool
     public let contextLength: Int?
     public let kvMode: String?
     public let embedMode: String?
@@ -203,7 +202,6 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         deviceName: String? = nil,
         host: String? = nil,
         port: Int? = nil,
-        uiEnabled: Bool = false,
         contextLength: Int? = nil,
         kvMode: String? = nil,
         embedMode: String? = nil,
@@ -233,7 +231,6 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         self.deviceName = deviceName
         self.host = host
         self.port = port
-        self.uiEnabled = uiEnabled
         self.contextLength = contextLength
         self.kvMode = kvMode
         self.embedMode = embedMode
@@ -265,7 +262,6 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         case deviceName = "device_name"
         case host
         case port
-        case uiEnabled = "ui_enabled"
         case contextLength = "context_length"
         case kvMode = "kv_mode"
         case embedMode = "embed_mode"
@@ -303,7 +299,6 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         self.deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
         self.host = try c.decodeIfPresent(String.self, forKey: .host)
         self.port = try c.decodeIfPresent(Int.self, forKey: .port)
-        self.uiEnabled = try c.decodeIfPresent(Bool.self, forKey: .uiEnabled) ?? false
         self.contextLength = try c.decodeIfPresent(Int.self, forKey: .contextLength) ?? nil
         self.kvMode = try c.decodeIfPresent(String.self, forKey: .kvMode)
         self.embedMode = try c.decodeIfPresent(String.self, forKey: .embedMode)

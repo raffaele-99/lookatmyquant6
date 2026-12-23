@@ -153,11 +153,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let openChatItem = NSMenuItem(title: "Open Chat", action: #selector(menuOpenChat), keyEquivalent: "")
-        openChatItem.target = self
-        openChatItem.isEnabled = serverManager.config.ui && serverManager.uiState.isReadyOrBusy
-        menu.addItem(openChatItem)
-
         let copyAPIItem = NSMenuItem(title: "Copy API URL", action: #selector(menuCopyAPIURL), keyEquivalent: "")
         copyAPIItem.target = self
         menu.addItem(copyAPIItem)
@@ -200,10 +195,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func menuReloadModel() {
         Task { await serverManager.reloadModel() }
-    }
-
-    @objc private func menuOpenChat() {
-        serverManager.openChatInBrowser()
     }
 
     @objc private func menuCopyAPIURL() {

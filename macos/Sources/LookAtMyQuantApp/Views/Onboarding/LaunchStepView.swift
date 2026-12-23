@@ -97,23 +97,14 @@ struct LaunchStepView: View {
                 }
 
                 if serverManager.uiState.isReadyOrBusy {
-                    HStack(spacing: 10) {
-                        if serverManager.config.ui {
-                            Button("Open Chat") {
-                                serverManager.openChatInBrowser()
-                            }
-                            .buttonStyle(.borderedProminent)
+                    Button(copiedAPI ? "Copied" : "Copy API URL") {
+                        serverManager.copyAPIURL()
+                        copiedAPI = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                            copiedAPI = false
                         }
-
-                        Button(copiedAPI ? "Copied" : "Copy API URL") {
-                            serverManager.copyAPIURL()
-                            copiedAPI = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                                copiedAPI = false
-                            }
-                        }
-                        .buttonStyle(.bordered)
                     }
+                    .buttonStyle(.borderedProminent)
                 }
             }
         }

@@ -38,9 +38,9 @@ from .management import (
     _engine_drafter_name,
     _normalize_effort_for_engine,
     _offline_prompt_cache_telemetry,
+    engine_vision_supported,
 )
 from .protocols import EFFORTS, _is_loopback, server_log
-from .runs import engine_vision_supported
 
 DEFAULT_PORT = 5267
 
@@ -215,7 +215,6 @@ class ServerState:
         model_id: str | None = "",
         host: str = "127.0.0.1",
         port: int = 0,
-        ui_enabled: bool = False,
         swift_overlay: bool = False,
         capacity: int = DEFAULT_CAPACITY,
         phase: str = "ready",
@@ -233,7 +232,6 @@ class ServerState:
         self.target_model: str | None = None
         self.host = host
         self.port = port
-        self.ui_enabled = ui_enabled
         self.management_enabled = _is_loopback(host) if management_enabled is None else bool(management_enabled)
         self.swift_overlay = bool(swift_overlay)
         self.phase = phase
@@ -445,7 +443,7 @@ class ServerState:
                 "current_file": self.download_current_file,
             }
             model_spec, model_id, target_model = self.model, self.model_id, self.target_model
-            host, port, ui_enabled = self.host, self.port, self.ui_enabled
+            host, port = self.host, self.port
             management_enabled = self.management_enabled
             swift_overlay = self.swift_overlay
             cfg_pc_dir, cfg_pc_gb = self.prompt_cache_dir, self.prompt_cache_gb
@@ -534,7 +532,6 @@ class ServerState:
             "device_name": dev_name,
             "host": host,
             "port": port,
-            "ui_enabled": ui_enabled,
             "management_enabled": management_enabled,
             "context_length": getattr(args, "context", None) if args is not None else None,
             "vision_supported": engine_vision_supported(engine),
@@ -752,15 +749,6 @@ class BoundedHTTPServer(ThreadingHTTPServer):
         finally:
             self._connections.release()
 
-    def server_close(self) -> None:
-        try:
-            super().server_close()
-        finally:
-            ctx = getattr(self.RequestHandlerClass, "ctx", None)
-            close_fn = getattr(ctx, "close", None)
-            if callable(close_fn):
-                close_fn()
-
 
 def add_serve_args(p: argparse.ArgumentParser) -> None:
     """Register CLI flags for `lamq6 serve`."""
@@ -814,7 +802,6 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
         choices=VALID_CAPACITIES,
         help="inference duty-cycle capacity percentage (20-100 in 10%% steps, default 100)",
     )
-    p.add_argument("--ui", action="store_true", help="serve a browser chat page at / and accept that page's same-origin requests")
 
 
 def _install_shutdown_signals(srv: BoundedHTTPServer, stop_event: threading.Event) -> list[tuple[int, Any]]:
@@ -918,7 +905,6 @@ def serve(args: argparse.Namespace) -> int:
         model_id=model_id,
         host=args.host,
         port=args.port,
-        ui_enabled=bool(args.ui),
         swift_overlay=swift_enabled,
         capacity=capacity,
         phase="starting",
@@ -939,7 +925,6 @@ def serve(args: argparse.Namespace) -> int:
         model_id,
         api_key=api_key,
         loopback=loopback,
-        ui=args.ui,
         state=state,
         lifecycle=lifecycle,
     )
@@ -986,10 +971,6 @@ def serve(args: argparse.Namespace) -> int:
                     f"serving {model_id!r} on http://{address}:{srv.server_port}/v1 (context {args.context}, "
                     f"reasoning_effort {args.reasoning_effort}, {', '.join(samp_parts)}{batch_note}{cap_note})"
                 )
-                if args.ui and loopback:
-                    server_log(f"chat page on http://{address}:{srv.server_port}/")
-                elif args.ui:
-                    server_log("browser chat enabled at / on your HTTPS proxy")
             except BaseException as exc:
                 state.set_phase("error", error=str(exc))
                 load_error.append(exc)
@@ -1005,10 +986,8 @@ def serve(args: argparse.Namespace) -> int:
         finally:
             stop_event.set()
             _restore_signals(prev_signals)
-            handler.ctx.close_runs()
             loader.join(timeout=5.0)
             lifecycle.close_all()
-            handler.ctx.close()
 
     if load_error:
         raise load_error[0]

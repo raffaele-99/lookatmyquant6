@@ -8,13 +8,13 @@ final class TailscaleServiceTests: XCTestCase {
         {
           "BackendState": "Running",
           "Self": {
-            "DNSName": "mac-mini.tail1234.ts.net."
+            "DNSName": "node.example.test."
           }
         }
         """
         let parsed = TailscaleService.parseStatusJSON(Data(json.utf8))
         XCTAssertTrue(parsed.running)
-        XCTAssertEqual(parsed.dnsName, "mac-mini.tail1234.ts.net")
+        XCTAssertEqual(parsed.dnsName, "node.example.test")
     }
 
     func testParseStatusJSONStopped() {
@@ -29,7 +29,7 @@ final class TailscaleServiceTests: XCTestCase {
         {
           "TCP": {"443": {"HTTPS": true}},
           "Web": {
-            "mac-mini.tail1234.ts.net:443": {
+            "node.example.test:443": {
               "Handlers": {
                 "/": {"Proxy": "http://127.0.0.1:5267"}
               }
@@ -40,7 +40,7 @@ final class TailscaleServiceTests: XCTestCase {
         let parsed = TailscaleService.parseServeStatusJSON(Data(json.utf8), targetPort: 5267)
         XCTAssertTrue(parsed.isServing)
         XCTAssertEqual(parsed.activeHTTPSPort, 443)
-        XCTAssertEqual(parsed.serveURL, "https://mac-mini.tail1234.ts.net")
+        XCTAssertEqual(parsed.serveURL, "https://node.example.test")
         XCTAssertEqual(parsed.occupiedHTTPSPorts, [443])
     }
 
@@ -48,7 +48,7 @@ final class TailscaleServiceTests: XCTestCase {
         let json = """
         {
           "Web": {
-            "mac-mini.tail1234.ts.net:443": {
+            "node.example.test:443": {
               "Handlers": {
                 "/": {"Proxy": "http://127.0.0.1:8080"}
               }

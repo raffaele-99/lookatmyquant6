@@ -32,13 +32,6 @@ struct ClientsTab: View {
                     HStack {
                         Text(snippet.title)
                         Spacer()
-                        if snippet.id == "browser-chat" {
-                            Button("Open") {
-                                serverManager.openChatInBrowser()
-                            }
-                            .controlSize(.small)
-                            .disabled(!serverManager.config.ui || !serverManager.uiState.isReadyOrBusy)
-                        }
                         Button(copiedId == snippet.id ? "Copied" : "Copy") {
                             serverManager.copyToPasteboard(snippet.code)
                             copiedId = snippet.id

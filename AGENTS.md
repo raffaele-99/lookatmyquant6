@@ -4,7 +4,10 @@
 
 This repository is `LookAtMyQuant-6` (`lamq6`), an Apple Silicon MLX fork of `ShinMegamiBoson/lookatmyquant`.
 
-- Focus on Apple Silicon MLX performance, memory efficiency, and native macOS usability for `Qwen4-35B-A3B` and `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B`).
+- Optimise Apple Silicon MLX performance and memory use for `Qwen4-35B-A3B` and `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B`).
+- Keep the CLI, inference server, and native macOS menu bar app easy to use.
+- Keep HTTP endpoints limited to inference, tokenisation, telemetry, and server management.
+- Keep browser clients, conversation storage, agent runs, and tool execution in separate repositories.
 - Keep `lamq6` as the sole CLI entry point in `pyproject.toml`.
 - Keep the repository pure Apple Silicon MLX with zero PyTorch or CUDA runtime dependencies.
 - Keep `macos/` zero-dependency Swift 6 with `prompt_cache_dir` defaulting to off and zero personal paths.
@@ -12,11 +15,11 @@ This repository is `LookAtMyQuant-6` (`lamq6`), an Apple Silicon MLX fork of `Sh
 
 ## Documentation Architecture
 
-Keep `README.md` concise. README is **purely:** overview, performance summary, install, minimal usage, docs index, and license.
+Keep `README.md` concise. Include only the overview, performance summary, installation, minimal usage, documentation index, and licence.
 
 Do not move technical references, flag lists, or benchmark tables into `README.md`.
 
-Each documentation topic has one canonical file under `docs/`. Link to the canonical section instead of repeating content across files:
+Each documentation topic has one canonical file under `docs/`. Link to the canonical section instead of repeating content across files.
 
 - `docs/cli.md`: Subcommands, hardware-aware defaults, shared CLI options, environment variables, and Python API.
 - `docs/server.md`: `lamq6 serve`, external SSD procedure, HTTP endpoints, disk prompt cache behaviour, server-only options, and security.
@@ -63,7 +66,7 @@ Write all technical documentation in ASD-STE100 style.
 ### Defaults Over Flag Sprawl
 
 - Build hardware-aware settings into the binary instead of documenting long CLI commands.
-- Keep flags opt-in only when they choose user storage paths (`--prompt-cache-dir`) or expose extra surfaces (`--ui`).
+- Require explicit storage paths for optional features such as the disk prompt cache (`--prompt-cache-dir`).
 - Never default large caches or temporary files to the internal SSD without explicit user configuration.
 
 ### Modularity and Reusability
@@ -77,13 +80,13 @@ Write all technical documentation in ASD-STE100 style.
 ### Keep Docs in Sync
 
 - When a code change alters flags, defaults, environment variables, modules, or kernels, update the canonical doc immediately.
-- Do not leak personal filesystem paths (`/Users/...`, personal volume names) into tracked files.
+- Keep personal paths, volume names, tailnet hostnames, and secrets out of tracked files.
 
 ## Verification Checklist
 
 ### Python MLX Tests (No PyTorch in `.venv`)
 
-Run the full test suite after Python code changes:
+Run the full test suite after Python code changes.
 
 ```sh
 .venv/bin/pytest
@@ -91,16 +94,16 @@ Run the full test suite after Python code changes:
 
 ### Native macOS App Tests and Packaging
 
-Run Swift tests and rebuild the signed app bundle after `macos/` or shared config changes:
+Run Swift tests and rebuild the signed app bundle after `macos/` or shared configuration changes.
 
 ```sh
-cd macos && swift test && bash build_app.sh
+(cd macos && swift test && bash build_app.sh)
 codesign --verify --deep --strict macos/dist/LookAtMyQuant-6.app
 ```
 
 ### Documentation Audit
 
-Verify these conditions after any documentation edit:
+Verify these conditions after any documentation edit.
 
 - Zero broken relative links or heading anchors across `README.md`, `AGENTS.md`, and `docs/`.
 - Zero prose sentences over 20 words or containing semicolons.

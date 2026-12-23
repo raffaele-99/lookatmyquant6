@@ -86,7 +86,6 @@ def test_config_round_trip_and_ssd_safe_defaults(tmp_path: Path) -> None:
     assert cfg.swift_overlay is False
     assert cfg.model.endswith("-14.0GB")
     assert cfg.port == 5267
-    assert cfg.ui is True
 
     import argparse
     from runtime_mlx.server import DEFAULT_PORT, add_serve_args
@@ -106,6 +105,18 @@ def test_config_round_trip_and_ssd_safe_defaults(tmp_path: Path) -> None:
     assert partial.prompt_cache_dir == "/Volumes/Data/cache"
     assert partial.model.endswith("-18.6GB")
     assert partial.global_kv == "q8_0"
+
+
+def test_legacy_service_config_ignores_retired_keys(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    for enabled in (True, False):
+        cfg_path.write_text(json.dumps({"ui": enabled, "model": "custom-model", "port": 9000}), encoding="utf-8")
+        cfg = load_config(cfg_path, ram_gb=24.0)
+        assert cfg.model == "custom-model"
+        assert cfg.port == 9000
+        assert "ui" not in cfg.to_dict()
+        save_config(cfg, cfg_path)
+        assert "ui" not in json.loads(cfg_path.read_text(encoding="utf-8"))
 
 
 def test_external_volume_guard(tmp_path: Path) -> None:
@@ -219,7 +230,6 @@ def test_plist_generation_and_serve_argv(tmp_path: Path) -> None:
     assert "--full-table" in argv
     assert "--router-mode" in argv and "balanced" in argv
     assert "--swift" not in argv
-    assert "--ui" in argv
 
     cfg.swift_overlay = True
     assert "--swift" in build_serve_argv(cfg)
@@ -295,8 +305,11 @@ def test_service_cli_install_status_start_stop_uninstall(tmp_path: Path, capsys)
         patch.dict(os.environ, env, clear=False),
         patch("runtime_mlx.service.platform.system", return_value="Darwin"),
         patch("runtime_mlx.service._run_launchctl", side_effect=fake_launchctl),
+        patch("runtime_mlx.service._is_menu_bar_app_running", return_value=False),
+        patch("runtime_mlx.service.query_tailscale_state") as tailscale,
         patch("runtime_mlx.service.fetch_server_status", return_value=None),
     ):
+        tailscale.return_value.to_dict.return_value = {"installed": False}
         rc = cli_main([
             "service", "install",
             "--model", "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
@@ -567,7 +580,6 @@ def test_mistral5_service_config_argv_and_cli(tmp_path: Path) -> None:
         model_id="nano-24",
         host="127.0.0.1",
         port=5267,
-        ui=True,
         context=131072,
         global_kv="q4_0",
         reasoning_effort="high",
@@ -604,7 +616,6 @@ def test_mistral5_service_config_argv_and_cli(tmp_path: Path) -> None:
     assert "--top-p" in argv_auto and "0.9" in argv_auto
     assert "--top-k" in argv_auto and "40" in argv_auto
     assert "--prompt-cache" in argv_auto and "--prompt-cache-dir" in argv_auto and "--prompt-cache-gb" in argv_auto
-    assert "--ui" in argv_auto
 
     # Explicit preset, cache_gb, and --no-mtp
     loaded.preset = "24gb_mac"

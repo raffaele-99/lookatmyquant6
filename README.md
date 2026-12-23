@@ -13,14 +13,16 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-mobile-dark.png">
   <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mistral5-mobile.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-dark.png">
-  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 10.8 GB split (24 GB quant). At 16K, LamQ6 decoded 24.39× faster and prefilled 1.91× faster, scaling to 256K at 14.40 tokens/s.">
+  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 10.8 GB split (24 GB quant). At 16K, LamQ6 decoded 24.39× faster and prefilled 1.91× faster. LamQ6 decoded 14.40 tokens/s at 256K.">
 </picture>
 
 ## LamQ6
 
 **LamQ6** is a specialised fork of [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant).
 
-It focuses solely on optimising Qwen4's performance on a baseline M6.
+It runs Qwen4-35B-A3B and Mistral 5 Nano on Apple Silicon with MLX.
+Use the `lamq6` CLI for local generation and HTTP inference.
+The native macOS menu bar app manages the server.
 
 > [!NOTE]
 > If you want pure speed and don't care about quality, you shouldn't use this fork.
@@ -29,20 +31,22 @@ It focuses solely on optimising Qwen4's performance on a baseline M6.
 
 ## Performance
 
-Detailed performance numbers are in [Benchmarks](docs/benchmarks.md).
+On a 24 GB M6 Mac mini, the 11.8 GB Qwen4 checkpoint decodes 50.8 tokens/s at 256K with MTP.
+See [Benchmarks](docs/benchmarks.md) for measurements and test conditions.
 
-## Offloading
+### Offloading
 
-Since these memory-saving methods rely on SSD offloading, I would recommend running everything off of an external SSD to prevent wearing down your internal drive. An external drive is easier to replace than an internal one.
+I recommend an [external SSD](docs/server.md#external-ssd-procedure) to reduce internal drive wear during offloading.
+An external drive is easier to replace than an internal one.
 
 > [!TIP]
-> If you connect over Thunderbolt 4, there should not be any speed decrease. 
+> If you connect over Thunderbolt 4, there should not be any speed decrease.
 
 ---
 
 ## Install
 
-No dependencies.
+Use Python 3.10 or later on an Apple Silicon Mac.
 
 ```sh
 git clone https://github.com/raffaele-99/lookatmyquant6.git
@@ -51,78 +55,51 @@ uv venv --python 3.12 && source .venv/bin/activate
 uv pip install -e .
 ```
 
-*(Standard `pip install -e .` works too.)*
+You can also use `python -m pip install -e .` in an active virtual environment.
 
 ---
 
-## Usage 
+## Usage
 
-Installation carries a `lamq6` binary. You can use this to both generate locally and to serve a model over HTTP.
+Choose a [Qwen4](docs/qwen4-35b-a3b.md#checkpoints) or [Mistral 5 Nano](docs/mistral5-nano.md#checkpoints) checkpoint.
+`lamq6` selects [defaults](docs/cli.md#hardware-aware-defaults) for your Mac.
 
-Some things:
-- You'll need to pick a model. Valid `<model>` strings are listed [upstream](https://github.com/ShinMegamiBoson/lookatmyquant).
-- By default, the binary will check your Mac's hardware to auto-adjust some settings at runtime.
-  - See [CLI & Python API](docs/cli.md#hardware-aware-defaults) for all defaults and options.
-- You can also install the optional [macOS menu bar app](#macos-menu-bar-app) to manage the server outside of the CLI.
-
-### Generating 
-
-You can generate directly in the CLI:
+### Local generation
 
 ```sh
-lamq6 generate <model> -p "What is 17 times 23? Show all reasoning steps."
+MODEL="shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB"
+lamq6 generate "$MODEL" -p "What is 17 times 23? Show all reasoning steps."
 ```
 
+### HTTP inference
 
-### Serving
-
-The CLI offers a server with both OpenAI and Anthropic endpoints.
+Start the [OpenAI and Anthropic endpoints](docs/server.md#endpoints) with the same checkpoint.
 
 ```sh
-lamq6 serve <model>
+lamq6 serve "$MODEL"
 ```
 
-You can enable prompt caching by passing your desired cache location. 
-
-```sh
-lamq6 serve <model> --prompt-cache-dir /path/to/prompt-cache
-```
-
-**I strongly recommend doing this**. You will lose a lot of performance without prompt caching. 
-
+I strongly recommend the [disk prompt cache](docs/server.md#disk-prompt-cache) for repeated prompts.
 
 ### macOS Menu Bar App
 
-After installing the CLI, you can build and install the native macOS menu bar app (`LookAtMyQuant-6.app`) with:
+After installing the CLI, build and install `LookAtMyQuant-6.app`.
 
 ```sh
 lamq6 app --build --install
 ```
 
-See [macOS App & Service](docs/macos-app.md) for further details.
-
-
-### Python API
-
-```python
-from runtime_mlx import Runtime
-
-rt = Runtime.load("shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB")
-for chunk in rt.stream("Solve 3x + 4y = 31 and 5x - 2y = 17.", max_tokens=1536):
-    print(chunk.text, end="", flush=True)
-```
+Copy the API URL from the menu bar to connect a client.
 
 ---
 
 ## Documentation
 
-Upstream had a lot of technical documentation inside the README. I've not followed that choice.
-
 | Guide | What it covers |
 |---|---|
-| [CLI & Python API](docs/cli.md) | `lamq6` subcommands, hardware defaults, environment variables, and Python API |
-| [HTTP Server (`lamq6 serve`)](docs/server.md) | OpenAI/Anthropic/Responses endpoints, external SSD setup, streaming disk prompt cache, options, and security |
-| [macOS App & Service](docs/macos-app.md) | `LookAtMyQuant-6.app` menu bar UI, onboarding, Start on Login, and `lamq6 service` |
+| [CLI & Python API](docs/cli.md) | Commands, hardware defaults, environment variables, Python API |
+| [HTTP Server (`lamq6 serve`)](docs/server.md) | Inference, management, external SSD, disk prompt cache, security |
+| [macOS App & Service](docs/macos-app.md) | Onboarding, API clients, login options, `lamq6 service` |
 | [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md) | Checkpoints, companion packages, KV memory budgets, and usage |
 | [Mistral 5 Nano (95B-A7B)](docs/mistral5-nano.md) | NemoChonk-Nano checkpoints, streaming presets, MTP, vision, and KV budgets |
 | [Benchmarks](docs/benchmarks.md) | Apple M6 `lamq6` speed, Alibaba API accuracy, and peak RAM across 4K to 256K |
@@ -130,6 +107,6 @@ Upstream had a lot of technical documentation inside the README. I've not follow
 
 ---
 
-## Upstream & License
+## Upstream & Licence
 
 Forked from [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant) under the [MIT License](LICENSE). Research papers and published checkpoints live at [lookatmyquant.com](https://lookatmyquant.com/) and [Hugging Face (`shinmegamiboson`)](https://huggingface.co/shinmegamiboson).

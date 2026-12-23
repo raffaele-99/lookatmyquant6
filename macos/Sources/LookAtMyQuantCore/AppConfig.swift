@@ -24,7 +24,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var modelId: String?
     public var host: String
     public var port: Int
-    public var ui: Bool
     public var context: Int
     public var globalKv: String
     public var reasoningEffort: String
@@ -56,7 +55,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         modelId: String? = nil,
         host: String = "127.0.0.1",
         port: Int = AppConfig.defaultPort,
-        ui: Bool = true,
         context: Int = 262_144,
         globalKv: String = "q8_0",
         reasoningEffort: String = "medium",
@@ -86,7 +84,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.modelId = modelId
         self.host = host
         self.port = port
-        self.ui = ui
         self.context = context
         self.globalKv = globalKv
         self.reasoningEffort = reasoningEffort
@@ -118,7 +115,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case modelId = "model_id"
         case host
         case port
-        case ui
         case context
         case globalKv = "global_kv"
         case reasoningEffort = "reasoning_effort"
@@ -153,7 +149,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.modelId = try c.decodeIfPresent(String.self, forKey: .modelId)
         self.host = try c.decodeIfPresent(String.self, forKey: .host) ?? defaults.host
         self.port = try c.decodeIfPresent(Int.self, forKey: .port) ?? defaults.port
-        self.ui = try c.decodeIfPresent(Bool.self, forKey: .ui) ?? defaults.ui
         self.context = try c.decodeIfPresent(Int.self, forKey: .context) ?? defaults.context
         self.globalKv = try c.decodeIfPresent(String.self, forKey: .globalKv) ?? defaults.globalKv
         self.reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? defaults.reasoningEffort
@@ -187,7 +182,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         try c.encode(modelId, forKey: .modelId)
         try c.encode(host, forKey: .host)
         try c.encode(port, forKey: .port)
-        try c.encode(ui, forKey: .ui)
         try c.encode(context, forKey: .context)
         try c.encode(globalKv, forKey: .globalKv)
         try c.encode(reasoningEffort, forKey: .reasoningEffort)
@@ -261,10 +255,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         "\(localBaseURL.absoluteString)/v1"
     }
 
-    public var chatURL: URL {
-        localBaseURL.appendingPathComponent("")
-    }
-
     public var statusURL: URL {
         localBaseURL.appendingPathComponent("v1/status")
     }
@@ -319,9 +309,6 @@ public struct AppConfig: Codable, Equatable, Sendable {
         args.append(contentsOf: ["--reasoning-effort", reasoningEffort])
         if let modelId, !modelId.isEmpty {
             args.append(contentsOf: ["--model-id", modelId])
-        }
-        if ui {
-            args.append("--ui")
         }
         if isNano {
             if let preset = Self.normalizedPreset(preset) {

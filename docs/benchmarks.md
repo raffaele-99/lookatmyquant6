@@ -2,17 +2,24 @@
 
 ## Overview
 
-This document records speed, accuracy, and peak memory for `Qwen4-35B-A3B` and `Mistral 5 Nano` on a 24 GB Apple M6 Mac mini. `Qwen4-35B-A3B` runs use commit `860b11b` with default settings. `Mistral 5 Nano` runs use commit `fc61556` with default settings. Checkpoint details and memory budgets live in [qwen4-35b-a3b.md](qwen4-35b-a3b.md) and [mistral5-nano.md](mistral5-nano.md).
+These tests measure speed, accuracy, and peak unified memory on a 24 GB Apple M6 Mac mini.
+Both models use the default `lamq6` settings for the specified commit.
+
+- [Qwen4-35B-A3B](qwen4-35b-a3b.md) uses `860b11b8826ad1c71ecebc32a9ec50a1f326dbf3`.
+- [Mistral 5 Nano](mistral5-nano.md) uses `fc615565f42e42e4ffbfeb12b8a6905889c3c329`.
 
 ## Methodology
 
 ### Speed and Memory
 
-Speed and memory is measured by creating a markdown file with a set of increasingly difficult tasks and setting a `/goal`-style objective for the model to complete every task in that file. We do this because short prompts hide how speed and unified memory behave as context grows.
+The test gives the model a Markdown file of increasingly difficult tasks.
+A `/goal` instruction asks the model to complete every task.
+This measures throughput and unified memory use as the context grows.
 
 ### Accuracy
 
-We measure accuracy by comparing `lamq6` against Alibaba Cloud's official `/completions` endpoint on identical prompts and contexts. We assume Alibaba serves BF16 weights. Comparing directly against the official paid provider shows how closely local quantised serving matches the presumed "official" service.
+We measure accuracy by comparing `lamq6` against Alibaba Cloud's official `/completions` endpoint on identical prompts and contexts.
+We assume Alibaba serves BF16 weights.
 
 ### Metrics
 
@@ -50,7 +57,7 @@ We measure accuracy by comparing `lamq6` against Alibaba Cloud's official `/comp
 
 ### Upstream Baseline
 
-Stock upstream (`aa7247b`) runs the `11.8 GB` checkpoint with default settings on the same machine. Upstream does not support DFlash2. At 256K, upstream stalls in SSD swap during decode.
+Upstream commit `aa7247bad105d4e4c97624fc9c8fba9004060bc7` runs the `11.8 GB` checkpoint with default settings on the same machine. Upstream does not support DFlash2. At 256K, upstream stalls in SSD swap during decode.
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Top-1 | Top-5 | Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|
@@ -63,7 +70,7 @@ Stock upstream (`aa7247b`) runs the `11.8 GB` checkpoint with default settings o
 
 ## Mistral 5 Nano (`24 GB` Checkpoint)
 
-These runs measure `Mistral-5-Nano-LookAtMyQuant-24GB` with `mtp_rtr2` on the same 24 GB Apple M6 Mac mini. Runs use commit `fc61556` with default settings. Checkpoint details and memory budgets live in [mistral5-nano.md](mistral5-nano.md).
+These runs measure `Mistral-5-Nano-LookAtMyQuant-24GB` with `mtp_rtr2`.
 
 ### `24 GB`
 
@@ -78,7 +85,7 @@ These runs measure `Mistral-5-Nano-LookAtMyQuant-24GB` with `mtp_rtr2` on the sa
 
 ### Upstream Baseline (`2de6663`)
 
-Untouched upstream (`2de6663`) runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac` on the same machine. At 16K, `lamq6` matches `24/24` upstream greedy tokens while cutting peak unified memory by `7.36 GB`.
+Upstream commit `2de6663dd2d704337b6eecae820d210734825814` runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac`. At 16K, `lamq6` matches `24/24` upstream greedy tokens while cutting peak unified memory by `7.36 GB`.
 
 | Context | Runtime | Avg Prefill | Avg Decode | Peak RAM | Greedy Parity |
 |---|---|---:|---:|---:|---|

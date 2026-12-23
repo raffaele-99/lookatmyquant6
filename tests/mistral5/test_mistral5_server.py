@@ -35,6 +35,7 @@ from runtime_mlx.server import (
     add_serve_args,
     clear_engine_prompt_cache,
     make_handler,
+    normalize_messages,
     serve,
 )
 
@@ -382,6 +383,28 @@ def _call(port: int, method: str, path: str, body=None, headers=None):
 
 
 # --------------------------------------------------------------------------- Prompt Cache Tests
+
+
+def test_tekken_accepts_parallel_tool_history_before_a_follow_up(tmp_path: Path) -> None:
+    """Preserve both rounds of tool calls when an interrupted answer precedes a new user request."""
+    _write_tekken_json(tmp_path / "tekken.json")
+    tokenizer = Tekken(tmp_path)
+    tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
+    messages = [{"role": "user", "content": "Read all four files."}]
+    for pair in (("a", "b"), ("c", "d")):
+        calls = [
+            {"id": name, "type": "function", "function": {"name": "read", "arguments": json.dumps({"path": name})}}
+            for name in pair
+        ]
+        messages.append({"role": "assistant", "content": None, "tool_calls": calls})
+        messages.extend({"role": "tool", "tool_call_id": name, "content": name} for name in pair)
+    messages.append({"role": "assistant", "content": "[Response interrupted before completion.]"})
+    messages.append({"role": "user", "content": "try again"})
+
+    ids = tokenizer.chat(normalize_messages(messages), effort="high", tools=tools)
+    rendered = tokenizer.render(ids)
+    assert rendered.count("[TOOL_CALLS]") == rendered.count("[TOOL_RESULTS]") == 4
+    assert "[Response interrupted before completion.]</s>[INST]try again[/INST]" in rendered
 
 
 def test_mistral5_prompt_cache_pure_disk_delta_and_restart(tmp_path: Path) -> None:

@@ -19,7 +19,6 @@ final class ServerStatusTests: XCTestCase {
           "device_name": "Apple M6",
           "host": "127.0.0.1",
           "port": 5267,
-          "ui_enabled": true,
           "context_length": 262144,
           "kv_mode": "q8_0",
           "embed_mode": "stream",
@@ -60,7 +59,8 @@ final class ServerStatusTests: XCTestCase {
         XCTAssertEqual(status.modelId, "Qwen4-35B-A3B-LookAtMyQuant-14.0GB")
         XCTAssertTrue(status.swiftOverlay)
         XCTAssertEqual(status.deviceName, "Apple M6")
-        XCTAssertTrue(status.uiEnabled)
+        XCTAssertEqual(status.host, "127.0.0.1")
+        XCTAssertEqual(status.port, 5267)
         XCTAssertEqual(status.contextLength, 262_144)
         XCTAssertEqual(status.kvMode, "q8_0")
         XCTAssertEqual(status.mtpEnabled, true)

@@ -2,22 +2,24 @@
 
 ## Overview
 
-`lamq6` is the command-line interface for local generation, interactive chat, and HTTP serving.
+Use `lamq6` for local generation, HTTP inference, and native macOS server management.
 
 ## Subcommands
 
-- `lamq6 generate <model>`: Generate a single completion from `-p` or stdin.
-- `lamq6 chat <model>`: Run an interactive multi-turn terminal session.
-- `lamq6 serve <model>`: Start the HTTP server (see [HTTP Server](server.md)).
-- `lamq6 status`: Show live status of the menu bar app or background server.
-- `lamq6 service <action>`: Control the menu bar app or background server (see [macOS App and Service](macos-app.md)).
-- `lamq6 app`: Build, install, or launch the native macOS menu bar app (see [macOS App and Service](macos-app.md)).
-- `lamq6 benchmark <model>`: Measure prefill and decode throughput for a prompt.
-- `lamq6 info <model>`: Print checkpoint metadata without loading weights.
+- Run `lamq6 generate <model>` to generate a single completion from `-p` or standard input.
+- Run `lamq6 chat <model>` for an interactive multi-turn terminal session.
+- Run `lamq6 serve <model>` to start the [HTTP inference server](server.md).
+- Run `lamq6 status` to check the server and its manager.
+- Use `lamq6 service <action>` to control the [background service](macos-app.md#subcommands).
+- Use `lamq6 app` to build, install, or launch the [macOS menu bar app](macos-app.md#installation).
+- Run `lamq6 benchmark <model>` to measure prefill and decode throughput.
+- Run `lamq6 info <model>` to inspect checkpoint metadata without loading weights.
 
 ## Hardware-Aware Defaults
 
-At model load, the runtime reads unified memory via `mlx.core.device_info()["memory_size"]`. It selects these defaults for `Qwen4-35B-A3B`:
+At model load, the runtime reads unified memory via `mlx.core.device_info()["memory_size"]`.
+
+### Qwen4-35B-A3B
 
 | Parameter | < 28 GiB RAM (24 GB Mac) | >= 28 GiB RAM (32 GB+ Mac) | Override |
 |---|---|---|---|
@@ -30,7 +32,7 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 | Sampling defaults | `temp=1.0`, `top_p=0.95`, `top_k=20` | `temp=1.0`, `top_p=0.95`, `top_k=20` | `--temp`, `--top-p`, `--top-k` |
 | Server context limit | `262144` tokens | `262144` tokens | `--context N` |
 
-For `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B`), the runtime selects these defaults:
+### Mistral 5 Nano
 
 | Parameter | <= 28 GiB RAM (24 GB Mac) | > 28 GiB RAM (32 GB+ Mac) | Override |
 |---|---|---|---|
@@ -88,7 +90,8 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `--full-table`: Use the 40.96 GB BF16 n-gram table instead of the 6.88 GB compact table.
 - `--ple-table PATH_OR_REPO`: Override the n-gram table directory or Hugging Face repository.
 - `--swift`: Apply the [Swift-Qwen4 BF16 attention overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay) to a whole checkpoint.
-- `--preset MODE` (default: `auto`): Select Mistral 5 Nano residency (`auto`, `all`, `24gb_mac`, `24gb`, `16gb`, `12gb`, or `32gb_5090`).
+- Use `--preset MODE` to select a Mistral 5 Nano [residency preset](mistral5-nano.md#shortcut-moe-ssd-streaming).
+  The CLI also accepts the manifest presets `24gb` and `32gb_5090`.
 - `--cache-gb GB`: Override the Mistral 5 Nano expert LRU slab budget in decimal GB.
 - `--mtp-variant NAME` (default: `mtp_rtr2`): Select the Mistral 5 Nano MTP companion (`mtp_rtr2` or `mtp_stock`).
 - `--min-p FLOAT` (default: `0.005` on Mistral 5 Nano): Set the relative probability cutoff for sampling.
@@ -106,6 +109,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `--image PATH`: Pass an image to the vision encoder.
 - `--vision TIER`: Select vision precision (`2.5bpw`, `4.0bpw`, `5.5bpw`, or `bf16`).
 - `--vision-mode MODE` (default: `auto`): Set vision weight residency (`auto`, `offload`, `stream`, `resident`, or `cpu`).
+  Only Qwen4 supports `--vision-mode cpu`.
 
 ### Sampling and Output
 
@@ -133,15 +137,16 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 ### Kernels and Repacking
 
-- `LAMQ_QWEN4_REPACK_DENSE` (default: `6`): Repack `rtr5`, `lm5`, and `lm6` linears to MLX Q6. Keep `lm8` at Q8. Set `0` to disable.
-- `LAMQ_QWEN4_REPACK_HC` (default: `8`): Repack hyper-connection linears (including MTP) to MLX Q8. Set `0` to disable.
+- Set `LAMQ_QWEN4_REPACK_DENSE=0` to disable the default [dense layer repacking](architecture.md#native-mlx-q8-dense-repacking-and-exact-bf16-fusions).
+  The default value is `6`.
+- Set `LAMQ_QWEN4_REPACK_HC=0` to disable Q8 repacking for hyper-connection projections, including MTP.
+  The default value is `8`.
 - `LAMQ_QWEN4_REPACK_HEAD` (default: `0`): Keep `0` to leave `lm_head` in unpadded `DenseStage`.
-- `LAMQ_QWEN4_FAST_T4` (default: `1`): Skip `T=2..8` to `16` dense padding. Set `0` for the padded path.
+- Set `LAMQ_QWEN4_FAST_T4=0` to restore padding for [small batches](architecture.md#unpadded-small-batch-matmuls).
 - `LAMQ_QWEN4_BF12` (default: `1`): Set `0` to disable lossless `BF12-Exact` packing on `--swift` BF16 projections.
 - `LAMQ_FORCE_MPP` (default: enabled): Set `0` to disable Metal 4 Neural Accelerator (MPP) MoE prefill.
 - `LAMQ_M4_TUNE` (default: enabled): Set `0` to disable M4+ Metal kernel tuning.
-- `LAMQ_FUSED_SDPA` (default: `1`): Set `0` to disable fused SDPA paths in the legacy Inkling backend.
-- `LAMQ_M5_REPACK` (default: `1`): Repack `lm8` and BF16 MoE projections to MLX Q8 while keeping `lm6` in fused native format. Set `0` to disable.
+- Set `LAMQ_M5_REPACK=0` to disable default Q8 repacking for `lm8` and BF16 MoE projections.
 - `LAMQ_M5_FUSED_LM6` (default: `1`): Set `0` to revert `lm6` spine and MTP matrices to MLX Q6 repacking.
 - `LAMQ_M5_CERT5P1` (default: `1`): Set `0` to disable certified `5+1` `lm_head` pruning on Mistral 5 Nano.
 - `LAMQ_M5_BF12` (default: `1`): Set `0` to disable exact `BF12` packing on BF16 routers and small spine matrices.
@@ -158,33 +163,30 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_M5_TREE_VERIFY` (default: `0`): Set `1` to enable opt-in exact tree verification.
 - `LAMQ_M5_DRAFT_VOCAB` (default: `65536`): Contiguous Tekken vocabulary rows scored during Mistral 5 Nano MTP drafting. Set `0` for all 262,144 rows.
 - `LAMQ_M5_DRAFT_HEAD_Q6` (default: `0`): Set `1` to repack the Mistral 5 Nano draft shortlist to MLX Q6.
-- `LAMQ_M5_GPU_EMBED_ROWS` (default: `auto`): Hot Mistral 5 Nano BF16 embedding rows kept on GPU (`16384` under 28 GiB, `65536` above). Set `0` to disable.
+- Set `LAMQ_M5_GPU_EMBED_ROWS` to override the [automatic embedding cache size](#hardware-aware-defaults).
+  Use `0` to disable the cache.
 - `LAMQ_QWEN4_DRAFT_VOCAB_BUCKETS` (default: `10`): Frequency buckets scored during MTP drafting (`10` equals `65,812` rows). Set `0` for the full head.
-- `LAMQ_QWEN4_DRAFT_GPU_EMBED` (default: `1`): Cache draft-vocabulary embeddings on GPU for whole packs (`257 MiB`). Set `0` to stream via `mmap`.
+- Set `LAMQ_QWEN4_DRAFT_GPU_EMBED=0` to stream draft embeddings instead of using the GPU cache on whole checkpoints.
 - `LAMQ_QWEN4_TREE_VERIFY` (default: `1`): Set `0` to disable compact greedy tree verification on whole Qwen4 checkpoints.
 - `LAMQ_QWEN4_DFLASH2_BITS` (default: `6`): Set `DFlash2` linear weight quantisation (`4`, `6`, `8`, or `16`).
 - `LAMQ_QWEN4_DFLASH2_CODEBOOK_BITS` (default: `4` or `8`): Set `DFlash2` selector codebook precision (`0` for `mmap`, `4`, `8`, or `16`). Uses `4` under 28 GiB and `8` at 28 GiB or more.
 - `LAMQ_QWEN4_DFLASH2_GPU_CODEBOOKS` (default: auto): Legacy toggle (`0` for `mmap`, `1` for BF16 GPU codebooks).
 - `LAMQ_QWEN4_DFLASH2_BLOCK_SIZE` (default: checkpoint `8`): Override the `DFlash2` parallel block length (`2` to `8`).
-- `LAMQ_QWEN4_DFLASH2_ADAPTIVE_VERIFY` (default: `1`): Truncate `DFlash2` verification length from selector confidence (`2` to `7`). Set `0` to disable.
-- `LAMQ_QWEN4_DFLASH2_DRAFT_VOCAB` (default: `1`): Score `DFlash2` candidates with the `131,348`-row shortlist (`11` buckets). Set `0` for the full head.
+- Set `LAMQ_QWEN4_DFLASH2_ADAPTIVE_VERIFY=0` to disable [adaptive DFlash2 verification](architecture.md#dflash2-parallel-block-diffusion-drafting).
+- Set `LAMQ_QWEN4_DFLASH2_DRAFT_VOCAB=0` to score the full head during DFlash2 drafting.
 - `LAMQ_QWEN4_DFLASH2_VOCAB_BUCKETS` (default: `11`): Frequency buckets scored by `DFlash2` (`11` equals `131,348` rows).
 
-### Server and Web Tools
+### HTTP Server and macOS Service
 
-- `LAMQ_CHATS_DB` (default: platform app data directory): Override the SQLite WAL database path used by `/v1/conversations`.
-- `LAMQ_SEARCH_BACKEND` (default: `auto`): Select the `web_search` backend (`auto`, `brave_api`, `bxs_http`, `bxs_cli`, or `bx_cli`).
-- `BRAVE_SEARCH_API_KEY` (also `BRAVE_API_KEY`): Set the Brave Search API subscription key for the `brave_api` backend.
-- `BRAVE_SEARCH_BASE_URL` (default: `https://api.search.brave.com`): Override the Brave Search API base URL.
-- `BXS_SERVE_URL`: Set the HTTP endpoint URL for a `bxs serve` backend (`bxs_http`).
-- `BXS_SERVE_TOKEN`: Set the optional bearer token for `BXS_SERVE_URL`.
-- `LAMQ_SEARCH_NO_BX_CONFIG` (default: `0`): Set `1` to skip reading the local `brave-search/config.json` file.
-
-In `auto` mode, `web_search` checks `BRAVE_SEARCH_API_KEY`, `BXS_SERVE_URL`, `bxs`, `bx`, and `brave-search/config.json` in order.
+- Set `LAMQ_API_KEY` to require [HTTP authentication](server.md#authentication-and-proxies).
+- Set `LAMQ_REPEAT_GUARD=0` for the same effect as [`--no-repeat-guard`](server.md#generation).
+- Set `LAMQ_REQUIRE_EXTERNAL_VOLUME=1` to require external storage during server model switches.
+- Set `HF_HOME` to choose the [Hugging Face download directory](server.md#external-ssd-procedure).
+- Set `LAMQ_CONFIG_DIR`, `LAMQ_LOG_DIR`, or `LAMQ_LAUNCH_AGENTS_DIR` to override the [shared macOS directories](macos-app.md#shared-paths).
 
 ## Python API
 
-`Runtime` handles model loading, native MTP drafting, chat templates, and streaming generation:
+`Runtime` handles model loading, native MTP drafting, chat templates, and streaming generation.
 
 ```python
 from runtime_mlx import Runtime

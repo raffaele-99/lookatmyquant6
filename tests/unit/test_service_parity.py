@@ -23,22 +23,22 @@ from runtime_mlx.tailscale import (
 def test_tailscale_json_parsers_and_port_fallback() -> None:
     running, dns = parse_status_json(json.dumps({
         "BackendState": "Running",
-        "Self": {"DNSName": "mac-mini.tail1234.ts.net."},
+        "Self": {"DNSName": "node.example.test."},
     }))
-    assert running is True and dns == "mac-mini.tail1234.ts.net"
+    assert running is True and dns == "node.example.test"
 
     r_stop, dns_stop = parse_status_json(json.dumps({"BackendState": "Stopped", "Self": {"DNSName": ""}}))
     assert r_stop is False and dns_stop is None
 
     serve_json = json.dumps({
         "Web": {
-            "mac-mini.tail1234.ts.net:443": {
+            "node.example.test:443": {
                 "Handlers": {"/": {"Proxy": "http://127.0.0.1:5267"}},
             }
         }
     })
     serving, port, url, occupied = parse_serve_status_json(serve_json, target_port=5267)
-    assert serving is True and port == 443 and url == "https://mac-mini.tail1234.ts.net"
+    assert serving is True and port == 443 and url == "https://node.example.test"
     assert occupied == frozenset({443})
 
     # When another service owns port 443, fall back to 8443 cleanly.
@@ -168,8 +168,8 @@ def test_top_level_status_capacity_tailscale_and_config(tmp_path: Path, capsys) 
         running=True,
         is_serving=True,
         active_https_port=443,
-        serve_url="https://mac-mini.tail1234.ts.net",
-        node_dns_name="mac-mini.tail1234.ts.net",
+        serve_url="https://node.example.test",
+        node_dns_name="node.example.test",
         cli_path="/opt/homebrew/bin/tailscale",
         occupied_https_ports=frozenset({443}),
     )
@@ -192,12 +192,12 @@ def test_top_level_status_capacity_tailscale_and_config(tmp_path: Path, capsys) 
         assert st["manager"] == "menu_bar_app"
         assert st["pid"] == 77777
         assert st["menu_bar_app_running"] is True
-        assert st["tailscale"]["api_base_url"] == "https://mac-mini.tail1234.ts.net/v1"
+        assert st["tailscale"]["api_base_url"] == "https://node.example.test/v1"
 
         # 2. Human-readable `lamq6 status`
         assert cli_main(["status"]) == 0
         txt = capsys.readouterr().out
-        assert "Menu Bar App" in txt and "https://mac-mini.tail1234.ts.net/v1" in txt and "64.2 tok/s" in txt
+        assert "Menu Bar App" in txt and "https://node.example.test/v1" in txt and "64.2 tok/s" in txt
 
         # 3. Live capacity update (`lamq6 service capacity 60`)
         assert cli_main(["service", "capacity", "60"]) == 0
@@ -207,7 +207,7 @@ def test_top_level_status_capacity_tailscale_and_config(tmp_path: Path, capsys) 
 
         # 4. Tailscale control (`lamq6 service tailscale on`)
         assert cli_main(["service", "tailscale", "on"]) == 0
-        assert "https://mac-mini.tail1234.ts.net/v1" in capsys.readouterr().out
+        assert "https://node.example.test/v1" in capsys.readouterr().out
 
         # 5. Config switch with shorthand (`lamq6 service config --model 14gb --swift --dflash2`) without creating plist
         assert cli_main(["service", "config", "--model", "14gb", "--swift", "--dflash2"]) == 0

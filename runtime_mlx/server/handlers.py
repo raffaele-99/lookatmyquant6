@@ -15,12 +15,12 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from ..common.capacity import normalize_capacity
 from ..common.sysmem import read_system_memory
 from ..mistral5 import FORMATS as NANO_FORMATS
-from .management import TRANSITION_PHASES, _release_engine_memory, build_catalog_payload
+from .management import TRANSITION_PHASES, _release_engine_memory, build_catalog_payload, engine_vision_supported
 from .protocols import (
     EFFORTS,
     ClientGone,
@@ -34,17 +34,11 @@ from .protocols import (
     responses_to_openai,
     server_log,
 )
-from .runs import engine_vision_supported
 from .sse import SSEWriter, stream_anthropic_message, stream_chat_completion, stream_responses_api
-from .static_ui import UI_DIR, UI_HEADERS, UI_PAGE, read_ui_asset
 
 MAX_REQUEST_BYTES = 1 << 20
-MAX_TOOL_REQUEST_BYTES = 64 * 1024
-MAX_CONVERSATION_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_CONNECTIONS = 64
 REQUEST_TIMEOUT = 15
-_TOOL_DISCONNECT_JOIN_TIMEOUT = 2.0
-_TOOL_EXECUTE_KEYS: frozenset[str] = frozenset({"name", "arguments", "call_id"})
 MODEL_ALIAS = "Qwen4"
 NANO_MODEL_ALIAS = "Mistral5-Nano"
 _HTTP_AUTHORITY = re.compile(r"(?:[A-Za-z0-9._-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]+)?")
@@ -80,72 +74,6 @@ def _is_tailscale_host(hostname: str | None) -> bool:
     if len(labels) < 3:
         return False
     return all(bool(lbl) and not lbl.startswith("-") and not lbl.endswith("-") for lbl in labels)
-
-
-def _parse_conversation_subroute(raw_path: str) -> tuple[str | None, str | None]:
-    """Extract `(conversation_id, subroute)` for `/v1/conversations/{id}[/runs[/active]]`."""
-    cleaned = raw_path[:-1] if raw_path.endswith("/") and len(raw_path) > 1 else raw_path
-    for prefix in ("/v1/conversations/", "/conversations/"):
-        if not cleaned.startswith(prefix):
-            continue
-        tail = cleaned[len(prefix) :]
-        if not tail:
-            return None, None
-        parts = tail.split("/")
-        decoded = unquote(parts[0])
-        if not decoded or "/" in decoded or "\x00" in decoded:
-            raise RequestError(400, "invalid conversation id")
-        if len(parts) == 1:
-            return decoded, ""
-        sub = "/".join(parts[1:])
-        if sub in ("runs", "runs/active"):
-            return decoded, sub
-        return None, None
-    return None, None
-
-
-def _parse_conversation_item_id(raw_path: str) -> str | None:
-    """Extract `{id}` from `/v1/conversations/{id}` or `/conversations/{id}`, returning `None` if not an item route."""
-    cid, sub = _parse_conversation_subroute(raw_path)
-    return cid if sub == "" else None
-
-
-def _parse_run_route(raw_path: str) -> tuple[str | None, str | None]:
-    """Extract `(run_id, subroute)` for `/v1/runs/{run_id}[/events|/cancel]`."""
-    cleaned = raw_path[:-1] if raw_path.endswith("/") and len(raw_path) > 1 else raw_path
-    for prefix in ("/v1/runs/", "/runs/"):
-        if not cleaned.startswith(prefix):
-            continue
-        tail = cleaned[len(prefix) :]
-        if not tail:
-            return None, None
-        parts = tail.split("/")
-        decoded = unquote(parts[0])
-        if not decoded or "/" in decoded or "\x00" in decoded:
-            raise RequestError(400, "invalid run id")
-        if len(parts) == 1:
-            return decoded, ""
-        if len(parts) == 2 and parts[1] in ("events", "cancel"):
-            return decoded, parts[1]
-        return None, None
-    return None, None
-
-
-def _parse_after_seq(query: str, last_event_id: str | None) -> int:
-    """Parse non-negative SSE resume cursor from `?after=<int>` or `Last-Event-ID` header."""
-    qs = parse_qs(query, keep_blank_values=True)
-    if "after" in qs:
-        raw = qs["after"][0].strip()
-        if not raw or not raw.isascii() or not raw.isdigit():
-            raise RequestError(400, "after must be a non-negative integer")
-        return int(raw)
-    if last_event_id is not None:
-        raw_hdr = last_event_id.strip()
-        if raw_hdr:
-            if not raw_hdr.isascii() or not raw_hdr.isdigit():
-                raise RequestError(400, "Last-Event-ID must be a non-negative integer")
-            return int(raw_hdr)
-    return 0
 
 
 class _DeadlineSocketIO(io.RawIOBase):
@@ -185,21 +113,13 @@ class ServerContext:
     state: Any
     model_id: str
     loopback: bool
-    ui: bool
-    ui_dir: Path
     expected_auth: bytes | None
     expected_xkey: bytes | None
     clear_cache_fn: Callable[[Any], dict[str, int]]
     lifecycle: Any = None
     hf_home: str | None = None
-    conversation_store: Any = None
-    tool_executor: Any = None
-    connector_manager: Any = None
-    run_manager: Any = None
     _sem_lock: threading.Lock = field(default_factory=threading.Lock)
     _sem_holder: list[tuple[int, threading.BoundedSemaphore]] = field(default_factory=list)
-    _aux_lock: threading.Lock = field(default_factory=threading.Lock)
-    _tool_sem_holder: list[tuple[int, threading.BoundedSemaphore]] = field(default_factory=list)
 
     @property
     def current_model_id(self) -> str:
@@ -223,196 +143,6 @@ class ServerContext:
                 self._sem_holder[:] = [(mc, threading.BoundedSemaphore(mc))]
             return self._sem_holder[0][1]
 
-    def get_conversation_store(self) -> Any:
-        """Lazily initialize the SQLite conversation store on first `/v1/conversations` request."""
-        if self.conversation_store is not None:
-            return self.conversation_store
-        with self._aux_lock:
-            if self.conversation_store is None:
-                from .conversations import ConversationStore
-
-                self.conversation_store = ConversationStore()
-            return self.conversation_store
-
-    def get_tool_executor(self) -> Any:
-        """Lazily initialize the web tool executor on first `/v1/tools` request."""
-        if self.tool_executor is not None:
-            return self.tool_executor
-        with self._aux_lock:
-            if self.tool_executor is None:
-                from .web_tools import WebToolExecutor
-
-                self.tool_executor = WebToolExecutor()
-            return self.tool_executor
-
-    def get_connector_manager(self) -> Any:
-        """Lazily initialize the read-only local connector manager."""
-        if self.connector_manager is not None:
-            return self.connector_manager
-        with self._aux_lock:
-            if self.connector_manager is None:
-                from .connectors import ConnectorManager
-
-                self.connector_manager = ConnectorManager()
-            return self.connector_manager
-
-    def describe_all_tools(self) -> dict[str, Any]:
-        """Merge web tool descriptors with local connector tools and availability summary."""
-        web_desc = self.get_tool_executor().describe()
-        web_desc_dict = web_desc if isinstance(web_desc, dict) else {}
-        raw_web_tools = web_desc_dict.get("tools")
-        web_search_ready = bool(web_desc_dict.get("web_search_ready", False))
-
-        merged_tools: list[dict[str, Any]] = []
-        if isinstance(raw_web_tools, list):
-            for entry in raw_web_tools:
-                if isinstance(entry, dict):
-                    item = dict(entry)
-                    item.setdefault("connector", "web")
-                    merged_tools.append(item)
-        else:
-            for schema in web_desc_dict.get("openai_tools") or ():
-                if not isinstance(schema, dict):
-                    continue
-                fn = schema.get("function") if isinstance(schema.get("function"), dict) else {}
-                name = str(fn.get("name") or "")
-                if not name:
-                    continue
-                merged_tools.append({
-                    "name": name,
-                    "connector": "web",
-                    "available": True,
-                    "backend": "stub",
-                    "reason": None,
-                    "schema": schema,
-                })
-
-        conn_mgr = self.get_connector_manager()
-        for entry in conn_mgr.connector_tool_entries():
-            if isinstance(entry, dict):
-                merged_tools.append(dict(entry))
-
-        openai_tools = [
-            entry["schema"]
-            for entry in merged_tools
-            if entry.get("available") and isinstance(entry.get("schema"), dict)
-        ]
-        conn_status = conn_mgr.connector_status()
-        web_avail = any(
-            entry.get("connector") == "web" and entry.get("available")
-            for entry in merged_tools
-        )
-        web_quota = web_desc_dict.get("web_search_quota")
-        connectors_summary: dict[str, Any] = {
-            "web": {
-                "enabled": True,
-                "available": web_avail,
-                "web_search_ready": web_search_ready,
-                "reason": None if web_avail else "Web tools are unavailable",
-                "quota": web_quota if isinstance(web_quota, dict) else None,
-            },
-            "mail": conn_status.get(
-                "mail",
-                {"enabled": False, "available": False, "reason": "Mail connector is disabled"},
-            ),
-            "folders": conn_status.get(
-                "folders",
-                {"enabled": False, "available": False, "reason": "Local Folders connector is disabled"},
-            ),
-        }
-        return {
-            "object": "list",
-            "tools": merged_tools,
-            "openai_tools": openai_tools,
-            "web_search_ready": web_search_ready,
-            "web_search_quota": web_quota if isinstance(web_quota, dict) else None,
-            "connectors": connectors_summary,
-        }
-
-    def execute_tool(
-        self,
-        name: str,
-        arguments: Any,
-        *,
-        call_id: str | None = None,
-        cancel_event: threading.Event | None = None,
-    ) -> dict[str, Any]:
-        """Dispatch a tool execution to the local connector manager or web tool executor."""
-        conn_mgr = self.get_connector_manager()
-        if conn_mgr.has_tool(name):
-            return conn_mgr.execute(
-                name,
-                arguments,
-                call_id=call_id,
-                cancel_event=cancel_event,
-            )
-        return self.get_tool_executor().execute(
-            name,
-            arguments,
-            call_id=call_id,
-            cancel_event=cancel_event,
-        )
-
-    def get_tool_semaphore(self) -> threading.BoundedSemaphore:
-        """Return the bounded tool concurrency semaphore (completely independent of model generation)."""
-        executor = self.get_tool_executor()
-        raw_mc = getattr(executor, "max_concurrent", None)
-        if raw_mc is None:
-            raw_mc = getattr(executor, "_max_concurrent", 4)
-        mc = max(1, int(raw_mc or 4))
-        with self._aux_lock:
-            if not self._tool_sem_holder or self._tool_sem_holder[0][0] != mc:
-                self._tool_sem_holder[:] = [(mc, threading.BoundedSemaphore(mc))]
-            return self._tool_sem_holder[0][1]
-
-    def get_run_manager(self) -> Any:
-        """Lazily initialize the server-managed resumable run coordinator."""
-        if self.run_manager is not None:
-            return self.run_manager
-        with self._aux_lock:
-            if self.run_manager is None:
-                from .runs import RunManager
-
-                self.run_manager = RunManager()
-            return self.run_manager
-
-    def has_active_run(self) -> bool:
-        mgr = self.run_manager
-        return bool(mgr is not None and mgr.has_active_run())
-
-    def active_run_id_for(self, conversation_id: str) -> str | None:
-        mgr = self.run_manager
-        return mgr.active_run_id_for(conversation_id) if mgr is not None else None
-
-    def active_run_snapshot_for(self, conversation_id: str) -> dict[str, Any] | None:
-        mgr = self.run_manager
-        return mgr.active_run_snapshot_for(conversation_id) if mgr is not None else None
-
-    def close_runs(self) -> None:
-        """Cancel any active background run and join its worker thread cleanly."""
-        with self._aux_lock:
-            mgr = self.run_manager
-        if mgr is not None:
-            close_fn = getattr(mgr, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
-
-    def close(self) -> None:
-        """Close optional auxiliary resources cleanly on server shutdown."""
-        self.close_runs()
-        with self._aux_lock:
-            store = self.conversation_store
-        if store is not None:
-            close_fn = getattr(store, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
-
     @staticmethod
     def max_body_for(eng: Any) -> int:
         max_body = MAX_REQUEST_BYTES
@@ -425,7 +155,7 @@ class ServerContext:
 
 
 class RequestHandler(BaseHTTPRequestHandler):
-    """Top-level HTTP/1.1 request handler for inference, utility, status, and UI routes."""
+    """HTTP/1.1 request handler for inference, utilities, and server management."""
 
     protocol_version = "HTTP/1.1"
     server_version = "lamq6-serve"
@@ -482,20 +212,23 @@ class RequestHandler(BaseHTTPRequestHandler):
         except OSError:
             return True
 
-    def _check_host_and_origin(self, require_key: bool, *, is_ui_asset: bool = False) -> bool:
-        hosts = self.headers.get_all("Host", [])
-        origins = self.headers.get_all("Origin", [])
-        sites = [s.strip().lower() for s in self.headers.get_all("Sec-Fetch-Site", [])]
-        if origins and not self.ctx.ui:
+    def _check_host_and_origin(self) -> bool:
+        if self.headers.get_all("Origin"):
             self._error(403, "browser origins are disabled")
             return False
-        if not (self.ctx.loopback or origins or not require_key or sites):
+        sites = self.headers.get_all("Sec-Fetch-Site", [])
+        if any(site.strip().lower() not in ("same-origin", "none") for site in sites):
+            self._error(403, "cross-site requests are not allowed")
+            return False
+        if not self.ctx.loopback and not sites:
             return True
+        hosts = self.headers.get_all("Host", [])
         try:
             if len(hosts) != 1 or not _HTTP_AUTHORITY.fullmatch(hosts[0]):
                 raise ValueError
             authority = urlsplit("//" + hosts[0].lower())
-            hostname, port = authority.hostname, authority.port
+            hostname = authority.hostname
+            _ = authority.port  # Validate the optional port.
         except ValueError:
             self._error(403, "a valid Host is required")
             return False
@@ -511,27 +244,6 @@ class RequestHandler(BaseHTTPRequestHandler):
         )
         if self.ctx.loopback and not (local_host or tailscale_forwarded):
             self._error(403, "local requests require a loopback Host")
-            return False
-        if not origins:
-            # On API routes, block browser cross-site / same-site subresource requests even when Origin is omitted.
-            if not is_ui_asset and sites and any(s not in ("same-origin", "none") for s in sites):
-                self._error(403, "cross-site requests are not allowed")
-                return False
-            return True
-        scheme, default_port = ("http", 80) if local_host else ("https", 443)
-        host = f"[{hostname}]" if ":" in (hostname or "") else (hostname or "")
-        if port is not None and port != default_port:
-            host += f":{port}"
-        if sites and sites != ["same-origin"]:
-            self._error(403, "chat requests require the page's own origin")
-            return False
-        expected_origin = f"{scheme}://{host}"
-        origin_val = origins[0].lower() if len(origins) == 1 else ""
-        # WebKit/Safari may send `Origin: null` on same-origin POSTs when a tab or extension applies `no-referrer`;
-        # Fetch Metadata `Sec-Fetch-Site: same-origin` is browser-enforced and never sent by cross-site/sandboxed origins.
-        safari_same_origin_null = origin_val == "null" and sites == ["same-origin"]
-        if len(origins) != 1 or (origin_val != expected_origin and not safari_same_origin_null):
-            self._error(403, "chat requests require the page's own origin")
             return False
         return True
 
@@ -551,10 +263,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._error(401, "valid bearer authentication required", "authentication_error")
         return False
 
-    def _authorized(self, require_key: bool = True, *, is_ui_asset: bool = False) -> bool:
-        if not self._check_host_and_origin(require_key, is_ui_asset=is_ui_asset):
-            return False
-        return self._check_api_key() if require_key else True
+    def _authorized(self) -> bool:
+        return self._check_host_and_origin() and self._check_api_key()
 
     def handle_expect_100(self) -> bool:
         if self._authorized():
@@ -565,33 +275,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         if self._authorized():
             self._error(405, "OPTIONS is not supported")
 
-    def _serve_ui_asset(self, rel_path: str) -> None:
-        asset = read_ui_asset(self.ctx.ui_dir, rel_path)
-        if asset is None:
-            self._error(404, f"not found: {self.path}")
-            return
-        body, content_type = asset
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        for name, value in UI_HEADERS.items():
-            self.send_header(name, value)
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
-
     def do_GET(self) -> None:
         raw_path, _, query = self.path.partition("?")
         path = raw_path.rstrip("/")
-        if self.ctx.ui:
-            if path in ("", "/ui"):
-                if self._authorized(require_key=False, is_ui_asset=True):
-                    self._serve_ui_asset("index.html")
-                return
-            if raw_path.startswith("/ui/"):
-                if self._authorized(require_key=False, is_ui_asset=True):
-                    self._serve_ui_asset(raw_path[4:])
-                return
         if not self._authorized():
             return
         state = self.ctx.state
@@ -610,16 +296,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._json(200, {"capacity": state.capacity})
         elif path in ("/v1/settings", "/settings"):
             self._json(200, state.settings.snapshot(state))
-        elif path in ("/v1/tools", "/tools"):
-            self._handle_tools_list()
-        elif path in ("/v1/integrations", "/integrations"):
-            self._handle_integrations_get()
-        elif path in ("/v1/conversations", "/conversations"):
-            self._handle_conversations_list(query)
-        elif raw_path.startswith(("/v1/conversations/", "/conversations/")):
-            self._handle_conversation_get_route(raw_path)
-        elif raw_path.startswith(("/v1/runs/", "/runs/")):
-            self._handle_run_get_route(raw_path, query)
         elif path in ("/v1/catalog", "/catalog"):
             qs = parse_qs(query, keep_blank_values=False)
             dl_only_vals = qs.get("downloaded_only", [])
@@ -696,9 +372,6 @@ class RequestHandler(BaseHTTPRequestHandler):
         if not state.is_ready or state.engine is None:
             self._error(503, "model is loading", "server_loading")
             return
-        if self.ctx.has_active_run():
-            self._error(409, "cannot clear prompt cache while a run is active", "run_active")
-            return
         if state.active_requests > 0:
             self._error(409, "cannot clear prompt cache while generation is active", "server_busy")
             return
@@ -707,9 +380,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(409, "cannot clear prompt cache while generation is active", "server_busy")
             return
         try:
-            if self.ctx.has_active_run():
-                self._error(409, "cannot clear prompt cache while a run is active", "run_active")
-                return
             if state.active_requests > 0:
                 self._error(409, "cannot clear prompt cache while generation is active", "server_busy")
                 return
@@ -776,7 +446,6 @@ class RequestHandler(BaseHTTPRequestHandler):
                 res = self.ctx.lifecycle.unload(
                     acquire_sem=lambda: sem.acquire(blocking=False),
                     release_sem=sem.release,
-                    has_active_run=self.ctx.has_active_run,
                 )
             except RequestError as exc:
                 self._error(exc.status, exc.message, exc.etype)
@@ -789,16 +458,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         if state.phase in TRANSITION_PHASES:
             self._error(409, "model transition already in progress", "model_busy")
             return
-        if self.ctx.has_active_run():
-            self._error(409, "cannot unload model while a run is active", "run_active")
-            return
         if state.active_requests > 0 or not sem.acquire(blocking=False):
             self._error(409, "cannot unload model while generation is active", "server_busy")
             return
         try:
-            if self.ctx.has_active_run():
-                self._error(409, "cannot unload model while a run is active", "run_active")
-                return
             if state.active_requests > 0:
                 self._error(409, "cannot unload model while generation is active", "server_busy")
                 return
@@ -855,494 +518,20 @@ class RequestHandler(BaseHTTPRequestHandler):
                 req,
                 acquire_sem=lambda: sem.acquire(blocking=False),
                 release_sem=sem.release,
-                has_active_run=self.ctx.has_active_run,
             )
         except RequestError as exc:
             self._error(exc.status, exc.message, exc.etype)
             return
         self._json(202, res)
 
-    def _handle_tools_list(self) -> None:
-        self._disarm_deadline()
-        try:
-            payload = self.ctx.describe_all_tools()
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(200, payload)
-
-    def _describe_web_integration(self) -> dict[str, Any]:
-        exec_obj = self.ctx.get_tool_executor()
-        desc = exec_obj.describe() if hasattr(exec_obj, "describe") else {}
-        desc_dict = desc if isinstance(desc, dict) else {}
-        ws_entry = next(
-            (t for t in (desc_dict.get("tools") or ()) if isinstance(t, dict) and t.get("name") == "web_search"),
-            {},
-        )
-        quota_fn = getattr(exec_obj, "quota_snapshot", None)
-        quota = quota_fn() if callable(quota_fn) else desc_dict.get("web_search_quota")
-        return {
-            "available": bool(desc_dict.get("web_search_ready", False)),
-            "backend": ws_entry.get("backend"),
-            "reason": ws_entry.get("reason"),
-            "quota": quota if isinstance(quota, dict) else None,
-        }
-
-    def _handle_integrations_get(self) -> None:
-        self._disarm_deadline()
-        try:
-            payload = dict(self.ctx.get_connector_manager().describe_integrations())
-            payload["web"] = self._describe_web_integration()
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(200, payload)
-
-    def _handle_integrations_patch(self) -> None:
-        if not self.ctx.loopback:
-            self._error(403, "integrations management is available on loopback only")
-            return
-        req = self._read_json_body(16384)
-        if req is None:
-            return
-        self._disarm_deadline()
-        try:
-            web_patch = req.get("web") if "web" in req else None
-            conn_patch = {k: v for k, v in req.items() if k != "web"}
-            if web_patch is not None:
-                exec_obj = self.ctx.get_tool_executor()
-                upd_fn = getattr(exec_obj, "update_search_quota", None)
-                if not callable(upd_fn):
-                    raise RequestError(400, "web quota updates are unavailable")
-                upd_fn(web_patch)
-            if conn_patch:
-                updated = dict(self.ctx.get_connector_manager().update_integrations(conn_patch))
-            else:
-                updated = dict(self.ctx.get_connector_manager().describe_integrations())
-            updated["web"] = self._describe_web_integration()
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(200, updated)
-
-    def _handle_integrations_test(self) -> None:
-        if not self.ctx.loopback:
-            self._error(403, "integrations management is available on loopback only")
-            return
-        req = self._read_json_body(16384)
-        if req is None:
-            return
-        self._disarm_deadline()
-        connector = req.get("connector")
-        if not isinstance(connector, str) or not connector.strip():
-            self._error(400, "connector must be 'mail' or 'folders'")
-            return
-        override: dict[str, Any] | None
-        if "config" in req:
-            raw_cfg = req["config"]
-            if raw_cfg is not None and not isinstance(raw_cfg, dict):
-                self._error(400, "config must be an object or null")
-                return
-            extra = [k for k in req if k not in ("connector", "config")]
-            if extra:
-                self._error(400, f"unknown test field(s): {', '.join(sorted(extra))}")
-                return
-            override = raw_cfg
-        else:
-            rest = {k: v for k, v in req.items() if k != "connector"}
-            override = rest if rest else None
-        try:
-            result = self.ctx.get_connector_manager().test_integration(connector.strip(), override=override)
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(200, result)
-
-    def _handle_tool_execute(self) -> None:
-        req = self._read_json_body(MAX_TOOL_REQUEST_BYTES)
-        if req is None:
-            return
-        self._disarm_deadline()
-        unknown = [k for k in req if k not in _TOOL_EXECUTE_KEYS]
-        if unknown:
-            self._error(400, f"unknown tool execution field(s): {', '.join(sorted(unknown))}")
-            return
-        name = req.get("name")
-        if not isinstance(name, str) or not name.strip():
-            self._error(400, "name must be a non-empty string")
-            return
-        call_id = req.get("call_id")
-        if call_id is not None and not isinstance(call_id, str):
-            self._error(400, "call_id must be a string or null")
-            return
-        arguments = req.get("arguments")
-
-        tool_sem = self.ctx.get_tool_semaphore()
-        if not tool_sem.acquire(blocking=False):
-            self._error(429, "too many concurrent tool executions", "rate_limit_error")
-            return
-
-        cancel_event = threading.Event()
-        done = threading.Event()
-        outcome: list[Any] = [None, None]  # [result, exc]
-
-        def _run_tool() -> None:
-            try:
-                outcome[0] = self.ctx.execute_tool(
-                    name.strip(),
-                    arguments,
-                    call_id=call_id,
-                    cancel_event=cancel_event,
-                )
-            except BaseException as exc:
-                outcome[1] = exc
-            finally:
-                # Release semaphore only when the worker actually exits so slow
-                # non-interruptible syscalls never cause semaphore drift on disconnect.
-                tool_sem.release()
-                done.set()
-
-        worker = threading.Thread(target=_run_tool, name="lamq6-tool-exec", daemon=True)
-        try:
-            worker.start()
-        except BaseException:
-            tool_sem.release()
-            raise
-
-        while not done.wait(0.15):
-            if self._gone():
-                cancel_event.set()
-                worker.join(timeout=_TOOL_DISCONNECT_JOIN_TIMEOUT)
-                self.close_connection = True
-                return
-        worker.join()
-
-        exc = outcome[1]
-        if exc is not None:
-            if isinstance(exc, RequestError):
-                self._error(exc.status, exc.message, exc.etype)
-            else:
-                traceback.print_exc()
-                self._error(500, "server error", "server_error")
-            return
-        self._json(200, outcome[0])
-
-    def _handle_conversations_list(self, query: str) -> None:
-        self._disarm_deadline()
-        qs = parse_qs(query, keep_blank_values=False)
-        limit = 50
-        offset = 0
-        q: str | None = None
-        if "limit" in qs:
-            raw_limit = qs["limit"][0].strip()
-            try:
-                limit = int(raw_limit)
-            except ValueError:
-                self._error(400, "limit must be an integer between 1 and 200")
-                return
-            if limit < 1 or limit > 200:
-                self._error(400, "limit must be an integer between 1 and 200")
-                return
-        if "offset" in qs:
-            raw_offset = qs["offset"][0].strip()
-            try:
-                offset = int(raw_offset)
-            except ValueError:
-                self._error(400, "offset must be a non-negative integer")
-                return
-            if offset < 0:
-                self._error(400, "offset must be a non-negative integer")
-                return
-        if "q" in qs:
-            q = qs["q"][0]
-        try:
-            payload = self.ctx.get_conversation_store().list_conversations(limit=limit, offset=offset, q=q)
-            for item in payload.get("data", ()):
-                active_id = self.ctx.active_run_id_for(item["id"])
-                item["active_run_id"] = active_id
-                item["has_active_run"] = active_id is not None
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(200, payload)
-
-    def _handle_conversation_create(self) -> None:
-        req = self._read_optional_json_body(MAX_CONVERSATION_REQUEST_BYTES)
-        if req is None:
-            return
-        self._disarm_deadline()
-        try:
-            created = self.ctx.get_conversation_store().create_conversation(req)
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(201, created)
-
-    def _handle_conversation_get_route(self, raw_path: str) -> None:
-        self._disarm_deadline()
-        try:
-            cid, sub = _parse_conversation_subroute(raw_path)
-            if cid is None or sub not in ("", "runs/active"):
-                self._error(404, f"not found: {self.path}")
-                return
-            payload = self.ctx.get_conversation_store().get_conversation(cid)
-            active_run = self.ctx.active_run_snapshot_for(cid)
-            if sub == "runs/active":
-                self._json(200, {"active_run": active_run})
-                return
-            payload["active_run"] = active_run
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(200, payload)
-
-    def _handle_conversation_patch(self, raw_path: str) -> None:
-        try:
-            cid = _parse_conversation_item_id(raw_path)
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        if cid is None:
-            self._error(404, "endpoint not found")
-            return
-        req = self._read_json_body(MAX_CONVERSATION_REQUEST_BYTES)
-        if req is None:
-            return
-        self._disarm_deadline()
-        if "messages" in req and self.ctx.active_run_id_for(cid) is not None:
-            self._error(409, "cannot overwrite messages while a run is active", "run_active")
-            return
-        try:
-            updated = self.ctx.get_conversation_store().update_conversation(cid, req)
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(200, updated)
-
-    def _handle_conversation_delete(self, raw_path: str) -> None:
-        self._disarm_deadline()
-        try:
-            cid = _parse_conversation_item_id(raw_path)
-            if cid is None:
-                self._error(404, "endpoint not found")
-                return
-            if self.ctx.active_run_id_for(cid) is not None:
-                self._error(409, "cannot delete conversation while a run is active", "run_active")
-                return
-            deleted = self.ctx.get_conversation_store().delete_conversation(cid)
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(200, deleted)
-
-    def _handle_run_create(self, cid: str) -> None:
-        req = self._read_json_body(MAX_CONVERSATION_REQUEST_BYTES)
-        if req is None:
-            return
-        self._disarm_deadline()
-        try:
-            snap = self.ctx.get_run_manager().start_run(
-                conversation_id=cid,
-                payload=req,
-                state=self.ctx.state,
-                model_id=self.ctx.current_model_id,
-                model_ids=self.ctx.model_ids,
-                has_origin=bool(self.headers.get("Origin")),
-                loopback=self.ctx.loopback,
-                get_semaphore=self.ctx.get_semaphore,
-                conversation_store=self.ctx.get_conversation_store(),
-                tool_executor=self.ctx.get_tool_executor(),
-                connector_manager=self.ctx.get_connector_manager(),
-                describe_tools_fn=self.ctx.describe_all_tools,
-                get_tool_semaphore=self.ctx.get_tool_semaphore,
-            )
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(202, snap)
-
-    def _handle_run_get_route(self, raw_path: str, query: str) -> None:
-        self._disarm_deadline()
-        try:
-            run_id, sub = _parse_run_route(raw_path)
-            if run_id is None or sub not in ("", "events"):
-                self._error(404, f"not found: {self.path}")
-                return
-            if sub == "":
-                snap = self.ctx.get_run_manager().get_run_snapshot(run_id)
-                self._json(200, snap)
-                return
-            after = _parse_after_seq(query, self.headers.get("Last-Event-ID"))
-            mgr = self.ctx.get_run_manager()
-            run = mgr.get_run(run_id)
-            if run is None:
-                self._error(404, f"run not found: {run_id}")
-                return
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._stream_run_events(mgr, run, after)
-
-    def _stream_run_events(self, mgr: Any, run: Any, after: int) -> None:
-        """Stream ordered resumable SSE events; subscriber disconnect never cancels the run."""
-        self.send_response(200)
-        for key, val in (
-            ("Content-Type", "text/event-stream"),
-            ("Cache-Control", "no-cache"),
-            ("X-Accel-Buffering", "no"),
-            ("Transfer-Encoding", "chunked"),
-            ("Connection", "close"),
-        ):
-            self.send_header(key, val)
-        self.end_headers()
-
-        def _write_chunk(raw: bytes) -> bool:
-            try:
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(raw), raw))
-                self.wfile.flush()
-                return True
-            except OSError:
-                self.close_connection = True
-                return False
-
-        def _write_sse(seq: int, ev_type: str, payload: dict[str, Any]) -> bool:
-            raw = (
-                f"id: {seq}\nevent: {ev_type}\ndata: "
-                + json.dumps(payload, ensure_ascii=False)
-                + "\n\n"
-            ).encode("utf-8")
-            return _write_chunk(raw)
-
-        initial_events, cursor, is_done = run.attach_subscriber(after)
-        try:
-            last_write = time.monotonic()
-            for seq, ev_type, payload in initial_events:
-                if not _write_sse(seq, ev_type, payload):
-                    return
-                last_write = time.monotonic()
-
-            while not is_done:
-                if self._gone():
-                    self.close_connection = True
-                    return
-                events, cursor, is_done = run.wait_events(cursor, timeout=mgr.poll_interval)
-                if events:
-                    for seq, ev_type, payload in events:
-                        if not _write_sse(seq, ev_type, payload):
-                            return
-                        last_write = time.monotonic()
-                elif not is_done:
-                    if self._gone():
-                        self.close_connection = True
-                        return
-                    if mgr.keepalive_interval > 0 and (time.monotonic() - last_write) >= mgr.keepalive_interval:
-                        if not _write_chunk(b": keepalive\n\n"):
-                            return
-                        last_write = time.monotonic()
-
-            try:
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-            except OSError:
-                self.close_connection = True
-        finally:
-            run.detach_subscriber()
-
-    def _handle_run_cancel(self, run_id: str) -> None:
-        req = self._read_optional_json_body(4096)
-        if req is None:
-            return
-        self._disarm_deadline()
-        try:
-            result = self.ctx.get_run_manager().cancel_run(run_id)
-        except RequestError as exc:
-            self._error(exc.status, exc.message, exc.etype)
-            return
-        except Exception:
-            traceback.print_exc()
-            self._error(500, "server error", "server_error")
-            return
-        self._json(200, result)
-
     def do_PATCH(self) -> None:
         if not self._authorized():
             return
-        raw_path = self.path.split("?", 1)[0]
-        path = raw_path.rstrip("/")
+        path = self.path.partition("?")[0].rstrip("/")
         if path in ("/v1/settings", "/settings"):
             self._handle_settings_patch()
             return
-        if path in ("/v1/integrations", "/integrations"):
-            self._handle_integrations_patch()
-            return
-        if raw_path.startswith(("/v1/conversations/", "/conversations/")):
-            self._handle_conversation_patch(raw_path)
-            return
         self._error(404, "endpoint not found")
-
-    def do_DELETE(self) -> None:
-        if not self._authorized():
-            return
-        raw_path = self.path.split("?", 1)[0]
-        if raw_path.startswith(("/v1/conversations/", "/conversations/")):
-            self._handle_conversation_delete(raw_path)
-            return
-        self._error(404, "endpoint not found")
-
-    def _read_optional_json_body(self, max_bytes: int) -> dict[str, Any] | None:
-        if self.headers.get_all("Transfer-Encoding"):
-            self._error(400, "Transfer-Encoding is not supported")
-            return None
-        lengths = self.headers.get_all("Content-Length", [])
-        if not lengths:
-            return {}
-        if len(lengths) == 1 and lengths[0].isascii() and lengths[0].isdigit() and int(lengths[0]) == 0:
-            return {}
-        return self._read_json_body(max_bytes)
 
     def _read_json_body(self, max_bytes: int) -> dict[str, Any] | None:
         lengths = self.headers.get_all("Content-Length", [])
@@ -1379,8 +568,7 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._authorized():
             return
-        raw_path = self.path.split("?", 1)[0]
-        path = raw_path.rstrip("/")
+        path = self.path.partition("?")[0].rstrip("/")
         if path in ("/v1/cache/clear", "/cache/clear"):
             self._disarm_deadline()
             self._handle_cache_clear()
@@ -1391,45 +579,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         if path in ("/v1/settings", "/settings"):
             self._handle_settings_patch()
             return
-        if path in ("/v1/integrations", "/integrations"):
-            self._handle_integrations_patch()
-            return
-        if path in ("/v1/integrations/test", "/integrations/test"):
-            self._handle_integrations_test()
-            return
         if path in ("/v1/model/unload", "/model/unload"):
             self._handle_model_unload()
             return
         if path in ("/v1/model/load", "/model/load"):
             self._handle_model_load()
-            return
-        if path in ("/v1/tools/execute", "/tools/execute"):
-            self._handle_tool_execute()
-            return
-        if path in ("/v1/conversations", "/conversations"):
-            self._handle_conversation_create()
-            return
-        if raw_path.startswith(("/v1/conversations/", "/conversations/")):
-            try:
-                cid, sub = _parse_conversation_subroute(raw_path)
-            except RequestError as exc:
-                self._error(exc.status, exc.message, exc.etype)
-                return
-            if cid is not None and sub == "runs":
-                self._handle_run_create(cid)
-                return
-            self._error(404, "endpoint not found")
-            return
-        if raw_path.startswith(("/v1/runs/", "/runs/")):
-            try:
-                run_id, sub = _parse_run_route(raw_path)
-            except RequestError as exc:
-                self._error(exc.status, exc.message, exc.etype)
-                return
-            if run_id is not None and sub == "cancel":
-                self._handle_run_cancel(run_id)
-                return
-            self._error(404, "endpoint not found")
             return
 
         utility = _UTILITY_ROUTES.get(path)
@@ -1459,9 +613,6 @@ class RequestHandler(BaseHTTPRequestHandler):
 
         model_id = req.get("model", self.ctx.current_model_id)
         if model_id not in self.ctx.model_ids:
-            if utility is None and self.headers.get("Origin"):
-                self._error(409, "the served model has changed", "model_changed")
-                return
             model_id = self.ctx.current_model_id
 
         sem = self.ctx.get_semaphore()
@@ -1552,15 +703,9 @@ def make_handler(
     *,
     api_key: str | None = None,
     loopback: bool = True,
-    ui: bool = False,
     state: Any = None,
-    ui_dir: Path | None = None,
     lifecycle: Any = None,
     hf_home: str | None = None,
-    conversation_store: Any = None,
-    tool_executor: Any = None,
-    connector_manager: Any = None,
-    run_manager: Any = None,
 ):
     """Bind HTTP transport to an engine (or early-bind `ServerState` whose engine attaches after load)."""
     if not loopback and not api_key:
@@ -1572,7 +717,6 @@ def make_handler(
             model=str(getattr(getattr(engine, "args", None), "model", model_id)),
             model_id=model_id,
             host="127.0.0.1" if loopback else "0.0.0.0",
-            ui_enabled=ui,
             phase="ready" if engine is not None else "starting",
             engine=engine,
             management_enabled=loopback,
@@ -1584,17 +728,11 @@ def make_handler(
         state=state,
         model_id=model_id,
         loopback=loopback,
-        ui=ui,
-        ui_dir=Path(ui_dir) if ui_dir is not None else UI_DIR,
         expected_auth=f"Bearer {api_key}".encode() if api_key else None,
         expected_xkey=api_key.encode() if api_key else None,
         clear_cache_fn=clear_engine_prompt_cache,
         lifecycle=lifecycle,
         hf_home=hf_home,
-        conversation_store=conversation_store,
-        tool_executor=tool_executor,
-        connector_manager=connector_manager,
-        run_manager=run_manager,
     )
     if state.engine is not None:
         context.get_semaphore()

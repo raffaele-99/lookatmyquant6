@@ -92,7 +92,7 @@ struct PopoverView: View {
 
             Divider()
 
-            quickActionsSection
+            copyAPIButton
 
             Divider()
 
@@ -529,31 +529,20 @@ struct PopoverView: View {
         }
     }
 
-    // MARK: - Quick Actions
+    // MARK: - API URL
 
-    private var quickActionsSection: some View {
-        HStack(spacing: 8) {
-            Button {
-                serverManager.openChatInBrowser()
-            } label: {
-                Text("Open Chat")
-                    .frame(maxWidth: .infinity)
+    private var copyAPIButton: some View {
+        Button {
+            serverManager.copyAPIURL()
+            copiedAPI = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                copiedAPI = false
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(!serverManager.config.ui || !serverManager.uiState.isReadyOrBusy)
-
-            Button {
-                serverManager.copyAPIURL()
-                copiedAPI = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                    copiedAPI = false
-                }
-            } label: {
-                Text(copiedAPI ? "Copied" : "Copy API URL")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
+        } label: {
+            Text(copiedAPI ? "Copied" : "Copy API URL")
+                .frame(maxWidth: .infinity)
         }
+        .buttonStyle(.borderedProminent)
     }
 
     // MARK: - Footer
