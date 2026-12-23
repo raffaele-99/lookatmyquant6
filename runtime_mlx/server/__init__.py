@@ -30,6 +30,13 @@ from .management import (
     RuntimeSettings,
     build_catalog_payload,
 )
+from .runs import (
+    AgentRun,
+    MAX_EVENT_RING,
+    MAX_FINISHED_RUNS,
+    MAX_TOOL_ROUNDS,
+    RunManager,
+)
 from .static_ui import (
     ALLOWED_MIME_TYPES,
     UI_DIR,
@@ -76,13 +83,17 @@ def log(msg: str) -> None:
 
 __all__ = [
     "ALLOWED_MIME_TYPES",
+    "AgentRun",
     "BoundedHTTPServer",
     "ClientGone",
     "DEFAULT_PORT",
     "EFFORTS",
     "Engine",
     "MAX_CONNECTIONS",
+    "MAX_EVENT_RING",
+    "MAX_FINISHED_RUNS",
     "MAX_REQUEST_BYTES",
+    "MAX_TOOL_ROUNDS",
     "ModelLifecycleManager",
     "OutputParser",
     "Qwen4OutputParser",
@@ -91,6 +102,7 @@ __all__ = [
     "REQUEST_TIMEOUT",
     "RequestError",
     "RequestHandler",
+    "RunManager",
     "RuntimeSettings",
     "SPECIAL",
     "ServerContext",

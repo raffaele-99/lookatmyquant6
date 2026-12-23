@@ -993,6 +993,7 @@ def serve(args: argparse.Namespace) -> int:
         finally:
             stop_event.set()
             _restore_signals(prev_signals)
+            handler.ctx.close_runs()
             loader.join(timeout=5.0)
             lifecycle.close_all()
             handler.ctx.close()

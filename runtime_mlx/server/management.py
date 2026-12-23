@@ -1054,6 +1054,7 @@ class ModelLifecycleManager:
         *,
         acquire_sem: Callable[[], bool],
         release_sem: Callable[[], None],
+        has_active_run: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Synchronously unload the active model, releasing unified memory while keeping the server alive."""
         from .app import _mlx_telemetry
@@ -1062,10 +1063,15 @@ class ModelLifecycleManager:
             phase = self.state.phase
             if phase in TRANSITION_PHASES:
                 raise RequestError(409, "model transition already in progress", "model_busy")
+            if has_active_run is not None and has_active_run():
+                raise RequestError(409, "cannot unload model while a run is active", "run_active")
             if self.state.active_requests > 0:
                 raise RequestError(409, "cannot unload model while generation is active", "server_busy")
             if not acquire_sem():
                 raise RequestError(409, "cannot unload model while generation is active", "server_busy")
+            if has_active_run is not None and has_active_run():
+                release_sem()
+                raise RequestError(409, "cannot unload model while a run is active", "run_active")
             if self.state.active_requests > 0:
                 release_sem()
                 raise RequestError(409, "cannot unload model while generation is active", "server_busy")
@@ -1112,6 +1118,7 @@ class ModelLifecycleManager:
         *,
         acquire_sem: Callable[[], bool],
         release_sem: Callable[[], None],
+        has_active_run: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Validate target model, reserve transition state, and launch background unload+load worker."""
         from .app import _default_model_id, resolve_model_with_progress
@@ -1124,11 +1131,15 @@ class ModelLifecycleManager:
         with self._lock:
             if self.state.phase in TRANSITION_PHASES:
                 raise RequestError(409, "model transition already in progress", "model_busy")
+            if has_active_run is not None and has_active_run():
+                raise RequestError(409, "cannot switch model while a run is active", "run_active")
             if self.state.active_requests > 0:
                 raise RequestError(409, "cannot switch model while generation is active", "server_busy")
             if not acquire_sem():
                 raise RequestError(409, "cannot switch model while generation is active", "server_busy")
             try:
+                if has_active_run is not None and has_active_run():
+                    raise RequestError(409, "cannot switch model while a run is active", "run_active")
                 if self.state.active_requests > 0:
                     raise RequestError(409, "cannot switch model while generation is active", "server_busy")
                 old_eng = self.state.detach_engine()

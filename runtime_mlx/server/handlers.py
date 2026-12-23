@@ -81,19 +81,70 @@ def _is_tailscale_host(hostname: str | None) -> bool:
     return all(bool(lbl) and not lbl.startswith("-") and not lbl.endswith("-") for lbl in labels)
 
 
-def _parse_conversation_item_id(raw_path: str) -> str | None:
-    """Extract `{id}` from `/v1/conversations/{id}` or `/conversations/{id}`, returning `None` if not an item route."""
+def _parse_conversation_subroute(raw_path: str) -> tuple[str | None, str | None]:
+    """Extract `(conversation_id, subroute)` for `/v1/conversations/{id}[/runs[/active]]`."""
     cleaned = raw_path[:-1] if raw_path.endswith("/") and len(raw_path) > 1 else raw_path
     for prefix in ("/v1/conversations/", "/conversations/"):
-        if cleaned.startswith(prefix):
-            tail = cleaned[len(prefix) :]
-            if not tail or "/" in tail:
-                return None
-            decoded = unquote(tail)
-            if "/" in decoded or "\x00" in decoded:
-                raise RequestError(400, "invalid conversation id")
-            return decoded
-    return None
+        if not cleaned.startswith(prefix):
+            continue
+        tail = cleaned[len(prefix) :]
+        if not tail:
+            return None, None
+        parts = tail.split("/")
+        decoded = unquote(parts[0])
+        if not decoded or "/" in decoded or "\x00" in decoded:
+            raise RequestError(400, "invalid conversation id")
+        if len(parts) == 1:
+            return decoded, ""
+        sub = "/".join(parts[1:])
+        if sub in ("runs", "runs/active"):
+            return decoded, sub
+        return None, None
+    return None, None
+
+
+def _parse_conversation_item_id(raw_path: str) -> str | None:
+    """Extract `{id}` from `/v1/conversations/{id}` or `/conversations/{id}`, returning `None` if not an item route."""
+    cid, sub = _parse_conversation_subroute(raw_path)
+    return cid if sub == "" else None
+
+
+def _parse_run_route(raw_path: str) -> tuple[str | None, str | None]:
+    """Extract `(run_id, subroute)` for `/v1/runs/{run_id}[/events|/cancel]`."""
+    cleaned = raw_path[:-1] if raw_path.endswith("/") and len(raw_path) > 1 else raw_path
+    for prefix in ("/v1/runs/", "/runs/"):
+        if not cleaned.startswith(prefix):
+            continue
+        tail = cleaned[len(prefix) :]
+        if not tail:
+            return None, None
+        parts = tail.split("/")
+        decoded = unquote(parts[0])
+        if not decoded or "/" in decoded or "\x00" in decoded:
+            raise RequestError(400, "invalid run id")
+        if len(parts) == 1:
+            return decoded, ""
+        if len(parts) == 2 and parts[1] in ("events", "cancel"):
+            return decoded, parts[1]
+        return None, None
+    return None, None
+
+
+def _parse_after_seq(query: str, last_event_id: str | None) -> int:
+    """Parse non-negative SSE resume cursor from `?after=<int>` or `Last-Event-ID` header."""
+    qs = parse_qs(query, keep_blank_values=True)
+    if "after" in qs:
+        raw = qs["after"][0].strip()
+        if not raw or not raw.isascii() or not raw.isdigit():
+            raise RequestError(400, "after must be a non-negative integer")
+        return int(raw)
+    if last_event_id is not None:
+        raw_hdr = last_event_id.strip()
+        if raw_hdr:
+            if not raw_hdr.isascii() or not raw_hdr.isdigit():
+                raise RequestError(400, "Last-Event-ID must be a non-negative integer")
+            return int(raw_hdr)
+    return 0
 
 
 class _DeadlineSocketIO(io.RawIOBase):
@@ -142,6 +193,7 @@ class ServerContext:
     hf_home: str | None = None
     conversation_store: Any = None
     tool_executor: Any = None
+    run_manager: Any = None
     _sem_lock: threading.Lock = field(default_factory=threading.Lock)
     _sem_holder: list[tuple[int, threading.BoundedSemaphore]] = field(default_factory=list)
     _aux_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -203,8 +255,44 @@ class ServerContext:
                 self._tool_sem_holder[:] = [(mc, threading.BoundedSemaphore(mc))]
             return self._tool_sem_holder[0][1]
 
+    def get_run_manager(self) -> Any:
+        """Lazily initialize the server-managed resumable run coordinator."""
+        if self.run_manager is not None:
+            return self.run_manager
+        with self._aux_lock:
+            if self.run_manager is None:
+                from .runs import RunManager
+
+                self.run_manager = RunManager()
+            return self.run_manager
+
+    def has_active_run(self) -> bool:
+        mgr = self.run_manager
+        return bool(mgr is not None and mgr.has_active_run())
+
+    def active_run_id_for(self, conversation_id: str) -> str | None:
+        mgr = self.run_manager
+        return mgr.active_run_id_for(conversation_id) if mgr is not None else None
+
+    def active_run_snapshot_for(self, conversation_id: str) -> dict[str, Any] | None:
+        mgr = self.run_manager
+        return mgr.active_run_snapshot_for(conversation_id) if mgr is not None else None
+
+    def close_runs(self) -> None:
+        """Cancel any active background run and join its worker thread cleanly."""
+        with self._aux_lock:
+            mgr = self.run_manager
+        if mgr is not None:
+            close_fn = getattr(mgr, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     def close(self) -> None:
         """Close optional auxiliary resources cleanly on server shutdown."""
+        self.close_runs()
         with self._aux_lock:
             store = self.conversation_store
         if store is not None:
@@ -417,7 +505,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif path in ("/v1/conversations", "/conversations"):
             self._handle_conversations_list(query)
         elif raw_path.startswith(("/v1/conversations/", "/conversations/")):
-            self._handle_conversation_get(raw_path)
+            self._handle_conversation_get_route(raw_path)
+        elif raw_path.startswith(("/v1/runs/", "/runs/")):
+            self._handle_run_get_route(raw_path, query)
         elif path in ("/v1/catalog", "/catalog"):
             qs = parse_qs(query, keep_blank_values=False)
             dl_only_vals = qs.get("downloaded_only", [])
@@ -493,6 +583,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         if not state.is_ready or state.engine is None:
             self._error(503, "model is loading", "server_loading")
             return
+        if self.ctx.has_active_run():
+            self._error(409, "cannot clear prompt cache while a run is active", "run_active")
+            return
         if state.active_requests > 0:
             self._error(409, "cannot clear prompt cache while generation is active", "server_busy")
             return
@@ -501,6 +594,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(409, "cannot clear prompt cache while generation is active", "server_busy")
             return
         try:
+            if self.ctx.has_active_run():
+                self._error(409, "cannot clear prompt cache while a run is active", "run_active")
+                return
             if state.active_requests > 0:
                 self._error(409, "cannot clear prompt cache while generation is active", "server_busy")
                 return
@@ -567,6 +663,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 res = self.ctx.lifecycle.unload(
                     acquire_sem=lambda: sem.acquire(blocking=False),
                     release_sem=sem.release,
+                    has_active_run=self.ctx.has_active_run,
                 )
             except RequestError as exc:
                 self._error(exc.status, exc.message, exc.etype)
@@ -579,10 +676,16 @@ class RequestHandler(BaseHTTPRequestHandler):
         if state.phase in TRANSITION_PHASES:
             self._error(409, "model transition already in progress", "model_busy")
             return
+        if self.ctx.has_active_run():
+            self._error(409, "cannot unload model while a run is active", "run_active")
+            return
         if state.active_requests > 0 or not sem.acquire(blocking=False):
             self._error(409, "cannot unload model while generation is active", "server_busy")
             return
         try:
+            if self.ctx.has_active_run():
+                self._error(409, "cannot unload model while a run is active", "run_active")
+                return
             if state.active_requests > 0:
                 self._error(409, "cannot unload model while generation is active", "server_busy")
                 return
@@ -639,6 +742,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 req,
                 acquire_sem=lambda: sem.acquire(blocking=False),
                 release_sem=sem.release,
+                has_active_run=self.ctx.has_active_run,
             )
         except RequestError as exc:
             self._error(exc.status, exc.message, exc.etype)
@@ -758,6 +862,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             q = qs["q"][0]
         try:
             payload = self.ctx.get_conversation_store().list_conversations(limit=limit, offset=offset, q=q)
+            for item in payload.get("data", ()):
+                active_id = self.ctx.active_run_id_for(item["id"])
+                item["active_run_id"] = active_id
+                item["has_active_run"] = active_id is not None
         except RequestError as exc:
             self._error(exc.status, exc.message, exc.etype)
             return
@@ -783,14 +891,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         self._json(201, created)
 
-    def _handle_conversation_get(self, raw_path: str) -> None:
+    def _handle_conversation_get_route(self, raw_path: str) -> None:
         self._disarm_deadline()
         try:
-            cid = _parse_conversation_item_id(raw_path)
-            if cid is None:
+            cid, sub = _parse_conversation_subroute(raw_path)
+            if cid is None or sub not in ("", "runs/active"):
                 self._error(404, f"not found: {self.path}")
                 return
             payload = self.ctx.get_conversation_store().get_conversation(cid)
+            active_run = self.ctx.active_run_snapshot_for(cid)
+            if sub == "runs/active":
+                self._json(200, {"active_run": active_run})
+                return
+            payload["active_run"] = active_run
         except RequestError as exc:
             self._error(exc.status, exc.message, exc.etype)
             return
@@ -813,6 +926,9 @@ class RequestHandler(BaseHTTPRequestHandler):
         if req is None:
             return
         self._disarm_deadline()
+        if "messages" in req and self.ctx.active_run_id_for(cid) is not None:
+            self._error(409, "cannot overwrite messages while a run is active", "run_active")
+            return
         try:
             updated = self.ctx.get_conversation_store().update_conversation(cid, req)
         except RequestError as exc:
@@ -831,6 +947,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             if cid is None:
                 self._error(404, "endpoint not found")
                 return
+            if self.ctx.active_run_id_for(cid) is not None:
+                self._error(409, "cannot delete conversation while a run is active", "run_active")
+                return
             deleted = self.ctx.get_conversation_store().delete_conversation(cid)
         except RequestError as exc:
             self._error(exc.status, exc.message, exc.etype)
@@ -840,6 +959,141 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(500, "server error", "server_error")
             return
         self._json(200, deleted)
+
+    def _handle_run_create(self, cid: str) -> None:
+        req = self._read_json_body(MAX_REQUEST_BYTES)
+        if req is None:
+            return
+        self._disarm_deadline()
+        try:
+            snap = self.ctx.get_run_manager().start_run(
+                conversation_id=cid,
+                payload=req,
+                state=self.ctx.state,
+                model_id=self.ctx.current_model_id,
+                model_ids=self.ctx.model_ids,
+                has_origin=bool(self.headers.get("Origin")),
+                loopback=self.ctx.loopback,
+                get_semaphore=self.ctx.get_semaphore,
+                conversation_store=self.ctx.get_conversation_store(),
+                tool_executor=self.ctx.get_tool_executor(),
+                get_tool_semaphore=self.ctx.get_tool_semaphore,
+            )
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(202, snap)
+
+    def _handle_run_get_route(self, raw_path: str, query: str) -> None:
+        self._disarm_deadline()
+        try:
+            run_id, sub = _parse_run_route(raw_path)
+            if run_id is None or sub not in ("", "events"):
+                self._error(404, f"not found: {self.path}")
+                return
+            if sub == "":
+                snap = self.ctx.get_run_manager().get_run_snapshot(run_id)
+                self._json(200, snap)
+                return
+            after = _parse_after_seq(query, self.headers.get("Last-Event-ID"))
+            mgr = self.ctx.get_run_manager()
+            run = mgr.get_run(run_id)
+            if run is None:
+                self._error(404, f"run not found: {run_id}")
+                return
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._stream_run_events(mgr, run, after)
+
+    def _stream_run_events(self, mgr: Any, run: Any, after: int) -> None:
+        """Stream ordered resumable SSE events; subscriber disconnect never cancels the run."""
+        self.send_response(200)
+        for key, val in (
+            ("Content-Type", "text/event-stream"),
+            ("Cache-Control", "no-cache"),
+            ("X-Accel-Buffering", "no"),
+            ("Transfer-Encoding", "chunked"),
+            ("Connection", "close"),
+        ):
+            self.send_header(key, val)
+        self.end_headers()
+
+        def _write_chunk(raw: bytes) -> bool:
+            try:
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(raw), raw))
+                self.wfile.flush()
+                return True
+            except OSError:
+                self.close_connection = True
+                return False
+
+        def _write_sse(seq: int, ev_type: str, payload: dict[str, Any]) -> bool:
+            raw = (
+                f"id: {seq}\nevent: {ev_type}\ndata: "
+                + json.dumps(payload, ensure_ascii=False)
+                + "\n\n"
+            ).encode("utf-8")
+            return _write_chunk(raw)
+
+        initial_events, cursor, is_done = run.attach_subscriber(after)
+        try:
+            last_write = time.monotonic()
+            for seq, ev_type, payload in initial_events:
+                if not _write_sse(seq, ev_type, payload):
+                    return
+                last_write = time.monotonic()
+
+            while not is_done:
+                if self._gone():
+                    self.close_connection = True
+                    return
+                events, cursor, is_done = run.wait_events(cursor, timeout=mgr.poll_interval)
+                if events:
+                    for seq, ev_type, payload in events:
+                        if not _write_sse(seq, ev_type, payload):
+                            return
+                        last_write = time.monotonic()
+                elif not is_done:
+                    if self._gone():
+                        self.close_connection = True
+                        return
+                    if mgr.keepalive_interval > 0 and (time.monotonic() - last_write) >= mgr.keepalive_interval:
+                        if not _write_chunk(b": keepalive\n\n"):
+                            return
+                        last_write = time.monotonic()
+
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except OSError:
+                self.close_connection = True
+        finally:
+            run.detach_subscriber()
+
+    def _handle_run_cancel(self, run_id: str) -> None:
+        req = self._read_optional_json_body(4096)
+        if req is None:
+            return
+        self._disarm_deadline()
+        try:
+            result = self.ctx.get_run_manager().cancel_run(run_id)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        except Exception:
+            traceback.print_exc()
+            self._error(500, "server error", "server_error")
+            return
+        self._json(200, result)
 
     def do_PATCH(self) -> None:
         if not self._authorized():
@@ -909,7 +1163,8 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._authorized():
             return
-        path = self.path.split("?", 1)[0].rstrip("/")
+        raw_path = self.path.split("?", 1)[0]
+        path = raw_path.rstrip("/")
         if path in ("/v1/cache/clear", "/cache/clear"):
             self._disarm_deadline()
             self._handle_cache_clear()
@@ -931,6 +1186,28 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if path in ("/v1/conversations", "/conversations"):
             self._handle_conversation_create()
+            return
+        if raw_path.startswith(("/v1/conversations/", "/conversations/")):
+            try:
+                cid, sub = _parse_conversation_subroute(raw_path)
+            except RequestError as exc:
+                self._error(exc.status, exc.message, exc.etype)
+                return
+            if cid is not None and sub == "runs":
+                self._handle_run_create(cid)
+                return
+            self._error(404, "endpoint not found")
+            return
+        if raw_path.startswith(("/v1/runs/", "/runs/")):
+            try:
+                run_id, sub = _parse_run_route(raw_path)
+            except RequestError as exc:
+                self._error(exc.status, exc.message, exc.etype)
+                return
+            if run_id is not None and sub == "cancel":
+                self._handle_run_cancel(run_id)
+                return
+            self._error(404, "endpoint not found")
             return
 
         utility = _UTILITY_ROUTES.get(path)
@@ -1060,6 +1337,7 @@ def make_handler(
     hf_home: str | None = None,
     conversation_store: Any = None,
     tool_executor: Any = None,
+    run_manager: Any = None,
 ):
     """Bind HTTP transport to an engine (or early-bind `ServerState` whose engine attaches after load)."""
     if not loopback and not api_key:
@@ -1092,6 +1370,7 @@ def make_handler(
         hf_home=hf_home,
         conversation_store=conversation_store,
         tool_executor=tool_executor,
+        run_manager=run_manager,
     )
     if state.engine is not None:
         context.get_semaphore()
