@@ -21,11 +21,22 @@ from .handlers import (
     MAX_CONNECTIONS,
     MAX_REQUEST_BYTES,
     REQUEST_TIMEOUT,
-    UI_HEADERS,
-    UI_PAGE,
     RequestHandler,
     ServerContext,
     make_handler,
+)
+from .management import (
+    ModelLifecycleManager,
+    RuntimeSettings,
+    build_catalog_payload,
+)
+from .static_ui import (
+    ALLOWED_MIME_TYPES,
+    UI_DIR,
+    UI_HEADERS,
+    UI_PAGE,
+    read_ui_asset,
+    resolve_ui_asset,
 )
 from .parsers import (
     OutputParser,
@@ -63,6 +74,7 @@ def log(msg: str) -> None:
 
 
 __all__ = [
+    "ALLOWED_MIME_TYPES",
     "BoundedHTTPServer",
     "ClientGone",
     "DEFAULT_PORT",
@@ -70,6 +82,7 @@ __all__ = [
     "Engine",
     "MAX_CONNECTIONS",
     "MAX_REQUEST_BYTES",
+    "ModelLifecycleManager",
     "OutputParser",
     "Qwen4OutputParser",
     "REPEAT_GUARD_MAX_RESULT_CHARS",
@@ -77,9 +90,11 @@ __all__ = [
     "REQUEST_TIMEOUT",
     "RequestError",
     "RequestHandler",
+    "RuntimeSettings",
     "SPECIAL",
     "ServerContext",
     "ServerState",
+    "UI_DIR",
     "UI_HEADERS",
     "UI_PAGE",
     "_anthropic_content",
@@ -94,6 +109,7 @@ __all__ = [
     "add_serve_args",
     "anthropic_to_openai",
     "apply_repetition_guard",
+    "build_catalog_payload",
     "clear_engine_prompt_cache",
     "format_anthropic_message",
     "format_chat_completion",
@@ -102,8 +118,10 @@ __all__ = [
     "main",
     "make_handler",
     "normalize_messages",
+    "read_ui_asset",
     "request_tools",
     "resolve_model_with_progress",
+    "resolve_ui_asset",
     "responses_to_openai",
     "serve",
 ]

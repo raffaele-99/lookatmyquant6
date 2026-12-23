@@ -97,6 +97,7 @@ from .speculative import (
     verify_sampled_sparse,
     verify_sampled_subset,
 )
+from .sysmem import SystemMemory, read_system_memory
 from .trellis_dense import (
     HASH_MULT_HEX,
     _TrellisWindow,
@@ -123,6 +124,7 @@ __all__ = [
     "ST_STR_TO_MX",
     "RepackedQFusedMLX",
     "RepackedQLinearMLX",
+    "SystemMemory",
     "UnifiedMoESide",
     "VALID_CAPACITIES",
     "_TrellisWindow",
@@ -174,6 +176,7 @@ __all__ = [
     "qsa_score_multi_bmax_kernel",
     "qsa_score_multi_kernel",
     "read_safetensors_tensor",
+    "read_system_memory",
     "repack_nvfp4r_to_mlx_q4",
     "repack_packed_linear_to_mlx_q8",
     "resolve_delta_chain",

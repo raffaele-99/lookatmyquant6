@@ -14,10 +14,12 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from ..common.capacity import normalize_capacity
+from ..common.sysmem import read_system_memory
 from ..mistral5 import FORMATS as NANO_FORMATS
+from .management import TRANSITION_PHASES, _release_engine_memory, build_catalog_payload
 from .protocols import (
     EFFORTS,
     ClientGone,
@@ -32,22 +34,13 @@ from .protocols import (
     server_log,
 )
 from .sse import SSEWriter, stream_anthropic_message, stream_chat_completion, stream_responses_api
+from .static_ui import UI_DIR, UI_HEADERS, UI_PAGE, read_ui_asset
 
 MAX_REQUEST_BYTES = 1 << 20
 MAX_CONNECTIONS = 8
 REQUEST_TIMEOUT = 15
 MODEL_ALIAS = "Qwen4"
 NANO_MODEL_ALIAS = "Mistral5-Nano"
-UI_PAGE = Path(__file__).with_name("chat.html")
-UI_HEADERS = {
-    "Content-Security-Policy": (
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-    ),
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "same-origin",
-    "Cache-Control": "no-cache",
-}
 _HTTP_AUTHORITY = re.compile(r"(?:[A-Za-z0-9._-]+|\[[A-Fa-f0-9:.]+\])(?::[0-9]+)?")
 
 _UTILITY_ROUTES = {"/apply-template": "render", "/tokenize": "tokenize"}
@@ -71,6 +64,18 @@ _STREAM_WRITERS = {
 }
 
 
+def _is_tailscale_host(hostname: str | None) -> bool:
+    """Return True if `hostname` is a well-formed multi-label Tailscale MagicDNS (`*.ts.net`) host."""
+    if not hostname or not hostname.endswith(".ts.net"):
+        return False
+    if hostname.startswith(".") or ".." in hostname:
+        return False
+    labels = hostname.split(".")
+    if len(labels) < 3:
+        return False
+    return all(bool(lbl) and not lbl.startswith("-") and not lbl.endswith("-") for lbl in labels)
+
+
 @dataclass
 class ServerContext:
     """Immutable configuration and shared admission state bound to a `RequestHandler` class."""
@@ -79,19 +84,27 @@ class ServerContext:
     model_id: str
     loopback: bool
     ui: bool
-    page: bytes
+    ui_dir: Path
     expected_auth: bytes | None
     expected_xkey: bytes | None
     clear_cache_fn: Callable[[Any], dict[str, int]]
+    lifecycle: Any = None
+    hf_home: str | None = None
     _sem_lock: threading.Lock = field(default_factory=threading.Lock)
     _sem_holder: list[tuple[int, threading.BoundedSemaphore]] = field(default_factory=list)
 
     @property
+    def current_model_id(self) -> str:
+        sid = getattr(self.state, "model_id", None)
+        return str(sid) if sid else self.model_id
+
+    @property
     def model_ids(self) -> tuple[str, ...]:
         """Keep the primary ID first for clients that track checkpoint changes."""
+        mid = self.current_model_id
         eng = getattr(self.state, "engine", None)
         alias = NANO_MODEL_ALIAS if getattr(eng, "fmt", None) in NANO_FORMATS else MODEL_ALIAS
-        return (self.model_id,) if self.model_id == alias else (self.model_id, alias)
+        return (mid,) if mid == alias else (mid, alias)
 
     def get_semaphore(self) -> threading.BoundedSemaphore:
         """Return the generation concurrency semaphore sized to the attached engine."""
@@ -159,13 +172,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         except OSError:
             return True
 
-    def _check_host_and_origin(self, require_key: bool) -> bool:
+    def _check_host_and_origin(self, require_key: bool, *, is_ui_asset: bool = False) -> bool:
         hosts = self.headers.get_all("Host", [])
         origins = self.headers.get_all("Origin", [])
+        sites = [s.strip().lower() for s in self.headers.get_all("Sec-Fetch-Site", [])]
         if origins and not self.ctx.ui:
             self._error(403, "browser origins are disabled")
             return False
-        if not (self.ctx.loopback or origins or not require_key):
+        if not (self.ctx.loopback or origins or not require_key or sites):
             return True
         try:
             if len(hosts) != 1 or not _HTTP_AUTHORITY.fullmatch(hosts[0]):
@@ -178,8 +192,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         local_host = _is_loopback(hostname or "")
         client_ip = (self.client_address[0] if getattr(self, "client_address", None) else "") or ""
         tailscale_forwarded = (
-            bool(hostname)
-            and hostname.endswith(".ts.net")
+            _is_tailscale_host(hostname)
             and _is_loopback(client_ip)
             and (
                 bool((self.headers.get("Tailscale-User-Login") or "").strip())
@@ -190,12 +203,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(403, "local requests require a loopback Host")
             return False
         if not origins:
+            # On API routes, block browser cross-site / same-site subresource requests even when Origin is omitted.
+            if not is_ui_asset and sites and any(s not in ("same-origin", "none") for s in sites):
+                self._error(403, "cross-site requests are not allowed")
+                return False
             return True
         scheme, default_port = ("http", 80) if local_host else ("https", 443)
         host = f"[{hostname}]" if ":" in (hostname or "") else (hostname or "")
         if port is not None and port != default_port:
             host += f":{port}"
-        sites = [s.strip().lower() for s in self.headers.get_all("Sec-Fetch-Site", [])]
         if sites and sites != ["same-origin"]:
             self._error(403, "chat requests require the page's own origin")
             return False
@@ -225,8 +241,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._error(401, "valid bearer authentication required", "authentication_error")
         return False
 
-    def _authorized(self, require_key: bool = True) -> bool:
-        if not self._check_host_and_origin(require_key):
+    def _authorized(self, require_key: bool = True, *, is_ui_asset: bool = False) -> bool:
+        if not self._check_host_and_origin(require_key, is_ui_asset=is_ui_asset):
             return False
         return self._check_api_key() if require_key else True
 
@@ -239,10 +255,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         if self._authorized():
             self._error(405, "OPTIONS is not supported")
 
-    def _serve_ui_page(self) -> None:
-        body = self.ctx.page
+    def _serve_ui_asset(self, rel_path: str) -> None:
+        asset = read_ui_asset(self.ctx.ui_dir, rel_path)
+        if asset is None:
+            self._error(404, f"not found: {self.path}")
+            return
+        body, content_type = asset
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         for name, value in UI_HEADERS.items():
             self.send_header(name, value)
@@ -251,11 +271,17 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
-        path = self.path.split("?")[0].rstrip("/")
-        if self.ctx.ui and path == "":
-            if self._authorized(require_key=False):
-                self._serve_ui_page()
-            return
+        raw_path, _, query = self.path.partition("?")
+        path = raw_path.rstrip("/")
+        if self.ctx.ui:
+            if path in ("", "/ui"):
+                if self._authorized(require_key=False, is_ui_asset=True):
+                    self._serve_ui_asset("index.html")
+                return
+            if raw_path.startswith("/ui/"):
+                if self._authorized(require_key=False, is_ui_asset=True):
+                    self._serve_ui_asset(raw_path[4:])
+                return
         if not self._authorized():
             return
         state = self.ctx.state
@@ -272,9 +298,33 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._json(200, state.snapshot())
         elif path in ("/v1/capacity", "/capacity"):
             self._json(200, {"capacity": state.capacity})
+        elif path in ("/v1/settings", "/settings"):
+            self._json(200, state.settings.snapshot(state))
+        elif path in ("/v1/catalog", "/catalog"):
+            qs = parse_qs(query, keep_blank_values=False)
+            dl_only_vals = qs.get("downloaded_only", [])
+            downloaded_only = bool(dl_only_vals and dl_only_vals[0].strip().lower() in ("1", "true", "yes"))
+            hf_home = self.ctx.hf_home
+            extra_paths: list[str] = []
+            if self.ctx.lifecycle is not None:
+                hf_home = self.ctx.lifecycle._effective_hf_home()
+                extra_paths = list(self.ctx.lifecycle.known_local_paths)
+            payload = build_catalog_payload(
+                state,
+                hf_home=hf_home,
+                downloaded_only=downloaded_only,
+                extra_local_paths=extra_paths,
+            )
+            self._json(200, payload)
         elif path in ("/v1/models", "/models"):
+            if state.phase == "unloaded":
+                self._json(200, {"object": "list", "data": []})
+                return
             if not state.is_ready or state.engine is None:
-                self._error(503, "model is loading", "server_loading")
+                if state.phase == "error":
+                    self._error(503, state.error or "model failed to load", "server_error")
+                else:
+                    self._error(503, "model is loading", "server_loading")
                 return
             eng = state.engine
             info = {
@@ -313,6 +363,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(403, "cache management is available on loopback only")
             return
         state = self.ctx.state
+        if state.phase == "unloaded":
+            cfg_dir = getattr(state, "prompt_cache_dir", None)
+            if cfg_dir:
+                from ..service import clear_disk_cache_offline
+
+                self._json(200, clear_disk_cache_offline(Path(cfg_dir)))
+            else:
+                self._json(200, {"cleared_bytes": 0, "removed_files": 0})
+            return
         if not state.is_ready or state.engine is None:
             self._error(503, "model is loading", "server_loading")
             return
@@ -352,6 +411,131 @@ class RequestHandler(BaseHTTPRequestHandler):
         server_log(f"capacity set to {applied}%")
         self._json(200, {"capacity": applied})
 
+    def _handle_settings_patch(self) -> None:
+        if not self.ctx.loopback:
+            self._error(403, "settings management is available on loopback only")
+            return
+        req = self._read_json_body(16384)
+        if req is None:
+            return
+        self._deadline.cancel()
+        try:
+            updated = self.ctx.state.settings.patch(self.ctx.state, req)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        self._json(200, updated)
+
+    def _handle_model_unload(self) -> None:
+        if not self.ctx.loopback:
+            self._error(403, "model management is available on loopback only")
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding"):
+            self._error(400, "Transfer-Encoding is not supported")
+            return
+        if lengths:
+            if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+                self._error(400, "invalid Content-Length")
+                return
+            if int(lengths[0]) > 0:
+                req = self._read_json_body(4096)
+                if req is None:
+                    return
+        self._deadline.cancel()
+        sem = self.ctx.get_semaphore()
+        if self.ctx.lifecycle is not None:
+            try:
+                res = self.ctx.lifecycle.unload(
+                    acquire_sem=lambda: sem.acquire(blocking=False),
+                    release_sem=sem.release,
+                )
+            except RequestError as exc:
+                self._error(exc.status, exc.message, exc.etype)
+                return
+            self._json(200, res)
+            return
+
+        # Fallback unload path for standalone `make_handler` servers without a `ModelLifecycleManager`.
+        state = self.ctx.state
+        if state.phase in TRANSITION_PHASES:
+            self._error(409, "model transition already in progress", "model_busy")
+            return
+        if state.active_requests > 0 or not sem.acquire(blocking=False):
+            self._error(409, "cannot unload model while generation is active", "server_busy")
+            return
+        try:
+            if state.active_requests > 0:
+                self._error(409, "cannot unload model while generation is active", "server_busy")
+                return
+            from .app import _mlx_telemetry
+
+            if state.phase == "unloaded" and state.engine is None:
+                _, mem = _mlx_telemetry()
+                self._json(
+                    200,
+                    {
+                        "status": "unloaded",
+                        "phase": "unloaded",
+                        "already_unloaded": True,
+                        "freed_mlx_bytes": 0,
+                        "memory": mem,
+                        "system_memory": read_system_memory().to_dict(),
+                    },
+                )
+                return
+            eng = state.detach_engine()
+            state.set_phase("unloading")
+            freed = _release_engine_memory(eng)
+            eng = None
+            state.set_unloaded()
+            _, mem = _mlx_telemetry()
+            self._json(
+                200,
+                {
+                    "status": "unloaded",
+                    "phase": "unloaded",
+                    "already_unloaded": False,
+                    "freed_mlx_bytes": int(freed),
+                    "memory": mem,
+                    "system_memory": read_system_memory().to_dict(),
+                },
+            )
+        finally:
+            sem.release()
+
+    def _handle_model_load(self) -> None:
+        if not self.ctx.loopback:
+            self._error(403, "model management is available on loopback only")
+            return
+        req = self._read_json_body(16384)
+        if req is None:
+            return
+        self._deadline.cancel()
+        if self.ctx.lifecycle is None:
+            self._error(501, "model loading lifecycle is not configured on this server", "not_implemented")
+            return
+        sem = self.ctx.get_semaphore()
+        try:
+            res = self.ctx.lifecycle.start_load(
+                req,
+                acquire_sem=lambda: sem.acquire(blocking=False),
+                release_sem=sem.release,
+            )
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        self._json(202, res)
+
+    def do_PATCH(self) -> None:
+        if not self._authorized():
+            return
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path in ("/v1/settings", "/settings"):
+            self._handle_settings_patch()
+            return
+        self._error(404, "endpoint not found")
+
     def _read_json_body(self, max_bytes: int) -> dict[str, Any] | None:
         lengths = self.headers.get_all("Content-Length", [])
         if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1:
@@ -387,13 +571,22 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._authorized():
             return
-        path = self.path.split("?")[0].rstrip("/")
+        path = self.path.split("?", 1)[0].rstrip("/")
         if path in ("/v1/cache/clear", "/cache/clear"):
             self._deadline.cancel()
             self._handle_cache_clear()
             return
         if path in ("/v1/capacity", "/capacity"):
             self._handle_capacity()
+            return
+        if path in ("/v1/settings", "/settings"):
+            self._handle_settings_patch()
+            return
+        if path in ("/v1/model/unload", "/model/unload"):
+            self._handle_model_unload()
+            return
+        if path in ("/v1/model/load", "/model/load"):
+            self._handle_model_load()
             return
 
         utility = _UTILITY_ROUTES.get(path)
@@ -403,6 +596,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
 
         state = self.ctx.state
+        if state.phase == "unloaded":
+            self._error(503, "no model loaded", "model_unloaded")
+            return
         if not state.is_ready or state.engine is None:
             self._error(503, "model is loading", "server_loading")
             return
@@ -418,12 +614,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         self._deadline.cancel()
 
-        model_id = req.get("model", self.ctx.model_id)
+        model_id = req.get("model", self.ctx.current_model_id)
         if model_id not in self.ctx.model_ids:
             if utility is None and self.headers.get("Origin"):
                 self._error(409, "the served model has changed", "model_changed")
                 return
-            model_id = self.ctx.model_id
+            model_id = self.ctx.current_model_id
 
         sem = self.ctx.get_semaphore()
         if not sem.acquire(blocking=False):
@@ -515,6 +711,9 @@ def make_handler(
     loopback: bool = True,
     ui: bool = False,
     state: Any = None,
+    ui_dir: Path | None = None,
+    lifecycle: Any = None,
+    hf_home: str | None = None,
 ):
     """Bind HTTP transport to an engine (or early-bind `ServerState` whose engine attaches after load)."""
     if not loopback and not api_key:
@@ -529,6 +728,7 @@ def make_handler(
             ui_enabled=ui,
             phase="ready" if engine is not None else "starting",
             engine=engine,
+            management_enabled=loopback,
         )
     elif engine is not None and state.engine is None:
         state.attach_engine(engine)
@@ -538,10 +738,12 @@ def make_handler(
         model_id=model_id,
         loopback=loopback,
         ui=ui,
-        page=UI_PAGE.read_bytes() if ui else b"",
+        ui_dir=Path(ui_dir) if ui_dir is not None else UI_DIR,
         expected_auth=f"Bearer {api_key}".encode() if api_key else None,
         expected_xkey=api_key.encode() if api_key else None,
         clear_cache_fn=clear_engine_prompt_cache,
+        lifecycle=lifecycle,
+        hf_home=hf_home,
     )
     if state.engine is not None:
         context.get_semaphore()

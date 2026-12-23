@@ -50,7 +50,13 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-"runtime_mlx.server" = ["chat.html"]
+"runtime_mlx.server" = [
+    "ui/*",
+    "ui/styles/*",
+    "ui/lib/*",
+    "ui/primitives/*",
+    "ui/views/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

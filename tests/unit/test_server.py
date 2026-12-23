@@ -324,35 +324,52 @@ def test_network_auth_and_generation_admission():
         srv.server_close()
 
 
-def test_ui_page_and_same_origin_requests():
-    job = {"messages": [{"role": "user", "content": "hi"}]}
+def test_ui_page_and_same_origin_requests(tmp_path):
+    from runtime_mlx.server import UI_DIR, UI_PAGE
 
-    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test"))
+    job = {"messages": [{"role": "user", "content": "hi"}]}
+    if UI_PAGE.is_file():
+        ui_dir = UI_DIR
+    else:
+        ui_dir = tmp_path / "ui"
+        ui_dir.mkdir()
+        (ui_dir / "index.html").write_text(
+            '<!doctype html><html><head></head><body><script type="module" src="/ui/app.js"></script></body></html>',
+            encoding="utf-8",
+        )
+        (ui_dir / "app.js").write_text("export const ok = true;\n", encoding="utf-8")
+
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test", ui_dir=ui_dir))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     port = srv.server_port
     own = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
     try:
-        # Without --ui nothing changes: no page, and even this server's own origin is refused.
+        # Without --ui nothing changes: no page, no /ui assets, and even this server's own origin is refused.
         assert _call(port, "GET", "/")[0] == 404
+        assert _call(port, "GET", "/ui/app.js")[0] == 404
         assert _call(port, "POST", "/v1/chat/completions", job, own)[0] == 403
     finally:
         srv.shutdown()
         srv.server_close()
 
-    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test", ui=True))
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test", ui=True, ui_dir=ui_dir))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     port = srv.server_port
     own = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
     try:
         st, ctype, page = _call(port, "GET", "/")
-        assert st == 200 and ctype == "text/html; charset=utf-8" and b"/v1/chat/completions" in page
-        # Verify UI page uses Referrer-Policy: same-origin (so Safari/WebKit preserves Origin on same-origin POSTs).
+        assert st == 200 and ctype == "text/html; charset=utf-8" and b"/ui/app.js" in page
+        st_js, ctype_js, _ = _call(port, "GET", "/ui/app.js", headers=own)
+        assert st_js == 200 and ctype_js == "application/javascript; charset=utf-8"
+        # Verify UI page uses Referrer-Policy: same-origin and strict script-src 'self' CSP.
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         try:
             conn.request("GET", "/")
             resp = conn.getresponse()
             resp.read()
             assert resp.getheader("Referrer-Policy") == "same-origin"
+            csp = resp.getheader("Content-Security-Policy") or ""
+            assert "script-src 'self'" in csp and "unsafe-inline" not in csp
         finally:
             conn.close()
         assert _call(port, "GET", "/", headers={"Host": "example.invalid"})[0] == 403
@@ -391,7 +408,10 @@ def test_ui_page_and_same_origin_requests():
         srv.server_close()
 
     # On a network listener the page loads without the key, but its API calls still need it.
-    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(FakeEngine(), "test", api_key="test-key", loopback=False, ui=True))
+    srv = BoundedHTTPServer(
+        ("127.0.0.1", 0),
+        make_handler(FakeEngine(), "test", api_key="test-key", loopback=False, ui=True, ui_dir=ui_dir),
+    )
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     port = srv.server_port
     own = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}

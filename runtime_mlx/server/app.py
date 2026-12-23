@@ -25,11 +25,13 @@ from ..cli_args import (
     validate_qwen4_args,
 )
 from ..common.capacity import DEFAULT_CAPACITY, VALID_CAPACITIES, CapacityController, normalize_capacity
+from ..common.sysmem import read_system_memory
 from ..mistral5 import FORMATS as NANO_FORMATS
 from ..qwen4.codec import PLETableResolutionError
 
 from .engine import Engine
 from .handlers import MAX_CONNECTIONS, make_handler
+from .management import ModelLifecycleManager, RuntimeSettings, _offline_prompt_cache_telemetry
 from .protocols import EFFORTS, _is_loopback, server_log
 
 DEFAULT_PORT = 5267
@@ -196,8 +198,8 @@ class ServerState:
     def __init__(
         self,
         *,
-        model: str = "",
-        model_id: str = "",
+        model: str | None = "",
+        model_id: str | None = "",
         host: str = "127.0.0.1",
         port: int = 0,
         ui_enabled: bool = False,
@@ -205,18 +207,37 @@ class ServerState:
         capacity: int = DEFAULT_CAPACITY,
         phase: str = "ready",
         engine: Any = None,
+        management_enabled: bool | None = None,
+        settings: RuntimeSettings | None = None,
+        prompt_cache_dir: str | None = None,
+        prompt_cache_gb: float = 20.0,
     ) -> None:
         self._lock = threading.Lock()
         self.started_at = time.monotonic()
-        self.model = model
-        self.model_id = model_id
+        self.model: str | None = model
+        self.model_id: str | None = model_id
+        self.last_model: str | None = model or None
+        self.target_model: str | None = None
         self.host = host
         self.port = port
         self.ui_enabled = ui_enabled
+        self.management_enabled = _is_loopback(host) if management_enabled is None else bool(management_enabled)
         self.swift_overlay = bool(swift_overlay)
         self.phase = phase
         self.error: str | None = None
         self.engine = engine
+        self.prompt_cache_dir = prompt_cache_dir
+        self.prompt_cache_gb = float(prompt_cache_gb)
+        if settings is not None:
+            self.settings = settings
+        else:
+            eng_args = getattr(engine, "args", None) if engine is not None else None
+            self.settings = RuntimeSettings(
+                reasoning_effort=str(getattr(eng_args, "reasoning_effort", "medium") or "medium"),
+                repeat_guard=not bool(getattr(eng_args, "no_repeat_guard", False)),
+                max_tokens=getattr(eng_args, "max_tokens", None),
+                seed=getattr(eng_args, "seed", None),
+            )
         eng_ctrl = getattr(engine, "capacity_controller", None) if engine is not None else None
         if isinstance(eng_ctrl, CapacityController):
             self.capacity_controller = eng_ctrl
@@ -242,6 +263,8 @@ class ServerState:
         with self._lock:
             if self.phase == "ready":
                 return "ready"
+            if self.phase == "unloaded":
+                return "unloaded"
             return "error" if self.phase == "error" else "loading"
 
     @property
@@ -255,6 +278,52 @@ class ServerState:
             self.error = error
             if phase != "downloading":
                 self.download_active = False
+            if phase in ("ready", "unloaded"):
+                self.target_model = None
+
+    def begin_transition(
+        self,
+        phase: str,
+        *,
+        target_model: str | None = None,
+        target_model_id: str | None = None,
+        swift_overlay: bool = False,
+    ) -> None:
+        with self._lock:
+            self.phase = phase
+            self.error = None
+            self.target_model = target_model
+            if target_model is not None:
+                self.model = target_model
+                self.last_model = target_model
+            if target_model_id is not None:
+                self.model_id = target_model_id
+            self.swift_overlay = bool(swift_overlay)
+            self.download_active = False
+            self.download_completed_bytes = 0
+            self.download_total_bytes = 0
+            self.download_current_file = None
+
+    def detach_engine(self) -> Any:
+        with self._lock:
+            eng = self.engine
+            self.engine = None
+            return eng
+
+    def set_unloaded(self) -> None:
+        with self._lock:
+            self.engine = None
+            self.phase = "unloaded"
+            self.error = None
+            self.target_model = None
+            self.model = None
+            self.model_id = None
+            self.swift_overlay = False
+            self.last_generation_tps = None
+            self.download_active = False
+            self.download_completed_bytes = 0
+            self.download_total_bytes = 0
+            self.download_current_file = None
 
     def set_download(
         self,
@@ -280,9 +349,23 @@ class ServerState:
             if current_file:
                 self.download_current_file = current_file
 
-    def attach_engine(self, engine: Any) -> None:
+    def attach_engine(
+        self,
+        engine: Any,
+        *,
+        model: str | None = None,
+        model_id: str | None = None,
+        swift_overlay: bool | None = None,
+    ) -> None:
         with self._lock:
             self.engine = engine
+            if model is not None:
+                self.model = model
+                self.last_model = model
+            if model_id is not None:
+                self.model_id = model_id
+            if swift_overlay is not None:
+                self.swift_overlay = bool(swift_overlay)
             try:
                 engine.capacity_controller = self.capacity_controller
             except Exception:
@@ -325,8 +408,11 @@ class ServerState:
                 "total_bytes": self.download_total_bytes,
                 "current_file": self.download_current_file,
             }
-            model_spec, model_id, host, port, ui_enabled = self.model, self.model_id, self.host, self.port, self.ui_enabled
+            model_spec, model_id, target_model = self.model, self.model_id, self.target_model
+            host, port, ui_enabled = self.host, self.port, self.ui_enabled
+            management_enabled = self.management_enabled
             swift_overlay = self.swift_overlay
+            cfg_pc_dir, cfg_pc_gb = self.prompt_cache_dir, self.prompt_cache_gb
             uptime = max(0.0, time.monotonic() - self.started_at)
 
         if last_tps is None and engine is not None:
@@ -335,6 +421,7 @@ class ServerState:
                 last_tps = round(float(eng_tps), 2)
 
         dev_name, mem = _mlx_telemetry()
+        sys_mem = read_system_memory().to_dict()
         args = getattr(engine, "args", None) if engine is not None else None
         model_obj = getattr(engine, "m", None) if engine is not None else None
         manifest = getattr(model_obj, "manifest", None) if model_obj is not None else None
@@ -371,6 +458,10 @@ class ServerState:
         if preset_name is None and is_nano and args is not None:
             preset_name = getattr(args, "preset", None)
 
+        router_mode = getattr(model_obj, "active_router_mode", None) if model_obj is not None else None
+        if router_mode is None and args is not None and not is_nano:
+            router_mode = getattr(args, "router_mode", None)
+
         drafter_name: str | None = None
         if engine is not None:
             eng_drafter = getattr(engine, "drafter", None)
@@ -387,8 +478,18 @@ class ServerState:
             else:
                 drafter_name = "mtp"
 
+        pc_info = _prompt_cache_telemetry(engine)
+        if not pc_info["enabled"] and cfg_pc_dir:
+            pc_info = _offline_prompt_cache_telemetry(Path(cfg_pc_dir), cfg_pc_gb)
+
+        status_str = (
+            "ready"
+            if phase == "ready"
+            else ("unloaded" if phase == "unloaded" else ("error" if phase == "error" else "loading"))
+        )
+
         return {
-            "status": "ready" if phase == "ready" else ("error" if phase == "error" else "loading"),
+            "status": status_str,
             "phase": phase,
             "error": error,
             "pid": os.getpid(),
@@ -396,14 +497,17 @@ class ServerState:
             "model": model_spec,
             "model_id": model_id,
             "model_path": str(packed_dir) if packed_dir is not None else None,
+            "target_model": target_model,
             "format": fmt,
             "swift_overlay": swift_overlay,
             "preset": preset_name,
+            "router_mode": router_mode,
             "drafter": drafter_name,
             "device_name": dev_name,
             "host": host,
             "port": port,
             "ui_enabled": ui_enabled,
+            "management_enabled": management_enabled,
             "context_length": getattr(args, "context", None) if args is not None else None,
             "kv_mode": kv_mode,
             "embed_mode": embed_mode,
@@ -415,7 +519,8 @@ class ServerState:
             "requests_served": served,
             "last_generation_tps": last_tps,
             "memory": mem,
-            "prompt_cache": _prompt_cache_telemetry(engine),
+            "system_memory": sys_mem,
+            "prompt_cache": pc_info,
             "gpu_expert_cache": _gpu_expert_cache_telemetry(model_obj),
             "download": dl,
         }
@@ -488,6 +593,8 @@ def resolve_model_with_progress(
     *,
     swift: bool = False,
     cancel_check: Any = None,
+    hf_home: str | Path | None = None,
+    allow_download: bool = True,
 ) -> str:
     """Resolve a local path or download a Hugging Face repo while updating `ServerState` progress."""
     if swift:
@@ -508,13 +615,30 @@ def resolve_model_with_progress(
     else:
         from huggingface_hub import HfApi, snapshot_download
 
+        from ..catalog import hf_hub_dir, scan_local_models
+
+        cache_kw: dict[str, Any] = {}
+        if hf_home is not None:
+            cache_kw["cache_dir"] = str(hf_hub_dir(hf_home))
+
         resolved = None
         try:
-            resolved = str(snapshot_download(repo_id=model_spec, local_files_only=True))
+            resolved = str(snapshot_download(repo_id=model_spec, local_files_only=True, **cache_kw))
         except Exception:
             pass
 
         if resolved is None:
+            scanned = scan_local_models(hf_home).get(model_spec)
+            if scanned and scanned.get("downloaded") and scanned.get("snapshot_path"):
+                snap_p = Path(scanned["snapshot_path"])
+                if snap_p.is_dir():
+                    resolved = str(snap_p)
+
+        if resolved is None:
+            if not allow_download:
+                raise FileNotFoundError(
+                    f"model {model_spec!r} is not downloaded locally and allow_download is false"
+                )
             state.set_phase("downloading")
             total_bytes = 0
             try:
@@ -530,7 +654,7 @@ def resolve_model_with_progress(
 
             progress_cls = _make_hf_progress_tqdm(state, model_spec, total_bytes)
             try:
-                resolved = str(snapshot_download(repo_id=model_spec, tqdm_class=progress_cls))
+                resolved = str(snapshot_download(repo_id=model_spec, tqdm_class=progress_cls, **cache_kw))
             finally:
                 state.set_download(active=False)
 
@@ -740,6 +864,11 @@ def serve(args: argparse.Namespace) -> int:
                 "(18.6GB, 14.0GB, or 11.8GB); split checkpoints are not supported."
             )
     model_id = args.model_id or _default_model_id(original_model, swift=swift_enabled)
+    # Capture explicit CLI overrides and baseline flags before Engine._load() mutates `args`.
+    base_args = argparse.Namespace(**vars(args))
+    runtime_settings = RuntimeSettings.from_args(base_args)
+    req_ext_vol = os.environ.get("LAMQ_REQUIRE_EXTERNAL_VOLUME", "").strip().lower() in ("1", "true", "yes")
+    stop_event = threading.Event()
     state = ServerState(
         model=original_model,
         model_id=model_id,
@@ -749,23 +878,29 @@ def serve(args: argparse.Namespace) -> int:
         swift_overlay=swift_enabled,
         capacity=capacity,
         phase="starting",
+        management_enabled=loopback,
+        settings=runtime_settings,
+        prompt_cache_dir=getattr(args, "prompt_cache_dir", None),
+        prompt_cache_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
     )
-    handler = make_handler(None, model_id, api_key=api_key, loopback=loopback, ui=args.ui, state=state)
+    lifecycle = ModelLifecycleManager(
+        state=state,
+        base_args=base_args,
+        engine_factory=engine_class,
+        stop_event=stop_event,
+        require_external_volume=req_ext_vol,
+    )
+    handler = make_handler(
+        None,
+        model_id,
+        api_key=api_key,
+        loopback=loopback,
+        ui=args.ui,
+        state=state,
+        lifecycle=lifecycle,
+    )
     max_conns = max(MAX_CONNECTIONS, int(max_batch) * 2 + 16)
-    stop_event = threading.Event()
     load_error: list[BaseException] = []
-    engine_lock = threading.Lock()
-    loaded_engine: list[Any] = []
-
-    def _close_loaded_engines() -> None:
-        with engine_lock:
-            to_close = list(loaded_engine)
-            loaded_engine.clear()
-        for eng in to_close:
-            try:
-                eng.close()
-            except Exception:
-                pass
 
     with BoundedHTTPServer((args.host, args.port), handler, max_connections=max_conns) as srv:
         state.port = int(srv.server_port)
@@ -782,14 +917,13 @@ def serve(args: argparse.Namespace) -> int:
                     return
                 state.set_phase("loading")
                 eng = engine_class(args)
-                with engine_lock:
-                    if stop_event.is_set():
-                        try:
-                            eng.close()
-                        except Exception:
-                            pass
-                        return
-                    loaded_engine.append(eng)
+                if stop_event.is_set():
+                    try:
+                        eng.close()
+                    except Exception:
+                        pass
+                    return
+                lifecycle.register_engine(eng)
                 state.attach_engine(eng)
                 if not args.no_warmup:
                     state.set_phase("warming_up")
@@ -828,7 +962,7 @@ def serve(args: argparse.Namespace) -> int:
             stop_event.set()
             _restore_signals(prev_signals)
             loader.join(timeout=5.0)
-            _close_loaded_engines()
+            lifecycle.close_all()
 
     if load_error:
         raise load_error[0]

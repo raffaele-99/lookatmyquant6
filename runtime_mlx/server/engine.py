@@ -207,6 +207,16 @@ class Engine:
                 pass
         if ex is not None:
             ex.shutdown(wait=True, cancel_futures=True)
+        # Drop references to model weights, tokenizer, caches, and runtime handles so GC + mx.clear_cache() reclaim RAM.
+        self.scheduler = None
+        self.prompt_cache = None
+        self.drafter = None
+        self.m = None
+        self.rt = None
+        self.tok = None
+        self.hf = None
+        self._tok_prefix_cache = []
+        self._tok_boundary_probe = None
         prev_wire = getattr(self, "_prev_wired_limit", None)
         if prev_wire is not None:
             try:
@@ -513,6 +523,9 @@ class Engine:
         )
 
     def _repeat_guard_enabled(self) -> bool:
+        explicit = getattr(self.args, "repeat_guard", None)
+        if isinstance(explicit, bool):
+            return explicit
         if getattr(self.args, "no_repeat_guard", False):
             return False
         return os.environ.get("LAMQ_REPEAT_GUARD", "1").strip() not in ("0", "false", "no", "off")
