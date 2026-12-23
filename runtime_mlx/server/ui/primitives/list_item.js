@@ -1,4 +1,4 @@
-import { createActivityLight, h } from "../lib/dom.js";
+import { createActivityLight, h, icon } from "../lib/dom.js";
 import { prefersReducedMotion } from "../lib/viewport.js";
 import { Button } from "./button.js";
 
@@ -28,6 +28,7 @@ export function ListItem({
   meta = [],
   active = false,
   activeRun = false,
+  pinned = false,
   editing = false,
   onSelect = null,
   onCommitEdit = null,
@@ -47,6 +48,7 @@ export function ListItem({
       maxLength: 200,
       "aria-label": "Rename chat",
       onKeydown: (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter") {
           e.preventDefault();
           if (settled) return;
@@ -88,6 +90,11 @@ export function ListItem({
   activityLight.el.hidden = !activeRun;
   activityLight.setActive(Boolean(activeRun), { reducedMotion: prefersReducedMotion() });
 
+  const pinEl = h(
+    "span",
+    { className: "list-item__pin", hidden: !pinned, "aria-label": "Pinned", title: "Pinned" },
+    icon("pin", "icon--sm"),
+  );
   const titleEl = h("span", { className: "list-item__title" }, title || "Untitled");
   const metaEl = h("span", { className: "list-item__meta" });
   renderMetaChildren(metaEl, meta);
@@ -100,7 +107,7 @@ export function ListItem({
       "aria-current": active ? "true" : null,
       onClick: onSelect,
     },
-    h("span", { className: "list-item__title-row" }, activityLight.el, titleEl),
+    h("span", { className: "list-item__title-row" }, activityLight.el, pinEl, titleEl),
     metaEl,
   );
 
@@ -132,6 +139,7 @@ export function ListItem({
     actions: actionsEl,
     toggle: moreBtn,
     main: mainBtn,
+    pinEl,
     titleEl,
     metaEl,
     activityLight,
@@ -143,7 +151,7 @@ export function ListItem({
 /**
  * In-place metadata update for a keyed ListItem row (preserves DOM identity & active swipe tray).
  */
-export function updateListItem(rowEl, { title = "", meta = [], active = false, activeRun = false } = {}) {
+export function updateListItem(rowEl, { title = "", meta = [], active = false, activeRun = false, pinned = false } = {}) {
   const refs = rowEl?._listRefs;
   if (!refs) return;
 
@@ -154,6 +162,9 @@ export function updateListItem(rowEl, { title = "", meta = [], active = false, a
   const nextTitle = title || "Untitled";
   if (refs.titleEl.textContent !== nextTitle) {
     refs.titleEl.textContent = nextTitle;
+  }
+  if (refs.pinEl) {
+    refs.pinEl.hidden = !pinned;
   }
   if (refs.toggle) {
     refs.toggle.setAttribute("aria-label", `Actions for ${nextTitle}`);

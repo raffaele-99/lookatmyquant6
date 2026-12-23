@@ -1,15 +1,20 @@
-import { createActivityLight, h, icon, prismMark } from "../lib/dom.js";
+import { isSafeImageDataUrl } from "../lib/attachments.js";
+import { announce, brandMark, copyTextToClipboard, createActivityLight, h, icon } from "../lib/dom.js";
+import { fmtBytes } from "../lib/format.js";
 import { renderReply } from "../lib/markdown.js";
 import { prefersReducedMotion } from "../lib/viewport.js";
 import {
+  ActivityBlock,
   Button,
-  ToolDisclosure,
-  destroyToolDisclosure,
-  updateToolDisclosure,
+  destroyActivityBlock,
+  setActivityBlockReducedMotion,
+  updateActivityBlock,
 } from "../primitives/index.js";
 
 const SCROLL_SHOW_THRESHOLD = 48;
 const SCROLL_HIDE_THRESHOLD = 32;
+const COPY_FEEDBACK_MS = 1800;
+const INLINE_RETRY_STATES = new Set(["interrupted", "error", "cancelled", "stopped", "reloaded", "empty"]);
 
 function hasRunningTool(turn) {
   if (!Array.isArray(turn?.steps)) return false;
@@ -20,7 +25,7 @@ export function describeTurn(turn) {
   switch (turn.state) {
     case "waiting":
       if (hasRunningTool(turn)) return "";
-      return turn.reasoning ? "Thinking…" : "Waiting…";
+      return turn.reasoning || turn.finalReasoning ? "Thinking…" : "Waiting…";
     case "limit":
       if (turn.contextLimit) return "Context limit reached.";
       return turn.answer.trim() ? "Partial reply — token limit reached." : "Token limit reached before reply.";
@@ -39,11 +44,47 @@ export function describeTurn(turn) {
   }
 }
 
-export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onScrollStateChange = null }) {
+function buildUserAttachments(attachments) {
+  if (!Array.isArray(attachments) || !attachments.length) return null;
+  const items = [];
+  for (const att of attachments) {
+    if (!att || typeof att !== "object") continue;
+    if (att.kind === "image" && isSafeImageDataUrl(att.data_url)) {
+      items.push(h("img", {
+        className: "turn-att-img",
+        src: att.data_url,
+        alt: att.name || "Attached image",
+        loading: "lazy",
+      }));
+    } else if (att.kind === "text") {
+      const sizeText = Number.isFinite(att.size_bytes) && att.size_bytes > 0 ? fmtBytes(att.size_bytes, 0) : "";
+      items.push(
+        h(
+          "span",
+          { className: "turn-att-file", title: att.name || "File" },
+          icon("file", "icon--sm"),
+          h("span", { className: "turn-att-file__name" }, att.name || "file.txt"),
+          sizeText ? h("span", { className: "turn-att-file__size" }, sizeText) : null,
+        ),
+      );
+    }
+  }
+  if (!items.length) return null;
+  return h("div", { className: "turn-attachments" }, items);
+}
+
+export function createChatView(logEl, {
+  onStartFreshWithDraft,
+  onOpenBudget,
+  onEditTurn = null,
+  onRetryTurn = null,
+  onForkTurn = null,
+  onScrollStateChange = null,
+}) {
   const emptyEl = h(
     "div",
     { id: "empty", className: "column chat-empty-wrap", hidden: true },
-    prismMark("empty-prism"),
+    brandMark("empty-brand"),
   );
   const msgsEl = h("div", { id: "msgs", className: "column chat-messages" });
   const tailEl = h("div", { className: "chat-tail", "aria-hidden": "true" });
@@ -51,26 +92,71 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
 
   let latestReplyEl = null;
   let scrolledUp = false;
-  const activeViews = new Set();
+  let actionsDisabled = false;
+  let canForkTurns = false;
+  let editingTurnIndex = null;
+  const views = [];
 
-  function destroyTurnView(view) {
-    if (!view) return;
-    activeViews.delete(view);
-    view.thinkLight?.destroy();
-    view.turnLight?.destroy();
-    if (view.toolChips) {
-      for (const chip of view.toolChips.values()) {
-        destroyToolDisclosure(chip);
-      }
-      view.toolChips.clear();
+  function clearCopyTimer(view) {
+    if (view?.copyResetTimer !== null && view?.copyResetTimer !== undefined) {
+      clearTimeout(view.copyResetTimer);
+      view.copyResetTimer = null;
     }
   }
 
+  function destroyTurnView(view) {
+    if (!view) return;
+    ++view.copyVersion;
+    view.clearCodeFeedback?.();
+    clearCopyTimer(view);
+    view.turnLight?.destroy();
+    destroyActivityBlock(view.activityBlock);
+  }
+
   function destroyAllTurnViews() {
-    for (const view of [...activeViews]) {
-      destroyTurnView(view);
+    while (views.length) {
+      destroyTurnView(views.pop());
     }
-    activeViews.clear();
+  }
+
+  function recomputeLatestReply() {
+    latestReplyEl = null;
+    for (let i = views.length - 1; i >= 0; i--) {
+      const v = views[i];
+      if (v?.turn?.answer) {
+        latestReplyEl = v.reply;
+        break;
+      }
+    }
+  }
+
+  function applyEditingClasses() {
+    const active = Number.isInteger(editingTurnIndex) && editingTurnIndex >= 0;
+    for (const view of views) {
+      const isEditing = active && view.turnIndex === editingTurnIndex;
+      const willRewindReply = active && view.turnIndex >= editingTurnIndex;
+      const willRewindPrompt = active && view.turnIndex > editingTurnIndex;
+      view.userRow.classList.toggle("turn--editing", isEditing);
+      view.userRow.classList.toggle("turn--will-rewind", willRewindPrompt);
+      view.reply.classList.toggle("turn--will-rewind", willRewindReply);
+    }
+  }
+
+  function syncViewActionButtons(view) {
+    if (!view) return;
+    if (view.editBtn) view.editBtn.disabled = actionsDisabled;
+    if (view.retryBtn) view.retryBtn.disabled = actionsDisabled;
+    if (view.forkBtn) {
+      view.forkBtn.disabled = actionsDisabled;
+      view.forkBtn.hidden = !canForkTurns;
+    }
+    if (view.noticeRetryBtn) view.noticeRetryBtn.disabled = actionsDisabled;
+    if (view.actions && view.copyBtn && view.retryBtn && view.forkBtn) {
+      view.actions.hidden = view.copyBtn.hidden && view.retryBtn.hidden && view.forkBtn.hidden;
+    }
+    if (view.footer && view.stats && view.actions && view.turn?.state !== "waiting") {
+      view.footer.hidden = view.stats.hidden && view.actions.hidden;
+    }
   }
 
   function computeScrolledUp() {
@@ -88,6 +174,12 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
     }
   }
 
+  // Lazy previews acquire their height after the conversation has scrolled into place.
+  function onAttachmentLoad(event) {
+    if (!scrolledUp && event.target.classList?.contains("turn-att-img")) scrollToBottom();
+  }
+
+  msgsEl.addEventListener("load", onAttachmentLoad, true);
   logEl.addEventListener("scroll", syncScrollState, { passive: true });
   window.addEventListener("resize", syncScrollState, { passive: true });
 
@@ -98,102 +190,61 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
     syncScrollState();
   }
 
-  function syncTools(turn, view) {
-    const steps = Array.isArray(turn.steps) ? turn.steps : [];
-    const seen = new Set();
-    let count = 0;
-
-    for (let si = 0; si < steps.length; si++) {
-      const results = Array.isArray(steps[si]?.results) ? steps[si].results : [];
-      for (let ri = 0; ri < results.length; ri++) {
-        const res = results[ri];
-        const key = `${si}:${res.call_id || ri}`;
-        seen.add(key);
-        count++;
-        const props = {
-          name: res.name,
-          argumentsText: res.arguments,
-          status: res.status || "done",
-          ok: res.ok !== false,
-          content: res.content || "",
-          error: res.error || null,
-          details: res.details || null,
-        };
-        let chip = view.toolChips.get(key);
-        if (!chip) {
-          chip = ToolDisclosure(props);
-          view.toolChips.set(key, chip);
-          view.tools.append(chip);
-        } else {
-          updateToolDisclosure(chip, props);
-        }
-      }
-    }
-
-    for (const [key, chip] of view.toolChips.entries()) {
-      if (!seen.has(key)) {
-        destroyToolDisclosure(chip);
-        chip.remove();
-        view.toolChips.delete(key);
-      }
-    }
-    view.tools.hidden = count === 0;
+  function resetCopyButton(view) {
+    clearCopyTimer(view);
+    if (!view?.copyBtn) return;
+    view.copyBtn.classList.toggle("turn-action-btn--copied", false);
+    view.copyIconHost.replaceChildren(icon("copy", "icon--sm"));
+    view.copyLabelEl.textContent = "Copy";
   }
 
   function paintProgress(turn, view) {
+    view.turn = turn;
     const reduced = prefersReducedMotion();
     const isWaiting = turn.state === "waiting";
-    const runningTools = hasRunningTool(turn);
-    const hasReasoning = Boolean(turn.reasoning);
     const hasAnswer = Boolean(turn.answer);
 
-    view.think.hidden = !hasReasoning;
-    view.reasoning.textContent = turn.reasoning || "";
+    const hasActivity = updateActivityBlock(view.activityBlock, turn, { reducedMotion: reduced });
 
-    const activeThinking = isWaiting && hasReasoning && !hasAnswer && !runningTools;
-    if (activeThinking) {
-      view.think.dataset.thinking = "true";
-    } else {
-      delete view.think.dataset.thinking;
-    }
-    view.thinkLight.el.hidden = !activeThinking;
-    view.thinkLight.setActive(activeThinking, { reducedMotion: reduced });
-
-    syncTools(turn, view);
     view.reply.classList.toggle("streaming", isWaiting);
+    if (isWaiting) {
+      view.reply.classList.toggle("partial", false);
+      view.reply.classList.toggle("error", false);
+    }
     view.body.hidden = !hasAnswer;
     view.body.textContent = turn.answer || "";
     if (hasAnswer) {
       latestReplyEl = view.reply;
     }
 
-    const showWaitingIndicator = isWaiting && !hasAnswer && !runningTools && !activeThinking;
+    const showWaitingIndicator = isWaiting && !hasAnswer && !hasActivity;
     view.activity.hidden = !showWaitingIndicator;
     view.turnLight.setActive(showWaitingIndicator, { reducedMotion: reduced });
     view.activityText.textContent = showWaitingIndicator ? "Waiting…" : "";
 
+    view.noticeRetryBtn = null;
     view.notice.hidden = true;
     view.notice.textContent = "";
     view.stats.hidden = true;
+    view.footer.hidden = true;
   }
 
   function paintSettled(turn, view, hasCompleteTurns) {
     paintProgress(turn, view);
-    delete view.think.dataset.thinking;
-    view.thinkLight.el.hidden = true;
-    view.thinkLight.setActive(false);
     view.activity.hidden = true;
     view.turnLight.setActive(false);
 
     if (turn.answer) {
-      renderReply(view.body, turn.answer);
+      view.clearCodeFeedback?.();
+      view.clearCodeFeedback = renderReply(view.body, turn.answer);
       latestReplyEl = view.reply;
     }
     const note = describeTurn(turn);
     view.notice.replaceChildren();
     view.notice.hidden = !note;
+    view.noticeRetryBtn = null;
     if (note) {
-      view.notice.append(note);
+      view.notice.append(h("span", { className: "notice__text" }, note));
       const actions = [];
       if (turn.state === "limit") {
         if (turn.contextLimit && hasCompleteTurns) {
@@ -211,6 +262,22 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
             onClick: onOpenBudget,
           }));
         }
+      } else if (INLINE_RETRY_STATES.has(turn.state)) {
+        const noticeRetryBtn = Button({
+          label: "Retry",
+          iconName: "refresh",
+          variant: "secondary",
+          size: "sm",
+          disabled: actionsDisabled,
+          className: "turn-retry-btn notice__retry",
+          ariaLabel: "Retry",
+          title: "Retry",
+          onClick: () => {
+            if (typeof onRetryTurn === "function") onRetryTurn(view.turnIndex);
+          },
+        });
+        view.noticeRetryBtn = noticeRetryBtn;
+        actions.push(noticeRetryBtn);
       }
       if (actions.length) {
         view.notice.append(h("div", { className: "notice-actions" }, actions));
@@ -221,28 +288,90 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
       "error",
       turn.state === "interrupted" || turn.state === "error" || turn.state === "empty",
     );
+
+    const hasUsage = Boolean(turn.usage);
+    const hasAnswerText = Boolean(turn.answer && turn.answer.trim());
+    const showFooterRetry = !view.noticeRetryBtn;
     view.statsValue.textContent = turn.usage || "";
-    view.stats.hidden = !turn.usage;
+    view.stats.hidden = !hasUsage;
+    view.copyBtn.hidden = !hasAnswerText;
+    view.retryBtn.hidden = !showFooterRetry;
+    view.forkBtn.hidden = !canForkTurns;
+    view.actions.hidden = view.copyBtn.hidden && view.retryBtn.hidden && view.forkBtn.hidden;
+    view.footer.hidden = view.stats.hidden && view.actions.hidden;
+    syncViewActionButtons(view);
     syncScrollState();
   }
 
-  function appendTurn(turn, hasCompleteTurns) {
-    const prompt = h("article", { className: "msg user", "aria-label": "You" }, turn.prompt);
-    const reasoning = h("div", { className: "reasoning-text" });
-    const thinkLight = createActivityLight({ className: "think-light", period: 2000 });
-    thinkLight.el.hidden = true;
-    const think = h(
-      "details",
-      { className: "think" },
-      h("summary", null, thinkLight.el, "Reasoning", icon("chevron", "icon--sm disclosure__chevron")),
-      reasoning,
+  function appendTurn(turn, hasCompleteTurns, turnIndex = views.length) {
+    const view = {
+      turn,
+      turnIndex,
+      userRow: null,
+      editBtn: null,
+      prompt: null,
+      reply: null,
+      activityBlock: null,
+      body: null,
+      activity: null,
+      turnLight: null,
+      activityText: null,
+      notice: null,
+      noticeRetryBtn: null,
+      footer: null,
+      actions: null,
+      copyBtn: null,
+      copyIconHost: null,
+      copyLabelEl: null,
+      copyResetTimer: null,
+      copyVersion: 0,
+      clearCodeFeedback: null,
+      retryBtn: null,
+      forkBtn: null,
+      stats: null,
+      statsValue: null,
+    };
+
+    const editBtn = Button({
+      iconName: "edit",
+      variant: "ghost",
+      size: "sm",
+      disabled: actionsDisabled,
+      className: "turn-edit-btn",
+      ariaLabel: "Edit message",
+      title: "Edit message",
+      onClick: () => {
+        if (typeof onEditTurn === "function") onEditTurn(view.turnIndex);
+      },
+    });
+
+    const attNodes = buildUserAttachments(turn.attachments);
+    const promptChildren = [];
+    if (attNodes) promptChildren.push(attNodes);
+    if (turn.prompt) promptChildren.push(h("div", { className: "msg__prompt-text" }, turn.prompt));
+    const prompt = h(
+      "article",
+      {
+        className: attNodes ? "msg user msg--with-attachments" : "msg user",
+        "aria-label": "You",
+      },
+      promptChildren,
     );
-    const tools = h("div", { className: "tool-list", hidden: true });
+
+    const userRow = h(
+      "div",
+      { className: "turn-user", dataset: { turnIndex: String(turnIndex) } },
+      editBtn,
+      prompt,
+    );
+
+    const activityBlock = ActivityBlock();
     const body = h("div", { className: "body" });
     const turnLight = createActivityLight({ period: 1600 });
     const activityText = h("span", { className: "turn-activity__text" });
     const activity = h("div", { className: "turn-activity", hidden: true }, turnLight.el, activityText);
     const notice = h("div", { className: "notice" });
+
     const statsValue = h("div", { className: "stats-value" });
     const stats = h(
       "details",
@@ -250,37 +379,122 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
       h("summary", null, "Usage", icon("chevron", "icon--sm disclosure__chevron")),
       statsValue,
     );
+
+    const copyIconHost = h("span", { className: "turn-action-btn__icon", "aria-hidden": "true" }, icon("copy", "icon--sm"));
+    const copyLabelEl = h("span", null, "Copy");
+    const copyBtn = h(
+      "button",
+      {
+        type: "button",
+        className: "btn btn--ghost btn--sm turn-action-btn turn-copy-btn",
+        "aria-label": "Copy reply",
+        title: "Copy reply",
+        onClick: async () => {
+          const text = view.turn?.answer || "";
+          if (!text.trim()) return;
+          const version = ++view.copyVersion;
+          const ok = await copyTextToClipboard(text);
+          if (version !== view.copyVersion) return;
+          clearCopyTimer(view);
+          if (ok) {
+            copyBtn.classList.toggle("turn-action-btn--copied", true);
+            copyIconHost.replaceChildren(icon("check", "icon--sm"));
+            copyLabelEl.textContent = "Copied";
+            announce("Reply copied.");
+          } else {
+            copyBtn.classList.toggle("turn-action-btn--copied", false);
+            copyIconHost.replaceChildren(icon("copy", "icon--sm"));
+            copyLabelEl.textContent = "Copy failed";
+            announce("Could not copy reply.");
+          }
+          view.copyResetTimer = setTimeout(() => {
+            view.copyResetTimer = null;
+            if (copyBtn.isConnected) resetCopyButton(view);
+          }, COPY_FEEDBACK_MS);
+        },
+      },
+      copyIconHost,
+      copyLabelEl,
+    );
+
+    const retryBtn = h(
+      "button",
+      {
+        type: "button",
+        className: "btn btn--ghost btn--sm turn-action-btn turn-retry-btn",
+        disabled: actionsDisabled,
+        "aria-label": "Retry",
+        title: "Retry",
+        onClick: () => {
+          if (typeof onRetryTurn === "function") onRetryTurn(view.turnIndex);
+        },
+      },
+      icon("refresh", "icon--sm"),
+      h("span", null, "Retry"),
+    );
+
+    const forkBtn = h(
+      "button",
+      {
+        type: "button",
+        className: "btn btn--ghost btn--sm turn-action-btn turn-fork-btn",
+        disabled: actionsDisabled,
+        hidden: !canForkTurns,
+        "aria-label": "Fork chat from here",
+        title: "Fork chat from here",
+        onClick: () => {
+          if (typeof onForkTurn === "function") onForkTurn(view.turnIndex);
+        },
+      },
+      icon("fork", "icon--sm"),
+      h("span", null, "Fork"),
+    );
+
+    const actions = h("div", { className: "turn-actions" }, copyBtn, retryBtn, forkBtn);
+    const footer = h("div", { className: "turn-footer", hidden: true }, stats, actions);
+
     const reply = h(
       "article",
-      { className: "msg assistant", "aria-label": "Assistant", tabIndex: -1 },
-      think,
-      tools,
+      {
+        className: "msg assistant",
+        "aria-label": "Assistant",
+        dataset: { turnIndex: String(turnIndex) },
+        tabIndex: -1,
+      },
+      activityBlock,
       body,
       activity,
       notice,
-      stats,
+      footer,
     );
 
-    msgsEl.append(prompt, reply);
-    const view = {
+    Object.assign(view, {
+      userRow,
+      editBtn,
       prompt,
       reply,
-      think,
-      thinkLight,
-      reasoning,
-      tools,
-      toolChips: new Map(),
+      activityBlock,
       body,
       activity,
       turnLight,
       activityText,
       notice,
+      footer,
+      actions,
+      copyBtn,
+      copyIconHost,
+      copyLabelEl,
+      retryBtn,
+      forkBtn,
       stats,
       statsValue,
-    };
-    activeViews.add(view);
+    });
+
+    msgsEl.append(userRow, reply);
+    views.push(view);
     if (turn.state === "waiting") paintProgress(turn, view);
     else paintSettled(turn, view, hasCompleteTurns);
+    if (editingTurnIndex !== null) applyEditingClasses();
     logEl.tabIndex = msgsEl.firstElementChild ? 0 : -1;
     return view;
   }
@@ -294,21 +508,74 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
     destroyAllTurnViews();
     msgsEl.replaceChildren();
     latestReplyEl = null;
+    if (editingTurnIndex !== null && editingTurnIndex >= turns.length) {
+      editingTurnIndex = null;
+    }
     const hasComplete = turns.some((t) => t.state === "complete");
     let lastView = null;
-    for (const turn of turns) {
-      lastView = appendTurn(turn, hasComplete);
+    for (let i = 0; i < turns.length; i++) {
+      lastView = appendTurn(turns[i], hasComplete, i);
     }
     syncEmpty({ connection, turnCount: turns.length });
+    applyEditingClasses();
     syncScrollState();
     return lastView;
   }
 
+  function truncateFrom(turnIndex) {
+    const start = Number.isInteger(turnIndex) && turnIndex >= 0 ? turnIndex : views.length;
+    if (start >= views.length) return;
+    const removed = views.splice(start);
+    for (const view of removed) {
+      destroyTurnView(view);
+      view.userRow?.remove();
+      view.reply?.remove();
+    }
+    if (editingTurnIndex !== null && editingTurnIndex >= views.length) {
+      editingTurnIndex = null;
+    }
+    recomputeLatestReply();
+    applyEditingClasses();
+    logEl.tabIndex = msgsEl.firstElementChild ? 0 : -1;
+    syncScrollState();
+  }
+
   function removeTurnView(view) {
     if (!view) return;
+    const idx = views.indexOf(view);
+    if (idx >= 0) views.splice(idx, 1);
     destroyTurnView(view);
-    view.prompt?.remove();
+    if (view.userRow) view.userRow.remove();
+    else view.prompt?.remove();
     view.reply?.remove();
+    for (let i = 0; i < views.length; i++) {
+      views[i].turnIndex = i;
+      if (views[i].userRow?.dataset) views[i].userRow.dataset.turnIndex = String(i);
+      if (views[i].reply?.dataset) views[i].reply.dataset.turnIndex = String(i);
+    }
+    recomputeLatestReply();
+    applyEditingClasses();
+    logEl.tabIndex = msgsEl.firstElementChild ? 0 : -1;
+    syncScrollState();
+  }
+
+  function setEditingTurn(turnIndex) {
+    const next = Number.isInteger(turnIndex) && turnIndex >= 0 && turnIndex < views.length
+      ? turnIndex
+      : null;
+    editingTurnIndex = next;
+    applyEditingClasses();
+  }
+
+  function syncActionState({ disabled = false, canFork = undefined } = {}) {
+    const nextDisabled = Boolean(disabled);
+    const nextCanFork = canFork === undefined ? canForkTurns : Boolean(canFork);
+    if (nextDisabled === actionsDisabled && nextCanFork === canForkTurns) return;
+    actionsDisabled = nextDisabled;
+    canForkTurns = nextCanFork;
+    for (const view of views) {
+      syncViewActionButtons(view);
+    }
   }
 
   function scrollToBottom() {
@@ -336,16 +603,9 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
   }
 
   function setReducedMotion(reduced) {
-    for (const view of activeViews) {
-      view.thinkLight?.setActive(!view.thinkLight.el.hidden, { reducedMotion: reduced });
+    for (const view of views) {
       view.turnLight?.setActive(!view.activity.hidden, { reducedMotion: reduced });
-      if (view.toolChips) {
-        for (const chip of view.toolChips.values()) {
-          chip._toolState?.light?.setActive(chip.className.includes("tool-chip--running"), {
-            reducedMotion: reduced,
-          });
-        }
-      }
+      setActivityBlockReducedMotion(view.activityBlock, reduced);
     }
   }
 
@@ -358,7 +618,10 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
     paintProgress,
     paintSettled,
     renderAll,
+    truncateFrom,
     removeTurnView,
+    setEditingTurn,
+    syncActionState,
     syncEmpty,
     syncScrollState,
     scrollToBottom,
@@ -370,8 +633,17 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
       latestReplyEl = null;
       syncScrollState();
     },
+    suspend() {
+      for (const view of views) {
+        ++view.copyVersion;
+        if (view.copyResetTimer !== null) resetCopyButton(view);
+        view.clearCodeFeedback?.();
+      }
+      setReducedMotion(true);
+    },
     destroy() {
       destroyAllTurnViews();
+      msgsEl.removeEventListener("load", onAttachmentLoad, true);
       logEl.removeEventListener("scroll", syncScrollState);
       window.removeEventListener("resize", syncScrollState);
     },

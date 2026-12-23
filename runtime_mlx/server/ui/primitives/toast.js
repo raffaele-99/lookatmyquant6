@@ -11,6 +11,7 @@ function isMobileToastViewport() {
 
 export function createToastHost(rootEl) {
   const active = [];
+  const exiting = new Set();
 
   function cancelAnim(entry) {
     if (entry.anim) {
@@ -47,7 +48,9 @@ export function createToastHost(rootEl) {
         { duration: 140, easing: "cubic-bezier(0.20, 0, 0, 1)", fill: "both" },
       );
       entry.anim = anim;
+      exiting.add(entry);
       anim.onfinish = () => {
+        exiting.delete(entry);
         entry.anim = null;
         try {
           anim.cancel();
@@ -115,6 +118,11 @@ export function createToastHost(rootEl) {
     while (active.length) {
       removeEntry(active[0], { immediate: true });
     }
+    for (const entry of exiting) {
+      cancelAnim(entry);
+      entry.node.remove();
+    }
+    exiting.clear();
   }
 
   return { show, destroy };

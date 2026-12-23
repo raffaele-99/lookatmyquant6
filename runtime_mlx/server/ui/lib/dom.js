@@ -36,6 +36,10 @@ const ICONS = {
   edit: [
     { tag: "path", d: "M10.8 2.8 13.2 5.2 6.2 12.2 3.5 12.8 4.1 10.1Z" },
   ],
+  copy: [
+    { tag: "rect", x: "5.5", y: "5.5", width: "7.5", height: "8", rx: "1.4" },
+    { tag: "path", d: "M3.8 10.5H3.5A1.3 1.3 0 0 1 2.2 9.2V3.5A1.3 1.3 0 0 1 3.5 2.2h5.7a1.3 1.3 0 0 1 1.3 1.3v.3" },
+  ],
   link: [
     { tag: "path", d: "M6.5 9.5 9.5 6.5M5.3 6.8 4 8.1a2.5 2.5 0 0 0 3.5 3.5l1.3-1.3M10.7 9.2 12 7.9a2.5 2.5 0 0 0-3.5-3.5L7.2 5.7" },
   ],
@@ -59,6 +63,37 @@ const ICONS = {
   ],
   check: [{ tag: "path", d: "M3.5 8.5 6.6 11.6 12.6 4.8" }],
   chevron: [{ tag: "path", d: "m4.5 6 3.5 3.5L11.5 6" }],
+  chevronRight: [{ tag: "path", d: "m6 4.5 3.5 3.5L6 11.5" }],
+  chevronLeft: [{ tag: "path", d: "m10 4.5-3.5 3.5L10 11.5" }],
+  plus: [{ tag: "path", d: "M8 3.2v9.6M3.2 8h9.6" }],
+  tools: [
+    { tag: "path", d: "M2 5h2m4 0h6M2 11h6m4 0h2" },
+    { tag: "circle", cx: "6", cy: "5", r: "2" },
+    { tag: "circle", cx: "10", cy: "11", r: "2" },
+  ],
+  paperclip: [
+    { tag: "path", d: "M12.2 7.3 7.1 12.4a3.1 3.1 0 0 1-4.4-4.4l5.8-5.8a2.1 2.1 0 0 1 3 3L6 10.7a1.1 1.1 0 0 1-1.6-1.6l4.8-4.8" },
+  ],
+  file: [
+    { tag: "path", d: "M4 2.2h5.2L12.5 5.5v8.3H4Z" },
+    { tag: "path", d: "M9 2.2v3.5h3.5" },
+  ],
+  fork: [
+    { tag: "circle", cx: "5", cy: "3.8", r: "1.6" },
+    { tag: "circle", cx: "11", cy: "3.8", r: "1.6" },
+    { tag: "circle", cx: "5", cy: "12.2", r: "1.6" },
+    { tag: "path", d: "M5 5.4v5.2M11 5.4v1.1a2.5 2.5 0 0 1-2.5 2.5H5" },
+  ],
+  pin: [
+    { tag: "path", d: "m9.8 2.6 3.6 3.6-1.5 1.5-1.1-.4-2.5 2.5.4 1.6-1.2 1.2-2.6-2.6-2.3 2.3L2 13.7l1.4-2.6 2.3-2.3-2.6-2.6 1.2-1.2 1.6.4 2.5-2.5-.4-1.1Z" },
+  ],
+  mail: [
+    { tag: "rect", x: "2.2", y: "3.5", width: "11.6", height: "9", rx: "1.6" },
+    { tag: "path", d: "m2.8 4.4 5.2 4.1 5.2-4.1" },
+  ],
+  folder: [
+    { tag: "path", d: "M2.2 4.2a1.4 1.4 0 0 1 1.4-1.4h3l1.3 1.5h4.5a1.4 1.4 0 0 1 1.4 1.4v6.1a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4Z" },
+  ],
 };
 
 const ICON_VIEWBOX = {
@@ -72,11 +107,13 @@ const BREATHING_FRAMES = [
   { offset: 1, opacity: 0.32, transform: "scale(0.82)" },
 ];
 
-export function svgEl(tag, attrs = {}, ...children) {
+export function svgEl(tag, attrs = null, ...children) {
   const node = document.createElementNS(SVG_NS, tag);
-  for (const [key, val] of Object.entries(attrs)) {
-    if (val === null || val === undefined || val === false) continue;
-    node.setAttribute(key, String(val));
+  if (attrs) {
+    for (const [key, val] of Object.entries(attrs)) {
+      if (val === null || val === undefined || val === false) continue;
+      node.setAttribute(key, String(val));
+    }
   }
   for (const child of children.flat()) {
     if (child !== null && child !== undefined && child !== false) {
@@ -97,17 +134,35 @@ export function icon(name, extraClass = "") {
   );
 }
 
+let brandClipSeq = 0;
+const BRAND_BANDS_PATH =
+  "M0 0h100v15H0z M0 18h100v14H0z M0 35h100v13.5H0z M0 51.5h100V65H0z M0 68h100v14H0z M0 85h100v15H0z";
+
 /**
- * 3-facet optical prism brand mark (adapts to Obsidian / Porcelain tokens via CSS).
+ * Official LamQ6 banded-ring Q brand mark (viewBox="0 0 112 108", currentColor).
+ * Uses a unique clipPath ID per instance so hiding one SVG never breaks another in Safari/WebKit.
  */
-export function prismMark(extraClass = "") {
-  const cls = extraClass ? `prism-mark ${extraClass}` : "prism-mark";
+export function brandMark(extraClass = "") {
+  const clipId = `lamq6-bands-${++brandClipSeq}`;
+  const cls = extraClass ? `brand-mark ${extraClass}` : "brand-mark";
   return svgEl(
     "svg",
-    { class: cls, viewBox: "0 0 32 32", fill: "none", "aria-hidden": "true", focusable: "false" },
-    svgEl("path", { class: "prism-mark__left", d: "M16 3 3 25 14 19Z" }),
-    svgEl("path", { class: "prism-mark__right", d: "M16 3 29 25 14 19Z" }),
-    svgEl("path", { class: "prism-mark__base", d: "M3 25 14 19 29 25Z" }),
+    { class: cls, viewBox: "0 0 112 108", fill: "none", "aria-hidden": "true", focusable: "false" },
+    svgEl("defs", null, svgEl("clipPath", { id: clipId }, svgEl("path", { d: BRAND_BANDS_PATH }))),
+    svgEl(
+      "g",
+      { fill: "currentColor", transform: "translate(2 3)" },
+      svgEl("circle", {
+        cx: "50",
+        cy: "50",
+        r: "36",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "28",
+        "clip-path": `url(#${clipId})`,
+      }),
+      svgEl("path", { d: "M61 78h23l24 24H85z" }),
+    ),
   );
 }
 
@@ -232,4 +287,71 @@ export function announce(text) {
   const node = document.getElementById("announcer");
   if (!node) return;
   node.replaceChildren(document.createTextNode(text || ""));
+}
+
+/**
+ * Copy plain/markdown text to the clipboard without mutating inline styles (strict CSP safe).
+ */
+export async function copyTextToClipboard(text) {
+  const value = String(text ?? "");
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fall back to execCommand on non-HTTPS LAN origins or restricted contexts.
+    }
+  }
+  if (typeof document === "undefined" || !document.body || typeof document.execCommand !== "function") {
+    return false;
+  }
+  const prevFocus = document.activeElement;
+  const area = h("textarea", { className: "sr-only", readOnly: true, tabIndex: -1, "aria-hidden": "true" });
+  area.value = value;
+  document.body.append(area);
+  try {
+    area.focus?.({ preventScroll: true });
+    area.select?.();
+    area.setSelectionRange?.(0, value.length);
+    return Boolean(document.execCommand("copy"));
+  } catch {
+    return false;
+  } finally {
+    area.remove();
+    prevFocus?.focus?.({ preventScroll: true });
+  }
+}
+
+const pendingDownloads = new Map();
+
+export function releaseDownloads() {
+  for (const [url, timer] of pendingDownloads) {
+    clearTimeout(timer);
+    URL.revokeObjectURL(url);
+  }
+  pendingDownloads.clear();
+}
+
+export function downloadTextFile(filename, text, mimeType = "text/plain;charset=utf-8") {
+  if (typeof Blob !== "function" || typeof globalThis.URL?.createObjectURL !== "function" || !globalThis.document?.body) {
+    return false;
+  }
+  const safeName = String(filename || "export.txt").replace(/[/\\:*?"<>|\r\n\0]+/g, "_").slice(0, 120) || "export.txt";
+  const blob = new Blob([String(text ?? "")], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = h("a", { href: url, download: safeName, className: "sr-only", tabIndex: -1, "aria-hidden": "true" });
+  document.body?.append(link);
+  try {
+    link.click?.();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    link.remove();
+    // Safari needs the URL to survive the click task.
+    pendingDownloads.set(url, setTimeout(() => {
+      pendingDownloads.delete(url);
+      URL.revokeObjectURL(url);
+    }, 1000));
+  }
 }

@@ -117,6 +117,7 @@ export function loadPrefs() {
     maxTokens: typeof saved?.maxTokens === "string" ? saved.maxTokens : "",
     effort: typeof saved?.effort === "string" ? saved.effort : "",
     toolsEnabled: typeof saved?.toolsEnabled === "boolean" ? saved.toolsEnabled : null,
+    enabledConnectors: Array.isArray(saved?.enabledConnectors) ? saved.enabledConnectors : null,
     theme: ["system", "light", "dark"].includes(rawTheme) ? rawTheme : "system",
   };
 }

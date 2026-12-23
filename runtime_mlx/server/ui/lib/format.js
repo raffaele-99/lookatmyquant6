@@ -308,15 +308,33 @@ export function buildUsageRecord(reply) {
   return Object.keys(record).length ? record : null;
 }
 
-export function formatUsageLine(input) {
+function fmtCompactTokens(count) {
+  if (!Number.isSafeInteger(count) || count < 0) return "";
+  if (count >= 1000) return `${(count / 1000).toFixed(1)}K`;
+  return count.toLocaleString();
+}
+
+export function formatUsageLine(input, { contextLength = null } = {}) {
   if (!input) return "";
   if (typeof input === "string") return input;
   const rec = "started" in input ? buildUsageRecord(input) : input;
   if (!rec || typeof rec !== "object") return "";
 
   const parts = [];
-  if (Number.isFinite(rec.ttft_ms)) {
-    parts.push(`${(rec.ttft_ms / 1000).toFixed(2)}s TTFT`);
+  if (Number.isSafeInteger(rec.prompt_tokens) && rec.prompt_tokens >= 0) {
+    const cached = rec.cached_tokens ?? rec.prompt_tokens_details?.cached_tokens;
+    const ctxCap = Number.isSafeInteger(contextLength) && contextLength > 0
+      ? contextLength
+      : (Number.isSafeInteger(rec.context_length) && rec.context_length > 0 ? rec.context_length : null);
+    const promptPart = ctxCap
+      ? `${fmtCompactTokens(rec.prompt_tokens)} / ${fmtContext(ctxCap)} prompt`
+      : `${rec.prompt_tokens.toLocaleString()} prompt`;
+    if (Number.isSafeInteger(cached) && cached > 0 && cached <= rec.prompt_tokens) {
+      const pct = Math.round((cached / rec.prompt_tokens) * 100);
+      parts.push(`${promptPart} (${cached.toLocaleString()} cached · ${pct}%)`);
+    } else {
+      parts.push(promptPart);
+    }
   }
   if (Number.isSafeInteger(rec.completion_tokens) && rec.completion_tokens >= 0) {
     parts.push(`${rec.completion_tokens.toLocaleString()} output tokens`);
@@ -324,17 +342,33 @@ export function formatUsageLine(input) {
   if (Number.isFinite(rec.tps) && rec.tps > 0) {
     parts.push(`${rec.tps.toFixed(1)} tok/s`);
   }
-  if (Number.isSafeInteger(rec.prompt_tokens) && rec.prompt_tokens >= 0) {
-    const cached = rec.cached_tokens ?? rec.prompt_tokens_details?.cached_tokens;
-    const base = `${rec.prompt_tokens.toLocaleString()} prompt`;
-    parts.push(
-      Number.isSafeInteger(cached) && cached > 0 && cached <= rec.prompt_tokens
-        ? `${base} (${cached.toLocaleString()} cached)`
-        : base,
-    );
+  if (Number.isFinite(rec.ttft_ms)) {
+    parts.push(`${(rec.ttft_ms / 1000).toFixed(2)}s TTFT`);
   }
   if (Number.isFinite(rec.total_ms)) {
     parts.push(`${(rec.total_ms / 1000).toFixed(1)}s`);
   }
   return parts.join(" · ");
+}
+
+/**
+ * Format conversation turns into clean standalone Markdown for 1-tap export.
+ */
+export function exportConversationMarkdown(turns, { title = "", modelId = "" } = {}) {
+  const heading = String(title || "").trim() || "Chat export";
+  const lines = [`# ${heading}`];
+  if (modelId) lines.push("", `Model: ${modelId}`);
+  for (const turn of turns || []) {
+    if (!turn || typeof turn !== "object") continue;
+    lines.push("", "## You", "");
+    if (Array.isArray(turn.attachments) && turn.attachments.length) {
+      const names = turn.attachments.map((a) => a?.name || a?.kind || "attachment").join(", ");
+      lines.push(`Attachments: ${names}`, "");
+    }
+    if (turn.prompt) lines.push(String(turn.prompt));
+    if (turn.answer) {
+      lines.push("", "## Assistant", "", String(turn.answer));
+    }
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
 }

@@ -1,4 +1,4 @@
-import { h, prismMark } from "../lib/dom.js";
+import { brandMark, h } from "../lib/dom.js";
 import { bytesToGB, fmtBytes, memoryTone, swapTone } from "../lib/format.js";
 import { Badge, Button, MeterBar } from "../primitives/index.js";
 
@@ -68,7 +68,7 @@ export function createTopbar(rootEl, {
       "div",
       { className: "topbar__brand" },
       chatsBtn,
-      prismMark("topbar__mark"),
+      brandMark("topbar__mark"),
       h("h1", { className: "topbar__title" }, "lamq6"),
     ),
     h("div", { className: "topbar__telemetry" }, memoryPill),
@@ -139,7 +139,7 @@ export function createTopbar(rootEl, {
     }
 
     undoBtn.hidden = !canUndo || isStreaming || Boolean(concealed);
-    clearBtn.disabled = (!identity && !activeConversationId) || Boolean(concealed) || connection === "key";
+    clearBtn.disabled = (!identity && !activeConversationId) || Boolean(concealed || state.actionInFlight) || connection === "key";
   }
 
   return { render };

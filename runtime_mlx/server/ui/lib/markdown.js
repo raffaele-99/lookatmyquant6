@@ -1,8 +1,49 @@
-import { announce, h } from "./dom.js";
+import { announce, downloadTextFile, h } from "./dom.js";
+
+const LANG_EXT = {
+  py: "py",
+  python: "py",
+  js: "js",
+  javascript: "js",
+  mjs: "mjs",
+  ts: "ts",
+  typescript: "ts",
+  tsx: "tsx",
+  jsx: "jsx",
+  swift: "swift",
+  rs: "rs",
+  rust: "rs",
+  go: "go",
+  c: "c",
+  cpp: "cpp",
+  cxx: "cpp",
+  h: "h",
+  java: "java",
+  kt: "kt",
+  rb: "rb",
+  ruby: "rb",
+  sh: "sh",
+  bash: "sh",
+  zsh: "zsh",
+  shell: "sh",
+  json: "json",
+  yaml: "yml",
+  yml: "yml",
+  toml: "toml",
+  xml: "xml",
+  html: "html",
+  css: "css",
+  sql: "sql",
+  md: "md",
+  markdown: "md",
+  csv: "csv",
+  diff: "diff",
+  patch: "patch",
+};
 
 /**
  * XSS-safe markdown renderer for assistant replies.
- * All model output is inserted strictly via DOM text nodes (zero innerHTML).
+ * Insert model output as text nodes.
  */
 function appendInline(parent, text, allowBold = true) {
   const pattern = allowBold
@@ -57,10 +98,101 @@ async function copyCodeNode(codeNode) {
   return "selected";
 }
 
-function buildCodeBlock(language, text) {
+function splitTableCells(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const cells = [];
+  let cur = "";
+  let slashes = 0;
+  let lastSeparator = -1;
+  for (let i = 0; i < trimmed.length; i++) {
+    const char = trimmed[i];
+    if (char === "|" && slashes % 2 === 1) {
+      cur = cur.slice(0, -1) + "|";
+    } else if (char === "|") {
+      lastSeparator = i;
+      if (i === 0) continue;
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += char;
+    }
+    slashes = char === "\\" ? slashes + 1 : 0;
+  }
+  if (lastSeparator < 0) return null;
+  if (lastSeparator !== trimmed.length - 1) cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableSeparator(line) {
+  const cells = splitTableCells(line);
+  if (!cells || !cells.length) return null;
+  const aligns = [];
+  for (const cell of cells) {
+    if (!/^:?-+:?$/.test(cell)) return null;
+    if (cell.startsWith(":") && cell.endsWith(":")) aligns.push("center");
+    else if (cell.endsWith(":")) aligns.push("right");
+    else aligns.push("left");
+  }
+  return aligns;
+}
+
+function buildTableBlock(headerCells, aligns, bodyRows) {
+  const colCount = aligns.length;
+  const cellClass = (idx) => {
+    const a = aligns[idx] || "left";
+    return a === "center" ? "md-cell--center" : a === "right" ? "md-cell--right" : null;
+  };
+
+  const headCells = [];
+  for (let c = 0; c < colCount; c++) {
+    const th = h("th", { scope: "col", className: cellClass(c) });
+    appendInline(th, headerCells[c] || "");
+    headCells.push(th);
+  }
+  const thead = h("thead", null, h("tr", null, headCells));
+
+  const tbodyRows = bodyRows.map((row) => {
+    const tds = [];
+    for (let c = 0; c < colCount; c++) {
+      const td = h("td", { className: cellClass(c) });
+      appendInline(td, row[c] || "");
+      tds.push(td);
+    }
+    return h("tr", null, tds);
+  });
+
+  const table = h("table", { className: "md-table" }, thead, h("tbody", null, tbodyRows));
+  return h("div", { className: "md-table-wrap", dataset: { scrollX: "true" }, tabIndex: 0 }, table);
+}
+
+function extensionForLanguage(language) {
+  const key = String(language || "").trim().toLowerCase();
+  return LANG_EXT[key] || "txt";
+}
+
+function buildCodeBlock(language, text, cleanups) {
   const code = h("code", null, text);
   const pre = h("pre", { tabIndex: 0, "aria-label": "Code sample" }, code);
   let resetTimer = null;
+  let copyVersion = 0;
+
+  const saveBtn = h(
+    "button",
+    {
+      type: "button",
+      className: "btn btn--ghost btn--sm code-save",
+      "aria-label": "Save code",
+      title: "Save code",
+      onClick: () => {
+        const ext = extensionForLanguage(language);
+        const ok = downloadTextFile(`snippet.${ext}`, code.textContent || text);
+        announce(ok ? `Saved snippet.${ext}.` : "Could not save code.");
+      },
+    },
+    "Save",
+  );
+
   const copyBtn = h(
     "button",
     {
@@ -68,7 +200,9 @@ function buildCodeBlock(language, text) {
       className: "btn btn--ghost btn--sm code-copy",
       "aria-label": "Copy code",
       onClick: async () => {
+        const version = ++copyVersion;
         const result = await copyCodeNode(code);
+        if (version !== copyVersion || copyBtn.isConnected === false) return;
         clearTimeout(resetTimer);
         const feedback = {
           copied: ["Copied", "Code copied."],
@@ -86,12 +220,26 @@ function buildCodeBlock(language, text) {
     },
     "Copy",
   );
-  const header = h("figcaption", { className: "code-head" }, h("span", null, language || "Code"), copyBtn);
+
+  cleanups.push(() => {
+    ++copyVersion;
+    if (resetTimer !== null) clearTimeout(resetTimer);
+    resetTimer = null;
+    copyBtn.textContent = "Copy";
+  });
+
+  const header = h(
+    "figcaption",
+    { className: "code-head" },
+    h("span", null, language || "Code"),
+    h("div", { className: "code-head__actions" }, saveBtn, copyBtn),
+  );
   return h("figure", { className: "code-block" }, header, pre);
 }
 
 export function renderReply(container, text) {
   const fragment = document.createDocumentFragment();
+  const cleanups = [];
   const lines = String(text || "").split(/\r\n?|\n/);
   const lists = [];
   const paragraph = [];
@@ -110,6 +258,30 @@ export function renderReply(container, text) {
       flushParagraph();
       continue;
     }
+
+    // GFM pipe table detection (header row + separator row).
+    if (i + 1 < lines.length && line.includes("|")) {
+      const aligns = parseTableSeparator(lines[i + 1]);
+      if (aligns) {
+        const headerCells = splitTableCells(line);
+        if (headerCells && headerCells.length === aligns.length) {
+          flushParagraph();
+          lists.length = 0;
+          const bodyRows = [];
+          i += 2;
+          while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+            const cells = splitTableCells(lines[i]);
+            if (!cells) break;
+            bodyRows.push(cells);
+            i++;
+          }
+          i--;
+          fragment.append(buildTableBlock(headerCells, aligns, bodyRows));
+          continue;
+        }
+      }
+    }
+
     const fence = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*(\S*)/);
     const heading = line.match(/^ {0,3}(#{1,6})[ \t]+(.+)$/);
     const divider = /^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line);
@@ -121,7 +293,7 @@ export function renderReply(container, text) {
         const closeRe = new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}\\s*$`);
         while (++i < lines.length && !closeRe.test(lines[i])) codeLines.push(lines[i]);
         if (i === lines.length && codeLines.at(-1) === "") codeLines.pop();
-        fragment.append(buildCodeBlock(fence[2].slice(0, 36), codeLines.join("\n")));
+        fragment.append(buildCodeBlock(fence[2].slice(0, 36), codeLines.join("\n"), cleanups));
       } else if (heading) {
         const level = Math.min(6, heading[1].length + 1);
         const el = h(`h${level}`);
@@ -166,4 +338,5 @@ export function renderReply(container, text) {
   flushParagraph();
   container.classList.add("rich-reply");
   container.replaceChildren(fragment);
+  return () => cleanups.forEach((cancel) => cancel());
 }

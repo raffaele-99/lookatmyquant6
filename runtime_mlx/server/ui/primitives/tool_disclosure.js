@@ -26,7 +26,7 @@ function truncateExcerpt(text) {
   return lines.length > MAX_PREVIEW_LINES ? `${clippedLines}\n…` : clippedLines;
 }
 
-function parseSearchContent(content) {
+function parseJsonArrayContent(content) {
   if (typeof content !== "string") return { results: null, truncated: false };
   const truncated = TRUNCATION_NOTICE_RE.test(content);
   const cleaned = truncated ? content.replace(TRUNCATION_NOTICE_RE, "").trim() : content.trim();
@@ -38,6 +38,86 @@ function parseSearchContent(content) {
     return { results: null, truncated };
   }
   return { results: null, truncated };
+}
+
+function parseSearchContent(content) {
+  return parseJsonArrayContent(content);
+}
+
+function shortFileName(rawPath) {
+  const clean = String(rawPath || "").trim();
+  if (!clean) return "file";
+  const parts = clean.split("/");
+  const leaf = parts[parts.length - 1] || clean;
+  return truncateQuery(leaf, 48);
+}
+
+function extractEmailSubject(content, details) {
+  if (typeof details?.subject === "string" && details.subject.trim()) return details.subject.trim();
+  const match = /^Subject:\s*(.+)$/im.exec(String(content || ""));
+  return match ? match[1].trim() : "";
+}
+
+function renderMailSearchBody(parsed, content, ok, error, details) {
+  if (!ok) {
+    return h("p", { className: "tool-chip__note tool-chip__note--danger" }, truncateExcerpt(error || content || "Mail search failed."));
+  }
+  const { results, truncated } = parsed;
+  if (!results) return h("p", { className: "tool-chip__note" }, truncateExcerpt(content || "No messages."));
+  if (!results.length) return h("p", { className: "tool-chip__note" }, "No matching messages.");
+
+  const items = results.slice(0, MAX_VISIBLE_RESULTS).map((item) => {
+    const subject = String(item?.subject || "(No subject)").trim();
+    const sender = String(item?.from || "").trim();
+    const date = String(item?.date || "").trim();
+    const unread = Boolean(item?.unread);
+    return h(
+      "li",
+      { className: "tool-result" },
+      h(
+        "div",
+        { className: "tool-result__head" },
+        h("span", { className: "tool-result__title" }, unread ? `● ${subject}` : subject),
+        date ? h("span", { className: "tool-result__host" }, date) : null,
+      ),
+      sender ? h("p", { className: "tool-result__desc" }, sender) : null,
+    );
+  });
+
+  const nodes = [h("ul", { className: "tool-results" }, items)];
+  const extras = [];
+  if (results.length > MAX_VISIBLE_RESULTS) extras.push(`+${results.length - MAX_VISIBLE_RESULTS} more`);
+  if (truncated || details?.truncated) extras.push("Truncated");
+  if (extras.length) nodes.push(h("p", { className: "tool-chip__note" }, extras.join(" · ")));
+  return nodes;
+}
+
+function renderFilesSearchBody(parsed, content, ok, error, details) {
+  if (!ok) {
+    return h("p", { className: "tool-chip__note tool-chip__note--danger" }, truncateExcerpt(error || content || "File search failed."));
+  }
+  const { results, truncated } = parsed;
+  if (!results) return h("p", { className: "tool-chip__note" }, truncateExcerpt(content || "No matches."));
+  if (!results.length) return h("p", { className: "tool-chip__note" }, "No matching files.");
+
+  const items = results.slice(0, MAX_VISIBLE_RESULTS).map((item) => {
+    const filePath = String(item?.path || "file").trim();
+    const lineNum = Number.isInteger(item?.line) ? `:${item.line}` : "";
+    const snippet = typeof item?.snippet === "string" ? item.snippet.trim() : "";
+    return h(
+      "li",
+      { className: "tool-result" },
+      h("div", { className: "tool-result__head" }, h("span", { className: "tool-result__title mono" }, `${filePath}${lineNum}`)),
+      snippet ? h("p", { className: "tool-result__desc" }, snippet) : null,
+    );
+  });
+
+  const nodes = [h("ul", { className: "tool-results" }, items)];
+  const extras = [];
+  if (results.length > MAX_VISIBLE_RESULTS) extras.push(`+${results.length - MAX_VISIBLE_RESULTS} more`);
+  if (truncated || details?.truncated) extras.push("Truncated");
+  if (extras.length) nodes.push(h("p", { className: "tool-chip__note" }, extras.join(" · ")));
+  return nodes;
 }
 
 function renderSearchBody(parsed, content, ok, error, details) {
@@ -171,6 +251,105 @@ function buildContent(
       }
     }
     bodyNodes = isRunning ? [] : renderFetchBody(rawUrl, content, ok, error, details);
+  } else if (name === "mail_search") {
+    summaryIcon = "mail";
+    const query = truncateQuery(details?.query || args.query || args.subject || args.sender || "");
+    const parsed = isRunning ? { results: null, truncated: false } : parseJsonArrayContent(content);
+    if (isRunning) {
+      summaryLabel = query ? `Searching mail "${query}"` : "Searching mail…";
+    } else if (isError) {
+      summaryLabel = query ? `Mail search failed · "${query}"` : "Mail search failed";
+    } else {
+      const count = Number.isInteger(details?.result_count)
+        ? details.result_count
+        : (Array.isArray(parsed.results) ? parsed.results.length : 0);
+      summaryLabel = query ? `Searched mail "${query}"` : "Searched mail";
+      summaryBadges.push(
+        Badge({
+          label: count > 0 ? `${count} ${count === 1 ? "message" : "messages"}` : "No messages",
+          tone: "neutral",
+        }),
+      );
+    }
+    bodyNodes = isRunning ? [] : [renderMailSearchBody(parsed, content, ok, error, details)];
+  } else if (name === "mail_read") {
+    summaryIcon = "mail";
+    const subject = truncateQuery(extractEmailSubject(content, details), 54);
+    const uid = details?.uid || args.uid || "";
+    if (isRunning) {
+      summaryLabel = "Reading email…";
+    } else if (isError) {
+      summaryLabel = "Email read failed";
+    } else {
+      summaryLabel = subject ? `Read email "${subject}"` : (uid ? `Read email #${uid}` : "Read email");
+    }
+    bodyNodes = isRunning
+      ? []
+      : [
+          isError
+            ? h("p", { className: "tool-chip__note tool-chip__note--danger" }, truncateExcerpt(error || content || "Read failed."))
+            : h("div", { className: "tool-chip__preview" }, truncateExcerpt(content || "Empty email.")),
+        ];
+  } else if (name === "mail_list_folders") {
+    summaryIcon = "mail";
+    const parsed = isRunning ? { results: null, truncated: false } : parseJsonArrayContent(content);
+    if (isRunning) {
+      summaryLabel = "Listing mail folders…";
+    } else if (isError) {
+      summaryLabel = "Mail folders failed";
+    } else {
+      const count = Number.isInteger(details?.folder_count)
+        ? details.folder_count
+        : (Array.isArray(parsed.results) ? parsed.results.length : 0);
+      summaryLabel = "Listed mail folders";
+      if (count > 0) summaryBadges.push(Badge({ label: `${count} ${count === 1 ? "folder" : "folders"}`, tone: "neutral" }));
+    }
+    bodyNodes = isRunning
+      ? []
+      : [
+          isError
+            ? h("p", { className: "tool-chip__note tool-chip__note--danger" }, truncateExcerpt(error || content || "Failed."))
+            : h("div", { className: "tool-chip__preview" }, Array.isArray(parsed.results) ? parsed.results.join(", ") : truncateExcerpt(content)),
+        ];
+  } else if (name === "files_search") {
+    summaryIcon = "folder";
+    const query = truncateQuery(details?.query || args.query || "");
+    const parsed = isRunning ? { results: null, truncated: false } : parseJsonArrayContent(content);
+    if (isRunning) {
+      summaryLabel = query ? `Searching files "${query}"` : "Searching files…";
+    } else if (isError) {
+      summaryLabel = query ? `File search failed · "${query}"` : "File search failed";
+    } else {
+      const count = Number.isInteger(details?.result_count)
+        ? details.result_count
+        : (Array.isArray(parsed.results) ? parsed.results.length : 0);
+      summaryLabel = query ? `Searched files "${query}"` : "Searched files";
+      summaryBadges.push(
+        Badge({
+          label: count > 0 ? `${count} ${count === 1 ? "match" : "matches"}` : "No matches",
+          tone: "neutral",
+        }),
+      );
+    }
+    bodyNodes = isRunning ? [] : [renderFilesSearchBody(parsed, content, ok, error, details)];
+  } else if (name === "files_read") {
+    summaryIcon = "file";
+    const targetPath = details?.path || args.path || "";
+    const shortName = shortFileName(targetPath);
+    if (isRunning) {
+      summaryLabel = `Reading ${shortName}…`;
+    } else if (isError) {
+      summaryLabel = `Read failed · ${shortName}`;
+    } else {
+      summaryLabel = `Read file ${shortName}`;
+    }
+    bodyNodes = isRunning
+      ? []
+      : [
+          isError
+            ? h("p", { className: "tool-chip__note tool-chip__note--danger" }, truncateExcerpt(error || content || "Read failed."))
+            : h("div", { className: "tool-chip__preview mono" }, truncateExcerpt(content || "Empty file.")),
+        ];
   } else {
     summaryIcon = "link";
     summaryLabel = isRunning ? `Running ${name}` : (isError ? `${name} failed` : name);
@@ -224,6 +403,9 @@ function sameProps(prev, next) {
     pd.final_url === nd.final_url &&
     pd.result_count === nd.result_count &&
     pd.output_bytes === nd.output_bytes &&
+    pd.subject === nd.subject &&
+    pd.path === nd.path &&
+    pd.folder_count === nd.folder_count &&
     Boolean(pd.truncated) === Boolean(nd.truncated)
   );
 }

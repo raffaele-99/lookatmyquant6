@@ -35,11 +35,6 @@
   --accent-wash: #DEEFFA;
   --accent-edge: var(--accent);
 
-  /* Optical prism facets */
-  --prism-left: #1879A5;
-  --prism-right: #9ED5EE;
-  --prism-base: #174965;
-
   /* Disabled / idle */
   --idle: #E4EBF1;
   --idle-ink: #4D6073;
@@ -132,10 +127,6 @@
     --on-accent: #061924;
     --accent-wash: #153449;
 
-    --prism-left: #DFF7FF;
-    --prism-right: #78BCE8;
-    --prism-base: #356686;
-
     --idle: #1C2935;
     --idle-ink: #9EB0C4;
 
@@ -190,10 +181,6 @@
   --accent-hover: #AFDFFF;
   --on-accent: #061924;
   --accent-wash: #153449;
-
-  --prism-left: #DFF7FF;
-  --prism-right: #78BCE8;
-  --prism-base: #356686;
 
   --idle: #1C2935;
   --idle-ink: #9EB0C4;
@@ -379,20 +366,9 @@ button:disabled {
   height: 20px;
 }
 
-/* Precision 3-facet optical prism */
-.prism-mark {
+/* Official LamQ6 banded-ring Q brand mark */
+.brand-mark {
   display: block;
   flex: none;
-}
-
-.prism-mark__left {
-  fill: var(--prism-left);
-}
-
-.prism-mark__right {
-  fill: var(--prism-right);
-}
-
-.prism-mark__base {
-  fill: var(--prism-base);
+  color: var(--accent);
 }

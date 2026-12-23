@@ -95,7 +95,10 @@ export function createPopover({
   }
 
   function close({ restoreFocus = false, silent = false, immediate = false } = {}) {
-    if (!openState) return;
+    if (!openState) {
+      if (immediate && !panel.hidden) motion.finish();
+      return;
+    }
     const gen = ++animGen;
     openState = false;
     if (triggerEl) triggerEl.setAttribute("aria-expanded", "false");

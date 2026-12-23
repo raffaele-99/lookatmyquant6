@@ -62,6 +62,7 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
 
     def test_zero_external_urls_personal_paths_innerhtml_or_inline_styles(self):
         forbidden_patterns = [
+            (re.compile(r"\binnerHTML\b|\bblob:", re.I), "HTML injection or blob URL"),
             (re.compile(r"https?://", re.I), "external URL (must work 100% offline/LAN/Tailscale)"),
             (re.compile(r"(?:/Users/|/Volumes/)"), "personal filesystem path"),
             (re.compile(r"\.(?:innerHTML|outerHTML)\b|insertAdjacentHTML|document\.write"), "unsafe HTML injection"),
@@ -157,6 +158,19 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
         self.assertIn("env(safe-area-inset-bottom)", layout)
         self.assertIn("forced-colors: active", layout)
         self.assertIn("field-sizing: content", layout)
+        self.assertIn(".turn-edit-btn", layout)
+        self.assertIn(".turn--editing", layout)
+        self.assertIn(".composer__edit-bar", layout)
+        self.assertIn(".turn-footer", layout)
+        self.assertIn(".md-table-wrap", layout)
+        self.assertIn(".composer__attachments", layout)
+        self.assertIn(".composer__queue-bar", layout)
+        self.assertIn(".activity-block", primitives)
+        self.assertIn(".settings-shell", primitives)
+        favicon = (UI_DIR / "favicon.svg").read_text(encoding="utf-8")
+        self.assertIn('viewBox="0 0 112 108"', favicon)
+        self.assertIn("<clipPath", favicon)
+        self.assertNotIn("<style", favicon)
 
 
 @unittest.skipUnless(JSC_PATH.is_file(), "requires macOS JavaScriptCore (jsc)")
@@ -390,6 +404,11 @@ acc.addDelta([{{ index: 0, id: "call_1", type: "function", function: {{ name: "w
 acc.addDelta([{{ index: 0, function: {{ arguments: '"mlx"}}' }} }}]);
 acc.addDelta([{{ index: 1, id: "call_2", type: "function", function: {{ name: "web_fetch", arguments: '{{"url":"https://example.com"}}' }} }}]);
 const finalized = acc.finalize();
+const withoutIndices = createToolCallAccumulator();
+withoutIndices.addDelta([{{ id: "a", function: {{ name: "web_search", arguments: "{{" }} }}]);
+withoutIndices.addDelta([{{ function: {{ arguments: "}}" }} }}]);
+withoutIndices.addDelta([{{ id: "b", function: {{ name: "web_fetch", arguments: "{{" }} }}]);
+withoutIndices.addDelta([{{ function: {{ arguments: "}}" }} }}]);
 
 const turns = [
   {{
@@ -513,6 +532,7 @@ const runOutcome = await readRunEventStream(fakeRunResp, {{
 
 print(JSON.stringify({{
   finalized,
+  withoutIndices: withoutIndices.finalize(),
   storedRoles: stored.map((m) => m.role),
   restoredCount: restored.length,
   restoredSteps: restored[0].steps.length,
@@ -536,6 +556,8 @@ print(JSON.stringify({{
 """
         res = self._run_jsc_module(script)
         self.assertEqual(len(res["finalized"]), 2)
+        self.assertEqual([tc["id"] for tc in res["withoutIndices"]], ["a", "b"])
+        self.assertEqual([tc["function"]["arguments"] for tc in res["withoutIndices"]], ["{}", "{}"])
         self.assertEqual(res["finalized"][0]["function"], {"name": "web_search", "arguments": '{"query":"mlx"}'})
         self.assertEqual(res["storedRoles"], ["user", "assistant", "tool", "tool", "assistant"])
         self.assertEqual(res["restoredCount"], 1)
@@ -1069,7 +1091,8 @@ print(JSON.stringify({{
   composerModelText: byId.get("composerModel")?.textDump(),
   composerModelTitle: byId.get("composerModel")?.title || byId.get("composerModel")?.attrs?.title,
   emptyText: byId.get("empty")?.textDump().trim(),
-  emptyHasPrism: Boolean(byId.get("empty")?.querySelector(".empty-prism")),
+  emptyHasBrand: Boolean(byId.get("empty")?.querySelector(".empty-brand")),
+  brandViewBox: byId.get("empty")?.querySelector(".empty-brand")?.attrs?.viewBox,
   hasDrawerBackdrop: Boolean(byId.get("chats-drawer")?.querySelector(".drawer-backdrop")),
   composerEffortText: byId.get("composerEffort")?.textDump(),
   webToggleHidden: byId.get("composerWebToggle")?.hidden,
@@ -1099,7 +1122,8 @@ print(JSON.stringify({{
         self.assertIn("Qwen4-14.0GB", res["composerModelText"])
         self.assertEqual(res["composerModelTitle"], "Qwen4-14.0GB")
         self.assertEqual(res["emptyText"], "")
-        self.assertTrue(res["emptyHasPrism"])
+        self.assertTrue(res["emptyHasBrand"])
+        self.assertEqual(res["brandViewBox"], "0 0 112 108")
         self.assertTrue(res["hasDrawerBackdrop"])
         self.assertIn("High", res["composerEffortText"])
         self.assertFalse(res["webToggleHidden"])
@@ -1458,13 +1482,17 @@ const api = {{
     if (streamCallNum === 1) {{
       // Simulates iPhone locking mid-stream (EOF before terminal event).
       return makeStream([
-        'id: 2\\nevent: delta\\ndata: {{"round":0,"channel":"content","text":"Part 1 "}}\\n\\n',
+        'id: 2\\nevent: delta\\ndata: {{"round":0,"channel":"reasoning","text":"Check."}}\\n\\n',
       ]);
     }}
     if (streamCallNum === 2) {{
       return makeStream([
-        'id: 3\\nevent: delta\\ndata: {{"round":0,"channel":"content","text":"Part 2."}}\\n\\n',
-        'id: 4\\nevent: done\\ndata: {{"run_id":"run_100","status":"completed","finish_reason":"stop","usage":{{"prompt_tokens":10,"completion_tokens":4,"tps":40.0}}}}\\n\\n',
+        'id: 2\\nevent: delta\\ndata: {{"round":0,"channel":"reasoning","text":"Check."}}\\n\\n',
+        'id: 3\\nevent: tool_start\\ndata: {{"step_index":0,"call_id":"w","name":"web_search","arguments":{{"query":"test"}}}}\\n\\n',
+        'id: 4\\nevent: tool_result\\ndata: {{"step_index":0,"call_id":"w","ok":true,"content":"Found."}}\\n\\n',
+        'id: 5\\nevent: delta\\ndata: {{"round":1,"channel":"content","text":"Part 1 "}}\\n\\n',
+        'id: 6\\nevent: delta\\ndata: {{"round":1,"channel":"content","text":"Part 2."}}\\n\\n',
+        'id: 7\\nevent: done\\ndata: {{"run_id":"run_100","status":"completed","finish_reason":"stop","usage":{{"prompt_tokens":10,"completion_tokens":4,"tps":40.0}}}}\\n\\n',
       ]);
     }}
     // Third stream (attached active run) stays open until explicit stop/cancel.
@@ -1546,6 +1574,7 @@ while (timers.length) timers.shift()();
 for (let i = 0; i < 16; i++) await Promise.resolve();
 
 const firstTurn = ctrl.getTurns()[0];
+const stored = ctrl.getStoredMessages();
 
 // Cross-device attach -> detachActiveStream must NOT cancel server run.
 ctrl.attachActiveRun(
@@ -1567,6 +1596,7 @@ for (let i = 0; i < 8; i++) await Promise.resolve();
 
 print(JSON.stringify({{
   streamAfters,
+  stored,
   answer: firstTurn?.answer,
   state: firstTurn?.state,
   usage: firstTurn?.usage,
@@ -1579,6 +1609,13 @@ print(JSON.stringify({{
         res = self._run_jsc_module(script)
         self.assertEqual(res["streamAfters"][:2], [{"runId": "run_100", "after": 1}, {"runId": "run_100", "after": 2}])
         self.assertEqual(res["answer"], "Part 1 Part 2.")
+        stored = res["stored"]
+        self.assertEqual([m["role"] for m in stored], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual(stored[1]["reasoning"], "Check.")
+        self.assertEqual(stored[1]["tool_calls"][0]["id"], "w")
+        self.assertEqual(stored[2]["tool_call_id"], "w")
+        self.assertEqual(stored[2]["content"], "Found.")
+        self.assertNotIn("reasoning", stored[3])
         self.assertEqual(res["state"], "complete")
         self.assertIn("40.0 tok/s", res["usage"])
         self.assertEqual(res["cancelledAfterDetach"], 0)
@@ -2006,6 +2043,1585 @@ print(JSON.stringify({{
         self.assertEqual(res["attachAfterPageshow"], 2)
         self.assertEqual(res["cancelCalls"], 0)
         self.assertFalse(res["stopHiddenAfterPageshow"])
+
+    def test_interrupted_turn_history_parity_and_dangling_tool_filtering(self):
+        sse_mod = (UI_DIR / "lib" / "sse.js").as_posix()
+        script = f"""
+import {{ buildConversationHistory, messagesToTurns, turnsToMessages }} from "{sse_mod}";
+
+const turns = [
+  {{
+    prompt: "Find Apple Silicon benchmarks",
+    answer: "",
+    reasoning: "",
+    finalReasoning: "",
+    state: "interrupted",
+    steps: [
+      {{
+        content: "",
+        reasoning: "Need search",
+        tool_calls: [
+          {{ id: "tc_1", type: "function", function: {{ name: "web_search", arguments: '{{"query":"m4"}}' }} }},
+          {{ id: "tc_2", type: "function", function: {{ name: "web_fetch", arguments: '{{"url":"https://example.com"}}' }} }},
+        ],
+        results: [
+          {{ call_id: "tc_1", name: "web_search", status: "done", ok: true, content: "M4 results" }},
+          {{ call_id: "tc_2", name: "web_fetch", status: "running", ok: true, content: "" }},
+        ],
+      }},
+      {{
+        content: "",
+        reasoning: "",
+        tool_calls: [
+          {{ id: "tc_3", type: "function", function: {{ name: "web_search", arguments: '{{"query":"dangling"}}' }} }},
+        ],
+        results: [],
+      }},
+    ],
+  }},
+  {{ prompt: "Stopped question", answer: "", state: "stopped", steps: [] }},
+  {{ prompt: "Cancelled question", answer: "Partial stopped reply", state: "cancelled", steps: [] }},
+  {{ prompt: "Error question", answer: "", state: "error", steps: [] }},
+  {{ prompt: "Limit empty", answer: "", state: "limit", steps: [] }},
+  {{ prompt: "Limit partial", answer: "Halfway done", state: "limit", steps: [] }},
+  {{ prompt: "Active live turn", answer: "typing", state: "waiting", steps: [] }},
+  {{ prompt: "   ", answer: "broken", state: "complete", steps: [] }},
+];
+
+const history = buildConversationHistory(turns, "System.");
+const reloadedTurns = messagesToTurns([
+  {{ role: "user", content: "Reloaded tool prompt" }},
+  {{
+    role: "assistant",
+    content: null,
+    tool_calls: [
+      {{ id: "done_1", type: "function", function: {{ name: "web_search", arguments: '{{"query":"ok"}}' }} }},
+      {{ id: "miss_2", type: "function", function: {{ name: "web_fetch", arguments: '{{"url":"https://example.com"}}' }} }},
+    ],
+  }},
+  {{ role: "tool", tool_call_id: "done_1", name: "web_search", content: "found", details: {{ ok: true }} }},
+  {{ role: "assistant", content: "", state: "waiting" }},
+]);
+const reloadedHistory = turnsToMessages(reloadedTurns, {{ forStorage: false }});
+
+print(JSON.stringify({{
+  history,
+  reloadedHistory,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        history = res["history"]
+        self.assertEqual(history[0], {"role": "system", "content": "System."})
+        # Turn 0: interrupted with 1 completed tool call (tc_1), 1 running (tc_2) stripped, 1 unmatched step (tc_3) stripped.
+        self.assertEqual(history[1], {"role": "user", "content": "Find Apple Silicon benchmarks"})
+        self.assertEqual(history[2]["role"], "assistant")
+        self.assertEqual([c["id"] for c in history[2]["tool_calls"]], ["tc_1"])
+        self.assertEqual(history[3], {"role": "tool", "tool_call_id": "tc_1", "name": "web_search", "content": "M4 results"})
+        self.assertEqual(history[4], {"role": "assistant", "content": "[Response interrupted before completion.]"})
+        # Turn 1: stopped empty -> factual placeholder
+        self.assertEqual(history[5], {"role": "user", "content": "Stopped question"})
+        self.assertEqual(history[6], {"role": "assistant", "content": "[Response stopped by user.]"})
+        # Turn 2: cancelled with partial answer -> keeps partial answer
+        self.assertEqual(history[7], {"role": "user", "content": "Cancelled question"})
+        self.assertEqual(history[8], {"role": "assistant", "content": "Partial stopped reply"})
+        # Turn 3: error empty -> factual placeholder
+        self.assertEqual(history[9], {"role": "user", "content": "Error question"})
+        self.assertEqual(history[10], {"role": "assistant", "content": "[Response ended with an error.]"})
+        # Turn 4 & 5: limit empty + limit partial
+        self.assertEqual(history[11], {"role": "user", "content": "Limit empty"})
+        self.assertEqual(history[12], {"role": "assistant", "content": "[Response reached length limit.]"})
+        self.assertEqual(history[13], {"role": "user", "content": "Limit partial"})
+        self.assertEqual(history[14], {"role": "assistant", "content": "Halfway done"})
+        # Waiting turn and blank-prompt turn are skipped.
+        self.assertEqual(len(history), 15)
+
+        # Reloaded turn keeps done_1 tool pair, drops missing miss_2, and emits placeholder.
+        rel = res["reloadedHistory"]
+        self.assertEqual([m["role"] for m in rel], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual([c["id"] for c in rel[1]["tool_calls"]], ["done_1"])
+        self.assertEqual(rel[2]["tool_call_id"], "done_1")
+        self.assertEqual(rel[3]["content"], "[Response interrupted before completion.]")
+
+    def test_edit_rewind_retry_copy_and_state_guards(self):
+        chat_view_mod = (UI_DIR / "views" / "chat_view.js").as_posix()
+        composer_mod = (UI_DIR / "views" / "composer.js").as_posix()
+        ctrl_mod = (UI_DIR / "lib" / "chat_session.js").as_posix()
+        api_mod = (UI_DIR / "lib" / "api.js").as_posix()
+        script = f"""
+class El {{
+  constructor(tag, id = "") {{
+    this.localName = tag ? tag.toLowerCase() : "";
+    this.tagName = tag;
+    this.id = id;
+    this.className = "";
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this.hidden = false;
+    this.disabled = false;
+    this.readOnly = false;
+    this.value = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 300;
+    this.parentNode = null;
+    this.isConnected = true;
+    this.classList = {{
+      add: (...cls) => {{
+        const parts = new Set(this.className.split(" ").filter(Boolean));
+        for (const c of cls) parts.add(c);
+        this.className = [...parts].join(" ");
+      }},
+      remove: (...cls) => {{
+        const parts = new Set(this.className.split(" ").filter(Boolean));
+        for (const c of cls) parts.delete(c);
+        this.className = [...parts].join(" ");
+      }},
+      toggle: (cls, force) => {{
+        const parts = new Set(this.className.split(" ").filter(Boolean));
+        const want = force === undefined ? !parts.has(cls) : Boolean(force);
+        if (want) parts.add(cls); else parts.delete(cls);
+        this.className = [...parts].join(" ");
+      }},
+      contains: (cls) => this.className.split(" ").includes(cls),
+    }};
+  }}
+  get firstElementChild() {{ return this.children.find((c) => c instanceof El) || null; }}
+  get lastElementChild() {{ return [...this.children].reverse().find((c) => c instanceof El) || null; }}
+  get textContent() {{ return this.textDump(); }}
+  set textContent(v) {{ this.children = v === "" || v === null || v === undefined ? [] : [String(v)]; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); if (k === "id") this.id = String(v); if (k === "class") this.className = String(v); }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
+  addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
+  removeEventListener(type, fn) {{
+    if (this.listeners[type]) this.listeners[type] = this.listeners[type].filter((f) => f !== fn);
+  }}
+  focus() {{ document.activeElement = this; }}
+  setSelectionRange(a, b) {{ this.selectionStart = a; this.selectionEnd = b; }}
+  requestSubmit() {{ for (const fn of (this.listeners.submit || [])) fn({{ preventDefault() {{}} }}); }}
+  remove() {{
+    if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    this.parentNode = null;
+    this.isConnected = false;
+  }}
+  contains(t) {{ return t === this || this.children.some((c) => c instanceof El && c.contains(t)); }}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof El) {{
+        if (item.localName === "#frag") {{
+          for (const ch of item.children) {{ ch.parentNode = this; this.children.push(ch); }}
+        }} else {{
+          item.parentNode = this;
+          this.children.push(item);
+        }}
+      }} else if (item !== null && item !== undefined) {{
+        this.children.push(String(item));
+      }}
+    }}
+  }}
+  replaceChildren(...items) {{
+    for (const c of this.children) if (c instanceof El) c.parentNode = null;
+    this.children = [];
+    this.append(...items);
+  }}
+  querySelectorAll(cls) {{
+    const out = [];
+    const name = cls.startsWith(".") ? cls.slice(1) : cls;
+    const walk = (n) => {{
+      for (const c of n.children) {{
+        if (c instanceof El) {{
+          if (c.className.split(" ").includes(name)) out.push(c);
+          walk(c);
+        }}
+      }}
+    }};
+    walk(this);
+    return out;
+  }}
+  textDump() {{
+    const parts = [];
+    for (const c of this.children) parts.push(c instanceof El ? c.textDump() : String(c));
+    return parts.filter(Boolean).join(" ");
+  }}
+}}
+
+const announcer = new El("div", "announcer");
+const copiedTexts = [];
+const timers = new Map();
+let timerSeq = 0;
+
+globalThis.Node = El;
+globalThis.HTMLElement = El;
+globalThis.navigator = {{
+  clipboard: {{
+    writeText: async (text) => {{ copiedTexts.push(text); }},
+  }},
+}};
+globalThis.document = {{
+  hidden: false,
+  activeElement: null,
+  body: new El("body"),
+  getElementById: (id) => (id === "announcer" ? announcer : null),
+  createElement: (t) => new El(t),
+  createElementNS: (_ns, t) => new El(t),
+  createTextNode: (s) => String(s),
+  createDocumentFragment: () => new El("#frag"),
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+globalThis.window = {{
+  matchMedia: () => ({{ matches: false }}),
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+globalThis.sessionStorage = {{ getItem: () => null, setItem() {{}}, removeItem() {{}} }};
+globalThis.performance = {{ now: () => 1000 }};
+globalThis.requestAnimationFrame = (fn) => {{ fn(); return 1; }};
+globalThis.cancelAnimationFrame = () => {{}};
+globalThis.setTimeout = (fn) => {{ const id = ++timerSeq; timers.set(id, fn); return id; }};
+globalThis.clearTimeout = (id) => {{ timers.delete(id); }};
+globalThis.TextDecoder = class {{ decode(v) {{ return v; }} }};
+globalThis.AbortController = class {{
+  constructor() {{ this.signal = {{ aborted: false }}; }}
+  abort() {{ this.signal.aborted = true; }}
+}};
+
+import {{ ApiError }} from "{api_mod}";
+import {{ createChatView }} from "{chat_view_mod}";
+import {{ createComposer }} from "{composer_mod}";
+import {{ createChatController }} from "{ctrl_mod}";
+
+function makeRunStream(answerText) {{
+  const chunks = [
+    `id: 2\\nevent: delta\\ndata: ${{JSON.stringify({{ round: 0, channel: "content", text: answerText }})}}\\n\\n`,
+    `id: 3\\nevent: done\\ndata: ${{JSON.stringify({{ run_id: "r_x", status: "completed", finish_reason: "stop", usage: {{ prompt_tokens: 12, completion_tokens: 4, tps: 35.0 }} }})}}\\n\\n`,
+  ];
+  let idx = 0;
+  return {{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "text/event-stream" }},
+    body: {{
+      getReader: () => ({{
+        read: async () => (idx < chunks.length ? {{ value: chunks[idx++], done: false }} : {{ value: undefined, done: true }}),
+        cancel: async () => {{}},
+      }}),
+    }},
+  }};
+}}
+
+function makeLegacyStream(answerText) {{
+  const chunks = [
+    `data: ${{JSON.stringify({{ choices: [{{ delta: {{ content: answerText }} }}] }})}}\\n\\n`,
+    `data: ${{JSON.stringify({{ choices: [{{ finish_reason: "stop" }}], usage: {{ prompt_tokens: 10, completion_tokens: 3 }} }})}}\\n\\ndata: [DONE]\\n\\n`,
+  ];
+  let idx = 0;
+  return {{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "text/event-stream" }},
+    body: {{
+      getReader: () => ({{
+        read: async () => (idx < chunks.length ? {{ value: chunks[idx++], done: false }} : {{ value: undefined, done: true }}),
+        cancel: async () => {{}},
+      }}),
+    }},
+  }};
+}}
+
+const startRunCalls = [];
+const legacyChatCalls = [];
+let rejectNextRun = false;
+let useRuns = true;
+let connection = "ready";
+let actionInFlight = false;
+let latestSync = {{}};
+
+const api = {{
+  async startRun(convId, payload) {{
+    startRunCalls.push({{ convId, payload }});
+    if (rejectNextRun) {{
+      rejectNextRun = false;
+      throw new ApiError("Server busy", {{ status: 503, type: "server_overloaded", body: {{ error: {{ type: "server_overloaded", message: "Server busy" }} }} }});
+    }}
+    return {{
+      run_id: `run_${{startRunCalls.length}}`,
+      conversation_id: convId,
+      model_id: payload.model,
+      status: "running",
+      seq: 1,
+      round: 0,
+      prompt: payload.prompt,
+      reasoning: "",
+      final_reasoning: "",
+      answer: "",
+      steps: [],
+      usage: null,
+    }};
+  }},
+  async streamRunEvents() {{
+    return makeRunStream(`Fresh answer #${{startRunCalls.length}}`);
+  }},
+  async cancelRun() {{ return {{ cancelled: true }}; }},
+  async streamChat(req) {{
+    legacyChatCalls.push(req);
+    return makeLegacyStream(`Legacy answer #${{legacyChatCalls.length}}`);
+  }},
+}};
+
+const logEl = new El("main", "log");
+const composerRoot = new El("div", "composer-root");
+let ctrl;
+
+const chatView = createChatView(logEl, {{
+  onStartFreshWithDraft: () => {{}},
+  onOpenBudget: () => {{}},
+  onEditTurn: (idx) => ctrl.beginEditTurn(idx),
+  onRetryTurn: (idx) => ctrl.retryTurn(idx),
+}});
+
+const composer = createComposer(composerRoot, {{
+  onSubmit: () => ctrl.submit(),
+  onInput: () => ctrl.onDraftInput(),
+  onStop: () => ctrl.stop(),
+  onReadReply: () => {{}},
+  onStartFreshWithDraft: () => {{}},
+  onOpenModels: () => {{}},
+  onEffortChange: () => {{}},
+  onToggleTools: () => {{}},
+  onCancelEdit: () => ctrl.cancelEdit({{ restoreDraft: true, focusInput: true, announceCancel: true }}),
+}});
+
+function renderUI() {{
+  composer.renderControls({{
+    connection,
+    status: {{ phase: connection === "ready" ? "ready" : connection, model_id: "Qwen4-14.0GB" }},
+    identity: ctrl.getIdentity(),
+    managementAvailable: true,
+    availableEfforts: ["off", "low", "high", "xhigh"],
+    activeEffort: "high",
+    serverDefaultEffort: "high",
+    toolsAvailable: false,
+    toolsInfo: null,
+    toolsEnabled: false,
+    isStreaming: Boolean(latestSync.isStreaming),
+    concealed: Boolean(latestSync.concealed),
+    showReadReply: false,
+    editingTurnIndex: latestSync.editingTurnIndex ?? null,
+    turnCount: latestSync.turnCount,
+    actionInFlight,
+  }});
+  chatView.syncActionState({{
+    disabled: Boolean(latestSync.isStreaming) || connection !== "ready" || Boolean(latestSync.concealed) || actionInFlight,
+  }});
+}}
+
+ctrl = createChatController({{
+  api,
+  chatView,
+  composer,
+  authGate: {{ getKeyValue: () => "", keyInput: new El("input"), reconnectBtn: new El("button") }},
+  settingsDrawer: {{ validateBudget: () => true, getChatOptions: () => ({{ maxTokens: null, systemPrompt: "" }}) }},
+  canSendKey: true,
+  getConnection: () => connection,
+  getGateMessage: () => "",
+  isAuthSaved: () => true,
+  isActionInFlight: () => actionInFlight,
+  isConversationsAvailable: () => useRuns,
+  isRunsAvailable: () => useRuns,
+  ensureConversation: async () => "conv_1",
+  getActiveEffort: () => "xhigh",
+  getActiveTools: () => [],
+  getToolsEnabled: () => false,
+  onSync: (s) => {{ latestSync = s; renderUI(); }},
+  onRequireKey: () => {{}},
+  onConnectionChange: () => {{}},
+  onTurnStart: () => {{}},
+  onTurnProgress: () => {{}},
+  onTurnSettled: () => {{}},
+  onConversationCleared: () => {{}},
+  onOpenBudget: () => {{}},
+}});
+
+ctrl.adoptModel({{ id: "Qwen4-14.0GB", context_length: 262144 }}, "scope-1");
+ctrl.loadConversation({{
+  id: "conv_1",
+  messages: [
+    {{ role: "user", content: "Original Q0" }},
+    {{ role: "assistant", content: "**Markdown** answer 0", state: "complete", usage: {{ prompt_tokens: 10, completion_tokens: 5, tps: 40.0 }} }},
+    {{ role: "user", content: "Original Q1" }},
+    {{ role: "assistant", content: "", state: "interrupted", error: "Connection dropped." }},
+  ],
+}});
+
+const click = (el) => {{ for (const fn of (el?.listeners?.click || [])) fn({{ target: el, preventDefault() {{}} }}); }};
+
+// 1. Verify Copy copies clean raw markdown & shows checkmark feedback.
+const copyBtns = logEl.querySelectorAll(".turn-copy-btn");
+click(copyBtns[0]);
+for (let i = 0; i < 4; i++) await Promise.resolve();
+const copiedText = copiedTexts[0];
+const copyLabelDuringFeedback = copyBtns[0].textDump().trim();
+const copyBtnHasCopiedClass = copyBtns[0].classList.contains("turn-action-btn--copied");
+
+// 2. Verify interrupted Turn 1 has inline notice Retry button (and footer Retry hidden to avoid duplicates).
+const replies = logEl.querySelectorAll(".assistant");
+const turn1NoticeRetries = replies[1].querySelectorAll(".notice__retry");
+const turn1FooterRetries = replies[1].querySelectorAll(".turn-action-btn").filter((b) => b.classList.contains("turn-retry-btn"));
+const turn1FooterRetryHidden = turn1FooterRetries[0]?.hidden;
+
+// 3. Enter Edit mode on Turn 0 while an unsent draft exists, then Escape cancels & restores draft.
+composer.setValue("My unsent draft");
+const editBtns = logEl.querySelectorAll(".turn-edit-btn");
+click(editBtns[0]);
+const inputWhileEditing = composer.getValue();
+const editBarVisible = !composer.editBarEl.hidden;
+const rewindLabel = composer.sendBtn.title;
+const composerEditingAttr = composer.composerEl.dataset.editing;
+const userRows = logEl.querySelectorAll(".turn-user");
+const turn0EditingClass = userRows[0].classList.contains("turn--editing");
+const turn1WillRewindClass = userRows[1].classList.contains("turn--will-rewind");
+
+// Escape key on composer cancels Edit mode & restores prior draft without touching turns.
+for (const fn of (composer.composerEl.listeners.keydown || [])) fn({{ key: "Escape", preventDefault() {{}} }});
+const draftAfterCancel = composer.getValue();
+const editBarHiddenAfterCancel = composer.editBarEl.hidden;
+const turn0EditingAfterCancel = userRows[0].classList.contains("turn--editing");
+const turnsAfterCancel = ctrl.getTurnCount();
+
+// 4. Re-enter Edit on Turn 0, trigger 503 rejection -> rollback preserves both turns & edit text.
+click(editBtns[0]);
+composer.setValue("Edited Q0");
+rejectNextRun = true;
+ctrl.submit();
+for (let i = 0; i < 12; i++) await Promise.resolve();
+const turnsAfterRejectedRewind = ctrl.getTurnCount();
+const inputAfterRejectedRewind = composer.getValue();
+const stillEditingAfterReject = ctrl.isEditing();
+
+// 5. Submit Edit on Turn 0 -> sends rewind_to_turn: 0, truncates turns, generates fresh reply.
+ctrl.submit();
+for (let i = 0; i < 16; i++) await Promise.resolve();
+const rewindCall = startRunCalls[1];
+const turnsAfterRewind = ctrl.getTurns().map((t) => ({{ prompt: t.prompt, answer: t.answer, state: t.state }}));
+
+// 6. 1-Tap Retry on Turn 0 while composer has a separate draft -> keeps draft untouched, sends rewind_to_turn: 0.
+composer.setValue("Keep my draft safe");
+const retryBtnsNow = logEl.querySelectorAll(".turn-retry-btn").filter((b) => !b.hidden);
+click(retryBtnsNow[0]);
+for (let i = 0; i < 16; i++) await Promise.resolve();
+const retryCall = startRunCalls[2];
+const draftAfterRetry = composer.getValue();
+const answerAfterRetry = ctrl.getTurns()[0]?.answer;
+
+// 7. State guards: actionInFlight & offline disable Edit/Retry & block beginEditTurn/retryTurn; conceal cancels Edit.
+actionInFlight = true;
+renderUI();
+const editBlockedInFlight = ctrl.beginEditTurn(0);
+const retryBlockedInFlight = ctrl.retryTurn(0);
+const editDisabledInFlight = logEl.querySelectorAll(".turn-edit-btn")[0].disabled;
+actionInFlight = false;
+renderUI();
+ctrl.beginEditTurn(0);
+const editingBeforeConceal = ctrl.isEditing();
+ctrl.concealIfAuthenticated();
+const editingAfterConceal = ctrl.isEditing();
+
+// 8. Legacy /v1/chat/completions fallback mode rewind truncates local history cleanly.
+useRuns = false;
+ctrl.adoptModel({{ id: "Qwen4-14.0GB", context_length: 262144 }}, "");
+ctrl.loadConversation({{
+  id: "legacy",
+  messages: [
+    {{ role: "user", content: "L0" }},
+    {{ role: "assistant", content: "A0", state: "complete" }},
+    {{ role: "user", content: "L1" }},
+    {{ role: "assistant", content: "A1", state: "complete" }},
+  ],
+}});
+ctrl.beginEditTurn(1);
+composer.setValue("L1 edited");
+ctrl.submit();
+for (let i = 0; i < 16; i++) await Promise.resolve();
+const legacyRewindMessages = legacyChatCalls[0]?.messages;
+const legacyTurnsAfter = ctrl.getTurns().map((t) => ({{ prompt: t.prompt, answer: t.answer }}));
+
+// A lost connection before the rewind is accepted must preserve later messages.
+api.streamChat = async () => {{ throw new TypeError("Connection failed"); }};
+ctrl.beginEditTurn(0);
+composer.setValue("Edited offline");
+ctrl.submit();
+for (let i = 0; i < 8; i++) await Promise.resolve();
+const offlineEdit = [ctrl.getTurnCount(), ctrl.getEditingTurnIndex(), composer.getValue()];
+ctrl.cancelEdit();
+
+// Late image loads follow the latest reply unless the reader scrolled up.
+const preview = new El("img");
+preview.classList.add("turn-att-img");
+const loadPreview = () => {{
+  for (const fn of chatView.msgsEl.listeners.load || []) fn({{ target: preview }});
+}};
+chatView.scrollToBottom();
+logEl.scrollHeight = 1600;
+loadPreview();
+const followedPreview = logEl.scrollTop;
+logEl.scrollTop = 50;
+chatView.syncScrollState();
+loadPreview();
+const stayedUp = logEl.scrollTop;
+
+// An outstanding clipboard promise must not schedule feedback after teardown.
+click(logEl.querySelectorAll(".turn-copy-btn")[0]);
+chatView.destroy();
+composer.destroy();
+for (let i = 0; i < 4; i++) await Promise.resolve();
+const remainingTimers = timers.size;
+
+print(JSON.stringify({{
+  copiedText,
+  copyLabelDuringFeedback,
+  copyBtnHasCopiedClass,
+  turn1NoticeRetryCount: turn1NoticeRetries.length,
+  turn1FooterRetryHidden,
+  inputWhileEditing,
+  editBarVisible,
+  rewindLabel,
+  offlineEdit,
+  followedPreview, stayedUp, remainingLoadListeners: chatView.msgsEl.listeners.load.length,
+  composerEditingAttr,
+  turn0EditingClass,
+  turn1WillRewindClass,
+  draftAfterCancel,
+  editBarHiddenAfterCancel,
+  turn0EditingAfterCancel,
+  turnsAfterCancel,
+  turnsAfterRejectedRewind,
+  inputAfterRejectedRewind,
+  stillEditingAfterReject,
+  rewindPayload: rewindCall?.payload,
+  turnsAfterRewind,
+  retryPayload: retryCall?.payload,
+  draftAfterRetry,
+  answerAfterRetry,
+  editBlockedInFlight,
+  retryBlockedInFlight,
+  editDisabledInFlight,
+  editingBeforeConceal,
+  editingAfterConceal,
+  legacyRewindMessages,
+  legacyTurnsAfter,
+  remainingTimers,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["copiedText"], "**Markdown** answer 0")
+        self.assertEqual(res["copyLabelDuringFeedback"], "Copied")
+        self.assertTrue(res["copyBtnHasCopiedClass"])
+        self.assertEqual(res["turn1NoticeRetryCount"], 1)
+        self.assertTrue(res["turn1FooterRetryHidden"])
+        self.assertEqual(res["inputWhileEditing"], "Original Q0")
+        self.assertTrue(res["editBarVisible"])
+        self.assertEqual(res["rewindLabel"], "Rewind and send")
+        self.assertEqual(res["offlineEdit"], [2, 0, "Edited offline"])
+        self.assertEqual(res["followedPreview"], 1600)
+        self.assertEqual(res["stayedUp"], 50)
+        self.assertEqual(res["remainingLoadListeners"], 0)
+        self.assertEqual(res["composerEditingAttr"], "true")
+        self.assertTrue(res["turn0EditingClass"])
+        self.assertTrue(res["turn1WillRewindClass"])
+        self.assertEqual(res["draftAfterCancel"], "My unsent draft")
+        self.assertTrue(res["editBarHiddenAfterCancel"])
+        self.assertFalse(res["turn0EditingAfterCancel"])
+        self.assertEqual(res["turnsAfterCancel"], 2)
+        self.assertEqual(res["turnsAfterRejectedRewind"], 2)
+        self.assertEqual(res["inputAfterRejectedRewind"], "Edited Q0")
+        self.assertTrue(res["stillEditingAfterReject"])
+        self.assertEqual(res["rewindPayload"]["rewind_to_turn"], 0)
+        self.assertEqual(res["rewindPayload"]["prompt"], "Edited Q0")
+        self.assertEqual(res["rewindPayload"]["reasoning_effort"], "xhigh")
+        self.assertEqual(res["turnsAfterRewind"], [{"prompt": "Edited Q0", "answer": "Fresh answer #2", "state": "complete"}])
+        self.assertEqual(res["retryPayload"]["rewind_to_turn"], 0)
+        self.assertEqual(res["retryPayload"]["prompt"], "Edited Q0")
+        self.assertEqual(res["draftAfterRetry"], "Keep my draft safe")
+        self.assertEqual(res["answerAfterRetry"], "Fresh answer #3")
+        self.assertFalse(res["editBlockedInFlight"])
+        self.assertFalse(res["retryBlockedInFlight"])
+        self.assertTrue(res["editDisabledInFlight"])
+        self.assertTrue(res["editingBeforeConceal"])
+        self.assertFalse(res["editingAfterConceal"])
+        self.assertEqual(
+            res["legacyRewindMessages"],
+            [
+                {"role": "user", "content": "L0"},
+                {"role": "assistant", "content": "A0"},
+                {"role": "user", "content": "L1 edited"},
+            ],
+        )
+        self.assertEqual(
+            res["legacyTurnsAfter"],
+            [{"prompt": "L0", "answer": "A0"}, {"prompt": "L1 edited", "answer": "Legacy answer #1"}],
+        )
+        self.assertEqual(res["remainingTimers"], 0)
+
+    def test_legacy_agent_loop_preserves_tools_and_handles_max_tool_rounds(self):
+        ctrl_mod = (UI_DIR / "lib" / "chat_session.js").as_posix()
+        script = f"""
+class El {{
+  constructor(tag) {{
+    this.localName = tag;
+    this.children = [];
+    this.attrs = {{}};
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 200;
+    this.classList = {{ add() {{}}, toggle() {{}} }};
+  }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  addEventListener() {{}}
+  remove() {{}}
+  focus() {{}}
+  append(...items) {{ this.children.push(...items); }}
+  replaceChildren(...items) {{ this.children = [...items]; }}
+}}
+globalThis.Node = El;
+globalThis.document = {{
+  activeElement: null,
+  getElementById: () => null,
+  createElement: (t) => new El(t),
+  createElementNS: (_ns, t) => new El(t),
+  createTextNode: (s) => String(s),
+  createDocumentFragment: () => new El("#frag"),
+}};
+globalThis.window = {{ addEventListener() {{}}, removeEventListener() {{}} }};
+globalThis.sessionStorage = {{ getItem: () => null, setItem() {{}}, removeItem() {{}} }};
+globalThis.performance = {{ now: () => 1000 }};
+globalThis.requestAnimationFrame = (fn) => {{ fn(); return 1; }};
+globalThis.cancelAnimationFrame = () => {{}};
+globalThis.TextDecoder = class {{ decode(v) {{ return v; }} }};
+globalThis.AbortController = class {{
+  constructor() {{ this.signal = {{ aborted: false }}; }}
+  abort() {{ this.signal.aborted = true; }}
+}};
+
+import {{ createChatController }} from "{ctrl_mod}";
+
+function makeSseResponse(lines) {{
+  let idx = 0;
+  return {{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "text/event-stream" }},
+    body: {{
+      getReader: () => ({{
+        read: async () => (idx < lines.length ? {{ value: lines[idx++], done: false }} : {{ value: undefined, done: true }}),
+        cancel: async () => {{}},
+      }}),
+    }},
+  }};
+}}
+
+const toolsSpec = [{{ type: "function", function: {{ name: "web_search" }} }}];
+const chatRequests = [];
+const executedTools = [];
+
+const api = {{
+  async streamChat(req) {{
+    const callIdx = chatRequests.length;
+    chatRequests.push(req);
+    // Emit tool calls on rounds 0..7 (8 allowed rounds) AND a stray tool call on round 8.
+    // On round 9 (after synthetic rejection), emit the clean final answer.
+    if (callIdx <= 8) {{
+      return makeSseResponse([
+        `data: ${{JSON.stringify({{ choices: [{{ delta: {{ tool_calls: [{{ index: 0, id: `tc_${{callIdx}}`, type: "function", function: {{ name: "web_search", arguments: JSON.stringify({{ query: `q_${{callIdx}}` }}) }} }}] }} }}] }})}}\\n\\n`,
+        'data: {{"choices":[{{"finish_reason":"tool_calls"}}]}}\\n\\ndata: [DONE]\\n\\n',
+      ]);
+    }}
+    return makeSseResponse([
+      'data: {{"choices":[{{"delta":{{"content":"Clean synthesized answer."}}}}]}}\\n\\n',
+      'data: {{"choices":[{{"finish_reason":"stop"}}],"usage":{{"prompt_tokens":100,"completion_tokens":10}}}}\\n\\ndata: [DONE]\\n\\n',
+    ]);
+  }},
+  async executeTool(payload) {{
+    executedTools.push(payload);
+    return {{
+      call_id: payload.call_id,
+      name: payload.name,
+      ok: true,
+      content: `result_${{executedTools.length}}`,
+      error: null,
+      details: {{}},
+    }};
+  }},
+}};
+
+const chatView = {{
+  logEl: new El("main"),
+  msgsEl: new El("div"),
+  updateScroll: (fn) => fn(),
+  appendTurn: () => ({{ prompt: new El("article"), reply: new El("article") }}),
+  paintProgress: () => {{}},
+  paintSettled: () => {{}},
+  renderAll: () => {{}},
+  clearLatestReply: () => {{}},
+}};
+let draftVal = "deep research";
+const composer = {{
+  input: new El("textarea"),
+  sendBtn: new El("button"),
+  stopBtn: new El("button"),
+  getValue: () => draftVal,
+  setValue: (v) => {{ draftVal = v || ""; }},
+  focus: () => {{}},
+  renderIssue: () => {{}},
+}};
+
+const ctrl = createChatController({{
+  api,
+  chatView,
+  composer,
+  authGate: {{ getKeyValue: () => "", keyInput: new El("input"), reconnectBtn: new El("button") }},
+  settingsDrawer: {{ validateBudget: () => true, getChatOptions: () => ({{ maxTokens: null, systemPrompt: "" }}) }},
+  canSendKey: true,
+  getConnection: () => "ready",
+  getGateMessage: () => "",
+  isAuthSaved: () => true,
+  isConversationsAvailable: () => false,
+  getActiveEffort: () => "high",
+  getActiveTools: () => toolsSpec,
+  onSync: () => {{}},
+  onRequireKey: () => {{}},
+  onConnectionChange: () => {{}},
+  onTurnStart: () => {{}},
+  onTurnProgress: () => {{}},
+  onTurnSettled: () => {{}},
+  onConversationCleared: () => {{}},
+  onOpenBudget: () => {{}},
+}});
+
+ctrl.adoptModel({{ id: "Qwen4-14.0GB", context_length: 262144 }}, "");
+draftVal = "deep research";
+ctrl.submit();
+for (let i = 0; i < 80; i++) await Promise.resolve();
+
+const turn = ctrl.getTurns()[0];
+const round8LastMsg = chatRequests[8]?.messages?.at(-1);
+const round9LastMsg = chatRequests[9]?.messages?.at(-1);
+const allRoundsKeptTools = chatRequests.every(
+  (r) => JSON.stringify(r.tools) === JSON.stringify(toolsSpec) && r.tool_choice === "auto",
+);
+const storedLastStepContent = turn?.steps?.[7]?.results?.[0]?.content;
+
+print(JSON.stringify({{
+  requestCount: chatRequests.length,
+  executedCount: executedTools.length,
+  allRoundsKeptTools,
+  round8LastMsg,
+  round9LastMsg,
+  storedLastStepContent,
+  finalAnswer: turn?.answer,
+  finalState: turn?.state,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["requestCount"], 10)
+        self.assertEqual(res["executedCount"], 8)
+        self.assertTrue(res["allRoundsKeptTools"])
+        self.assertIn("[Tool limit reached.", res["round8LastMsg"]["content"])
+        self.assertIn("Tool call rejected: tool limit reached.", res["round9LastMsg"]["content"])
+        self.assertEqual(res["storedLastStepContent"], "result_8")
+        self.assertEqual(res["finalAnswer"], "Clean synthesized answer.")
+        self.assertEqual(res["finalState"], "complete")
+
+    def test_unified_activity_block_chronological_timeline_and_connectors(self):
+        act_mod = (UI_DIR / "primitives" / "activity_block.js").as_posix()
+        td_mod = (UI_DIR / "primitives" / "tool_disclosure.js").as_posix()
+        script = f"""
+let liveAnims = 0;
+class FakeNode {{
+  constructor(tag, text = null) {{
+    this.localName = tag ? tag.toLowerCase() : null;
+    this.tagName = tag;
+    this.text = text;
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.className = "";
+    this.hidden = false;
+    this.isConnected = true;
+  }}
+  get firstElementChild() {{ return this.children[0] || null; }}
+  get lastElementChild() {{ return this.children[this.children.length - 1] || null; }}
+  get textContent() {{ return this.textDump(); }}
+  set textContent(v) {{ this.text = null; this.children = v ? [new FakeNode("#text", String(v))] : []; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); if (k === "class") this.className = String(v); }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
+  addEventListener() {{}}
+  remove() {{
+    if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+  }}
+  insertBefore(node, ref) {{
+    node.remove();
+    node.parentNode = this;
+    this.children.splice(this.children.indexOf(ref), 0, node);
+  }}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof FakeNode) {{
+        item.parentNode = this;
+        this.children.push(item);
+      }}
+      else if (item !== null && item !== undefined) this.children.push(new FakeNode("#text", String(item)));
+    }}
+  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+  animate() {{
+    liveAnims++;
+    let cancelled = false;
+    return {{
+      cancel: () => {{ if (!cancelled) {{ cancelled = true; liveAnims--; }} }},
+      finished: Promise.resolve(),
+    }};
+  }}
+  textDump() {{
+    const parts = [];
+    if (this.text) parts.push(this.text);
+    for (const c of this.children) parts.push(c instanceof FakeNode ? c.textDump() : String(c));
+    return parts.filter(Boolean).join(" ");
+  }}
+}}
+
+globalThis.Node = FakeNode;
+globalThis.document = {{
+  createElement: (t) => new FakeNode(t),
+  createElementNS: (_ns, t) => new FakeNode(t),
+  createTextNode: (s) => new FakeNode("#text", String(s)),
+}};
+globalThis.window = {{ matchMedia: () => ({{ matches: false }}) }};
+
+import {{
+  ActivityBlock,
+  buildActivityTimeline,
+  destroyActivityBlock,
+  extractLiveThinkingSnippet,
+  formatActivitySummary,
+  updateActivityBlock,
+}} from "{act_mod}";
+import {{ ToolDisclosure }} from "{td_mod}";
+
+const liveThinkingTurn = {{
+  state: "waiting",
+  answer: "",
+  steps: [],
+  finalReasoning: "First checking location.\\n- Checking North Turramurra ratings for Farina Pizzeria",
+  reasoning: "First checking location.\\n- Checking North Turramurra ratings for Farina Pizzeria",
+}};
+
+const block = ActivityBlock();
+updateActivityBlock(block, liveThinkingTurn);
+const liveSummaryText = block.firstElementChild.textDump();
+const animsWhileWorking = liveAnims;
+
+const liveSearchTurn = {{
+  state: "waiting",
+  answer: "",
+  steps: [
+    {{
+      reasoning: "Round 0 thought",
+      results: [{{ call_id: "c1", name: "web_search", arguments: '{{"query":"Farina Pizzeria Turramurra"}}', status: "running", ok: true }}],
+    }},
+  ],
+  finalReasoning: "",
+}};
+updateActivityBlock(block, liveSearchTurn);
+const liveToolText = block.firstElementChild.textDump();
+
+const chronologicalTurn = {{
+  state: "complete",
+  answer: "Final answer.",
+  thinkingDurationMs: 3400,
+  steps: [
+    {{
+      reasoning: "Round 0 plan",
+      results: [{{ call_id: "w1", name: "web_search", arguments: '{{"query":"pizza"}}', status: "done", ok: true, content: "[]", details: {{ query: "pizza", result_count: 2 }} }}],
+    }},
+    {{
+      reasoning: "Round 1 check mail and notes",
+      results: [
+        {{ call_id: "m1", name: "mail_search", arguments: '{{"query":"invoice"}}', status: "done", ok: true, content: '[{{"uid":"1","subject":"March Invoice","from":"billing@example.com","date":"Today","unread":true}}]', details: {{ query: "invoice", result_count: 1 }} }},
+        {{ call_id: "f1", name: "files_read", arguments: '{{"path":"notes/todo.md"}}', status: "done", ok: true, content: "1: Buy milk", details: {{ path: "notes/todo.md" }} }},
+      ],
+    }},
+  ],
+  finalReasoning: "Final synthesis thought",
+}};
+
+const timeline = buildActivityTimeline(chronologicalTurn);
+updateActivityBlock(block, chronologicalTurn);
+const renderedSteps = block.lastElementChild.children.length;
+const finishedSummary = block.firstElementChild.textDump();
+const animsAfterSettled = liveAnims;
+
+const thinkOnlySummary = formatActivitySummary(
+  {{ state: "complete", answer: "42", thinkingDurationMs: 3420, steps: [], finalReasoning: "Compute 6*7" }},
+  [{{ kind: "thinking", key: "think:final:0", text: "Compute 6*7" }}],
+);
+
+const mailReadChip = ToolDisclosure({{
+  name: "mail_read",
+  argumentsText: '{{"uid":"7"}}',
+  status: "done",
+  ok: true,
+  content: "Subject: Flight Confirmation\\nFrom: airline@example.com\\n\\nBoarding at 9am.",
+  details: {{ uid: "7", subject: "Flight Confirmation" }},
+}});
+const filesSearchChip = ToolDisclosure({{
+  name: "files_search",
+  argumentsText: '{{"query":"mlx"}}',
+  status: "done",
+  ok: true,
+  content: '[{{"path":"docs/notes.md","line":12,"snippet":"MLX kv cache"}}]',
+  details: {{ query: "mlx", result_count: 1 }},
+}});
+
+destroyActivityBlock(block);
+const animsAfterDestroy = liveAnims;
+
+print(JSON.stringify({{
+  snippet: extractLiveThinkingSnippet(liveThinkingTurn.finalReasoning),
+  liveSummaryText,
+  liveToolText,
+  animsWhileWorking,
+  timelineOrder: timeline.map((i) => `${{i.kind}}:${{i.kind === "thinking" ? i.text : i.result.name}}`),
+  finishedSummary,
+  renderedSteps,
+  animsAfterSettled,
+  thinkOnlyLead: thinkOnlySummary.lead,
+  mailReadText: mailReadChip.textDump(),
+  filesSearchText: filesSearchChip.textDump(),
+  animsAfterDestroy,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertIn("Checking North Turramurra ratings", res["snippet"])
+        self.assertIn("Thinking", res["liveSummaryText"])
+        self.assertIn("Checking North Turramurra ratings", res["liveSummaryText"])
+        self.assertIn('Searching "Farina Pizzeria Turramurra"', res["liveToolText"])
+        self.assertGreaterEqual(res["animsWhileWorking"], 1)
+        self.assertEqual(
+            res["timelineOrder"],
+            [
+                "thinking:Round 0 plan",
+                "tool:web_search",
+                "thinking:Round 1 check mail and notes",
+                "tool:mail_search",
+                "tool:files_read",
+                "thinking:Final synthesis thought",
+            ],
+        )
+        self.assertIn("Thought", res["finishedSummary"])
+        self.assertEqual(res["renderedSteps"], 6)
+        self.assertIn("1 search", res["finishedSummary"])
+        self.assertIn("1 email", res["finishedSummary"])
+        self.assertIn("1 file", res["finishedSummary"])
+        self.assertEqual(res["animsAfterSettled"], 0)
+        self.assertEqual(res["thinkOnlyLead"], "Thought for 3.4s")
+        self.assertIn('Read email "Flight Confirmation"', res["mailReadText"])
+        self.assertIn('Searched files "mlx"', res["filesSearchText"])
+        self.assertIn("docs/notes.md:12", res["filesSearchText"])
+        self.assertEqual(res["animsAfterDestroy"], 0)
+
+    def test_attachments_processing_multimodal_format_and_vision_guard(self):
+        att_mod = (UI_DIR / "lib" / "attachments.js").as_posix()
+        sse_mod = (UI_DIR / "lib" / "sse.js").as_posix()
+        script = f"""
+import {{
+  computeFitDimensions,
+  estimateDataUrlBytes,
+  formatAttachmentUserContent,
+  isSafeImageDataUrl,
+  processFiles,
+}} from "{att_mod}";
+import {{ messagesToTurns, turnsToMessages }} from "{sse_mod}";
+
+const imgDataUrl = "data:image/png;base64,iVBORw0KGgo=";
+const fit = computeFitDimensions(4032, 3024, 1568);
+const smallFit = computeFitDimensions(800, 600, 1568);
+
+const fakeTextFile = {{ name: "notes.py", type: "text/x-python", size: 20, text: async () => "print('hello mlx')" }};
+const fakeBinFile = {{ name: "raw.txt", type: "text/plain", size: 5, text: async () => "ab\\0cd" }};
+const fakeHugeText = {{ name: "big.txt", type: "text/plain", size: 300 * 1024, text: async () => "x".repeat(300 * 1024) }};
+const fakeImgFile = {{ name: "photo.jpg", type: "image/jpeg", size: 100 }};
+
+const nonVisionRes = await processFiles([fakeImgFile, fakeTextFile, fakeBinFile, fakeHugeText], {{
+  existingCount: 0,
+  visionSupported: false,
+}});
+
+const formatted = formatAttachmentUserContent("Explain both", [
+  {{ kind: "text", name: "notes.py", mime_type: "text/x-python", text: "x = 1" }},
+  {{ kind: "image", name: "shot.png", mime_type: "image/png", data_url: imgDataUrl }},
+]);
+
+const turns = [
+  {{
+    prompt: "",
+    attachments: [{{ kind: "image", name: "shot.png", mime_type: "image/png", data_url: imgDataUrl, size_bytes: 8 }}],
+    answer: "Looks like a tiny PNG.",
+    state: "complete",
+    steps: [],
+  }},
+];
+const stored = turnsToMessages(turns, {{ forStorage: true }});
+const restored = messagesToTurns(stored);
+const apiMsgs = turnsToMessages(restored, {{ forStorage: false }});
+const images = messagesToTurns([
+  {{ role: "user", attachments: [], content: [
+    {{ type: "image_url", image_url: {{ url: imgDataUrl }} }},
+    {{ type: "image_url", image_url: {{ url: imgDataUrl }} }},
+  ] }},
+])[0].attachments;
+
+print(JSON.stringify({{
+  fit,
+  smallFit,
+  safePng: isSafeImageDataUrl(imgDataUrl),
+  restoredMimes: images.map((a) => a.mime_type),
+  unsafeSvg: isSafeImageDataUrl("data:image/svg+xml;base64,PHN2Zz4="),
+  unsafeBlob: isSafeImageDataUrl("blob:https://example.com/123"),
+  estBytes: estimateDataUrlBytes(imgDataUrl),
+  nonVisionAdded: nonVisionRes.added.map((a) => ({{ kind: a.kind, name: a.name }})),
+  nonVisionWarnings: nonVisionRes.warnings,
+  formatted,
+  storedUser: stored[0],
+  restoredAttCount: restored[0]?.attachments?.length,
+  apiUserContent: apiMsgs[0]?.content,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["fit"], {"width": 1568, "height": 1176, "scaled": True})
+        self.assertEqual(res["smallFit"], {"width": 800, "height": 600, "scaled": False})
+        self.assertTrue(res["safePng"])
+        self.assertEqual(res["restoredMimes"], ["image/png", "image/png"])
+        self.assertFalse(res["unsafeSvg"])
+        self.assertFalse(res["unsafeBlob"])
+        self.assertEqual(res["estBytes"], 8)
+        self.assertEqual(res["nonVisionAdded"], [{"kind": "text", "name": "notes.py"}])
+        self.assertTrue(any("does not support images" in w for w in res["nonVisionWarnings"]))
+        self.assertTrue(any("binary" in w for w in res["nonVisionWarnings"]))
+        self.assertTrue(any("256 KB" in w for w in res["nonVisionWarnings"]))
+        self.assertIsInstance(res["formatted"], list)
+        self.assertIn('<file name="notes.py">', res["formatted"][0]["text"])
+        self.assertEqual(res["formatted"][1]["type"], "image_url")
+        self.assertEqual(res["storedUser"]["content"], "")
+        self.assertEqual(len(res["storedUser"]["attachments"]), 1)
+        self.assertEqual(res["restoredAttCount"], 1)
+        self.assertEqual(res["apiUserContent"][0]["type"], "image_url")
+
+    def test_categorised_settings_integrations_and_composer_tools_popover(self):
+        settings_mod = (UI_DIR / "views" / "settings_drawer.js").as_posix()
+        composer_mod = (UI_DIR / "views" / "composer.js").as_posix()
+        script = f"""
+class El {{
+  constructor(tag, id = "") {{
+    this.localName = tag ? tag.toLowerCase() : "";
+    this.tagName = tag;
+    this.id = id;
+    this.className = "";
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = "";
+    this.validity = {{ valid: true }};
+    this.valueAsNumber = NaN;
+    this.isConnected = true;
+    this.classList = {{
+      toggle: (cls, force) => {{
+        const parts = new Set(this.className.split(" ").filter(Boolean));
+        const want = force === undefined ? !parts.has(cls) : Boolean(force);
+        if (want) parts.add(cls); else parts.delete(cls);
+        this.className = [...parts].join(" ");
+      }},
+      contains: (cls) => this.className.split(" ").includes(cls),
+    }};
+  }}
+  get firstElementChild() {{ return this.children.find((c) => c instanceof El) || null; }}
+  get lastElementChild() {{ return [...this.children].reverse().find((c) => c instanceof El) || null; }}
+  get textContent() {{ return this.textDump(); }}
+  set textContent(v) {{ this.children = v ? [String(v)] : []; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); if (k === "id") this.id = String(v); if (k === "class") this.className = String(v); }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
+  addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
+  removeEventListener() {{}}
+  focus() {{}}
+  remove() {{ this.removed = true; }}
+  contains(t) {{ return t === this || this.children.some((c) => c instanceof El && c.contains(t)); }}
+  querySelector(sel) {{
+    if (sel.startsWith("#") && this.id === sel.slice(1)) return this;
+    if (sel.startsWith(".") && this.className.split(" ").includes(sel.slice(1))) return this;
+    for (const c of this.children) {{
+      if (c instanceof El) {{
+        const hit = c.querySelector(sel);
+        if (hit) return hit;
+      }}
+    }}
+    return null;
+  }}
+  querySelectorAll(sel) {{
+    const out = [];
+    const name = sel.startsWith(".") ? sel.slice(1) : sel;
+    const walk = (n) => {{
+      for (const c of n.children) {{
+        if (c instanceof El) {{
+          if (c.className.split(" ").includes(name)) out.push(c);
+          walk(c);
+        }}
+      }}
+    }};
+    walk(this);
+    return out;
+  }}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof El) this.children.push(item);
+      else if (item !== null && item !== undefined) this.children.push(String(item));
+    }}
+  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+  textDump() {{
+    const parts = [];
+    for (const c of this.children) parts.push(c instanceof El ? c.textDump() : String(c));
+    return parts.filter(Boolean).join(" ");
+  }}
+}}
+
+let mobileMatches = true;
+globalThis.Node = El;
+globalThis.HTMLElement = El;
+globalThis.document = {{
+  activeElement: null,
+  getElementById: () => null,
+  querySelector: () => null,
+  createElement: (t) => new El(t),
+  createElementNS: (_ns, t) => new El(t),
+  createTextNode: (s) => String(s),
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+globalThis.window = {{
+  matchMedia: (q) => ({{ matches: q.includes("767px") ? mobileMatches : false }}),
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+globalThis.queueMicrotask = (fn) => fn();
+
+import {{ createSettingsDrawer }} from "{settings_mod}";
+import {{ createComposer }} from "{composer_mod}";
+
+const patchedIntegrations = [];
+const testedIntegrations = [];
+const settings = createSettingsDrawer({{
+  initialPrefs: {{ theme: "dark", maxTokens: "", systemPrompt: "" }},
+  confirmDialog: {{ confirm: async () => true }},
+  onPatchSettings: async () => {{}},
+  onClearCache: async () => {{}},
+  onPatchIntegrations: async (p) => {{ patchedIntegrations.push(p); return true; }},
+  onTestIntegration: async (p) => {{ testedIntegrations.push(p); return {{ ok: true, message: "INBOX ready (12 messages)" }}; }},
+  onOpenModels: () => {{}},
+  onExportChat: () => {{}},
+  onPrefsChange: () => {{}},
+  onClose: () => {{}},
+}});
+
+const state = {{
+  connection: "ready",
+  identity: {{ model: "Qwen4-14.0GB" }},
+  modelContext: 262144,
+  turnCount: 2,
+  managementAvailable: true,
+  toolsAvailable: true,
+  toolsInfo: {{ web_search_ready: true, tools: [{{ name: "web_search", backend: "brave_api" }}] }},
+  integrationsAvailable: true,
+  integrations: {{
+    mail: {{ enabled: true, available: true, host: "127.0.0.1", port: 1143, tls: "starttls", username: "me@proton.me", has_password: true }},
+    folders: {{ enabled: false, available: false, folders: [] }},
+  }},
+  status: {{ management_enabled: true, capacity: 90, reasoning_effort: "high" }},
+  settings: {{
+    management_enabled: true,
+    capacity: 90,
+    reasoning_effort: "high",
+    available_reasoning_efforts: ["off", "low", "high", "xhigh"],
+    repeat_guard: true,
+    sampling: {{ effective: {{}}, overrides: {{}}, model_defaults: {{}} }},
+    model_defaults: {{ family: "qwen4" }},
+    prompt_cache: {{ enabled: false }},
+  }},
+}};
+
+settings.open({{ immediate: true }});
+settings.render(state);
+const shell = settings.el.querySelector(".settings-shell");
+const mobileViewInitial = shell.dataset.mobileView;
+const navButtons = settings.el.querySelectorAll(".settings-nav__item");
+const navLabels = navButtons.map((b) => b.textDump());
+
+// Tap Integrations category on mobile -> slides to detail with Back button.
+const click = (el) => {{ for (const fn of (el?.listeners?.click || [])) fn({{ target: el, preventDefault() {{}} }}); }};
+click(navButtons[3]);
+const mobileViewAfterTap = shell.dataset.mobileView;
+const backHiddenInDetail = settings.el.querySelector(".settings-back").hidden;
+const mailPwdPlaceholder = settings.el.querySelector("#mailPassword").attrs.placeholder;
+
+// Save Mail without typing password -> payload must omit password so server preserves saved one.
+const intPane = settings.el.querySelectorAll(".settings-pane")[3];
+const findBtn = (root, lbl) => {{
+  if (root.localName === "button" && root.textDump().trim() === lbl) return root;
+  for (const c of root.children) if (c instanceof El) {{ const h = findBtn(c, lbl); if (h) return h; }}
+  return null;
+}};
+click(findBtn(intPane, "Save"));
+click(findBtn(intPane, "Test"));
+for (let i = 0; i < 6; i++) await Promise.resolve();
+
+// Tap Back on mobile -> returns to category list.
+click(settings.el.querySelector(".settings-back"));
+const mobileViewAfterBack = shell.dataset.mobileView;
+
+// Composer Tools Pill: single web toggle vs multi-connector popover.
+const composerRoot = new El("div");
+const toggledConns = [];
+const composer = createComposer(composerRoot, {{
+  onSubmit: () => {{}},
+  onInput: () => {{}},
+  onStop: () => {{}},
+  onReadReply: () => {{}},
+  onStartFreshWithDraft: () => {{}},
+  onOpenModels: () => {{}},
+  onEffortChange: () => {{}},
+  onToggleTools: () => {{}},
+  onToggleConnector: (c) => toggledConns.push(c),
+}});
+const baseControls = {{
+  connection: "ready",
+  status: {{ phase: "ready", model_id: "Qwen4-14.0GB" }},
+  identity: {{ model: "Qwen4-14.0GB" }},
+  managementAvailable: true,
+  availableEfforts: ["off", "low", "high", "xhigh"],
+  activeEffort: "high",
+  serverDefaultEffort: "high",
+  toolsAvailable: true,
+  toolsInfo: {{ web_search_ready: true, openai_tools: [{{ type: "function", function: {{ name: "web_search" }} }}] }},
+  toolsEnabled: true,
+  isStreaming: false,
+  concealed: false,
+  showReadReply: false,
+}};
+composer.renderControls({{ ...baseControls, availableConnectors: ["web"], enabledConnectors: ["web"] }});
+const singleLabel = composer.webToggleBtn.textDump().trim();
+const singleHasPopup = Boolean(composer.webToggleBtn.attrs["aria-haspopup"]);
+
+composer.renderControls({{ ...baseControls, availableConnectors: ["web", "mail", "folders"], enabledConnectors: ["web", "mail"] }});
+const multiLabel = composer.webToggleBtn.textDump().trim();
+const multiHasPopup = composer.webToggleBtn.attrs["aria-haspopup"];
+click(composer.webToggleBtn);
+const toolsPopOpen = composer.toolsPopover.isOpen();
+const toolsPopText = composer.toolsPopover.panel.textDump();
+const firstSwitch = composer.toolsPopover.panel.querySelector("#composerTool_web");
+const multi = {{ ...baseControls, availableConnectors: ["web", "mail", "folders"], enabledConnectors: ["mail"] }};
+composer.renderControls(multi);
+const retainedSwitch = firstSwitch === composer.toolsPopover.panel.querySelector("#composerTool_web") && !firstSwitch.checked;
+composer.renderControls({{ ...multi, isStreaming: true }});
+const closedWhileStreaming = !composer.toolsPopover.isOpen();
+const password = settings.el.querySelector("#mailPassword");
+password.value = "unsaved";
+settings.close({{ immediate: true }});
+const clearedPassword = !password.value;
+settings.destroy();
+composer.destroy();
+
+print(JSON.stringify({{
+  mobileViewInitial,
+  navLabels,
+  mobileViewAfterTap,
+  backHiddenInDetail,
+  mailPwdPlaceholder,
+  patchedMail: patchedIntegrations[0]?.mail,
+  testedConnector: testedIntegrations[0]?.connector,
+  mobileViewAfterBack,
+  singleLabel,
+  singleHasPopup,
+  multiLabel,
+  multiHasPopup,
+  toolsPopOpen,
+  toolsPopText,
+  retainedSwitch, closedWhileStreaming, clearedPassword,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["mobileViewInitial"], "list")
+        self.assertEqual(len(res["navLabels"]), 4)
+        self.assertIn("Integrations", res["navLabels"][3])
+        self.assertIn("Web · Mail", res["navLabels"][3])
+        self.assertEqual(res["mobileViewAfterTap"], "detail")
+        self.assertFalse(res["backHiddenInDetail"])
+        self.assertIn("Saved", res["mailPwdPlaceholder"])
+        self.assertNotIn("password", res["patchedMail"])
+        self.assertEqual(res["patchedMail"]["host"], "127.0.0.1")
+        self.assertEqual(res["patchedMail"]["port"], 1143)
+        self.assertEqual(res["testedConnector"], "mail")
+        self.assertEqual(res["mobileViewAfterBack"], "list")
+        self.assertEqual(res["singleLabel"], "Search")
+        self.assertFalse(res["singleHasPopup"])
+        self.assertEqual(res["multiLabel"], "Tools · 2")
+        self.assertEqual(res["multiHasPopup"], "dialog")
+        self.assertTrue(res["toolsPopOpen"])
+        self.assertIn("Web", res["toolsPopText"])
+        self.assertIn("Mail", res["toolsPopText"])
+        self.assertIn("Files", res["toolsPopText"])
+        self.assertTrue(res["retainedSwitch"])
+        self.assertTrue(res["closedWhileStreaming"])
+        self.assertTrue(res["clearedPassword"])
+
+    def test_qol_queue_up_arrow_tables_export_and_usage(self):
+        md_mod = (UI_DIR / "lib" / "markdown.js").as_posix()
+        fmt_mod = (UI_DIR / "lib" / "format.js").as_posix()
+        ctrl_mod = (UI_DIR / "lib" / "chat_session.js").as_posix()
+        script = f"""
+class El {{
+  constructor(tag) {{
+    this.localName = tag ? tag.toLowerCase() : "";
+    this.tagName = tag;
+    this.className = "";
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 200;
+    this.classList = {{
+      add: (c) => {{ this.className = (this.className ? this.className + " " : "") + c; }},
+      toggle: () => {{}},
+    }};
+  }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  addEventListener() {{}}
+  remove() {{}}
+  focus() {{}}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof El) {{
+        if (item.localName === "#frag") this.children.push(...item.children);
+        else this.children.push(item);
+      }} else if (item !== null && item !== undefined) {{
+        this.children.push(String(item));
+      }}
+    }}
+  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+  textDump() {{
+    const parts = [];
+    for (const c of this.children) parts.push(c instanceof El ? c.textDump() : String(c));
+    return parts.join(" ");
+  }}
+}}
+
+globalThis.Node = El;
+globalThis.document = {{
+  hidden: false,
+  activeElement: null,
+  getElementById: () => null,
+  createElement: (t) => new El(t),
+  createElementNS: (_ns, t) => new El(t),
+  createTextNode: (s) => String(s),
+  createDocumentFragment: () => new El("#frag"),
+}};
+globalThis.window = {{ addEventListener() {{}}, removeEventListener() {{}} }};
+globalThis.sessionStorage = {{ getItem: () => null, setItem() {{}}, removeItem() {{}} }};
+globalThis.performance = {{ now: () => 1000 }};
+globalThis.requestAnimationFrame = (fn) => {{ fn(); return 1; }};
+globalThis.cancelAnimationFrame = () => {{}};
+globalThis.TextDecoder = class {{ decode(v) {{ return v; }} }};
+globalThis.AbortController = class {{
+  constructor() {{ this.signal = {{ aborted: false }}; }}
+  abort() {{ this.signal.aborted = true; }}
+}};
+
+import {{ renderReply }} from "{md_mod}";
+import {{ exportConversationMarkdown, formatUsageLine }} from "{fmt_mod}";
+import {{ createChatController }} from "{ctrl_mod}";
+
+const body = new El("div");
+renderReply(body, "| Model | Tok/s |\\n| --- | ---: |\\n| Qwen4 | 41.2 |\\n\\n```py\\nprint(1)\\n```");
+const tableWrap = body.children[0];
+const codeBlock = body.children[1];
+const usageCtx = formatUsageLine(
+  {{ prompt_tokens: 15400, cached_tokens: 13200, completion_tokens: 120, tps: 22.0 }},
+  {{ contextLength: 262144 }},
+);
+const exportedMd = exportConversationMarkdown(
+  [{{ prompt: "Hi", answer: "Hello **world**", attachments: [{{ name: "doc.md" }}] }}],
+  {{ title: "Test chat", modelId: "Qwen4-14.0GB" }},
+);
+
+// Queue follow-up while generating + auto-send on settle + beginEditLastTurn.
+let finishFirstStream = null;
+const sentPrompts = [];
+const api = {{
+  async streamChat(req) {{
+    const p = req.messages.at(-1).content;
+    sentPrompts.push(p);
+    let idx = 0;
+    const lines = [
+      `data: ${{JSON.stringify({{ choices: [{{ delta: {{ content: `Reply to ${{p}}` }} }}] }})}}\\n\\n`,
+      'data: {{"choices":[{{"finish_reason":"stop"}}],"usage":{{"prompt_tokens":10,"completion_tokens":4}}}}\\n\\ndata: [DONE]\\n\\n',
+    ];
+    return {{
+      ok: true,
+      status: 200,
+      headers: {{ get: () => "text/event-stream" }},
+      body: {{
+        getReader: () => ({{
+          read: async () => {{
+            if (p === "first" && idx === 1) {{
+              await new Promise((r) => {{ finishFirstStream = r; }});
+            }}
+            return idx < lines.length ? {{ value: lines[idx++], done: false }} : {{ value: undefined, done: true }};
+          }},
+          cancel: async () => {{}},
+        }}),
+      }},
+    }};
+  }},
+}};
+
+let draftVal = "";
+const ctrl = createChatController({{
+  api,
+  chatView: {{
+    logEl: new El("main"),
+    msgsEl: new El("div"),
+    updateScroll: (fn) => fn(),
+    appendTurn: () => ({{ prompt: new El("article"), reply: new El("article") }}),
+    paintProgress: () => {{}},
+    paintSettled: () => {{}},
+    renderAll: () => {{}},
+    setEditingTurn: () => {{}},
+    clearLatestReply: () => {{}},
+  }},
+  composer: {{
+    input: new El("textarea"),
+    sendBtn: new El("button"),
+    stopBtn: new El("button"),
+    getValue: () => draftVal,
+    setValue: (v) => {{ draftVal = v || ""; }},
+    focus: () => {{}},
+    renderIssue: () => {{}},
+  }},
+  authGate: {{ getKeyValue: () => "", keyInput: new El("input"), reconnectBtn: new El("button") }},
+  settingsDrawer: {{ validateBudget: () => true, getChatOptions: () => ({{ maxTokens: null, systemPrompt: "" }}) }},
+  canSendKey: true,
+  getConnection: () => "ready",
+  getGateMessage: () => "",
+  isAuthSaved: () => true,
+  isConversationsAvailable: () => false,
+  getActiveEffort: () => "high",
+  getActiveTools: () => [],
+  onSync: () => {{}},
+  onRequireKey: () => {{}},
+  onConnectionChange: () => {{}},
+  onTurnStart: () => {{}},
+  onTurnProgress: () => {{}},
+  onTurnSettled: () => {{}},
+  onConversationCleared: () => {{}},
+  onOpenBudget: () => {{}},
+}});
+
+ctrl.adoptModel({{ id: "Qwen4-14.0GB", context_length: 262144 }}, "");
+draftVal = "first";
+ctrl.submit();
+for (let i = 0; i < 12; i++) await Promise.resolve();
+
+// Queue second message while first is streaming.
+draftVal = "queued follow up";
+const queuedOk = ctrl.queueCurrentDraft();
+const queuedSnap = ctrl.getQueuedMessage()?.prompt;
+draftVal = "third draft";
+const overwritten = ctrl.queueCurrentDraft();
+const clobbered = ctrl.editQueuedMessage();
+finishFirstStream();
+for (let i = 0; i < 30; i++) await Promise.resolve();
+
+const preservedDraft = draftVal;
+const editLastOk = ctrl.beginEditLastTurn();
+const editingIdx = ctrl.getEditingTurnIndex();
+const draftDuringEditLast = draftVal;
+const turnCount = ctrl.getTurnCount();
+ctrl.cancelEdit();
+const file = {{ name: "a.txt", type: "text/plain", text: async () => "x" }};
+await Promise.all([ctrl.addAttachments(Array(6).fill(file)), ctrl.addAttachments(Array(6).fill(file))]);
+const fileCount = ctrl.getAttachments().length;
+ctrl.startNewChat();
+ctrl.restoreUndo();
+const undoCount = ctrl.getAttachments().length;
+ctrl.clearAttachments();
+const reading = ctrl.addAttachments([file]);
+ctrl.startNewChat();
+await reading;
+const lateCount = ctrl.getAttachments().length;
+
+print(JSON.stringify({{
+  tableClass: tableWrap?.className,
+  tableScrollX: tableWrap?.dataset?.scrollX,
+  tableText: tableWrap?.textDump(),
+  codeHeadText: codeBlock?.children?.[0]?.textDump(),
+  usageCtx,
+  exportedMd,
+  queuedOk,
+  queuedSnap,
+  overwritten, clobbered, preservedDraft, fileCount, undoCount, lateCount,
+  sentPrompts,
+  turnCount,
+  editLastOk,
+  editingIdx,
+  draftDuringEditLast,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["tableClass"], "md-table-wrap")
+        self.assertEqual(res["tableScrollX"], "true")
+        self.assertIn("Qwen4", res["tableText"])
+        self.assertIn("41.2", res["tableText"])
+        self.assertIn("Save", res["codeHeadText"])
+        self.assertIn("Copy", res["codeHeadText"])
+        self.assertIn("15.4K / 256K prompt", res["usageCtx"])
+        self.assertIn("13,200 cached · 86%", res["usageCtx"])
+        self.assertIn("22.0 tok/s", res["usageCtx"])
+        self.assertIn("# Test chat", res["exportedMd"])
+        self.assertIn("Attachments: doc.md", res["exportedMd"])
+        self.assertTrue(res["queuedOk"])
+        self.assertEqual(res["queuedSnap"], "queued follow up")
+        self.assertFalse(res["overwritten"])
+        self.assertFalse(res["clobbered"])
+        self.assertEqual(res["preservedDraft"], "third draft")
+        self.assertEqual(res["fileCount"], 8)
+        self.assertEqual(res["undoCount"], 8)
+        self.assertEqual(res["lateCount"], 0)
+        self.assertEqual(res["sentPrompts"], ["first", "queued follow up"])
+        self.assertEqual(res["turnCount"], 2)
+        self.assertTrue(res["editLastOk"])
+        self.assertEqual(res["editingIdx"], 1)
+        self.assertEqual(res["draftDuringEditLast"], "queued follow up")
 
 
 if __name__ == "__main__":

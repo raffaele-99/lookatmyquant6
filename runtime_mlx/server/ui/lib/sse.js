@@ -4,6 +4,12 @@
  * and canonical conversation converters.
  */
 
+import {
+  formatAttachmentUserContent,
+  isSafeImageDataUrl,
+  normalizeStoredAttachments,
+  sanitizeAttachmentForSend,
+} from "./attachments.js";
 import { formatUsageLine } from "./format.js";
 
 export function parseToolArgs(raw) {
@@ -19,12 +25,24 @@ export function parseToolArgs(raw) {
 
 export function createToolCallAccumulator() {
   const byIndex = new Map();
+  const byId = new Map();
+  const positions = [];
+  let nextIndex = 0;
 
   function addDelta(deltaCalls) {
     if (!Array.isArray(deltaCalls)) return;
-    for (const tc of deltaCalls) {
+    for (const [position, tc] of deltaCalls.entries()) {
       if (!tc || typeof tc !== "object") continue;
-      const idx = Number.isInteger(tc.index) ? tc.index : byIndex.size;
+      // Some streams omit indices and only send an ID on the first fragment.
+      const id = typeof tc.id === "string" ? tc.id : "";
+      let idx = tc.index;
+      if (!Number.isInteger(idx)) {
+        idx = byId.get(id) ?? positions[position] ?? position;
+        const previous = byIndex.get(idx);
+        if (id && previous?.id && previous.id !== id) idx = nextIndex;
+      }
+      nextIndex = Math.max(nextIndex, idx + 1);
+      positions[position] = idx;
       let entry = byIndex.get(idx);
       if (!entry) {
         entry = {
@@ -35,7 +53,10 @@ export function createToolCallAccumulator() {
         };
         byIndex.set(idx, entry);
       }
-      if (typeof tc.id === "string" && tc.id) entry.id = tc.id;
+      if (id) {
+        entry.id = id;
+        byId.set(id, idx);
+      }
       if (typeof tc.type === "string" && tc.type) entry.type = tc.type;
       if (tc.function && typeof tc.function === "object") {
         if (typeof tc.function.name === "string" && tc.function.name) {
@@ -69,69 +90,137 @@ export function createToolCallAccumulator() {
   };
 }
 
+function interruptedPlaceholder(state) {
+  switch (state) {
+    case "interrupted":
+    case "reloaded":
+      return "[Response interrupted before completion.]";
+    case "stopped":
+    case "cancelled":
+      return "[Response stopped by user.]";
+    case "error":
+      return "[Response ended with an error.]";
+    case "limit":
+      return "[Response reached length limit.]";
+    case "empty":
+      return "[No response produced.]";
+    default:
+      return "[Response interrupted before completion.]";
+  }
+}
+
 /**
  * Convert UI turns to OpenAI-compatible message list.
- * When `forStorage` is true, retains partial turns + state/usage/details for cross-device resume.
+ * When `forStorage` is true, retains partial turns + state/usage/details/attachments for cross-device resume.
+ * When `forStorage` is false, retains interrupted/stopped/cancelled/error/limit/reloaded turns
+ * with completed tool pairs and a factual placeholder if empty so follow-ups keep full context.
  */
 export function turnsToMessages(turns, { forStorage = false } = {}) {
   const messages = [];
   for (const turn of turns || []) {
-    if (!forStorage && turn.state !== "complete") continue;
-    messages.push({ role: "user", content: turn.prompt });
+    if (!turn || typeof turn !== "object") continue;
+    const prompt = typeof turn.prompt === "string" ? turn.prompt : "";
+    const attachments = Array.isArray(turn.attachments)
+      ? turn.attachments.map(sanitizeAttachmentForSend).filter(Boolean)
+      : [];
+    if (!forStorage) {
+      if (turn.state === "waiting") continue;
+      if (!prompt.trim() && !attachments.length) continue;
+    }
+    if (forStorage) {
+      const userMsg = { role: "user", content: prompt };
+      if (attachments.length) userMsg.attachments = attachments;
+      messages.push(userMsg);
+    } else {
+      messages.push({ role: "user", content: formatAttachmentUserContent(prompt, attachments) });
+    }
 
     const steps = Array.isArray(turn.steps) ? turn.steps : [];
     for (const step of steps) {
       const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
       if (!toolCalls.length) continue;
+      const results = Array.isArray(step.results) ? step.results : [];
+
+      if (!forStorage) {
+        const completedById = new Map();
+        for (const res of results) {
+          if (!res || res.status === "running" || res.unmatched) continue;
+          if (res.call_id && !completedById.has(res.call_id)) {
+            completedById.set(res.call_id, res);
+          }
+        }
+        const matchedCalls = [];
+        const matchedResults = [];
+        for (const tc of toolCalls) {
+          const cid = tc?.id || "";
+          if (!cid || !completedById.has(cid)) continue;
+          matchedCalls.push(tc);
+          matchedResults.push(completedById.get(cid));
+        }
+        if (!matchedCalls.length) continue;
+
+        const stepMsg = {
+          role: "assistant",
+          content: step.content ? step.content : null,
+          tool_calls: matchedCalls,
+        };
+        if (step.reasoning) stepMsg.reasoning_content = step.reasoning;
+        messages.push(stepMsg);
+
+        for (const res of matchedResults) {
+          messages.push({
+            role: "tool",
+            tool_call_id: res.call_id,
+            name: res.name,
+            content: typeof res.content === "string" ? res.content : "",
+          });
+        }
+        continue;
+      }
+
       const stepMsg = {
         role: "assistant",
         content: step.content ? step.content : null,
         tool_calls: toolCalls,
       };
-      if (step.reasoning) {
-        if (forStorage) stepMsg.reasoning = step.reasoning;
-        else stepMsg.reasoning_content = step.reasoning;
-      }
+      if (step.reasoning) stepMsg.reasoning = step.reasoning;
       messages.push(stepMsg);
 
-      const results = Array.isArray(step.results) ? step.results : [];
       for (const res of results) {
-        if (res.status === "running") continue;
+        if (!res || res.status === "running" || res.unmatched) continue;
         const toolMsg = {
           role: "tool",
           tool_call_id: res.call_id,
           name: res.name,
           content: typeof res.content === "string" ? res.content : "",
         };
-        if (forStorage) {
-          toolMsg.details = {
-            ok: res.ok !== false,
-            ...(res.error ? { error: res.error } : {}),
-            ...(res.details && typeof res.details === "object" ? res.details : {}),
-          };
-        }
+        toolMsg.details = {
+          ok: res.ok !== false,
+          ...(res.error ? { error: res.error } : {}),
+          ...(res.details && typeof res.details === "object" ? res.details : {}),
+        };
         messages.push(toolMsg);
       }
     }
 
-    const hasFinal = Boolean(turn.answer) || Boolean(turn.reasoning) || turn.state === "complete" || forStorage;
-    if (hasFinal) {
+    const answer = typeof turn.answer === "string" ? turn.answer : "";
+    const finalReasoning = turn.finalReasoning || (!steps.length ? turn.reasoning : "");
+    if (!forStorage) {
       const finalMsg = {
         role: "assistant",
-        content: turn.answer || "",
+        content: answer.trim() ? answer : interruptedPlaceholder(turn.state),
       };
-      const finalReasoning = steps.length ? (turn.finalReasoning || "") : (turn.reasoning || "");
-      if (finalReasoning) {
-        if (forStorage) finalMsg.reasoning = finalReasoning;
-        else finalMsg.reasoning_content = finalReasoning;
-      }
-      if (forStorage) {
-        if (turn.usageRaw && typeof turn.usageRaw === "object") finalMsg.usage = turn.usageRaw;
-        if (turn.state) finalMsg.state = turn.state;
-        if (turn.error) finalMsg.error = turn.error;
-      }
+      if (finalReasoning) finalMsg.reasoning_content = finalReasoning;
       messages.push(finalMsg);
+      continue;
     }
+
+    const finalMsg = { role: "assistant", content: answer };
+    if (finalReasoning) finalMsg.reasoning = finalReasoning;
+    if (turn.usageRaw && typeof turn.usageRaw === "object") finalMsg.usage = turn.usageRaw;
+    if (turn.state) finalMsg.state = turn.state;
+    if (turn.error) finalMsg.error = turn.error;
+    messages.push(finalMsg);
   }
   return messages;
 }
@@ -163,6 +252,7 @@ export function messagesToTurns(messages, { preserveActiveWaiting = false } = {}
         if (!keepLive && (r._missing || r.status === "running")) {
           r.status = "done";
           r.ok = false;
+          r.unmatched = true;
           if (!r.error) r.error = "Interrupted.";
         } else if (keepLive && r._missing) {
           r.status = "running";
@@ -190,13 +280,29 @@ export function messagesToTurns(messages, { preserveActiveWaiting = false } = {}
 
     if (role === "user") {
       flushTurn(false);
-      const prompt = typeof msg.content === "string"
-        ? msg.content
-        : Array.isArray(msg.content)
-          ? msg.content.map((p) => (typeof p?.text === "string" ? p.text : "")).join("\n")
-          : "";
+      let prompt = "";
+      const attachments = normalizeStoredAttachments(msg.attachments);
+      if (typeof msg.content === "string") {
+        prompt = msg.content;
+      } else if (Array.isArray(msg.content)) {
+        const textParts = [];
+        const hasStoredImages = attachments.some((a) => a.kind === "image");
+        for (const p of msg.content) {
+          if (typeof p?.text === "string") {
+            textParts.push(p.text);
+          } else if (p?.type === "image_url" && isSafeImageDataUrl(p?.image_url?.url) && !hasStoredImages) {
+            const url = p.image_url.url.trim();
+            const ext = url.slice(11, url.indexOf(";")).toLowerCase();
+            attachments.push(...normalizeStoredAttachments([{
+              kind: "image", name: `image-${attachments.length + 1}.${ext}`, data_url: url,
+            }]));
+          }
+        }
+        prompt = textParts.join("\n");
+      }
       current = {
         prompt,
+        attachments,
         answer: "",
         reasoning: "",
         finalReasoning: "",
@@ -205,6 +311,7 @@ export function messagesToTurns(messages, { preserveActiveWaiting = false } = {}
         error: "",
         usage: "",
         usageRaw: null,
+        thinkingDurationMs: null,
       };
       continue;
     }
@@ -215,7 +322,7 @@ export function messagesToTurns(messages, { preserveActiveWaiting = false } = {}
       const msgReasoning = typeof msg.reasoning === "string"
         ? msg.reasoning
         : (typeof msg.reasoning_content === "string" ? msg.reasoning_content : "");
-      const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls.filter((tc) => tc?.function) : [];
 
       if (toolCalls.length > 0) {
         pendingStep = {
@@ -368,7 +475,8 @@ export async function readRunEventStream(response, { onEvent, isCancelled = () =
     } catch {
       return false;
     }
-    if (event === "done" || event === "cancelled" || event === "error") {
+    if (event === "done" || event === "cancelled" || event === "error" ||
+        (event === "snapshot" && parsed?.status && parsed.status !== "running")) {
       sawTerminal = true;
     }
     if (typeof onEvent === "function") {

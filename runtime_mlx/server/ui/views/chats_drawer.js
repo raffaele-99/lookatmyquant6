@@ -20,6 +20,7 @@ export function createChatsDrawer({
   confirmDialog,
   onSelectChat,
   onNewChat,
+  onPinChat = null,
   onRenameChat,
   onDeleteChat,
   onSearch,
@@ -144,6 +145,21 @@ export function createChatsDrawer({
       swipe: null,
     };
 
+    const isPinned = Boolean(conv.pinned);
+    const pinBtn = Button({
+      iconName: "pin",
+      variant: "ghost",
+      size: "sm",
+      className: isPinned ? "list-item__pin-btn list-item__pin-btn--active" : "list-item__pin-btn",
+      ariaLabel: isPinned ? `Unpin ${conv.title || "chat"}` : `Pin ${conv.title || "chat"}`,
+      title: isPinned ? "Unpin" : "Pin",
+      onClick: async (e) => {
+        e.stopPropagation();
+        const current = entry.conv;
+        swipeGroup?.closeAll({ instant: true });
+        if (typeof onPinChat === "function") await onPinChat(current.id, !current.pinned);
+      },
+    });
     const renameBtn = Button({
       iconName: "edit",
       variant: "ghost",
@@ -181,12 +197,14 @@ export function createChatsDrawer({
       },
     });
 
+    Object.assign(entry, { pinBtn, renameBtn, deleteBtn });
     const el = ListItem({
       id: conv.id,
       title: conv.title || "New chat",
       meta,
       active,
       activeRun: Boolean(conv.has_active_run),
+      pinned: isPinned,
       editing: isEditing,
       onSelect: () => {
         if (entry.swipe?.isOpen()) {
@@ -206,7 +224,7 @@ export function createChatsDrawer({
         editingId = null;
         if (latestState) render(latestState);
       },
-      actions: [renameBtn, deleteBtn],
+      actions: [pinBtn, renameBtn, deleteBtn],
     });
 
     // Keyboard handoff: More (keyboard Enter/Space) -> Rename; Escape inside tray -> More.
@@ -330,12 +348,21 @@ export function createChatsDrawer({
       if (entry && entry.editing === isEditing) {
         entry.conv = conv;
         if (!isEditing) {
+          const pinned = Boolean(conv.pinned);
           updateListItem(entry.el, {
             title: conv.title || "New chat",
             meta,
             active,
             activeRun: Boolean(conv.has_active_run),
+            pinned,
           });
+          if (entry.pinBtn) {
+            entry.pinBtn.classList.toggle("list-item__pin-btn--active", pinned);
+            entry.pinBtn.setAttribute("aria-label", pinned ? `Unpin ${conv.title || "chat"}` : `Pin ${conv.title || "chat"}`);
+            entry.pinBtn.title = pinned ? "Unpin" : "Pin";
+            entry.renameBtn.setAttribute("aria-label", `Rename ${conv.title || "chat"}`);
+            entry.deleteBtn.setAttribute("aria-label", `Delete ${conv.title || "chat"}`);
+          }
         }
       } else {
         if (entry) {
@@ -398,7 +425,7 @@ export function createChatsDrawer({
         router,
         host: listHost,
         scrollEl: drawer.body,
-        revealWidth: 104,
+        revealWidth: 148,
       });
       for (const entry of rowsById.values()) {
         attachRowSwipe(entry);
@@ -420,6 +447,8 @@ export function createChatsDrawer({
   function destroy() {
     clearSearchTimer();
     destroyAllRows();
+    listHost.replaceChildren();
+    moreHost.replaceChildren();
     if (swipeGroup) {
       swipeGroup.destroy();
       swipeGroup = null;

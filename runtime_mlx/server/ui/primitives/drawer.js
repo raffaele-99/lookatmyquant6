@@ -29,6 +29,8 @@ function getFocusableElements(container) {
     : null;
   return nodes.filter((node) => {
     if (node.hidden || node.inert) return false;
+    // Mobile Settings hides the whole category rail or pane through CSS.
+    if (node.getClientRects && !node.getClientRects().length) return false;
     if (typeof node.tabIndex === "number" && node.tabIndex < 0) return false;
     if (typeof node.closest === "function" && node.closest("[hidden],[inert]")) return false;
     if (getStyle) {
@@ -158,14 +160,14 @@ export function createDrawer({
       if (event.shiftKey) {
         if (active === panel || active === first || !panel.contains(active)) {
           event.preventDefault();
-          last.focus({ preventScroll: true });
+          last.focus();
         }
       } else if (active === panel) {
         event.preventDefault();
-        first.focus({ preventScroll: true });
+        first.focus();
       } else if (active === last || !panel.contains(active)) {
         event.preventDefault();
-        first.focus({ preventScroll: true });
+        first.focus();
       }
     }
   }

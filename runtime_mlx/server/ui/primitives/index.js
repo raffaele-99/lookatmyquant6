@@ -6,6 +6,15 @@ export { createDrawer } from "./drawer.js";
 export { createPopover } from "./popover.js";
 export { createEffortControl } from "./effort_control.js";
 export { ToolDisclosure, updateToolDisclosure, destroyToolDisclosure } from "./tool_disclosure.js";
+export {
+  ActivityBlock,
+  buildActivityTimeline,
+  destroyActivityBlock,
+  extractLiveThinkingSnippet,
+  formatActivitySummary,
+  setActivityBlockReducedMotion,
+  updateActivityBlock,
+} from "./activity_block.js";
 export { ListItem, updateListItem, destroyListItem } from "./list_item.js";
 export {
   Field,

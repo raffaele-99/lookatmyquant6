@@ -99,6 +99,18 @@ export function createApiClient({ getAuthKey, canSendKey }) {
       return requestJSON("/v1/tools/execute", { method: "POST", body: payload, ...opts });
     },
 
+    getIntegrations(opts = {}) {
+      return requestJSON("/v1/integrations", opts);
+    },
+
+    patchIntegrations(patch, opts = {}) {
+      return requestJSON("/v1/integrations", { method: "PATCH", body: patch, ...opts });
+    },
+
+    testIntegration(payload, opts = {}) {
+      return requestJSON("/v1/integrations/test", { method: "POST", body: payload, ...opts });
+    },
+
     listConversations({ limit = 50, offset = 0, q = "" } = {}, opts = {}) {
       const parts = [`limit=${encodeURIComponent(String(limit))}`];
       if (offset > 0) parts.push(`offset=${encodeURIComponent(String(offset))}`);

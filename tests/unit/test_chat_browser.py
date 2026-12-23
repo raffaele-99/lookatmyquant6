@@ -605,7 +605,11 @@ class ChatBrowserTest(unittest.TestCase):
         self.ask("new question")
         expect(self.replies).to_have_text(["Partial answer", "New answer"])
         expect(self.page.locator("#announcer")).to_have_text("Reply ready.")
-        self.assertEqual(self.requests.get(timeout=2)["messages"], [{"role": "user", "content": "new question"}])
+        self.assertEqual(self.requests.get(timeout=2)["messages"], [
+            {"role": "user", "content": "limited question"},
+            {"role": "assistant", "content": "Partial answer"},
+            {"role": "user", "content": "new question"},
+        ])
         expect(self.page.locator("#readReply")).to_be_hidden()
 
         self.ask("too long")
@@ -613,6 +617,7 @@ class ChatBrowserTest(unittest.TestCase):
         expect(self.message).to_have_value("too long")
         expect(self.replies).to_have_text(["Partial answer", "New answer"])
         self.assertEqual(self.requests.get(timeout=2)["messages"], [
+            {"role": "user", "content": "limited question"}, {"role": "assistant", "content": "Partial answer"},
             {"role": "user", "content": "new question"}, {"role": "assistant", "content": "New answer"},
             {"role": "user", "content": "too long"},
         ])
@@ -663,6 +668,7 @@ class ChatBrowserTest(unittest.TestCase):
         expect(self.page.locator("#announcer")).to_have_text("Reply ready.")
         self.assertEqual(self.requests.get(timeout=2)["messages"], [
             {"role": "user", "content": "finished question"}, {"role": "assistant", "content": "New answer"},
+            {"role": "user", "content": "old question"}, {"role": "assistant", "content": "[Response interrupted before completion.]"},
             {"role": "user", "content": "new question"},
         ])
 
@@ -721,6 +727,7 @@ class ChatBrowserTest(unittest.TestCase):
         expect(self.message).to_have_value("draft for the new model")
         expect(self.page.locator("#composerModel")).to_have_attribute("title", self.model_id)
         self.page.get_by_role("button", name="Settings").click()
+        self.page.locator(".settings-nav__item", has_text="Model").click()
         expect(self.page.locator("#contextInfo")).to_have_text(f"{self.model_id} · 1,024 context tokens")
         self.page.get_by_role("button", name="Close Settings").click()
 
@@ -819,9 +826,12 @@ class ChatBrowserTest(unittest.TestCase):
         self.page.get_by_role("radio", name="XHigh").click()
         expect(self.page.locator("#composerEffort")).to_contain_text("XHigh")
 
-        # Run streaming tool-call loop (web_search -> tool disclosure -> final reply) and verify persistence across reload.
+        # Run streaming tool-call loop (web_search -> unified activity block -> final reply) and verify persistence across reload.
         self.ask("search mlx")
         expect(self.replies).to_have_text(["Found MLX Guide on example.com."])
+        activity = self.page.locator(".activity-block")
+        expect(activity).to_contain_text("1 search")
+        activity.locator(".activity-block__summary").click()
         expect(self.page.locator(".tool-chip")).to_contain_text('Searched "mlx"')
         first_req = self.requests.get(timeout=2)
         self.assertEqual(first_req["reasoning_effort"], "xhigh")
@@ -829,11 +839,11 @@ class ChatBrowserTest(unittest.TestCase):
         second_req = self.requests.get(timeout=2)
         self.assertEqual(second_req["messages"][-1]["role"], "tool")
 
-        # Reload page: conversation + tool disclosure + reply restore cleanly via ?chat=<id>.
+        # Reload page: conversation + unified activity block + reply restore cleanly via ?chat=<id>.
         self.page.reload()
         self.ready()
         expect(self.replies).to_have_text(["Found MLX Guide on example.com."])
-        expect(self.page.locator(".tool-chip")).to_contain_text('Searched "mlx"')
+        expect(self.page.locator(".activity-block")).to_contain_text("1 search")
 
         # Chats drawer lists, renames, and deletes persisted chats cleanly.
         self.page.locator("#openChats").click()
@@ -867,14 +877,65 @@ class ChatBrowserTest(unittest.TestCase):
         expect(self.page.locator("#gateMessage")).to_contain_text("No model loaded.")
         self.page.get_by_role("button", name="Close Models").click()
 
-        # Settings drawer applies live capacity & clears prompt cache.
+        # Settings drawer uses mobile category list -> Model / Server submenus with Back button.
         self.page.get_by_role("button", name="Settings").click()
         settings = self.page.locator("#settings-drawer")
+        settings.locator(".settings-nav__item", has_text="Model").click()
         expect(settings).to_contain_text("Qwen4 defaults")
+        settings.get_by_role("button", name="Back to Settings").click()
+        settings.locator(".settings-nav__item", has_text="Server").click()
         settings.get_by_role("button", name="Clear Cache").click()
         expect(dialog).to_be_visible()
         dialog.get_by_role("button", name="Clear Cache").click()
         self.assertTrue(any(p == "/v1/cache/clear" for _, p, _ in self.management_calls))
+
+    def test_edit_rewind_retry_and_copy_controls(self):
+        self.page.goto(self.url)
+        self.ready()
+        self.ask("first question")
+        expect(self.replies).to_have_text(["New answer"])
+        self.requests.get(timeout=2)
+
+        self.ask("second question")
+        expect(self.replies).to_have_text(["New answer", "New answer"])
+        self.requests.get(timeout=2)
+
+        # Enter Edit mode on Turn 0 while holding an unsent draft, then Escape restores draft without changing turns.
+        self.message.fill("unsent draft")
+        self.page.locator(".turn-user").nth(0).locator(".turn-edit-btn").click()
+        expect(self.page.locator("#composerEditBar")).to_be_visible()
+        expect(self.page.locator("#composerEditBar")).to_contain_text("Editing message")
+        expect(self.message).to_have_value("first question")
+        expect(self.page.locator(".turn-user").nth(0)).to_have_class("turn-user turn--editing")
+        self.message.press("Escape")
+        expect(self.page.locator("#composerEditBar")).to_be_hidden()
+        expect(self.message).to_have_value("unsent draft")
+        expect(self.replies).to_have_count(2)
+
+        # Edit Turn 0 and submit -> truncates Turn 0..end cleanly and sends fresh Turn 0 prompt.
+        self.page.locator(".turn-user").nth(0).locator(".turn-edit-btn").click()
+        self.message.fill("edited first question")
+        self.send.click()
+        expect(self.replies).to_have_text(["New answer"])
+        self.assertEqual(
+            self.requests.get(timeout=2)["messages"],
+            [{"role": "user", "content": "edited first question"}],
+        )
+
+        # 1-Tap Retry re-runs Turn 0 with its existing prompt without clobbering unsent composer draft.
+        self.message.fill("keep my draft")
+        self.page.locator(".msg.assistant").nth(0).get_by_role("button", name="Retry").click()
+        expect(self.replies).to_have_text(["New answer"])
+        expect(self.message).to_have_value("keep my draft")
+        self.assertEqual(
+            self.requests.get(timeout=2)["messages"],
+            [{"role": "user", "content": "edited first question"}],
+        )
+
+        # Copy reply shows brief Copied feedback cleanly with zero CSP violations.
+        copy_btn = self.page.locator(".msg.assistant").nth(0).get_by_role("button", name="Copy reply")
+        copy_btn.click()
+        expect(copy_btn).to_contain_text("Copied")
 
 
 if __name__ == "__main__":
