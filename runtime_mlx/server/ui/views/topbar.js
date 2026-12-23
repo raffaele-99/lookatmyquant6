@@ -159,7 +159,7 @@ export function createTopbar(rootEl, {
         parts.push(
           Badge({
             label: `Swap ${fmtBytes(swapBytes, 1)}`,
-            tone: sTone === "danger" ? "danger" : "warn",
+            tone: sTone === "danger" ? "danger" : sTone === "warn" ? "warn" : "neutral",
           }),
         );
       }

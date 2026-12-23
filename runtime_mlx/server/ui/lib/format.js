@@ -77,18 +77,26 @@ export function formatPresetLabel(preset) {
 export function swapTone(sysMem) {
   if (!sysMem) return "neutral";
   const swapMb = (sysMem.swap_used_bytes || 0) / MIB;
-  if (sysMem.pressure === "critical" || swapMb >= 1024) return "danger";
-  if (sysMem.pressure === "warning" || swapMb >= 256) return "warn";
-  if (swapMb >= 64) return "warn";
+  const total = sysMem.total_bytes || 0;
+  const usedRatio = total > 0 ? (sysMem.used_bytes || 0) / total : 0;
+  const pressure = sysMem.pressure || "normal";
+
+  if (pressure === "critical") return "danger";
+  if (usedRatio >= 0.90 && swapMb >= 256) return "danger";
+  if (pressure === "warning" && swapMb >= 1024) return "danger";
+
+  if (pressure === "warning") return "warn";
+  if (usedRatio >= 0.80 && swapMb >= 256) return "warn";
   return "neutral";
 }
 
 export function memoryTone(sysMem) {
   if (!sysMem || !sysMem.total_bytes) return "neutral";
   const usedRatio = (sysMem.used_bytes || 0) / sysMem.total_bytes;
+  const pressure = sysMem.pressure || "normal";
   const sTone = swapTone(sysMem);
-  if (sTone === "danger" || usedRatio >= 0.92) return "danger";
-  if (sTone === "warn" || usedRatio >= 0.82) return "warn";
+  if (pressure === "critical" || sTone === "danger" || usedRatio >= 0.92) return "danger";
+  if (pressure === "warning" || sTone === "warn" || usedRatio >= 0.82) return "warn";
   return "ok";
 }
 
@@ -125,6 +133,8 @@ export function assessRamFit(modelRamGb, { systemMemory, switchAvailableBytes, m
   const headroomGb = bytesToGB(availBytes);
   const marginGb = headroomGb - est;
   const pressure = systemMemory?.pressure || "normal";
+  const totalBytes = systemMemory?.total_bytes || 0;
+  const usedRatio = totalBytes > 0 ? (systemMemory?.used_bytes || 0) / totalBytes : 0;
   const swapUsedGb = bytesToGB(systemMemory?.swap_used_bytes || 0);
 
   if (marginGb < 1.0 || hardwareFit === "too_large") {
@@ -138,8 +148,9 @@ export function assessRamFit(modelRamGb, { systemMemory, switchAvailableBytes, m
     };
   }
 
-  if (marginGb < 3.0 || pressure === "warning" || pressure === "critical" || swapUsedGb >= 0.5) {
-    const extra = swapUsedGb >= 0.5 ? ` macOS is already using ${fmtGB(swapUsedGb)} swap.` : "";
+  const activeSwapPressure = pressure === "warning" || pressure === "critical" || (usedRatio >= 0.80 && swapUsedGb >= 0.5);
+  if (marginGb < 3.0 || activeSwapPressure) {
+    const extra = activeSwapPressure && swapUsedGb >= 0.25 ? ` macOS is under memory pressure with ${fmtGB(swapUsedGb)} swap.` : "";
     return {
       level: "tight",
       label: "Tight fit",

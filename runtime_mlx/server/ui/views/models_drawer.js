@@ -8,8 +8,8 @@ import {
   fmtTps,
   formatPresetLabel,
   isTransitionPhase,
+  memoryTone,
   shortModelName,
-  swapTone,
 } from "../lib/format.js";
 import {
   Badge,
@@ -304,10 +304,10 @@ export function createModelsDrawer({
     if (sysMem?.total_bytes > 0) {
       const availForSwitch = catalog?.switch_available_bytes ??
         Math.min(sysMem.total_bytes, (sysMem.available_bytes || 0) + (status?.memory?.active_bytes || 0) + (status?.memory?.cache_bytes || 0));
-      const sTone = swapTone(sysMem);
+      const mTone = memoryTone(sysMem);
       nodes.push(
         Card({
-          tone: sTone === "danger" ? "danger" : sTone === "warn" ? "warn" : null,
+          tone: mTone === "danger" ? "danger" : mTone === "warn" ? "warn" : null,
           children: [
             h(
               "div",

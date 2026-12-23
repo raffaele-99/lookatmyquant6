@@ -183,6 +183,32 @@ const fit18 = assessRamFit(18.57, {{ systemMemory: mac24, switchAvailableBytes: 
 const fit38 = assessRamFit(38.4, {{ systemMemory: mac24, switchAvailableBytes: switchAvail, hardwareFit: "too_large" }});
 
 const swapping = {{ ...mac24, swap_used_bytes: Math.round(1.4 * GiB), pressure: "critical" }};
+const idleHistoricalSwap = {{
+  total_bytes: 24 * GiB,
+  used_bytes: Math.round(8.6 * GiB),
+  available_bytes: Math.round(15.4 * GiB),
+  swap_used_bytes: Math.round(1.7 * GiB),
+  pressure: "normal",
+}};
+const tightSwapping = {{
+  total_bytes: 24 * GiB,
+  used_bytes: Math.round(20.0 * GiB),
+  available_bytes: Math.round(4.0 * GiB),
+  swap_used_bytes: Math.round(0.6 * GiB),
+  pressure: "normal",
+}};
+const nearFullSwapping = {{
+  total_bytes: 24 * GiB,
+  used_bytes: Math.round(22.0 * GiB),
+  available_bytes: Math.round(2.0 * GiB),
+  swap_used_bytes: Math.round(0.5 * GiB),
+  pressure: "normal",
+}};
+const fitIdleSwapSmall = assessRamFit(3.5, {{
+  systemMemory: idleHistoricalSwap,
+  switchAvailableBytes: idleHistoricalSwap.available_bytes,
+  hardwareFit: "ideal",
+}});
 
 print(JSON.stringify({{
   fit11: fit11.level,
@@ -190,7 +216,14 @@ print(JSON.stringify({{
   fit18: fit18.level,
   fit38: fit38.level,
   fit18HasWarning: Boolean(fit18.warning),
+  fitIdleSwapSmall: fitIdleSwapSmall.level,
   swapNormal: swapTone(mac24),
+  swapIdleHist: swapTone(idleHistoricalSwap),
+  memIdleHist: memoryTone(idleHistoricalSwap),
+  swapTight: swapTone(tightSwapping),
+  memTight: memoryTone(tightSwapping),
+  swapNearFull: swapTone(nearFullSwapping),
+  memNearFull: memoryTone(nearFullSwapping),
   swapCrit: swapTone(swapping),
   memCrit: memoryTone(swapping),
   shortQ4: shortModelName("shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB"),
@@ -206,7 +239,14 @@ print(JSON.stringify({{
         self.assertEqual(res["fit18"], "swap_risk")
         self.assertTrue(res["fit18HasWarning"])
         self.assertEqual(res["fit38"], "swap_risk")
+        self.assertEqual(res["fitIdleSwapSmall"], "comfortable")
         self.assertEqual(res["swapNormal"], "neutral")
+        self.assertEqual(res["swapIdleHist"], "neutral")
+        self.assertEqual(res["memIdleHist"], "ok")
+        self.assertEqual(res["swapTight"], "warn")
+        self.assertEqual(res["memTight"], "warn")
+        self.assertEqual(res["swapNearFull"], "danger")
+        self.assertEqual(res["memNearFull"], "danger")
         self.assertEqual(res["swapCrit"], "danger")
         self.assertEqual(res["memCrit"], "danger")
         self.assertEqual(res["shortQ4"], "Qwen4 14.0GB")

@@ -5,6 +5,7 @@ import {
   fmtGB,
   fmtPhase,
   isTransitionPhase,
+  memoryTone,
   shortModelName,
   swapTone,
 } from "../lib/format.js";
@@ -56,11 +57,12 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
       return;
     }
 
+    const mTone = memoryTone(sysMem);
     const sTone = swapTone(sysMem);
     const swapUsed = sysMem.swap_used_bytes || 0;
     const swapTotal = sysMem.swap_total_bytes || 0;
 
-    if (sTone === "danger" || sTone === "warn") {
+    if (mTone === "danger" || mTone === "warn") {
       const unloadAction = isLoaded && canManage
         ? Button({
           label: "Unload Model",
@@ -73,11 +75,11 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
         : null;
       nodes.push(
         Card({
-          title: sTone === "danger" ? "High swap / memory pressure" : "Elevated swap or memory usage",
-          subtitle: sTone === "danger"
+          title: mTone === "danger" ? "High memory pressure" : "Memory usage elevated",
+          subtitle: mTone === "danger"
             ? "macOS is under heavy memory pressure. Unload the model or switch to a smaller split to avoid slow disk swapping."
-            : "System swap is active. Watch available headroom before switching to a larger model.",
-          tone: sTone === "danger" ? "danger" : "warn",
+            : "Unified memory headroom is getting tight. Watch available RAM before switching to a larger model.",
+          tone: mTone === "danger" ? "danger" : "warn",
           action: unloadAction,
         }),
       );
@@ -130,7 +132,7 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
         title: "macOS Swap",
         action: Badge({
           label: swapUsed > 0 ? fmtBytes(swapUsed) : "0 MB",
-          tone: sTone === "neutral" ? "ok" : sTone,
+          tone: sTone === "neutral" ? (swapUsed > 0 ? "neutral" : "ok") : sTone,
         }),
         children: [
           Card({
@@ -144,7 +146,9 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
                 ],
                 note: swapUsed === 0
                   ? "No swap in use. Model fits cleanly in unified RAM."
-                  : `Free swap: ${fmtBytes(sysMem.swap_free_bytes || 0)}. Keep swap near zero for steady tok/s.`,
+                  : sTone === "neutral"
+                    ? `Free swap: ${fmtBytes(sysMem.swap_free_bytes || 0)}. Memory pressure is normal; macOS keeps idle swap pages on disk until needed.`
+                    : `Free swap: ${fmtBytes(sysMem.swap_free_bytes || 0)}. Keep swap near zero for steady tok/s.`,
               }),
             ],
           }),
