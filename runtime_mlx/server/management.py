@@ -44,7 +44,7 @@ from ..service import ServiceConfig, check_external_volumes
 from .protocols import EFFORTS, RequestError, _qwen4_effort, server_log
 
 SUPPORTED_SERVE_FORMATS: frozenset[str] = frozenset(
-    {"inkling2-packed", "qwen4-packed-1", MLX_LM_FORMAT, *NANO_FORMATS}
+    {"inkling2-packed", "qwen4-packed-1", MLX_LM_FORMAT, "fermion-neutrino2", *NANO_FORMATS}
 )
 TRANSITION_PHASES: frozenset[str] = frozenset({"starting", "downloading", "loading", "warming_up", "unloading"})
 

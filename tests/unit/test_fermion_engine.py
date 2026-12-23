@@ -26,6 +26,7 @@ from runtime_mlx.server.fermion_engine import (
     normalize_neutrino2_effort,
 )
 from runtime_mlx.server.management import (
+    SUPPORTED_SERVE_FORMATS,
     _available_efforts_for_engine,
     _normalize_effort_for_engine,
     build_catalog_payload,
@@ -151,6 +152,7 @@ class TestFermionNeutrino2Engine(unittest.TestCase):
         self.assertEqual(resolve_variant_shorthand("neutrino-2"), v)
         self.assertEqual(v.defaults, NEUTRINO2_DEFAULTS)
         self.assertEqual(model_defaults_for_format(FERMION_NEUTRINO2_FORMAT), NEUTRINO2_DEFAULTS)
+        self.assertIn(FERMION_NEUTRINO2_FORMAT, SUPPORTED_SERVE_FORMATS)
 
         class _FakeN2:
             fmt = FERMION_NEUTRINO2_FORMAT
