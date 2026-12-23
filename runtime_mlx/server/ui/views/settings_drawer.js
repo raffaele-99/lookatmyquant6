@@ -96,6 +96,7 @@ export function createSettingsDrawer({
       folderInput.value = "";
       ++mailRevision;
       ++foldersRevision;
+      ++webQuotaRevision;
     },
   });
   drawer.panel.classList.toggle("drawer-panel--wide", true);
@@ -115,8 +116,10 @@ export function createSettingsDrawer({
   let latestIntegrationsAvailable = false;
   let mailDirty = false;
   let foldersDirty = false;
+  let webQuotaDirty = false;
   let mailRevision = 0;
   let foldersRevision = 0;
+  let webQuotaRevision = 0;
   const pendingActions = new Set();
   let mailHasPassword = false;
   let folderPaths = [];
@@ -392,8 +395,113 @@ export function createSettingsDrawer({
     cacheHost,
   );
 
-  // --- Integrations controls (Web status, Mail Proton Bridge/IMAP, Local Folders) ---
-  const webCardHost = h("div", { className: "ui-section" });
+  // --- Integrations controls (Web status + Brave monthly quota, Mail Proton Bridge/IMAP, Local Folders) ---
+  const webBadgeHost = h("span");
+  const webSummaryHost = h("div");
+  const webQuotaMeterHost = h("div");
+  const webQuotaErrEl = h("p", { className: "field__error", hidden: true });
+
+  function markWebQuotaDirty() {
+    ++webQuotaRevision;
+    webQuotaDirty = true;
+    webQuotaErrEl.hidden = true;
+  }
+
+  const webUsedField = NumberField({
+    id: "webQuotaUsed",
+    label: "Used",
+    value: "0",
+    min: 0,
+    max: 10000000,
+    step: 1,
+    inputMode: "numeric",
+    placeholder: "0",
+    onInput: markWebQuotaDirty,
+  });
+
+  const webLimitField = NumberField({
+    id: "webQuotaLimit",
+    label: "Monthly limit",
+    value: "1000",
+    min: 0,
+    max: 10000000,
+    step: 1,
+    inputMode: "numeric",
+    placeholder: "1000",
+    onInput: markWebQuotaDirty,
+  });
+
+  const saveWebQuotaBtn = Button({
+    id: "saveWebQuotaBtn",
+    label: "Save",
+    variant: "primary",
+    size: "sm",
+    disabled: true,
+    onClick: () => runAction(saveWebQuotaBtn, async () => {
+      if (typeof onPatchIntegrations !== "function") return;
+      const usedVal = parseInt(String(webUsedField.control.value || "").trim(), 10);
+      const limitVal = parseInt(String(webLimitField.control.value || "").trim(), 10);
+      if (!Number.isInteger(usedVal) || usedVal < 0 || usedVal > 10000000) {
+        webQuotaErrEl.textContent = "Used must be a whole number (0 or higher).";
+        webQuotaErrEl.hidden = false;
+        return;
+      }
+      if (!Number.isInteger(limitVal) || limitVal < 0 || limitVal > 10000000) {
+        webQuotaErrEl.textContent = "Monthly limit must be a whole number (0 disables cap).";
+        webQuotaErrEl.hidden = false;
+        return;
+      }
+      webQuotaErrEl.hidden = true;
+      const revision = webQuotaRevision;
+      const ok = await onPatchIntegrations({ web: { used: usedVal, monthly_limit: limitVal } });
+      if (ok && revision === webQuotaRevision) webQuotaDirty = false;
+    }),
+  });
+
+  const resetWebQuotaBtn = Button({
+    id: "resetWebQuotaBtn",
+    label: "Reset",
+    variant: "ghost",
+    size: "sm",
+    disabled: true,
+    onClick: () => runAction(resetWebQuotaBtn, async () => {
+      if (typeof onPatchIntegrations !== "function") return;
+      webQuotaErrEl.hidden = true;
+      const revision = webQuotaRevision;
+      const ok = await onPatchIntegrations({ web: { reset: true } });
+      if (ok && revision === webQuotaRevision) webQuotaDirty = false;
+    }),
+  });
+
+  const webQuotaControlsHost = h(
+    "div",
+    { className: "ui-stack", hidden: true },
+    h("div", { className: "field-row" }, webUsedField.root, webLimitField.root),
+    webQuotaErrEl,
+    h("div", { className: "action-row" }, saveWebQuotaBtn, resetWebQuotaBtn),
+  );
+
+  const webCardHost = h(
+    "div",
+    { className: "ui-section" },
+    Card({
+      title: "Web",
+      action: webBadgeHost,
+      children: [webSummaryHost, webQuotaMeterHost, webQuotaControlsHost],
+    }),
+  );
+
+  function fmtQuotaResetDate(epochSec) {
+    const n = Number(epochSec);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    try {
+      const dt = new Date(n * 1000);
+      return dt.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    } catch {
+      return "";
+    }
+  }
+
   const mailBadgeHost = h("span");
   const mailTestResultEl = h("p", { className: "integrations-result", hidden: true });
   const mailPasswordNote = h("span", { className: "field__meta", hidden: true }, "Saved");
@@ -921,9 +1029,11 @@ export function createSettingsDrawer({
         ? "Qwen4 defaults"
         : fam === "lfm3"
           ? "LFM3 defaults"
-          : fam === "mlx_lm"
-            ? "MLX defaults"
-            : "Defaults";
+          : fam === "gemma4"
+            ? "Gemma 4 defaults"
+            : fam === "mlx_lm"
+              ? "MLX defaults"
+              : "Defaults";
     const hasOverrides = ov.temp != null || ov.top_p != null || ov.top_k != null || ov.min_p != null;
     latestHasOverrides = hasOverrides;
 
@@ -1019,22 +1129,63 @@ export function createSettingsDrawer({
     if (state.availableConnectors?.includes("web") ?? toolsAvailable) {
       const searchReady = Boolean(toolsInfo?.web_search_ready);
       const wsEntry = (toolsInfo?.tools || []).find((t) => t.name === "web_search");
+      const quota = integrations?.web?.quota || toolsInfo?.web_search_quota || toolsInfo?.connectors?.web?.quota || null;
       webCardHost.hidden = false;
-      webCardHost.replaceChildren(
-        Card({
-          title: "Web",
-          action: Badge({ label: searchReady ? "Ready" : "Fetch only", tone: searchReady ? "ok" : "neutral" }),
-          children: [
-            KeyValueGrid([
-              { label: "Search", value: searchReady ? (wsEntry?.backend || "Enabled") : "Unconfigured" },
-              { label: "Fetch", value: "HTTP" },
-            ]),
-          ],
-        }),
+      webBadgeHost.replaceChildren(
+        Badge({ label: searchReady ? "Ready" : "Fetch only", tone: searchReady ? "ok" : "neutral" }),
       );
+      webSummaryHost.replaceChildren(
+        KeyValueGrid([
+          { label: "Search", value: searchReady ? (wsEntry?.backend || "Enabled") : "Unconfigured" },
+          { label: "Fetch", value: "HTTP" },
+        ]),
+      );
+
+      if (quota && typeof quota === "object") {
+        const used = Math.max(0, Number(quota.used ?? 0) || 0);
+        const limit = quota.limit != null && Number(quota.limit) > 0 ? Number(quota.limit) : null;
+        const remaining = limit !== null ? Math.max(0, Number(quota.remaining ?? (limit - used))) : null;
+        const ratio = limit ? used / limit : 0;
+        const tone = ratio >= 0.95 ? "danger" : (ratio >= 0.80 ? "warn" : "accent");
+        const resetLabel = fmtQuotaResetDate(quota.reset_at);
+        const noteParts = [];
+        if (quota.source === "brave_headers") noteParts.push("Brave live");
+        if (remaining !== null) noteParts.push(`${remaining.toLocaleString()} left`);
+        else noteParts.push("No monthly cap");
+        if (resetLabel) noteParts.push(`Resets ${resetLabel}`);
+
+        webQuotaMeterHost.hidden = false;
+        webQuotaMeterHost.replaceChildren(
+          MeterBar({
+            label: "Monthly searches",
+            valueText: limit !== null ? `${used.toLocaleString()} / ${limit.toLocaleString()}` : `${used.toLocaleString()} used`,
+            max: limit || Math.max(1, used),
+            segments: [{ value: used, tone }],
+            note: noteParts.join(" · "),
+          }),
+        );
+
+        const showQuotaControls = Boolean(integrationsAvailable);
+        webQuotaControlsHost.hidden = !showQuotaControls;
+        if (showQuotaControls) {
+          if (!webQuotaDirty) {
+            webUsedField.setValue(used);
+            webLimitField.setValue(quota.monthly_limit ?? limit ?? 1000);
+          }
+          webUsedField.setDisabled(!canManage);
+          webLimitField.setDisabled(!canManage);
+          saveWebQuotaBtn.disabled = !canManage || pendingActions.has(saveWebQuotaBtn);
+          resetWebQuotaBtn.disabled = !canManage || pendingActions.has(resetWebQuotaBtn);
+        }
+      } else {
+        webQuotaMeterHost.hidden = true;
+        webQuotaMeterHost.replaceChildren();
+        webQuotaControlsHost.hidden = true;
+      }
     } else {
       webCardHost.hidden = true;
-      webCardHost.replaceChildren();
+      webQuotaMeterHost.replaceChildren();
+      webQuotaControlsHost.hidden = true;
     }
 
     if (!integrationsAvailable || !integrations) {
@@ -1162,6 +1313,8 @@ export function createSettingsDrawer({
       samplingErr.hidden = true;
       mailDirty = false;
       foldersDirty = false;
+      webQuotaDirty = false;
+      webQuotaErrEl.hidden = true;
       mailTestResultEl.hidden = true;
       foldersTestResultEl.hidden = true;
     },

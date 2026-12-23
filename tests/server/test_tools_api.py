@@ -382,3 +382,84 @@ def test_tools_security_tailscale_origin_and_api_key() -> None:
     finally:
         srv_net.shutdown()
         srv_net.server_close()
+
+
+def test_web_search_quota_tracker_and_integrations_api(tmp_path: Path) -> None:
+    """Verify monthly Brave search quota persistence, header capture, rollover, and `/v1/integrations` PATCH."""
+    from runtime_mlx.server.web_tools import SearchQuotaTracker, WebToolExecutor, WebToolsConfig
+
+    usage_file = tmp_path / "web_usage.json"
+    clock = [1798000000.0]  # 2026-12-23 UTC
+    tracker = SearchQuotaTracker(path=usage_file, default_limit=1000, now_fn=lambda: clock[0])
+    snap0 = tracker.snapshot()
+    assert snap0["used"] == 0
+    assert snap0["limit"] == 1000
+    assert snap0["remaining"] == 1000
+    assert snap0["source"] == "tracked"
+
+    # Simulated metered Brave headers (`monthly_limit == 0`) keep local tracked budget while capturing reset_at.
+    snap1 = tracker.record_search(
+        {"X-RateLimit-Limit": "50, 0", "X-RateLimit-Remaining": "49, 0", "X-RateLimit-Reset": "1, 700000"}
+    )
+    assert snap1["used"] == 1
+    assert snap1["remaining"] == 999
+    assert snap1["source"] == "tracked"
+    assert snap1["reset_at"] == int(clock[0]) + 700000
+    assert (usage_file.stat().st_mode & 0o777) == 0o600
+
+    # Reload from disk preserves persisted count & limit.
+    reloaded = SearchQuotaTracker(path=usage_file, default_limit=1000, now_fn=lambda: clock[0])
+    assert reloaded.snapshot()["used"] == 1
+
+    # Capped Brave headers (`monthly_limit > 0`) report exact live Brave counts.
+    snap2 = reloaded.record_search(
+        {"X-RateLimit-Limit": "1, 2000", "X-RateLimit-Remaining": "0, 1750", "X-RateLimit-Reset": "1, 500000"}
+    )
+    assert snap2["source"] == "brave_headers"
+    assert snap2["limit"] == 2000
+    assert snap2["remaining"] == 1750
+    assert snap2["used"] == 250
+
+    # Calendar month rollover resets usage while preserving configured monthly_limit.
+    reloaded.update({"monthly_limit": 1500, "used": 40})
+    clock[0] = 1798761700.0  # 2027-01-01 UTC
+    snap_new_month = reloaded.snapshot()
+    assert snap_new_month["month"] == "2027-01"
+    assert snap_new_month["used"] == 0
+    assert snap_new_month["limit"] == 1500
+    assert snap_new_month["remaining"] == 1500
+
+    # End-to-end `/v1/integrations` GET + PATCH `web` + `/v1/tools` quota exposure.
+    exec_obj = WebToolExecutor(WebToolsConfig(env={"LAMQ_WEB_USAGE_PATH": str(tmp_path / "srv_usage.json")}, which=lambda _: None))
+    srv = _start_server(exec_obj, ui=True, loopback=True)
+    try:
+        port = srv.server_port
+        st_g, _, raw_g = _req(port, "GET", "/v1/integrations")
+        assert st_g == 200
+        data_g = json.loads(raw_g)
+        assert data_g["web"]["quota"]["limit"] == 1000
+        assert data_g["web"]["quota"]["remaining"] == 1000
+
+        st_p, _, raw_p = _req(port, "PATCH", "/v1/integrations", body={"web": {"monthly_limit": 2000, "used": 85}})
+        assert st_p == 200, raw_p
+        data_p = json.loads(raw_p)
+        assert data_p["web"]["quota"]["used"] == 85
+        assert data_p["web"]["quota"]["limit"] == 2000
+        assert data_p["web"]["quota"]["remaining"] == 1915
+
+        st_r, _, raw_r = _req(port, "PATCH", "/v1/integrations", body={"web": {"reset": True}})
+        assert st_r == 200
+        assert json.loads(raw_r)["web"]["quota"]["used"] == 0
+        assert json.loads(raw_r)["web"]["quota"]["remaining"] == 2000
+
+        st_bad, _, _ = _req(port, "PATCH", "/v1/integrations", body={"web": {"monthly_limit": -5}})
+        assert st_bad == 400
+
+        st_t, _, raw_t = _req(port, "GET", "/v1/tools")
+        assert st_t == 200
+        tools_data = json.loads(raw_t)
+        assert tools_data["web_search_quota"]["limit"] == 2000
+        assert tools_data["connectors"]["web"]["quota"]["remaining"] == 2000
+    finally:
+        srv.shutdown()
+        srv.server_close()

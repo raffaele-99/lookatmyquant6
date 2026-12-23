@@ -40,9 +40,10 @@ const TEXT_MIME_EXACT = new Set([
   "image/svg+xml",
 ]);
 
+export const IMAGE_ACCEPT_ATTR = "image/*";
 export const TEXT_ACCEPT_ATTR =
   "text/*,.txt,.md,.json,.jsonl,.yaml,.yml,.toml,.xml,.csv,.tsv,.py,.js,.mjs,.ts,.tsx,.jsx,.swift,.rs,.go,.c,.h,.cpp,.hpp,.html,.css,.sql,.sh,.log,.diff,.patch";
-export const ALL_ACCEPT_ATTR = `image/*,${TEXT_ACCEPT_ATTR}`;
+export const ALL_ACCEPT_ATTR = `${IMAGE_ACCEPT_ATTR},${TEXT_ACCEPT_ATTR}`;
 
 let attIdSeq = 0;
 

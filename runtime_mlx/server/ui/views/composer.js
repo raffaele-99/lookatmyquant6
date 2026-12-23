@@ -1,4 +1,4 @@
-import { ALL_ACCEPT_ATTR, TEXT_ACCEPT_ATTR, isSafeImageDataUrl } from "../lib/attachments.js";
+import { ALL_ACCEPT_ATTR, IMAGE_ACCEPT_ATTR, TEXT_ACCEPT_ATTR, isSafeImageDataUrl } from "../lib/attachments.js";
 import { h, icon } from "../lib/dom.js";
 import { fmtBytes, fmtPhase, isTransitionPhase, shortModelName } from "../lib/format.js";
 import { createMotionSlot, prefersReducedMotion } from "../lib/viewport.js";
@@ -113,12 +113,20 @@ export function createComposer(rootEl, {
     },
   });
 
+  function isTouchPhone() {
+    try {
+      return Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
+    } catch {
+      return false;
+    }
+  }
+
   const fileInput = h("input", {
     id: "composerFileInput",
     type: "file",
     className: "sr-only",
     multiple: true,
-    accept: ALL_ACCEPT_ATTR,
+    accept: isTouchPhone() ? IMAGE_ACCEPT_ATTR : ALL_ACCEPT_ATTR,
     tabIndex: -1,
     "aria-hidden": "true",
     onChange: (e) => {
@@ -772,10 +780,19 @@ export function createComposer(rootEl, {
     lastStreamingRendered = nextStreaming;
 
     const attachDisabled = Boolean(concealed) || connection !== "ready" || Boolean(actionInFlight);
+    const phonePicker = isTouchPhone();
     attachBtn.disabled = attachDisabled;
-    attachBtn.title = visionSupported === false ? "Attach text or code file" : "Attach image or file";
-    attachBtn.setAttribute("aria-label", visionSupported === false ? "Attach file" : "Attach files");
-    fileInput.setAttribute("accept", visionSupported === false ? TEXT_ACCEPT_ATTR : ALL_ACCEPT_ATTR);
+    attachBtn.title = phonePicker
+      ? "Attach photos"
+      : (visionSupported === false ? "Attach text or code file" : "Attach image or file");
+    attachBtn.setAttribute(
+      "aria-label",
+      phonePicker ? "Attach photos" : (visionSupported === false ? "Attach file" : "Attach files"),
+    );
+    fileInput.setAttribute(
+      "accept",
+      phonePicker ? IMAGE_ACCEPT_ATTR : (visionSupported === false ? TEXT_ACCEPT_ATTR : ALL_ACCEPT_ATTR),
+    );
 
     const visibleAttachments = concealed ? [] : (Array.isArray(attachments) ? attachments : []);
     renderAttachments(visibleAttachments, { disabled: Boolean(actionInFlight), visionSupported });

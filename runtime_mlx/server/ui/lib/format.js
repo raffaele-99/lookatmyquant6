@@ -179,7 +179,7 @@ export function shortModelName(modelId, modelSpec) {
     .replace(/^Qwen4-35B-A3B-LookAtMyQuant-/, "Qwen4 ")
     .replace(/^Mistral-5-Nano-LookAtMyQuant-/, "Mistral 5 ")
     .replace(/^LFM3-([0-9.]+B)(?:-MLX)?(?:-(?:4|6|8)bit)?$/i, "LFM3 $1")
-    .replace(/^gemma-4-([a-z0-9-]+?)(?:-it)?(?:-(?:OptiQ|qat))?(?:-(?:4|8)bit)?$/i, "Gemma 4 $1")
+    .replace(/^gemma-4-([a-z0-9-]+?)(?:-it)?(?:-(?:OptiQ|qat))?(?:-(?:4|8)bit)?$/i, (_, sz) => `Gemma 4 ${sz.toUpperCase()}`)
     .replace(/-FullTable$/, " FT");
 }
 

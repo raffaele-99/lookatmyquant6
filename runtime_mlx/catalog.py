@@ -281,6 +281,16 @@ class MlxLmVariant:
 
 SMALL_MLX_CATALOG: tuple[MlxLmVariant, ...] = (
     MlxLmVariant(
+        repo_id="mlx-community/gemma-4-e4b-it-4bit",
+        short_name="Gemma 4 E4B",
+        display_name="Gemma 4 E4B (4-bit MLX)",
+        peak_memory_gb=5.2,
+        disk_gb=5.18,
+        family="gemma4",
+        summary="Compact 4B conversational assistant in 4-bit MLX. Natural everyday chat and native tool calling in ~5 GB RAM.",
+        supports_vision=False,
+    ),
+    MlxLmVariant(
         repo_id="LiquidAI/LFM3-1.7B-MLX-8bit",
         short_name="LFM3 1.7B",
         display_name="LFM3 1.7B (8-bit MLX)",
@@ -581,6 +591,11 @@ def resolve_variant_shorthand(spec: str) -> Qwen4Variant | Mistral5Variant | Mlx
         "lfm3-1.7b": "LiquidAI/LFM3-1.7B-MLX-8bit",
         "lfm3-8bit": "LiquidAI/LFM3-1.7B-MLX-8bit",
         "lfm3-1.7b-8bit": "LiquidAI/LFM3-1.7B-MLX-8bit",
+        "gemma4": "mlx-community/gemma-4-e4b-it-4bit",
+        "gemma4-e4b": "mlx-community/gemma-4-e4b-it-4bit",
+        "gemma-4-e4b": "mlx-community/gemma-4-e4b-it-4bit",
+        "gemma4-e4b-4bit": "mlx-community/gemma-4-e4b-it-4bit",
+        "e4b": "mlx-community/gemma-4-e4b-it-4bit",
     }
     mlx_repo = mlx_aliases.get(key)
     return _MLX_LM_BY_REPO.get(mlx_repo) if mlx_repo else None

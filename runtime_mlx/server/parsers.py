@@ -27,6 +27,17 @@ _THINK_END_TAGS = ("</think>",)
 _TEXT_OPEN_TAGS = ("<think>", "<tool_call>")
 _TEXT_OPEN_TAGS_NO_TOOLS = ("<think>",)
 
+_GEMMA4_THINK_OPEN = "<|channel>thought"
+_GEMMA4_THINK_CLOSE = "<channel|>"
+_GEMMA4_TOOL_OPEN = "<|tool_call>"
+_GEMMA4_TOOL_CLOSE = "<tool_call|>"
+_GEMMA4_TURN_END = "<turn|>"
+_GEMMA4_THINK_END_TAGS = (_GEMMA4_THINK_CLOSE, _GEMMA4_TURN_END)
+_GEMMA4_TEXT_OPEN_TAGS = (_GEMMA4_THINK_OPEN, _GEMMA4_TOOL_OPEN, _GEMMA4_TURN_END)
+_GEMMA4_TEXT_OPEN_TAGS_NO_TOOLS = (_GEMMA4_THINK_OPEN, _GEMMA4_TURN_END)
+_GEMMA4_STR_RE = re.compile(r'<\|"\|>(.*?)<\|"\|>', re.DOTALL)
+_GEMMA4_KEY_RE = re.compile(r"(?<=[{,])\s*([A-Za-z_]\w*)\s*:")
+
 
 def _reject_json_constant(value: str):
     """Reject NaN/Infinity constants during JSON decoding."""
@@ -460,6 +471,233 @@ class Qwen4OutputParser:
         """Consume one generated token ID and return parsed events."""
         out: list = []
         if self.done or self._handle_special_token(t, out):
+            return out
+        self.pending.append(t)
+        s = self._dec(self.pending)
+        if s and not s.endswith("\ufffd"):
+            self.pending = []
+            self._append_decoded(s)
+            self._drain(out, final=False)
+        return out
+
+    def close(self) -> list:
+        """Flush any buffered text at stream completion."""
+        out: list = []
+        self._flush_pending_to_buf()
+        self._drain(out, final=True)
+        return out
+
+
+def _gemma4_args_to_json(text: str) -> str:
+    """Convert Gemma 4 `call:fn{key:<|"|>val<|"|>}` argument map into strict JSON."""
+    strings: list[str] = []
+
+    def _capture(match: re.Match[str]) -> str:
+        strings.append(match.group(1))
+        return f"\x00{len(strings) - 1}\x00"
+
+    masked = _GEMMA4_STR_RE.sub(_capture, text)
+    quoted = _GEMMA4_KEY_RE.sub(r'"\1":', masked)
+    for idx, val in enumerate(strings):
+        quoted = quoted.replace(f"\x00{idx}\x00", json.dumps(val, ensure_ascii=False))
+    return quoted
+
+
+def _extract_gemma4_calls(body: str) -> list[tuple[str, dict[str, Any]]]:
+    """Extract one or more `call:name{...}` blocks with balanced braces and `<|"|>` strings."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    pos = 0
+    n = len(body)
+    prefix_re = re.compile(r"call:([\w.-]+)\s*\{")
+    while pos < n:
+        match = prefix_re.search(body, pos)
+        if match is None:
+            break
+        name = match.group(1)
+        brace_start = match.end() - 1
+        depth = 0
+        in_str = False
+        i = brace_start
+        while i < n:
+            if body.startswith('<|"|>', i):
+                in_str = not in_str
+                i += 5
+                continue
+            if not in_str:
+                ch = body[i]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        raw_args = body[brace_start : i + 1]
+                        try:
+                            args = json.loads(_gemma4_args_to_json(raw_args), parse_constant=_reject_json_constant)
+                        except (ValueError, RecursionError):
+                            args = None
+                        if isinstance(args, dict):
+                            calls.append((name, args))
+                        pos = i + 1
+                        break
+            i += 1
+        else:
+            break
+    return calls
+
+
+class Gemma4OutputParser:
+    """Streaming parser for Gemma 4 `<|channel>thought...<channel|>` and `<|tool_call>call:...<tool_call|>` blocks."""
+
+    def __init__(self, tokenizer: Any, eos_ids: set[int], tool_names: set[str]) -> None:
+        self.tok = tokenizer
+        self.eos_ids = set(eos_ids)
+        self.tool_names = set(tool_names)
+        self.state = "text"
+        self.pending: list[int] = []
+        self.buf = ""
+        self.tool_buf = StringIO()
+        self._tool_tail = ""
+        self._tool_has_close = False
+        self._strip_think_nl = False
+        self.done = False
+        self.finish = "stop"
+
+    def _dec(self, toks: list[int]) -> str:
+        return _decode_tokens(self.tok, toks)
+
+    def _write_tool_text(self, text: str) -> None:
+        if not text:
+            return
+        self.tool_buf.write(text)
+        window = self._tool_tail + text
+        if _GEMMA4_TOOL_CLOSE in window:
+            self._tool_has_close = True
+        self._tool_tail = window[-len(_GEMMA4_TOOL_CLOSE) :]
+
+    def _append_decoded(self, text: str) -> None:
+        if self.state == "tool":
+            self._write_tool_text(text)
+        else:
+            self.buf += text
+
+    def _flush_pending_to_buf(self) -> None:
+        if not self.pending:
+            return
+        s = self._dec(self.pending).replace("\ufffd", "")
+        self.pending = []
+        if s:
+            self._append_decoded(s)
+
+    def _finish_tool(self, body: str, out: list) -> None:
+        if self.tool_names:
+            for name, args in _extract_gemma4_calls(body):
+                event = _make_tool_call_event(name, args, self.tool_names)
+                if event is not None:
+                    out.append(event)
+                    self.finish = "tool_calls"
+        self.tool_buf = StringIO()
+        self._tool_tail = ""
+        self._tool_has_close = False
+        self.state = "text"
+
+    def _drain_thinking(self, out: list, *, final: bool) -> bool:
+        if self._strip_think_nl and self.buf:
+            if self.buf.startswith("\n"):
+                self.buf = self.buf[1:]
+            self._strip_think_nl = False
+        close_idx = self.buf.find(_GEMMA4_THINK_CLOSE)
+        turn_idx = self.buf.find(_GEMMA4_TURN_END)
+        candidates = [
+            (i, tag)
+            for i, tag in ((close_idx, _GEMMA4_THINK_CLOSE), (turn_idx, _GEMMA4_TURN_END))
+            if i != -1
+        ]
+        if candidates:
+            idx, tag = min(candidates, key=lambda x: x[0])
+            if idx > 0:
+                out.append(("reasoning", self.buf[:idx]))
+            self.buf = self.buf[idx + len(tag) :]
+            if tag == _GEMMA4_TURN_END:
+                self.done = True
+                self.buf = ""
+                return False
+            self.state = "text"
+            return True
+        hold = 0 if final else _trailing_partial_tag_len(self.buf, _GEMMA4_THINK_END_TAGS)
+        emit_s = self.buf[: len(self.buf) - hold]
+        if emit_s:
+            out.append(("reasoning", emit_s))
+        self.buf = self.buf[len(self.buf) - hold :]
+        return False
+
+    def _drain_text(self, out: list, *, final: bool) -> bool:
+        th_idx = self.buf.find(_GEMMA4_THINK_OPEN)
+        tc_idx = self.buf.find(_GEMMA4_TOOL_OPEN) if self.tool_names else -1
+        turn_idx = self.buf.find(_GEMMA4_TURN_END)
+        candidates = [
+            (i, tag)
+            for i, tag in (
+                (th_idx, _GEMMA4_THINK_OPEN),
+                (tc_idx, _GEMMA4_TOOL_OPEN),
+                (turn_idx, _GEMMA4_TURN_END),
+            )
+            if i != -1
+        ]
+        if candidates:
+            idx, tag = min(candidates, key=lambda x: x[0])
+            if idx > 0:
+                out.append(("content", self.buf[:idx]))
+            self.buf = self.buf[idx + len(tag) :]
+            if tag == _GEMMA4_TURN_END:
+                self.done = True
+                self.buf = ""
+                return False
+            if tag == _GEMMA4_THINK_OPEN:
+                self.state = "thinking"
+                self._strip_think_nl = True
+            else:
+                self.state = "tool"
+            return True
+        open_tags = _GEMMA4_TEXT_OPEN_TAGS if self.tool_names else _GEMMA4_TEXT_OPEN_TAGS_NO_TOOLS
+        hold = 0 if final else _trailing_partial_tag_len(self.buf, open_tags)
+        emit_s = self.buf[: len(self.buf) - hold]
+        if emit_s:
+            out.append(("content", emit_s))
+        self.buf = self.buf[len(self.buf) - hold :]
+        return False
+
+    def _drain_tool(self, out: list, *, final: bool) -> bool:
+        if self.buf:
+            self._write_tool_text(self.buf)
+            self.buf = ""
+        if not self._tool_has_close and not final:
+            return False
+        body, end, self.buf = self.tool_buf.getvalue().partition(_GEMMA4_TOOL_CLOSE)
+        if end or final:
+            self._finish_tool(body, out)
+        return bool(end)
+
+    def _drain(self, out: list, *, final: bool = False) -> None:
+        while not self.done and (self.buf or (self.state == "tool" and (final or self._tool_has_close))):
+            if self.state == "thinking":
+                if not self._drain_thinking(out, final=final):
+                    return
+            elif self.state == "text":
+                if not self._drain_text(out, final=final):
+                    return
+            elif self.state == "tool":
+                if not self._drain_tool(out, final=final):
+                    return
+
+    def feed(self, t: int) -> list:
+        """Consume one generated token ID and return parsed events."""
+        out: list = []
+        if self.done:
+            return out
+        if t in self.eos_ids:
+            self._flush_pending_to_buf()
+            self._drain(out, final=True)
+            self.done = True
             return out
         self.pending.append(t)
         s = self._dec(self.pending)

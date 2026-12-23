@@ -3332,6 +3332,7 @@ const mailNotePresent = settings.el.textDump().includes("Requires Proton Mail Br
 // Save Mail without typing password -> payload must omit password so server preserves saved one.
 const intPane = settings.el.querySelectorAll(".settings-pane")[3];
 const findBtn = (root, lbl) => {{
+  if (root.hidden) return null;
   if (root.localName === "button" && root.textDump().trim() === lbl) return root;
   for (const c of root.children) if (c instanceof El) {{ const h = findBtn(c, lbl); if (h) return h; }}
   return null;
@@ -4483,6 +4484,247 @@ print(JSON.stringify({{
         self.assertEqual(res["scrollWhenScrolledUp"], 120)
         self.assertEqual(res["timersAfterCopy2"], 1)
         self.assertEqual(res["timersAfterDispose"], 0)
+
+    def test_phone_photos_picker_gemma4_label_and_web_quota_ui(self) -> None:
+        """Phone touch attach button uses `image/*` for iOS Photos picker, Gemma 4 formats cleanly, and Web quota updates."""
+        fmt_mod = (UI_DIR / "lib" / "format.js").as_posix()
+        composer_mod = (UI_DIR / "views" / "composer.js").as_posix()
+        settings_mod = (UI_DIR / "views" / "settings_drawer.js").as_posix()
+        script = f"""
+class El {{
+  constructor(tag, id = "") {{
+    this.localName = tag ? tag.toLowerCase() : "";
+    this.tagName = tag;
+    this.id = id;
+    this.className = "";
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = "";
+    this.accept = "";
+    this.validity = {{ valid: true }};
+    this.isConnected = true;
+    this.classList = {{
+      toggle: (cls, force) => {{
+        const parts = new Set(this.className.split(" ").filter(Boolean));
+        const want = force === undefined ? !parts.has(cls) : Boolean(force);
+        if (want) parts.add(cls); else parts.delete(cls);
+        this.className = [...parts].join(" ");
+      }},
+      contains: (cls) => this.className.split(" ").includes(cls),
+    }};
+  }}
+  get firstElementChild() {{ return this.children.find((c) => c instanceof El) || null; }}
+  get lastElementChild() {{ return [...this.children].reverse().find((c) => c instanceof El) || null; }}
+  get textContent() {{ return this.textDump(); }}
+  set textContent(v) {{ this.children = v ? [String(v)] : []; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); if (k === "id") this.id = String(v); if (k === "class") this.className = String(v); if (k === "accept") this.accept = String(v); }}
+  getAttribute(k) {{ return k === "accept" ? (this.accept || this.attrs[k] || null) : (this.attrs[k] ?? null); }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
+  addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
+  removeEventListener() {{}}
+  focus() {{}}
+  remove() {{ this.removed = true; }}
+  contains(t) {{ return t === this || this.children.some((c) => c instanceof El && c.contains(t)); }}
+  querySelector(sel) {{
+    if (sel.startsWith("#") && this.id === sel.slice(1)) return this;
+    if (sel.startsWith(".") && this.className.split(" ").includes(sel.slice(1))) return this;
+    for (const c of this.children) {{
+      if (c instanceof El) {{
+        const hit = c.querySelector(sel);
+        if (hit) return hit;
+      }}
+    }}
+    return null;
+  }}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof El) this.children.push(item);
+      else if (item !== null && item !== undefined) this.children.push(String(item));
+    }}
+  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+  textDump() {{
+    const parts = [];
+    for (const c of this.children) parts.push(c instanceof El ? c.textDump() : String(c));
+    return parts.filter(Boolean).join(" ");
+  }}
+}}
+
+let coarse = true;
+globalThis.Node = El;
+globalThis.HTMLElement = El;
+globalThis.document = {{
+  activeElement: null,
+  getElementById: () => null,
+  querySelector: () => null,
+  createElement: (t) => new El(t),
+  createElementNS: (_ns, t) => new El(t),
+  createTextNode: (s) => String(s),
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+globalThis.window = {{
+  matchMedia: (q) => ({{
+    matches: q.includes("pointer: coarse") ? coarse : false,
+    media: q,
+    addEventListener() {{}},
+    removeEventListener() {{}},
+  }}),
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+globalThis.queueMicrotask = (fn) => fn();
+
+import {{ shortModelName }} from "{fmt_mod}";
+import {{ createComposer }} from "{composer_mod}";
+import {{ createSettingsDrawer }} from "{settings_mod}";
+
+const click = (el) => {{ for (const fn of (el?.listeners?.click || [])) fn({{ target: el, preventDefault() {{}} }}); }};
+const fireInput = (el) => {{ for (const fn of (el?.listeners?.input || [])) fn({{ target: el }}); }};
+
+// 1. Short model label formatting for Gemma 4 & LFM3.
+const labels = {{
+  gemma: shortModelName("gemma-4-e4b-it-4bit"),
+  lfm3: shortModelName("LFM3-1.7B-MLX-8bit"),
+}};
+
+// 2. Coarse pointer (iPhone Safari) forces accept="image/*" for native Photos picker.
+const composerRoot = new El("div");
+const comp = createComposer(composerRoot, {{
+  onSubmit() {{}},
+  onInput() {{}},
+  onStop() {{}},
+  onReadReply() {{}},
+  onStartFreshWithDraft() {{}},
+  onOpenModels() {{}},
+  onEffortChange() {{}},
+  onToggleTools() {{}},
+  onAttachFiles() {{}},
+}});
+const baseCtrl = {{
+  connection: "ready",
+  identity: {{ model: "gemma-4-e4b-it-4bit" }},
+  managementAvailable: true,
+  availableEfforts: ["off", "high"],
+  activeEffort: "off",
+  serverDefaultEffort: "off",
+  toolsAvailable: false,
+  toolsInfo: null,
+  toolsEnabled: false,
+  isStreaming: false,
+  concealed: false,
+  showReadReply: false,
+}};
+comp.renderControls({{ ...baseCtrl, status: {{ phase: "ready", model_id: "gemma-4-e4b-it-4bit", vision_supported: false }}, visionSupported: false }});
+const phoneAcceptNonVision = comp.fileInput.accept;
+const phoneAriaLabel = comp.attachBtn.attrs["aria-label"];
+
+// Desktop (pointer: fine) preserves text-only / all accept switching.
+coarse = false;
+comp.renderControls({{ ...baseCtrl, status: {{ phase: "ready", model_id: "gemma-4-e4b-it-4bit", vision_supported: false }}, visionSupported: false }});
+const desktopAcceptNonVision = comp.fileInput.accept;
+comp.renderControls({{ ...baseCtrl, status: {{ phase: "ready", model_id: "Qwen4-11.8GB", vision_supported: true }}, visionSupported: true }});
+const desktopAcceptVision = comp.fileInput.accept;
+
+// 3. Settings -> Integrations -> Web monthly Brave search quota card & Save/Reset.
+const patched = [];
+const settings = createSettingsDrawer({{
+  initialPrefs: {{ theme: "system", maxTokens: "", systemPrompt: "" }},
+  confirmDialog: {{ confirm: async () => true }},
+  onPatchSettings: async () => true,
+  onClearCache: async () => {{}},
+  onPatchIntegrations: async (p) => {{ patched.push(p); return true; }},
+  onTestIntegration: async () => ({{ ok: true, message: "OK" }}),
+  onPrefsChange() {{}},
+  onClose() {{}},
+}});
+settings.open({{ immediate: true }});
+settings.render({{
+  connection: "ready",
+  identity: {{ model: "gemma-4-e4b-it-4bit" }},
+  modelContext: 131072,
+  turnCount: 0,
+  managementAvailable: true,
+  integrationsAvailable: true,
+  toolsAvailable: true,
+  availableConnectors: ["web"],
+  toolsInfo: {{
+    web_search_ready: true,
+    tools: [{{ name: "web_search", available: true, backend: "bxs_cli" }}],
+  }},
+  integrations: {{
+    web: {{
+      available: true,
+      backend: "bxs_cli",
+      quota: {{
+        month: "2026-12",
+        used: 42,
+        limit: 1000,
+        remaining: 958,
+        monthly_limit: 1000,
+        source: "tracked",
+        reset_at: 1798761600,
+      }},
+    }},
+    mail: {{ enabled: false, available: false, host: "127.0.0.1", port: 1143, tls: "starttls", username: "", has_password: false }},
+    folders: {{ enabled: false, available: false, folders: [] }},
+  }},
+  status: {{ phase: "ready", management_enabled: true }},
+  settings: {{
+    management_enabled: true,
+    model_defaults: {{ family: "gemma4", sampling: {{ temp: 1.0, top_p: 0.95, top_k: 64, min_p: 0 }} }},
+    sampling: {{ effective: {{}}, overrides: {{}}, model_defaults: {{}} }},
+  }},
+}});
+
+const fullText = settings.el.textDump();
+const usedInput = settings.el.querySelector("#webQuotaUsed");
+const limitInput = settings.el.querySelector("#webQuotaLimit");
+usedInput.value = "120";
+fireInput(usedInput);
+limitInput.value = "2000";
+fireInput(limitInput);
+
+click(settings.el.querySelector("#saveWebQuotaBtn"));
+for (let i = 0; i < 6; i++) await Promise.resolve();
+click(settings.el.querySelector("#resetWebQuotaBtn"));
+for (let i = 0; i < 6; i++) await Promise.resolve();
+
+settings.destroy();
+comp.destroy();
+
+print(JSON.stringify({{
+  labels,
+  phoneAcceptNonVision,
+  phoneAriaLabel,
+  desktopAcceptNonVision,
+  desktopAcceptVision,
+  hasQuotaText: fullText.includes("Monthly searches") && fullText.includes("42 / 1,000") && fullText.includes("958 left"),
+  hasGemmaBadge: fullText.includes("Gemma 4 defaults"),
+  patched,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["labels"], {"gemma": "Gemma 4 E4B", "lfm3": "LFM3 1.7B"})
+        self.assertEqual(res["phoneAcceptNonVision"], "image/*")
+        self.assertEqual(res["phoneAriaLabel"], "Attach photos")
+        self.assertNotIn("image/*", res["desktopAcceptNonVision"])
+        self.assertIn("image/*", res["desktopAcceptVision"])
+        self.assertIn(".md", res["desktopAcceptVision"])
+        self.assertTrue(res["hasQuotaText"])
+        self.assertTrue(res["hasGemmaBadge"])
+        self.assertEqual(
+            res["patched"],
+            [
+                {"web": {"used": 120, "monthly_limit": 2000}},
+                {"web": {"reset": True}},
+            ],
+        )
 
 
 if __name__ == "__main__":

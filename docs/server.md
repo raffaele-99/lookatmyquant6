@@ -148,9 +148,13 @@ These endpoints configure optional, read-only on-device connectors for Mail (IMA
 Configuration persists in `integrations.json` with `0o600` permissions beside `config.json`.
 Override the file path with `LAMQ_INTEGRATIONS_PATH`.
 
-- `GET /v1/integrations`: Return current Mail and Local Folders settings and availability. Stored passwords are never returned.
-- `PATCH /v1/integrations`: Update Mail or Local Folders settings on loopback. Also accepts `POST /v1/integrations`.
+- `GET /v1/integrations`: Return current Web search quota, Mail, and Local Folders settings. Stored passwords are never returned.
+- `PATCH /v1/integrations`: Update Web monthly quota, Mail, or Local Folders settings on loopback. Also accepts `POST /v1/integrations`.
 - `POST /v1/integrations/test`: Test Mail IMAP login or Local Folders readability on loopback.
+
+Web search tracks monthly query usage in `web_usage.json` with `0o600` permissions beside `integrations.json`.
+Override the usage file path with `LAMQ_WEB_USAGE_PATH`.
+When the Brave Search API returns positive monthly rate-limit headers, the tracker reflects live Brave counts automatically.
 
 Mail defaults to Proton Mail Bridge on `127.0.0.1:1143` using `STARTTLS`.
 Mail opens mailboxes read-only with `EXAMINE` and reads messages with `BODY.PEEK[]`.

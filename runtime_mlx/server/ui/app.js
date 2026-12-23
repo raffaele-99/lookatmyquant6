@@ -566,6 +566,9 @@ const chat = createChatController({
   },
   onRunStateChange: ({ conversationId, runId, active }) => {
     updateConversationRunFlag(conversationId, runId, active);
+    if (!active && settingsDrawer.isOpen() && store.get().integrationsAvailable) {
+      refreshIntegrations();
+    }
     if (!active && conversationId && store.get().conversationsAvailable) {
       const sessionNonce = convSessionNonce;
       api.getConversation(conversationId)

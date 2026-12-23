@@ -30,7 +30,7 @@ from ..common.mlx_lm_adapter import (
 )
 from ..mistral5 import FORMATS as NANO_FORMATS
 
-from .parsers import OutputParser, Qwen4OutputParser, SPECIAL
+from .parsers import Gemma4OutputParser, OutputParser, Qwen4OutputParser, SPECIAL
 from .protocols import (
     EFFORTS,
     ClientGone,
@@ -85,7 +85,7 @@ def _collect_qwen4_eos_ids(path: Path, tok: Any, hf: Any) -> set[int]:
     convert_fn = getattr(hf, "convert_tokens_to_ids", None)
     unk = getattr(hf, "unk_token_id", None)
     if convert_fn is not None:
-        for special_eos in ("<|im_end|>", "<|endoftext|>"):
+        for special_eos in ("<|im_end|>", "<|endoftext|>", "<turn|>", "<end_of_turn>"):
             tid = convert_fn(special_eos)
             if isinstance(tid, int) and tid >= 0 and (unk is None or tid != unk):
                 eos.add(tid)
@@ -498,9 +498,10 @@ class Engine:
         except Exception:
             pass
 
+        tc = loaded_cfg.get("text_config", loaded_cfg) if isinstance(loaded_cfg, dict) else {}
         max_pos = int(
             getattr(getattr(self.m, "config", None), "max_position_embeddings", None)
-            or loaded_cfg.get("max_position_embeddings")
+            or (tc.get("max_position_embeddings") if isinstance(tc, dict) else None)
             or args.context
         )
         if args.context > max_pos:
@@ -632,7 +633,7 @@ class Engine:
                     direct_ids = [int(x) for x in direct]
                     enc_ids = [int(x) for x in encode_fn(rendered, add_special_tokens=False)]
                     if enc_ids == direct_ids:
-                        for cand in ("<|im_start|>", "<|message_user|>", "<|message_model|>"):
+                        for cand in ("<|im_start|>", "<|turn>", "<|message_user|>", "<|message_model|>"):
                             if cand not in rendered:
                                 continue
                             c_ids = [int(x) for x in encode_fn(cand, add_special_tokens=False)]
@@ -731,14 +732,14 @@ class Engine:
             effort = _number({"reasoning_effort": effort}, "reasoning_effort", self.args.reasoning_effort, low=0, high=0.99)
         if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
             effort = _qwen4_effort(effort)
-        elif getattr(self, "fmt", None) == MLX_LM_FORMAT and getattr(self, "model_type", None) == "lfm3":
+        elif getattr(self, "fmt", None) == MLX_LM_FORMAT and getattr(self, "model_type", None) in ("lfm3", "gemma4"):
             effort = "off" if effort in ("off", "none") else "high"
         elif effort == "off":
             effort = "none"
         add_prompt = req.get("add_generation_prompt", True)
         if type(add_prompt) is not bool:
             raise RequestError(400, "add_generation_prompt must be a boolean")
-        if getattr(self, "fmt", None) == MLX_LM_FORMAT and getattr(self, "model_type", None) == "lfm3":
+        if getattr(self, "fmt", None) == MLX_LM_FORMAT and getattr(self, "model_type", None) in ("lfm3", "gemma4"):
             kw: dict[str, Any] = dict(
                 tokenize=tokenize,
                 add_generation_prompt=add_prompt,
@@ -1228,16 +1229,19 @@ class Engine:
                 return dt
             return 0.0
 
-        starts_in_think = (
-            getattr(self, "model_type", None) == "lfm3" and job["effort"] not in ("off", "none")
-        )
-        parser = Qwen4OutputParser(
-            self.hf,
-            self.eos_ids,
-            job["tool_names"],
-            starts_in_think=starts_in_think,
-            tool_schemas=job.get("tool_schemas"),
-        )
+        if getattr(self, "model_type", None) == "gemma4":
+            parser: Any = Gemma4OutputParser(self.hf, self.eos_ids, job["tool_names"])
+        else:
+            starts_in_think = (
+                getattr(self, "model_type", None) == "lfm3" and job["effort"] not in ("off", "none")
+            )
+            parser = Qwen4OutputParser(
+                self.hf,
+                self.eos_ids,
+                job["tool_names"],
+                starts_in_think=starts_in_think,
+                tool_schemas=job.get("tool_schemas"),
+            )
         n_gen, finish = 0, None
         gen = None
         with cap_ctx:

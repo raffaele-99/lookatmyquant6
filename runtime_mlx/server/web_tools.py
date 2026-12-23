@@ -27,6 +27,7 @@ import time
 import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
@@ -56,6 +57,8 @@ MAX_ERROR_SNIPPET_CHARS = 1000
 DEFAULT_MAX_CONCURRENT_TOOLS = 4
 SEMAPHORE_ACQUIRE_TIMEOUT = 5.0
 DEFAULT_BRAVE_BASE_URL = "https://api.search.brave.com"
+DEFAULT_BRAVE_MONTHLY_LIMIT = 1000
+MAX_MONTHLY_SEARCH_LIMIT = 10_000_000
 
 TOOL_NAMES: tuple[str, ...] = ("web_search", "web_fetch")
 
@@ -253,6 +256,7 @@ class WebToolsConfig:
     max_redirects: int = MAX_REDIRECTS
     max_lines: int = DEFAULT_MAX_LINES
     max_bytes: int = DEFAULT_MAX_BYTES
+    usage_path: Any = _UNSET
     ssl_context: ssl.SSLContext | None = None
 
 
@@ -1470,6 +1474,252 @@ def _build_brave_goggles(include_sites: list[str], exclude_sites: list[str]) -> 
     return None
 
 
+def default_web_usage_path(env: Mapping[str, str] | None = None) -> Path:
+    """Return the default private JSON file storing monthly Brave search quota counts."""
+    eff_env = os.environ if env is None else env
+    override = (eff_env.get("LAMQ_WEB_USAGE_PATH") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "LookAtMyQuant-6" / "web_usage.json"
+    xdg = (eff_env.get("XDG_CONFIG_HOME") or "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "lamq6" / "web_usage.json"
+
+
+def _utc_month_key(now: float | None = None) -> str:
+    dt = datetime.fromtimestamp(time.time() if now is None else now, tz=timezone.utc)
+    return f"{dt.year:04d}-{dt.month:02d}"
+
+
+def _next_month_reset_epoch(now: float | None = None) -> int:
+    dt = datetime.fromtimestamp(time.time() if now is None else now, tz=timezone.utc)
+    year = dt.year + (1 if dt.month == 12 else 0)
+    month = 1 if dt.month == 12 else dt.month + 1
+    return int(datetime(year, month, 1, tzinfo=timezone.utc).timestamp())
+
+
+def _parse_brave_monthly_header_int(headers: Mapping[str, str] | None, name: str) -> int | None:
+    """Extract the monthly (second) integer from Brave `X-RateLimit-*` headers (`per_sec, per_month`)."""
+    if not headers:
+        return None
+    raw = None
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            raw = str(v)
+            break
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) < 2:
+        return None
+    try:
+        val = int(parts[1])
+        return val if val >= 0 else None
+    except ValueError:
+        return None
+
+
+class SearchQuotaTracker:
+    """Thread-safe persistent monthly Brave search counter with optional live header sync."""
+
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        default_limit: int = DEFAULT_BRAVE_MONTHLY_LIMIT,
+        now_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self._path = path
+        self._now = now_fn
+        self._lock = threading.Lock()
+        self._month = _utc_month_key(self._now())
+        self._monthly_limit = max(0, int(default_limit))
+        self._used = 0
+        self._brave_limit: int | None = None
+        self._brave_remaining: int | None = None
+        self._brave_reset_at: int | None = None
+        self._updated_at: int | None = None
+        self._load_locked()
+
+    def _load_locked(self) -> None:
+        if self._path is None or not self._path.is_file():
+            return
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+        ml = data.get("monthly_limit")
+        if isinstance(ml, int) and not isinstance(ml, bool) and 0 <= ml <= MAX_MONTHLY_SEARCH_LIMIT:
+            self._monthly_limit = ml
+        saved_month = data.get("month")
+        if saved_month == self._month:
+            used = data.get("used")
+            if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                self._used = used
+            bl = data.get("brave_limit")
+            br = data.get("brave_remaining")
+            bx = data.get("brave_reset_at")
+            if isinstance(bl, int) and not isinstance(bl, bool) and bl > 0:
+                self._brave_limit = bl
+            if isinstance(br, int) and not isinstance(br, bool) and br >= 0:
+                self._brave_remaining = br
+            if isinstance(bx, int) and not isinstance(bx, bool) and bx > 0:
+                self._brave_reset_at = bx
+            ua = data.get("updated_at")
+            if isinstance(ua, int) and not isinstance(ua, bool) and ua > 0:
+                self._updated_at = ua
+
+    def _rollover_locked(self) -> bool:
+        cur = _utc_month_key(self._now())
+        if cur == self._month:
+            return False
+        self._month = cur
+        self._used = 0
+        self._brave_limit = None
+        self._brave_remaining = None
+        self._brave_reset_at = None
+        return True
+
+    def _save_locked(self) -> None:
+        if self._path is None:
+            return
+        payload = {
+            "month": self._month,
+            "monthly_limit": self._monthly_limit,
+            "used": self._used,
+            "brave_limit": self._brave_limit,
+            "brave_remaining": self._brave_remaining,
+            "brave_reset_at": self._brave_reset_at,
+            "updated_at": self._updated_at,
+        }
+        try:
+            parent = self._path.parent
+            parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+            tmp = self._path.with_name(f".{self._path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, indent=2)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except BaseException:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            os.replace(tmp, self._path)
+            try:
+                os.chmod(self._path, 0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    def record_search(self, headers: Mapping[str, str] | None = None) -> dict[str, Any]:
+        """Record one completed web search and optionally sync Brave rate-limit headers."""
+        with self._lock:
+            self._rollover_locked()
+            now_s = int(self._now())
+            self._used += 1
+            self._updated_at = now_s
+            hdr_limit = _parse_brave_monthly_header_int(headers, "x-ratelimit-limit")
+            hdr_rem = _parse_brave_monthly_header_int(headers, "x-ratelimit-remaining")
+            hdr_reset = _parse_brave_monthly_header_int(headers, "x-ratelimit-reset")
+            if hdr_reset is not None and hdr_reset > 0:
+                self._brave_reset_at = now_s + hdr_reset
+            if hdr_limit is not None and hdr_limit > 0 and hdr_rem is not None:
+                self._brave_limit = hdr_limit
+                self._brave_remaining = min(hdr_rem, hdr_limit)
+            self._save_locked()
+            return self._snapshot_locked()
+
+    def update(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """Validate and apply user updates (`monthly_limit`, `used`, `reset`)."""
+        if not isinstance(patch, dict):
+            raise RequestError(400, "web quota patch must be a JSON object")
+        allowed = {"monthly_limit", "used", "reset"}
+        unknown = [k for k in patch if k not in allowed]
+        if unknown:
+            raise RequestError(400, f"unknown web field(s): {', '.join(sorted(unknown))}")
+
+        new_limit: int | None = None
+        if "monthly_limit" in patch:
+            raw_lim = patch["monthly_limit"]
+            if isinstance(raw_lim, bool) or not isinstance(raw_lim, int) or not (0 <= raw_lim <= MAX_MONTHLY_SEARCH_LIMIT):
+                raise RequestError(400, f"monthly_limit must be an integer in [0, {MAX_MONTHLY_SEARCH_LIMIT}]")
+            new_limit = raw_lim
+
+        new_used: int | None = None
+        if "used" in patch:
+            raw_used = patch["used"]
+            if isinstance(raw_used, bool) or not isinstance(raw_used, int) or not (0 <= raw_used <= MAX_MONTHLY_SEARCH_LIMIT):
+                raise RequestError(400, f"used must be an integer in [0, {MAX_MONTHLY_SEARCH_LIMIT}]")
+            new_used = raw_used
+
+        do_reset = False
+        if "reset" in patch:
+            if type(patch["reset"]) is not bool:
+                raise RequestError(400, "reset must be a boolean")
+            do_reset = patch["reset"]
+
+        with self._lock:
+            self._rollover_locked()
+            if new_limit is not None:
+                self._monthly_limit = new_limit
+            if do_reset:
+                self._used = 0
+                self._brave_limit = None
+                self._brave_remaining = None
+            if new_used is not None:
+                self._used = new_used
+                self._brave_limit = None
+                self._brave_remaining = None
+            self._updated_at = int(self._now())
+            self._save_locked()
+            return self._snapshot_locked()
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        now = self._now()
+        reset_at = self._brave_reset_at if (self._brave_reset_at and self._brave_reset_at > now) else _next_month_reset_epoch(now)
+        if self._brave_limit is not None and self._brave_limit > 0 and self._brave_remaining is not None:
+            limit_val: int | None = self._brave_limit
+            remaining_val: int | None = max(0, self._brave_remaining)
+            used_val = max(0, self._brave_limit - remaining_val)
+            source = "brave_headers"
+        else:
+            limit_val = self._monthly_limit if self._monthly_limit > 0 else None
+            used_val = self._used
+            remaining_val = max(0, limit_val - used_val) if limit_val is not None else None
+            source = "tracked"
+        return {
+            "month": self._month,
+            "used": used_val,
+            "limit": limit_val,
+            "remaining": remaining_val,
+            "source": source,
+            "reset_at": reset_at,
+            "monthly_limit": self._monthly_limit,
+            "tracked_used": self._used,
+            "updated_at": self._updated_at,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return current monthly usage and remaining quota."""
+        with self._lock:
+            if self._rollover_locked():
+                self._save_locked()
+            return self._snapshot_locked()
+
+
 class WebToolExecutor:
     """Bounded, leak-free executor for `web_search` and `web_fetch`."""
 
@@ -1482,10 +1732,33 @@ class WebToolExecutor:
         self._config = config or WebToolsConfig()
         self._max_concurrent = max(1, int(max_concurrent))
         self._sem = threading.BoundedSemaphore(self._max_concurrent)
+        if self._config.usage_path is _UNSET:
+            # Persist to disk by default unless a synthetic test passed an isolated `env` dict without an explicit path.
+            if self._config.env is None:
+                resolved_usage: Path | None = default_web_usage_path(None)
+            elif (self._config.env.get("LAMQ_WEB_USAGE_PATH") or "").strip():
+                resolved_usage = default_web_usage_path(self._config.env)
+            else:
+                resolved_usage = None
+        elif self._config.usage_path is None:
+            resolved_usage = None
+        else:
+            resolved_usage = Path(self._config.usage_path).expanduser()
+        self._quota = SearchQuotaTracker(path=resolved_usage)
+
+    def quota_snapshot(self) -> dict[str, Any]:
+        """Return current monthly Brave search usage and remaining quota."""
+        return self._quota.snapshot()
+
+    def update_search_quota(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """Update monthly Brave search limit or reset/adjust tracked usage."""
+        return self._quota.update(patch)
 
     def describe(self) -> dict[str, Any]:
         """Return the `GET /v1/tools` descriptor payload."""
-        return describe_tools(self._config)
+        desc = describe_tools(self._config)
+        desc["web_search_quota"] = self._quota.snapshot()
+        return desc
 
     def _acquire_slot(self, cancel_event: threading.Event | None) -> bool:
         deadline = time.monotonic() + SEMAPHORE_ACQUIRE_TIMEOUT
@@ -1581,7 +1854,7 @@ class WebToolExecutor:
             params["goggles"] = goggles
 
         url = f"{base}/res/v1/web/search?{urlencode(params)}"
-        status, reason, _hdrs, raw_body = _http_request_direct(
+        status, reason, hdrs, raw_body = _http_request_direct(
             method="GET",
             url=url,
             headers={
@@ -1605,6 +1878,7 @@ class WebToolExecutor:
             if snippet and "<html" not in snippet.lower():
                 msg = f"{msg}: {snippet}"
             raise _ToolRuntimeError(msg)
+        self._quota.record_search(hdrs)
         try:
             return reduce_brave_web_results(raw_body)
         except Exception as exc:
@@ -1660,6 +1934,7 @@ class WebToolExecutor:
             if snippet and "<html" not in snippet.lower():
                 msg = f"{msg}: {snippet}"
             raise _ToolRuntimeError(msg)
+        self._quota.record_search()
         try:
             return reduce_brave_web_results(raw_body)
         except Exception as exc:
@@ -1709,6 +1984,7 @@ class WebToolExecutor:
         if rc != 0:
             err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
             raise _ToolRuntimeError(err_text or f"{backend.backend} exited with status {rc}")
+        self._quota.record_search()
         if not stdout_bytes.strip():
             return []
         try:

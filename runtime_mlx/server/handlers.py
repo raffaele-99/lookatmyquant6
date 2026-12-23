@@ -302,12 +302,14 @@ class ServerContext:
             entry.get("connector") == "web" and entry.get("available")
             for entry in merged_tools
         )
+        web_quota = web_desc_dict.get("web_search_quota")
         connectors_summary: dict[str, Any] = {
             "web": {
                 "enabled": True,
                 "available": web_avail,
                 "web_search_ready": web_search_ready,
                 "reason": None if web_avail else "Web tools are unavailable",
+                "quota": web_quota if isinstance(web_quota, dict) else None,
             },
             "mail": conn_status.get(
                 "mail",
@@ -323,6 +325,7 @@ class ServerContext:
             "tools": merged_tools,
             "openai_tools": openai_tools,
             "web_search_ready": web_search_ready,
+            "web_search_quota": web_quota if isinstance(web_quota, dict) else None,
             "connectors": connectors_summary,
         }
 
@@ -872,10 +875,28 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         self._json(200, payload)
 
+    def _describe_web_integration(self) -> dict[str, Any]:
+        exec_obj = self.ctx.get_tool_executor()
+        desc = exec_obj.describe() if hasattr(exec_obj, "describe") else {}
+        desc_dict = desc if isinstance(desc, dict) else {}
+        ws_entry = next(
+            (t for t in (desc_dict.get("tools") or ()) if isinstance(t, dict) and t.get("name") == "web_search"),
+            {},
+        )
+        quota_fn = getattr(exec_obj, "quota_snapshot", None)
+        quota = quota_fn() if callable(quota_fn) else desc_dict.get("web_search_quota")
+        return {
+            "available": bool(desc_dict.get("web_search_ready", False)),
+            "backend": ws_entry.get("backend"),
+            "reason": ws_entry.get("reason"),
+            "quota": quota if isinstance(quota, dict) else None,
+        }
+
     def _handle_integrations_get(self) -> None:
         self._disarm_deadline()
         try:
-            payload = self.ctx.get_connector_manager().describe_integrations()
+            payload = dict(self.ctx.get_connector_manager().describe_integrations())
+            payload["web"] = self._describe_web_integration()
         except RequestError as exc:
             self._error(exc.status, exc.message, exc.etype)
             return
@@ -894,7 +915,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         self._disarm_deadline()
         try:
-            updated = self.ctx.get_connector_manager().update_integrations(req)
+            web_patch = req.get("web") if "web" in req else None
+            conn_patch = {k: v for k, v in req.items() if k != "web"}
+            if web_patch is not None:
+                exec_obj = self.ctx.get_tool_executor()
+                upd_fn = getattr(exec_obj, "update_search_quota", None)
+                if not callable(upd_fn):
+                    raise RequestError(400, "web quota updates are unavailable")
+                upd_fn(web_patch)
+            if conn_patch:
+                updated = dict(self.ctx.get_connector_manager().update_integrations(conn_patch))
+            else:
+                updated = dict(self.ctx.get_connector_manager().describe_integrations())
+            updated["web"] = self._describe_web_integration()
         except RequestError as exc:
             self._error(exc.status, exc.message, exc.etype)
             return

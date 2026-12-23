@@ -134,7 +134,7 @@ def _available_efforts_for_engine(engine: Any) -> list[str]:
     if fmt in NANO_FORMATS:
         return ["low", "high", "max"]
     if fmt == MLX_LM_FORMAT:
-        if getattr(engine, "model_type", None) == "lfm3":
+        if getattr(engine, "model_type", None) in ("lfm3", "gemma4"):
             return ["off", "high"]
         return ["off"]
     return list(EFFORTS)
@@ -153,7 +153,7 @@ def _normalize_effort_for_engine(effort: str, engine: Any) -> str:
         except ValueError:
             return "high"
     if fmt == MLX_LM_FORMAT:
-        if getattr(engine, "model_type", None) == "lfm3":
+        if getattr(engine, "model_type", None) in ("lfm3", "gemma4"):
             return "off" if effort in ("off", "none") else "high"
         return "off"
     return effort
@@ -286,6 +286,8 @@ class RuntimeSettings:
                 return model_defaults_for_family("qwen4")
             if "lfm3" in model_spec.lower():
                 return model_defaults_for_family("lfm3")
+            if "gemma-4" in model_spec.lower() or "gemma4" in model_spec.lower():
+                return model_defaults_for_family("gemma4")
         return model_defaults_for_family("legacy")
 
     def snapshot(self, state: Any) -> dict[str, Any]:
@@ -527,8 +529,8 @@ def _detect_local_family(path: Path) -> str:
         except (OSError, ValueError, TypeError):
             pass
     mtype = detect_mlx_lm_model_type(path)
-    if mtype == "lfm3":
-        return "lfm3"
+    if mtype in ("lfm3", "gemma4"):
+        return mtype
     if mtype is not None:
         return "mlx_lm"
     if is_mistral5_model(str(path)):

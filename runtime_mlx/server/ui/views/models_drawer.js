@@ -420,8 +420,8 @@ export function createModelsDrawer({
           { key: "local", label: "Local", items: visible.filter((m) => m.source === "local") },
           { key: "qwen4", label: "Qwen4-35B-A3B", items: visible.filter((m) => m.source !== "local" && m.family === "qwen4") },
           { key: "mistral5", label: "Mistral 5 Nano", items: visible.filter((m) => m.source !== "local" && m.family === "mistral5") },
-          { key: "compact", label: "Compact MLX", items: visible.filter((m) => m.source !== "local" && (m.family === "lfm3" || m.family === "mlx_lm")) },
-          { key: "other", label: "Other", items: visible.filter((m) => m.source !== "local" && !["qwen4", "mistral5", "lfm3", "mlx_lm"].includes(m.family)) },
+          { key: "compact", label: "Compact MLX", items: visible.filter((m) => m.source !== "local" && ["lfm3", "gemma4", "mlx_lm"].includes(m.family)) },
+          { key: "other", label: "Other", items: visible.filter((m) => m.source !== "local" && !["qwen4", "mistral5", "lfm3", "gemma4", "mlx_lm"].includes(m.family)) },
         ];
         for (const group of families) {
           if (!group.items.length) continue;
