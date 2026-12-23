@@ -42,6 +42,7 @@ MAX_TOOL_REQUEST_BYTES = 64 * 1024
 MAX_CONVERSATION_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_CONNECTIONS = 64
 REQUEST_TIMEOUT = 15
+_TOOL_DISCONNECT_JOIN_TIMEOUT = 2.0
 _TOOL_EXECUTE_KEYS: frozenset[str] = frozenset({"name", "arguments", "call_id"})
 MODEL_ALIAS = "Qwen4"
 NANO_MODEL_ALIAS = "Mistral5-Nano"
@@ -697,20 +698,25 @@ class RequestHandler(BaseHTTPRequestHandler):
             except BaseException as exc:
                 outcome[1] = exc
             finally:
+                # Release semaphore only when the worker actually exits so slow
+                # non-interruptible syscalls never cause semaphore drift on disconnect.
+                tool_sem.release()
                 done.set()
 
         worker = threading.Thread(target=_run_tool, name="lamq6-tool-exec", daemon=True)
         try:
             worker.start()
-            while not done.wait(0.15):
-                if self._gone():
-                    cancel_event.set()
-                    worker.join(timeout=2.0)
-                    self.close_connection = True
-                    return
-            worker.join()
-        finally:
+        except BaseException:
             tool_sem.release()
+            raise
+
+        while not done.wait(0.15):
+            if self._gone():
+                cancel_event.set()
+                worker.join(timeout=_TOOL_DISCONNECT_JOIN_TIMEOUT)
+                self.close_connection = True
+                return
+        worker.join()
 
         exc = outcome[1]
         if exc is not None:

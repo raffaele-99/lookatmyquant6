@@ -249,6 +249,71 @@ def test_tools_execute_disconnect_sets_cancel_event_and_reaps_worker() -> None:
         srv.server_close()
 
 
+def test_tools_execute_slow_disconnect_holds_semaphore_until_worker_exits() -> None:
+    from unittest.mock import patch
+    from runtime_mlx.server import handlers as srv_handlers
+
+    started = threading.Event()
+    unblock = threading.Event()
+    exited = threading.Event()
+
+    class _UninterruptibleSlowExecutor:
+        max_concurrent = 1
+
+        def describe(self) -> dict:
+            return {"object": "list", "tools": [], "openai_tools": [], "web_search_ready": True}
+
+        def execute(self, name: str, arguments, *, call_id=None, cancel_event=None) -> dict:
+            if name == "fast":
+                return {"call_id": call_id, "name": name, "ok": True, "content": "ok", "error": None, "details": {}}
+            started.set()
+            try:
+                # Simulate a blocking syscall that ignores cancel_event until unblock fires.
+                unblock.wait(5.0)
+                return {"call_id": call_id, "name": name, "ok": True, "content": "slow", "error": None, "details": {}}
+            finally:
+                exited.set()
+
+    srv = _start_server(_UninterruptibleSlowExecutor(), phase="unloaded")
+    try:
+        port = srv.server_port
+        with patch.object(srv_handlers, "_TOOL_DISCONNECT_JOIN_TIMEOUT", 0.05):
+            body = json.dumps({"name": "slow", "arguments": {}}).encode("utf-8")
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+            sock.sendall(
+                f"POST /v1/tools/execute HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                + body
+            )
+            assert started.wait(5.0)
+            # Disconnect client; handler's 0.05s join times out while worker is still blocked.
+            sock.close()
+            time.sleep(0.3)
+            assert not exited.is_set()
+
+            # Semaphore MUST still be held (429) while the orphaned worker is alive — zero drift!
+            st_429, _, raw_429 = _req(port, "POST", "/v1/tools/execute", body={"name": "fast", "arguments": {}})
+            assert st_429 == 429, raw_429
+
+            # Once the slow worker finally exits, the slot must be cleanly released (200).
+            unblock.set()
+            assert exited.wait(5.0)
+            deadline = time.monotonic() + 2.0
+            st_ok = 429
+            while time.monotonic() < deadline:
+                st_ok, _, _ = _req(port, "POST", "/v1/tools/execute", body={"name": "fast", "arguments": {}})
+                if st_ok == 200:
+                    break
+                time.sleep(0.02)
+            assert st_ok == 200
+    finally:
+        unblock.set()
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_tools_security_tailscale_origin_and_api_key() -> None:
     class _EchoExecutor:
         max_concurrent = 2

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,7 @@ class _XswUsage(ctypes.Structure):
 
 _HOST_VM_INFO64_COUNT = ctypes.sizeof(_VMStatistics64) // ctypes.sizeof(ctypes.c_uint32)
 
+_LIBSYSTEM_LOCK = threading.Lock()
 _LIBSYSTEM: Any = None
 _LIBSYSTEM_CHECKED = False
 _MACH_HOST_PORT: int = 0
@@ -76,37 +78,42 @@ def _load_libsystem() -> Any:
     global _LIBSYSTEM, _LIBSYSTEM_CHECKED, _MACH_HOST_PORT, _HW_TOTAL_BYTES, _HW_PAGE_SIZE
     if _LIBSYSTEM_CHECKED:
         return _LIBSYSTEM
-    _LIBSYSTEM_CHECKED = True
-    if sys.platform != "darwin":
-        return None
-    try:
-        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        lib.mach_host_self.argtypes = []
-        lib.mach_host_self.restype = ctypes.c_uint32
-        lib.host_statistics64.argtypes = [
-            ctypes.c_uint32,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        lib.host_statistics64.restype = ctypes.c_int
-        lib.sysctlbyname.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_size_t),
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-        ]
-        lib.sysctlbyname.restype = ctypes.c_int
-        # Cache the host send right and immutable hardware constants once so polling
-        # never leaks Mach port user references (`mach_host_self` increments urefs).
-        _MACH_HOST_PORT = int(lib.mach_host_self())
-        _HW_TOTAL_BYTES = _sysctl_u64(lib, b"hw.memsize")
-        _HW_PAGE_SIZE = _sysctl_u64(lib, b"hw.pagesize") or 16384
-        _LIBSYSTEM = lib
-    except Exception:
-        _LIBSYSTEM = None
-    return _LIBSYSTEM
+    with _LIBSYSTEM_LOCK:
+        if _LIBSYSTEM_CHECKED:
+            return _LIBSYSTEM
+        if sys.platform != "darwin":
+            _LIBSYSTEM_CHECKED = True
+            return None
+        try:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            lib.mach_host_self.argtypes = []
+            lib.mach_host_self.restype = ctypes.c_uint32
+            lib.host_statistics64.argtypes = [
+                ctypes.c_uint32,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            lib.host_statistics64.restype = ctypes.c_int
+            lib.sysctlbyname.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            lib.sysctlbyname.restype = ctypes.c_int
+            # Cache the host send right and immutable hardware constants once so polling
+            # never leaks Mach port user references (`mach_host_self` increments urefs).
+            _MACH_HOST_PORT = int(lib.mach_host_self())
+            _HW_TOTAL_BYTES = _sysctl_u64(lib, b"hw.memsize")
+            _HW_PAGE_SIZE = _sysctl_u64(lib, b"hw.pagesize") or 16384
+            _LIBSYSTEM = lib
+        except Exception:
+            _LIBSYSTEM = None
+        finally:
+            _LIBSYSTEM_CHECKED = True
+        return _LIBSYSTEM
 
 
 @dataclass(frozen=True)

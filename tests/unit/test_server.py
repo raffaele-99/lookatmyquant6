@@ -2373,6 +2373,9 @@ def test_zero_thread_deadline_and_polling_efficiency() -> None:
                             break
                     except _socket.timeout:
                         pass
+                    except OSError:
+                        closed = True
+                        break
                 assert closed or (time.monotonic() - t0) < 2.0
                 # Server must still answer normally right after the timed-out connection.
                 assert _call(port, "GET", "/v1/status")[0] == 200

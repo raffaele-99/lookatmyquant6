@@ -120,6 +120,61 @@ def test_darwin_mach_host_port_refcount_does_not_leak() -> None:
     assert refs_after.value == refs_before.value
 
 
+def test_darwin_cold_init_lock_calls_mach_host_self_once() -> None:
+    if sys.platform != "darwin":
+        return
+    import threading
+    from unittest.mock import patch
+    from runtime_mlx.common import sysmem as sm
+
+    # Warm up so we know the task port and existing lib handle to restore cleanly.
+    sm._load_libsystem()
+    saved = (sm._LIBSYSTEM, sm._LIBSYSTEM_CHECKED, sm._MACH_HOST_PORT, sm._HW_TOTAL_BYTES, sm._HW_PAGE_SIZE)
+
+    cdll_calls = [0]
+    orig_cdll = ctypes.CDLL
+    barrier = threading.Barrier(8, timeout=5.0)
+
+    def _counting_cdll(path: str):
+        cdll_calls[0] += 1
+        return orig_cdll(path)
+
+    try:
+        sm._LIBSYSTEM = None
+        sm._LIBSYSTEM_CHECKED = False
+        sm._MACH_HOST_PORT = 0
+
+        results: list[object] = []
+        errors: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                barrier.wait()
+                results.append(sm._load_libsystem())
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.object(ctypes, "CDLL", side_effect=_counting_cdll):
+            threads = [threading.Thread(target=_worker) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+        assert not errors, errors
+        assert len(results) == 8 and all(r is results[0] and r is not None for r in results)
+        assert cdll_calls[0] == 1, f"expected single locked cold init, got {cdll_calls[0]}"
+        assert sm._MACH_HOST_PORT > 0
+        # Deallocate the one extra send right acquired by this test so process urefs stay exact.
+        lib = sm._LIBSYSTEM
+        lib.mach_port_deallocate.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        lib.mach_port_deallocate.restype = ctypes.c_int
+        task_port = ctypes.c_uint32.in_dll(lib, "mach_task_self_").value
+        assert lib.mach_port_deallocate(task_port, sm._MACH_HOST_PORT) == 0
+    finally:
+        sm._LIBSYSTEM, sm._LIBSYSTEM_CHECKED, sm._MACH_HOST_PORT, sm._HW_TOTAL_BYTES, sm._HW_PAGE_SIZE = saved
+
+
 def test_import_runtime_mlx_does_not_require_mlx() -> None:
     script = (
         "import sys; "

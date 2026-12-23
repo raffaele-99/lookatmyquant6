@@ -99,6 +99,8 @@ def test_conversations_crud_search_and_validation(tmp_path: Path) -> None:
         st_zero, _, raw_zero = _req(port, "POST", "/conversations", raw_body=b"", headers={"Content-Length": "0"})
         assert st_zero == 201
         c_zero = json.loads(raw_zero)
+        # Advance clock past 1ms timestamp rounding so the 3rd conversation sorts deterministically newest.
+        time.sleep(0.005)
 
         # Create with messages (reasoning + tool calls + role:tool + usage), auto-titled from first user message.
         rich_msgs = [
