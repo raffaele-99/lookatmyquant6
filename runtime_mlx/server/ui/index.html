@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>lamq6</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/favicon.svg">
+  <link rel="stylesheet" href="/ui/styles/tokens.css">
+  <link rel="stylesheet" href="/ui/styles/primitives.css">
+  <link rel="stylesheet" href="/ui/styles/layout.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header id="topbar-root" class="topbar" aria-label="Server and navigation"></header>
+    <section id="gate-root" class="gate-band" aria-label="Connection and model status" hidden></section>
+    <main id="log" class="chat-log" aria-label="Conversation" tabindex="-1"></main>
+    <div id="composer-root" class="composer-band"></div>
+  </div>
+  <div id="overlays-root"></div>
+  <div id="toast-root" class="toast-host" aria-live="polite" aria-atomic="false"></div>
+  <div id="announcer" role="status" aria-live="polite" aria-atomic="true" class="sr-only"></div>
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

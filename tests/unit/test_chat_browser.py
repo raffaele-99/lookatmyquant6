@@ -1,8 +1,9 @@
 """Optional browser regressions. Install Playwright and Google Chrome, then run
-python -m unittest tests/test_chat_browser.py.
+python -m unittest tests/unit/test_chat_browser.py.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
 from time import sleep
@@ -13,18 +14,44 @@ try:
 except ImportError:
     sync_playwright = None
 
+UI_DIR = Path(__file__).resolve().parents[2] / "runtime_mlx" / "server" / "ui"
+MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+
+
+def _serve_ui_asset(handler, path):
+    rel = "index.html" if path in ("", "/") else path[len("/ui/"):] if path.startswith("/ui/") else None
+    if rel is None:
+        return False
+    target = (UI_DIR / rel).resolve()
+    if not target.is_file() or not target.is_relative_to(UI_DIR.resolve()):
+        handler.reply(404, "text/plain; charset=utf-8", b"not found")
+        return True
+    mime = MIME_TYPES.get(target.suffix, "application/octet-stream")
+    handler.reply(200, mime, target.read_bytes())
+    return True
+
 
 @unittest.skipIf(sync_playwright is None, "requires Playwright and Google Chrome")
 class ChatBrowserTest(unittest.TestCase):
     def setUp(self):
-        from runtime_mlx.server import UI_PAGE
-
-        page_html = UI_PAGE.read_bytes()
         self.release_old = Event()
         self.requests = Queue()
         self.required_key = None
         self.model_id = "fixture"
         self.models_unavailable = False
+        self.enable_management = False
+        self.phase = "ready"
+        self.capacity = 100
+        self.reasoning_effort = "medium"
+        self.repeat_guard = True
+        self.sampling_overrides = {"temp": None, "top_p": None, "top_k": None, "min_p": None}
+        self.cache_used_bytes = 512 * 1024 * 1024
+        self.management_calls = []
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -46,21 +73,211 @@ class ChatBrowserTest(unittest.TestCase):
                 self.reply_json(401, {"error": {"message": "unauthorized"}})
                 return False
 
-            def do_GET(self):
-                if self.path == "/v1/models":
-                    if self.allowed():
-                        if fixture.models_unavailable:
-                            self.reply_json(503, {"error": {"message": "model unavailable"}})
-                        else:
-                            self.reply_json(200, {"data": [{"id": fixture.model_id, "context_length": 1024}]})
-                else:
-                    self.reply(200, "text/html; charset=utf-8", page_html)
+            def _status_payload(self):
+                gib = 1024 ** 3
+                loaded = fixture.phase == "ready"
+                return {
+                    "status": "ready" if loaded else fixture.phase,
+                    "phase": fixture.phase,
+                    "error": None,
+                    "model": fixture.model_id if loaded else None,
+                    "model_id": fixture.model_id if loaded else None,
+                    "target_model": None,
+                    "management_enabled": True,
+                    "capacity": fixture.capacity,
+                    "context_length": 1024 if loaded else None,
+                    "kv_mode": "q8_0" if loaded else None,
+                    "swift_overlay": False,
+                    "preset": None,
+                    "busy": False,
+                    "active_requests": 0,
+                    "last_generation_tps": 38.4 if loaded else None,
+                    "memory": {
+                        "active_bytes": int(14.0 * gib) if loaded else 0,
+                        "peak_bytes": int(14.5 * gib) if loaded else 0,
+                        "cache_bytes": int(0.4 * gib) if loaded else 0,
+                        "system_total_bytes": 24 * gib,
+                        "recommended_working_set_bytes": 18 * gib,
+                    },
+                    "system_memory": {
+                        "total_bytes": 24 * gib,
+                        "used_bytes": int((18.2 if loaded else 4.2) * gib),
+                        "app_bytes": int((14.8 if loaded else 2.2) * gib),
+                        "wired_bytes": int(2.6 * gib),
+                        "compressed_bytes": int(0.8 * gib),
+                        "cached_files_bytes": int(3.0 * gib),
+                        "free_bytes": int((2.8 if loaded else 16.8) * gib),
+                        "available_bytes": int((5.8 if loaded else 19.8) * gib),
+                        "swap_total_bytes": 2 * gib,
+                        "swap_used_bytes": int(0.1 * gib) if loaded else 0,
+                        "swap_free_bytes": int(1.9 * gib),
+                        "pressure": "normal",
+                        "free_percent": 62,
+                    },
+                    "prompt_cache": {
+                        "enabled": True,
+                        "dir": "/tmp/cache",
+                        "budget_gb": 20.0,
+                        "used_bytes": fixture.cache_used_bytes,
+                        "snapshot_count": 3 if fixture.cache_used_bytes else 0,
+                        "memory_entries": 1 if fixture.cache_used_bytes else 0,
+                    },
+                    "download": {"active": False, "completed_bytes": 0, "total_bytes": 0, "current_file": None},
+                }
 
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                fixture.requests.put(body)
+            def _settings_payload(self):
+                defaults = {"temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
+                effective = {
+                    k: (fixture.sampling_overrides[k] if fixture.sampling_overrides[k] is not None else defaults[k])
+                    for k in defaults
+                }
+                return {
+                    "management_enabled": True,
+                    "capacity": fixture.capacity,
+                    "valid_capacities": list(range(20, 101, 10)),
+                    "reasoning_effort": fixture.reasoning_effort,
+                    "available_reasoning_efforts": ["off", "low", "medium", "high", "xhigh"],
+                    "repeat_guard": fixture.repeat_guard,
+                    "sampling": {
+                        "effective": effective,
+                        "overrides": dict(fixture.sampling_overrides),
+                        "model_defaults": defaults,
+                    },
+                    "model_defaults": {"family": "qwen4", "default_context": 262144, "sampling": defaults},
+                    "prompt_cache": self._status_payload()["prompt_cache"],
+                }
+
+            def _catalog_payload(self):
+                st = self._status_payload()
+                gib = 1024 ** 3
+                return {
+                    "hardware": {"chip": "Apple M4", "total_ram_bytes": 24 * gib, "total_ram_gb": 24.0},
+                    "system_memory": st["system_memory"],
+                    "mlx_active_bytes": st["memory"]["active_bytes"],
+                    "mlx_cache_bytes": st["memory"]["cache_bytes"],
+                    "switch_available_bytes": int(19.8 * gib),
+                    "active_model": fixture.model_id if fixture.phase == "ready" else None,
+                    "active_model_id": fixture.model_id if fixture.phase == "ready" else None,
+                    "phase": fixture.phase,
+                    "models": [
+                        {
+                            "id": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
+                            "load_ref": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
+                            "family": "qwen4",
+                            "source": "catalog",
+                            "short_name": "14.0 GB",
+                            "display_name": "Qwen4-35B-A3B (14.0 GB Edition)",
+                            "summary": "Balanced quality and speed.",
+                            "is_split": False,
+                            "downloaded": True,
+                            "disk_bytes": int(21.9 * gib),
+                            "estimated_disk_gb": 21.94,
+                            "estimated_ram_gb": 14.02,
+                            "resident_ram_gb": 14.02,
+                            "swift_ram_gb": 15.5,
+                            "supports_swift": True,
+                            "swift_overlay_ready": False,
+                            "available_presets": [],
+                            "preset_memory_gb": {},
+                            "hardware_fit": "ideal",
+                            "recommended": True,
+                            "active": fixture.phase == "ready" and fixture.model_id == "fixture",
+                        },
+                        {
+                            "id": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB",
+                            "load_ref": "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-18.6GB",
+                            "family": "qwen4",
+                            "source": "catalog",
+                            "short_name": "18.6 GB",
+                            "display_name": "Qwen4-35B-A3B (18.6 GB Edition)",
+                            "summary": "Highest quality whole checkpoint.",
+                            "is_split": False,
+                            "downloaded": True,
+                            "disk_bytes": int(26.5 * gib),
+                            "estimated_disk_gb": 26.49,
+                            "estimated_ram_gb": 19.2,
+                            "resident_ram_gb": 19.2,
+                            "swift_ram_gb": 20.5,
+                            "supports_swift": True,
+                            "swift_overlay_ready": False,
+                            "available_presets": [],
+                            "preset_memory_gb": {},
+                            "hardware_fit": "tight",
+                            "recommended": False,
+                            "active": fixture.phase == "ready" and fixture.model_id == "qwen4-18.6gb",
+                        },
+                    ],
+                }
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                if _serve_ui_asset(self, path):
+                    return
                 if not self.allowed():
                     return
+                if path == "/v1/models":
+                    if fixture.models_unavailable:
+                        self.reply_json(503, {"error": {"message": "model unavailable"}})
+                    elif fixture.enable_management and fixture.phase == "unloaded":
+                        self.reply_json(200, {"object": "list", "data": []})
+                    else:
+                        self.reply_json(200, {"data": [{"id": fixture.model_id, "context_length": 1024}]})
+                elif fixture.enable_management and path == "/v1/status":
+                    self.reply_json(200, self._status_payload())
+                elif fixture.enable_management and path == "/v1/catalog":
+                    self.reply_json(200, self._catalog_payload())
+                elif fixture.enable_management and path == "/v1/settings":
+                    self.reply_json(200, self._settings_payload())
+                else:
+                    self.reply_json(404, {"error": {"message": "not found"}})
+
+            def do_PATCH(self):
+                if not self.allowed():
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                fixture.management_calls.append(("PATCH", self.path, body))
+                if fixture.enable_management and self.path == "/v1/settings":
+                    if "capacity" in body:
+                        fixture.capacity = body["capacity"]
+                    if "reasoning_effort" in body:
+                        fixture.reasoning_effort = body["reasoning_effort"]
+                    if "repeat_guard" in body:
+                        fixture.repeat_guard = body["repeat_guard"]
+                    if body.get("reset_sampling"):
+                        fixture.sampling_overrides = {"temp": None, "top_p": None, "top_k": None, "min_p": None}
+                    else:
+                        for k in ("temp", "top_p", "top_k", "min_p"):
+                            if k in body:
+                                fixture.sampling_overrides[k] = body[k]
+                    self.reply_json(200, self._settings_payload())
+                else:
+                    self.reply_json(404, {"error": {"message": "not found"}})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                if not self.allowed():
+                    return
+                if fixture.enable_management and self.path == "/v1/model/unload":
+                    fixture.management_calls.append(("POST", self.path, body))
+                    fixture.phase = "unloaded"
+                    self.reply_json(200, {"status": "unloaded", "phase": "unloaded", "freed_mlx_bytes": 14 * (1024 ** 3)})
+                    return
+                if fixture.enable_management and self.path == "/v1/model/load":
+                    fixture.management_calls.append(("POST", self.path, body))
+                    fixture.model_id = "qwen4-18.6gb" if "18.6GB" in body.get("model", "") else "fixture"
+                    fixture.phase = "ready"
+                    self.reply_json(202, {"status": "loading", "phase": "loading", "model": body.get("model"), "model_id": fixture.model_id})
+                    return
+                if fixture.enable_management and self.path == "/v1/cache/clear":
+                    fixture.management_calls.append(("POST", self.path, body))
+                    cleared = fixture.cache_used_bytes
+                    fixture.cache_used_bytes = 0
+                    self.reply_json(200, {"cleared_bytes": cleared, "removed_files": 3})
+                    return
+
+                fixture.requests.put(body)
                 if body.get("model") != fixture.model_id:
                     self.reply_json(409, {"error": {"type": "model_changed"}})
                     return
@@ -157,15 +374,17 @@ class ChatBrowserTest(unittest.TestCase):
     def test_limits_keep_draft_and_only_finished_replies_enter_history(self):
         self.page.goto(self.url)
         self.ready()
-        self.page.get_by_text("Settings", exact=True).click()
+        self.page.get_by_role("button", name="Settings").click()
         budget = self.page.get_by_role("spinbutton", name="Max tokens")
         budget.fill("0")
+        self.page.get_by_role("button", name="Close Settings").click()
         self.ask("limited question")
         expect(self.page.locator("#budgetError")).to_contain_text("positive whole number")
         expect(self.message).to_have_value("limited question")
         self.assertTrue(self.requests.empty())
 
         budget.fill("8")
+        self.page.get_by_role("button", name="Close Settings").click()
         self.message.press("Enter")
         expect(self.page.locator(".notice").filter(has_text="Partial reply")).to_be_visible()
         expect(self.message).to_have_value("limited question")
@@ -177,7 +396,7 @@ class ChatBrowserTest(unittest.TestCase):
         self.page.get_by_role("button", name="Adjust generation settings").click()
         expect(budget).to_be_focused()
         budget.fill("")
-        self.page.get_by_text("Settings", exact=True).click()
+        self.page.get_by_role("button", name="Close Settings").click()
 
         self.ask("new question")
         expect(self.replies).to_have_text(["Partial answer", "New answer"])
@@ -320,9 +539,9 @@ class ChatBrowserTest(unittest.TestCase):
         expect(self.replies).to_have_count(0)
         expect(self.message).to_have_value("draft for the new model")
         expect(self.page.locator("#status")).to_have_attribute("title", self.model_id)
-        self.page.get_by_text("Settings", exact=True).click()
+        self.page.get_by_role("button", name="Settings").click()
         expect(self.page.locator("#contextInfo")).to_have_text(f"{self.model_id} · 1,024 context tokens")
-        self.page.get_by_text("Settings", exact=True).click()
+        self.page.get_by_role("button", name="Close Settings").click()
 
         self.send.click()
         expect(self.page.locator("#announcer")).to_have_text("Reply ready.")
@@ -358,7 +577,7 @@ class ChatBrowserTest(unittest.TestCase):
     def test_each_finished_reply_changes_the_live_status(self):
         self.page.goto(self.url)
         self.ready()
-        status = self.page.get_by_role("status")
+        status = self.page.locator("#announcer")
         self.ask("first question")
         expect(status).to_have_text("Reply ready.")
         self.ask("old question")
@@ -442,6 +661,52 @@ class ChatBrowserTest(unittest.TestCase):
         expect(self.page.locator("#announcer")).to_have_text("Reply ready.")
         expect(self.replies).to_have_text(["New answer"])
         self.assertTrue(self.page.evaluate(is_dirty))
+
+    def test_remote_management_memory_models_switch_unload_and_mobile_layout(self):
+        self.enable_management = True
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.page.goto(self.url)
+        self.ready()
+
+        # Always-visible system memory pill and zero horizontal overflow on iPhone 390x844.
+        mem_pill = self.page.locator("#memoryPill")
+        expect(mem_pill).to_be_visible()
+        expect(mem_pill).to_contain_text("18.2/24G")
+        overflow = self.page.evaluate("() => document.documentElement.scrollWidth > window.innerWidth")
+        self.assertFalse(overflow)
+
+        # Memory drawer shows App/Wired/Compressed/Swap breakdown.
+        mem_pill.click()
+        expect(self.page.locator("#memory-drawer")).to_be_visible()
+        expect(self.page.locator("#memory-drawer")).to_contain_text("Entire Mac Memory")
+        expect(self.page.locator("#memory-drawer")).to_contain_text("macOS Swap")
+        self.page.get_by_role("button", name="Close System Memory").click()
+
+        # Models drawer shows live fit + swap risk confirmation + smooth switch without 409 banner.
+        self.page.get_by_role("button", name="Models").click()
+        drawer = self.page.locator("#models-drawer")
+        expect(drawer).to_be_visible()
+        expect(drawer).to_contain_text("Swap risk")
+        drawer.get_by_role("button", name="Switch").click()
+        dialog = self.page.locator("dialog.confirm-dialog")
+        expect(dialog).to_be_visible()
+        dialog.get_by_role("button", name="Load Anyway").click()
+        expect(self.page.locator("#status")).to_have_text("qwen4-18.6gb")
+        expect(self.page.locator("#gate-root")).to_be_hidden()
+
+        # Unload model transitions cleanly to unloaded state.
+        drawer.get_by_role("button", name="Unload Model").click()
+        expect(self.page.locator("#gateMessage")).to_contain_text("No model is loaded.")
+        self.page.get_by_role("button", name="Close Models").click()
+
+        # Settings drawer applies live capacity & clears disk cache.
+        self.page.get_by_role("button", name="Settings").click()
+        settings = self.page.locator("#settings-drawer")
+        expect(settings).to_contain_text("Qwen4 defaults")
+        settings.get_by_role("button", name="Clear Cache").click()
+        expect(dialog).to_be_visible()
+        dialog.get_by_role("button", name="Clear Cache").click()
+        self.assertTrue(any(p == "/v1/cache/clear" for _, p, _ in self.management_calls))
 
 
 if __name__ == "__main__":
