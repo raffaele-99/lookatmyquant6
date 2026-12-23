@@ -60,17 +60,58 @@ Tool calling supports `"tool_choice": "auto"` and `"none"`. Forced tool selectio
 
 ### Utility and UI Endpoints
 
-- `GET /v1/models`: Return the active model ID and family alias (`Qwen4` or `Mistral5-Nano`) with `context_length` and reasoning metadata.
-- `GET /health`: Return HTTP 503 while loading and HTTP 200 with `{"status": "ok"}` when ready.
-- `GET /v1/status`: Return JSON with startup phase, download progress, active MLX memory, speed, capacity, and prompt cache usage. Split Qwen4 and streaming Mistral 5 Nano checkpoints also report expert LRU cache statistics.
-- `GET /v1/capacity`: Return the active inference duty-cycle capacity percentage (`20` to `100` in `10%` steps).
-- `POST /v1/capacity`: Update inference capacity live on loopback using `{"capacity": N}`. Lower values pace load without changing output.
-- `POST /v1/cache/clear`: Clear saved disk prompt cache snapshots on loopback. Returns HTTP 409 when busy.
+- `GET /v1/models`: Return the active model ID, `context_length`, and reasoning metadata. Includes alias `Qwen4` or `Mistral5-Nano`. Returns an empty list when unloaded.
+- `GET /health`: Return HTTP 200 with `{"status": "ok"}` when ready. Returns HTTP 503 with the active phase otherwise.
+- `GET /v1/status`: Return lifecycle `phase`, `management_enabled`, download progress, MLX `memory`, `system_memory`, speed, capacity, and cache statistics.
 - `POST /apply-template`: Render chat messages with the model chat template.
 - `POST /tokenize`: Convert input text to token IDs.
-- `GET /`: Serve the built-in browser chat page when `--ui` is set.
+- `GET /` and `GET /ui`: Serve `index.html` for the browser Web UI when `--ui` is set.
+- `GET /ui/*`: Serve allowlisted static Web UI assets when `--ui` is set.
 
-When `--ui` is enabled, the browser page stores conversation history in session storage. Cross-origin API requests are rejected by default. Behind an HTTPS reverse proxy, preserve the `Host` header and disable response buffering.
+`GET /v1/status` reports `phase` values `starting`, `downloading`, `loading`, `warming_up`, `ready`, `unloading`, `unloaded`, or `error`.
+The `system_memory` field reports host physical RAM, swap usage, available bytes, and macOS VM pressure.
+The `management_enabled` flag is `true` on loopback servers and `false` on non-loopback servers.
+Split Qwen4 and streaming Mistral 5 Nano checkpoints also report `gpu_expert_cache` statistics.
+
+### Management Endpoints
+
+Read endpoints work on any authorised connection. Mutating management endpoints require loopback and return HTTP 403 otherwise.
+
+- `GET /v1/catalog`: Return hardware info, `system_memory`, switch headroom, and curated or local models. Filter downloaded checkpoints with `?downloaded_only=true`.
+- `POST /v1/model/load`: Validate options, storage mounts, and format before unloading, then load in the background. Returns HTTP 202.
+- `POST /v1/model/unload`: Unload the active model and release MLX memory while keeping the server alive. Returns freed bytes and memory telemetry.
+- `GET /v1/settings`: Return live settings, model-normalised `reasoning_effort`, `available_reasoning_efforts`, sampling overrides, model defaults, and cache status.
+- `PATCH /v1/settings`: Apply live setting updates without reloading weights. Also accepts `POST /v1/settings`.
+- `GET /v1/capacity`: Return the active inference duty-cycle capacity percentage (`20` to `100` in `10%` steps).
+- `POST /v1/capacity`: Update inference capacity live on loopback using `{"capacity": N}`. Lower values pace load without changing output.
+- `POST /v1/cache/clear`: Clear saved disk prompt cache snapshots on loopback, including when unloaded. Returns HTTP 409 when busy.
+
+`POST /v1/model/load` requires `model`.
+Optional load fields include `model_id`, `swift`, `preset`, `router_mode`, `context`, `global_kv`, `drafter`, and `allow_download`.
+Uncached repositories return HTTP 400 unless `allow_download` is `true`.
+Active generation or an in-progress model transition causes `/v1/model/load` and `/v1/model/unload` to return HTTP 409.
+While unloaded, inference routes return HTTP 503 with error type `model_unloaded`.
+
+`PATCH /v1/settings` accepts `capacity`, `reasoning_effort`, `repeat_guard`, `temp`, `top_p`, `top_k`, `min_p`, `reset_sampling`, `max_tokens`, `seed`, and `context_length`.
+Set an optional override field to `null` to restore the model default.
+Set `reset_sampling` to `true` to clear all sampling overrides at once.
+
+### Web UI
+
+Pass `--ui` to mount the built-in Web UI at `/`, `/ui`, and `/ui/*`.
+Static responses allowlist extensions inside `runtime_mlx/server/ui/` and block traversal, hidden files, and external symlinks.
+Asset responses set strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and `Cache-Control: no-cache` headers.
+Static UI routes skip API key checks so the browser can prompt for `LAMQ_API_KEY`.
+
+Besides streaming chat, the Web UI includes three management drawers:
+
+- **Models:** Browse curated and local checkpoints, check unified memory fit, load or switch models, and unload weights.
+- **System Memory:** Monitor host physical RAM, swap usage, macOS VM pressure, MLX memory, and switch headroom.
+- **Settings:** Adjust live capacity, reasoning effort, repeat guard, sampling overrides, context limit, chat preferences, and disk prompt cache.
+
+The browser stores conversation history, chat preferences, and optional API keys in `sessionStorage`.
+When `management_enabled` is `false`, mutating management controls stay disabled while chat and read-only telemetry remain active.
+With `tailscale serve`, a loopback server with `--ui` provides remote browser chat and management across a tailnet.
 
 ## Prompt Caching
 
@@ -117,7 +158,7 @@ Prompt caching disables automatically when `LAMQ_API_KEY` is set or when `--host
 - `--no-repeat-guard`: Disable the tool-loop repetition guard (also controlled by `LAMQ_REPEAT_GUARD=0`).
 - `--capacity N` (default: `100`): Set inference duty-cycle capacity (`20` to `100` in `10%` steps). Values below `100` pace GPU steps and lower thread QoS.
 - `--no-warmup`: Skip startup kernel warmup.
-- `--ui`: Enable the browser chat page at `/`.
+- `--ui`: Enable the browser chat and management Web UI at `/` and `/ui/*`.
 
 See [CLI Reference](cli.md#common-cli-options) for shared model, KV, speculative decoding, and sampling options.
 Use [`--gpu-expert-cache-mb`](cli.md#model-and-memory) on split checkpoints to cache cold routed experts in unified memory.
@@ -130,4 +171,12 @@ Use [`--gpu-expert-cache-mb`](cli.md#model-and-memory) on split checkpoints to c
 - Under memory pressure or after large cold prefills, the server runs `gc.collect()` and `mx.clear_cache()`.
 - Set `LAMQ_API_KEY` to require `Authorization: Bearer <key>` or `x-api-key: <key>` auth.
 - Terminate TLS with a reverse proxy when exposing the server on a network.
-- Loopback servers accept `*.ts.net` requests proxied by `tailscale serve` while keeping prompt caching enabled.
+- Behind an HTTPS reverse proxy, preserve the `Host` header and disable response buffering.
+- Loopback servers accept `*.ts.net` requests from loopback `tailscale serve` proxies when `Tailscale-User-Login` or `X-Forwarded-Proto: https` is present.
+- Malformed or unforwarded `.ts.net` `Host` headers receive HTTP 403.
+- Loopback servers behind `tailscale serve` keep loopback management enabled. Prompt caching stays enabled unless `LAMQ_API_KEY` is set.
+- Requests with an `Origin` header receive HTTP 403 unless `--ui` is set.
+- With `--ui`, `Origin` must match the `Host` header, port, and scheme. Loopback uses `http`, while `*.ts.net` and proxies use `https`.
+- When `Origin` is present, any `Sec-Fetch-Site` header must equal `same-origin`. Safari `Origin: null` requests pass only with `Sec-Fetch-Site: same-origin`.
+- On API routes without `Origin`, `Sec-Fetch-Site` values other than `same-origin` or `none` receive HTTP 403.
+- Non-loopback servers require `LAMQ_API_KEY` and reject mutating management routes with HTTP 403.

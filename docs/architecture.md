@@ -23,15 +23,24 @@ Top-level modules in `runtime_mlx/` handle CLI dispatch, runtime loading, hardwa
 
 Subpackages under `runtime_mlx/`:
 
-- `runtime_mlx/common/`: Shared Metal kernels, `Fiber128-Triple` stages, codecs, priority `pread` pool, KKT quotas, lookahead, speculative helpers, and streaming I/O.
+- `runtime_mlx/common/`: Shared Metal kernels, `Fiber128-Triple` stages, codecs, priority `pread` pool, KKT quotas, lookahead, speculative helpers, and streaming I/O. `sysmem.py` reads host RAM, swap, and macOS VM pressure via Mach `host_statistics64` and `sysctlbyname`.
 - `runtime_mlx/qwen4/`: `Qwen4-35B-A3B` model orchestration, layers, Metal kernels, `SympQ-E8` live KV, disk prompt cache, drafters, split MoE, and vision encoder.
 - `runtime_mlx/mistral5/`: `Mistral 5 Nano` layers, Metal and MPP kernels, spine repacking, Tekken tokenizer, speculative drafting, prompt cache, KV codecs, and vision.
-- `runtime_mlx/server/`: Modular HTTP server package and built-in browser chat page (`chat.html`).
+- `runtime_mlx/server/`: Modular HTTP server package, REST management APIs, and static browser Web UI (`ui/`).
 - `runtime_mlx/legacy/`: Upstream non-Qwen4 MLX backends for Inkling, Qwen3.5, Turbo4, Gemma 4, and Sentinel.
+
+Server modules under `runtime_mlx/server/` implement the routes documented in [HTTP Server](server.md#endpoints):
+
+- `app.py` and `engine.py`: Early-bind HTTP server, `ServerState` telemetry, model bootstrap, and inference engine orchestration.
+- `handlers.py`, `protocols.py`, `parsers.py`, and `sse.py`: Route dispatch, API translation, host and origin checks, output parsing, and SSE streaming.
+- `management.py`: Live `RuntimeSettings`, catalogue projection, and thread-safe `ModelLifecycleManager` for model unload and switch workflows.
+- `static_ui.py`: Allowlisted static asset resolver for `/` and `/ui/*` with traversal guards and strict CSP headers.
+- `ui/`: Zero-build ES module Web UI for chat and remote management. Contains `index.html`, `app.js`, `lib/`, `primitives/`, `styles/`, and `views/`.
 
 Test suites under `tests/`:
 
-- `tests/unit/`: CLI, shared MLX primitives, HTTP server, macOS service CLI, and browser chat tests.
+- `tests/unit/`: CLI, shared MLX primitives, system memory telemetry, HTTP server, macOS service CLI, and Web UI tests.
+- `tests/server/`: REST management API, model lifecycle, and Tailscale Serve host and origin security tests.
 - `tests/qwen4/`: End-to-end synthetic MLX Qwen4, MTP, table selection, vision variant, and periodic MoE tests.
 - `tests/mistral5/`: Pure-MLX Mistral 5 Nano kernel, MPP prefill, >2K compiled decode, repack, speculative, and server tests.
 - `tests/legacy/`: Compatibility tests for legacy MLX backends.
@@ -170,7 +179,7 @@ Run the full pure-MLX Python test suite with zero PyTorch dependency:
 .venv/bin/pytest
 ```
 
-This command runs all tests in `tests/unit/`, `tests/qwen4/`, `tests/mistral5/`, and `tests/legacy/`. `tests/unit/test_chat_browser.py` skips automatically unless Playwright is installed.
+This command runs all tests in `tests/unit/`, `tests/server/`, `tests/qwen4/`, `tests/mistral5/`, and `tests/legacy/`. `tests/unit/test_chat_browser.py` skips automatically unless Playwright is installed.
 
 Run native Swift unit tests and verify the signed macOS app bundle:
 
