@@ -4,7 +4,7 @@
  * Zero top-level browser global reads so module evaluation stays safe in JSC.
  */
 
-import { createMotionSlot, prefersReducedMotion } from "./viewport.js";
+import { createMotionSlot, observeReducedMotion, prefersReducedMotion } from "./viewport.js";
 
 const SLOP_PX = 8;
 const AXIS_RATIO = 1.5;
@@ -180,6 +180,49 @@ function hasScrolledAncestor(target, boundary) {
   return false;
 }
 
+function sampleTranslate(el, win) {
+  if (!el || typeof win?.getComputedStyle !== "function") return null;
+  try {
+    const tf = win.getComputedStyle(el)?.transform;
+    if (!tf || tf === "none") return { x: 0, y: 0 };
+    const MatrixCtor = win?.DOMMatrixReadOnly || globalThis.DOMMatrixReadOnly;
+    if (typeof MatrixCtor === "function") {
+      const m = new MatrixCtor(tf);
+      if (Number.isFinite(m.m41) && Number.isFinite(m.m42)) {
+        return { x: m.m41, y: m.m42 };
+      }
+    }
+    const m3d = tf.match(/^matrix3d\(([^)]+)\)$/);
+    if (m3d) {
+      const parts = m3d[1].split(",").map(Number);
+      if (parts.length === 16 && Number.isFinite(parts[12]) && Number.isFinite(parts[13])) {
+        return { x: parts[12], y: parts[13] };
+      }
+    }
+    const m2d = tf.match(/^matrix\(([^)]+)\)$/);
+    if (m2d) {
+      const parts = m2d[1].split(",").map(Number);
+      if (parts.length === 6 && Number.isFinite(parts[4]) && Number.isFinite(parts[5])) {
+        return { x: parts[4], y: parts[5] };
+      }
+    }
+  } catch {
+    // Fall back to tracked logical state.
+  }
+  return null;
+}
+
+function sampleOpacity(el, win, fallback) {
+  if (!el || typeof win?.getComputedStyle !== "function") return fallback;
+  try {
+    const raw = parseFloat(win.getComputedStyle(el)?.opacity);
+    if (Number.isFinite(raw)) return clamp(raw, 0, 1);
+  } catch {
+    // Fall back to tracked opacity.
+  }
+  return fallback;
+}
+
 function addManagedListener(cleanups, ac, target, type, fn, opts = false) {
   if (!target || typeof target.addEventListener !== "function") return;
   const capture = typeof opts === "boolean" ? opts : Boolean(opts?.capture);
@@ -311,6 +354,7 @@ export function createGestureRouter({
   const recognizers = new Set();
   const touchSurfaces = new Set();
   const activePointerIds = new Set();
+  const reducedListeners = new Set();
 
   let destroyed = false;
   let phase = "idle"; // "idle" | "pending" | "tracking"
@@ -593,6 +637,8 @@ export function createGestureRouter({
     if (phase === "tracking" && activeRec) {
       const rec = activeRec;
       const releaseCtx = buildContext({ x, y, time, event, axis: lockedAxis, includeVelocity: true });
+      cancelRaf();
+      rec.move?.(releaseCtx);
       suppressClick = { time: nowMs(win), x, y };
       clearSession();
       rec.release?.(releaseCtx);
@@ -707,6 +753,20 @@ export function createGestureRouter({
   if (win) {
     addManagedListener(cleanups, ac, win, "blur", onWindowBlur, { passive: true });
     addManagedListener(cleanups, ac, win, "pagehide", onWindowBlur, { passive: true });
+    const unsubReduced = observeReducedMotion((matches) => {
+      if (destroyed) return;
+      if (matches) {
+        cancelActive("reduced-motion");
+      }
+      for (const cb of Array.from(reducedListeners)) {
+        try {
+          cb(matches);
+        } catch {
+          // Isolate subscriber errors.
+        }
+      }
+    }, win);
+    cleanups.push(unsubReduced);
   }
 
   function attachTouchSurface(element, isActive) {
@@ -822,6 +882,7 @@ export function createGestureRouter({
     reset();
     recognizers.clear();
     touchSurfaces.clear();
+    reducedListeners.clear();
     if (ac) {
       try {
         ac.abort();
@@ -844,6 +905,13 @@ export function createGestureRouter({
     _win: win,
     _isReduced: isReduced,
     _attachTouchSurface: attachTouchSurface,
+    _onReducedMotionChange(cb) {
+      if (typeof cb !== "function" || destroyed) return () => {};
+      reducedListeners.add(cb);
+      return () => {
+        reducedListeners.delete(cb);
+      };
+    },
   };
 }
 
@@ -872,7 +940,9 @@ export function attachDrawerGestures({
 
   let destroyed = false;
   let trackingMode = null; // "edge-open" | "sheet-dismiss" | "slide-dismiss" | null
+  let settlingAxis = null; // "x" | "y" | null
   let currentPos = 0;
+  let dragOriginOffset = 0;
   let currentPanelOpacity = 1;
   let currentBackdropOpacity = 1;
   let travelDist = 0;
@@ -882,6 +952,8 @@ export function attachDrawerGestures({
   let pendingDismissPose = null;
   let detachBodyTouch = null;
 
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  const cleanups = [];
   const unregisters = [];
 
   function isReduced() {
@@ -905,8 +977,9 @@ export function attachDrawerGestures({
     return { w, h, vw, vh };
   }
 
-  function syncBodyTouchSurface(open) {
-    if (open && body && router?._attachTouchSurface) {
+  function syncBodyTouchSurface(open = Boolean(isOpen())) {
+    const wantTouch = !destroyed && Boolean(open) && Boolean(isSheet());
+    if (wantTouch && body && router?._attachTouchSurface) {
       if (!detachBodyTouch) {
         detachBodyTouch = router._attachTouchSurface(body, () => !destroyed && Boolean(isOpen()) && Boolean(isSheet()));
       }
@@ -930,6 +1003,7 @@ export function attachDrawerGestures({
     onFinish = null,
   }) {
     if (instant || isReduced() || duration <= 0) {
+      settlingAxis = null;
       panelMotion.cancel();
       backdropMotion?.cancel();
       setTrackingAttr(false);
@@ -937,6 +1011,7 @@ export function attachDrawerGestures({
       return;
     }
 
+    settlingAxis = axis;
     setTrackingAttr(true);
     const panelFrames = buildSpringKeyframes({
       from,
@@ -969,6 +1044,7 @@ export function attachDrawerGestures({
       panelFrames,
       { duration, easing: "linear" },
       () => {
+        settlingAxis = null;
         setTrackingAttr(false);
         try {
           if (typeof onFinish === "function") onFinish();
@@ -1007,6 +1083,7 @@ export function attachDrawerGestures({
     }
 
     if (instant || isReduced()) {
+      settlingAxis = null;
       panelMotion.cancel();
       backdropMotion?.cancel();
       setTrackingAttr(false);
@@ -1016,14 +1093,22 @@ export function attachDrawerGestures({
 
     const { w, h } = measurePanel();
     const sheet = Boolean(isSheet());
+    const axis = sheet ? "y" : "x";
+    const restingFrom = sheet ? h : (side === "left" ? -w : w);
+    const sampled = settlingAxis === axis ? sampleTranslate(panel, win) : null;
+    const fromPos = sampled ? (axis === "y" ? sampled.y : sampled.x) : restingFrom;
+    const fromBackdrop = settlingAxis === axis ? sampleOpacity(backdrop, win, 0) : 0;
+    const rem = Math.abs(restingFrom) > 0 ? Math.abs(fromPos) / Math.abs(restingFrom) : 1;
+    const dur = sampled ? computeSettleDuration(DURATION_DRAWER_OPEN, rem, 0) : DURATION_DRAWER_OPEN;
+
     runSpringSettle({
-      axis: sheet ? "y" : "x",
-      from: sheet ? h : (side === "left" ? -w : w),
+      axis,
+      from: fromPos,
       to: 0,
-      fromBackdropOpacity: 0,
+      fromBackdropOpacity: fromBackdrop,
       toBackdropOpacity: 1,
       velocity: 0,
-      duration: DURATION_DRAWER_OPEN,
+      duration: dur,
       instant: false,
       onFinish,
     });
@@ -1055,6 +1140,7 @@ export function attachDrawerGestures({
     }
 
     if (instant || isReduced()) {
+      settlingAxis = null;
       panelMotion.cancel();
       backdropMotion?.cancel();
       setTrackingAttr(false);
@@ -1064,14 +1150,22 @@ export function attachDrawerGestures({
 
     const { w, h } = measurePanel();
     const sheet = Boolean(isSheet());
+    const axis = sheet ? "y" : "x";
+    const toPos = sheet ? h : (side === "left" ? -w : w);
+    const sampled = settlingAxis === axis ? sampleTranslate(panel, win) : null;
+    const fromPos = sampled ? (axis === "y" ? sampled.y : sampled.x) : 0;
+    const fromBackdrop = settlingAxis === axis ? sampleOpacity(backdrop, win, 1) : 1;
+    const rem = Math.abs(toPos) > 0 ? Math.abs(toPos - fromPos) / Math.abs(toPos) : 1;
+    const dur = sampled ? computeSettleDuration(DURATION_DRAWER_CLOSE, rem, 0) : DURATION_DRAWER_CLOSE;
+
     runSpringSettle({
-      axis: sheet ? "y" : "x",
-      from: 0,
-      to: sheet ? h : (side === "left" ? -w : w),
-      fromBackdropOpacity: 1,
+      axis,
+      from: fromPos,
+      to: toPos,
+      fromBackdropOpacity: fromBackdrop,
       toBackdropOpacity: 0,
       velocity: 0,
-      duration: DURATION_DRAWER_CLOSE,
+      duration: dur,
       instant: false,
       onFinish,
     });
@@ -1079,9 +1173,11 @@ export function attachDrawerGestures({
 
   function reset(open = Boolean(isOpen())) {
     trackingMode = null;
+    settlingAxis = null;
     pendingCommitPose = null;
     pendingDismissPose = null;
     currentPos = 0;
+    dragOriginOffset = 0;
     currentPanelOpacity = 1;
     currentBackdropOpacity = open ? 1 : 0;
     panelMotion.cancel();
@@ -1130,20 +1226,26 @@ export function attachDrawerGestures({
         if (isOpen()) return false;
         if (typeof edge.canStart === "function" && !edge.canStart()) return false;
 
+        const wasSettling = settlingAxis === "x";
+        const sampled = wasSettling ? sampleTranslate(panel, win) : null;
+        settlingAxis = null;
         edge.prepare?.();
         const { w, vw } = measurePanel();
         measuredWidth = w;
         travelDist = Math.max(40, Math.min(w, vw - ctx.startX - EDGE_OPPOSITE_RESERVE));
+        dragOriginOffset = sampled && sampled.x > -travelDist && sampled.x < 0
+          ? clamp(travelDist + sampled.x, 0, travelDist)
+          : 0;
         trackingMode = "edge-open";
-        currentPos = -travelDist;
-        currentPanelOpacity = travelDist < measuredWidth ? 0 : 1;
-        currentBackdropOpacity = 0;
+        currentPos = dragOriginOffset - travelDist;
+        currentPanelOpacity = travelDist < measuredWidth ? clamp(dragOriginOffset / EDGE_FADE_PX, 0, 1) : 1;
+        currentBackdropOpacity = clamp(dragOriginOffset / travelDist, 0, 1);
         setTrackingAttr(true);
         return true;
       },
       move(ctx) {
         if (trackingMode !== "edge-open") return;
-        const d = Math.max(0, ctx.dx);
+        const d = Math.max(0, dragOriginOffset + ctx.dx);
         const p = clamp(d / travelDist, 0, 1);
         const x = Math.min(d, travelDist) - travelDist + rubberBand(Math.max(0, d - travelDist), EDGE_OVERTRAVEL_LIMIT);
         const panelOpacity = travelDist < measuredWidth ? clamp(d / EDGE_FADE_PX, 0, 1) : 1;
@@ -1158,7 +1260,7 @@ export function attachDrawerGestures({
       },
       release(ctx) {
         if (trackingMode !== "edge-open") return;
-        const d = Math.max(0, ctx.dx);
+        const d = Math.max(0, dragOriginOffset + ctx.dx);
         const v = ctx.vx || 0;
         const allowed = typeof edge.canStart === "function" ? Boolean(edge.canStart()) : true;
         const shouldCommit = allowed && v > REVERSE_CANCEL_VELOCITY && (
@@ -1272,34 +1374,44 @@ export function attachDrawerGestures({
           const sheet = Boolean(isSheet());
           if (sheet) {
             if (ctx.axis !== "y") return false;
-            if (fromBody && ctx.dy <= 0) return false;
+            if (fromBody && hasScrolledAncestor(ctx.target, body)) return false;
+            const sampled = settlingAxis === "y" ? sampleTranslate(panel, win) : null;
+            const originY = sampled ? Math.max(0, sampled.y) : 0;
+            if (fromBody && originY <= 0 && ctx.dy <= 0) return false;
+            settlingAxis = null;
             const { h } = measurePanel();
             measuredHeight = h;
             travelDist = h;
+            dragOriginOffset = originY;
             trackingMode = "sheet-dismiss";
-            currentPos = 0;
-            currentBackdropOpacity = 1;
+            currentPos = originY;
+            currentBackdropOpacity = clamp(1 - originY / Math.max(1, h), 0, 1);
             setTrackingAttr(true);
             return true;
           }
 
           if (ctx.axis !== "x") return false;
           const sign = signForSide();
-          if (fromBody && sign * ctx.dx <= 0) return false;
+          const sampled = settlingAxis === "x" ? sampleTranslate(panel, win) : null;
+          const originX = sampled ? sampled.x : 0;
+          if (fromBody && sign * originX <= 0 && sign * ctx.dx <= 0) return false;
+          settlingAxis = null;
           const { w } = measurePanel();
           measuredWidth = w;
           travelDist = w;
+          dragOriginOffset = originX;
           trackingMode = "slide-dismiss";
-          currentPos = 0;
-          currentBackdropOpacity = 1;
+          currentPos = originX;
+          currentBackdropOpacity = clamp(1 - Math.max(0, sign * originX) / Math.max(1, w), 0, 1);
           setTrackingAttr(true);
           return true;
         },
         move(ctx) {
           if (trackingMode === "sheet-dismiss") {
-            const y = ctx.dy >= 0
-              ? Math.min(ctx.dy, measuredHeight)
-              : (fromBody ? 0 : -rubberBand(-ctx.dy, SHEET_UP_RESIST_LIMIT));
+            const rawY = dragOriginOffset + ctx.dy;
+            const y = rawY >= 0
+              ? Math.min(rawY, measuredHeight)
+              : (fromBody ? 0 : -rubberBand(-rawY, SHEET_UP_RESIST_LIMIT));
             const p = clamp(y / measuredHeight, 0, 1);
             currentPos = y;
             currentBackdropOpacity = 1 - p;
@@ -1310,7 +1422,7 @@ export function attachDrawerGestures({
 
           if (trackingMode === "slide-dismiss") {
             const sign = signForSide();
-            const outward = sign * ctx.dx;
+            const outward = sign * (dragOriginOffset + ctx.dx);
             const distance = outward >= 0
               ? Math.min(outward, measuredWidth)
               : (fromBody ? 0 : -rubberBand(-outward, SLIDE_INWARD_LIMIT));
@@ -1375,6 +1487,33 @@ export function attachDrawerGestures({
     }
   }
 
+  if (win) {
+    const reconcileBreakpoint = () => {
+      if (!destroyed) syncBodyTouchSurface(Boolean(isOpen()));
+    };
+    addManagedListener(cleanups, ac, win, "resize", reconcileBreakpoint, { passive: true });
+    try {
+      const mq = win.matchMedia?.("(max-width: 767px)");
+      if (mq && typeof mq.addEventListener === "function") {
+        mq.addEventListener("change", reconcileBreakpoint);
+        cleanups.push(() => mq.removeEventListener("change", reconcileBreakpoint));
+      }
+    } catch {
+      // Ignore matchMedia errors in stubs.
+    }
+  }
+
+  if (router?._onReducedMotionChange) {
+    unregisters.push(router._onReducedMotionChange((matches) => {
+      if (matches && !destroyed) {
+        settlingAxis = null;
+        panelMotion.finish();
+        backdropMotion?.cancel();
+        setTrackingAttr(false);
+      }
+    }));
+  }
+
   if (isOpen()) {
     syncBodyTouchSurface(true);
   }
@@ -1383,11 +1522,23 @@ export function attachDrawerGestures({
     if (destroyed) return;
     destroyed = true;
     trackingMode = null;
+    settlingAxis = null;
     pendingCommitPose = null;
     pendingDismissPose = null;
     syncBodyTouchSurface(false);
     while (unregisters.length) {
       const fn = unregisters.pop();
+      fn();
+    }
+    if (ac) {
+      try {
+        ac.abort();
+      } catch {
+        // Ignore abort errors.
+      }
+    }
+    while (cleanups.length) {
+      const fn = cleanups.pop();
       fn();
     }
     panelMotion.destroy();
@@ -1458,8 +1609,17 @@ export function createSwipeRowGroup({
     }
   }
 
+  function hasOpenDialog() {
+    try {
+      return Boolean(doc?.querySelector?.("dialog[open]"));
+    } catch {
+      return false;
+    }
+  }
+
   function onKeyDown(event) {
     if (event.key === "Escape" && openRow) {
+      if (hasOpenDialog()) return;
       event.preventDefault();
       event.stopPropagation();
       closeAll();
@@ -1558,7 +1718,9 @@ export function attachSwipeRow({
   let destroyed = false;
   let open = false;
   let tracking = false;
+  let settling = false;
   let currentReveal = 0;
+  let dragStartReveal = 0;
 
   function isEnabled() {
     return typeof enabled === "function" ? Boolean(enabled()) : Boolean(enabled);
@@ -1588,6 +1750,16 @@ export function attachSwipeRow({
     }
   }
 
+  function sampleCurrentReveal() {
+    if (settling) {
+      const t = sampleTranslate(front, win);
+      if (t) {
+        return clamp(-t.x, 0, revealWidth + ROW_OVERTRAVEL_LIMIT);
+      }
+    }
+    return currentReveal;
+  }
+
   function settleTo(shouldOpen, { fromReveal = currentReveal, velocity = 0, instant = false } = {}) {
     if (destroyed) return;
     const targetReveal = shouldOpen ? revealWidth : 0;
@@ -1596,6 +1768,9 @@ export function attachSwipeRow({
     const dur = computeSettleDuration(baseDur, rem, Math.abs(velocity));
 
     open = shouldOpen;
+    if (actions) {
+      actions.inert = shouldOpen ? false : isEnabled();
+    }
     if (shouldOpen) {
       group?._setOpen(handle);
     } else {
@@ -1603,17 +1778,20 @@ export function attachSwipeRow({
     }
 
     const finalize = () => {
+      settling = false;
       currentReveal = targetReveal;
       setTrackingAttr(false);
       syncA11y();
     };
 
     if (instant || isReduced() || Math.abs(targetReveal - fromReveal) < 0.5) {
+      settling = false;
       frontMotion.cancel();
       finalize();
       return;
     }
 
+    settling = true;
     setTrackingAttr(true);
     const frames = buildSpringKeyframes({
       from: -fromReveal,
@@ -1629,23 +1807,27 @@ export function attachSwipeRow({
   function openAnimated({ instant = false } = {}) {
     if (destroyed || !isEnabled()) return;
     group?.closeExcept(handle);
+    const fromReveal = sampleCurrentReveal();
     if (actions) actions.inert = false;
-    settleTo(true, { fromReveal: currentReveal, velocity: 0, instant });
+    settleTo(true, { fromReveal, velocity: 0, instant });
   }
 
   function closeAnimated({ instant = false } = {}) {
     if (destroyed) return;
-    if (!open && !tracking && currentReveal === 0) {
+    const fromReveal = sampleCurrentReveal();
+    if (!open && !tracking && !settling && fromReveal === 0) {
       syncA11y();
       return;
     }
-    settleTo(false, { fromReveal: currentReveal, velocity: 0, instant });
+    settleTo(false, { fromReveal, velocity: 0, instant });
   }
 
   function reset() {
     tracking = false;
+    settling = false;
     open = false;
     currentReveal = 0;
+    dragStartReveal = 0;
     frontMotion.cancel();
     setTrackingAttr(false);
     group?._clearOpen(handle);
@@ -1683,7 +1865,7 @@ export function attachSwipeRow({
   if (router && front) {
     unregister = router.register({
       get priority() {
-        return open ? 90 : 80;
+        return open || settling ? 90 : 80;
       },
       allowMouse: false,
       allowRowMain: true,
@@ -1695,22 +1877,30 @@ export function attachSwipeRow({
         if (!isEnabled()) return false;
         const ax = Math.abs(ctx.dx);
         const ay = Math.abs(ctx.dy);
-        return ax > 2 && ax >= ay * AXIS_RATIO && (open || ctx.dx < 0);
+        return ax > 2 && ax >= ay * AXIS_RATIO && (open || settling || ctx.dx < 0);
       },
       lock(ctx) {
         if (!isEnabled() || ctx.axis !== "x") return false;
-        if (!open && ctx.dx >= 0) return false;
+        const sampled = settling ? sampleTranslate(front, win) : null;
+        const initialReveal = sampled
+          ? clamp(-sampled.x, 0, revealWidth + ROW_OVERTRAVEL_LIMIT)
+          : (open ? revealWidth : 0);
+        if (!open && initialReveal <= 0 && ctx.dx >= 0) return false;
         group?.closeExcept(handle);
+        settling = false;
         tracking = true;
-        currentReveal = open ? revealWidth : 0;
+        dragStartReveal = initialReveal;
+        currentReveal = initialReveal;
         if (actions) actions.inert = false;
         setTrackingAttr(true);
+        if (sampled) {
+          frontMotion.hold({ transform: `translate3d(${-initialReveal}px, 0, 0)` });
+        }
         return true;
       },
       move(ctx) {
         if (!tracking) return;
-        const initial = open ? revealWidth : 0;
-        const raw = initial - ctx.dx;
+        const raw = dragStartReveal - ctx.dx;
         const reveal = raw > revealWidth
           ? revealWidth + rubberBand(raw - revealWidth, ROW_OVERTRAVEL_LIMIT)
           : Math.max(0, raw);
@@ -1743,6 +1933,15 @@ export function attachSwipeRow({
     });
   }
 
+  let unsubReduced = null;
+  if (router?._onReducedMotionChange) {
+    unsubReduced = router._onReducedMotionChange((matches) => {
+      if (matches && !destroyed && settling) {
+        frontMotion.finish();
+      }
+    });
+  }
+
   function destroy() {
     if (destroyed) return;
     destroyed = true;
@@ -1750,6 +1949,10 @@ export function attachSwipeRow({
     if (unregister) {
       unregister();
       unregister = null;
+    }
+    if (unsubReduced) {
+      unsubReduced();
+      unsubReduced = null;
     }
     group?._unregister(handle);
     if (ac) {
@@ -1875,22 +2078,27 @@ export function attachTactilePress({
     if (target.id === "readReply") return;
 
     const spec = findPressSpec(target);
-    if (!spec || typeof target.animate !== "function") return;
+    if (!spec) return;
+
+    const animTarget = matchesSelector(target, ".effort-step, .seg-tab")
+      ? (target.querySelector?.(".effort-label, .seg-tab__label") || target)
+      : target;
+    if (typeof animTarget.animate !== "function") return;
 
     cancelPress();
-    clearReleasingFor(target);
-    activeEl = target;
+    clearReleasingFor(animTarget);
+    activeEl = animTarget;
     activeSpec = spec;
     activePointerId = event.pointerId ?? 0;
     startX = event.clientX ?? 0;
     startY = event.clientY ?? 0;
 
-    activeSlot = createMotionSlot(target);
+    activeSlot = createMotionSlot(animTarget);
     activeSlot.play(
       [{ transform: "scale(1)" }, { transform: `scale(${spec.scale})` }],
       { duration: spec.down, easing: EASE_PRESS_DOWN },
       () => {
-        if (activeEl === target && activeSlot) {
+        if (activeEl === animTarget && activeSlot) {
           activeSlot.hold({ transform: `scale(${spec.scale})` });
         }
       },
@@ -1928,6 +2136,15 @@ export function attachTactilePress({
   }
   if (win) {
     addManagedListener(cleanups, ac, win, "blur", cancelPress, { passive: true });
+    cleanups.push(observeReducedMotion((matches) => {
+      if (matches && !destroyed) {
+        cancelPress();
+        for (const slot of releasingSlots.values()) {
+          slot.destroy();
+        }
+        releasingSlots.clear();
+      }
+    }, win));
   }
 
   function destroy() {

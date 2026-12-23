@@ -235,6 +235,14 @@ class MockElement extends MockTarget {
     }
     return null;
   }
+  querySelector(selectorList) {
+    for (const c of this.children) {
+      if (typeof c.matches === "function" && c.matches(selectorList)) return c;
+      const nested = typeof c.querySelector === "function" ? c.querySelector(selectorList) : null;
+      if (nested) return nested;
+    }
+    return null;
+  }
   finishAllAnimations() {
     for (const anim of Array.from(this._liveAnims)) {
       anim.finish();
@@ -276,6 +284,8 @@ function createMockEnv({ width = 390, height = 844, dpr = 3, reduced = false, fi
   doc.documentElement = { clientHeight: height, clientWidth: width };
   doc.adoptedStyleSheets = [];
   doc.activeElement = null;
+  doc._openDialog = false;
+  doc.querySelector = (sel) => (sel === "dialog[open]" && doc._openDialog ? { open: true } : null);
 
   const win = new MockTarget();
   win.document = doc;
@@ -292,7 +302,11 @@ function createMockEnv({ width = 390, height = 844, dpr = 3, reduced = false, fi
     isCollapsed: win._selectionText.length === 0,
     toString: () => win._selectionText,
   });
-  win.getComputedStyle = (el) => ({ paddingBottom: el._paddingBottom || "0px" });
+  win.getComputedStyle = (el) => ({
+    paddingBottom: el._paddingBottom || "0px",
+    transform: el._computedTransform || "none",
+    opacity: el._computedOpacity ?? "1",
+  });
   win.requestAnimationFrame = (cb) => {
     const id = ++rafSeq;
     rafQueue.set(id, cb);
@@ -360,8 +374,10 @@ print(JSON.stringify({{
                 "computeDockOffset",
                 "createMotionSlot",
                 "createViewportController",
+                "estimateTextareaRows",
                 "observeReducedMotion",
                 "prefersReducedMotion",
+                "syncTextareaRows",
             ],
         )
         self.assertEqual(
@@ -1498,6 +1514,431 @@ print(JSON.stringify({{
         self.assertTrue(res["stillOpenAfterInward"])
         self.assertTrue(res["closedAfterLeftSwipe"])
         self.assertEqual(res["leakedAnims"], 0)
+        self.assertEqual(res["leakedListeners"], 0)
+
+    def test_fast_release_before_raf_commits_without_dropping_position(self):
+        script = f"""
+{self._dom_harness_js()}
+import {{
+  attachDrawerGestures,
+  attachSwipeRow,
+  createGestureRouter,
+  createSwipeRowGroup,
+}} from "{GESTURES_JS.as_posix()}";
+
+const env = createMockEnv({{ width: 1280, height: 800 }});
+const router = createGestureRouter({{ doc: env.doc }});
+
+// 1. 160px wide right drawer dismissal released BEFORE rAF flush
+let wideOpen = true;
+let wideClosed = 0;
+const wideLayer = env.el("div");
+const widePanel = env.el("div");
+widePanel._rect = {{ left: 850, top: 0, right: 1280, bottom: 800, width: 430, height: 800 }};
+const wideHeader = env.el("div");
+const wideBody = env.el("div");
+widePanel.append(wideHeader, wideBody);
+wideLayer.append(widePanel);
+const wideGestures = attachDrawerGestures({{
+  router,
+  layer: wideLayer,
+  panel: widePanel,
+  header: wideHeader,
+  body: wideBody,
+  side: "right",
+  isSheet: () => false,
+  isOpen: () => wideOpen,
+  requestClose: () => {{ wideClosed++; wideOpen = false; wideGestures.closeAnimated(); }},
+}});
+
+// Lock at dx=+10, then jump to dx=+160 and release immediately WITHOUT flushRaf()
+env.doc.dispatch("pointerdown", {{ target: wideHeader, clientX: 900, clientY: 20, pointerType: "mouse", button: 0, pointerId: 1, isPrimary: true, timeStamp: env.advance(10) }});
+env.doc.dispatch("pointermove", {{ target: wideHeader, clientX: 910, clientY: 20, pointerType: "mouse", button: 0, pointerId: 1, timeStamp: env.advance(60) }});
+env.doc.dispatch("pointermove", {{ target: wideHeader, clientX: 1060, clientY: 20, pointerType: "mouse", button: 0, pointerId: 1, timeStamp: env.advance(80) }});
+env.doc.dispatch("pointerup", {{ target: wideHeader, clientX: 1060, clientY: 20, pointerType: "mouse", button: 0, pointerId: 1, timeStamp: env.advance(60) }});
+widePanel.finishAllAnimations();
+const wideDismissedBeforeRaf = !wideOpen && wideClosed === 1;
+
+// pointercancel must NEVER commit even at 160px
+wideOpen = true;
+wideGestures.openAnimated({{ instant: true }});
+env.doc.dispatch("pointerdown", {{ target: wideHeader, clientX: 900, clientY: 20, pointerType: "mouse", button: 0, pointerId: 2, isPrimary: true, timeStamp: env.advance(10) }});
+env.doc.dispatch("pointermove", {{ target: wideHeader, clientX: 910, clientY: 20, pointerType: "mouse", button: 0, pointerId: 2, timeStamp: env.advance(60) }});
+env.doc.dispatch("pointermove", {{ target: wideHeader, clientX: 1060, clientY: 20, pointerType: "mouse", button: 0, pointerId: 2, timeStamp: env.advance(60) }});
+env.doc.dispatch("pointercancel", {{ target: wideHeader, clientX: 1060, clientY: 20, pointerType: "mouse", button: 0, pointerId: 2, timeStamp: env.advance(10) }});
+widePanel.finishAllAnimations();
+const cancelDidNotCommit = wideOpen && wideClosed === 1;
+
+// 2. 200px mobile sheet dismissal released BEFORE rAF flush
+let sheetOpen = true;
+let sheetClosed = 0;
+const sheetLayer = env.el("div");
+const sheetPanel = env.el("div");
+sheetPanel._rect = {{ left: 0, top: 100, right: 390, bottom: 844, width: 390, height: 744 }};
+const sheetHandle = env.el("div");
+const sheetBody = env.el("div");
+sheetPanel.append(sheetHandle, sheetBody);
+sheetLayer.append(sheetPanel);
+const sheetGestures = attachDrawerGestures({{
+  router,
+  layer: sheetLayer,
+  panel: sheetPanel,
+  handle: sheetHandle,
+  body: sheetBody,
+  isSheet: () => true,
+  isOpen: () => sheetOpen,
+  requestClose: () => {{ sheetClosed++; sheetOpen = false; sheetGestures.closeAnimated(); }},
+}});
+
+env.doc.dispatch("pointerdown", {{ target: sheetHandle, clientX: 195, clientY: 120, pointerType: "touch", pointerId: 3, isPrimary: true, timeStamp: env.advance(10) }});
+env.doc.dispatch("pointermove", {{ target: sheetHandle, clientX: 195, clientY: 130, pointerType: "touch", pointerId: 3, timeStamp: env.advance(60) }});
+env.doc.dispatch("pointermove", {{ target: sheetHandle, clientX: 195, clientY: 320, pointerType: "touch", pointerId: 3, timeStamp: env.advance(80) }});
+env.doc.dispatch("pointerup", {{ target: sheetHandle, clientX: 195, clientY: 320, pointerType: "touch", pointerId: 3, timeStamp: env.advance(60) }});
+sheetPanel.finishAllAnimations();
+const sheetDismissedBeforeRaf = !sheetOpen && sheetClosed === 1;
+
+// 3. 70px Chats row reveal released BEFORE rAF flush
+const host = env.el("div");
+const row = env.el("div", {{ classes: ["list-item"] }});
+const actions = env.el("div", {{ classes: ["list-item__actions"] }});
+const front = env.el("div", {{ classes: ["list-item__front"] }});
+const mainBtn = env.el("button", {{ classes: ["list-item__main"] }});
+front.append(mainBtn);
+row.append(actions, front);
+host.append(row);
+const group = createSwipeRowGroup({{ router, host, revealWidth: 104 }});
+const rowCtrl = attachSwipeRow({{ group, row, front, actions, enabled: () => true }});
+
+env.doc.dispatch("pointerdown", {{ target: mainBtn, clientX: 280, clientY: 200, pointerType: "touch", pointerId: 4, isPrimary: true, timeStamp: env.advance(10) }});
+env.doc.dispatch("pointermove", {{ target: mainBtn, clientX: 270, clientY: 200, pointerType: "touch", pointerId: 4, timeStamp: env.advance(60) }});
+env.doc.dispatch("pointermove", {{ target: mainBtn, clientX: 210, clientY: 200, pointerType: "touch", pointerId: 4, timeStamp: env.advance(80) }});
+env.doc.dispatch("pointerup", {{ target: mainBtn, clientX: 210, clientY: 200, pointerType: "touch", pointerId: 4, timeStamp: env.advance(60) }});
+front.finishAllAnimations();
+const rowOpenedBeforeRaf = rowCtrl.isOpen();
+
+group.destroy();
+sheetGestures.destroy();
+wideGestures.destroy();
+router.destroy();
+
+print(JSON.stringify({{
+  wideDismissedBeforeRaf,
+  cancelDidNotCommit,
+  sheetDismissedBeforeRaf,
+  rowOpenedBeforeRaf,
+}}));
+"""
+        res = self._run_jsc(script)
+        self.assertTrue(res["wideDismissedBeforeRaf"])
+        self.assertTrue(res["cancelDidNotCommit"])
+        self.assertTrue(res["sheetDismissedBeforeRaf"])
+        self.assertTrue(res["rowOpenedBeforeRaf"])
+
+    def test_viewport_orientation_vvt_and_padding_reconciliation(self):
+        script = f"""
+{self._dom_harness_js()}
+import {{ createViewportController, syncTextareaRows }} from "{VIEWPORT_JS.as_posix()}";
+
+const env = createMockEnv({{ width: 390, height: 844, dpr: 3, fieldSizing: false }});
+const shell = env.el("div", {{ id: "app" }});
+const dock = env.el("div", {{ id: "composer-root" }});
+dock._paddingBottom = "34px";
+const form = env.el("form");
+const input = env.el("textarea");
+input.clientWidth = 260;
+const tail = env.el("div");
+form.append(input);
+dock.append(form);
+shell.append(dock);
+
+// Simulate CSS collapsing dock padding to 10px when data-keyboard-open is set
+const origSetAttr = shell.setAttribute.bind(shell);
+const origRemAttr = shell.removeAttribute.bind(shell);
+shell.setAttribute = (k, v) => {{
+  origSetAttr(k, v);
+  if (k === "data-keyboard-open") dock._paddingBottom = "10px";
+}};
+shell.removeAttribute = (k) => {{
+  origRemAttr(k);
+  if (k === "data-keyboard-open") dock._paddingBottom = "34px";
+}};
+
+const vp = createViewportController({{ win: env.win, shell, dock, form, input, tail }});
+
+// Keyboard opens with offsetTop=43: padding collapses 34->10, lift recomputes to 300 (zero 14px under-lift!)
+env.doc.activeElement = input;
+env.vv.height = 501;
+env.vv.offsetTop = 43;
+env.vv.dispatch("resize");
+env.flushRaf();
+const liftAfterCollapse = vp.getOffset();
+const cssWithVvt = env.doc.adoptedStyleSheets[0]?.text || "";
+
+// Orientation change WHILE focused (portrait 844 -> landscape 390, no keyboard occlusion)
+env.doc.documentElement.clientHeight = 390;
+env.win.innerHeight = 390;
+shell._rect = {{ left: 0, top: 0, right: 844, bottom: 390, width: 844, height: 390 }};
+env.vv.height = 390;
+env.vv.offsetTop = 0;
+env.win.dispatch("orientationchange");
+env.flushRaf();
+env.flushRaf();
+const afterRotateKbOpen = vp.isKeyboardOpen();
+const afterRotateOffset = vp.getOffset();
+
+// Standalone syncTextareaRows export
+input.value = "line1\\nline2\\nline3\\nline4";
+syncTextareaRows(input, {{ compact: false, win: env.win }});
+const standaloneRows = input.rows;
+
+vp.destroy();
+print(JSON.stringify({{
+  liftAfterCollapse,
+  cssWithVvt,
+  afterRotateKbOpen,
+  afterRotateOffset,
+  standaloneRows,
+}}));
+"""
+        res = self._run_jsc(script)
+        self.assertEqual(res["liftAfterCollapse"], 300)
+        self.assertIn("--kb-offset: 300px", res["cssWithVvt"])
+        self.assertIn("--vvh: 501px", res["cssWithVvt"])
+        self.assertIn("--vvt: 43px", res["cssWithVvt"])
+        self.assertFalse(res["afterRotateKbOpen"])
+        self.assertEqual(res["afterRotateOffset"], 0)
+        self.assertEqual(res["standaloneRows"], 4)
+
+    def test_interrupted_swipe_continuity_and_immediate_inert(self):
+        script = f"""
+{self._dom_harness_js()}
+import {{
+  attachDrawerGestures,
+  attachSwipeRow,
+  createGestureRouter,
+  createSwipeRowGroup,
+}} from "{GESTURES_JS.as_posix()}";
+
+const env = createMockEnv({{ width: 390, height: 844 }});
+const router = createGestureRouter({{ doc: env.doc }});
+
+// 1. Row immediate inert on close start + smooth mid-close interruption at 50% (-52px)
+const host = env.el("div");
+const row = env.el("div", {{ classes: ["list-item"] }});
+const actions = env.el("div", {{ classes: ["list-item__actions"] }});
+const front = env.el("div", {{ classes: ["list-item__front"] }});
+const mainBtn = env.el("button", {{ classes: ["list-item__main"] }});
+front.append(mainBtn);
+row.append(actions, front);
+host.append(row);
+const group = createSwipeRowGroup({{ router, host, revealWidth: 104 }});
+const rowCtrl = attachSwipeRow({{ group, row, front, actions, enabled: () => true }});
+
+rowCtrl.openAnimated({{ instant: true }});
+const inertWhenOpen = actions.inert;
+rowCtrl.closeAnimated(); // starts closing animation (not finished yet!)
+const inertImmediatelyOnClose = actions.inert;
+
+// Simulate rendered mid-close transform at -52px and grab left by -20px
+front._computedTransform = "matrix(1, 0, 0, 1, -52, 0)";
+env.doc.dispatch("pointerdown", {{ target: mainBtn, clientX: 240, clientY: 200, pointerType: "touch", pointerId: 1, isPrimary: true, timeStamp: env.advance(10) }});
+env.doc.dispatch("pointermove", {{ target: mainBtn, clientX: 220, clientY: 200, pointerType: "touch", pointerId: 1, timeStamp: env.advance(30) }});
+env.flushRaf();
+const interruptedRowFrame = front.getAnimations()[0]?.keyframes?.[0]?.transform;
+env.doc.dispatch("pointerup", {{ target: mainBtn, clientX: 220, clientY: 200, pointerType: "touch", pointerId: 1, timeStamp: env.advance(60) }});
+front.finishAllAnimations();
+const rowReopenedSmoothly = rowCtrl.isOpen();
+
+// 2. Drawer interrupted mid-open at 50% (y=372px) continues from 372px without jumping to 0
+let open = true;
+const layer = env.el("div");
+const backdrop = env.el("div");
+const panel = env.el("div");
+panel._rect = {{ left: 0, top: 100, right: 390, bottom: 844, width: 390, height: 744 }};
+const handle = env.el("div");
+panel.append(handle);
+layer.append(backdrop, panel);
+const drawerGestures = attachDrawerGestures({{
+  router,
+  layer,
+  panel,
+  backdrop,
+  handle,
+  isSheet: () => true,
+  isOpen: () => open,
+  requestClose: () => {{ open = false; drawerGestures.closeAnimated(); }},
+}});
+
+drawerGestures.openAnimated();
+panel._computedTransform = "matrix(1, 0, 0, 1, 0, 372)";
+env.doc.dispatch("pointerdown", {{ target: handle, clientX: 195, clientY: 480, pointerType: "touch", pointerId: 2, isPrimary: true, timeStamp: env.advance(10) }});
+env.doc.dispatch("pointermove", {{ target: handle, clientX: 195, clientY: 500, pointerType: "touch", pointerId: 2, timeStamp: env.advance(30) }});
+env.flushRaf();
+const interruptedDrawerFrame = panel.getAnimations()[0]?.keyframes?.[0]?.transform;
+env.doc.dispatch("pointerup", {{ target: handle, clientX: 195, clientY: 500, pointerType: "touch", pointerId: 2, timeStamp: env.advance(60) }});
+panel.finishAllAnimations();
+backdrop.finishAllAnimations();
+const drawerDismissedFromMidAir = !open;
+
+group.destroy();
+drawerGestures.destroy();
+router.destroy();
+
+print(JSON.stringify({{
+  inertWhenOpen,
+  inertImmediatelyOnClose,
+  interruptedRowFrame,
+  rowReopenedSmoothly,
+  interruptedDrawerFrame,
+  drawerDismissedFromMidAir,
+}}));
+"""
+        res = self._run_jsc(script)
+        self.assertFalse(res["inertWhenOpen"])
+        self.assertTrue(res["inertImmediatelyOnClose"])
+        self.assertEqual(res["interruptedRowFrame"], "translate3d(-72px, 0, 0)")
+        self.assertTrue(res["rowReopenedSmoothly"])
+        self.assertEqual(res["interruptedDrawerFrame"], "translate3d(0, 392px, 0)")
+        self.assertTrue(res["drawerDismissedFromMidAir"])
+
+    def test_webkit_breakpoint_dialog_escape_label_press_and_live_reduced_motion(self):
+        script = f"""
+{self._dom_harness_js()}
+import {{
+  attachDrawerGestures,
+  attachSwipeRow,
+  attachTactilePress,
+  createGestureRouter,
+  createSwipeRowGroup,
+}} from "{GESTURES_JS.as_posix()}";
+
+const env = createMockEnv({{ width: 1280, height: 800 }});
+const router = createGestureRouter({{ doc: env.doc }});
+
+// 1. Wide desktop (>=768px) mounts 0 non-passive touch listeners on .drawer-body; crossing 767/768 reconciles
+let isSheet = false;
+let open = true;
+const layer = env.el("div");
+const panel = env.el("div");
+const body = env.el("div");
+const inner = env.el("div");
+body.append(inner);
+panel.append(body);
+layer.append(panel);
+
+const gestures = attachDrawerGestures({{
+  router,
+  layer,
+  panel,
+  body,
+  side: "right",
+  isSheet: () => isSheet,
+  isOpen: () => open,
+  requestClose: () => {{ open = false; gestures.closeAnimated(); }},
+}});
+
+const wideBodyTouchListeners = body.listenerCount("touchmove");
+isSheet = true;
+env.win.dispatch("resize");
+const mobileBodyTouchListeners = body.listenerCount("touchmove");
+
+// Recheck scrollTop on lock (if scrollTop becomes >0 after touchstart, body dismiss refuses to lock)
+body.scrollTop = 0;
+body.dispatch("touchstart", {{
+  target: inner,
+  touches: [{{ identifier: 7, clientX: 195, clientY: 200, target: inner }}],
+  changedTouches: [{{ identifier: 7, clientX: 195, clientY: 200, target: inner }}],
+  timeStamp: env.advance(10),
+}});
+body.scrollTop = 25;
+body.dispatch("touchmove", {{
+  target: inner,
+  touches: [{{ identifier: 7, clientX: 195, clientY: 320, target: inner }}],
+  changedTouches: [{{ identifier: 7, clientX: 195, clientY: 320, target: inner }}],
+  timeStamp: env.advance(40),
+}});
+body.dispatch("touchend", {{
+  target: inner,
+  touches: [],
+  changedTouches: [{{ identifier: 7, clientX: 195, clientY: 320, target: inner }}],
+  timeStamp: env.advance(20),
+}});
+const scrolledMidGestureDidNotDismiss = open;
+
+isSheet = false;
+env.win.dispatch("resize");
+const wideAfterReturnListeners = body.listenerCount("touchmove");
+
+// 2. Open dialog[open] prevents swipe-row capture Escape from stealing Escape
+const host = env.el("div");
+const row = env.el("div", {{ classes: ["list-item"] }});
+const actions = env.el("div", {{ classes: ["list-item__actions"] }});
+const front = env.el("div", {{ classes: ["list-item__front"] }});
+const mainBtn = env.el("button", {{ classes: ["list-item__main"] }});
+front.append(mainBtn);
+row.append(actions, front);
+host.append(row);
+const group = createSwipeRowGroup({{ router, host, revealWidth: 104 }});
+const rowCtrl = attachSwipeRow({{ group, row, front, actions, enabled: () => true }});
+rowCtrl.openAnimated({{ instant: true }});
+
+env.doc._openDialog = true;
+const escWithDialog = env.win.dispatch("keydown", {{ key: "Escape" }});
+const rowStillOpenWithDialog = rowCtrl.isOpen() && !escWithDialog.defaultPrevented;
+env.doc._openDialog = false;
+
+// 3. Tactile press targets .effort-label / .seg-tab__label without distorting outer button rect
+const root = env.el("div");
+const effortBtn = env.el("button", {{ classes: ["effort-step"] }});
+const effortLabel = env.el("span", {{ classes: ["effort-label"] }});
+effortBtn.append(effortLabel);
+root.append(effortBtn);
+const press = attachTactilePress({{ root }});
+root.dispatch("pointerdown", {{ target: effortBtn, clientX: 40, clientY: 40, pointerType: "touch", pointerId: 1, isPrimary: true }});
+const outerBtnAnims = effortBtn.getAnimations().length;
+const innerLabelAnims = effortLabel.getAnimations().length;
+
+// 4. Live prefers-reduced-motion settles active drawer & row animations + cancels press
+let drawerFinishCount = 0;
+gestures.closeAnimated({{ onFinish: () => {{ drawerFinishCount++; }} }});
+rowCtrl.closeAnimated();
+env.setReduced(true);
+const afterLiveReduced = {{
+  drawerFinishCount,
+  rowClosed: !rowCtrl.isOpen(),
+  remainingAnims: panel.getAnimations().length + front.getAnimations().length + effortLabel.getAnimations().length,
+}};
+
+press.destroy();
+group.destroy();
+gestures.destroy();
+router.destroy();
+
+print(JSON.stringify({{
+  wideBodyTouchListeners,
+  mobileBodyTouchListeners,
+  scrolledMidGestureDidNotDismiss,
+  wideAfterReturnListeners,
+  rowStillOpenWithDialog,
+  outerBtnAnims,
+  innerLabelAnims,
+  afterLiveReduced,
+  leakedListeners: env.doc.listenerCount() + env.win.listenerCount() + body.listenerCount() + env.mqListenerCount("(prefers-reduced-motion: reduce)") + env.mqListenerCount("(max-width: 767px)"),
+}}));
+"""
+        res = self._run_jsc(script)
+        self.assertEqual(res["wideBodyTouchListeners"], 0)
+        self.assertEqual(res["mobileBodyTouchListeners"], 1)
+        self.assertTrue(res["scrolledMidGestureDidNotDismiss"])
+        self.assertEqual(res["wideAfterReturnListeners"], 0)
+        self.assertTrue(res["rowStillOpenWithDialog"])
+        self.assertEqual(res["outerBtnAnims"], 0)
+        self.assertEqual(res["innerLabelAnims"], 1)
+        self.assertEqual(res["afterLiveReduced"], {
+            "drawerFinishCount": 1,
+            "rowClosed": True,
+            "remainingAnims": 0,
+        })
         self.assertEqual(res["leakedListeners"], 0)
 
 

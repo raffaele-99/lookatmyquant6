@@ -73,6 +73,8 @@ export function observeReducedMotion(callback, win = globalThis.window) {
 export function createMotionSlot(element) {
   let active = null;
   let holding = false;
+  let activeOnFinish = null;
+  let activeInfinite = false;
   let gen = 0;
   let destroyed = false;
 
@@ -81,6 +83,8 @@ export function createMotionSlot(element) {
     const anim = active;
     active = null;
     holding = false;
+    activeOnFinish = null;
+    activeInfinite = false;
     anim.onfinish = null;
     anim.oncancel = null;
     try {
@@ -192,18 +196,23 @@ export function createMotionSlot(element) {
     swallowRejection(anim);
     active = anim;
     holding = false;
+    activeInfinite = infinite;
+    activeOnFinish = infinite ? null : onFinish;
     if (infinite) return;
 
     anim.onfinish = () => {
       if (myGen !== gen) return;
+      const cb = activeOnFinish;
       if (active === anim) {
         active = null;
         holding = false;
+        activeOnFinish = null;
+        activeInfinite = false;
       }
       anim.onfinish = null;
       anim.oncancel = null;
       try {
-        if (typeof onFinish === "function") onFinish();
+        if (typeof cb === "function") cb();
       } finally {
         try {
           anim.cancel();
@@ -212,6 +221,28 @@ export function createMotionSlot(element) {
         }
       }
     };
+  }
+
+  function finish() {
+    if (!active) return;
+    const cb = !holding && !activeInfinite ? activeOnFinish : null;
+    gen++;
+    const anim = active;
+    active = null;
+    holding = false;
+    activeOnFinish = null;
+    activeInfinite = false;
+    anim.onfinish = null;
+    anim.oncancel = null;
+    try {
+      if (typeof cb === "function") cb();
+    } finally {
+      try {
+        anim.cancel();
+      } catch {
+        // Ignore cancel errors when settling synchronously.
+      }
+    }
   }
 
   function cancel() {
@@ -228,6 +259,7 @@ export function createMotionSlot(element) {
   return {
     hold,
     play,
+    finish,
     cancel,
     destroy,
   };
@@ -257,7 +289,7 @@ export function computeDockOffset({
   return Math.max(0, occlusion - sparePadding);
 }
 
-function estimateTextareaRows(input, maxRows) {
+export function estimateTextareaRows(input, maxRows = MAX_TEXTAREA_ROWS) {
   const value = typeof input?.value === "string" ? input.value : "";
   if (!value) return MIN_TEXTAREA_ROWS;
   const explicitLines = value.split("\n");
@@ -269,6 +301,21 @@ function estimateTextareaRows(input, maxRows) {
     total += Math.max(1, Math.ceil(line.length / cols));
   }
   return clamp(total, MIN_TEXTAREA_ROWS, maxRows);
+}
+
+/**
+ * Updates `textarea.rows` (1..maxRows) when CSS `field-sizing: content` is unavailable (e.g. Safari).
+ */
+export function syncTextareaRows(input, { compact = false, maxRows = null, win = globalThis.window } = {}) {
+  if (!input || input.localName !== "textarea") return;
+  if (win?.CSS?.supports?.("field-sizing", "content")) return;
+  const cap = Number.isFinite(maxRows) && maxRows >= MIN_TEXTAREA_ROWS
+    ? maxRows
+    : (compact ? COMPACT_TEXTAREA_ROWS : MAX_TEXTAREA_ROWS);
+  const nextRows = estimateTextareaRows(input, cap);
+  if (input.rows !== nextRows) {
+    input.rows = nextRows;
+  }
 }
 
 /**
@@ -303,6 +350,7 @@ export function createViewportController({
 
   let cachedBottomPadding = null;
   let baselineVisualHeight = 0;
+  let lastLayoutHeight = 0;
   let currentOffset = 0;
   let zeroFrames = 0;
   let keyboardOpen = false;
@@ -345,12 +393,13 @@ export function createViewportController({
     }
   }
 
-  function updateCssVars(offset, visualHeight) {
+  function updateCssVars(offset, visualHeight, offsetTop) {
     const sheet = ensureAdoptedSheet();
     if (!sheet) return;
+    const vvt = Number.isFinite(offsetTop) ? Math.max(0, offsetTop) : 0;
     const rule = visualHeight > 0
-      ? `:root { --kb-offset: ${offset}px; --vvh: ${visualHeight}px; }`
-      : `:root { --kb-offset: ${offset}px; }`;
+      ? `:root { --kb-offset: ${offset}px; --vvh: ${visualHeight}px; --vvt: ${vvt}px; }`
+      : `:root { --kb-offset: ${offset}px; --vvt: ${vvt}px; }`;
     if (rule === lastCssRule) return;
     lastCssRule = rule;
     try {
@@ -385,13 +434,9 @@ export function createViewportController({
     return false;
   }
 
-  function syncTextareaRows() {
+  function updateInputRows() {
     if (supportsFieldSizing || !input || input.localName !== "textarea") return;
-    const maxRows = compactViewport ? COMPACT_TEXTAREA_ROWS : MAX_TEXTAREA_ROWS;
-    const nextRows = estimateTextareaRows(input, maxRows);
-    if (input.rows !== nextRows) {
-      input.rows = nextRows;
-    }
+    syncTextareaRows(input, { compact: compactViewport, win });
   }
 
   function setShellAttr(name, present) {
@@ -475,20 +520,28 @@ export function createViewportController({
       }
     }
 
+    if (lastLayoutHeight > 0 && Math.abs(layoutHeight - lastLayoutHeight) >= 1) {
+      cachedBottomPadding = null;
+      if (Math.abs(layoutHeight - lastLayoutHeight) >= KEYBOARD_DELTA_PX) {
+        baselineVisualHeight = 0;
+      }
+    }
+    lastLayoutHeight = layoutHeight;
+
     if (!isComposerFocused() || baselineVisualHeight <= 0 || visualHeight > baselineVisualHeight) {
       baselineVisualHeight = Math.max(visualHeight, layoutHeight > 0 ? Math.min(layoutHeight, visualHeight) : visualHeight);
     }
 
-    const rawOffset = computeDockOffset({
+    const ratio = Number.isFinite(win?.devicePixelRatio) && win.devicePixelRatio > 0 ? win.devicePixelRatio : 1;
+
+    let rawOffset = computeDockOffset({
       layoutHeight,
       shellBottom,
       visualHeight,
       offsetTop,
       bottomPadding: readBottomPadding(),
     });
-
-    const ratio = Number.isFinite(win?.devicePixelRatio) && win.devicePixelRatio > 0 ? win.devicePixelRatio : 1;
-    const lift = Math.round(rawOffset * ratio) / ratio;
+    let lift = Math.round(rawOffset * ratio) / ratio;
 
     const heightDrop = baselineVisualHeight > 0 ? baselineVisualHeight - visualHeight : 0;
     const nextKeyboardOpen = heightDrop >= KEYBOARD_DELTA_PX || lift >= KEYBOARD_DELTA_PX;
@@ -497,21 +550,31 @@ export function createViewportController({
     if (nextKeyboardOpen !== keyboardOpen) {
       keyboardOpen = nextKeyboardOpen;
       setShellAttr("data-keyboard-open", keyboardOpen);
+      cachedBottomPadding = null;
+      rawOffset = computeDockOffset({
+        layoutHeight,
+        shellBottom,
+        visualHeight,
+        offsetTop,
+        bottomPadding: readBottomPadding(),
+      });
+      lift = Math.round(rawOffset * ratio) / ratio;
     }
     if (nextCompact !== compactViewport) {
       compactViewport = nextCompact;
       setShellAttr("data-compact-viewport", compactViewport);
     }
 
-    syncTextareaRows();
+    updateInputRows();
 
     const roundedVvh = Math.round(visualHeight * ratio) / ratio;
+    const roundedVvt = Math.round(Math.max(0, offsetTop) * ratio) / ratio;
 
     if (lift <= 0) {
       zeroFrames++;
       if (currentOffset !== 0) {
         currentOffset = 0;
-        updateCssVars(0, roundedVvh);
+        updateCssVars(0, roundedVvh, roundedVvt);
         if (zeroFrames >= 2) {
           applyLift(0, true);
         } else {
@@ -525,21 +588,21 @@ export function createViewportController({
       } else if (zeroFrames >= 2) {
         dockMotion?.cancel();
         tailMotion?.cancel();
-        updateCssVars(0, roundedVvh);
+        updateCssVars(0, roundedVvh, roundedVvt);
       } else {
-        updateCssVars(0, roundedVvh);
+        updateCssVars(0, roundedVvh, roundedVvt);
       }
       return;
     }
 
     zeroFrames = 0;
     if (currentOffset > 0 && Math.abs(lift - currentOffset) < DEADBAND_PX) {
-      updateCssVars(currentOffset, roundedVvh);
+      updateCssVars(currentOffset, roundedVvh, roundedVvt);
       return;
     }
 
     currentOffset = lift;
-    updateCssVars(lift, roundedVvh);
+    updateCssVars(lift, roundedVvh, roundedVvt);
     applyLift(lift, false);
   }
 
@@ -575,13 +638,20 @@ export function createViewportController({
     scheduleSync();
   }
 
+  function onOrientationChange() {
+    cachedBottomPadding = null;
+    baselineVisualHeight = 0;
+    lastLayoutHeight = 0;
+    scheduleSync();
+  }
+
   if (vv) {
     on(vv, "resize", scheduleSync, { passive: true });
     on(vv, "scroll", scheduleSync, { passive: true });
   }
   if (win) {
     on(win, "resize", onLayoutResize, { passive: true });
-    on(win, "orientationchange", onLayoutResize, { passive: true });
+    on(win, "orientationchange", onOrientationChange, { passive: true });
   }
   if (doc) {
     on(doc, "focusin", scheduleSync, { passive: true });
@@ -589,7 +659,7 @@ export function createViewportController({
   }
   if (input) {
     on(input, "input", () => {
-      syncTextareaRows();
+      updateInputRows();
       scheduleSync();
     }, { passive: true });
   }
@@ -597,7 +667,10 @@ export function createViewportController({
   const ResizeObserverCtor = win?.ResizeObserver || globalThis.ResizeObserver;
   if (typeof ResizeObserverCtor === "function" && (form || dock)) {
     try {
-      resizeObserver = new ResizeObserverCtor(() => scheduleSync());
+      resizeObserver = new ResizeObserverCtor(() => {
+        cachedBottomPadding = null;
+        scheduleSync();
+      });
       if (form) resizeObserver.observe(form);
       if (dock && dock !== form) resizeObserver.observe(dock);
     } catch {
