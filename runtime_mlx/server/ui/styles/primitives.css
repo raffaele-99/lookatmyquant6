@@ -473,6 +473,7 @@
 }
 
 .drawer-body {
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 16px;
@@ -501,6 +502,7 @@
     justify-content: stretch;
   }
   .drawer-panel {
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
     width: 100%;
     height: auto;
     max-height: 88dvh;
@@ -513,7 +515,7 @@
     display: block;
     width: 36px;
     height: 4px;
-    margin: 8px auto 0;
+    margin: 8px auto 6px;
     border-radius: var(--r-pill);
     background: var(--line);
   }

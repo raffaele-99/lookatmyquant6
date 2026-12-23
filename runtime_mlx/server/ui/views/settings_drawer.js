@@ -28,6 +28,22 @@ const EFFORT_LABELS = {
 
 const ALL_CHAT_EFFORTS = ["", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+export function normalizeServerEffort(value, available) {
+  if (!Array.isArray(available) || !available.length) return value || "medium";
+  if (available.includes(value)) return value;
+  const fallbackMap = {
+    none: ["off", "low"],
+    minimal: ["low", "off"],
+    medium: ["high", "low"],
+    xhigh: ["max", "high"],
+    max: ["xhigh", "high"],
+  };
+  for (const candidate of fallbackMap[value] || []) {
+    if (available.includes(candidate)) return candidate;
+  }
+  return available[0];
+}
+
 function parseOptionalNumber(raw, { min = -Infinity, max = Infinity, integer = false } = {}) {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) return { ok: true, value: null };
@@ -171,10 +187,11 @@ export function createSettingsDrawer({
     const serverEfforts = settings.available_reasoning_efforts?.length
       ? settings.available_reasoning_efforts
       : ["off", "low", "medium", "high", "xhigh"];
+    const normalizedEffort = normalizeServerEffort(settings.reasoning_effort || "medium", serverEfforts);
     const serverEffort = SelectField({
       id: "serverEffort",
       label: "Server reasoning default",
-      value: settings.reasoning_effort || "medium",
+      value: normalizedEffort,
       options: serverEfforts.map((e) => ({ value: e, label: EFFORT_LABELS[e] || e })),
       disabled: !canManage,
       onChange: (val) => onPatchSettings({ reasoning_effort: val }),

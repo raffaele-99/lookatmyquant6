@@ -116,6 +116,8 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
         self.assertIn('data-theme="dark"', tokens)
         self.assertIn("--tap: 44px", tokens)
         self.assertIn("env(safe-area-inset-bottom)", primitives)
+        self.assertIn("grid-template-rows: auto auto minmax(0, 1fr) auto;", primitives)
+        self.assertIn("min-height: 0;", primitives)
         self.assertIn("env(safe-area-inset-bottom)", layout)
         self.assertIn("forced-colors: active", layout)
         self.assertIn("field-sizing: content", layout)
@@ -462,6 +464,7 @@ class StubEl {{
     }}
   }}
   removeAttribute(k) {{ delete this.attrs[k]; }}
+  remove() {{ this.removed = true; }}
   addEventListener(type, fn) {{
     (this.listeners[type] ||= []).push(fn);
   }}
@@ -623,7 +626,7 @@ globalThis.fetch = async (path) => {{
       management_enabled: true,
       capacity: 80,
       reasoning_effort: "medium",
-      available_reasoning_efforts: ["off", "low", "medium", "high", "xhigh"],
+      available_reasoning_efforts: ["off", "low", "high", "xhigh"],
       repeat_guard: true,
       sampling: {{
         effective: {{ temp: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0 }},
@@ -659,6 +662,18 @@ const modelsDrawerText = byId.get("models-drawer")?.textDump() || "";
 click(byId.get("openSettings"));
 for (let i = 0; i < 8; i++) await Promise.resolve();
 const settingsDrawerText = byId.get("settings-drawer")?.textDump() || "";
+const serverEffortValue = byId.get("serverEffort")?.value;
+
+// Verify synchronous #send enable/disable on draft input with zero polling.
+const inputEl = byId.get("input");
+const sendEl = byId.get("send");
+const disabledBefore = sendEl.disabled;
+inputEl.value = "hello";
+for (const fn of (inputEl.listeners.input || [])) fn({{ target: inputEl }});
+const disabledAfterType = sendEl.disabled;
+inputEl.value = "   ";
+for (const fn of (inputEl.listeners.input || [])) fn({{ target: inputEl }});
+const disabledAfterClear = sendEl.disabled;
 
 const statusEl = byId.get("status");
 const memPill = byId.get("memoryPill");
@@ -674,6 +689,10 @@ print(JSON.stringify({{
   memDrawerText,
   modelsDrawerText,
   settingsDrawerText,
+  serverEffortValue,
+  disabledBefore,
+  disabledAfterType,
+  disabledAfterClear,
 }}));
 """
         res = self._run_jsc_module(script)
@@ -688,6 +707,63 @@ print(JSON.stringify({{
         self.assertIn("Headroom after unload", res["modelsDrawerText"])
         self.assertIn("Qwen4 defaults", res["settingsDrawerText"])
         self.assertIn("Disk Prompt Cache", res["settingsDrawerText"])
+        self.assertEqual(res["serverEffortValue"], "high")
+        self.assertTrue(res["disabledBefore"])
+        self.assertFalse(res["disabledAfterType"])
+        self.assertTrue(res["disabledAfterClear"])
+
+    def test_toast_cap_dedup_and_effort_normalization(self):
+        toast_mod = (UI_DIR / "primitives" / "toast.js").as_posix()
+        settings_mod = (UI_DIR / "views" / "settings_drawer.js").as_posix()
+        script = f"""
+class El {{
+  constructor(tag) {{ this.tag = tag; this.children = []; }}
+  setAttribute() {{}}
+  addEventListener() {{}}
+  append(...items) {{ for (const i of items) {{ this.children.push(i); if (i && typeof i === "object") i.parent = this; }} }}
+  remove() {{
+    if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this);
+  }}
+}}
+globalThis.Node = El;
+globalThis.document = {{
+  createElement: (t) => new El(t),
+  createTextNode: (s) => String(s),
+  getElementById: () => null,
+}};
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {{}};
+
+import {{ createToastHost }} from "{toast_mod}";
+import {{ normalizeServerEffort }} from "{settings_mod}";
+
+const root = new El("div");
+const toasts = createToastHost(root);
+toasts.show("First");
+toasts.show("Second");
+toasts.show("Third");
+const afterThree = root.children.map((c) => c.children.join(""));
+toasts.show("Third");
+const afterDup = root.children.map((c) => c.children.join(""));
+
+print(JSON.stringify({{
+  afterThree,
+  afterDup,
+  q4Medium: normalizeServerEffort("medium", ["off", "low", "high", "xhigh"]),
+  m5Medium: normalizeServerEffort("medium", ["low", "high", "max"]),
+  m5Xhigh: normalizeServerEffort("xhigh", ["low", "high", "max"]),
+  q4Max: normalizeServerEffort("max", ["off", "low", "high", "xhigh"]),
+  unknownFallback: normalizeServerEffort("bogus", ["low", "high"]),
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["afterThree"], ["Second", "Third"])
+        self.assertEqual(res["afterDup"], ["Second", "Third"])
+        self.assertEqual(res["q4Medium"], "high")
+        self.assertEqual(res["m5Medium"], "high")
+        self.assertEqual(res["m5Xhigh"], "max")
+        self.assertEqual(res["q4Max"], "xhigh")
+        self.assertEqual(res["unknownFallback"], "low")
 
 
 if __name__ == "__main__":

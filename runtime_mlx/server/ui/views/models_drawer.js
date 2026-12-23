@@ -139,8 +139,11 @@ export function createModelsDrawer({
     const canManage = Boolean(status?.management_enabled);
     const transitioning = isTransitionPhase(status?.phase) || actionInFlight;
     const isLoaded = status?.phase === "ready";
+    const statusPresetValid = Boolean(
+      model.active && status?.preset && model.available_presets?.includes(status.preset),
+    );
     const presetVal = model.available_presets?.length
-      ? (selectedPresets.get(model.id) || (model.active && status?.preset ? status.preset : "auto"))
+      ? (selectedPresets.get(model.id) || (statusPresetValid ? status.preset : "auto"))
       : null;
     const useSwift = model.supports_swift
       ? (selectedSwift.has(model.id) ? selectedSwift.get(model.id) : Boolean(model.active && status?.swift_overlay))
@@ -154,9 +157,14 @@ export function createModelsDrawer({
       hardwareFit: model.hardware_fit,
     });
 
+    const effectivePreset = presetVal
+      ? (presetVal === "auto" ? (model.recommended_preset || null) : presetVal)
+      : null;
+    const samePreset = !presetVal ||
+      (status?.preset == null ? presetVal === "auto" : effectivePreset === status.preset);
     const isSameActive = Boolean(model.active) &&
       (!model.supports_swift || useSwift === Boolean(status?.swift_overlay)) &&
-      (!presetVal || presetVal === "auto" || presetVal === status?.preset);
+      samePreset;
 
     const needsDownload = !model.downloaded || (useSwift && !model.swift_overlay_ready);
 
@@ -261,7 +269,7 @@ export function createModelsDrawer({
           allow_download: needsDownload,
         };
         if (model.supports_swift) payload.swift = useSwift;
-        if (presetVal && presetVal !== "auto") payload.preset = presetVal;
+        if (presetVal) payload.preset = presetVal === "auto" ? null : presetVal;
         onLoadModel(payload, model.display_name || model.short_name);
       },
     });

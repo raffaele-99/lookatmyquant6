@@ -48,6 +48,7 @@ const store = createStore({
   canUndo: false,
   concealed: false,
   turnCount: 0,
+  hasDraft: false,
   actionInFlight: false,
 });
 

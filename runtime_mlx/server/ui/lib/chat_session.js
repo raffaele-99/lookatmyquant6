@@ -54,6 +54,7 @@ export function createChatController({
       canUndo: undoState !== null,
       concealed: concealed !== null,
       turnCount: turns.length,
+      hasDraft: Boolean(composer.getValue().trim()),
     });
   }
 
