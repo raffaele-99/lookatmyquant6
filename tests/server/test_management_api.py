@@ -570,3 +570,37 @@ def test_static_ui_mount_mime_csp_and_traversal_defense(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_static_ui_concurrent_es_module_burst() -> None:
+    """Simultaneous HTTP/2-style proxy fan-out for all UI assets must not drop sockets (502)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from runtime_mlx.server.static_ui import UI_DIR
+
+    assets = sorted(
+        f"/ui/{p.relative_to(UI_DIR).as_posix()}"
+        for p in UI_DIR.rglob("*")
+        if p.is_file() and p.suffix in {".js", ".css", ".svg", ".html"}
+    )
+    assert len(assets) >= 25, len(assets)
+
+    eng = StubEngine(_make_base_args("m"))
+    srv = BoundedHTTPServer(("127.0.0.1", 0), make_handler(eng, "m", ui=True))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_port
+        barrier = threading.Barrier(len(assets))
+
+        def _fetch(route: str) -> tuple[str, int]:
+            barrier.wait(timeout=5.0)
+            st, _, _ = _call(port, "GET", route)
+            return route, st
+
+        with ThreadPoolExecutor(max_workers=len(assets)) as pool:
+            results = list(pool.map(_fetch, assets))
+        failed = [(route, st) for route, st in results if st != 200]
+        assert not failed, f"dropped or failed static UI requests under burst: {failed}"
+    finally:
+        srv.shutdown()
+        srv.server_close()

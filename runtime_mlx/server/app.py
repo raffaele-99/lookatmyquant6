@@ -694,9 +694,10 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     """Bound the number of HTTP worker threads, including connections still sending headers."""
 
     allow_reuse_address = True
+    request_queue_size = 64
 
     def __init__(self, address, handler, *, max_connections: int = MAX_CONNECTIONS):
-        self._connections = threading.BoundedSemaphore(max(MAX_CONNECTIONS, int(max_connections)))
+        self._connections = threading.BoundedSemaphore(max(1, int(max_connections)))
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, handler)
@@ -899,7 +900,7 @@ def serve(args: argparse.Namespace) -> int:
         state=state,
         lifecycle=lifecycle,
     )
-    max_conns = max(MAX_CONNECTIONS, int(max_batch) * 2 + 16)
+    max_conns = max(MAX_CONNECTIONS, int(max_batch) * 2 + 64)
     load_error: list[BaseException] = []
 
     with BoundedHTTPServer((args.host, args.port), handler, max_connections=max_conns) as srv:

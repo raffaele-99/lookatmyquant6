@@ -37,7 +37,7 @@ from .sse import SSEWriter, stream_anthropic_message, stream_chat_completion, st
 from .static_ui import UI_DIR, UI_HEADERS, UI_PAGE, read_ui_asset
 
 MAX_REQUEST_BYTES = 1 << 20
-MAX_CONNECTIONS = 8
+MAX_CONNECTIONS = 64
 REQUEST_TIMEOUT = 15
 MODEL_ALIAS = "Qwen4"
 NANO_MODEL_ALIAS = "Mistral5-Nano"
