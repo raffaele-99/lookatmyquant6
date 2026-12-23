@@ -1,5 +1,16 @@
-import { h } from "../lib/dom.js";
-import { Button } from "../primitives/index.js";
+import { h, icon } from "../lib/dom.js";
+import { fmtPhase, isTransitionPhase, shortModelName } from "../lib/format.js";
+import { Button, StatusDot, createEffortControl } from "../primitives/index.js";
+
+function modelToneFor(connection, status) {
+  const phase = status?.phase;
+  if (connection === "offline" || connection === "key" || phase === "error") return "danger";
+  if (connection === "checking" || connection === "loading" || isTransitionPhase(phase)) return "warn";
+  if (connection === "unloaded" || phase === "unloaded") return "neutral";
+  if (connection === "model-changed") return "warn";
+  if (connection === "ready") return "ok";
+  return "neutral";
+}
 
 export function createComposer(rootEl, {
   onSubmit,
@@ -7,13 +18,15 @@ export function createComposer(rootEl, {
   onStop,
   onReadReply,
   onStartFreshWithDraft,
+  onOpenModels,
+  onEffortChange,
+  onToggleTools,
 }) {
   const input = h("textarea", {
     id: "input",
     rows: 1,
     className: "composer__input",
     placeholder: "Message…",
-    "aria-describedby": "keyboardHint",
     autocomplete: "off",
     onInput: (e) => onInput(e.target.value),
     onKeydown: (e) => {
@@ -25,19 +38,67 @@ export function createComposer(rootEl, {
   });
 
   const sendErrorEl = h("p", { id: "sendError", className: "composer__error", hidden: true });
-  const keyboardHint = h("span", { id: "keyboardHint", className: "composer__hint" }, "Enter to send · Shift+Enter for a new line");
+
+  const modelDotHost = h("span", { className: "composer-pill__dot" });
+  const modelLabelEl = h("span", { className: "composer-pill__text" }, "Connecting…");
+  const modelChevron = icon("chevron", "icon--sm composer-pill__chevron");
+  const modelBtn = h(
+    "button",
+    {
+      id: "composerModel",
+      type: "button",
+      className: "composer-pill composer-pill--model",
+      "aria-label": "Select model",
+      title: "Select model",
+      onClick: () => {
+        effortControl.close({ silent: true });
+        if (typeof onOpenModels === "function") onOpenModels();
+      },
+    },
+    modelDotHost,
+    modelLabelEl,
+    modelChevron,
+  );
+
+  const effortControl = createEffortControl({
+    id: "composerEffort",
+    onChange: (val) => {
+      if (typeof onEffortChange === "function") onEffortChange(val);
+    },
+  });
+
+  const webToggleBtn = h(
+    "button",
+    {
+      id: "composerWebToggle",
+      type: "button",
+      className: "composer-pill composer-pill--toggle",
+      "aria-pressed": "false",
+      "aria-label": "Web search",
+      title: "Web search",
+      hidden: true,
+      onClick: () => {
+        if (typeof onToggleTools === "function") onToggleTools();
+      },
+    },
+    icon("globe", "icon--sm"),
+    h("span", { className: "composer-pill__label--hide-xs" }, "Search"),
+  );
+
   const readReplyBtn = Button({
     id: "readReply",
     label: "Latest reply",
+    iconName: "arrowDown",
     variant: "ghost",
     size: "sm",
+    ariaLabel: "Latest reply",
+    hideLabelXs: true,
     hidden: true,
     onClick: (e) => {
       e.preventDefault();
       onReadReply();
     },
   });
-  const statusEl = h("span", { id: "status", className: "composer__status" });
 
   const sendBtn = Button({
     id: "send",
@@ -69,6 +130,7 @@ export function createComposer(rootEl, {
       novalidate: true,
       onSubmit: (e) => {
         e.preventDefault();
+        effortControl.close({ silent: true });
         onSubmit();
       },
     },
@@ -81,8 +143,8 @@ export function createComposer(rootEl, {
       h(
         "div",
         { className: "composer__bar" },
-        h("div", { className: "composer__left" }, keyboardHint),
-        h("div", { className: "composer__right" }, readReplyBtn, statusEl, sendBtn, stopBtn),
+        h("div", { className: "composer__left" }, modelBtn, effortControl.el, webToggleBtn),
+        h("div", { className: "composer__right" }, readReplyBtn, sendBtn, stopBtn),
       ),
     ),
   );
@@ -110,19 +172,90 @@ export function createComposer(rootEl, {
     }
   }
 
-  function renderControls({ connection, statusText, isStreaming, concealed, hasLatestReply }) {
+  function renderControls({
+    connection,
+    status,
+    identity,
+    managementAvailable,
+    availableEfforts,
+    activeEffort,
+    serverDefaultEffort,
+    toolsAvailable,
+    toolsInfo,
+    toolsEnabled,
+    isStreaming,
+    concealed,
+    hasLatestReply,
+  }) {
+    const phase = status?.phase;
+    const tone = modelToneFor(connection, status);
+    const pulse = isTransitionPhase(phase) || connection === "checking";
+
+    let modelLabel = "Connecting…";
+    let fullModelId = "";
+    if (isTransitionPhase(phase)) {
+      const target = status?.target_model ? ` · ${shortModelName(status.target_model)}` : "";
+      modelLabel = `${fmtPhase(phase, status?.download)}${target}`;
+      fullModelId = status?.target_model || status?.model_id || "";
+    } else if (connection === "unloaded" || phase === "unloaded") {
+      modelLabel = "Unloaded";
+    } else if (connection === "ready" && (status?.model_id || identity?.model)) {
+      fullModelId = status?.model_id || identity?.model || "";
+      modelLabel = shortModelName(fullModelId, status?.model);
+    } else if (connection === "key") {
+      modelLabel = "Auth required";
+    } else if (connection === "offline") {
+      modelLabel = "Offline";
+    } else if (connection === "model-changed") {
+      modelLabel = "Model changed";
+    } else if (phase === "error") {
+      modelLabel = "Load error";
+    }
+
+    modelDotHost.replaceChildren(StatusDot({ tone, pulse }));
+    modelLabelEl.textContent = modelLabel;
+    modelBtn.title = fullModelId || modelLabel;
+    modelBtn.dataset.modelId = fullModelId;
+    modelBtn.setAttribute("aria-label", managementAvailable ? `Model: ${modelLabel}` : modelLabel);
+    modelBtn.disabled = !managementAvailable || connection === "key";
+    modelChevron.hidden = !managementAvailable;
+
+    effortControl.update({
+      available: availableEfforts,
+      value: activeEffort,
+      serverDefault: serverDefaultEffort,
+      disabled: isStreaming || Boolean(concealed) || connection === "key",
+    });
+
+    const openaiTools = Array.isArray(toolsInfo?.openai_tools) ? toolsInfo.openai_tools : [];
+    const hasTools = Boolean(toolsAvailable && openaiTools.length > 0 && connection !== "key");
+    webToggleBtn.hidden = !hasTools;
+    if (hasTools) {
+      const active = Boolean(toolsEnabled);
+      const searchReady = Boolean(toolsInfo?.web_search_ready);
+      webToggleBtn.setAttribute("aria-pressed", String(active));
+      webToggleBtn.className = `composer-pill composer-pill--toggle${active ? " composer-pill--active" : ""}`;
+      webToggleBtn.disabled = isStreaming || Boolean(concealed);
+      const tip = searchReady
+        ? (active ? "Web search: On" : "Web search: Off")
+        : (active ? "Web fetch: On (search backend unconfigured)" : "Web fetch: Off (search backend unconfigured)");
+      webToggleBtn.title = tip;
+      webToggleBtn.setAttribute("aria-label", searchReady ? "Web search" : "Web fetch");
+    }
+
     sendBtn.hidden = isStreaming;
     stopBtn.hidden = !isStreaming;
     sendBtn.disabled = isStreaming || connection !== "ready" || !input.value.trim();
     input.readOnly = isStreaming || Boolean(concealed);
     readReplyBtn.hidden = !hasLatestReply;
-    statusEl.textContent = connection === "ready" ? (statusText || "") : "";
-    statusEl.title = statusEl.textContent;
   }
 
   return {
     form,
     input,
+    modelBtn,
+    effortControl,
+    webToggleBtn,
     sendBtn,
     stopBtn,
     getValue: () => input.value,
@@ -131,6 +264,9 @@ export function createComposer(rootEl, {
     },
     focus() {
       input.focus({ preventScroll: true });
+    },
+    closePopovers() {
+      effortControl.close({ silent: true });
     },
     renderIssue,
     renderControls,

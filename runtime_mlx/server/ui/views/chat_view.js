@@ -1,25 +1,28 @@
 import { h } from "../lib/dom.js";
 import { renderReply } from "../lib/markdown.js";
-import { Button } from "../primitives/index.js";
+import { Button, ToolDisclosure, updateToolDisclosure } from "../primitives/index.js";
+
+function hasRunningTool(turn) {
+  if (!Array.isArray(turn?.steps)) return false;
+  return turn.steps.some((s) => Array.isArray(s.results) && s.results.some((r) => r.status === "running"));
+}
 
 export function describeTurn(turn) {
   switch (turn.state) {
     case "waiting":
-      return turn.reasoning ? "Preparing the reply…" : "Waiting for the model…";
-    case "limit": {
-      const opening = turn.answer.trim() ? "Partial reply. " : "The model reached a limit before replying. ";
-      return opening + (turn.contextLimit
-        ? "The chat filled the context. Shorten your message or start fresh."
-        : "Increase Max tokens or lower Reasoning, then send again.");
-    }
+      if (hasRunningTool(turn)) return "";
+      return turn.reasoning ? "Thinking…" : "Waiting…";
+    case "limit":
+      if (turn.contextLimit) return "Context limit reached.";
+      return turn.answer.trim() ? "Partial reply — token limit reached." : "Token limit reached before reply.";
     case "stopped":
-      return "Reply stopped. Send again to retry.";
+      return "Stopped.";
     case "reloaded":
-      return "Page reloaded before the reply finished. Send again to retry.";
+      return "Page reloaded before the reply finished.";
     case "empty":
-      return "The model sent no reply. Send again to retry.";
+      return "No reply returned.";
     case "interrupted":
-      return turn.error || "Connection ended before the reply finished. Send again to retry.";
+      return turn.error || "Connection interrupted.";
     default:
       return "";
   }
@@ -38,14 +41,57 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget }) {
     if (follow) logEl.scrollTop = logEl.scrollHeight;
   }
 
+  function syncTools(turn, view) {
+    const steps = Array.isArray(turn.steps) ? turn.steps : [];
+    const seen = new Set();
+    let count = 0;
+
+    for (let si = 0; si < steps.length; si++) {
+      const results = Array.isArray(steps[si]?.results) ? steps[si].results : [];
+      for (let ri = 0; ri < results.length; ri++) {
+        const res = results[ri];
+        const key = `${si}:${res.call_id || ri}`;
+        seen.add(key);
+        count++;
+        const props = {
+          name: res.name,
+          argumentsText: res.arguments,
+          status: res.status || "done",
+          ok: res.ok !== false,
+          content: res.content || "",
+          error: res.error || null,
+          details: res.details || null,
+        };
+        let chip = view.toolChips.get(key);
+        if (!chip) {
+          chip = ToolDisclosure(props);
+          view.toolChips.set(key, chip);
+          view.tools.append(chip);
+        } else {
+          updateToolDisclosure(chip, props);
+        }
+      }
+    }
+
+    for (const [key, chip] of view.toolChips.entries()) {
+      if (!seen.has(key)) {
+        chip.remove();
+        view.toolChips.delete(key);
+      }
+    }
+    view.tools.hidden = count === 0;
+  }
+
   function paintProgress(turn, view) {
     view.think.hidden = !turn.reasoning;
-    view.reasoning.textContent = turn.reasoning;
+    view.reasoning.textContent = turn.reasoning || "";
+    syncTools(turn, view);
     view.reply.classList.toggle("streaming", turn.state === "waiting");
     view.body.hidden = !turn.answer;
-    view.body.textContent = turn.answer;
-    view.notice.hidden = Boolean(turn.answer);
-    view.notice.textContent = describeTurn(turn);
+    view.body.textContent = turn.answer || "";
+    const note = turn.answer ? "" : describeTurn(turn);
+    view.notice.hidden = !note;
+    view.notice.textContent = note;
     view.stats.hidden = true;
   }
 
@@ -81,7 +127,6 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget }) {
       if (actions.length) {
         view.notice.append(h("div", { className: "notice-actions" }, actions));
       }
-      view.notice.append(h("div", null, "Later replies use only finished turns."));
     }
     view.reply.classList.toggle("partial", Boolean(note && turn.answer.trim()));
     view.reply.classList.toggle("error", turn.state === "interrupted" || turn.state === "empty");
@@ -93,14 +138,23 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget }) {
     const prompt = h("article", { className: "msg user", "aria-label": "You" }, turn.prompt);
     const reasoning = h("div", { className: "reasoning-text" });
     const think = h("details", { className: "think" }, h("summary", null, "Reasoning"), reasoning);
+    const tools = h("div", { className: "tool-list", hidden: true });
     const body = h("div", { className: "body" });
     const notice = h("div", { className: "notice" });
     const statsValue = h("div", { className: "stats-value" });
     const stats = h("details", { className: "stats" }, h("summary", null, "Usage"), statsValue);
-    const reply = h("article", { className: "msg assistant", "aria-label": "Assistant", tabIndex: -1 }, think, body, notice, stats);
+    const reply = h(
+      "article",
+      { className: "msg assistant", "aria-label": "Assistant", tabIndex: -1 },
+      think,
+      tools,
+      body,
+      notice,
+      stats,
+    );
 
     msgsEl.append(prompt, reply);
-    const view = { prompt, reply, think, reasoning, body, notice, stats, statsValue };
+    const view = { prompt, reply, think, reasoning, tools, toolChips: new Map(), body, notice, stats, statsValue };
     if (turn.state === "waiting") paintProgress(turn, view);
     else paintSettled(turn, view, hasCompleteTurns);
     logEl.tabIndex = msgsEl.firstElementChild ? 0 : -1;

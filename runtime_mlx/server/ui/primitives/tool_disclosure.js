@@ -1,0 +1,203 @@
+import { h, icon } from "../lib/dom.js";
+import { extractHostname, fmtBytes, safeHttpUrl } from "../lib/format.js";
+import { parseToolArgs } from "../lib/sse.js";
+import { Badge, StatusDot } from "./badge.js";
+
+const MAX_PREVIEW_CHARS = 600;
+const MAX_PREVIEW_LINES = 10;
+const MAX_VISIBLE_RESULTS = 8;
+
+function truncateQuery(text, limit = 44) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > limit ? `${clean.slice(0, limit - 1)}…` : clean;
+}
+
+function truncateExcerpt(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return "";
+  const lines = raw.split(/\r?\n/);
+  const clippedLines = lines.slice(0, MAX_PREVIEW_LINES).join("\n");
+  if (clippedLines.length > MAX_PREVIEW_CHARS) {
+    return `${clippedLines.slice(0, MAX_PREVIEW_CHARS - 1).trimEnd()}…`;
+  }
+  return lines.length > MAX_PREVIEW_LINES ? `${clippedLines}\n…` : clippedLines;
+}
+
+function tryParseSearchResults(content) {
+  if (typeof content !== "string" || !content.trim().startsWith("[")) return null;
+  try {
+    const parsed = JSON.parse(content);
+    if (Array.isArray(parsed)) return parsed;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function renderSearchBody(content, ok, error) {
+  if (!ok) {
+    return h("p", { className: "tool-chip__note tool-chip__note--danger" }, truncateExcerpt(error || content || "Search failed."));
+  }
+  const results = tryParseSearchResults(content);
+  if (!results) {
+    return h("p", { className: "tool-chip__note" }, truncateExcerpt(content || "No results."));
+  }
+  if (!results.length) {
+    return h("p", { className: "tool-chip__note" }, "No results found.");
+  }
+
+  const items = results.slice(0, MAX_VISIBLE_RESULTS).map((item) => {
+    const title = String(item?.title || item?.url || "Result").trim();
+    const href = safeHttpUrl(item?.url);
+    const host = extractHostname(item?.url);
+    const desc = typeof item?.description === "string" ? item.description.trim() : "";
+
+    const titleNode = href
+      ? h(
+        "a",
+        {
+          className: "tool-result__link",
+          href,
+          target: "_blank",
+          rel: "noopener noreferrer",
+        },
+        title,
+      )
+      : h("span", { className: "tool-result__title" }, title);
+
+    return h(
+      "li",
+      { className: "tool-result" },
+      h("div", { className: "tool-result__head" }, titleNode, host ? h("span", { className: "tool-result__host" }, host) : null),
+      desc ? h("p", { className: "tool-result__desc" }, desc) : null,
+    );
+  });
+
+  const nodes = [h("ul", { className: "tool-results" }, items)];
+  if (results.length > MAX_VISIBLE_RESULTS) {
+    nodes.push(h("p", { className: "tool-chip__note" }, `+${results.length - MAX_VISIBLE_RESULTS} more`));
+  }
+  return nodes;
+}
+
+function renderFetchBody(url, content, ok, error, details) {
+  const targetUrl = details?.final_url || details?.url || url || "";
+  const href = safeHttpUrl(targetUrl);
+  const urlRow = href
+    ? h(
+      "a",
+      {
+        className: "tool-fetch__url",
+        href,
+        target: "_blank",
+        rel: "noopener noreferrer",
+      },
+      targetUrl,
+    )
+    : (targetUrl ? h("span", { className: "tool-fetch__url" }, targetUrl) : null);
+
+  if (!ok) {
+    return [
+      urlRow,
+      h("p", { className: "tool-chip__note tool-chip__note--danger" }, truncateExcerpt(error || content || "Fetch failed.")),
+    ];
+  }
+
+  const preview = truncateExcerpt(content);
+  return [
+    urlRow,
+    preview ? h("div", { className: "tool-chip__preview" }, preview) : h("p", { className: "tool-chip__note" }, "Empty response."),
+  ];
+}
+
+function buildContent({ name, argumentsText, status = "running", ok = true, content = "", error = null, details = null }) {
+  const args = parseToolArgs(argumentsText);
+  const isRunning = status === "running";
+  const isError = !isRunning && !ok;
+
+  let summaryIcon = "search";
+  let summaryLabel = name || "Tool";
+  let summaryBadge = null;
+  let bodyNodes = [];
+
+  if (name === "web_search") {
+    summaryIcon = "search";
+    const query = truncateQuery(details?.query || args.query || "");
+    if (isRunning) {
+      summaryLabel = query ? `Searching "${query}"` : "Searching…";
+    } else if (isError) {
+      summaryLabel = query ? `Search failed · "${query}"` : "Search failed";
+    } else {
+      const parsed = tryParseSearchResults(content);
+      const count = Number.isInteger(details?.result_count)
+        ? details.result_count
+        : (Array.isArray(parsed) ? parsed.length : 0);
+      summaryLabel = query ? `Searched "${query}"` : "Searched web";
+      summaryBadge = Badge({
+        label: count > 0 ? `${count} ${count === 1 ? "result" : "results"}` : "No results",
+        tone: "neutral",
+      });
+    }
+    bodyNodes = isRunning ? [] : [renderSearchBody(content, ok, error)];
+  } else if (name === "web_fetch") {
+    summaryIcon = "globe";
+    const rawUrl = details?.final_url || details?.url || args.url || "";
+    const host = extractHostname(rawUrl);
+    if (isRunning) {
+      summaryLabel = `Fetching ${host}`;
+    } else if (isError) {
+      summaryLabel = `Fetch failed · ${host}`;
+    } else {
+      summaryLabel = `Fetched ${host}`;
+      if (Number.isFinite(details?.output_bytes) && details.output_bytes > 0) {
+        summaryBadge = Badge({ label: fmtBytes(details.output_bytes), tone: "neutral" });
+      }
+    }
+    bodyNodes = isRunning ? [] : renderFetchBody(rawUrl, content, ok, error, details);
+  } else {
+    summaryIcon = "link";
+    summaryLabel = isRunning ? `Running ${name}` : (isError ? `${name} failed` : name);
+    bodyNodes = isRunning ? [] : [h("div", { className: "tool-chip__preview" }, truncateExcerpt(error || content || "Done."))];
+  }
+
+  const summaryChildren = [
+    isRunning
+      ? StatusDot({ tone: "accent", pulse: true })
+      : isError
+        ? StatusDot({ tone: "danger" })
+        : icon(summaryIcon, "icon--sm"),
+    h("span", { className: "tool-chip__label" }, summaryLabel),
+    summaryBadge,
+    !isRunning ? icon("chevron", "icon--sm tool-chip__chevron") : null,
+  ];
+
+  const classes = ["tool-chip"];
+  if (isRunning) classes.push("tool-chip--running");
+  if (isError) classes.push("tool-chip--error");
+
+  return { classes: classes.join(" "), summaryChildren, bodyNodes, isRunning };
+}
+
+/**
+ * Reusable collapsible inline tool-activity chip (zero JSON dumps, safe links).
+ */
+export function ToolDisclosure(props) {
+  const summary = h("summary", { className: "tool-chip__summary" });
+  const body = h("div", { className: "tool-chip__body" });
+  const detailsEl = h("details", { className: "tool-chip" }, summary, body);
+  updateToolDisclosure(detailsEl, props);
+  return detailsEl;
+}
+
+export function updateToolDisclosure(detailsEl, props) {
+  const { classes, summaryChildren, bodyNodes, isRunning } = buildContent(props);
+  detailsEl.className = classes;
+  const summary = detailsEl.firstElementChild;
+  const body = detailsEl.lastElementChild;
+  if (summary) summary.replaceChildren(...summaryChildren.filter(Boolean));
+  if (body) {
+    body.hidden = isRunning;
+    body.replaceChildren(...bodyNodes.flat().filter(Boolean));
+  }
+}

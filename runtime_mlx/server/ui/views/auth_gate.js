@@ -9,7 +9,7 @@ export function createAuthGate(rootEl, {
   onReconnect,
   onOpenModels,
 }) {
-  const messageEl = h("p", { id: "gateMessage", className: "gate-message" }, "Connecting to the server…");
+  const messageEl = h("p", { id: "gateMessage", className: "gate-message" }, "Connecting…");
   const progressHost = h("div", { hidden: true });
 
   const keyInput = h("input", {
@@ -65,7 +65,7 @@ export function createAuthGate(rootEl, {
     }
 
     rootEl.hidden = false;
-    messageEl.textContent = gateMessage || "Connecting to the server…";
+    messageEl.textContent = gateMessage || "Connecting…";
 
     const isErrorTone = connection === "offline" || connection === "error" || (connection === "key" && gateMessage.includes("rejected"));
     const isWarnTone = connection === "model-changed" || connection === "loading";

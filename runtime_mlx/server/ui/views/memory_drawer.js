@@ -22,8 +22,8 @@ import {
 
 function pressureBadge(sysMem) {
   const level = sysMem?.pressure || "unknown";
-  if (level === "critical") return Badge({ label: "Critical pressure", tone: "danger" });
-  if (level === "warning") return Badge({ label: "Memory pressure", tone: "warn" });
+  if (level === "critical") return Badge({ label: "Critical", tone: "danger" });
+  if (level === "warning") return Badge({ label: "Warning", tone: "warn" });
   if (level === "normal") return Badge({ label: "Normal", tone: "ok" });
   return Badge({ label: "Unknown", tone: "neutral" });
 }
@@ -49,11 +49,11 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
         EmptyState({
           iconName: "memory",
           title: "Memory telemetry unavailable",
-          body: "Connect to a lamq6 server to inspect entire-system RAM, swap, and MLX usage.",
           action: Button({ label: "Refresh", iconName: "refresh", onClick: onRefresh }),
         }),
       );
       drawer.body.replaceChildren(...nodes);
+      drawer.footer.replaceChildren();
       return;
     }
 
@@ -75,10 +75,7 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
         : null;
       nodes.push(
         Card({
-          title: mTone === "danger" ? "High memory pressure" : "Memory usage elevated",
-          subtitle: mTone === "danger"
-            ? "macOS is under heavy memory pressure. Unload the model or switch to a smaller split to avoid slow disk swapping."
-            : "Unified memory headroom is getting tight. Watch available RAM before switching to a larger model.",
+          title: mTone === "danger" ? "High memory pressure" : "Memory headroom low",
           tone: mTone === "danger" ? "danger" : "warn",
           action: unloadAction,
         }),
@@ -95,7 +92,7 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
 
     nodes.push(
       Section({
-        title: "Entire Mac Memory",
+        title: "Memory",
         action: pressureBadge(sysMem),
         children: [
           Card({
@@ -112,13 +109,10 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
                 ],
               }),
               KeyValueGrid([
-                { label: "Available now", value: fmtBytes(availableBytes) },
-                { label: "Free pages", value: fmtBytes(sysMem.free_bytes || 0) },
+                { label: "Available", value: fmtBytes(availableBytes) },
+                { label: "Free", value: fmtBytes(sysMem.free_bytes || 0) },
                 { label: "Cached files", value: fmtBytes(sysMem.cached_files_bytes || 0) },
-                {
-                  label: "Headroom after unload",
-                  value: fmtBytes(switchHeadroomBytes),
-                },
+                { label: "After unload", value: fmtBytes(switchHeadroomBytes) },
               ]),
             ],
           }),
@@ -129,7 +123,7 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
     const swapMax = Math.max(swapTotal, swapUsed, 1024 ** 3);
     nodes.push(
       Section({
-        title: "macOS Swap",
+        title: "Swap",
         action: Badge({
           label: swapUsed > 0 ? fmtBytes(swapUsed) : "0 MB",
           tone: sTone === "neutral" ? (swapUsed > 0 ? "neutral" : "ok") : sTone,
@@ -138,17 +132,13 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
           Card({
             children: [
               MeterBar({
-                label: "Swap used",
+                label: "Used",
                 valueText: swapTotal > 0 ? `${fmtBytes(swapUsed)} / ${fmtBytes(swapTotal)}` : fmtBytes(swapUsed),
                 max: swapMax,
                 segments: [
                   { value: swapUsed, tone: sTone === "danger" ? "danger" : sTone === "warn" ? "warn" : "swap" },
                 ],
-                note: swapUsed === 0
-                  ? "No swap in use. Model fits cleanly in unified RAM."
-                  : sTone === "neutral"
-                    ? `Free swap: ${fmtBytes(sysMem.swap_free_bytes || 0)}. Memory pressure is normal; macOS keeps idle swap pages on disk until needed.`
-                    : `Free swap: ${fmtBytes(sysMem.swap_free_bytes || 0)}. Keep swap near zero for steady tok/s.`,
+                note: swapUsed > 0 && sysMem.swap_free_bytes > 0 ? `${fmtBytes(sysMem.swap_free_bytes)} free` : "",
               }),
             ],
           }),
@@ -166,22 +156,22 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
 
       const mlxChildren = [
         MeterBar({
-          label: "MLX active vs working set",
+          label: "Active / Working set",
           valueText: `${fmtBytes(mlx.active_bytes || 0)} / ${fmtBytes(wsDenom)}`,
           max: wsDenom,
           segments: [{ value: mlx.active_bytes || 0, tone: mlxTone }],
         }),
         KeyValueGrid([
-          { label: "MLX active", value: fmtBytes(mlx.active_bytes || 0) },
-          { label: "MLX peak", value: fmtBytes(mlx.peak_bytes || 0) },
+          { label: "Active", value: fmtBytes(mlx.active_bytes || 0) },
+          { label: "Peak", value: fmtBytes(mlx.peak_bytes || 0) },
           { label: "Metal cache", value: fmtBytes(mlx.cache_bytes || 0) },
-          { label: "Recommended limit", value: fmtBytes(wsDenom) },
+          { label: "Working set", value: fmtBytes(wsDenom) },
         ]),
       ];
 
       if (gpuCache && gpuCache.budget_mb > 0) {
         const budgetBytes = gpuCache.budget_mb * 1024 * 1024;
-        const hitPct = Number.isFinite(gpuCache.hit_rate) ? `${Math.round(gpuCache.hit_rate * 100)}% hit rate` : "";
+        const hitPct = Number.isFinite(gpuCache.hit_rate) ? `${Math.round(gpuCache.hit_rate * 100)}% hit` : "";
         mlxChildren.push(
           MeterBar({
             label: "GPU expert cache",
@@ -200,8 +190,8 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
             { className: "action-row action-row--between" },
             h(
               "span",
-              { className: "muted-note" },
-              `Unloading frees ~${fmtGB(bytesToGB((mlx.active_bytes || 0) + (mlx.cache_bytes || 0)))} unified RAM immediately.`,
+              { className: "muted-note tabular" },
+              `Frees ~${fmtGB(bytesToGB((mlx.active_bytes || 0) + (mlx.cache_bytes || 0)))}`,
             ),
             Button({
               label: "Unload Model",
@@ -217,7 +207,7 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
 
       nodes.push(
         Section({
-          title: "MLX Engine",
+          title: "MLX",
           action: Badge({ label: modelTitle, tone: isLoaded ? "accent" : "neutral" }),
           children: [Card({ children: mlxChildren })],
         }),

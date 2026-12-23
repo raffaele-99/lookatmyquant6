@@ -1,46 +1,30 @@
 import { h } from "../lib/dom.js";
-import {
-  bytesToGB,
-  fmtBytes,
-  fmtPhase,
-  fmtTps,
-  isTransitionPhase,
-  memoryTone,
-  shortModelName,
-  swapTone,
-} from "../lib/format.js";
-import { Badge, Button, MeterBar, StatusDot } from "../primitives/index.js";
-
-function statusToneFor(connection, status) {
-  const phase = status?.phase;
-  if (connection === "offline" || connection === "key" || phase === "error") return "danger";
-  if (connection === "checking" || connection === "loading" || isTransitionPhase(phase)) return "warn";
-  if (connection === "unloaded" || phase === "unloaded") return "neutral";
-  if (connection === "model-changed") return "warn";
-  if (connection === "ready") return "ok";
-  return "neutral";
-}
+import { bytesToGB, fmtBytes, memoryTone, swapTone } from "../lib/format.js";
+import { Badge, Button, MeterBar } from "../primitives/index.js";
 
 export function createTopbar(rootEl, {
-  onOpenModels,
+  onOpenChats,
   onOpenMemory,
   onOpenSettings,
   onNewChat,
   onUndo,
 }) {
-  const modelPill = h("button", {
-    id: "modelPill",
-    type: "button",
-    className: "pill-trigger pill-trigger--model",
-    title: "Manage models",
-    onClick: onOpenModels,
+  const chatsBtn = Button({
+    id: "openChats",
+    iconName: "chats",
+    variant: "ghost",
+    size: "sm",
+    ariaLabel: "Chats",
+    title: "Chats",
+    hidden: true,
+    onClick: onOpenChats,
   });
 
   const memoryPill = h("button", {
     id: "memoryPill",
     type: "button",
     className: "pill-trigger pill-trigger--memory",
-    title: "Inspect system memory and swap",
+    title: "System memory and swap",
     hidden: true,
     onClick: onOpenMemory,
   });
@@ -55,16 +39,6 @@ export function createTopbar(rootEl, {
     onClick: onUndo,
   });
 
-  const modelsBtn = Button({
-    id: "openModels",
-    label: "Models",
-    iconName: "models",
-    variant: "ghost",
-    size: "sm",
-    ariaLabel: "Models",
-    onClick: onOpenModels,
-  });
-
   const settingsBtn = Button({
     id: "openSettings",
     label: "Settings",
@@ -72,6 +46,7 @@ export function createTopbar(rootEl, {
     variant: "ghost",
     size: "sm",
     ariaLabel: "Settings",
+    hideLabelXs: true,
     onClick: onOpenSettings,
   });
 
@@ -90,45 +65,30 @@ export function createTopbar(rootEl, {
     h(
       "div",
       { className: "topbar__brand" },
+      chatsBtn,
       h("h1", { className: "topbar__title" }, "lamq6"),
     ),
-    h("div", { className: "topbar__telemetry" }, modelPill, memoryPill),
-    h("div", { className: "topbar__actions" }, undoBtn, modelsBtn, settingsBtn, clearBtn),
+    h("div", { className: "topbar__telemetry" }, memoryPill),
+    h("div", { className: "topbar__actions" }, undoBtn, settingsBtn, clearBtn),
   );
 
   function render(state) {
-    const { connection, status, identity, canUndo, isStreaming, concealed, managementAvailable } = state;
-    const phase = status?.phase;
-    const dotTone = statusToneFor(connection, status);
-    const pulse = isTransitionPhase(phase) || connection === "checking" || isStreaming;
+    const {
+      connection,
+      status,
+      identity,
+      canUndo,
+      isStreaming,
+      concealed,
+      conversationsAvailable,
+      activeConversationId,
+    } = state;
 
-    let modelLabel;
-    if (isTransitionPhase(phase)) {
-      const target = status?.target_model ? ` · ${shortModelName(status.target_model)}` : "";
-      modelLabel = `${fmtPhase(phase, status?.download)}${target}`;
-    } else if (connection === "unloaded" || phase === "unloaded") {
-      modelLabel = "Unloaded";
-    } else if (connection === "ready" && (status?.model_id || identity?.model)) {
-      const name = shortModelName(status?.model_id || identity?.model, status?.model);
-      const tps = fmtTps(status?.last_generation_tps);
-      modelLabel = tps ? `${name} · ${tps}` : name;
-    } else if (connection === "key") {
-      modelLabel = "Auth required";
-    } else if (connection === "offline") {
-      modelLabel = "Offline";
-    } else {
-      modelLabel = fmtPhase(phase, status?.download);
-    }
-
-    modelPill.replaceChildren(
-      StatusDot({ tone: dotTone, pulse }),
-      h("span", { className: "pill-trigger__text" }, modelLabel),
-    );
-    modelPill.hidden = !managementAvailable;
+    chatsBtn.hidden = !conversationsAvailable || connection === "key" || Boolean(concealed);
 
     const sysMem = status?.system_memory;
     const totalBytes = sysMem?.total_bytes || status?.memory?.system_total_bytes || 0;
-    if (totalBytes > 0 && sysMem) {
+    if (totalBytes > 0 && sysMem && connection !== "key") {
       const usedGb = bytesToGB(sysMem.used_bytes || 0);
       const totalGb = bytesToGB(totalBytes);
       const mTone = memoryTone(sysMem);
@@ -143,7 +103,7 @@ export function createTopbar(rootEl, {
       const miniBar = MeterBar({
         compact: true,
         max: totalBytes,
-        ariaLabel: `System memory ${usedGb.toFixed(1)} of ${totalGb.toFixed(0)} GB`,
+        ariaLabel: `Memory ${usedGb.toFixed(1)} of ${totalGb.toFixed(0)} GB`,
         segments: [
           { value: sysMem.app_bytes || 0, tone: "app" },
           { value: sysMem.wired_bytes || 0, tone: "wired" },
@@ -168,9 +128,8 @@ export function createTopbar(rootEl, {
       memoryPill.hidden = true;
     }
 
-    modelsBtn.hidden = !managementAvailable;
     undoBtn.hidden = !canUndo || isStreaming || Boolean(concealed);
-    clearBtn.disabled = !identity || Boolean(concealed);
+    clearBtn.disabled = (!identity && !activeConversationId) || Boolean(concealed) || connection === "key";
   }
 
   return { render };

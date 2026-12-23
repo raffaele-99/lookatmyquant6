@@ -91,6 +91,38 @@ export function createApiClient({ getAuthKey, canSendKey }) {
       return requestJSON("/v1/cache/clear", { method: "POST", ...opts });
     },
 
+    getTools(opts = {}) {
+      return requestJSON("/v1/tools", opts);
+    },
+
+    executeTool(payload, opts = {}) {
+      return requestJSON("/v1/tools/execute", { method: "POST", body: payload, ...opts });
+    },
+
+    listConversations({ limit = 50, offset = 0, q = "" } = {}, opts = {}) {
+      const parts = [`limit=${encodeURIComponent(String(limit))}`];
+      if (offset > 0) parts.push(`offset=${encodeURIComponent(String(offset))}`);
+      const trimmed = String(q || "").trim();
+      if (trimmed) parts.push(`q=${encodeURIComponent(trimmed)}`);
+      return requestJSON(`/v1/conversations?${parts.join("&")}`, opts);
+    },
+
+    createConversation(payload = {}, opts = {}) {
+      return requestJSON("/v1/conversations", { method: "POST", body: payload, ...opts });
+    },
+
+    getConversation(id, opts = {}) {
+      return requestJSON(`/v1/conversations/${encodeURIComponent(id)}`, opts);
+    },
+
+    updateConversation(id, patch, opts = {}) {
+      return requestJSON(`/v1/conversations/${encodeURIComponent(id)}`, { method: "PATCH", body: patch, ...opts });
+    },
+
+    deleteConversation(id, opts = {}) {
+      return requestJSON(`/v1/conversations/${encodeURIComponent(id)}`, { method: "DELETE", ...opts });
+    },
+
     async streamChat(request, { signal } = {}) {
       return fetch("/v1/chat/completions", {
         method: "POST",

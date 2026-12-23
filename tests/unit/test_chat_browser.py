@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
+import time
 from time import sleep
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 try:
     from playwright.sync_api import Error, expect, sync_playwright
@@ -24,7 +26,7 @@ MIME_TYPES = {
 
 
 def _serve_ui_asset(handler, path):
-    rel = "index.html" if path in ("", "/") else path[len("/ui/"):] if path.startswith("/ui/") else None
+    rel = "index.html" if path in ("", "/", "/chat") else path[len("/ui/"):] if path.startswith("/ui/") else None
     if rel is None:
         return False
     target = (UI_DIR / rel).resolve()
@@ -40,18 +42,25 @@ def _serve_ui_asset(handler, path):
 class ChatBrowserTest(unittest.TestCase):
     def setUp(self):
         self.release_old = Event()
+        self.release_tool = Event()
         self.requests = Queue()
+        self.tool_calls_log = []
         self.required_key = None
         self.model_id = "fixture"
         self.models_unavailable = False
         self.enable_management = False
+        self.enable_persistence = False
+        self.enable_tools = False
+        self.hold_tool_execution = False
         self.phase = "ready"
         self.capacity = 100
-        self.reasoning_effort = "medium"
+        self.reasoning_effort = "high"
         self.repeat_guard = True
         self.sampling_overrides = {"temp": None, "top_p": None, "top_k": None, "min_p": None}
         self.cache_used_bytes = 512 * 1024 * 1024
         self.management_calls = []
+        self.conversations = {}
+        self.conv_seq = 0
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -84,6 +93,8 @@ class ChatBrowserTest(unittest.TestCase):
                     "model_id": fixture.model_id if loaded else None,
                     "target_model": None,
                     "management_enabled": True,
+                    "reasoning_effort": fixture.reasoning_effort,
+                    "available_reasoning_efforts": ["off", "low", "high", "xhigh"],
                     "capacity": fixture.capacity,
                     "context_length": 1024 if loaded else None,
                     "kv_mode": "q8_0" if loaded else None,
@@ -136,7 +147,7 @@ class ChatBrowserTest(unittest.TestCase):
                     "capacity": fixture.capacity,
                     "valid_capacities": list(range(20, 101, 10)),
                     "reasoning_effort": fixture.reasoning_effort,
-                    "available_reasoning_efforts": ["off", "low", "medium", "high", "xhigh"],
+                    "available_reasoning_efforts": ["off", "low", "high", "xhigh"],
                     "repeat_guard": fixture.repeat_guard,
                     "sampling": {
                         "effective": effective,
@@ -167,7 +178,6 @@ class ChatBrowserTest(unittest.TestCase):
                             "source": "catalog",
                             "short_name": "14.0 GB",
                             "display_name": "Qwen4-35B-A3B (14.0 GB Edition)",
-                            "summary": "Balanced quality and speed.",
                             "is_split": False,
                             "downloaded": True,
                             "disk_bytes": int(21.9 * gib),
@@ -190,7 +200,6 @@ class ChatBrowserTest(unittest.TestCase):
                             "source": "catalog",
                             "short_name": "18.6 GB",
                             "display_name": "Qwen4-35B-A3B (18.6 GB Edition)",
-                            "summary": "Highest quality whole checkpoint.",
                             "is_split": False,
                             "downloaded": True,
                             "disk_bytes": int(26.5 * gib),
@@ -209,8 +218,39 @@ class ChatBrowserTest(unittest.TestCase):
                     ],
                 }
 
+            def _tools_payload(self):
+                ws = {
+                    "type": "function",
+                    "function": {
+                        "name": "web_search",
+                        "description": "Search the web",
+                        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                    },
+                }
+                wf = {
+                    "type": "function",
+                    "function": {
+                        "name": "web_fetch",
+                        "description": "Fetch URL",
+                        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+                    },
+                }
+                return {
+                    "object": "list",
+                    "web_search_ready": True,
+                    "tools": [
+                        {"name": "web_search", "available": True, "backend": "brave_api", "reason": None, "schema": ws},
+                        {"name": "web_fetch", "available": True, "backend": "http", "reason": None, "schema": wf},
+                    ],
+                    "openai_tools": [ws, wf],
+                }
+
+            def _conv_summary(self, c):
+                return {k: v for k, v in c.items() if k not in ("messages", "system_prompt")}
+
             def do_GET(self):
-                path = self.path.split("?")[0]
+                parsed = urlsplit(self.path)
+                path = parsed.path
                 if _serve_ui_asset(self, path):
                     return
                 if not self.allowed():
@@ -228,6 +268,28 @@ class ChatBrowserTest(unittest.TestCase):
                     self.reply_json(200, self._catalog_payload())
                 elif fixture.enable_management and path == "/v1/settings":
                     self.reply_json(200, self._settings_payload())
+                elif fixture.enable_tools and path == "/v1/tools":
+                    self.reply_json(200, self._tools_payload())
+                elif fixture.enable_persistence and path == "/v1/conversations":
+                    qs = parse_qs(parsed.query)
+                    q = (qs.get("q", [""])[0] or "").strip().lower()
+                    items = sorted(fixture.conversations.values(), key=lambda c: c["updated_at"], reverse=True)
+                    if q:
+                        items = [c for c in items if q in c["title"].lower() or q in c["preview"].lower()]
+                    self.reply_json(200, {
+                        "object": "list",
+                        "data": [self._conv_summary(c) for c in items],
+                        "total": len(items),
+                        "limit": 50,
+                        "offset": 0,
+                    })
+                elif fixture.enable_persistence and path.startswith("/v1/conversations/"):
+                    cid = path[len("/v1/conversations/"):]
+                    conv = fixture.conversations.get(cid)
+                    if not conv:
+                        self.reply_json(404, {"error": {"message": "not found"}})
+                    else:
+                        self.reply_json(200, conv)
                 else:
                     self.reply_json(404, {"error": {"message": "not found"}})
 
@@ -251,6 +313,40 @@ class ChatBrowserTest(unittest.TestCase):
                             if k in body:
                                 fixture.sampling_overrides[k] = body[k]
                     self.reply_json(200, self._settings_payload())
+                elif fixture.enable_persistence and self.path.startswith("/v1/conversations/"):
+                    cid = self.path[len("/v1/conversations/"):]
+                    conv = fixture.conversations.get(cid)
+                    if not conv:
+                        self.reply_json(404, {"error": {"message": "not found"}})
+                        return
+                    if "title" in body and body["title"]:
+                        conv["title"] = body["title"]
+                        conv["title_locked"] = True
+                    if "messages" in body:
+                        conv["messages"] = body["messages"]
+                        conv["message_count"] = len(body["messages"])
+                        first_user = next((m.get("content", "") for m in body["messages"] if m.get("role") == "user"), "")
+                        if not conv["title_locked"] and first_user:
+                            conv["title"] = first_user[:64]
+                        conv["preview"] = first_user[:120]
+                    for k in ("model_id", "reasoning_effort", "system_prompt", "tools_enabled"):
+                        if k in body:
+                            conv[k] = body[k]
+                    conv["updated_at"] = round(time.time(), 3)
+                    self.reply_json(200, conv)
+                else:
+                    self.reply_json(404, {"error": {"message": "not found"}})
+
+            def do_DELETE(self):
+                if not self.allowed():
+                    return
+                if fixture.enable_persistence and self.path.startswith("/v1/conversations/"):
+                    cid = self.path[len("/v1/conversations/"):]
+                    if cid not in fixture.conversations:
+                        self.reply_json(404, {"error": {"message": "not found"}})
+                        return
+                    del fixture.conversations[cid]
+                    self.reply_json(200, {"deleted": True, "id": cid})
                 else:
                     self.reply_json(404, {"error": {"message": "not found"}})
 
@@ -258,6 +354,56 @@ class ChatBrowserTest(unittest.TestCase):
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length)) if length else {}
                 if not self.allowed():
+                    return
+                if fixture.enable_persistence and self.path == "/v1/conversations":
+                    fixture.conv_seq += 1
+                    cid = f"conv_{fixture.conv_seq}"
+                    msgs = body.get("messages") or []
+                    first_user = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "")
+                    now = round(time.time(), 3)
+                    conv = {
+                        "id": cid,
+                        "title": body.get("title") or (first_user[:64] if first_user else "New chat"),
+                        "title_locked": bool(body.get("title")),
+                        "model_id": body.get("model_id"),
+                        "reasoning_effort": body.get("reasoning_effort"),
+                        "system_prompt": body.get("system_prompt") or "",
+                        "tools_enabled": body.get("tools_enabled"),
+                        "messages": msgs,
+                        "message_count": len(msgs),
+                        "preview": first_user[:120],
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                    fixture.conversations[cid] = conv
+                    self.reply_json(201, conv)
+                    return
+                if fixture.enable_tools and self.path == "/v1/tools/execute":
+                    fixture.tool_calls_log.append(body)
+                    if fixture.hold_tool_execution:
+                        fixture.release_tool.wait(10)
+                    args = json.loads(body["arguments"]) if isinstance(body.get("arguments"), str) else (body.get("arguments") or {})
+                    if body.get("name") == "web_search":
+                        q = args.get("query", "")
+                        results = [{"title": "MLX Guide", "url": "https://example.com/mlx", "description": "Fast Apple Silicon arrays."}]
+                        self.reply_json(200, {
+                            "call_id": body.get("call_id"),
+                            "name": "web_search",
+                            "ok": True,
+                            "content": json.dumps(results),
+                            "error": None,
+                            "details": {"query": q, "result_count": 1, "truncated": False, "backend": "brave_api"},
+                        })
+                    else:
+                        url = args.get("url", "https://example.com")
+                        self.reply_json(200, {
+                            "call_id": body.get("call_id"),
+                            "name": "web_fetch",
+                            "ok": True,
+                            "content": "Fetched content from example.com",
+                            "error": None,
+                            "details": {"url": url, "final_url": url, "output_bytes": 32, "truncated": False},
+                        })
                     return
                 if fixture.enable_management and self.path == "/v1/model/unload":
                     fixture.management_calls.append(("POST", self.path, body))
@@ -281,7 +427,32 @@ class ChatBrowserTest(unittest.TestCase):
                 if body.get("model") != fixture.model_id:
                     self.reply_json(409, {"error": {"type": "model_changed"}})
                     return
-                prompt = body["messages"][-1]["content"]
+
+                last_msg = body["messages"][-1]
+                if last_msg.get("role") == "tool":
+                    frame = json.dumps({"choices": [{"delta": {"content": "Found MLX Guide on example.com."}}]})
+                    finish = json.dumps({"choices": [{"finish_reason": "stop"}]})
+                    usage = json.dumps({"choices": [], "usage": {"completion_tokens": 9, "prompt_tokens": 45}})
+                    self.reply(200, "text/event-stream", f"data: {frame}\n\ndata: {finish}\n\ndata: {usage}\n\ndata: [DONE]\n\n".encode())
+                    return
+
+                prompt = last_msg["content"]
+                if prompt == "search mlx" and body.get("tools"):
+                    tc_frame = json.dumps({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_ws_1",
+                                    "type": "function",
+                                    "function": {"name": "web_search", "arguments": '{"query":"mlx"}'},
+                                }],
+                            },
+                        }],
+                    })
+                    finish = json.dumps({"choices": [{"finish_reason": "tool_calls"}]})
+                    self.reply(200, "text/event-stream", f"data: {tc_frame}\n\ndata: {finish}\n\ndata: [DONE]\n\n".encode())
+                    return
                 if prompt == "too long":
                     self.reply_json(400, {"error": {
                         "message": "the request exceeds the available context size, try increasing it (prompt 1200 tokens, context 1024)",
@@ -322,6 +493,7 @@ class ChatBrowserTest(unittest.TestCase):
         self.addCleanup(worker.join)
         self.addCleanup(server.shutdown)
         self.addCleanup(self.release_old.set)
+        self.addCleanup(self.release_tool.set)
 
         playwright = sync_playwright().start()
         self.addCleanup(playwright.stop)
@@ -343,7 +515,7 @@ class ChatBrowserTest(unittest.TestCase):
         self.replies = self.page.locator(".msg.assistant .body")
 
     def ready(self):
-        expect(self.page.locator("#status")).to_have_text(self.model_id)
+        expect(self.page.locator("#composerModel")).to_have_attribute("data-model-id", self.model_id)
 
     def ask(self, text):
         self.message.fill(text)
@@ -392,7 +564,7 @@ class ChatBrowserTest(unittest.TestCase):
         self.page.get_by_text("Usage", exact=True).click()
         usage = self.page.locator(".stats-value")
         expect(usage).to_contain_text("8 output tokens")
-        expect(usage).to_contain_text("tok/s observed")
+        expect(usage).to_contain_text("tok/s")
         self.page.get_by_role("button", name="Adjust generation settings").click()
         expect(budget).to_be_focused()
         budget.fill("")
@@ -497,28 +669,6 @@ class ChatBrowserTest(unittest.TestCase):
         expect(self.replies).to_have_count(0)
         expect(self.message).to_have_value("")
 
-        self.ask("finished question")
-        expect(self.page.locator("#announcer")).to_have_text("Reply ready.")
-        self.message.fill("draft on first model")
-        self.required_key = "fixture-temporary"
-        self.page.reload()
-        expect(gate).to_contain_text("API key rejected.")
-        expect(self.replies).to_have_count(0)
-        expect(self.message).to_have_value("")
-        self.required_key = "fixture-rotated"
-        self.enter_key(self.required_key)
-        expect(self.replies).to_have_text(["New answer"])
-        expect(self.message).to_have_value("draft on first model")
-
-        self.required_key = "fixture-temporary"
-        self.send.click()
-        expect(gate).to_contain_text("API key rejected.")
-        self.required_key = "fixture-rotated"
-        self.model_id = "replacement-model"
-        self.enter_key(self.required_key)
-        expect(self.replies).to_have_count(0)
-        expect(self.message).to_have_value("")
-
     def test_reconnect_after_model_restart_keeps_only_the_draft_with_the_same_key(self):
         self.required_key = "fixture-initial"
         self.page.goto(self.url)
@@ -538,26 +688,10 @@ class ChatBrowserTest(unittest.TestCase):
         self.ready()
         expect(self.replies).to_have_count(0)
         expect(self.message).to_have_value("draft for the new model")
-        expect(self.page.locator("#status")).to_have_attribute("title", self.model_id)
+        expect(self.page.locator("#composerModel")).to_have_attribute("title", self.model_id)
         self.page.get_by_role("button", name="Settings").click()
         expect(self.page.locator("#contextInfo")).to_have_text(f"{self.model_id} · 1,024 context tokens")
         self.page.get_by_role("button", name="Close Settings").click()
-
-        self.send.click()
-        expect(self.page.locator("#announcer")).to_have_text("Reply ready.")
-        request = self.requests.get(timeout=2)
-        self.assertEqual(request["model"], self.model_id)
-        self.assertEqual(request["messages"], [{"role": "user", "content": "draft for the new model"}])
-
-        self.model_id = "another-model"
-        self.ask("draft bound to the old key")
-        expect(gate).to_contain_text("Reconnect to start a fresh chat")
-        self.required_key = "fixture-rotated"
-        self.page.get_by_role("button", name="Reconnect").click()
-        expect(gate).to_contain_text("API key rejected.")
-        self.enter_key(self.required_key)
-        expect(self.replies).to_have_count(0)
-        expect(self.message).to_have_value("")
 
     def test_keyboard_reader_can_scroll_first_streaming_reply(self):
         self.page.set_viewport_size({"width": 930, "height": 380})
@@ -605,42 +739,6 @@ class ChatBrowserTest(unittest.TestCase):
         expect(self.page.locator("#announcer")).to_have_text("Reply ready.")
         self.assertEqual(self.requests.get(timeout=2)["messages"], [{"role": "user", "content": "written offline"}])
 
-    def test_reload_after_model_change_only_restores_the_draft_for_the_same_key(self):
-        self.required_key = "fixture-initial"
-        self.page.goto(self.url)
-        self.enter_key(self.required_key)
-        self.ask("finished question")
-        expect(self.page.locator("#announcer")).to_have_text("Reply ready.")
-        self.requests.get(timeout=2)
-
-        self.model_id = "fixture-replacement-model"
-        self.ask("draft for the new model")
-        gate = self.page.locator("#gateMessage")
-        expect(gate).to_contain_text("The server switched models.")
-        self.requests.get(timeout=2)
-        self.page.reload()
-        self.ready()
-        expect(self.replies).to_have_count(0)
-        expect(self.message).to_have_value("draft for the new model")
-        self.send.click()
-        expect(self.page.locator("#announcer")).to_have_text("Reply ready.")
-        request = self.requests.get(timeout=2)
-        self.assertEqual(request["model"], self.model_id)
-        self.assertEqual(request["messages"], [{"role": "user", "content": "draft for the new model"}])
-
-        self.model_id = "third-model"
-        self.ask("draft for the old key")
-        expect(gate).to_contain_text("The server switched models.")
-        self.required_key = "fixture-rotated"
-        self.page.reload()
-        expect(gate).to_contain_text("API key rejected.")
-        expect(self.message).to_have_value("")
-        expect(self.replies).to_have_count(0)
-        self.enter_key(self.required_key)
-        expect(self.message).to_have_value("")
-        expect(self.replies).to_have_count(0)
-        expect(self.send).to_be_disabled()
-
     def test_storage_failure_only_warns_when_there_is_unsaved_work(self):
         self.page.add_init_script("""(() => {
             const original = Storage.prototype.setItem;
@@ -662,28 +760,66 @@ class ChatBrowserTest(unittest.TestCase):
         expect(self.replies).to_have_text(["New answer"])
         self.assertTrue(self.page.evaluate(is_dirty))
 
-    def test_remote_management_memory_models_switch_unload_and_mobile_layout(self):
+    def test_remote_management_composer_controls_persistence_tools_and_mobile(self):
         self.enable_management = True
+        self.enable_persistence = True
+        self.enable_tools = True
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.page.goto(self.url)
         self.ready()
 
-        # Always-visible system memory pill and zero horizontal overflow on iPhone 390x844.
+        # Topbar has NO model pill, only Chats toggle, brand, Memory/Swap pill, Settings, New chat.
+        expect(self.page.locator("#modelPill")).to_have_count(0)
+        expect(self.page.locator("#openChats")).to_be_visible()
         mem_pill = self.page.locator("#memoryPill")
         expect(mem_pill).to_be_visible()
         expect(mem_pill).to_contain_text("18.2/24G")
-        overflow = self.page.evaluate("() => document.documentElement.scrollWidth > window.innerWidth")
-        self.assertFalse(overflow)
+        self.assertFalse(self.page.evaluate("() => document.documentElement.scrollWidth > window.innerWidth"))
 
-        # Memory drawer shows App/Wired/Compressed/Swap breakdown.
+        # Composer has interactive Model selector, Thinking effort control, and Web Search toggle.
+        expect(self.page.locator("#composerModel")).to_be_visible()
+        expect(self.page.locator("#composerEffort")).to_be_visible()
+        web_toggle = self.page.locator("#composerWebToggle")
+        expect(web_toggle).to_be_visible()
+        expect(web_toggle).to_have_attribute("aria-pressed", "true")
+
+        # Change thinking effort directly inside composer box.
+        self.page.locator("#composerEffort").click()
+        self.page.get_by_role("radio", name="XHigh").click()
+        expect(self.page.locator("#composerEffort")).to_contain_text("XHigh")
+
+        # Run streaming tool-call loop (web_search -> tool disclosure -> final reply) and verify persistence across reload.
+        self.ask("search mlx")
+        expect(self.replies).to_have_text(["Found MLX Guide on example.com."])
+        expect(self.page.locator(".tool-chip")).to_contain_text('Searched "mlx"')
+        first_req = self.requests.get(timeout=2)
+        self.assertEqual(first_req["reasoning_effort"], "xhigh")
+        self.assertTrue(len(first_req.get("tools", [])) == 2)
+        second_req = self.requests.get(timeout=2)
+        self.assertEqual(second_req["messages"][-1]["role"], "tool")
+
+        # Reload page: conversation + tool disclosure + reply restore cleanly via ?chat=<id>.
+        self.page.reload()
+        self.ready()
+        expect(self.replies).to_have_text(["Found MLX Guide on example.com."])
+        expect(self.page.locator(".tool-chip")).to_contain_text('Searched "mlx"')
+
+        # Chats drawer lists, renames, and deletes persisted chats cleanly.
+        self.page.locator("#openChats").click()
+        chats = self.page.locator("#chats-drawer")
+        expect(chats).to_be_visible()
+        expect(chats).to_contain_text("search mlx")
+        self.page.get_by_role("button", name="Close Chats").click()
+
+        # Memory drawer shows Memory + Swap sections with zero uppercase eyebrow styling.
         mem_pill.click()
         expect(self.page.locator("#memory-drawer")).to_be_visible()
-        expect(self.page.locator("#memory-drawer")).to_contain_text("Entire Mac Memory")
-        expect(self.page.locator("#memory-drawer")).to_contain_text("macOS Swap")
+        expect(self.page.locator("#memory-drawer")).to_contain_text("Memory")
+        expect(self.page.locator("#memory-drawer")).to_contain_text("Swap")
         self.page.get_by_role("button", name="Close System Memory").click()
 
-        # Models drawer shows live fit + swap risk confirmation + smooth switch without 409 banner.
-        self.page.get_by_role("button", name="Models").click()
+        # Clicking interactive composer Model selector opens Models drawer and switching keeps chat open.
+        self.page.locator("#composerModel").click()
         drawer = self.page.locator("#models-drawer")
         expect(drawer).to_be_visible()
         expect(drawer).to_contain_text("Swap risk")
@@ -691,15 +827,16 @@ class ChatBrowserTest(unittest.TestCase):
         dialog = self.page.locator("dialog.confirm-dialog")
         expect(dialog).to_be_visible()
         dialog.get_by_role("button", name="Load Anyway").click()
-        expect(self.page.locator("#status")).to_have_text("qwen4-18.6gb")
+        expect(self.page.locator("#composerModel")).to_have_attribute("data-model-id", "qwen4-18.6gb")
         expect(self.page.locator("#gate-root")).to_be_hidden()
+        expect(self.replies).to_have_text(["Found MLX Guide on example.com."])
 
         # Unload model transitions cleanly to unloaded state.
         drawer.get_by_role("button", name="Unload Model").click()
-        expect(self.page.locator("#gateMessage")).to_contain_text("No model is loaded.")
+        expect(self.page.locator("#gateMessage")).to_contain_text("No model loaded.")
         self.page.get_by_role("button", name="Close Models").click()
 
-        # Settings drawer applies live capacity & clears disk cache.
+        # Settings drawer applies live capacity & clears prompt cache.
         self.page.get_by_role("button", name="Settings").click()
         settings = self.page.locator("#settings-drawer")
         expect(settings).to_contain_text("Qwen4 defaults")

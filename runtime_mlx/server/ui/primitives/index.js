@@ -3,6 +3,10 @@ export { Badge, StatusDot } from "./badge.js";
 export { Card, KeyValueGrid, Section } from "./card.js";
 export { MeterBar } from "./meter.js";
 export { createDrawer } from "./drawer.js";
+export { createPopover } from "./popover.js";
+export { createEffortControl } from "./effort_control.js";
+export { ToolDisclosure, updateToolDisclosure } from "./tool_disclosure.js";
+export { ListItem } from "./list_item.js";
 export {
   Field,
   NumberField,

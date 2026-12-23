@@ -79,7 +79,8 @@ function buildCodeBlock(language, text) {
         copyBtn.textContent = label;
         announce(msg);
         resetTimer = setTimeout(() => {
-          copyBtn.textContent = "Copy";
+          resetTimer = null;
+          if (copyBtn.isConnected) copyBtn.textContent = "Copy";
         }, 2200);
       },
     },

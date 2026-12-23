@@ -70,12 +70,9 @@ export function createModelsDrawer({
             note: dl.current_file || "",
           }),
         );
-      } else {
-        children.push(h("p", { className: "muted-note" }, "Preparing model weights in unified memory…"));
       }
       return Card({
-        title: target || "Transitioning model",
-        subtitle: fmtPhase(phase, dl),
+        title: target || "Loading",
         action: Badge({ label: fmtPhase(phase, dl), tone: "warn", dot: true, dotPulse: true }),
         tone: "warn",
         children,
@@ -84,6 +81,7 @@ export function createModelsDrawer({
 
     if (phase === "ready") {
       const badges = [];
+      if (status.busy) badges.push(Badge({ label: "Generating…", tone: "warn", dot: true, dotPulse: true }));
       if (status.context_length) badges.push(Badge({ label: `${fmtContext(status.context_length)} ctx` }));
       if (status.kv_mode) badges.push(Badge({ label: status.kv_mode.toUpperCase() }));
       if (status.preset) badges.push(Badge({ label: formatPresetLabel(status.preset) }));
@@ -107,7 +105,6 @@ export function createModelsDrawer({
 
       return Card({
         title: shortModelName(status.model_id, status.model),
-        subtitle: status.busy ? "Generation in progress — wait or stop reply before switching." : "Loaded and ready for chat.",
         active: true,
         action: unloadBtn,
         children: [h("div", { className: "badge-row" }, badges)],
@@ -116,8 +113,8 @@ export function createModelsDrawer({
 
     if (phase === "error") {
       return Card({
-        title: "Model failed to load",
-        subtitle: status?.error || "Choose a downloaded model below to recover.",
+        title: "Load failed",
+        subtitle: status?.error || "",
         tone: "danger",
         action: Badge({ label: "Error", tone: "danger" }),
       });
@@ -127,9 +124,7 @@ export function createModelsDrawer({
     return EmptyState({
       iconName: "models",
       title: "No model loaded",
-      body: avail
-        ? `Unified RAM is free (${fmtBytes(avail)} available). Choose a downloaded model below to load.`
-        : "Choose a downloaded model below to load.",
+      body: avail ? `${fmtBytes(avail)} RAM available` : "",
     });
   }
 
@@ -173,23 +168,23 @@ export function createModelsDrawer({
     if (model.recommended) badges.push(Badge({ label: "Recommended", tone: "ok" }));
     badges.push(Badge({ label: fit.label, tone: fit.tone, title: fit.warning || undefined }));
     if (model.downloaded) {
-      badges.push(Badge({ label: model.source === "local" ? "Local folder" : "Downloaded", tone: "ok" }));
+      badges.push(Badge({ label: model.source === "local" ? "Local" : "Downloaded", tone: "ok" }));
     } else {
-      badges.push(Badge({ label: `Download ${fmtGB(model.estimated_disk_gb)}`, iconName: "download" }));
+      badges.push(Badge({ label: fmtGB(model.estimated_disk_gb), iconName: "download" }));
     }
 
     const metaParts = [
-      h("span", null, `Est. RAM: ${fmtGB(estRamGb)}`),
+      h("span", null, `RAM ${fmtGB(estRamGb)}`),
       h(
         "span",
         null,
         model.downloaded && model.disk_bytes > 0
-          ? `On disk: ${fmtBytes(model.disk_bytes)}`
-          : `Disk: ${fmtGB(model.estimated_disk_gb)}`,
+          ? `Disk ${fmtBytes(model.disk_bytes)}`
+          : `Disk ${fmtGB(model.estimated_disk_gb)}`,
       ),
     ];
-    if (model.is_split) metaParts.push(h("span", null, "Disk-streaming split"));
-    if (model.swift_overlay_ready) metaParts.push(h("span", null, "Swift overlay cached"));
+    if (model.is_split) metaParts.push(h("span", null, "Split"));
+    if (model.swift_overlay_ready) metaParts.push(h("span", null, "Swift cached"));
 
     const optionControls = [];
     if (model.available_presets?.length) {
@@ -249,8 +244,8 @@ export function createModelsDrawer({
         if (fit.warning) warnings.push(fit.warning);
         if (needsDownload) {
           const dlDesc = !model.downloaded
-            ? `This checkpoint is not cached locally and will download ~${fmtGB(model.estimated_disk_gb)} from Hugging Face.`
-            : "Swift BF16 attention weights (~2.6 GB) will be downloaded and linked.";
+            ? `Download ~${fmtGB(model.estimated_disk_gb)} from Hugging Face.`
+            : "Download Swift BF16 overlay (~2.6 GB).";
           warnings.push(dlDesc);
         }
 
@@ -287,7 +282,6 @@ export function createModelsDrawer({
 
     return Card({
       title: model.display_name || model.short_name || model.id,
-      subtitle: model.summary || "",
       active: Boolean(model.active),
       children: cardChildren,
     });
@@ -298,7 +292,7 @@ export function createModelsDrawer({
     const { catalog, catalogLoading, catalogError, status } = state;
     const nodes = [];
 
-    nodes.push(Section({ title: "Active Model", children: [renderActiveCard(state)] }));
+    nodes.push(renderActiveCard(state));
 
     const sysMem = catalog?.system_memory || status?.system_memory;
     if (sysMem?.total_bytes > 0) {
@@ -315,7 +309,7 @@ export function createModelsDrawer({
               h(
                 "span",
                 { className: "muted-note tabular" },
-                `Headroom after unload: ${fmtBytes(availForSwitch)} · Swap: ${fmtBytes(sysMem.swap_used_bytes || 0)}`,
+                `After unload: ${fmtBytes(availForSwitch)} · Swap: ${fmtBytes(sysMem.swap_used_bytes || 0)}`,
               ),
               Button({ label: "Memory", iconName: "memory", variant: "ghost", size: "sm", onClick: onOpenMemory }),
             ),
@@ -325,11 +319,11 @@ export function createModelsDrawer({
     }
 
     if (catalogLoading && !catalog) {
-      nodes.push(h("p", { className: "muted-note" }, "Loading local model catalog…"));
+      nodes.push(h("p", { className: "muted-note" }, "Loading…"));
     } else if (catalogError) {
       nodes.push(
         Card({
-          title: "Could not load model catalog",
+          title: "Catalog unavailable",
           subtitle: catalogError,
           tone: "danger",
           action: Button({ label: "Retry", iconName: "refresh", size: "sm", onClick: onRefreshCatalog }),
@@ -363,8 +357,7 @@ export function createModelsDrawer({
       if (!status?.management_enabled) {
         nodes.push(
           Card({
-            title: "Read-only mode",
-            subtitle: "Model switching is restricted to loopback and Tailscale Serve connections.",
+            title: "Read-only",
             tone: "warn",
           }),
         );
@@ -380,13 +373,10 @@ export function createModelsDrawer({
         nodes.push(
           EmptyState({
             iconName: "models",
-            title: effectiveFilter === "downloaded" ? "No downloaded models found" : "No catalog models",
-            body: effectiveFilter === "downloaded"
-              ? "Switch to the Catalog tab to download a model, or run `lamq6 serve` with your checkpoint."
-              : "All catalog editions are already cached locally.",
+            title: effectiveFilter === "downloaded" ? "No local models" : "All models downloaded",
             action: effectiveFilter === "downloaded"
               ? Button({
-                label: "Browse Catalog",
+                label: "Browse catalog",
                 variant: "primary",
                 size: "sm",
                 onClick: () => {
@@ -399,9 +389,9 @@ export function createModelsDrawer({
         );
       } else {
         const families = [
-          { key: "local", label: "Local Checkpoints", items: visible.filter((m) => m.source === "local") },
+          { key: "local", label: "Local", items: visible.filter((m) => m.source === "local") },
           { key: "qwen4", label: "Qwen4-35B-A3B", items: visible.filter((m) => m.source !== "local" && m.family === "qwen4") },
-          { key: "mistral5", label: "Mistral 5 Nano (95B)", items: visible.filter((m) => m.source !== "local" && m.family === "mistral5") },
+          { key: "mistral5", label: "Mistral 5 Nano", items: visible.filter((m) => m.source !== "local" && m.family === "mistral5") },
           { key: "other", label: "Other", items: visible.filter((m) => m.source !== "local" && m.family !== "qwen4" && m.family !== "mistral5") },
         ];
         for (const group of families) {
@@ -418,7 +408,7 @@ export function createModelsDrawer({
 
     drawer.body.replaceChildren(...nodes);
     drawer.footer.replaceChildren(
-      Button({ label: "Rescan Disk", iconName: "refresh", variant: "secondary", size: "sm", onClick: onRefreshCatalog }),
+      Button({ label: "Rescan", iconName: "refresh", variant: "secondary", size: "sm", onClick: onRefreshCatalog }),
     );
   }
 

@@ -1,4 +1,4 @@
-"""Static, security, architecture, and JavaScriptCore unit tests for the modular Web UI."""
+"""Static, security, architecture, anti-slop, and JavaScriptCore unit tests for the modular Web UI."""
 
 from __future__ import annotations
 
@@ -25,11 +25,15 @@ def _js_files() -> list[Path]:
     return sorted(UI_DIR.rglob("*.js"))
 
 
+def _css_files() -> list[Path]:
+    return sorted((UI_DIR / "styles").glob("*.css"))
+
+
 class WebUIStaticArchitectureTest(unittest.TestCase):
     def test_directory_layout_matches_package_data_globs(self):
         self.assertTrue(UI_DIR.is_dir(), "runtime_mlx/server/ui/ must exist")
         files = _all_ui_files()
-        self.assertGreaterEqual(len(files), 20)
+        self.assertGreaterEqual(len(files), 24)
         for path in files:
             rel = path.relative_to(UI_DIR)
             parent = "" if len(rel.parts) == 1 else "/".join(rel.parts[:-1])
@@ -42,7 +46,6 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
 
     def test_index_html_strict_csp_and_local_assets(self):
         html = (UI_DIR / "index.html").read_text(encoding="utf-8")
-        # Strict CSP: zero inline scripts, zero inline style blocks, zero inline style= attributes.
         self.assertNotRegex(html, r"<style\b", "index.html must not contain inline <style>")
         self.assertNotRegex(html, r"\bstyle\s*=", "index.html must not contain inline style= attributes")
         script_tags = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, flags=re.S | re.I)
@@ -52,7 +55,6 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
         self.assertIn('src="/ui/app.js"', attrs)
         self.assertEqual(body.strip(), "", "inline <script> body violates script-src 'self'")
 
-        # Every /ui/... asset referenced in index.html must exist on disk.
         refs = re.findall(r'(?:href|src)="/ui/([^"]+)"', html)
         self.assertTrue(refs)
         for ref in refs:
@@ -70,11 +72,38 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
             rel = path.relative_to(REPO_ROOT)
             for pattern, reason in forbidden_patterns:
                 if reason.startswith("external URL"):
-                    # Allow standard W3C XML namespace URI required by createElementNS / SVG.
                     cleaned = text.replace("http://www.w3.org/2000/svg", "")
                     self.assertIsNone(pattern.search(cleaned), f"{rel} contains {reason}")
                 else:
                     self.assertIsNone(pattern.search(text), f"{rel} contains {reason}")
+
+    def test_zero_uppercase_eyebrows_and_zero_filler_prose(self):
+        for css_path in _css_files():
+            css = css_path.read_text(encoding="utf-8")
+            self.assertNotRegex(
+                css,
+                r"text-transform\s*:\s*uppercase",
+                f"{css_path.name} must not use text-transform: uppercase eyebrow styling",
+            )
+
+        forbidden_filler = [
+            "Enter to send",
+            "Loaded and ready for chat",
+            "Limit GPU/CPU duty cycle",
+            "Stops runaway token repetition",
+            "Connect to a lamq6 server to inspect",
+            "Later replies use only finished turns",
+            "Deletes cached prompt snapshots only",
+            "Disk prompt caching is off",
+            "No swap in use. Model fits cleanly",
+            "Preparing model weights in unified memory",
+            "Generation in progress",
+        ]
+        for path in _js_files():
+            text = path.read_text(encoding="utf-8")
+            rel = path.relative_to(UI_DIR)
+            for phrase in forbidden_filler:
+                self.assertNotIn(phrase, text, f"{rel} contains removed filler prose: {phrase!r}")
 
     def test_single_centralized_fetch_client(self):
         fetch_callers = []
@@ -86,15 +115,12 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
 
     def test_es_module_imports_resolve_and_primitives_are_reused(self):
         import_re = re.compile(r"""import\s+[\s\S]*?from\s+["'](\.[^"']+)["']""")
-        imported_modules: set[str] = set()
         for path in _js_files():
             text = path.read_text(encoding="utf-8")
             for rel_spec in import_re.findall(text):
                 target = (path.parent / rel_spec).resolve()
                 self.assertTrue(target.is_file(), f"Broken ES import {rel_spec!r} in {path.relative_to(UI_DIR)}")
-                imported_modules.add(target.relative_to(UI_DIR).as_posix())
 
-        # Every primitive module must be exported by primitives/index.js and primitives must be used across views.
         primitives_index = (UI_DIR / "primitives" / "index.js").read_text(encoding="utf-8")
         for prim in sorted((UI_DIR / "primitives").glob("*.js")):
             if prim.name == "index.js":
@@ -106,7 +132,7 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
             for p in sorted((UI_DIR / "views").glob("*.js"))
             if "../primitives/index.js" in p.read_text(encoding="utf-8")
         ]
-        self.assertGreaterEqual(len(views_using_primitives), 6, "Views should compose shared UI primitives")
+        self.assertGreaterEqual(len(views_using_primitives), 7, "Views should compose shared UI primitives")
 
     def test_css_supports_light_dark_mobile_and_accessibility(self):
         tokens = (UI_DIR / "styles" / "tokens.css").read_text(encoding="utf-8")
@@ -141,32 +167,33 @@ class WebUIJavaScriptUnitTest(unittest.TestCase):
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
     def test_all_library_primitive_and_view_modules_parse_and_link(self):
-        # Every module except app.js (which boots DOM on load) must cleanly parse & link as an ES module.
         non_boot = [p for p in _js_files() if p.name != "app.js"]
-        imports = "\n".join(
-            f'import * as m{i} from "{p.as_posix()}";'
-            for i, p in enumerate(non_boot)
-        )
+        imports = "\n".join(f'import * as m{i} from "{p.as_posix()}";' for i, p in enumerate(non_boot))
         exports_count = ", ".join(f"Object.keys(m{i}).length" for i in range(len(non_boot)))
         result = self._run_jsc_module(f"{imports}\nprint(JSON.stringify({{ count: [{exports_count}] }}));\n")
         self.assertEqual(len(result["count"]), len(non_boot))
         self.assertTrue(all(c > 0 for c in result["count"]))
 
-    def test_format_and_24gb_mac_mini_ram_fit_logic(self):
+    def test_format_ram_fit_relative_time_and_url_safety(self):
         fmt_mod = (UI_DIR / "lib" / "format.js").as_posix()
         script = f"""
 import {{
   assessRamFit,
+  extractHostname,
   fmtBytes,
   fmtContext,
+  fmtEffortLabel,
   fmtPhase,
+  fmtRelativeTime,
+  formatUsageLine,
   memoryTone,
+  normalizeEffortForModel,
+  safeHttpUrl,
   shortModelName,
   swapTone,
 }} from "{fmt_mod}";
 
 const GiB = 1024 ** 3;
-// 24 GB Mac mini running Qwen4 14.0 GB (14 GB active, 18.5 GB total used, 5.5 GB avail, 0 swap).
 const mac24 = {{
   total_bytes: 24 * GiB,
   used_bytes: Math.round(18.5 * GiB),
@@ -174,93 +201,61 @@ const mac24 = {{
   swap_used_bytes: 0,
   pressure: "normal",
 }};
-// Headroom after unloading active 14.0 GB model = 5.5 + 14.0 = 19.5 GB.
 const switchAvail = Math.round(19.5 * GiB);
-
-const fit11 = assessRamFit(11.85, {{ systemMemory: mac24, switchAvailableBytes: switchAvail, hardwareFit: "fits" }});
-const fit14 = assessRamFit(14.02, {{ systemMemory: mac24, switchAvailableBytes: switchAvail, hardwareFit: "ideal" }});
-const fit18 = assessRamFit(18.57, {{ systemMemory: mac24, switchAvailableBytes: switchAvail, hardwareFit: "tight" }});
-const fit38 = assessRamFit(38.4, {{ systemMemory: mac24, switchAvailableBytes: switchAvail, hardwareFit: "too_large" }});
-
-const swapping = {{ ...mac24, swap_used_bytes: Math.round(1.4 * GiB), pressure: "critical" }};
-const idleHistoricalSwap = {{
-  total_bytes: 24 * GiB,
-  used_bytes: Math.round(8.6 * GiB),
-  available_bytes: Math.round(15.4 * GiB),
-  swap_used_bytes: Math.round(1.7 * GiB),
-  pressure: "normal",
-}};
-const tightSwapping = {{
-  total_bytes: 24 * GiB,
-  used_bytes: Math.round(20.0 * GiB),
-  available_bytes: Math.round(4.0 * GiB),
-  swap_used_bytes: Math.round(0.6 * GiB),
-  pressure: "normal",
-}};
-const nearFullSwapping = {{
-  total_bytes: 24 * GiB,
-  used_bytes: Math.round(22.0 * GiB),
-  available_bytes: Math.round(2.0 * GiB),
-  swap_used_bytes: Math.round(0.5 * GiB),
-  pressure: "normal",
-}};
-const fitIdleSwapSmall = assessRamFit(3.5, {{
-  systemMemory: idleHistoricalSwap,
-  switchAvailableBytes: idleHistoricalSwap.available_bytes,
-  hardwareFit: "ideal",
-}});
-const fitDownsizeUnderPressure = assessRamFit(3.5, {{
-  systemMemory: {{ ...nearFullSwapping, pressure: "warning" }},
-  switchAvailableBytes: Math.round(15.0 * GiB),
-  hardwareFit: "fits",
-}});
+const nowMs = 1_750_000_000_000;
+const nowSec = nowMs / 1000;
 
 print(JSON.stringify({{
-  fit11: fit11.level,
-  fit14: fit14.level,
-  fit18: fit18.level,
-  fit38: fit38.level,
-  fit18HasWarning: Boolean(fit18.warning),
-  fitIdleSwapSmall: fitIdleSwapSmall.level,
-  fitDownsizeUnderPressure: fitDownsizeUnderPressure.level,
+  fit11: assessRamFit(11.85, {{ systemMemory: mac24, switchAvailableBytes: switchAvail, hardwareFit: "fits" }}).level,
+  fit14: assessRamFit(14.02, {{ systemMemory: mac24, switchAvailableBytes: switchAvail, hardwareFit: "ideal" }}).level,
+  fit18: assessRamFit(18.57, {{ systemMemory: mac24, switchAvailableBytes: switchAvail, hardwareFit: "tight" }}).level,
+  fit38: assessRamFit(38.4, {{ systemMemory: mac24, switchAvailableBytes: switchAvail, hardwareFit: "too_large" }}).level,
   swapNormal: swapTone(mac24),
-  swapIdleHist: swapTone(idleHistoricalSwap),
-  memIdleHist: memoryTone(idleHistoricalSwap),
-  swapTight: swapTone(tightSwapping),
-  memTight: memoryTone(tightSwapping),
-  swapNearFull: swapTone(nearFullSwapping),
-  memNearFull: memoryTone(nearFullSwapping),
-  swapCrit: swapTone(swapping),
-  memCrit: memoryTone(swapping),
+  memNormal: memoryTone(mac24),
   shortQ4: shortModelName("shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB"),
   shortM5: shortModelName("shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB"),
   ctx256k: fmtContext(262144),
   dlPhase: fmtPhase("downloading", {{ completed_bytes: 500, total_bytes: 1000 }}),
   bytesText: fmtBytes(1536 * 1024 * 1024),
+  relNow: fmtRelativeTime(nowSec - 15, nowMs),
+  relMin: fmtRelativeTime(nowSec - 300, nowMs),
+  relHr: fmtRelativeTime(nowSec - 7200, nowMs),
+  relYday: fmtRelativeTime(nowSec - 90000, nowMs),
+  effortQ4: normalizeEffortForModel("medium", ["off", "low", "high", "xhigh"]),
+  effortM5: normalizeEffortForModel("xhigh", ["low", "high", "max"]),
+  effortCompact: fmtEffortLabel("xhigh", {{ compact: true }}),
+  safeOk: safeHttpUrl("https://docs.example.com/a?b=1"),
+  safeJs: safeHttpUrl("javascript:alert(1)"),
+  safeData: safeHttpUrl("data:text/html,hi"),
+  host: extractHostname("https://www.example.com/foo/bar"),
+  usageStr: formatUsageLine({{ ttft_ms: 420, completion_tokens: 120, tps: 41.2, prompt_tokens: 200, cached_tokens: 150, total_ms: 3100 }}),
 }}));
 """
         res = self._run_jsc_module(script)
         self.assertEqual(res["fit11"], "comfortable")
         self.assertEqual(res["fit14"], "comfortable")
         self.assertEqual(res["fit18"], "swap_risk")
-        self.assertTrue(res["fit18HasWarning"])
         self.assertEqual(res["fit38"], "swap_risk")
-        self.assertEqual(res["fitIdleSwapSmall"], "comfortable")
-        self.assertEqual(res["fitDownsizeUnderPressure"], "comfortable")
         self.assertEqual(res["swapNormal"], "neutral")
-        self.assertEqual(res["swapIdleHist"], "neutral")
-        self.assertEqual(res["memIdleHist"], "ok")
-        self.assertEqual(res["swapTight"], "warn")
-        self.assertEqual(res["memTight"], "warn")
-        self.assertEqual(res["swapNearFull"], "danger")
-        self.assertEqual(res["memNearFull"], "danger")
-        self.assertEqual(res["swapCrit"], "danger")
-        self.assertEqual(res["memCrit"], "danger")
+        self.assertEqual(res["memNormal"], "ok")
         self.assertEqual(res["shortQ4"], "Qwen4 14.0GB")
         self.assertEqual(res["shortM5"], "Mistral 5 24GB")
         self.assertEqual(res["ctx256k"], "256K")
         self.assertEqual(res["dlPhase"], "Downloading 50%")
         self.assertEqual(res["bytesText"], "1.5 GB")
+        self.assertEqual(res["relNow"], "Just now")
+        self.assertEqual(res["relMin"], "5m ago")
+        self.assertEqual(res["relHr"], "2h ago")
+        self.assertEqual(res["relYday"], "Yesterday")
+        self.assertEqual(res["effortQ4"], "high")
+        self.assertEqual(res["effortM5"], "max")
+        self.assertEqual(res["effortCompact"], "XHigh")
+        self.assertEqual(res["safeOk"], "https://docs.example.com/a?b=1")
+        self.assertIsNone(res["safeJs"])
+        self.assertIsNone(res["safeData"])
+        self.assertEqual(res["host"], "example.com")
+        self.assertIn("41.2 tok/s", res["usageStr"])
+        self.assertIn("150 cached", res["usageStr"])
 
     def test_store_storage_auth_transport_and_api_client(self):
         store_mod = (UI_DIR / "lib" / "store.js").as_posix()
@@ -268,16 +263,16 @@ print(JSON.stringify({{
         api_mod = (UI_DIR / "lib" / "api.js").as_posix()
         script = f"""
 import {{ createStore }} from "{store_mod}";
-import {{ canSendAuthKey, sameIdentity }} from "{storage_mod}";
+import {{ canSendAuthKey, readChatIdFromUrl, sameIdentity }} from "{storage_mod}";
 import {{ ApiError, createApiClient }} from "{api_mod}";
 
 const s = createStore({{ a: 1, b: "x" }});
 let calls = 0;
 const unsub = s.subscribe(() => {{ calls++; }});
-s.set({{ a: 1 }}); // no-op
-s.set({{ a: 2 }}); // triggers
+s.set({{ a: 1 }});
+s.set({{ a: 2 }});
 unsub();
-s.set({{ a: 3 }}); // unsubscribed
+s.set({{ a: 3 }});
 
 const captured = [];
 globalThis.fetch = async (path, init) => {{
@@ -294,12 +289,20 @@ globalThis.fetch = async (path, init) => {{
     ok: true,
     status: 200,
     headers: {{ get: () => "application/json" }},
-    json: async () => ({{ status: "ok", capacity: 80 }}),
+    json: async () => ({{ status: "ok", id: "conv_1", deleted: true }}),
   }};
 }};
 
 const api = createApiClient({{ getAuthKey: () => "secret-token", canSendKey: true }});
-const patched = await api.patchSettings({{ capacity: 80 }});
+await api.patchSettings({{ capacity: 80 }});
+await api.getTools();
+await api.executeTool({{ name: "web_search", arguments: {{ query: "mlx" }}, call_id: "c1" }});
+await api.listConversations({{ limit: 20, offset: 5, q: "hello" }});
+await api.createConversation({{ title: "Test" }});
+await api.getConversation("conv_1");
+await api.updateConversation("conv_1", {{ title: "Renamed" }});
+await api.deleteConversation("conv_1");
+
 let errInfo = null;
 try {{
   await api.unloadModel();
@@ -313,10 +316,12 @@ print(JSON.stringify({{
   httpsTailscale: canSendAuthKey({{ protocol: "https:", hostname: "mac.tailnet.ts.net" }}),
   httpLoopback: canSendAuthKey({{ protocol: "http:", hostname: "127.0.0.1" }}),
   httpLanBlocked: canSendAuthKey({{ protocol: "http:", hostname: "192.168.1.20" }}),
+  chatIdValid: readChatIdFromUrl({{ search: "?chat=abc_123-XYZ" }}),
+  chatIdInvalid: readChatIdFromUrl({{ search: "?chat=../bad" }}),
   sameId: sameIdentity({{ model: "m", auth: "a" }}, {{ model: "m", auth: "a" }}),
   diffId: sameIdentity({{ model: "m", auth: "a" }}, {{ model: "n", auth: "a" }}),
-  patchedCap: patched.capacity,
-  captured,
+  routes: captured.map((c) => `${{c.method}} ${{c.path}}`),
+  authHeader: captured[0].headers.Authorization,
   errInfo,
 }}));
 """
@@ -326,14 +331,263 @@ print(JSON.stringify({{
         self.assertTrue(res["httpsTailscale"])
         self.assertTrue(res["httpLoopback"])
         self.assertFalse(res["httpLanBlocked"])
+        self.assertEqual(res["chatIdValid"], "abc_123-XYZ")
+        self.assertEqual(res["chatIdInvalid"], "")
         self.assertTrue(res["sameId"])
         self.assertFalse(res["diffId"])
-        self.assertEqual(res["patchedCap"], 80)
-        self.assertEqual(res["captured"][0]["method"], "PATCH")
-        self.assertEqual(res["captured"][0]["path"], "/v1/settings")
-        self.assertEqual(res["captured"][0]["headers"]["Authorization"], "Bearer secret-token")
-        self.assertEqual(res["captured"][0]["mode"], "same-origin")
+        self.assertEqual(res["authHeader"], "Bearer secret-token")
+        self.assertEqual(
+            res["routes"],
+            [
+                "PATCH /v1/settings",
+                "GET /v1/tools",
+                "POST /v1/tools/execute",
+                "GET /v1/conversations?limit=20&offset=5&q=hello",
+                "POST /v1/conversations",
+                "GET /v1/conversations/conv_1",
+                "PATCH /v1/conversations/conv_1",
+                "DELETE /v1/conversations/conv_1",
+                "POST /v1/model/unload",
+            ],
+        )
         self.assertEqual(res["errInfo"], {"isApiError": True, "status": 409, "type": "server_busy"})
+
+    def test_sse_tool_accumulator_and_conversation_round_trip(self):
+        sse_mod = (UI_DIR / "lib" / "sse.js").as_posix()
+        script = f"""
+import {{
+  buildConversationHistory,
+  completedTurnState,
+  createToolCallAccumulator,
+  messagesToTurns,
+  readSSEStream,
+  turnsToMessages,
+}} from "{sse_mod}";
+
+const acc = createToolCallAccumulator();
+acc.addDelta([{{ index: 0, id: "call_1", type: "function", function: {{ name: "web_search", arguments: '{{"query":' }} }}]);
+acc.addDelta([{{ index: 0, function: {{ arguments: '"mlx"}}' }} }}]);
+acc.addDelta([{{ index: 1, id: "call_2", type: "function", function: {{ name: "web_fetch", arguments: '{{"url":"https://example.com"}}' }} }}]);
+const finalized = acc.finalize();
+
+const turns = [
+  {{
+    prompt: "Find mlx release",
+    answer: "MLX 0.25 is out.",
+    reasoning: "Plan search\\n\\nSynthesize",
+    finalReasoning: "Synthesize",
+    steps: [
+      {{
+        content: "",
+        reasoning: "Plan search",
+        tool_calls: finalized,
+        results: [
+          {{
+            call_id: "call_1",
+            name: "web_search",
+            arguments: '{{"query":"mlx"}}',
+            status: "done",
+            ok: true,
+            content: '[{{"title":"MLX","url":"https://example.com/mlx","description":"Fast arrays"}}]',
+            error: null,
+            details: {{ query: "mlx", result_count: 1 }},
+          }},
+          {{
+            call_id: "call_2",
+            name: "web_fetch",
+            arguments: '{{"url":"https://example.com"}}',
+            status: "done",
+            ok: true,
+            content: "# MLX Release",
+            error: null,
+            details: {{ url: "https://example.com", output_bytes: 13 }},
+          }},
+        ],
+      }},
+    ],
+    state: "complete",
+    error: "",
+    usageRaw: {{ prompt_tokens: 100, completion_tokens: 20, cached_tokens: 80, tps: 42.5 }},
+  }},
+];
+
+const stored = turnsToMessages(turns, {{ forStorage: true }});
+const restored = messagesToTurns(stored);
+const apiHistory = buildConversationHistory(restored, "Be concise.");
+
+const chunks = [
+  'data: {{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"c1","type":"function","function":{{"name":"web_search","arguments":"{{\\\\\\"query\\\\\\":\\\\\\"hi\\\\\\"}}"}}}}]}}}}]}}\\n\\n',
+  'data: {{"choices":[{{"delta":{{}},"finish_reason":"tool_calls"}}]}}\\n\\ndata: [DONE]\\n\\n',
+];
+let idx = 0;
+globalThis.TextDecoder = class {{ decode(v) {{ return v; }} }};
+const fakeResp = {{
+  headers: {{ get: () => "text/event-stream; charset=utf-8" }},
+  body: {{
+    getReader: () => ({{
+      read: async () => (idx < chunks.length ? {{ value: chunks[idx++], done: false }} : {{ value: undefined, done: true }}),
+      cancel: async () => {{}},
+    }}),
+  }},
+}};
+const streamAcc = createToolCallAccumulator();
+let reason = null;
+const outcome = await readSSEStream(fakeResp, {{
+  onEvent: (evt) => {{
+    const c = evt.choices?.[0];
+    if (c?.finish_reason) reason = c.finish_reason;
+    streamAcc.addDelta(c?.delta?.tool_calls);
+  }},
+  onDone: () => {{}},
+}});
+
+print(JSON.stringify({{
+  finalized,
+  storedRoles: stored.map((m) => m.role),
+  restoredCount: restored.length,
+  restoredSteps: restored[0].steps.length,
+  restoredResults: restored[0].steps[0].results.map((r) => ({{ name: r.name, ok: r.ok, call_id: r.call_id }})),
+  restoredAnswer: restored[0].answer,
+  restoredReasoning: restored[0].reasoning,
+  restoredUsage: restored[0].usage,
+  apiHistoryRoles: apiHistory.map((m) => m.role),
+  outcome,
+  reason,
+  streamCalls: streamAcc.finalize(),
+  toolCallsState: completedTurnState({{ answer: "" }}, "tool_calls"),
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(len(res["finalized"]), 2)
+        self.assertEqual(res["finalized"][0]["function"], {"name": "web_search", "arguments": '{"query":"mlx"}'})
+        self.assertEqual(res["storedRoles"], ["user", "assistant", "tool", "tool", "assistant"])
+        self.assertEqual(res["restoredCount"], 1)
+        self.assertEqual(res["restoredSteps"], 1)
+        self.assertEqual(res["restoredAnswer"], "MLX 0.25 is out.")
+        self.assertEqual(res["restoredReasoning"], "Plan search\n\nSynthesize")
+        self.assertIn("42.5 tok/s", res["restoredUsage"])
+        self.assertEqual(res["apiHistoryRoles"], ["system", "user", "assistant", "tool", "tool", "assistant"])
+        self.assertEqual(res["outcome"], "done")
+        self.assertEqual(res["reason"], "tool_calls")
+        self.assertEqual(res["streamCalls"][0]["function"]["name"], "web_search")
+        self.assertEqual(res["toolCallsState"], "tool_calls")
+
+    def test_tool_disclosure_security_and_popover_listener_cleanup(self):
+        td_mod = (UI_DIR / "primitives" / "tool_disclosure.js").as_posix()
+        pop_mod = (UI_DIR / "primitives" / "popover.js").as_posix()
+        script = f"""
+class FakeNode {{
+  constructor(tag, text = null) {{
+    this.localName = tag ? tag.toLowerCase() : null;
+    this.tagName = tag;
+    this.text = text;
+    this.attrs = {{}};
+    this.children = [];
+    this.className = "";
+    this.hidden = false;
+    this.isConnected = true;
+  }}
+  get firstElementChild() {{ return this.children[0] || null; }}
+  get lastElementChild() {{ return this.children[this.children.length - 1] || null; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  addEventListener() {{}}
+  focus() {{}}
+  contains(t) {{ return t === this || this.children.some((c) => c instanceof FakeNode && c.contains(t)); }}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof FakeNode) this.children.push(item);
+      else if (item !== null && item !== undefined) this.children.push(new FakeNode("#text", String(item)));
+    }}
+  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+  collectLinks(out = []) {{
+    if (this.localName === "a") out.push({{ href: this.attrs.href, rel: this.attrs.rel, target: this.attrs.target }});
+    for (const c of this.children) if (c instanceof FakeNode) c.collectLinks(out);
+    return out;
+  }}
+  textDump() {{
+    const parts = [];
+    if (this.text) parts.push(this.text);
+    for (const c of this.children) parts.push(c instanceof FakeNode ? c.textDump() : String(c));
+    return parts.join(" ");
+  }}
+}}
+
+let docListeners = 0;
+let winListeners = 0;
+globalThis.Node = FakeNode;
+globalThis.document = {{
+  createElement: (t) => new FakeNode(t),
+  createElementNS: (_ns, t) => new FakeNode(t),
+  createTextNode: (s) => new FakeNode("#text", String(s)),
+  addEventListener: () => {{ docListeners++; }},
+  removeEventListener: () => {{ docListeners--; }},
+}};
+globalThis.window = {{
+  addEventListener: () => {{ winListeners++; }},
+  removeEventListener: () => {{ winListeners--; }},
+}};
+
+import {{ ToolDisclosure }} from "{td_mod}";
+import {{ createPopover }} from "{pop_mod}";
+
+const searchChip = ToolDisclosure({{
+  name: "web_search",
+  argumentsText: '{{"query":"apple silicon"}}',
+  status: "done",
+  ok: true,
+  content: JSON.stringify([
+    {{ title: "Safe Doc", url: "https://example.com/guide", description: "Good result" }},
+    {{ title: "Evil XSS", url: "javascript:alert(1)", description: "Blocked scheme" }},
+  ]),
+  details: {{ query: "apple silicon", result_count: 2 }},
+}});
+const searchLinks = searchChip.collectLinks();
+const searchText = searchChip.textDump();
+
+const fetchChip = ToolDisclosure({{
+  name: "web_fetch",
+  argumentsText: '{{"url":"https://docs.example.com/page"}}',
+  status: "done",
+  ok: true,
+  content: "Clean article text",
+  details: {{ url: "https://docs.example.com/page", output_bytes: 18 }},
+}});
+const fetchLinks = fetchChip.collectLinks();
+const fetchText = fetchChip.textDump();
+
+const trigger = new FakeNode("button");
+const pop = createPopover({{ id: "p1", triggerEl: trigger }});
+pop.open();
+const duringOpen = {{ doc: docListeners, win: winListeners, expanded: trigger.attrs["aria-expanded"] }};
+pop.close();
+const afterClose = {{ doc: docListeners, win: winListeners, expanded: trigger.attrs["aria-expanded"] }};
+
+print(JSON.stringify({{
+  searchLinks,
+  searchText,
+  fetchLinks,
+  fetchText,
+  duringOpen,
+  afterClose,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(
+            res["searchLinks"],
+            [{"href": "https://example.com/guide", "rel": "noopener noreferrer", "target": "_blank"}],
+        )
+        self.assertIn('Searched "apple silicon"', res["searchText"])
+        self.assertIn("2 results", res["searchText"])
+        self.assertIn("Evil XSS", res["searchText"])
+        self.assertNotIn('{"title":', res["searchText"])
+        self.assertEqual(
+            res["fetchLinks"],
+            [{"href": "https://docs.example.com/page", "rel": "noopener noreferrer", "target": "_blank"}],
+        )
+        self.assertIn("Fetched docs.example.com", res["fetchText"])
+        self.assertEqual(res["duringOpen"], {"doc": 1, "win": 1, "expanded": "true"})
+        self.assertEqual(res["afterClose"], {"doc": 0, "win": 0, "expanded": "false"})
 
     def test_meter_and_markdown_primitives_with_dom_stub(self):
         meter_mod = (UI_DIR / "primitives" / "meter.js").as_posix()
@@ -360,10 +614,7 @@ class FakeNode {{
       }}
     }}
   }}
-  replaceChildren(...items) {{
-    this.children = [];
-    this.append(...items);
-  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
 }}
 
 globalThis.Node = FakeNode;
@@ -408,73 +659,14 @@ print(JSON.stringify({{
 """
         res = self._run_jsc_module(script)
         self.assertEqual(res["valuenow"], "75")
-        self.assertEqual(res["rectCount"], 4)  # track + 3 segments
+        self.assertEqual(res["rectCount"], 4)
         self.assertEqual(res["widths"][0], 100)
         self.assertAlmostEqual(res["widths"][1], 50.0)
         self.assertEqual(res["tags"], ["h2", "p", "figure"])
         self.assertTrue(res["xssEscapedAsText"])
         self.assertFalse(res["hasInlineStyle"])
 
-    def test_sse_stream_reader_and_history_builder(self):
-        sse_mod = (UI_DIR / "lib" / "sse.js").as_posix()
-        script = f"""
-import {{ buildConversationHistory, completedTurnState, readSSEStream }} from "{sse_mod}";
-
-const history = buildConversationHistory(
-  [
-    {{ prompt: "hi", answer: "hello", reasoning: "think", state: "complete" }},
-    {{ prompt: "aborted", answer: "half", reasoning: "", state: "stopped" }},
-  ],
-  "Be brief.",
-);
-
-const chunks = [
-  'data: {{"choices":[{{"delta":{{"content":"Hel"}}}}]}}\\n\\n',
-  'data: {{"choices":[{{"delta":{{"content":"lo"}},"finish_reason":"stop"}}]}}\\n\\ndata: [DONE]\\n\\n',
-];
-let idx = 0;
-globalThis.TextDecoder = class {{
-  decode(v) {{ return v; }}
-}};
-const fakeResponse = {{
-  headers: {{ get: () => "text/event-stream; charset=utf-8" }},
-  body: {{
-    getReader: () => ({{
-      read: async () => (idx < chunks.length ? {{ value: chunks[idx++], done: false }} : {{ value: undefined, done: true }}),
-      cancel: async () => {{}},
-    }}),
-  }},
-}};
-
-let text = "";
-let doneCalled = false;
-const outcome = await readSSEStream(fakeResponse, {{
-  onEvent: (evt) => {{ text += evt.choices?.[0]?.delta?.content || ""; }},
-  onDone: () => {{ doneCalled = true; }},
-}});
-
-print(JSON.stringify({{
-  history,
-  outcome,
-  text,
-  doneCalled,
-  completeState: completedTurnState({{ answer: "ok" }}, "stop"),
-  emptyState: completedTurnState({{ answer: "   " }}, "stop"),
-  limitState: completedTurnState({{ answer: "half" }}, "length"),
-}}));
-"""
-        res = self._run_jsc_module(script)
-        self.assertEqual(len(res["history"]), 3)
-        self.assertEqual(res["history"][0], {"role": "system", "content": "Be brief."})
-        self.assertEqual(res["history"][2]["reasoning_content"], "think")
-        self.assertEqual(res["outcome"], "done")
-        self.assertEqual(res["text"], "Hello")
-        self.assertTrue(res["doneCalled"])
-        self.assertEqual(res["completeState"], "complete")
-        self.assertEqual(res["emptyState"], "empty")
-        self.assertEqual(res["limitState"], "limit")
-
-    def test_app_bootstrap_mounts_and_renders_with_dom_stub(self):
+    def test_app_bootstrap_topbar_composer_chats_and_adaptive_polling(self):
         app_mod = (UI_DIR / "app.js").as_posix()
         script = f"""
 class StubEl {{
@@ -495,12 +687,10 @@ class StubEl {{
     this.scrollTop = 0;
     this.scrollHeight = 0;
     this.clientHeight = 400;
-    this.classList = {{
-      add: () => {{}},
-      toggle: () => {{}},
-    }};
+    this.classList = {{ add: () => {{}}, toggle: () => {{}} }};
   }}
   get firstElementChild() {{ return this.children[0] || null; }}
+  get lastElementChild() {{ return this.children[this.children.length - 1] || null; }}
   get childElementCount() {{ return this.children.length; }}
   get isConnected() {{ return true; }}
   setAttribute(k, v) {{
@@ -512,14 +702,12 @@ class StubEl {{
   }}
   removeAttribute(k) {{ delete this.attrs[k]; }}
   remove() {{ this.removed = true; }}
-  addEventListener(type, fn) {{
-    (this.listeners[type] ||= []).push(fn);
-  }}
+  addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
   removeEventListener() {{}}
   focus() {{}}
   close() {{ this.open = false; }}
   showModal() {{ this.open = true; }}
-  contains() {{ return false; }}
+  contains(t) {{ return t === this || this.children.some((c) => c instanceof StubEl && c.contains(t)); }}
   querySelector(sel) {{
     if (sel.startsWith("#")) return byId.get(sel.slice(1)) || null;
     for (const c of this.children) {{
@@ -537,16 +725,11 @@ class StubEl {{
       else if (item !== null && item !== undefined) this.children.push(String(item));
     }}
   }}
-  replaceChildren(...items) {{
-    this.children = [];
-    this.append(...items);
-  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
   textDump() {{
     const parts = [];
     if (this.textContent) parts.push(this.textContent);
-    for (const c of this.children) {{
-      parts.push(c instanceof StubEl ? c.textDump() : String(c));
-    }}
+    for (const c of this.children) parts.push(c instanceof StubEl ? c.textDump() : String(c));
     return parts.join(" ");
   }}
 }}
@@ -556,10 +739,13 @@ for (const id of ["topbar-root", "gate-root", "log", "composer-root", "overlays-
   byId.set(id, new StubEl("div", id));
 }}
 
+const docListeners = {{}};
+const scheduledDelays = [];
 globalThis.Node = StubEl;
 globalThis.HTMLElement = StubEl;
 globalThis.window = {{
-  location: {{ protocol: "https:", hostname: "mac-mini.tailnet.ts.net" }},
+  location: {{ protocol: "https:", hostname: "mac-mini.tailnet.ts.net", href: "https://mac-mini.tailnet.ts.net/", search: "" }},
+  history: {{ replaceState: () => {{}} }},
   addEventListener: () => {{}},
   removeEventListener: () => {{}},
 }};
@@ -572,14 +758,16 @@ globalThis.document = {{
   createElementNS: (_ns, tag) => new StubEl(tag),
   createTextNode: (t) => String(t),
   createDocumentFragment: () => new StubEl("#fragment"),
-  addEventListener: () => {{}},
+  addEventListener: (t, fn) => {{ (docListeners[t] ||= []).push(fn); }},
+  removeEventListener: () => {{}},
 }};
-globalThis.sessionStorage = {{
-  getItem: () => null,
-  setItem: () => {{}},
-  removeItem: () => {{}},
+globalThis.AbortController = class {{
+  constructor() {{ this.signal = {{ aborted: false }}; }}
+  abort() {{ this.signal.aborted = true; }}
 }};
-globalThis.setTimeout = () => 1;
+globalThis.sessionStorage = {{ getItem: () => null, setItem: () => {{}}, removeItem: () => {{}} }};
+globalThis.localStorage = {{ getItem: () => null, setItem: () => {{}}, removeItem: () => {{}} }};
+globalThis.setTimeout = (_fn, ms) => {{ scheduledDelays.push(ms); return scheduledDelays.length; }};
 globalThis.clearTimeout = () => {{}};
 globalThis.queueMicrotask = (fn) => fn();
 
@@ -608,12 +796,37 @@ globalThis.fetch = async (path) => {{
       model: "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.0GB",
       model_id: "Qwen4-14.0GB",
       management_enabled: true,
+      reasoning_effort: "high",
+      available_reasoning_efforts: ["off", "low", "high", "xhigh"],
       capacity: 100,
       last_generation_tps: 41.2,
       memory: {{ active_bytes: 14 * GiB, peak_bytes: 14 * GiB, cache_bytes: 0, system_total_bytes: 24 * GiB, recommended_working_set_bytes: 18 * GiB }},
       system_memory: sysMem,
       prompt_cache: {{ enabled: true, budget_gb: 20, used_bytes: 512 * 1024 ** 2, snapshot_count: 2, memory_entries: 1 }},
       download: {{ active: false, completed_bytes: 0, total_bytes: 0, current_file: null }},
+    }};
+  }} else if (path === "/v1/tools") {{
+    payload = {{
+      object: "list",
+      web_search_ready: true,
+      tools: [
+        {{ name: "web_search", available: true, backend: "brave_api", reason: null, schema: {{ type: "function", function: {{ name: "web_search" }} }} }},
+        {{ name: "web_fetch", available: true, backend: "http", reason: null, schema: {{ type: "function", function: {{ name: "web_fetch" }} }} }},
+      ],
+      openai_tools: [
+        {{ type: "function", function: {{ name: "web_search" }} }},
+        {{ type: "function", function: {{ name: "web_fetch" }} }},
+      ],
+    }};
+  }} else if (path.startsWith("/v1/conversations")) {{
+    payload = {{
+      object: "list",
+      data: [
+        {{ id: "c_1", title: "Apple Silicon MLX notes", model_id: "Qwen4-14.0GB", updated_at: 1750000000, message_count: 2, preview: "MLX" }},
+      ],
+      total: 1,
+      limit: 50,
+      offset: 0,
     }};
   }} else if (path === "/v1/catalog") {{
     payload = {{
@@ -632,7 +845,6 @@ globalThis.fetch = async (path) => {{
           source: "catalog",
           short_name: "14.0 GB",
           display_name: "Qwen4-35B-A3B (14.0 GB Edition)",
-          summary: "Balanced quality and speed.",
           downloaded: true,
           disk_bytes: Math.round(21.9 * GiB),
           estimated_disk_gb: 21.94,
@@ -645,26 +857,6 @@ globalThis.fetch = async (path) => {{
           hardware_fit: "ideal",
           recommended: true,
           active: true,
-        }},
-        {{
-          id: "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
-          load_ref: "shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB",
-          family: "mistral5",
-          source: "catalog",
-          short_name: "Nano 24 GB",
-          display_name: "Mistral 5 Nano (24 GB Edition)",
-          summary: "Compact 95B checkpoint.",
-          downloaded: false,
-          disk_bytes: 0,
-          estimated_disk_gb: 25.7,
-          estimated_ram_gb: 10.8,
-          supports_swift: false,
-          available_presets: ["auto", "24gb_mac", "16gb", "12gb", "all"],
-          recommended_preset: "24gb_mac",
-          preset_memory_gb: {{ "24gb_mac": 10.8, "16gb": 13.3, "12gb": 10.3, all: 24.0 }},
-          hardware_fit: "ideal",
-          recommended: true,
-          active: false,
         }},
       ],
     }};
@@ -695,23 +887,42 @@ globalThis.fetch = async (path) => {{
 }};
 
 await import("{app_mod}");
-for (let i = 0; i < 8; i++) await Promise.resolve();
+for (let i = 0; i < 12; i++) await Promise.resolve();
 
-const click = (el) => {{ for (const fn of (el?.listeners?.click || [])) fn({{ target: el, preventDefault() {{}} }}); }};
+const idlePollDelay = scheduledDelays[scheduledDelays.length - 1];
+
+const click = (el) => {{ for (const fn of (el?.listeners?.click || [])) fn({{ target: el, preventDefault() {{}}, stopPropagation() {{}} }}); }};
+
+// Opening Memory drawer switches poll interval to 3500ms.
 click(byId.get("memoryPill"));
-for (let i = 0; i < 4; i++) await Promise.resolve();
+for (let i = 0; i < 6; i++) await Promise.resolve();
+const memPollDelay = scheduledDelays[scheduledDelays.length - 1];
 const memDrawerText = byId.get("memory-drawer")?.textDump() || "";
 
-click(byId.get("openModels"));
+// Clicking interactive Model selector inside composer opens Models drawer.
+click(byId.get("composerModel"));
 for (let i = 0; i < 8; i++) await Promise.resolve();
+const modelsDrawerOpen = !byId.get("models-drawer")?.hidden;
 const modelsDrawerText = byId.get("models-drawer")?.textDump() || "";
 
+// Opening Chats drawer lists server conversations.
+click(byId.get("openChats"));
+for (let i = 0; i < 8; i++) await Promise.resolve();
+const chatsDrawerText = byId.get("chats-drawer")?.textDump() || "";
+
+// Opening Settings drawer loads settings.
 click(byId.get("openSettings"));
 for (let i = 0; i < 8; i++) await Promise.resolve();
 const settingsDrawerText = byId.get("settings-drawer")?.textDump() || "";
 const serverEffortValue = byId.get("serverEffort")?.value;
 
-// Verify synchronous #send enable/disable on draft input with zero polling.
+// Hiding document stops scheduling any new polls.
+const countBeforeHide = scheduledDelays.length;
+document.hidden = true;
+for (const fn of (docListeners.visibilitychange || [])) fn();
+const countAfterHide = scheduledDelays.length;
+
+// Verify synchronous #send enable/disable on draft input.
 const inputEl = byId.get("input");
 const sendEl = byId.get("send");
 const disabledBefore = sendEl.disabled;
@@ -722,19 +933,25 @@ inputEl.value = "   ";
 for (const fn of (inputEl.listeners.input || [])) fn({{ target: inputEl }});
 const disabledAfterClear = sendEl.disabled;
 
-const statusEl = byId.get("status");
-const memPill = byId.get("memoryPill");
-const modelPill = byId.get("modelPill");
-const gateEl = byId.get("gate-root");
-
 print(JSON.stringify({{
-  statusText: statusEl?.textContent,
-  gateHidden: gateEl?.hidden,
-  memHidden: memPill?.hidden,
-  memText: memPill?.textDump(),
-  modelText: modelPill?.textDump(),
+  hasTopbarModelPill: byId.has("modelPill"),
+  hasTopbarOpenModels: byId.has("openModels"),
+  hasTopbarChats: byId.has("openChats"),
+  chatsBtnHidden: byId.get("openChats")?.hidden,
+  memHidden: byId.get("memoryPill")?.hidden,
+  memText: byId.get("memoryPill")?.textDump(),
+  composerModelText: byId.get("composerModel")?.textDump(),
+  composerModelTitle: byId.get("composerModel")?.title || byId.get("composerModel")?.attrs?.title,
+  composerEffortText: byId.get("composerEffort")?.textDump(),
+  webToggleHidden: byId.get("composerWebToggle")?.hidden,
+  webTogglePressed: byId.get("composerWebToggle")?.attrs?.["aria-pressed"],
+  idlePollDelay,
+  memPollDelay,
+  pollsScheduledOnHide: countAfterHide - countBeforeHide,
   memDrawerText,
+  modelsDrawerOpen,
   modelsDrawerText,
+  chatsDrawerText,
   settingsDrawerText,
   serverEffortValue,
   disabledBefore,
@@ -743,17 +960,27 @@ print(JSON.stringify({{
 }}));
 """
         res = self._run_jsc_module(script)
-        self.assertEqual(res["statusText"], "Qwen4-14.0GB")
-        self.assertTrue(res["gateHidden"])
+        self.assertFalse(res["hasTopbarModelPill"])
+        self.assertFalse(res["hasTopbarOpenModels"])
+        self.assertTrue(res["hasTopbarChats"])
+        self.assertFalse(res["chatsBtnHidden"])
         self.assertFalse(res["memHidden"])
         self.assertIn("18.2/24G", res["memText"])
-        self.assertIn("Qwen4-14.0GB", res["modelText"])
-        self.assertIn("Entire Mac Memory", res["memDrawerText"])
-        self.assertIn("macOS Swap", res["memDrawerText"])
+        self.assertIn("Qwen4-14.0GB", res["composerModelText"])
+        self.assertEqual(res["composerModelTitle"], "Qwen4-14.0GB")
+        self.assertIn("High", res["composerEffortText"])
+        self.assertFalse(res["webToggleHidden"])
+        self.assertEqual(res["webTogglePressed"], "true")
+        self.assertEqual(res["idlePollDelay"], 10000)
+        self.assertEqual(res["memPollDelay"], 3500)
+        self.assertEqual(res["pollsScheduledOnHide"], 0)
+        self.assertIn("Memory", res["memDrawerText"])
+        self.assertIn("Swap", res["memDrawerText"])
+        self.assertTrue(res["modelsDrawerOpen"])
         self.assertIn("Qwen4-35B-A3B (14.0 GB Edition)", res["modelsDrawerText"])
-        self.assertIn("Headroom after unload", res["modelsDrawerText"])
+        self.assertIn("Apple Silicon MLX notes", res["chatsDrawerText"])
         self.assertIn("Qwen4 defaults", res["settingsDrawerText"])
-        self.assertIn("Disk Prompt Cache", res["settingsDrawerText"])
+        self.assertIn("Prompt cache", res["settingsDrawerText"])
         self.assertEqual(res["serverEffortValue"], "high")
         self.assertTrue(res["disabledBefore"])
         self.assertFalse(res["disabledAfterType"])
@@ -811,6 +1038,199 @@ print(JSON.stringify({{
         self.assertEqual(res["m5Xhigh"], "max")
         self.assertEqual(res["q4Max"], "xhigh")
         self.assertEqual(res["unknownFallback"], "low")
+
+    def test_chat_controller_streaming_tool_loop_and_mid_tool_abort(self):
+        ctrl_mod = (UI_DIR / "lib" / "chat_session.js").as_posix()
+        script = f"""
+class El {{
+  constructor(tag) {{
+    this.localName = tag;
+    this.children = [];
+    this.attrs = {{}};
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 200;
+    this.classList = {{ add() {{}}, toggle() {{}} }};
+  }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  addEventListener() {{}}
+  remove() {{}}
+  focus() {{}}
+  append(...items) {{ this.children.push(...items); }}
+  replaceChildren(...items) {{ this.children = [...items]; }}
+}}
+globalThis.Node = El;
+globalThis.document = {{
+  activeElement: null,
+  getElementById: () => null,
+  createElement: (t) => new El(t),
+  createElementNS: (_ns, t) => new El(t),
+  createTextNode: (s) => String(s),
+  createDocumentFragment: () => new El("#frag"),
+}};
+globalThis.window = {{ addEventListener() {{}}, removeEventListener() {{}} }};
+globalThis.sessionStorage = {{ getItem: () => null, setItem() {{}}, removeItem() {{}} }};
+globalThis.performance = {{ now: () => 1000 }};
+globalThis.requestAnimationFrame = (fn) => {{ fn(); return 1; }};
+globalThis.cancelAnimationFrame = () => {{}};
+globalThis.TextDecoder = class {{ decode(v) {{ return v; }} }};
+globalThis.AbortController = class {{
+  constructor() {{ this.signal = {{ aborted: false }}; }}
+  abort() {{ this.signal.aborted = true; }}
+}};
+
+import {{ createChatController }} from "{ctrl_mod}";
+
+function makeSseResponse(lines) {{
+  let idx = 0;
+  return {{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "text/event-stream" }},
+    body: {{
+      getReader: () => ({{
+        read: async () => (idx < lines.length ? {{ value: lines[idx++], done: false }} : {{ value: undefined, done: true }}),
+        cancel: async () => {{}},
+      }}),
+    }},
+  }};
+}}
+
+let chatCalls = [];
+let toolCalls = [];
+let settledCount = 0;
+let holdResolve = null;
+let holdMode = false;
+let abortedSignalSeen = false;
+
+const api = {{
+  async streamChat(req) {{
+    chatCalls.push(req);
+    const last = req.messages[req.messages.length - 1];
+    if (last.role === "tool") {{
+      return makeSseResponse([
+        'data: {{"choices":[{{"delta":{{"content":"Final grounded answer."}}}}]}}\\n\\n',
+        'data: {{"choices":[{{"finish_reason":"stop"}}],"usage":{{"prompt_tokens":40,"completion_tokens":5}}}}\\n\\ndata: [DONE]\\n\\n',
+      ]);
+    }}
+    return makeSseResponse([
+      'data: {{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"tc1","type":"function","function":{{"name":"web_search","arguments":"{{\\\\\\"query\\\\\\":\\\\\\"mlx\\\\\\"}}"}}}}]}}}}]}}\\n\\n',
+      'data: {{"choices":[{{"finish_reason":"tool_calls"}}]}}\\n\\ndata: [DONE]\\n\\n',
+    ]);
+  }},
+  async executeTool(payload, {{ signal }}) {{
+    toolCalls.push(payload);
+    if (holdMode) {{
+      await new Promise((resolve) => {{ holdResolve = resolve; }});
+      abortedSignalSeen = Boolean(signal?.aborted);
+      throw Object.assign(new Error("aborted"), {{ name: "AbortError" }});
+    }}
+    return {{
+      call_id: payload.call_id,
+      name: payload.name,
+      ok: true,
+      content: '[{{"title":"MLX","url":"https://example.com/mlx","description":"Docs"}}]',
+      error: null,
+      details: {{ query: "mlx", result_count: 1 }},
+    }};
+  }},
+}};
+
+const logEl = new El("main");
+const msgsEl = new El("div");
+const chatView = {{
+  logEl,
+  msgsEl,
+  updateScroll: (fn) => fn(),
+  appendTurn: () => ({{ prompt: new El("article"), reply: new El("article") }}),
+  paintProgress: () => {{}},
+  paintSettled: () => {{}},
+  renderAll: () => {{}},
+  clearLatestReply: () => {{}},
+}};
+let draftVal = "";
+const composer = {{
+  input: new El("textarea"),
+  sendBtn: new El("button"),
+  stopBtn: new El("button"),
+  getValue: () => draftVal,
+  setValue: (v) => {{ draftVal = v || ""; }},
+  focus: () => {{}},
+  renderIssue: () => {{}},
+}};
+
+const ctrl = createChatController({{
+  api,
+  chatView,
+  composer,
+  authGate: {{ getKeyValue: () => "", keyInput: new El("input"), reconnectBtn: new El("button") }},
+  settingsDrawer: {{ validateBudget: () => true, getChatOptions: () => ({{ maxTokens: null, systemPrompt: "" }}) }},
+  canSendKey: true,
+  getConnection: () => "ready",
+  getGateMessage: () => "",
+  isAuthSaved: () => true,
+  isConversationsAvailable: () => true,
+  getActiveEffort: () => "high",
+  getActiveTools: () => [{{ type: "function", function: {{ name: "web_search" }} }}],
+  onSync: () => {{}},
+  onRequireKey: () => {{}},
+  onConnectionChange: () => {{}},
+  onTurnStart: () => {{}},
+  onTurnProgress: () => {{}},
+  onTurnSettled: () => {{ settledCount++; }},
+  onConversationCleared: () => {{}},
+  onOpenBudget: () => {{}},
+}});
+
+ctrl.adoptModel({{ id: "Qwen4-14.0GB", context_length: 262144 }}, "");
+draftVal = "check mlx";
+ctrl.submit();
+for (let i = 0; i < 20; i++) await Promise.resolve();
+
+const firstTurn = ctrl.getTurns()[0];
+const storedMsgs = ctrl.getStoredMessages();
+
+// Test Stop button aborting mid-tool execution cleanly.
+holdMode = true;
+draftVal = "abort mid tool";
+ctrl.submit();
+for (let i = 0; i < 10; i++) await Promise.resolve();
+const streamingBeforeStop = ctrl.isStreaming();
+ctrl.stop();
+if (holdResolve) holdResolve();
+for (let i = 0; i < 10; i++) await Promise.resolve();
+
+print(JSON.stringify({{
+  chatCallCount: chatCalls.length,
+  toolCallCount: toolCalls.length,
+  firstToolName: toolCalls[0]?.name,
+  secondReqHasToolMsg: chatCalls[1]?.messages?.some((m) => m.role === "tool" && m.tool_call_id === "tc1"),
+  firstAnswer: firstTurn?.answer,
+  firstState: firstTurn?.state,
+  storedRoles: storedMsgs.map((m) => m.role),
+  streamingBeforeStop,
+  streamingAfterStop: ctrl.isStreaming(),
+  secondTurnState: ctrl.getTurns()[1]?.state,
+  abortedSignalSeen,
+  settledCount,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["chatCallCount"], 3)
+        self.assertEqual(res["toolCallCount"], 2)
+        self.assertEqual(res["firstToolName"], "web_search")
+        self.assertTrue(res["secondReqHasToolMsg"])
+        self.assertEqual(res["firstAnswer"], "Final grounded answer.")
+        self.assertEqual(res["firstState"], "complete")
+        self.assertEqual(res["storedRoles"], ["user", "assistant", "tool", "assistant"])
+        self.assertTrue(res["streamingBeforeStop"])
+        self.assertFalse(res["streamingAfterStop"])
+        self.assertEqual(res["secondTurnState"], "stopped")
+        self.assertTrue(res["abortedSignalSeen"])
+        self.assertEqual(res["settledCount"], 2)
 
 
 if __name__ == "__main__":

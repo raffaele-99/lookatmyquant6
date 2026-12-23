@@ -2,9 +2,9 @@ import { h } from "../lib/dom.js";
 import { Button } from "./button.js";
 
 /**
- * Accessible slide-over Drawer (desktop >=768px) / Bottom Sheet (mobile <768px).
+ * Accessible slide-over Drawer (desktop >=768px, right or left) / Bottom Sheet (mobile <768px).
  */
-export function createDrawer({ id, title = "", onClose = null } = {}) {
+export function createDrawer({ id, title = "", side = "right", headerActions = null, onClose = null } = {}) {
   let opener = null;
   let openState = false;
 
@@ -16,19 +16,20 @@ export function createDrawer({ id, title = "", onClose = null } = {}) {
     ariaLabel: `Close ${title || "panel"}`,
     onClick: () => close(),
   });
+  const headerControls = h("div", { className: "drawer-header__actions" }, headerActions, closeBtn);
   const body = h("div", { className: "drawer-body" });
   const footer = h("div", { className: "drawer-footer" });
   const panel = h(
     "div",
     {
-      className: "drawer-panel",
+      className: side === "left" ? "drawer-panel drawer-panel--left" : "drawer-panel",
       role: "dialog",
       "aria-modal": "true",
       "aria-labelledby": `${id}-title`,
       tabIndex: -1,
     },
     h("div", { className: "drawer-handle", "aria-hidden": "true" }),
-    h("div", { className: "drawer-header" }, titleEl, closeBtn),
+    h("div", { className: "drawer-header" }, titleEl, headerControls),
     body,
     footer,
   );
@@ -37,7 +38,7 @@ export function createDrawer({ id, title = "", onClose = null } = {}) {
     "div",
     {
       id,
-      className: "drawer-layer",
+      className: side === "left" ? "drawer-layer drawer-layer--left" : "drawer-layer",
       hidden: true,
       onClick: (event) => {
         if (event.target === layer) close();
