@@ -4485,8 +4485,8 @@ print(JSON.stringify({{
         self.assertEqual(res["timersAfterCopy2"], 1)
         self.assertEqual(res["timersAfterDispose"], 0)
 
-    def test_phone_photos_picker_gemma4_label_and_web_quota_ui(self) -> None:
-        """Phone touch attach button uses `image/*` for iOS Photos picker, Gemma 4 formats cleanly, and Web quota updates."""
+    def test_phone_photos_picker_lfm3_label_and_web_quota_ui(self) -> None:
+        """Phone touch attach button uses `image/*` for iOS Photos picker, LFM3 formats cleanly, and Web quota updates."""
         fmt_mod = (UI_DIR / "lib" / "format.js").as_posix()
         composer_mod = (UI_DIR / "views" / "composer.js").as_posix()
         settings_mod = (UI_DIR / "views" / "settings_drawer.js").as_posix()
@@ -4587,9 +4587,8 @@ import {{ createSettingsDrawer }} from "{settings_mod}";
 const click = (el) => {{ for (const fn of (el?.listeners?.click || [])) fn({{ target: el, preventDefault() {{}} }}); }};
 const fireInput = (el) => {{ for (const fn of (el?.listeners?.input || [])) fn({{ target: el }}); }};
 
-// 1. Short model label formatting for Gemma 4 & LFM3.
+// 1. Short model label formatting for LFM3.
 const labels = {{
-  gemma: shortModelName("gemma-4-e4b-it-4bit"),
   lfm3: shortModelName("LFM3-1.7B-MLX-8bit"),
 }};
 
@@ -4608,7 +4607,7 @@ const comp = createComposer(composerRoot, {{
 }});
 const baseCtrl = {{
   connection: "ready",
-  identity: {{ model: "gemma-4-e4b-it-4bit" }},
+  identity: {{ model: "LFM3-1.7B-MLX-8bit" }},
   managementAvailable: true,
   availableEfforts: ["off", "high"],
   activeEffort: "off",
@@ -4620,13 +4619,13 @@ const baseCtrl = {{
   concealed: false,
   showReadReply: false,
 }};
-comp.renderControls({{ ...baseCtrl, status: {{ phase: "ready", model_id: "gemma-4-e4b-it-4bit", vision_supported: false }}, visionSupported: false }});
+comp.renderControls({{ ...baseCtrl, status: {{ phase: "ready", model_id: "LFM3-1.7B-MLX-8bit", vision_supported: false }}, visionSupported: false }});
 const phoneAcceptNonVision = comp.fileInput.accept;
 const phoneAriaLabel = comp.attachBtn.attrs["aria-label"];
 
 // Desktop (pointer: fine) preserves text-only / all accept switching.
 coarse = false;
-comp.renderControls({{ ...baseCtrl, status: {{ phase: "ready", model_id: "gemma-4-e4b-it-4bit", vision_supported: false }}, visionSupported: false }});
+comp.renderControls({{ ...baseCtrl, status: {{ phase: "ready", model_id: "LFM3-1.7B-MLX-8bit", vision_supported: false }}, visionSupported: false }});
 const desktopAcceptNonVision = comp.fileInput.accept;
 comp.renderControls({{ ...baseCtrl, status: {{ phase: "ready", model_id: "Qwen4-11.8GB", vision_supported: true }}, visionSupported: true }});
 const desktopAcceptVision = comp.fileInput.accept;
@@ -4646,8 +4645,8 @@ const settings = createSettingsDrawer({{
 settings.open({{ immediate: true }});
 settings.render({{
   connection: "ready",
-  identity: {{ model: "gemma-4-e4b-it-4bit" }},
-  modelContext: 131072,
+  identity: {{ model: "LFM3-1.7B-MLX-8bit" }},
+  modelContext: 262144,
   turnCount: 0,
   managementAvailable: true,
   integrationsAvailable: true,
@@ -4677,7 +4676,7 @@ settings.render({{
   status: {{ phase: "ready", management_enabled: true }},
   settings: {{
     management_enabled: true,
-    model_defaults: {{ family: "gemma4", sampling: {{ temp: 1.0, top_p: 0.95, top_k: 64, min_p: 0 }} }},
+    model_defaults: {{ family: "lfm3", sampling: {{ temp: 0.1, top_p: 1.0, top_k: 0, min_p: 0 }} }},
     sampling: {{ effective: {{}}, overrides: {{}}, model_defaults: {{}} }},
   }},
 }});
@@ -4705,19 +4704,19 @@ print(JSON.stringify({{
   desktopAcceptNonVision,
   desktopAcceptVision,
   hasQuotaText: fullText.includes("Monthly searches") && fullText.includes("42 / 1,000") && fullText.includes("958 left"),
-  hasGemmaBadge: fullText.includes("Gemma 4 defaults"),
+  hasLfm3Badge: fullText.includes("LFM3 defaults"),
   patched,
 }}));
 """
         res = self._run_jsc_module(script)
-        self.assertEqual(res["labels"], {"gemma": "Gemma 4 E4B", "lfm3": "LFM3 1.7B"})
+        self.assertEqual(res["labels"], {"lfm3": "LFM3 1.7B"})
         self.assertEqual(res["phoneAcceptNonVision"], "image/*")
         self.assertEqual(res["phoneAriaLabel"], "Attach photos")
         self.assertNotIn("image/*", res["desktopAcceptNonVision"])
         self.assertIn("image/*", res["desktopAcceptVision"])
         self.assertIn(".md", res["desktopAcceptVision"])
         self.assertTrue(res["hasQuotaText"])
-        self.assertTrue(res["hasGemmaBadge"])
+        self.assertTrue(res["hasLfm3Badge"])
         self.assertEqual(
             res["patched"],
             [

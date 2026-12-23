@@ -76,14 +76,6 @@ LFM3_DEFAULTS = ModelDefaults(
     default_reasoning_effort="off",
 )
 
-# Google Gemma 4 E4B official sampling defaults (temp=1.0, top_p=0.95, top_k=64).
-GEMMA4_DEFAULTS = ModelDefaults(
-    family="gemma4",
-    default_context=131072,
-    sampling=SamplingDefaults(temp=1.0, top_p=0.95, top_k=64, min_p=0.0),
-    default_reasoning_effort="off",
-)
-
 # Generic compact MLX-LM checkpoints.
 MLX_LM_DEFAULTS = ModelDefaults(
     family="mlx_lm",
@@ -112,7 +104,6 @@ MODEL_DEFAULTS_BY_FAMILY: dict[str, ModelDefaults] = {
     "qwen4": QWEN4_DEFAULTS,
     "mistral5": MISTRAL5_DEFAULTS,
     "lfm3": LFM3_DEFAULTS,
-    "gemma4": GEMMA4_DEFAULTS,
     "mlx_lm": MLX_LM_DEFAULTS,
     "legacy": LEGACY_DEFAULTS,
 }

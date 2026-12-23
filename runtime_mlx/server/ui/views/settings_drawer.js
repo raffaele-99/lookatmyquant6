@@ -1029,11 +1029,9 @@ export function createSettingsDrawer({
         ? "Qwen4 defaults"
         : fam === "lfm3"
           ? "LFM3 defaults"
-          : fam === "gemma4"
-            ? "Gemma 4 defaults"
-            : fam === "mlx_lm"
-              ? "MLX defaults"
-              : "Defaults";
+          : fam === "mlx_lm"
+            ? "MLX defaults"
+            : "Defaults";
     const hasOverrides = ov.temp != null || ov.top_p != null || ov.top_k != null || ov.min_p != null;
     latestHasOverrides = hasOverrides;
 

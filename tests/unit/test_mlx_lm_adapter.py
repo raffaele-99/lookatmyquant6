@@ -25,13 +25,7 @@ from runtime_mlx.common.mlx_lm_adapter import (
     is_mlx_lm_checkpoint,
     read_default_repetition_penalty,
 )
-from runtime_mlx.model_config import (
-    GEMMA4_DEFAULTS,
-    LFM3_DEFAULTS,
-    MLX_LM_DEFAULTS,
-    model_defaults_for_family,
-    model_defaults_for_format,
-)
+from runtime_mlx.model_config import LFM3_DEFAULTS, MLX_LM_DEFAULTS, model_defaults_for_family, model_defaults_for_format
 from runtime_mlx.runtime import detect_format, inspect_model
 from runtime_mlx.server.app import ServerState
 from runtime_mlx.server.management import (
@@ -40,7 +34,6 @@ from runtime_mlx.server.management import (
     _normalize_effort_for_engine,
     build_catalog_payload,
 )
-from runtime_mlx.server.parsers import Gemma4OutputParser
 from runtime_mlx.server.protocols import RequestError
 from runtime_mlx.service import ServiceConfig, build_serve_argv
 
@@ -301,60 +294,6 @@ class TestMlxLmAdapterUnit(unittest.TestCase):
 
         gen2_fresh = list(stream_mlx_lm(model, ids2, max_tokens=4, eos_ids=set(), temp=0.0, prompt_cache=None))
         self.assertEqual(gen2_cached, gen2_fresh)
-
-    def test_gemma4_catalog_defaults_and_output_parser(self) -> None:
-        v = lookup_mlx_lm_variant("mlx-community/gemma-4-e4b-it-4bit")
-        self.assertIsInstance(v, MlxLmVariant)
-        assert v is not None
-        self.assertEqual(resolve_variant_shorthand("gemma4"), v)
-        self.assertEqual(resolve_variant_shorthand("e4b"), v)
-        self.assertEqual(v.defaults, GEMMA4_DEFAULTS)
-        self.assertEqual(model_defaults_for_format(MLX_LM_FORMAT, model_type="gemma4"), GEMMA4_DEFAULTS)
-
-        class _FakeGemma4Engine:
-            fmt = MLX_LM_FORMAT
-            model_type = "gemma4"
-
-        self.assertEqual(_available_efforts_for_engine(_FakeGemma4Engine()), ["off", "high"])
-        self.assertEqual(_normalize_effort_for_engine("low", _FakeGemma4Engine()), "high")
-        self.assertEqual(_normalize_effort_for_engine("off", _FakeGemma4Engine()), "off")
-
-        # Streaming Gemma 4 parser handles split tags, thinking, balanced-brace args, and <turn|>.
-        chunks = [
-            "<|chan",
-            "nel>thought\nPlan ",
-            "search.<chan",
-            "nel|><|tool_",
-            'call>call:web_search{count:5,query:<|"|>Sydney {CBD} cafes<|"|>}<tool_',
-            "call|><|tool_call>call:unknown_fn{x:1}<tool_call|>Done!<tur",
-            "n|>",
-        ]
-
-        class _Tok:
-            def decode(self, toks, skip_special_tokens=False, clean_up_tokenization_spaces=False):
-                return "".join(chunks[t] for t in toks)
-
-        parser = Gemma4OutputParser(_Tok(), eos_ids={999}, tool_names={"web_search"})
-        events: list[tuple[str, object]] = []
-        for idx in range(len(chunks)):
-            events.extend(parser.feed(idx))
-            if parser.done:
-                break
-        events.extend(parser.close())
-
-        self.assertTrue(parser.done)
-        self.assertEqual(parser.finish, "tool_calls")
-        reasoning = "".join(str(p) for k, p in events if k == "reasoning")
-        content = "".join(str(p) for k, p in events if k == "content")
-        tools = [p for k, p in events if k == "tool"]
-        self.assertEqual(reasoning, "Plan search.")
-        self.assertEqual(content, "Done!")
-        self.assertEqual(len(tools), 1)
-        self.assertEqual(tools[0]["function"]["name"], "web_search")
-        self.assertEqual(
-            json.loads(tools[0]["function"]["arguments"]),
-            {"count": 5, "query": "Sydney {CBD} cafes"},
-        )
 
 
 if __name__ == "__main__":
