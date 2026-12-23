@@ -95,6 +95,21 @@ def _available_efforts_for_engine(engine: Any) -> list[str]:
     return list(EFFORTS)
 
 
+def _normalize_effort_for_engine(effort: str, engine: Any) -> str:
+    """Map canonical `EFFORTS` values into the active engine's supported `available_reasoning_efforts`."""
+    fmt = getattr(engine, "fmt", None) if engine is not None else None
+    if fmt == "qwen4-packed-1":
+        return _qwen4_effort(effort)
+    if fmt in NANO_FORMATS:
+        from ..mistral5.tokenizer import normalize_effort
+
+        try:
+            return normalize_effort(effort)
+        except ValueError:
+            return "high"
+    return effort
+
+
 def _check_optional_float(payload: dict[str, Any], key: str, *, low: float, high: float) -> float | None:
     val = payload[key]
     if val is None:
@@ -264,12 +279,14 @@ class RuntimeSettings:
             if cfg_dir:
                 pc_info = _offline_prompt_cache_telemetry(Path(cfg_dir), getattr(state, "prompt_cache_gb", 20.0))
 
+        avail_efforts = _available_efforts_for_engine(engine)
+        norm_effort = _normalize_effort_for_engine(reasoning_effort, engine)
         return {
             "management_enabled": bool(getattr(state, "management_enabled", True)),
             "capacity": state.capacity,
             "valid_capacities": list(VALID_CAPACITIES),
-            "reasoning_effort": reasoning_effort,
-            "available_reasoning_efforts": _available_efforts_for_engine(engine),
+            "reasoning_effort": norm_effort,
+            "available_reasoning_efforts": avail_efforts,
             "repeat_guard": repeat_guard,
             "max_tokens": max_tokens,
             "seed": seed,

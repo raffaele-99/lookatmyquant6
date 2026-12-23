@@ -332,6 +332,9 @@ def test_unload_and_switch_lifecycle_and_busy_guards(tmp_path: Path) -> None:
         settings_m5 = json.loads(_call(port, "GET", "/v1/settings")[2])
         assert settings_m5["sampling"]["effective"]["min_p"] == 0.005
         assert settings_m5["sampling"]["effective"]["top_k"] == 0
+        assert settings_m5["reasoning_effort"] in settings_m5["available_reasoning_efforts"]
+        assert settings_m5["reasoning_effort"] == "high"
+        assert settings_m5["available_reasoning_efforts"] == ["low", "high", "max"]
 
         # 5. Direct switch Mistral 5 -> Qwen4 14GB closes Mistral 5 BEFORE loading Qwen4!
         st_sw2, _, _ = _call(port, "POST", "/v1/model/load", {"model": q4_14.repo_id})
@@ -343,6 +346,9 @@ def test_unload_and_switch_lifecycle_and_busy_guards(tmp_path: Path) -> None:
         settings_q4 = json.loads(_call(port, "GET", "/v1/settings")[2])
         assert settings_q4["sampling"]["effective"]["top_k"] == 20
         assert settings_q4["sampling"]["effective"]["top_p"] == 0.95
+        assert settings_q4["reasoning_effort"] in settings_q4["available_reasoning_efforts"]
+        assert settings_q4["reasoning_effort"] == "high"
+        assert settings_q4["available_reasoning_efforts"] == ["off", "low", "high", "xhigh"]
     finally:
         lifecycle.close_all()
         srv.shutdown()
@@ -439,8 +445,18 @@ def test_live_runtime_settings_patch_validation_and_reset(tmp_path: Path) -> Non
         assert st == 200
         s0 = json.loads(raw)
         assert s0["capacity"] == 100
+        assert s0["reasoning_effort"] in s0["available_reasoning_efforts"]
+        assert s0["reasoning_effort"] == "high"
         assert s0["sampling"]["effective"] == {"temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
         assert s0["sampling"]["overrides"] == {"temp": None, "top_p": None, "top_k": None, "min_p": None}
+
+        # PATCH accepts any canonical EFFORTS value ("none", "medium", "max") and normalizes output to active model's choices.
+        for raw_eff, expected_norm in (("none", "off"), ("medium", "high"), ("max", "xhigh")):
+            st_e, _, raw_e = _call(port, "PATCH", "/v1/settings", {"reasoning_effort": raw_eff})
+            assert st_e == 200
+            se = json.loads(raw_e)
+            assert se["reasoning_effort"] == expected_norm
+            assert se["reasoning_effort"] in se["available_reasoning_efforts"]
 
         # Partial PATCH updates live engine immediately.
         st, _, raw = _call(
