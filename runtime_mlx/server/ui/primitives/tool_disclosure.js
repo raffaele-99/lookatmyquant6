@@ -9,7 +9,7 @@ const MAX_PREVIEW_LINES = 10;
 const MAX_VISIBLE_RESULTS = 8;
 const TRUNCATION_NOTICE_RE = /\n*\[\s*Output truncated:[^\]]*\]\s*$/i;
 
-function truncateQuery(text, limit = 44) {
+function truncateQuery(text, limit = 64) {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
   if (!clean) return "";
   return clean.length > limit ? `${clean.slice(0, limit - 1)}…` : clean;
@@ -40,11 +40,11 @@ function parseSearchContent(content) {
   return { results: null, truncated };
 }
 
-function renderSearchBody(content, ok, error, details) {
+function renderSearchBody(parsed, content, ok, error, details) {
   if (!ok) {
     return h("p", { className: "tool-chip__note tool-chip__note--danger" }, truncateExcerpt(error || content || "Search failed."));
   }
-  const { results, truncated } = parseSearchContent(content);
+  const { results, truncated } = parsed;
   if (!results) {
     return h("p", { className: "tool-chip__note" }, truncateExcerpt(content || "No results."));
   }
@@ -135,12 +135,12 @@ function buildContent(
   if (name === "web_search") {
     summaryIcon = "search";
     const query = truncateQuery(details?.query || args.query || "");
+    const parsed = isRunning ? { results: null, truncated: false } : parseSearchContent(content);
     if (isRunning) {
       summaryLabel = query ? `Searching "${query}"` : "Searching…";
     } else if (isError) {
       summaryLabel = query ? `Search failed · "${query}"` : "Search failed";
     } else {
-      const parsed = parseSearchContent(content);
       const count = Number.isInteger(details?.result_count)
         ? details.result_count
         : (Array.isArray(parsed.results) ? parsed.results.length : 0);
@@ -155,7 +155,7 @@ function buildContent(
         summaryBadges.push(Badge({ label: "Truncated", tone: "warn" }));
       }
     }
-    bodyNodes = isRunning ? [] : [renderSearchBody(content, ok, error, details)];
+    bodyNodes = isRunning ? [] : [renderSearchBody(parsed, content, ok, error, details)];
   } else if (name === "web_fetch") {
     summaryIcon = "globe";
     const rawUrl = details?.final_url || details?.url || args.url || "";
@@ -199,12 +199,38 @@ function buildContent(
     summaryChildren,
     bodyNodes,
     isRunning,
-    renderKey: `${classes.join(" ")}|${summaryLabel}|${summaryBadges.length}|${isRunning}|${ok}|${content.length}|${error || ""}`,
   };
 }
 
+function sameProps(prev, next) {
+  if (!prev) return false;
+  if (
+    prev.name !== next.name ||
+    prev.argumentsText !== next.argumentsText ||
+    prev.status !== next.status ||
+    prev.ok !== next.ok ||
+    prev.content !== next.content ||
+    prev.error !== next.error
+  ) {
+    return false;
+  }
+  const pd = prev.details || null;
+  const nd = next.details || null;
+  if (pd === nd) return true;
+  if (!pd || !nd) return false;
+  return (
+    pd.query === nd.query &&
+    pd.url === nd.url &&
+    pd.final_url === nd.final_url &&
+    pd.result_count === nd.result_count &&
+    pd.output_bytes === nd.output_bytes &&
+    Boolean(pd.truncated) === Boolean(nd.truncated)
+  );
+}
+
 /**
- * Reusable collapsible inline tool-activity chip with stable running ActivityLight.
+ * Reusable collapsible inline tool-activity chip with stable running ActivityLight
+ * and strict input diffing (zero DOM churn on unchanged SSE frames).
  */
 export function ToolDisclosure(props) {
   const summary = h("summary", { className: "tool-chip__summary" });
@@ -212,7 +238,7 @@ export function ToolDisclosure(props) {
   const detailsEl = h("details", { className: "tool-chip" }, summary, body);
   detailsEl._toolState = {
     light: createActivityLight({ period: 1450 }),
-    lastKey: "",
+    lastProps: null,
   };
   updateToolDisclosure(detailsEl, props);
   return detailsEl;
@@ -221,15 +247,26 @@ export function ToolDisclosure(props) {
 export function updateToolDisclosure(detailsEl, props) {
   let state = detailsEl._toolState;
   if (!state) {
-    state = { light: createActivityLight({ period: 1450 }), lastKey: "" };
+    state = { light: createActivityLight({ period: 1450 }), lastProps: null };
     detailsEl._toolState = state;
   }
 
-  const { classes, summaryChildren, bodyNodes, isRunning, renderKey } = buildContent(props, state.light);
-  state.light.setActive(isRunning, { reducedMotion: prefersReducedMotion() });
-  if (renderKey === state.lastKey) return;
-  state.lastKey = renderKey;
+  const normalized = {
+    name: props.name || "",
+    argumentsText: props.argumentsText || "",
+    status: props.status || "running",
+    ok: props.ok !== false,
+    content: props.content || "",
+    error: props.error || null,
+    details: props.details || null,
+  };
 
+  const isRunning = normalized.status === "running";
+  state.light.setActive(isRunning, { reducedMotion: prefersReducedMotion() });
+  if (sameProps(state.lastProps, normalized)) return;
+  state.lastProps = normalized;
+
+  const { classes, summaryChildren, bodyNodes } = buildContent(normalized, state.light);
   detailsEl.className = classes;
   const summary = detailsEl.firstElementChild;
   const body = detailsEl.lastElementChild;

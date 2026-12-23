@@ -24,9 +24,21 @@ function getFocusableElements(container) {
     "[tabindex]:not([tabindex='-1'])",
   ].join(",");
   const nodes = [...container.querySelectorAll(selector)];
+  const getStyle = typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+    ? window.getComputedStyle
+    : null;
   return nodes.filter((node) => {
     if (node.hidden || node.inert) return false;
+    if (typeof node.tabIndex === "number" && node.tabIndex < 0) return false;
     if (typeof node.closest === "function" && node.closest("[hidden],[inert]")) return false;
+    if (getStyle) {
+      try {
+        const cs = getStyle(node);
+        if (cs.display === "none" || cs.visibility === "hidden") return false;
+      } catch {
+        // Ignore stub elements.
+      }
+    }
     return true;
   });
 }
@@ -45,9 +57,17 @@ function isMobileSheetViewport() {
 
 /**
  * Accessible slide-over Drawer (desktop >=768px, right or left) / Bottom Sheet (mobile <768px)
- * with separated optical backdrop, focus trap, explicit lifecycle phases, and 1:1 gesture support.
+ * with separated optical backdrop, focus trap, explicit lifecycle phases, unconditional
+ * deactivation hooks, and 1:1 gesture support.
  */
-export function createDrawer({ id, title = "", side = "right", headerActions = null, onClose = null } = {}) {
+export function createDrawer({
+  id,
+  title = "",
+  side = "right",
+  headerActions = null,
+  onClose = null,
+  onDeactivate = null,
+} = {}) {
   let opener = null;
   let phase = "closed"; // closed | preview | opening | open | closing
   let lifecycleGen = 0;
@@ -136,10 +156,13 @@ export function createDrawer({ id, title = "", side = "right", headerActions = n
       const last = focusables[focusables.length - 1];
       const active = document.activeElement;
       if (event.shiftKey) {
-        if (active === first || !panel.contains(active)) {
+        if (active === panel || active === first || !panel.contains(active)) {
           event.preventDefault();
           last.focus({ preventScroll: true });
         }
+      } else if (active === panel) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
       } else if (active === last || !panel.contains(active)) {
         event.preventDefault();
         first.focus({ preventScroll: true });
@@ -164,6 +187,7 @@ export function createDrawer({ id, title = "", side = "right", headerActions = n
     layer.inert = false;
     layer.removeAttribute("aria-hidden");
     gestures?.reset(false);
+    if (typeof onDeactivate === "function") onDeactivate();
   }
 
   function open({ focusEl = null, immediate = false } = {}) {
@@ -200,9 +224,10 @@ export function createDrawer({ id, title = "", side = "right", headerActions = n
       });
     }
 
-    const target = focusEl || closeBtn;
+    const target = focusEl ?? panel;
     queueMicrotask(() => {
-      if (isOpen() && target && typeof target.focus === "function") {
+      if (gen !== lifecycleGen || !isOpen()) return;
+      if (target && target.isConnected && typeof target.focus === "function") {
         target.focus({ preventScroll: true });
       }
     });
@@ -227,6 +252,9 @@ export function createDrawer({ id, title = "", side = "right", headerActions = n
     const savedOpener = opener;
     opener = null;
 
+    if (typeof onDeactivate === "function") {
+      onDeactivate();
+    }
     if (wasOpen && !silent && typeof onClose === "function") {
       onClose();
     }
@@ -287,6 +315,9 @@ export function createDrawer({ id, title = "", side = "right", headerActions = n
     ++lifecycleGen;
     window.removeEventListener("keydown", onKeyDown);
     releaseOpenCount();
+    if (typeof onDeactivate === "function") {
+      onDeactivate();
+    }
     if (gestures) {
       gestures.destroy();
       gestures = null;

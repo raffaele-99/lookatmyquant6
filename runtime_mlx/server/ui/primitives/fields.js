@@ -31,22 +31,46 @@ export function SelectField({
   disabled = false,
   onChange = null,
 } = {}) {
-  const select = h(
-    "select",
-    {
-      id,
-      className: "field__control",
-      disabled,
-      onChange: onChange ? (e) => onChange(e.target.value, e) : null,
+  let optionsKey = "";
+  const select = h("select", {
+    id,
+    className: "field__control",
+    disabled,
+    onChange: onChange ? (e) => onChange(e.target.value, e) : null,
+  });
+
+  function setOptions(nextOptions, nextValue) {
+    const key = (nextOptions || [])
+      .map((o) => (typeof o === "string" ? o : `${o.value}\u001f${o.label}`))
+      .join("\u001e");
+    if (key !== optionsKey) {
+      optionsKey = key;
+      select.replaceChildren(
+        ...(nextOptions || []).map((opt) => {
+          const val = typeof opt === "string" ? opt : opt.value;
+          const text = typeof opt === "string" ? opt : opt.label;
+          return h("option", { value: val, selected: String(val) === String(nextValue) }, text);
+        }),
+      );
+    }
+    if (nextValue !== undefined) {
+      select.value = String(nextValue);
+    }
+  }
+
+  setOptions(options, value);
+
+  return {
+    root: Field({ id, label, hint, control: select }),
+    control: select,
+    setOptions,
+    setValue(nextValue) {
+      select.value = String(nextValue);
     },
-    options.map((opt) => {
-      const val = typeof opt === "string" ? opt : opt.value;
-      const text = typeof opt === "string" ? opt : opt.label;
-      return h("option", { value: val, selected: String(val) === String(value) }, text);
-    }),
-  );
-  select.value = String(value);
-  return { root: Field({ id, label, hint, control: select }), control: select };
+    setDisabled(nextDisabled) {
+      select.disabled = Boolean(nextDisabled);
+    },
+  };
 }
 
 export function SliderField({
@@ -92,6 +116,9 @@ export function SliderField({
       input.value = String(v);
       metaEl.textContent = formatValue(v);
     },
+    setDisabled(nextDisabled) {
+      input.disabled = Boolean(nextDisabled);
+    },
   };
 }
 
@@ -102,6 +129,7 @@ export function NumberField({
   min = null,
   max = null,
   step = "any",
+  inputMode = null,
   placeholder = "",
   hint = "",
   errorId = null,
@@ -116,6 +144,7 @@ export function NumberField({
     min,
     max,
     step,
+    inputmode: inputMode || null,
     value,
     placeholder,
     disabled,
@@ -124,7 +153,20 @@ export function NumberField({
     onChange: onChange ? (e) => onChange(e.target.value, e) : null,
   });
   const root = Field({ id, label, hint, errorId, control: input });
-  return { root, control: input, errorEl: errorId ? root.querySelector(`#${errorId}`) : root.querySelector(".field__error") };
+  return {
+    root,
+    control: input,
+    errorEl: errorId ? root.querySelector(`#${errorId}`) : root.querySelector(".field__error"),
+    setValue(val) {
+      input.value = val === null || val === undefined ? "" : String(val);
+    },
+    setPlaceholder(val) {
+      input.setAttribute("placeholder", String(val ?? ""));
+    },
+    setDisabled(nextDisabled) {
+      input.disabled = Boolean(nextDisabled);
+    },
+  };
 }
 
 export function TextAreaField({
@@ -162,14 +204,31 @@ export function ToggleField({
   const box = h("input", {
     id,
     type: "checkbox",
-    className: "field__checkbox",
+    role: "switch",
+    className: "field__checkbox sr-only",
     checked,
     disabled,
     onChange: onChange ? (e) => onChange(Boolean(e.target.checked), e) : null,
   });
-  const row = h("label", { className: "field__toggle", for: id }, h("span", { className: "field__label" }, label), box);
+  const switchVisual = h("span", { className: "field__switch", "aria-hidden": "true" });
+  const row = h(
+    "label",
+    { className: "field__toggle", for: id },
+    h("span", { className: "field__label" }, label),
+    box,
+    switchVisual,
+  );
   const root = h("div", { className: "field" }, row, hint ? h("p", { className: "field__hint" }, hint) : null);
-  return { root, control: box };
+  return {
+    root,
+    control: box,
+    setChecked(nextChecked) {
+      box.checked = Boolean(nextChecked);
+    },
+    setDisabled(nextDisabled) {
+      box.disabled = Boolean(nextDisabled);
+    },
+  };
 }
 
 function animateSegThumb(state, nextBtn, animate) {
@@ -304,7 +363,7 @@ function renderSegButtons(root, state, options, active, animate) {
 
   const changed = state.active !== active;
   state.active = active;
-  if (activeBtn) {
+  if (activeBtn && (changed || state.thumb.parentNode !== activeBtn)) {
     animateSegThumb(state, activeBtn, Boolean(animate && changed));
   }
 }

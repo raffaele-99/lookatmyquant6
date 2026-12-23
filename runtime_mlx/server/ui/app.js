@@ -53,6 +53,8 @@ let gestureRouter = null;
 let viewportController = null;
 let tactilePress = null;
 let unsubReducedMotion = null;
+let persistedResumeChatId = null;
+let persistedScrollTop = null;
 
 const appShellEl = document.getElementById("app");
 const composerRootEl = document.getElementById("composer-root");
@@ -128,6 +130,7 @@ const composer = createComposer(composerRootEl, {
   onOpenModels: () => openDrawer("models"),
   onEffortChange: (effort) => handleEffortChange(effort),
   onToggleTools: () => handleToggleTools(),
+  onProgrammaticValue: () => viewportController?.sync(),
 });
 
 const topbar = createTopbar(document.getElementById("topbar-root"), {
@@ -249,10 +252,13 @@ function mountInteractiveControllers() {
   }
 
   if (!unsubReducedMotion && typeof observeReducedMotion === "function") {
-    unsubReducedMotion = observeReducedMotion(() => {
-      if (prefersReducedMotion()) {
+    unsubReducedMotion = observeReducedMotion((reduced) => {
+      if (reduced) {
         gestureRouter?.reset();
       }
+      chatView.setReducedMotion(Boolean(reduced));
+      composer.setReducedMotion(Boolean(reduced));
+      chatsDrawer.setReducedMotion(Boolean(reduced));
     });
   }
 }
@@ -696,7 +702,7 @@ async function refreshConversations({ q = "", offset = 0, append = false, authKe
   }
 }
 
-async function handleSelectConversation(id, { silentMissing = false, authKey = null } = {}) {
+async function handleSelectConversation(id, { silentMissing = false, authKey = null, preserveScrollTop = null } = {}) {
   if (!id) return false;
   clearSystemPromptTimer();
   const sessionNonce = ++convSessionNonce;
@@ -719,9 +725,15 @@ async function handleSelectConversation(id, { silentMissing = false, authKey = n
     saveActiveChatId(conv.id);
 
     if (conv.active_run && conv.active_run.status === "running") {
-      chat.attachActiveRun(conv, conv.active_run, { connection: store.get().connection });
+      chat.attachActiveRun(conv, conv.active_run, {
+        connection: store.get().connection,
+        preserveScrollTop,
+      });
     } else {
-      chat.loadConversation(conv, { connection: store.get().connection });
+      chat.loadConversation(conv, {
+        connection: store.get().connection,
+        preserveScrollTop,
+      });
     }
     upsertConversationSummary(conv);
     return true;
@@ -1108,14 +1120,32 @@ window.addEventListener("online", () => {
 window.addEventListener("pageshow", (event) => {
   if (event?.persisted) {
     mountInteractiveControllers();
+    const resumeId = persistedResumeChatId;
+    const savedScroll = persistedScrollTop;
+    persistedResumeChatId = null;
+    persistedScrollTop = null;
     if (store.get().connection !== "key") {
-      chat.reattachActiveRun();
+      if (resumeId && store.get().conversationsAvailable) {
+        handleSelectConversation(resumeId, {
+          silentMissing: true,
+          preserveScrollTop: savedScroll,
+        });
+      } else {
+        chat.reattachActiveRun();
+      }
       if (store.get().managementAvailable && !document.hidden) pollStatusOnce();
     }
   }
 });
 
 window.addEventListener("pagehide", (event) => {
+  if (event?.persisted) {
+    persistedResumeChatId = store.get().activeConversationId;
+    persistedScrollTop = chatView.isScrolledUp() ? chatView.logEl.scrollTop : null;
+  } else {
+    persistedResumeChatId = null;
+    persistedScrollTop = null;
+  }
   stopPolling();
   abortSearch();
   clearSystemPromptTimer();

@@ -42,6 +42,9 @@ export function createModelsDrawer({
   const tabsHost = h("div", { className: "models-region" });
   const listHost = h("div", { id: "models-list-region", className: "models-region" });
   drawer.body.replaceChildren(summaryHost, tabsHost, listHost);
+  drawer.footer.replaceChildren(
+    Button({ label: "Rescan", iconName: "refresh", variant: "secondary", size: "sm", onClick: onRefreshCatalog }),
+  );
 
   function effectiveRamFor(model, { presetVal = null, useSwift = false } = {}) {
     if (model.available_presets?.length) {
@@ -181,16 +184,18 @@ export function createModelsDrawer({
       badges.push(Badge({ label: fmtGB(model.estimated_disk_gb), iconName: "download" }));
     }
 
-    const metaParts = [
-      h("span", null, `RAM ${fmtGB(estRamGb)}`),
-      h(
-        "span",
-        null,
-        model.downloaded && model.disk_bytes > 0
-          ? `Disk ${fmtBytes(model.disk_bytes)}`
-          : `Disk ${fmtGB(model.estimated_disk_gb)}`,
-      ),
-    ];
+    const metaParts = [h("span", null, `RAM ${fmtGB(estRamGb)}`)];
+    if (model.downloaded) {
+      metaParts.push(
+        h(
+          "span",
+          null,
+          model.disk_bytes > 0
+            ? `Disk ${fmtBytes(model.disk_bytes)}`
+            : `Disk ${fmtGB(model.estimated_disk_gb)}`,
+        ),
+      );
+    }
     if (model.is_split) metaParts.push(h("span", null, "Split"));
     if (model.swift_overlay_ready) metaParts.push(h("span", null, "Swift cached"));
 
@@ -433,9 +438,6 @@ export function createModelsDrawer({
     }
 
     listHost.replaceChildren(...listNodes);
-    drawer.footer.replaceChildren(
-      Button({ label: "Rescan", iconName: "refresh", variant: "secondary", size: "sm", onClick: onRefreshCatalog }),
-    );
   }
 
   return { ...drawer, render };

@@ -51,19 +51,7 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
 
   let latestReplyEl = null;
   let scrolledUp = false;
-  let emptyAnim = null;
   const activeViews = new Set();
-
-  function cancelEmptyAnim() {
-    if (emptyAnim) {
-      try {
-        emptyAnim.cancel();
-      } catch {
-        // Ignore.
-      }
-      emptyAnim = null;
-    }
-  }
 
   function destroyTurnView(view) {
     if (!view) return;
@@ -298,36 +286,8 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
   }
 
   function syncEmpty({ connection, turnCount }) {
-    const shouldShow = connection === "ready" && turnCount === 0;
-    const wasHidden = emptyEl.hidden;
-    emptyEl.hidden = !shouldShow;
+    emptyEl.hidden = connection !== "ready" || turnCount !== 0;
     logEl.tabIndex = msgsEl.firstElementChild ? 0 : -1;
-
-    if (!shouldShow) {
-      cancelEmptyAnim();
-      return;
-    }
-    if (wasHidden && !prefersReducedMotion() && typeof emptyEl.animate === "function") {
-      cancelEmptyAnim();
-      try {
-        const anim = emptyEl.animate(
-          [{ opacity: 0 }, { opacity: 1 }],
-          { duration: 320, easing: "cubic-bezier(0.16, 1, 0.30, 1)", fill: "both" },
-        );
-        emptyAnim = anim;
-        anim.onfinish = () => {
-          if (emptyAnim !== anim) return;
-          emptyAnim = null;
-          try {
-            anim.cancel();
-          } catch {
-            // Ignore.
-          }
-        };
-      } catch {
-        emptyAnim = null;
-      }
-    }
   }
 
   function renderAll(turns, { connection }) {
@@ -358,9 +318,35 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
 
   function scrollToLatestReply() {
     if (!latestReplyEl) return;
+    const canMeasure = typeof latestReplyEl.getBoundingClientRect === "function" &&
+      typeof logEl.getBoundingClientRect === "function";
+    if (canMeasure) {
+      const replyTop = latestReplyEl.getBoundingClientRect().top;
+      const logTop = logEl.getBoundingClientRect().top;
+      if (replyTop < logTop + 4) {
+        logEl.scrollTop = logEl.scrollHeight;
+        latestReplyEl.focus({ preventScroll: true });
+        syncScrollState();
+        return;
+      }
+    }
     latestReplyEl.scrollIntoView({ block: "start" });
     latestReplyEl.focus({ preventScroll: true });
     syncScrollState();
+  }
+
+  function setReducedMotion(reduced) {
+    for (const view of activeViews) {
+      view.thinkLight?.setActive(!view.thinkLight.el.hidden, { reducedMotion: reduced });
+      view.turnLight?.setActive(!view.activity.hidden, { reducedMotion: reduced });
+      if (view.toolChips) {
+        for (const chip of view.toolChips.values()) {
+          chip._toolState?.light?.setActive(chip.className.includes("tool-chip--running"), {
+            reducedMotion: reduced,
+          });
+        }
+      }
+    }
   }
 
   return {
@@ -377,6 +363,7 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
     syncScrollState,
     scrollToBottom,
     scrollToLatestReply,
+    setReducedMotion,
     hasLatestReply: () => latestReplyEl !== null,
     isScrolledUp: () => scrolledUp,
     clearLatestReply() {
@@ -384,7 +371,6 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
       syncScrollState();
     },
     destroy() {
-      cancelEmptyAnim();
       destroyAllTurnViews();
       logEl.removeEventListener("scroll", syncScrollState);
       window.removeEventListener("resize", syncScrollState);

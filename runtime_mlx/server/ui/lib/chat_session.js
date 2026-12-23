@@ -272,20 +272,25 @@ export function createChatController({
     return String(answer || "").trim() ? "complete" : "empty";
   }
 
-  function loadConversation(conversation, { connection = null } = {}) {
+  function loadConversation(conversation, { connection = null, preserveScrollTop = null } = {}) {
     detachActiveStream();
     concealed = null;
     turns = messagesToTurns(conversation?.messages || []);
     undoState = null;
     setIssue(null);
     chatView.renderAll(turns, { connection: connection || getConnection() });
-    chatView.scrollToBottom();
+    if (Number.isFinite(preserveScrollTop)) {
+      chatView.logEl.scrollTop = preserveScrollTop;
+      if (typeof chatView.syncScrollState === "function") chatView.syncScrollState();
+    } else {
+      chatView.scrollToBottom();
+    }
     sync();
   }
 
-  function attachActiveRun(conversation, activeRun, { connection = null } = {}) {
+  function attachActiveRun(conversation, activeRun, { connection = null, preserveScrollTop = null } = {}) {
     if (!activeRun || activeRun.status !== "running") {
-      loadConversation(conversation, { connection });
+      loadConversation(conversation, { connection, preserveScrollTop });
       return;
     }
     detachActiveStream();
@@ -338,7 +343,12 @@ export function createChatController({
     applyRunSnapshot(reply, activeRun);
     const lastView = chatView.renderAll(turns, { connection: connection || getConnection() });
     reply.view = lastView;
-    chatView.scrollToBottom();
+    if (Number.isFinite(preserveScrollTop)) {
+      chatView.logEl.scrollTop = preserveScrollTop;
+      if (typeof chatView.syncScrollState === "function") chatView.syncScrollState();
+    } else {
+      chatView.scrollToBottom();
+    }
 
     activeReply = reply;
     sync();

@@ -10,13 +10,13 @@ const HALO_STREAMING_FRAMES = [
 ];
 
 const READ_REPLY_ENTER = [
-  { opacity: 0, transform: "translate3d(0, 9px, 0) scale(0.91)" },
+  { opacity: 0, transform: "translate3d(0, 7px, 0) scale(0.97)" },
   { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
 ];
 
 const READ_REPLY_EXIT = [
   { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
-  { opacity: 0, transform: "translate3d(0, 6px, 0) scale(0.96)" },
+  { opacity: 0, transform: "translate3d(0, 5px, 0) scale(0.97)" },
 ];
 
 const ACTION_MORPH_ENTER = [
@@ -43,33 +43,15 @@ export function createComposer(rootEl, {
   onOpenModels,
   onEffortChange,
   onToggleTools,
+  onProgrammaticValue = null,
 }) {
-  const supportsFieldSizing = typeof CSS !== "undefined" &&
-    typeof CSS.supports === "function" &&
-    CSS.supports("field-sizing", "content");
-
-  function syncFallbackRows() {
-    if (supportsFieldSizing) return;
-    const text = input.value || "";
-    const lines = text ? text.split(/\r?\n/) : [""];
-    let est = 0;
-    const cols = Math.max(24, Math.floor((input.clientWidth || 320) / 8.5));
-    for (const line of lines) {
-      est += Math.max(1, Math.ceil((line.length || 1) / cols));
-    }
-    input.rows = Math.max(1, Math.min(6, est));
-  }
-
   const input = h("textarea", {
     id: "input",
     rows: 1,
     className: "composer__input",
     placeholder: "Message",
     autocomplete: "off",
-    onInput: (e) => {
-      syncFallbackRows();
-      onInput(e.target.value);
-    },
+    onInput: (e) => onInput(e.target.value),
     onKeydown: (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
@@ -228,9 +210,9 @@ export function createComposer(rootEl, {
     }
   }
 
-  function syncHalo() {
+  function syncHalo(force = false) {
     const nextMode = streaming ? "streaming" : (focused ? "focused" : "idle");
-    if (nextMode === haloMode) return;
+    if (!force && nextMode === haloMode) return;
     const prevMode = haloMode;
     haloMode = nextMode;
 
@@ -315,7 +297,7 @@ export function createComposer(rootEl, {
       if (canAnimate) {
         readReplyMotion.play(
           READ_REPLY_ENTER,
-          { duration: 220, easing: "cubic-bezier(0.20, 0.88, 0.22, 1.08)", fill: "both" },
+          { duration: 170, easing: "cubic-bezier(0.16, 1, 0.30, 1)", fill: "both" },
           () => {
             if (gen !== readReplyGen) return;
           },
@@ -466,6 +448,20 @@ export function createComposer(rootEl, {
     syncReadReplyVisibility();
   }
 
+  function setReducedMotion(reduced) {
+    if (reduced) {
+      cancelHaloAnim();
+      if (typeof readReplyMotion.finish === "function") readReplyMotion.finish();
+      else readReplyMotion.cancel();
+      if (typeof sendMotion.finish === "function") sendMotion.finish();
+      else sendMotion.cancel();
+      if (typeof stopMotion.finish === "function") stopMotion.finish();
+      else stopMotion.cancel();
+    } else {
+      syncHalo(true);
+    }
+  }
+
   function destroy() {
     composerEl.removeEventListener("focusin", onFocusIn);
     composerEl.removeEventListener("focusout", onFocusOut);
@@ -490,7 +486,7 @@ export function createComposer(rootEl, {
     getValue: () => input.value,
     setValue(text) {
       input.value = text || "";
-      syncFallbackRows();
+      if (typeof onProgrammaticValue === "function") onProgrammaticValue();
     },
     focus() {
       input.focus({ preventScroll: true });
@@ -498,6 +494,7 @@ export function createComposer(rootEl, {
     closePopovers() {
       effortControl.close({ silent: true, immediate: true });
     },
+    setReducedMotion,
     renderIssue,
     renderControls,
     destroy,

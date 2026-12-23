@@ -5,9 +5,11 @@ import { createPopover } from "./popover.js";
 
 const THUMB_EASING = "cubic-bezier(0.20, 0.88, 0.22, 1.08)";
 const THUMB_DURATION_MS = 200;
+const POPOVER_DESKTOP_WIDTH = 260;
 
 /**
- * Interactive Thinking / Effort pill + upward popover with persistent FLIP sliding thumb.
+ * Interactive Thinking / Effort pill + single-surface glass popover with FLIP sliding thumb
+ * and desktop anchor alignment (CSS Anchor Positioning + CSP-safe adoptedStyleSheets fallback).
  */
 export function createEffortControl({
   id = "composerEffort",
@@ -24,34 +26,81 @@ export function createEffortControl({
       className: "composer-pill composer-pill--effort",
       "aria-label": "Thinking effort",
       title: "Thinking effort",
-      onClick: () => popover.toggle(),
+      onClick: (event) => popover.toggle({ fromKeyboard: event?.detail === 0 }),
     },
     icon("spark", "icon--sm"),
     labelEl,
   );
 
-  let closeTimer = null;
   let thumbAnim = null;
+  let thumbGen = 0;
   let lastOptionsKey = "";
   let currentOptions = [];
   let currentValue = "";
   let stepButtons = [];
+  let anchorSheet = null;
 
-  function clearCloseTimer() {
-    if (closeTimer !== null) {
-      clearTimeout(closeTimer);
-      closeTimer = null;
+  function supportsCssAnchor() {
+    try {
+      return typeof CSS !== "undefined" &&
+        typeof CSS.supports === "function" &&
+        CSS.supports("left", "anchor(--effort center)");
+    } catch {
+      return false;
+    }
+  }
+
+  function removeAnchorSheet() {
+    if (!anchorSheet || typeof document === "undefined") return;
+    try {
+      if (Array.isArray(document.adoptedStyleSheets)) {
+        document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== anchorSheet);
+      }
+    } catch {
+      // Ignore in stubbed environments.
+    }
+    anchorSheet = null;
+  }
+
+  function updateDesktopAnchorPosition() {
+    if (!detachedPanel || supportsCssAnchor()) return;
+    if (typeof CSSStyleSheet !== "function" || typeof document === "undefined") return;
+    if (typeof triggerBtn.getBoundingClientRect !== "function") return;
+    const formEl = popover.panel.parentElement;
+    if (!formEl || typeof formEl.getBoundingClientRect !== "function") return;
+
+    const formRect = formEl.getBoundingClientRect();
+    const trigRect = triggerBtn.getBoundingClientRect();
+    if (!formRect.width || !trigRect.width) return;
+
+    const center = (trigRect.left - formRect.left) + trigRect.width / 2;
+    const maxLeft = Math.max(0, formRect.width - POPOVER_DESKTOP_WIDTH);
+    const leftPx = Math.round(Math.max(0, Math.min(maxLeft, center - POPOVER_DESKTOP_WIDTH / 2)));
+
+    try {
+      if (!anchorSheet) {
+        anchorSheet = new CSSStyleSheet();
+        if (Array.isArray(document.adoptedStyleSheets)) {
+          document.adoptedStyleSheets = [...document.adoptedStyleSheets, anchorSheet];
+        }
+      }
+      anchorSheet.replaceSync(`:root { --effort-pop-left: ${leftPx}px; }`);
+    } catch {
+      // Ignore if adoptedStyleSheets unsupported.
     }
   }
 
   function cancelThumbAnim() {
+    ++thumbGen;
     if (thumbAnim) {
+      const anim = thumbAnim;
+      thumbAnim = null;
+      anim.onfinish = null;
       try {
-        thumbAnim.cancel();
+        anim.cancel();
       } catch {
         // Ignore already cancelled animation.
       }
-      thumbAnim = null;
     }
   }
 
@@ -61,14 +110,20 @@ export function createEffortControl({
     placement: detachedPanel ? "composer-top" : "top-start",
     detachedPanel,
     ariaLabel: "Thinking effort",
-    onOpen: () => {
-      clearCloseTimer();
-      if (typeof onOpenChange === "function") onOpenChange(true);
+    onOpen: ({ fromKeyboard = false } = {}) => {
+      updateDesktopAnchorPosition();
+      if (fromKeyboard) {
+        const checkedBtn = stepButtons.find((b) => b.getAttribute("aria-checked") === "true") || stepButtons[0];
+        queueMicrotask(() => {
+          if (popover.isOpen() && checkedBtn?.isConnected) {
+            checkedBtn.focus({ preventScroll: true });
+          }
+        });
+      }
     },
-    onClose: () => {
-      clearCloseTimer();
-      cancelThumbAnim();
-      if (typeof onOpenChange === "function") onOpenChange(false);
+    onStateChange: (isOpen) => {
+      if (!isOpen) cancelThumbAnim();
+      if (typeof onOpenChange === "function") onOpenChange(isOpen);
     },
   });
 
@@ -80,15 +135,24 @@ export function createEffortControl({
   });
   popover.panel.replaceChildren(h("div", { className: "effort-menu" }, groupEl));
 
-  function moveThumb(nextBtn, animate) {
-    if (!nextBtn) return;
+  function moveThumb(nextBtn, animate, onLanded = null) {
+    if (!nextBtn) {
+      if (typeof onLanded === "function") onLanded();
+      return;
+    }
+    const alreadyInPlace = thumbEl.parentNode === nextBtn;
+    if (alreadyInPlace && !animate) {
+      if (typeof onLanded === "function") onLanded();
+      return;
+    }
+
     const canMeasure = typeof thumbEl.getBoundingClientRect === "function" &&
       typeof nextBtn.getBoundingClientRect === "function";
     const hadParent = Boolean(thumbEl.parentNode);
     const first = animate && canMeasure && hadParent ? thumbEl.getBoundingClientRect() : null;
 
     cancelThumbAnim();
-    if (thumbEl.parentNode !== nextBtn) {
+    if (!alreadyInPlace) {
       nextBtn.append(thumbEl);
     }
 
@@ -100,19 +164,25 @@ export function createEffortControl({
       prefersReducedMotion() ||
       popover.panel.hidden
     ) {
+      if (typeof onLanded === "function") onLanded();
       return;
     }
 
     const last = thumbEl.getBoundingClientRect();
-    if (!last.width) return;
+    if (!last.width) {
+      if (typeof onLanded === "function") onLanded();
+      return;
+    }
 
     const dx = first.left - last.left;
     const dy = first.top - last.top;
     const scaleX = first.width / last.width;
     if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(scaleX - 1) < 0.005) {
+      if (typeof onLanded === "function") onLanded();
       return;
     }
 
+    const gen = ++thumbGen;
     try {
       const anim = thumbEl.animate(
         [
@@ -127,20 +197,22 @@ export function createEffortControl({
       );
       thumbAnim = anim;
       anim.onfinish = () => {
-        if (thumbAnim !== anim) return;
+        if (gen !== thumbGen || thumbAnim !== anim) return;
         thumbAnim = null;
         try {
           anim.cancel();
         } catch {
           // Ignore.
         }
+        if (typeof onLanded === "function") onLanded();
       };
     } catch {
       thumbAnim = null;
+      if (typeof onLanded === "function") onLanded();
     }
   }
 
-  function syncSelection(activeValue, { animate = false } = {}) {
+  function syncSelection(activeValue, { animate = false, onLanded = null } = {}) {
     let activeBtn = null;
     for (let i = 0; i < stepButtons.length; i++) {
       const btn = stepButtons[i];
@@ -151,31 +223,36 @@ export function createEffortControl({
       if (checked) activeBtn = btn;
     }
     if (activeBtn) {
-      moveThumb(activeBtn, animate);
+      moveThumb(activeBtn, animate, onLanded);
+    } else if (typeof onLanded === "function") {
+      onLanded();
     }
   }
 
-  function selectValue(val) {
-    clearCloseTimer();
+  function selectValue(val, { closeAfter = true } = {}) {
     const changed = val !== currentValue;
     currentValue = val;
     if (!changed) {
-      popover.close({ restoreFocus: true });
+      if (closeAfter) popover.close({ restoreFocus: true });
       return;
     }
 
-    syncSelection(val, { animate: true });
+    const onLanded = closeAfter
+      ? () => {
+        if (popover.isOpen()) popover.close({ restoreFocus: true });
+      }
+      : null;
+
+    syncSelection(val, { animate: true, onLanded });
     if (typeof onChange === "function") onChange(val);
+  }
 
-    const shouldWait = !prefersReducedMotion() && typeof thumbEl.animate === "function";
-    if (!shouldWait) {
-      popover.close({ restoreFocus: true });
-      return;
-    }
-    closeTimer = setTimeout(() => {
-      closeTimer = null;
-      popover.close({ restoreFocus: true });
-    }, THUMB_DURATION_MS);
+  function stepKeyboardTo(nextIdx) {
+    const targetBtn = stepButtons[nextIdx];
+    const targetOpt = currentOptions[nextIdx];
+    if (!targetBtn || targetOpt === undefined) return;
+    targetBtn.focus({ preventScroll: true });
+    selectValue(targetOpt, { closeAfter: false });
   }
 
   function rebuildSteps(options, activeValue) {
@@ -190,22 +267,20 @@ export function createEffortControl({
           "aria-checked": String(opt === activeValue),
           tabIndex: opt === activeValue ? 0 : -1,
           dataset: { effort: opt },
-          onClick: () => selectValue(opt),
+          onClick: () => selectValue(opt, { closeAfter: true }),
           onKeydown: (e) => {
             if (e.key === "ArrowRight" || e.key === "ArrowDown") {
               e.preventDefault();
-              const next = stepButtons[(idx + 1) % stepButtons.length];
-              next?.focus();
+              stepKeyboardTo((idx + 1) % stepButtons.length);
             } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
               e.preventDefault();
-              const prev = stepButtons[(idx - 1 + stepButtons.length) % stepButtons.length];
-              prev?.focus();
+              stepKeyboardTo((idx - 1 + stepButtons.length) % stepButtons.length);
             } else if (e.key === "Home") {
               e.preventDefault();
-              stepButtons[0]?.focus();
+              stepKeyboardTo(0);
             } else if (e.key === "End") {
               e.preventDefault();
-              stepButtons[stepButtons.length - 1]?.focus();
+              stepKeyboardTo(stepButtons.length - 1);
             }
           },
         },
@@ -247,8 +322,8 @@ export function createEffortControl({
   }
 
   function destroy() {
-    clearCloseTimer();
     cancelThumbAnim();
+    removeAnchorSheet();
     popover.destroy();
   }
 

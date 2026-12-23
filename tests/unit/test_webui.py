@@ -142,9 +142,16 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
         self.assertIn("prefers-color-scheme: dark", tokens)
         self.assertIn('data-theme="dark"', tokens)
         self.assertIn("--tap: 44px", tokens)
+        self.assertIn("--control-edge:", tokens)
+        self.assertIn("--selected-edge:", tokens)
+        self.assertIn("--placeholder:", tokens)
         self.assertIn("prefers-reduced-motion: reduce", tokens)
         self.assertIn("env(safe-area-inset-bottom)", primitives)
         self.assertIn("-webkit-backdrop-filter", primitives)
+        self.assertNotIn("#readReply", primitives)
+        self.assertIn(":where(", primitives)
+        self.assertIn(".field__switch", primitives)
+        self.assertIn("grid-template-columns: 1.4fr 1fr 0.75fr;", primitives)
         self.assertIn("grid-template-rows: auto auto minmax(0, 1fr) auto;", primitives)
         self.assertIn("min-height: 0;", primitives)
         self.assertIn("env(safe-area-inset-bottom)", layout)
@@ -1577,6 +1584,428 @@ print(JSON.stringify({{
         self.assertEqual(res["cancelledAfterDetach"], 0)
         self.assertEqual(res["cancelledRuns"], ["run_99"])
         self.assertEqual(res["stoppedState"], "cancelled")
+
+    def test_iteration2_tool_diff_settings_dirty_chats_light_cleanup_and_bfcache(self):
+        td_mod = (UI_DIR / "primitives" / "tool_disclosure.js").as_posix()
+        settings_mod = (UI_DIR / "views" / "settings_drawer.js").as_posix()
+        chats_mod = (UI_DIR / "views" / "chats_drawer.js").as_posix()
+        script = f"""
+let createdNodes = 0;
+let liveAnims = 0;
+
+class FakeNode {{
+  constructor(tag, text = null) {{
+    createdNodes++;
+    this.localName = tag ? tag.toLowerCase() : null;
+    this.tagName = tag;
+    this.text = text;
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this.className = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = "";
+    this.validity = {{ valid: true }};
+    this.valueAsNumber = NaN;
+    this.isConnected = true;
+    this.classList = {{
+      toggle: (cls, force) => {{
+        const parts = new Set(this.className.split(" ").filter(Boolean));
+        const has = parts.has(cls);
+        const want = force === undefined ? !has : Boolean(force);
+        if (want) parts.add(cls); else parts.delete(cls);
+        this.className = [...parts].join(" ");
+      }},
+    }};
+  }}
+  get firstElementChild() {{ return this.children[0] || null; }}
+  get lastElementChild() {{ return this.children[this.children.length - 1] || null; }}
+  get childElementCount() {{ return this.children.length; }}
+  setAttribute(k, v) {{
+    this.attrs[k] = String(v);
+    if (k === "id") this.id = String(v);
+    if (k === "class") this.className = String(v);
+  }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
+  addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
+  removeEventListener() {{}}
+  focus() {{}}
+  remove() {{ this.removed = true; }}
+  contains(t) {{ return t === this || this.children.some((c) => c instanceof FakeNode && c.contains(t)); }}
+  querySelector(sel) {{
+    if (sel.startsWith("#") && this.id === sel.slice(1)) return this;
+    if (sel.startsWith(".") && this.className.split(" ").includes(sel.slice(1))) return this;
+    for (const c of this.children) {{
+      if (c instanceof FakeNode) {{
+        const found = c.querySelector(sel);
+        if (found) return found;
+      }}
+    }}
+    return null;
+  }}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof FakeNode) {{
+        item.parentNode = this;
+        this.children.push(item);
+      }} else if (item !== null && item !== undefined) {{
+        this.children.push(new FakeNode("#text", String(item)));
+      }}
+    }}
+  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+  animate() {{
+    liveAnims++;
+    let cancelled = false;
+    return {{
+      cancel: () => {{ if (!cancelled) {{ cancelled = true; liveAnims--; }} }},
+      finished: Promise.resolve(),
+    }};
+  }}
+  textDump() {{
+    const parts = [];
+    if (this.text) parts.push(this.text);
+    if (this.textContent) parts.push(this.textContent);
+    for (const c of this.children) parts.push(c instanceof FakeNode ? c.textDump() : String(c));
+    return parts.join(" ");
+  }}
+}}
+
+globalThis.Node = FakeNode;
+globalThis.HTMLElement = FakeNode;
+globalThis.document = {{
+  activeElement: null,
+  getElementById: () => null,
+  querySelector: () => null,
+  createElement: (t) => new FakeNode(t),
+  createElementNS: (_ns, t) => new FakeNode(t),
+  createTextNode: (s) => new FakeNode("#text", String(s)),
+  addEventListener: () => {{}},
+  removeEventListener: () => {{}},
+}};
+globalThis.window = {{
+  matchMedia: () => ({{ matches: false }}),
+  addEventListener: () => {{}},
+  removeEventListener: () => {{}},
+}};
+globalThis.queueMicrotask = (fn) => fn();
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {{}};
+
+import {{ ToolDisclosure, updateToolDisclosure }} from "{td_mod}";
+import {{ createSettingsDrawer }} from "{settings_mod}";
+import {{ createChatsDrawer }} from "{chats_mod}";
+
+// 1. ToolDisclosure diffs inputs before building DOM + detects equal-length changes.
+const baseProps = {{
+  name: "web_search",
+  argumentsText: '{{"query":"mlx"}}',
+  status: "done",
+  ok: true,
+  content: '[{{"title":"Alpha","url":"https://example.com/a","description":"One"}}]',
+  details: {{ query: "mlx", result_count: 1 }},
+}};
+const chip = ToolDisclosure(baseProps);
+const createdAfterFirst = createdNodes;
+for (let i = 0; i < 20; i++) updateToolDisclosure(chip, {{ ...baseProps }});
+const createdDuringNoop = createdNodes - createdAfterFirst;
+updateToolDisclosure(chip, {{
+  ...baseProps,
+  content: '[{{"title":"Bravo","url":"https://example.com/b","description":"Two"}}]',
+}});
+const updatedToolText = chip.textDump();
+
+// 2. Settings drawer switch role, sampling Reset enable on edit, and preservation across refresh.
+const settingsDrawer = createSettingsDrawer({{
+  initialPrefs: {{ theme: "system", maxTokens: "", systemPrompt: "" }},
+  confirmDialog: {{ confirm: async () => true }},
+  onPatchSettings: async () => {{}},
+  onClearCache: async () => {{}},
+  onPrefsChange: () => {{}},
+  onClose: () => {{}},
+}});
+const baseSettingsState = {{
+  connection: "ready",
+  identity: {{ model: "Qwen4-14.0GB" }},
+  modelContext: 262144,
+  managementAvailable: true,
+  status: {{ management_enabled: true }},
+  settings: {{
+    management_enabled: true,
+    capacity: 100,
+    reasoning_effort: "high",
+    available_reasoning_efforts: ["off", "low", "high", "xhigh"],
+    repeat_guard: true,
+    sampling: {{
+      effective: {{ temp: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0 }},
+      overrides: {{ temp: null, top_p: null, top_k: null, min_p: null }},
+      model_defaults: {{ temp: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0 }},
+    }},
+    model_defaults: {{ family: "qwen4" }},
+    prompt_cache: {{ enabled: false }},
+  }},
+}};
+settingsDrawer.open({{ immediate: true }});
+settingsDrawer.render(baseSettingsState);
+const rgEl = settingsDrawer.el.querySelector("#serverRepeatGuard");
+const hasSwitchVisual = Boolean(settingsDrawer.el.querySelector(".field__switch"));
+const tempInput = settingsDrawer.el.querySelector("#sampTemp");
+const findBtn = (root, lbl) => {{
+  if (root.localName === "button" && root.textDump().trim() === lbl) return root;
+  for (const c of root.children) {{
+    if (c instanceof FakeNode) {{
+      const hit = findBtn(c, lbl);
+      if (hit) return hit;
+    }}
+  }}
+  return null;
+}};
+const resetBtn = findBtn(settingsDrawer.el, "Reset");
+const resetDisabledBefore = resetBtn.disabled;
+tempInput.value = "0.7";
+for (const fn of (tempInput.listeners.input || [])) fn({{ target: tempInput }});
+const resetDisabledAfterInput = resetBtn.disabled;
+// Unrelated telemetry refresh (while tempInput NOT focused) must keep unsaved "0.7".
+settingsDrawer.render({{ ...baseSettingsState, status: {{ management_enabled: true, busy: false }} }});
+const tempAfterRefresh = tempInput.value;
+
+// 3. Chats drawer preview cancel & close stop row ActivityLight animations cleanly (0 leaks).
+const chatsDrawer = createChatsDrawer({{
+  confirmDialog: {{ confirm: async () => true }},
+  onSelectChat: () => {{}},
+  onNewChat: () => {{}},
+  onRenameChat: async () => {{}},
+  onDeleteChat: async () => {{}},
+  onSearch: () => {{}},
+  onLoadMore: () => {{}},
+  onClose: () => {{}},
+}});
+const chatsState = {{
+  connection: "ready",
+  concealed: false,
+  conversations: [
+    {{ id: "c1", title: "Running chat", model_id: "Qwen4-14.0GB", updated_at: 1750000000, has_active_run: true }},
+  ],
+  conversationsTotal: 1,
+  conversationsLoading: false,
+  activeConversationId: "c1",
+}};
+chatsDrawer.preview(chatsState);
+const animsDuringPreview = liveAnims;
+chatsDrawer.cancelPreview();
+const animsAfterCancelPreview = liveAnims;
+chatsDrawer.open({{ immediate: true }});
+chatsDrawer.render(chatsState);
+const animsDuringOpen = liveAnims;
+chatsDrawer.close({{ silent: true, immediate: true }});
+const animsAfterSilentClose = liveAnims;
+
+print(JSON.stringify({{
+  createdDuringNoop,
+  updatedToolText,
+  rgRole: rgEl?.attrs?.role,
+  hasSwitchVisual,
+  resetDisabledBefore,
+  resetDisabledAfterInput,
+  tempAfterRefresh,
+  animsDuringPreview,
+  animsAfterCancelPreview,
+  animsDuringOpen,
+  animsAfterSilentClose,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["createdDuringNoop"], 0)
+        self.assertIn("Bravo", res["updatedToolText"])
+        self.assertNotIn("Alpha", res["updatedToolText"])
+        self.assertEqual(res["rgRole"], "switch")
+        self.assertTrue(res["hasSwitchVisual"])
+        self.assertTrue(res["resetDisabledBefore"])
+        self.assertFalse(res["resetDisabledAfterInput"])
+        self.assertEqual(res["tempAfterRefresh"], "0.7")
+        self.assertGreaterEqual(res["animsDuringPreview"], 1)
+        self.assertEqual(res["animsAfterCancelPreview"], 0)
+        self.assertGreaterEqual(res["animsDuringOpen"], 1)
+        self.assertEqual(res["animsAfterSilentClose"], 0)
+
+    def test_bfcache_persisted_pagehide_pageshow_reattaches_active_run(self):
+        app_mod = (UI_DIR / "app.js").as_posix()
+        script = f"""
+class StubEl {{
+  constructor(tag, id = "") {{
+    this.localName = tag ? tag.toLowerCase() : "";
+    this.tagName = tag;
+    this.id = id;
+    this.className = "";
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.validity = {{ valid: true }};
+    this.valueAsNumber = NaN;
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 400;
+    this.classList = {{ add: () => {{}}, toggle: () => {{}} }};
+  }}
+  get firstElementChild() {{ return this.children[0] || null; }}
+  get lastElementChild() {{ return this.children[this.children.length - 1] || null; }}
+  get childElementCount() {{ return this.children.length; }}
+  get isConnected() {{ return true; }}
+  setAttribute(k, v) {{
+    this.attrs[k] = String(v);
+    if (k === "class") this.className = String(v);
+    if (k === "id") {{ this.id = String(v); byId.set(this.id, this); }}
+  }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
+  remove() {{ this.removed = true; }}
+  addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
+  removeEventListener() {{}}
+  focus() {{}}
+  close() {{ this.open = false; }}
+  showModal() {{ this.open = true; }}
+  contains(t) {{ return t === this || this.children.some((c) => c instanceof StubEl && c.contains(t)); }}
+  querySelector(sel) {{
+    if (sel.startsWith("#")) return byId.get(sel.slice(1)) || null;
+    for (const c of this.children) {{
+      if (c instanceof StubEl) {{
+        if (sel.startsWith(".") && c.className.split(" ").includes(sel.slice(1))) return c;
+        const nested = c.querySelector(sel);
+        if (nested) return nested;
+      }}
+    }}
+    return null;
+  }}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof StubEl) this.children.push(item);
+      else if (item !== null && item !== undefined) this.children.push(String(item));
+    }}
+  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+}}
+
+const byId = new Map();
+for (const id of ["app", "topbar-root", "gate-root", "log", "composer-root", "overlays-root", "toast-root", "announcer"]) {{
+  byId.set(id, new StubEl("div", id));
+}}
+
+const winListeners = {{}};
+globalThis.Node = StubEl;
+globalThis.HTMLElement = StubEl;
+globalThis.window = {{
+  location: {{ protocol: "https:", hostname: "mac.tailnet.ts.net", href: "https://mac.tailnet.ts.net/?chat=c_live", search: "?chat=c_live" }},
+  history: {{ replaceState: () => {{}} }},
+  addEventListener: (t, fn) => {{ (winListeners[t] ||= []).push(fn); }},
+  removeEventListener: () => {{}},
+}};
+globalThis.document = {{
+  documentElement: new StubEl("html"),
+  hidden: false,
+  activeElement: null,
+  getElementById: (id) => byId.get(id) || null,
+  querySelector: () => null,
+  createElement: (tag) => new StubEl(tag),
+  createElementNS: (_ns, tag) => new StubEl(tag),
+  createTextNode: (t) => String(t),
+  createDocumentFragment: () => new StubEl("#fragment"),
+  addEventListener: () => {{}},
+  removeEventListener: () => {{}},
+}};
+globalThis.AbortController = class {{
+  constructor() {{ this.signal = {{ aborted: false }}; }}
+  abort() {{ this.signal.aborted = true; }}
+}};
+globalThis.sessionStorage = {{ getItem: () => null, setItem: () => {{}}, removeItem: () => {{}} }};
+globalThis.localStorage = {{ getItem: () => null, setItem: () => {{}}, removeItem: () => {{}} }};
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {{}};
+globalThis.queueMicrotask = (fn) => fn();
+globalThis.performance = {{ now: () => 1000 }};
+globalThis.requestAnimationFrame = (fn) => {{ fn(); return 1; }};
+globalThis.cancelAnimationFrame = () => {{}};
+globalThis.TextDecoder = class {{ decode(v) {{ return v; }} }};
+
+const fetched = [];
+let eventAttachCount = 0;
+globalThis.fetch = async (path, init = {{}}) => {{
+  fetched.push(`${{init.method || "GET"}} ${{path}}`);
+  if (path.startsWith("/v1/runs/run_live/events")) {{
+    eventAttachCount++;
+    return {{
+      ok: true,
+      status: 200,
+      headers: {{ get: () => "text/event-stream" }},
+      body: {{
+        getReader: () => ({{
+          read: () => new Promise(() => {{}}),
+          cancel: async () => {{}},
+        }}),
+      }},
+    }};
+  }}
+  let payload;
+  if (path === "/v1/status") {{
+    payload = {{ status: "ready", phase: "ready", model: "Qwen4-14.0GB", model_id: "Qwen4-14.0GB", management_enabled: true }};
+  }} else if (path === "/v1/models") {{
+    payload = {{ data: [{{ id: "Qwen4-14.0GB", context_length: 262144 }}] }};
+  }} else if (path === "/v1/tools") {{
+    payload = {{ object: "list", web_search_ready: false, tools: [], openai_tools: [] }};
+  }} else if (path === "/v1/settings") {{
+    payload = {{ management_enabled: true, capacity: 100, reasoning_effort: "high", available_reasoning_efforts: ["off", "low", "high", "xhigh"] }};
+  }} else if (path.startsWith("/v1/conversations?")) {{
+    payload = {{
+      object: "list",
+      data: [{{ id: "c_live", title: "Live run", updated_at: 1750000000, has_active_run: true, active_run_id: "run_live" }}],
+      total: 1,
+    }};
+  }} else if (path === "/v1/conversations/c_live") {{
+    payload = {{
+      id: "c_live",
+      title: "Live run",
+      updated_at: 1750000000,
+      messages: [{{ role: "user", content: "hi" }}, {{ role: "assistant", content: "", state: "waiting" }}],
+      active_run: {{ run_id: "run_live", conversation_id: "c_live", status: "running", seq: 3, round: 0, prompt: "hi", answer: "working", reasoning: "", steps: [] }},
+    }};
+  }} else {{
+    payload = {{}};
+  }}
+  return {{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "application/json" }},
+    json: async () => payload,
+  }};
+}};
+
+await import("{app_mod}");
+for (let i = 0; i < 20; i++) await Promise.resolve();
+const attachBeforeHide = eventAttachCount;
+
+// Safari bfcache persisted pagehide -> persisted pageshow must reattach WITHOUT cancelling.
+for (const fn of (winListeners.pagehide || [])) fn({{ persisted: true }});
+for (let i = 0; i < 6; i++) await Promise.resolve();
+for (const fn of (winListeners.pageshow || [])) fn({{ persisted: true }});
+for (let i = 0; i < 20; i++) await Promise.resolve();
+
+print(JSON.stringify({{
+  attachBeforeHide,
+  attachAfterPageshow: eventAttachCount,
+  cancelCalls: fetched.filter((r) => r.includes("/cancel")).length,
+  stopHiddenAfterPageshow: byId.get("stop")?.hidden,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["attachBeforeHide"], 1)
+        self.assertEqual(res["attachAfterPageshow"], 2)
+        self.assertEqual(res["cancelCalls"], 0)
+        self.assertFalse(res["stopHiddenAfterPageshow"])
 
 
 if __name__ == "__main__":

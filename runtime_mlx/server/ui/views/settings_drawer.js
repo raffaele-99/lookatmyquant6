@@ -39,8 +39,162 @@ export function createSettingsDrawer({
 }) {
   const drawer = createDrawer({ id: "settings-drawer", title: "Settings", onClose });
 
-  const serverHost = h("div", { className: "ui-section" });
-  const cacheHost = h("div", { className: "ui-section" });
+  const serverHost = h("div", { className: "ui-section", hidden: true });
+  const cacheHost = h("div", { className: "ui-section", hidden: true });
+
+  // Persistent Server controls (kept mounted across PATCH/telemetry refreshes so switch & focus stay smooth).
+  let samplingDirty = false;
+  let latestCanManage = false;
+  let latestHasOverrides = false;
+
+  const serverReadOnlyHost = h("span");
+  const samplingBadgeHost = h("span");
+  const samplingErr = h("p", { className: "field__error", hidden: true });
+
+  const capacitySlider = SliderField({
+    id: "serverCapacity",
+    label: "Capacity",
+    value: 100,
+    min: 20,
+    max: 100,
+    step: 10,
+    formatValue: (v) => `${v}%`,
+    onCommit: (val) => onPatchSettings({ capacity: val }),
+  });
+
+  const serverEffort = SelectField({
+    id: "serverEffort",
+    label: "Default effort",
+    value: "high",
+    options: ["off", "low", "high", "xhigh"].map((e) => ({ value: e, label: fmtEffortLabel(e) })),
+    onChange: (val) => onPatchSettings({ reasoning_effort: val }),
+  });
+
+  const repeatGuard = ToggleField({
+    id: "serverRepeatGuard",
+    label: "Repeat guard",
+    checked: false,
+    onChange: (checked) => onPatchSettings({ repeat_guard: checked }),
+  });
+
+  function syncSamplingActions() {
+    applySamplingBtn.disabled = !latestCanManage;
+    resetSamplingBtn.disabled = !latestCanManage || (!latestHasOverrides && !samplingDirty);
+  }
+
+  function onSamplingInput() {
+    samplingDirty = true;
+    samplingErr.hidden = true;
+    syncSamplingActions();
+  }
+
+  const tempField = NumberField({
+    id: "sampTemp",
+    label: "Temperature",
+    value: "",
+    min: 0,
+    max: 2,
+    step: 0.05,
+    inputMode: "decimal",
+    placeholder: "0",
+    onInput: onSamplingInput,
+  });
+
+  const topPField = NumberField({
+    id: "sampTopP",
+    label: "Top P",
+    value: "",
+    min: 0,
+    max: 1,
+    step: 0.01,
+    inputMode: "decimal",
+    placeholder: "1",
+    onInput: onSamplingInput,
+  });
+
+  const topKField = NumberField({
+    id: "sampTopK",
+    label: "Top K",
+    value: "",
+    min: 0,
+    step: 1,
+    inputMode: "numeric",
+    placeholder: "0",
+    onInput: onSamplingInput,
+  });
+
+  const minPField = NumberField({
+    id: "sampMinP",
+    label: "Min P",
+    value: "",
+    min: 0,
+    max: 1,
+    step: 0.005,
+    inputMode: "decimal",
+    placeholder: "0",
+    onInput: onSamplingInput,
+  });
+
+  const applySamplingBtn = Button({
+    label: "Apply",
+    variant: "primary",
+    size: "sm",
+    disabled: true,
+    onClick: async () => {
+      const t = parseOptionalNumber(tempField.control.value, { min: 0, max: 2 });
+      const p = parseOptionalNumber(topPField.control.value, { min: 0, max: 1 });
+      const k = parseOptionalNumber(topKField.control.value, { min: 0, integer: true });
+      const m = parseOptionalNumber(minPField.control.value, { min: 0, max: 1 });
+      if (!t.ok || !p.ok || !k.ok || !m.ok) {
+        samplingErr.textContent = "Ranges: temp 0–2, top_p/min_p 0–1, top_k integer >= 0.";
+        samplingErr.hidden = false;
+        return;
+      }
+      samplingErr.hidden = true;
+      samplingDirty = false;
+      syncSamplingActions();
+      await onPatchSettings({ temp: t.value, top_p: p.value, top_k: k.value, min_p: m.value });
+    },
+  });
+
+  const resetSamplingBtn = Button({
+    label: "Reset",
+    variant: "secondary",
+    size: "sm",
+    disabled: true,
+    onClick: async () => {
+      samplingErr.hidden = true;
+      samplingDirty = false;
+      tempField.setValue("");
+      topPField.setValue("");
+      topKField.setValue("");
+      minPField.setValue("");
+      syncSamplingActions();
+      if (latestHasOverrides) {
+        await onPatchSettings({ reset_sampling: true });
+      }
+    },
+  });
+
+  const serverSection = Section({
+    title: "Server",
+    action: serverReadOnlyHost,
+    children: [
+      Card({
+        children: [capacitySlider.root, serverEffort.root, repeatGuard.root],
+      }),
+      Card({
+        title: "Sampling",
+        action: samplingBadgeHost,
+        children: [
+          h("div", { className: "sampling-grid" }, tempField.root, topPField.root, topKField.root, minPField.root),
+          samplingErr,
+          h("div", { className: "action-row" }, applySamplingBtn, resetSamplingBtn),
+        ],
+      }),
+    ],
+  });
+  serverHost.replaceChildren(serverSection);
 
   // Persistent Chat controls (stable DOM references for focus & validation).
   const maxTokensField = NumberField({
@@ -49,6 +203,7 @@ export function createSettingsDrawer({
     value: initialPrefs.maxTokens || "",
     min: 1,
     step: 1,
+    inputMode: "numeric",
     placeholder: "Default",
     errorId: "budgetError",
     onInput: (val) => {
@@ -108,65 +263,37 @@ export function createSettingsDrawer({
     return valid;
   }
 
-  let samplingDirty = false;
-  let lastSettingsKey = "";
-
   function renderServerSection(state) {
     const { settings, status, managementAvailable } = state;
     if (!managementAvailable || !settings) {
       serverHost.hidden = true;
-      serverHost.replaceChildren();
       return;
     }
 
-    if (samplingDirty && serverHost.contains(document.activeElement)) return;
-
-    const canManage = Boolean(settings.management_enabled ?? status?.management_enabled);
-    const snapKey = JSON.stringify({
-      canManage,
-      cap: settings.capacity,
-      eff: settings.reasoning_effort,
-      availEff: settings.available_reasoning_efforts,
-      rg: settings.repeat_guard,
-      samp: settings.sampling,
-      fam: settings.model_defaults?.family,
-    });
-    if (snapKey === lastSettingsKey && serverHost.childElementCount > 0) return;
-    lastSettingsKey = snapKey;
-
     serverHost.hidden = false;
-    const capacitySlider = SliderField({
-      id: "serverCapacity",
-      label: "Capacity",
-      value: settings.capacity ?? 100,
-      min: 20,
-      max: 100,
-      step: 10,
-      formatValue: (v) => `${v}%`,
-      disabled: !canManage,
-      onCommit: (val) => onPatchSettings({ capacity: val }),
-    });
+    const canManage = Boolean(settings.management_enabled ?? status?.management_enabled);
+    latestCanManage = canManage;
+
+    if (canManage) serverReadOnlyHost.replaceChildren();
+    else serverReadOnlyHost.replaceChildren(Badge({ label: "Read-only", tone: "warn" }));
+
+    if (document.activeElement !== capacitySlider.control) {
+      capacitySlider.setValue(settings.capacity ?? 100);
+    }
+    capacitySlider.setDisabled(!canManage);
 
     const serverEfforts = settings.available_reasoning_efforts?.length
       ? settings.available_reasoning_efforts
       : ["off", "low", "high", "xhigh"];
     const normalizedEffort = normalizeServerEffort(settings.reasoning_effort || "high", serverEfforts);
-    const serverEffort = SelectField({
-      id: "serverEffort",
-      label: "Default effort",
-      value: normalizedEffort,
-      options: serverEfforts.map((e) => ({ value: e, label: fmtEffortLabel(e) })),
-      disabled: !canManage,
-      onChange: (val) => onPatchSettings({ reasoning_effort: val }),
-    });
+    serverEffort.setOptions(
+      serverEfforts.map((e) => ({ value: e, label: fmtEffortLabel(e) })),
+      normalizedEffort,
+    );
+    serverEffort.setDisabled(!canManage);
 
-    const repeatGuard = ToggleField({
-      id: "serverRepeatGuard",
-      label: "Repeat guard",
-      checked: Boolean(settings.repeat_guard),
-      disabled: !canManage,
-      onChange: (checked) => onPatchSettings({ repeat_guard: checked }),
-    });
+    repeatGuard.setChecked(Boolean(settings.repeat_guard));
+    repeatGuard.setDisabled(!canManage);
 
     const md = settings.sampling?.model_defaults || settings.model_defaults?.sampling || {};
     const ov = settings.sampling?.overrides || {};
@@ -175,113 +302,32 @@ export function createSettingsDrawer({
       : settings.model_defaults?.family === "qwen4"
         ? "Qwen4 defaults"
         : "Defaults";
-    const defaultsSummary = `${familyLabel}: temp ${md.temp ?? 0} · top_p ${md.top_p ?? 1} · top_k ${md.top_k ?? 0} · min_p ${md.min_p ?? 0}`;
-
-    const samplingErr = h("p", { className: "field__error", hidden: true });
-    const tempField = NumberField({
-      id: "sampTemp",
-      label: "Temperature",
-      value: ov.temp ?? "",
-      min: 0,
-      max: 2,
-      step: 0.05,
-      placeholder: String(md.temp ?? 0),
-      disabled: !canManage,
-      onInput: () => { samplingDirty = true; },
-    });
-    const topPField = NumberField({
-      id: "sampTopP",
-      label: "Top P",
-      value: ov.top_p ?? "",
-      min: 0,
-      max: 1,
-      step: 0.01,
-      placeholder: String(md.top_p ?? 1),
-      disabled: !canManage,
-      onInput: () => { samplingDirty = true; },
-    });
-    const topKField = NumberField({
-      id: "sampTopK",
-      label: "Top K",
-      value: ov.top_k ?? "",
-      min: 0,
-      step: 1,
-      placeholder: String(md.top_k ?? 0),
-      disabled: !canManage,
-      onInput: () => { samplingDirty = true; },
-    });
-    const minPField = NumberField({
-      id: "sampMinP",
-      label: "Min P",
-      value: ov.min_p ?? "",
-      min: 0,
-      max: 1,
-      step: 0.005,
-      placeholder: String(md.min_p ?? 0),
-      disabled: !canManage,
-      onInput: () => { samplingDirty = true; },
-    });
-
     const hasOverrides = ov.temp != null || ov.top_p != null || ov.top_k != null || ov.min_p != null;
+    latestHasOverrides = hasOverrides;
 
-    const applySamplingBtn = Button({
-      label: "Apply",
-      variant: "primary",
-      size: "sm",
-      disabled: !canManage,
-      onClick: async () => {
-        const t = parseOptionalNumber(tempField.control.value, { min: 0, max: 2 });
-        const p = parseOptionalNumber(topPField.control.value, { min: 0, max: 1 });
-        const k = parseOptionalNumber(topKField.control.value, { min: 0, integer: true });
-        const m = parseOptionalNumber(minPField.control.value, { min: 0, max: 1 });
-        if (!t.ok || !p.ok || !k.ok || !m.ok) {
-          samplingErr.textContent = "Ranges: temp 0–2, top_p/min_p 0–1, top_k integer >= 0.";
-          samplingErr.hidden = false;
-          return;
-        }
-        samplingErr.hidden = true;
-        samplingDirty = false;
-        lastSettingsKey = "";
-        await onPatchSettings({ temp: t.value, top_p: p.value, top_k: k.value, min_p: m.value });
-      },
-    });
-
-    const resetSamplingBtn = Button({
-      label: "Reset",
-      variant: "secondary",
-      size: "sm",
-      disabled: !canManage || (!hasOverrides && !samplingDirty),
-      onClick: async () => {
-        samplingErr.hidden = true;
-        samplingDirty = false;
-        lastSettingsKey = "";
-        await onPatchSettings({ reset_sampling: true });
-      },
-    });
-
-    const cards = [
-      Card({
-        children: [capacitySlider.root, serverEffort.root, repeatGuard.root],
-      }),
-      Card({
-        title: "Sampling",
-        subtitle: defaultsSummary,
-        action: hasOverrides ? Badge({ label: "Custom", tone: "accent" }) : Badge({ label: "Defaults" }),
-        children: [
-          h("div", { className: "sampling-grid" }, tempField.root, topPField.root, topKField.root, minPField.root),
-          samplingErr,
-          h("div", { className: "action-row" }, applySamplingBtn, resetSamplingBtn),
-        ],
-      }),
-    ];
-
-    serverHost.replaceChildren(
-      Section({
-        title: "Server",
-        action: canManage ? null : Badge({ label: "Read-only", tone: "warn" }),
-        children: cards,
-      }),
+    samplingBadgeHost.replaceChildren(
+      hasOverrides ? Badge({ label: "Custom", tone: "accent" }) : Badge({ label: familyLabel }),
     );
+
+    tempField.setPlaceholder(String(md.temp ?? 0));
+    topPField.setPlaceholder(String(md.top_p ?? 1));
+    topKField.setPlaceholder(String(md.top_k ?? 0));
+    minPField.setPlaceholder(String(md.min_p ?? 0));
+
+    tempField.setDisabled(!canManage);
+    topPField.setDisabled(!canManage);
+    topKField.setDisabled(!canManage);
+    minPField.setDisabled(!canManage);
+
+    // Preserve unsaved sampling edits independently of document.activeElement across telemetry polls.
+    if (!samplingDirty) {
+      tempField.setValue(ov.temp ?? "");
+      topPField.setValue(ov.top_p ?? "");
+      topKField.setValue(ov.top_k ?? "");
+      minPField.setValue(ov.min_p ?? "");
+    }
+
+    syncSamplingActions();
   }
 
   function renderCacheSection(state) {
@@ -375,8 +421,8 @@ export function createSettingsDrawer({
       drawer.open({ focusEl: maxTokensField.control });
     },
     resetCacheKey() {
-      lastSettingsKey = "";
       samplingDirty = false;
+      samplingErr.hidden = true;
     },
   };
 }

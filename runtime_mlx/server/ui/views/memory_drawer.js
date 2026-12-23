@@ -30,6 +30,11 @@ function pressureBadge(sysMem) {
 
 export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose }) {
   const drawer = createDrawer({ id: "memory-drawer", title: "System Memory", onClose });
+  drawer.footer.replaceChildren(
+    Button({ label: "Refresh", iconName: "refresh", variant: "secondary", size: "sm", onClick: onRefresh }),
+    Button({ label: "Switch Model", iconName: "models", variant: "primary", size: "sm", onClick: onOpenModels }),
+  );
+  drawer.footer.hidden = true;
 
   function render(state) {
     if (!drawer.isOpen()) return;
@@ -53,7 +58,7 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
         }),
       );
       drawer.body.replaceChildren(...nodes);
-      drawer.footer.replaceChildren();
+      drawer.footer.hidden = true;
       return;
     }
 
@@ -124,10 +129,11 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
     nodes.push(
       Section({
         title: "Swap",
-        action: Badge({
-          label: swapUsed > 0 ? fmtBytes(swapUsed) : "0 MB",
-          tone: sTone === "neutral" ? (swapUsed > 0 ? "neutral" : "ok") : sTone,
-        }),
+        action: sTone === "danger"
+          ? Badge({ label: "Pressure", tone: "danger" })
+          : sTone === "warn"
+            ? Badge({ label: "Elevated", tone: "warn" })
+            : null,
         children: [
           Card({
             children: [
@@ -215,10 +221,7 @@ export function createMemoryDrawer({ onUnload, onOpenModels, onRefresh, onClose 
     }
 
     drawer.body.replaceChildren(...nodes);
-    drawer.footer.replaceChildren(
-      Button({ label: "Refresh", iconName: "refresh", variant: "secondary", size: "sm", onClick: onRefresh }),
-      Button({ label: "Switch Model", iconName: "models", variant: "primary", size: "sm", onClick: onOpenModels }),
-    );
+    drawer.footer.hidden = false;
   }
 
   return { ...drawer, render };

@@ -10,6 +10,9 @@
   --ink: #15212E;
   --muted: #47596B;
   --edge: #64778A;
+  --control-edge: #75879A;
+  --selected-edge: #54849E;
+  --placeholder: #5B6B7C;
   --border-subtle: rgba(35, 65, 91, 0.14);
   --border-focus: #005A83;
 
@@ -20,7 +23,7 @@
   /* Optical glass & reflections */
   --glass-bg: rgba(252, 253, 255, 0.90);
   --glass-heavy: rgba(252, 253, 255, 0.95);
-  --specular-top: rgba(255, 255, 255, 0.98);
+  --specular-top: rgba(255, 255, 255, 0.80);
   --accent-halo: rgba(0, 130, 190, 0.12);
   --mist: rgba(99, 184, 230, 0.09);
   --backdrop: rgba(15, 27, 42, 0.28);
@@ -111,12 +114,15 @@
     --ink: #F0F6FC;
     --muted: #B3C2D1;
     --edge: #8194A8;
+    --control-edge: #617488;
+    --selected-edge: #5085A5;
+    --placeholder: #8C9FB1;
     --border-subtle: rgba(192, 220, 244, 0.15);
     --border-focus: #9BDDFF;
 
     --glass-bg: rgba(16, 23, 32, 0.88);
     --glass-heavy: rgba(16, 23, 32, 0.95);
-    --specular-top: rgba(235, 248, 255, 0.22);
+    --specular-top: rgba(235, 248, 255, 0.11);
     --accent-halo: rgba(105, 201, 255, 0.18);
     --mist: rgba(121, 207, 255, 0.07);
     --backdrop: rgba(2, 6, 11, 0.56);
@@ -167,12 +173,15 @@
   --ink: #F0F6FC;
   --muted: #B3C2D1;
   --edge: #8194A8;
+  --control-edge: #617488;
+  --selected-edge: #5085A5;
+  --placeholder: #8C9FB1;
   --border-subtle: rgba(192, 220, 244, 0.15);
   --border-focus: #9BDDFF;
 
   --glass-bg: rgba(16, 23, 32, 0.88);
   --glass-heavy: rgba(16, 23, 32, 0.95);
-  --specular-top: rgba(235, 248, 255, 0.22);
+  --specular-top: rgba(235, 248, 255, 0.11);
   --accent-halo: rgba(105, 201, 255, 0.18);
   --mist: rgba(121, 207, 255, 0.07);
   --backdrop: rgba(2, 6, 11, 0.56);
@@ -244,6 +253,9 @@
   :root:root {
     --muted: var(--ink);
     --edge: var(--ink);
+    --control-edge: var(--ink);
+    --selected-edge: var(--ink);
+    --placeholder: var(--ink);
     --border-subtle: var(--ink);
     --glass-bg: var(--surface);
     --glass-heavy: var(--surface);
@@ -277,6 +289,9 @@
     --ink: CanvasText;
     --muted: CanvasText;
     --edge: ButtonText;
+    --control-edge: ButtonText;
+    --selected-edge: Highlight;
+    --placeholder: CanvasText;
     --border-subtle: CanvasText;
     --accent: Highlight;
     --on-accent: HighlightText;

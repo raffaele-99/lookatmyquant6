@@ -2,13 +2,13 @@ import { h } from "../lib/dom.js";
 import { createMotionSlot, prefersReducedMotion } from "../lib/viewport.js";
 
 const ENTER_FRAMES = [
-  { opacity: 0, transform: "translate3d(0, 8px, 0) scale(0.96)" },
+  { opacity: 0, transform: "translate3d(0, 5px, 0) scale(0.985)" },
   { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
 ];
 
 const EXIT_FRAMES = [
   { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
-  { opacity: 0, transform: "translate3d(0, 6px, 0) scale(0.97)" },
+  { opacity: 0, transform: "translate3d(0, 4px, 0) scale(0.985)" },
 ];
 
 /**
@@ -23,6 +23,7 @@ export function createPopover({
   ariaLabel = "Options",
   onOpen = null,
   onClose = null,
+  onStateChange = null,
 } = {}) {
   let openState = false;
   let animGen = 0;
@@ -67,7 +68,7 @@ export function createPopover({
     }
   }
 
-  function open() {
+  function open(meta = {}) {
     if (openState) return;
     const gen = ++animGen;
     openState = true;
@@ -80,7 +81,7 @@ export function createPopover({
     if (!prefersReducedMotion() && typeof panel.animate === "function") {
       motion.play(
         ENTER_FRAMES,
-        { duration: 170, easing: "cubic-bezier(0.16, 1, 0.30, 1)", fill: "both" },
+        { duration: 150, easing: "cubic-bezier(0.16, 1, 0.30, 1)", fill: "both" },
         () => {
           if (gen !== animGen) return;
         },
@@ -89,7 +90,8 @@ export function createPopover({
       motion.cancel();
     }
 
-    if (typeof onOpen === "function") onOpen();
+    if (typeof onStateChange === "function") onStateChange(true, meta);
+    if (typeof onOpen === "function") onOpen(meta);
   }
 
   function close({ restoreFocus = false, silent = false, immediate = false } = {}) {
@@ -100,6 +102,7 @@ export function createPopover({
     document.removeEventListener("pointerdown", onDocPointerDown, true);
     window.removeEventListener("keydown", onKeyDown);
 
+    if (typeof onStateChange === "function") onStateChange(false, { silent });
     if (!silent && typeof onClose === "function") onClose();
     if (restoreFocus && triggerEl?.isConnected) {
       triggerEl.focus({ preventScroll: true });
@@ -124,13 +127,14 @@ export function createPopover({
     );
   }
 
-  function toggle() {
+  function toggle(meta = {}) {
     if (openState) close();
-    else open();
+    else open(meta);
   }
 
   function destroy() {
     ++animGen;
+    const wasOpen = openState;
     if (openState) {
       openState = false;
       document.removeEventListener("pointerdown", onDocPointerDown, true);
@@ -140,6 +144,7 @@ export function createPopover({
     panel.hidden = true;
     panel.inert = false;
     if (triggerEl) triggerEl.setAttribute("aria-expanded", "false");
+    if (wasOpen && typeof onStateChange === "function") onStateChange(false, { silent: true });
   }
 
   return {

@@ -34,6 +34,20 @@ export function createChatsDrawer({
   let swipeGroup = null;
   const rowsById = new Map();
 
+  function pauseAllRowLights() {
+    for (const entry of rowsById.values()) {
+      entry.el._listRefs?.activityLight?.setActive(false);
+    }
+  }
+
+  function handleDeactivate() {
+    clearSearchTimer();
+    pauseAllRowLights();
+    swipeGroup?.closeAll({ instant: true });
+    editingId = null;
+    previewing = false;
+  }
+
   const newChatBtn = Button({
     label: "New chat",
     iconName: "compose",
@@ -50,11 +64,8 @@ export function createChatsDrawer({
     title: "Chats",
     side: "left",
     headerActions: newChatBtn,
+    onDeactivate: handleDeactivate,
     onClose: () => {
-      clearSearchTimer();
-      swipeGroup?.closeAll({ instant: true });
-      editingId = null;
-      previewing = false;
       if (typeof onClose === "function") onClose();
     },
   });
@@ -133,6 +144,43 @@ export function createChatsDrawer({
       swipe: null,
     };
 
+    const renameBtn = Button({
+      iconName: "edit",
+      variant: "ghost",
+      size: "sm",
+      ariaLabel: `Rename ${conv.title || "chat"}`,
+      title: "Rename",
+      onClick: (e) => {
+        e.stopPropagation();
+        swipeGroup?.closeAll({ instant: true });
+        editingId = entry.conv.id;
+        if (latestState) render(latestState);
+      },
+    });
+
+    const deleteBtn = Button({
+      iconName: "trash",
+      variant: "ghost",
+      size: "sm",
+      className: "list-item__delete",
+      ariaLabel: `Delete ${conv.title || "chat"}`,
+      title: "Delete",
+      onClick: async (e) => {
+        e.stopPropagation();
+        const current = entry.conv;
+        const ok = await confirmDialog.confirm({
+          title: "Delete chat?",
+          body: current.title || "Untitled chat",
+          confirmLabel: "Delete",
+          tone: "danger",
+        });
+        if (ok && typeof onDeleteChat === "function") {
+          swipeGroup?.closeAll({ instant: true });
+          await onDeleteChat(current.id);
+        }
+      },
+    });
+
     const el = ListItem({
       id: conv.id,
       title: conv.title || "New chat",
@@ -158,43 +206,31 @@ export function createChatsDrawer({
         editingId = null;
         if (latestState) render(latestState);
       },
-      actions: [
-        Button({
-          iconName: "edit",
-          variant: "ghost",
-          size: "sm",
-          ariaLabel: `Rename ${conv.title || "chat"}`,
-          title: "Rename",
-          onClick: (e) => {
-            e.stopPropagation();
-            swipeGroup?.closeAll({ instant: true });
-            editingId = entry.conv.id;
-            if (latestState) render(latestState);
-          },
-        }),
-        Button({
-          iconName: "trash",
-          variant: "ghost",
-          size: "sm",
-          ariaLabel: `Delete ${conv.title || "chat"}`,
-          title: "Delete",
-          onClick: async (e) => {
-            e.stopPropagation();
-            const current = entry.conv;
-            const ok = await confirmDialog.confirm({
-              title: "Delete chat?",
-              body: current.title || "Untitled chat",
-              confirmLabel: "Delete",
-              tone: "danger",
-            });
-            if (ok && typeof onDeleteChat === "function") {
-              swipeGroup?.closeAll({ instant: true });
-              await onDeleteChat(current.id);
-            }
-          },
-        }),
-      ],
+      actions: [renameBtn, deleteBtn],
     });
+
+    // Keyboard handoff: More (keyboard Enter/Space) -> Rename; Escape inside tray -> More.
+    const refs = el._listRefs;
+    if (refs?.toggle && refs?.actions) {
+      refs.toggle.addEventListener("click", (event) => {
+        if (event.detail !== 0) return;
+        queueMicrotask(() => {
+          if (entry.swipe?.isOpen() && renameBtn.isConnected) {
+            renameBtn.focus({ preventScroll: true });
+          }
+        });
+      });
+      refs.actions.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && entry.swipe?.isOpen()) {
+          event.preventDefault();
+          event.stopPropagation();
+          entry.swipe.closeAnimated();
+          queueMicrotask(() => {
+            if (refs.toggle.isConnected) refs.toggle.focus({ preventScroll: true });
+          });
+        }
+      });
+    }
 
     entry.el = el;
     attachRowSwipe(entry);
@@ -202,7 +238,6 @@ export function createChatsDrawer({
   }
 
   function reconcileOrder(orderedElements) {
-    // Only touch DOM children when structure actually differs so open swipe trays & focus survive polls.
     const curChildren = [...listHost.children];
     let identical = curChildren.length === orderedElements.length;
     if (identical) {
@@ -371,6 +406,17 @@ export function createChatsDrawer({
     }
   }
 
+  function setReducedMotion(reduced) {
+    const visible = drawer.isOpen() || previewing;
+    for (const entry of rowsById.values()) {
+      const refs = entry.el._listRefs;
+      if (!refs?.activityLight) continue;
+      refs.activityLight.setActive(visible && Boolean(entry.conv?.has_active_run), {
+        reducedMotion: reduced,
+      });
+    }
+  }
+
   function destroy() {
     clearSearchTimer();
     destroyAllRows();
@@ -388,6 +434,7 @@ export function createChatsDrawer({
     preview,
     cancelPreview,
     attachGestures,
+    setReducedMotion,
     destroy,
     render,
     clearSearch() {
