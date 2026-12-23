@@ -69,6 +69,7 @@ Tool calling supports `"tool_choice": "auto"` and `"none"`. Forced tool selectio
 - `GET /ui/*`: Serve allowlisted static Web UI assets when `--ui` is set.
 
 `GET /v1/status` reports `phase` values `starting`, `downloading`, `loading`, `warming_up`, `ready`, `unloading`, `unloaded`, or `error`.
+It also reports model-normalised `reasoning_effort` and `available_reasoning_efforts`.
 The `system_memory` field reports host physical RAM, swap usage, available bytes, and macOS VM pressure.
 The `management_enabled` flag is `true` on loopback servers and `false` on non-loopback servers.
 Split Qwen4 and streaming Mistral 5 Nano checkpoints also report `gpu_expert_cache` statistics.
@@ -96,6 +97,51 @@ While unloaded, inference routes return HTTP 503 with error type `model_unloaded
 Set an optional override field to `null` to restore the model default.
 Set `reset_sampling` to `true` to clear all sampling overrides at once.
 
+### Conversations API
+
+These UI-agnostic REST endpoints persist chat threads in a local SQLite WAL database.
+They work on any authorised connection, including while no model is loaded.
+
+- `GET /v1/conversations`: List conversation summaries ordered by newest update, omitting `messages`. Supports `limit`, `offset`, and `q`.
+- `POST /v1/conversations`: Create a persisted conversation and return HTTP 201 with the full record.
+- `GET /v1/conversations/{id}`: Return one full conversation record, including `system_prompt` and `messages`.
+- `PATCH /v1/conversations/{id}`: Partially update `title`, `messages`, `model_id`, `reasoning_effort`, `system_prompt`, or `tools_enabled`.
+- `DELETE /v1/conversations/{id}`: Delete a stored conversation and return `{"deleted": true, "id": "..."}`.
+
+`GET /v1/conversations` accepts `limit` from `1` to `200` with a default of `50`.
+Pass `q` to filter conversations by `title` or `preview` substring.
+The server derives `title` from the first user message when you omit an explicit title.
+Each conversation holds up to 500 messages and 4 MiB of JSON.
+The store uses short-lived SQLite connections with zero background threads.
+By default, macOS stores conversations at `~/Library/Application Support/LookAtMyQuant-6/conversations.sqlite3`.
+Override the database path with [`LAMQ_CHATS_DB`](cli.md#server-and-web-tools).
+
+### Tools API
+
+These UI-agnostic REST endpoints expose token-minimising `web_search` and `web_fetch` tools for chat clients and agents.
+They run on an independent concurrency pool of 4 workers and work while unloaded.
+
+- `GET /v1/tools`: Return tool availability, backend metadata, `web_search_ready`, and OpenAI function schemas in `openai_tools`.
+- `POST /v1/tools/execute`: Execute `web_search` or `web_fetch` with `name`, `arguments`, and optional `call_id`.
+
+`POST /v1/tools/execute` returns `call_id`, `name`, `ok`, `content`, `error`, and `details`.
+Exceeding concurrent tool capacity returns HTTP 429.
+Client disconnects trigger cooperative cancellation of active sockets and subprocesses.
+
+`web_search` strips HTML and extra metadata into a compact JSON array of `{title, url, description}` entries.
+`web_search` accepts `query`, `count`, `include_sites`, `exclude_sites`, and `operators`.
+Set `count` from `1` to `20`, defaulting to `20`.
+Configure search with [`LAMQ_SEARCH_BACKEND`](cli.md#server-and-web-tools), `BRAVE_SEARCH_API_KEY`, `BXS_SERVE_URL`, or `bxs` and `bx` binaries on `PATH`.
+Subprocess search backends strip `LAMQ_API_KEY` and `BXS_SERVE_TOKEN` from child environments.
+
+`web_fetch` uses a built-in HTTP client and stays available without search credentials.
+It converts HTML to compact Markdown, rewrites GitHub `blob` links to raw URLs, and rejects binary payloads.
+Both tools truncate output to `2,000` lines or `50 KiB`, whichever hits first.
+SSRF checks block non-HTTP(S) schemes, URL credentials, local host suffixes, and non-public IPv4 or IPv6 ranges.
+Blocked ranges include loopback, private, link-local, CGNAT, Tailscale, multicast, and IPv6 `::/96` addresses.
+`web_fetch` pins connections to the validated IP with TLS SNI checks and re-validates up to 5 redirects.
+Fetches cap wire reads at 5 MiB, decompressed output at 10 MiB, and total runtime at 30 seconds.
+
 ### Web UI
 
 Pass `--ui` to mount the built-in Web UI at `/`, `/ui`, and `/ui/*`.
@@ -103,13 +149,21 @@ Static responses allowlist extensions inside `runtime_mlx/server/ui/` and block 
 Asset responses set strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and `Cache-Control: no-cache` headers.
 Static UI routes skip API key checks so the browser can prompt for `LAMQ_API_KEY`.
 
-Besides streaming chat, the Web UI includes three management drawers:
+Besides streaming chat, the Web UI includes four drawers:
 
+- **Chats:** Browse, search, rename, delete, and resume persistent cross-device conversations backed by `/v1/conversations`.
 - **Models:** Browse curated and local checkpoints, check unified memory fit, load or switch models, and unload weights.
 - **System Memory:** Monitor host physical RAM, swap usage, macOS VM pressure, MLX memory, and switch headroom.
 - **Settings:** Adjust live capacity, reasoning effort, repeat guard, sampling overrides, context limit, chat preferences, and disk prompt cache.
 
-The browser stores conversation history, chat preferences, and optional API keys in `sessionStorage`.
+The composer includes inline controls for the active model, per-chat reasoning effort, and web search or fetch.
+With web tools enabled, the browser executes model tool calls via `/v1/tools/execute` for up to 6 rounds.
+Each turn shows collapsible tool-call disclosures with queries, fetched URLs, and result previews.
+
+Chats persist in SQLite across devices and reloads.
+The browser falls back to `sessionStorage` if `/v1/conversations` is unavailable.
+Drafts, chat preferences, and optional API keys stay in `sessionStorage`.
+Theme and active chat ID persist in `localStorage`.
 When `management_enabled` is `false`, mutating management controls stay disabled while chat and read-only telemetry remain active.
 With `tailscale serve`, a loopback server with `--ui` provides remote browser chat and management across a tailnet.
 
@@ -165,7 +219,7 @@ Use [`--gpu-expert-cache-mb`](cli.md#model-and-memory) on split checkpoints to c
 
 ## Resource Limits and Security
 
-- Maximum JSON request body size is 1 MiB.
+- Maximum JSON request body size is 1 MiB. `/v1/conversations` allows 4 MiB and `/v1/tools/execute` allows 64 KiB.
 - When the server is busy, new requests receive HTTP 503.
 - At model load, the server sets `mx.set_cache_limit(512 MiB)` and wires Metal weights within the OS working-set limit.
 - Under memory pressure or after large cold prefills, the server runs `gc.collect()` and `mx.clear_cache()`.

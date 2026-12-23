@@ -170,6 +170,18 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_DFLASH2_DRAFT_VOCAB` (default: `1`): Score `DFlash2` candidates with the `131,348`-row shortlist (`11` buckets). Set `0` for the full head.
 - `LAMQ_QWEN4_DFLASH2_VOCAB_BUCKETS` (default: `11`): Frequency buckets scored by `DFlash2` (`11` equals `131,348` rows).
 
+### Server and Web Tools
+
+- `LAMQ_CHATS_DB` (default: platform app data directory): Override the SQLite WAL database path used by `/v1/conversations`.
+- `LAMQ_SEARCH_BACKEND` (default: `auto`): Select the `web_search` backend (`auto`, `brave_api`, `bxs_http`, `bxs_cli`, or `bx_cli`).
+- `BRAVE_SEARCH_API_KEY` (also `BRAVE_API_KEY`): Set the Brave Search API subscription key for the `brave_api` backend.
+- `BRAVE_SEARCH_BASE_URL` (default: `https://api.search.brave.com`): Override the Brave Search API base URL.
+- `BXS_SERVE_URL`: Set the HTTP endpoint URL for a `bxs serve` backend (`bxs_http`).
+- `BXS_SERVE_TOKEN`: Set the optional bearer token for `BXS_SERVE_URL`.
+- `LAMQ_SEARCH_NO_BX_CONFIG` (default: `0`): Set `1` to skip reading the local `brave-search/config.json` file.
+
+In `auto` mode, `web_search` checks `BRAVE_SEARCH_API_KEY`, `BXS_SERVE_URL`, `bxs`, `bx`, and `brave-search/config.json` in order.
+
 ## Python API
 
 `Runtime` handles model loading, native MTP drafting, chat templates, and streaming generation:
