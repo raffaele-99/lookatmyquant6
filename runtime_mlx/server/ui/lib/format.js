@@ -132,10 +132,6 @@ export function assessRamFit(modelRamGb, { systemMemory, switchAvailableBytes, m
 
   const headroomGb = bytesToGB(availBytes);
   const marginGb = headroomGb - est;
-  const pressure = systemMemory?.pressure || "normal";
-  const totalBytes = systemMemory?.total_bytes || 0;
-  const usedRatio = totalBytes > 0 ? (systemMemory?.used_bytes || 0) / totalBytes : 0;
-  const swapUsedGb = bytesToGB(systemMemory?.swap_used_bytes || 0);
 
   if (marginGb < 1.0 || hardwareFit === "too_large") {
     return {
@@ -148,16 +144,14 @@ export function assessRamFit(modelRamGb, { systemMemory, switchAvailableBytes, m
     };
   }
 
-  const activeSwapPressure = pressure === "warning" || pressure === "critical" || (usedRatio >= 0.80 && swapUsedGb >= 0.5);
-  if (marginGb < 3.0 || activeSwapPressure) {
-    const extra = activeSwapPressure && swapUsedGb >= 0.25 ? ` macOS is under memory pressure with ${fmtGB(swapUsedGb)} swap.` : "";
+  if (marginGb < 3.0) {
     return {
       level: "tight",
       label: "Tight fit",
       tone: "warn",
       headroomGb,
       marginGb,
-      warning: `Estimated ${fmtGB(est)} RAM leaves ~${fmtGB(Math.max(0, marginGb))} headroom (${fmtGB(headroomGb)} available after unload).${extra}`,
+      warning: `Estimated ${fmtGB(est)} RAM leaves ~${fmtGB(Math.max(0, marginGb))} headroom (${fmtGB(headroomGb)} available after unload).`,
     };
   }
 

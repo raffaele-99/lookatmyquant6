@@ -209,6 +209,11 @@ const fitIdleSwapSmall = assessRamFit(3.5, {{
   switchAvailableBytes: idleHistoricalSwap.available_bytes,
   hardwareFit: "ideal",
 }});
+const fitDownsizeUnderPressure = assessRamFit(3.5, {{
+  systemMemory: {{ ...nearFullSwapping, pressure: "warning" }},
+  switchAvailableBytes: Math.round(15.0 * GiB),
+  hardwareFit: "fits",
+}});
 
 print(JSON.stringify({{
   fit11: fit11.level,
@@ -217,6 +222,7 @@ print(JSON.stringify({{
   fit38: fit38.level,
   fit18HasWarning: Boolean(fit18.warning),
   fitIdleSwapSmall: fitIdleSwapSmall.level,
+  fitDownsizeUnderPressure: fitDownsizeUnderPressure.level,
   swapNormal: swapTone(mac24),
   swapIdleHist: swapTone(idleHistoricalSwap),
   memIdleHist: memoryTone(idleHistoricalSwap),
@@ -240,6 +246,7 @@ print(JSON.stringify({{
         self.assertTrue(res["fit18HasWarning"])
         self.assertEqual(res["fit38"], "swap_risk")
         self.assertEqual(res["fitIdleSwapSmall"], "comfortable")
+        self.assertEqual(res["fitDownsizeUnderPressure"], "comfortable")
         self.assertEqual(res["swapNormal"], "neutral")
         self.assertEqual(res["swapIdleHist"], "neutral")
         self.assertEqual(res["memIdleHist"], "ok")
