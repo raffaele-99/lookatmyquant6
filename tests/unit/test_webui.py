@@ -163,6 +163,10 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
         self.assertIn(".composer__edit-bar", layout)
         self.assertIn(".turn-footer", layout)
         self.assertIn(".md-table-wrap", layout)
+        self.assertIn(".rich-reply a", layout)
+        self.assertIn(".rich-reply blockquote", layout)
+        self.assertIn(".rich-reply del", layout)
+        self.assertIn(".md-task-checkbox", layout)
         self.assertIn(".composer__attachments", layout)
         self.assertIn(".composer__queue-bar", layout)
         self.assertIn(".activity-block", primitives)
@@ -3921,6 +3925,564 @@ print(JSON.stringify({{
         self.assertEqual(res["titleWhileAnswering"], "● Working · lamq6")
         self.assertEqual(res["titleWhenBackgroundReady"], "✓ Ready · lamq6")
         self.assertEqual(res["titleAfterVisible"], "Turramurra pizza · lamq6")
+
+    def test_markdown_gfm_links_formatting_blockquotes_tasks_and_xss(self):
+        md_mod = (UI_DIR / "lib" / "markdown.js").as_posix()
+        script = f"""
+class FakeNode {{
+  constructor(tag, text = null) {{
+    this.localName = tag ? tag.toLowerCase() : null;
+    this.tagName = tag;
+    this.text = text;
+    this.className = "";
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.checked = false;
+    this.disabled = false;
+    this.classList = {{
+      contains: (c) => this.className.split(/\\s+/).includes(c),
+      add: (...cs) => {{
+        const cur = new Set(this.className ? this.className.split(/\\s+/) : []);
+        for (const c of cs) if (c) cur.add(c);
+        this.className = Array.from(cur).join(" ");
+      }},
+    }};
+  }}
+  get childNodes() {{ return this.children; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  addEventListener() {{}}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof FakeNode) {{
+        if (item.localName === "#fragment") this.children.push(...item.children);
+        else this.children.push(item);
+      }} else if (item !== null && item !== undefined) {{
+        this.children.push(new FakeNode("#text", String(item)));
+      }}
+    }}
+  }}
+  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+  findAll(tag, out = []) {{
+    if (this.localName === tag) out.push(this);
+    for (const c of this.children) if (c instanceof FakeNode) c.findAll(tag, out);
+    return out;
+  }}
+  textDump() {{
+    if (this.localName === "#text") return this.text || "";
+    return this.children.map((c) => (c instanceof FakeNode ? c.textDump() : String(c))).join("");
+  }}
+  hasStyleAttr() {{
+    if ("style" in this.attrs) return true;
+    return this.children.some((c) => c instanceof FakeNode && c.hasStyleAttr());
+  }}
+}}
+
+globalThis.Node = FakeNode;
+globalThis.document = {{
+  createElement: (tag) => new FakeNode(tag),
+  createElementNS: (_ns, tag) => new FakeNode(tag),
+  createTextNode: (t) => new FakeNode("#text", String(t)),
+  createDocumentFragment: () => new FakeNode("#fragment"),
+  getElementById: () => null,
+}};
+
+import {{ renderReply }} from "{md_mod}";
+
+function render(md) {{
+  const el = new FakeNode("div");
+  renderReply(el, md);
+  return el;
+}}
+
+// 1. Links (balanced parens, title, inline formatting in label, mailto, http, XSS blocking)
+const linksRoot = render([
+  '[Source: Ku-ring-gai Living](https://www.kuringgailiving.com.au/events)',
+  '[Wiki](https://en.wikipedia.org/wiki/Foo_(bar) "Foo article")',
+  '[Deep](https://en.wikipedia.org/wiki/A_(b_(c)))',
+  '[**Bold** *italic* `code`](https://example.com/fmt)',
+  '[Mail](mailto:team@example.com?subject=Hi)',
+  '[Local](http://localhost:8080/chat)',
+].join("\\n\\n"));
+
+const renderedLinks = linksRoot.findAll("a").map((a) => ({{
+  href: a.attrs.href,
+  target: a.attrs.target,
+  rel: a.attrs.rel,
+  title: a.attrs.title || null,
+  text: a.textDump(),
+  childTags: a.children.map((c) => c.localName),
+}}));
+
+const xssRoot = render([
+  '[js1](javascript:alert(1))',
+  '[js2](JAVASCRIPT:alert(1))',
+  '[data1](data:text/html,<script>alert(1)</script>)',
+  '[vbs1](vbscript:msgbox(1))',
+  "[sneaky](javascript:alert('https://example.com'))",
+  '<javascript:alert(1)>',
+  '[title-attr](https://example.com/safe "x\\\\" onclick=\\\\"alert(1)")',
+].join("\\n\\n"));
+const xssLinks = xssRoot.findAll("a").map((a) => ({{
+  href: a.attrs.href,
+  attrs: Object.keys(a.attrs).sort(),
+  title: a.attrs.title || null,
+}}));
+
+// 2. Angle autolinks & bare URLs (smart punctuation + balanced parens + ignored in code spans)
+const autoRoot = render([
+  'Angle <https://example.com/angle> and <mailto:hello@example.com>.',
+  'Bare https://example.com/end., (see https://en.wikipedia.org/wiki/Foo_(bar)), and http://example.org/q?a=1!',
+  'Wrapped **https://example.com/bold** and _https://example.com/foo_bar_ and ~~https://example.com/del~~.',
+  'In code: `https://ignored.example.com` and `[ignored](https://ignored.example.com)`.',
+].join("\\n\\n"));
+const autoLinks = autoRoot.findAll("a").map((a) => ({{
+  href: a.attrs.href,
+  text: a.textDump(),
+  target: a.attrs.target,
+  rel: a.attrs.rel,
+}}));
+const autoParagraphs = autoRoot.children.map((p) => p.textDump());
+
+// 3. Emphasis, bold-italic, snake_case guard, strikethrough, escapes
+const fmtRoot = render([
+  '***bold italic***, **bold**, __also bold__, *italic*, _also italic_, ~~struck~~.',
+  'Nested **bold with *italic*** and ***bold** and italic* and ***italic* and bold**.',
+  'Keep snake_case_names, foo_bar_baz, my_var_1, foo__bar__baz, 2 * 3 * 4, and ~14 GB plain.',
+  'Escaped: \\\\[not\\\\](https://example.com), \\\\*a\\\\*, \\\\_b\\\\_, \\\\~\\\\~c\\\\~\\\\~, \\\\`d\\\\`, \\\\\\\\.',
+].join("\\n\\n"));
+const fmtEms = fmtRoot.findAll("em").map((n) => n.textDump());
+const fmtStrongs = fmtRoot.findAll("strong").map((n) => n.textDump());
+const fmtDels = fmtRoot.findAll("del").map((n) => n.textDump());
+const fmtCodes = fmtRoot.findAll("code").map((n) => n.textDump());
+const snakePara = fmtRoot.children[2];
+const snakeHasFormat = snakePara.findAll("em").length + snakePara.findAll("strong").length + snakePara.findAll("del").length;
+const escapePara = fmtRoot.children[3];
+const escapeText = escapePara.textDump();
+const escapeHasFormat = escapePara.findAll("em").length + escapePara.findAll("del").length + escapePara.findAll("code").length;
+
+// 4. Blockquotes (merged consecutive lines + nested blocks)
+const quoteRoot = render([
+  '> First line with [link](https://example.com/q)',
+  '> second line with **bold**',
+  '>',
+  '> - quoted item 1',
+  '> - quoted item 2',
+  '>',
+  '> > nested quote',
+  '',
+  'Outside paragraph.',
+].join("\\n"));
+const bqs = quoteRoot.findAll("blockquote");
+
+// 5. Task lists (checked, unchecked, uppercase X, nested, and bullet link not misparsed)
+const taskRoot = render([
+  '- [ ] Buy **milk**',
+  '- [x] Ship [fix](https://example.com/pr)',
+  '- [X] Verify docs',
+  '  - [x] Nested done',
+  '',
+  '- [x](https://example.com/not-a-task)',
+].join("\\n"));
+const taskCheckboxes = taskRoot.findAll("input").map((inp) => ({{
+  type: inp.attrs.type,
+  checked: inp.checked,
+  disabled: inp.disabled,
+  ariaLabel: inp.attrs["aria-label"],
+  className: inp.className,
+}}));
+const taskLists = taskRoot.findAll("ul").map((ul) => ul.className);
+const taskItems = taskRoot.findAll("li").map((li) => ({{
+  className: li.className,
+  text: li.textDump(),
+}}));
+
+// 6. Safe incremental streaming fragments (unclosed fence, partial table, partial link, partial emphasis)
+const streamFence = render("```py\\ndef hello():\\n    return 1");
+const streamPartialTable = render("| Model | Tok/s |\\n| --- |");
+const streamReadyTable = render("| Model | Tok/s |\\n| --- | ---: |\\n| Qwen4 | 41.2");
+const streamPartialLink = render("See [Source: Ku-ring-gai](https://example.com/in-prog");
+const streamPartialFormats = render("**unclosed *italic ~~strike `code\\n> ");
+
+print(JSON.stringify({{
+  renderedLinks,
+  xssLinks,
+  xssText: xssRoot.textDump(),
+  autoLinks,
+  autoParagraphs,
+  autoStrongCount: autoRoot.findAll("strong").length,
+  autoEmCount: autoRoot.findAll("em").length,
+  autoDelCount: autoRoot.findAll("del").length,
+  fmtEms,
+  fmtStrongs,
+  fmtDels,
+  fmtCodes,
+  snakeHasFormat,
+  snakeText: snakePara.textDump(),
+  escapeText,
+  escapeHasFormat,
+  quoteTopTags: quoteRoot.children.map((c) => c.localName),
+  quoteCount: bqs.length,
+  outerQuoteChildTags: bqs[0]?.children.map((c) => c.localName),
+  outerQuoteLinks: bqs[0]?.findAll("a").length,
+  innerQuoteText: bqs[1]?.textDump(),
+  taskCheckboxes,
+  taskLists,
+  taskItems,
+  taskHasStyle: taskRoot.hasStyleAttr(),
+  streamFenceTags: streamFence.children.map((c) => c.localName),
+  streamPartialTableTags: streamPartialTable.children.map((c) => c.localName),
+  streamReadyTableTags: streamReadyTable.children.map((c) => c.localName),
+  streamPartialLinkAnchors: streamPartialLink.findAll("a").length,
+  streamPartialLinkText: streamPartialLink.textDump(),
+  streamPartialFormatsOk: streamPartialFormats.children.length >= 1,
+}}));
+"""
+        res = self._run_jsc_module(script)
+
+        # Links
+        self.assertEqual(len(res["renderedLinks"]), 6)
+        self.assertEqual(res["renderedLinks"][0]["href"], "https://www.kuringgailiving.com.au/events")
+        self.assertEqual(res["renderedLinks"][0]["text"], "Source: Ku-ring-gai Living")
+        self.assertEqual(res["renderedLinks"][0]["target"], "_blank")
+        self.assertEqual(res["renderedLinks"][0]["rel"], "noopener noreferrer")
+        self.assertEqual(res["renderedLinks"][1]["href"], "https://en.wikipedia.org/wiki/Foo_(bar)")
+        self.assertEqual(res["renderedLinks"][1]["title"], "Foo article")
+        self.assertEqual(res["renderedLinks"][2]["href"], "https://en.wikipedia.org/wiki/A_(b_(c))")
+        self.assertEqual(res["renderedLinks"][3]["href"], "https://example.com/fmt")
+        self.assertEqual(res["renderedLinks"][3]["childTags"], ["strong", "#text", "em", "#text", "code"])
+        self.assertEqual(res["renderedLinks"][4]["href"], "mailto:team@example.com?subject=Hi")
+        self.assertEqual(res["renderedLinks"][5]["href"], "http://localhost:8080/chat")
+
+        # XSS safety: only the safe https link renders; javascript:/data:/vbscript: stay plain text
+        self.assertEqual(len(res["xssLinks"]), 1)
+        self.assertEqual(res["xssLinks"][0]["href"], "https://example.com/safe")
+        self.assertEqual(res["xssLinks"][0]["attrs"], ["href", "rel", "target", "title"])
+        self.assertEqual(res["xssLinks"][0]["title"], 'x" onclick="alert(1)')
+        self.assertIn("javascript:alert(1)", res["xssText"])
+        self.assertIn("data:text/html", res["xssText"])
+        self.assertIn("vbscript:msgbox(1)", res["xssText"])
+
+        # Angle autolinks & bare URLs (code spans excluded)
+        self.assertEqual(
+            [a["href"] for a in res["autoLinks"]],
+            [
+                "https://example.com/angle",
+                "mailto:hello@example.com",
+                "https://example.com/end",
+                "https://en.wikipedia.org/wiki/Foo_(bar)",
+                "http://example.org/q?a=1",
+                "https://example.com/bold",
+                "https://example.com/foo_bar",
+                "https://example.com/del",
+            ],
+        )
+        self.assertTrue(all(a["target"] == "_blank" and a["rel"] == "noopener noreferrer" for a in res["autoLinks"]))
+        self.assertEqual(res["autoStrongCount"], 1)
+        self.assertEqual(res["autoEmCount"], 1)
+        self.assertEqual(res["autoDelCount"], 1)
+        self.assertIn("https://ignored.example.com", res["autoParagraphs"][3])
+
+        # Emphasis, snake_case guard, strikethrough, escapes
+        self.assertIn("bold italic", res["fmtEms"])
+        self.assertIn("bold italic", res["fmtStrongs"])
+        self.assertIn("bold", res["fmtStrongs"])
+        self.assertIn("also bold", res["fmtStrongs"])
+        self.assertIn("italic", res["fmtEms"])
+        self.assertIn("also italic", res["fmtEms"])
+        self.assertIn("bold with italic", res["fmtStrongs"])
+        self.assertIn("bold and italic", res["fmtEms"])
+        self.assertIn("italic and bold", res["fmtStrongs"])
+        self.assertEqual(res["fmtDels"], ["struck"])
+        self.assertEqual(res["snakeHasFormat"], 0)
+        self.assertIn("snake_case_names", res["snakeText"])
+        self.assertIn("~14 GB", res["snakeText"])
+        self.assertEqual(res["escapeHasFormat"], 0)
+        self.assertIn("*a*", res["escapeText"])
+        self.assertIn("_b_", res["escapeText"])
+        self.assertIn("~~c~~", res["escapeText"])
+        self.assertIn("`d`", res["escapeText"])
+        self.assertIn("\\.", res["escapeText"])
+
+        # Blockquotes
+        self.assertEqual(res["quoteTopTags"], ["blockquote", "p"])
+        self.assertEqual(res["quoteCount"], 2)
+        self.assertEqual(res["outerQuoteChildTags"], ["p", "ul", "blockquote"])
+        self.assertEqual(res["outerQuoteLinks"], 1)
+        self.assertEqual(res["innerQuoteText"], "nested quote")
+
+        # Task lists
+        self.assertFalse(res["taskHasStyle"])
+        self.assertEqual(len(res["taskCheckboxes"]), 4)
+        self.assertEqual([c["checked"] for c in res["taskCheckboxes"]], [False, True, True, True])
+        self.assertTrue(all(c["disabled"] and c["type"] == "checkbox" for c in res["taskCheckboxes"]))
+        self.assertEqual(res["taskCheckboxes"][0]["ariaLabel"], "Not completed")
+        self.assertEqual(res["taskCheckboxes"][1]["ariaLabel"], "Completed")
+        self.assertEqual(res["taskItems"][-1]["className"], "")
+        self.assertEqual(res["taskItems"][-1]["text"], "x")
+
+        # Safe incremental streaming fragments
+        self.assertEqual(res["streamFenceTags"], ["figure"])
+        self.assertEqual(res["streamPartialTableTags"], ["p"])
+        self.assertEqual(res["streamReadyTableTags"], ["div"])
+        self.assertEqual(res["streamPartialLinkAnchors"], 0)
+        self.assertIn("https://example.com/in-prog", res["streamPartialLinkText"])
+        self.assertTrue(res["streamPartialFormatsOk"])
+
+    def test_chat_view_live_streaming_markdown_memoization_and_cleanup(self):
+        chat_view_mod = (UI_DIR / "views" / "chat_view.js").as_posix()
+        script = f"""
+const timers = new Map();
+let timerSeq = 0;
+
+class El {{
+  constructor(tag, id = "") {{
+    this.localName = tag ? tag.toLowerCase() : "";
+    this.tagName = tag;
+    this.id = id;
+    this.className = "";
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.isConnected = true;
+    this.scrollTop = 0;
+    this.scrollHeight = 800;
+    this.clientHeight = 200;
+    this.replaceCount = 0;
+    this.classList = {{
+      contains: (c) => this.className.split(/\\s+/).includes(c),
+      add: (...cs) => {{
+        const cur = new Set(this.className ? this.className.split(/\\s+/) : []);
+        for (const c of cs) if (c) cur.add(c);
+        this.className = Array.from(cur).join(" ");
+      }},
+      toggle: (c, force) => {{
+        const cur = new Set(this.className ? this.className.split(/\\s+/) : []);
+        const want = force === undefined ? !cur.has(c) : Boolean(force);
+        if (want) cur.add(c);
+        else cur.delete(c);
+        this.className = Array.from(cur).join(" ");
+      }},
+    }};
+  }}
+  get childNodes() {{ return this.children; }}
+  get firstElementChild() {{ return this.children.find((c) => c instanceof El) || null; }}
+  get textContent() {{ return this.textDump(); }}
+  set textContent(val) {{ this.children = val ? [String(val)] : []; }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
+  removeEventListener() {{}}
+  remove() {{ this.isConnected = false; }}
+  focus() {{}}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof El) {{
+        if (item.localName === "#frag") this.children.push(...item.children);
+        else this.children.push(item);
+      }} else if (item !== null && item !== undefined) {{
+        this.children.push(String(item));
+      }}
+    }}
+  }}
+  replaceChildren(...items) {{
+    this.replaceCount++;
+    this.children = [];
+    this.append(...items);
+  }}
+  findAll(pred, out = []) {{
+    if (pred(this)) out.push(this);
+    for (const c of this.children) if (c instanceof El) c.findAll(pred, out);
+    return out;
+  }}
+  textDump() {{
+    return this.children.map((c) => (c instanceof El ? c.textDump() : String(c))).join("");
+  }}
+}}
+
+globalThis.Node = El;
+globalThis.navigator = {{
+  clipboard: {{ writeText: async () => {{}} }},
+}};
+globalThis.document = {{
+  hidden: false,
+  getElementById: () => null,
+  createElement: (t) => new El(t),
+  createElementNS: (_ns, t) => new El(t),
+  createTextNode: (s) => String(s),
+  createDocumentFragment: () => new El("#frag"),
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+globalThis.window = {{
+  matchMedia: () => ({{ matches: false }}),
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+globalThis.setTimeout = (fn) => {{
+  const id = ++timerSeq;
+  timers.set(id, fn);
+  return id;
+}};
+globalThis.clearTimeout = (id) => {{
+  timers.delete(id);
+}};
+
+import {{ createChatView }} from "{chat_view_mod}";
+
+const logEl = new El("main", "log");
+const chatView = createChatView(logEl, {{
+  onStartFreshWithDraft: () => {{}},
+  onOpenBudget: () => {{}},
+}});
+
+const turn = {{
+  prompt: "What is on in Ku-ring-gai?",
+  answer: "",
+  reasoning: "",
+  finalReasoning: "",
+  steps: [],
+  state: "waiting",
+  error: "",
+  usage: "",
+}};
+
+const view = chatView.appendTurn(turn, false, 0);
+const initialHidden = view.body.hidden;
+const initialReplaces = view.body.replaceCount;
+
+// 1. Mid-stream partial link while waiting: renders live without crashing or link flicker.
+turn.answer = "Check [Source: Ku-ring-gai Living](https://example.com/lo";
+chatView.paintProgress(turn, view);
+const partialRichClass = view.body.classList.contains("rich-reply");
+const partialAnchors = view.body.findAll((n) => n.localName === "a").length;
+const replacesAfterPartial = view.body.replaceCount;
+
+// 2. Complete link, formatting, blockquote, task list, and code block WHILE state === "waiting"!
+turn.answer = [
+  "Check [Source: Ku-ring-gai Living](https://example.com/news) with **bold**, _italic_, and snake_case_names.",
+  "",
+  "> Live quoted line",
+  "",
+  "- [x] Live checked task",
+  "",
+  "```py",
+  "print(42)",
+  "```",
+].join("\\n");
+chatView.paintProgress(turn, view);
+const waitingAnchors = view.body.findAll((n) => n.localName === "a").map((a) => ({{
+  href: a.attrs.href,
+  text: a.textDump(),
+  target: a.attrs.target,
+  rel: a.attrs.rel,
+}}));
+const waitingStrongs = view.body.findAll((n) => n.localName === "strong").map((n) => n.textDump());
+const waitingEms = view.body.findAll((n) => n.localName === "em").map((n) => n.textDump());
+const waitingBlockquotes = view.body.findAll((n) => n.localName === "blockquote").length;
+const waitingCheckboxes = view.body.findAll((n) => n.localName === "input").length;
+const replacesAfterStreaming = view.body.replaceCount;
+
+// 3. Memoization: repeated paintProgress with identical answer does NOT re-render body.
+turn.reasoning = "Updating reasoning only";
+chatView.paintProgress(turn, view);
+const replacesAfterNoopProgress = view.body.replaceCount;
+
+// Click Copy on streamed code block -> creates reset timer.
+const copyBtn1 = view.body.findAll((n) => n.classList.contains("code-copy"))[0];
+for (const fn of (copyBtn1.listeners.click || [])) fn();
+for (let i = 0; i < 4; i++) await Promise.resolve();
+const timersAfterCopy1 = timers.size;
+
+// 4. Streaming update cleans up previous clearCodeFeedback timer before re-rendering.
+turn.answer += "\\n\\nTail paragraph.";
+chatView.paintProgress(turn, view);
+const timersAfterStreamUpdate = timers.size;
+const replacesBeforeSettle = view.body.replaceCount;
+
+// 5. Memoization across paintProgress -> paintSettled with identical answer: ZERO redundant re-render!
+turn.state = "complete";
+chatView.paintSettled(turn, view, true);
+const replacesAfterSettle = view.body.replaceCount;
+
+// 6. Scroll-follow stability: follows when near bottom, stays put when user scrolled up.
+logEl.scrollTop = 600;
+logEl.scrollHeight = 800;
+logEl.clientHeight = 200;
+chatView.updateScroll(() => {{
+  logEl.scrollHeight = 920;
+}});
+const scrollAfterFollow = logEl.scrollTop;
+
+logEl.scrollTop = 120;
+chatView.updateScroll(() => {{
+  logEl.scrollHeight = 1040;
+}});
+const scrollWhenScrolledUp = logEl.scrollTop;
+
+// 7. Turn disposal clears active code feedback timer.
+const copyBtn2 = view.body.findAll((n) => n.classList.contains("code-copy"))[0];
+for (const fn of (copyBtn2.listeners.click || [])) fn();
+for (let i = 0; i < 4; i++) await Promise.resolve();
+const timersAfterCopy2 = timers.size;
+chatView.removeTurnView(view);
+const timersAfterDispose = timers.size;
+
+print(JSON.stringify({{
+  initialHidden,
+  initialReplaces,
+  partialRichClass,
+  partialAnchors,
+  replacesAfterPartial,
+  waitingAnchors,
+  waitingStrongs,
+  waitingEms,
+  waitingBlockquotes,
+  waitingCheckboxes,
+  replacesAfterStreaming,
+  replacesAfterNoopProgress,
+  timersAfterCopy1,
+  timersAfterStreamUpdate,
+  replacesBeforeSettle,
+  replacesAfterSettle,
+  scrollAfterFollow,
+  scrollWhenScrolledUp,
+  timersAfterCopy2,
+  timersAfterDispose,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertTrue(res["initialHidden"])
+        self.assertEqual(res["initialReplaces"], 0)
+        self.assertTrue(res["partialRichClass"])
+        self.assertEqual(res["partialAnchors"], 0)
+        self.assertEqual(res["replacesAfterPartial"], 1)
+        self.assertEqual(
+            res["waitingAnchors"],
+            [{
+                "href": "https://example.com/news",
+                "text": "Source: Ku-ring-gai Living",
+                "target": "_blank",
+                "rel": "noopener noreferrer",
+            }],
+        )
+        self.assertEqual(res["waitingStrongs"], ["bold"])
+        self.assertEqual(res["waitingEms"], ["italic"])
+        self.assertEqual(res["waitingBlockquotes"], 1)
+        self.assertEqual(res["waitingCheckboxes"], 1)
+        self.assertEqual(res["replacesAfterStreaming"], 2)
+        self.assertEqual(res["replacesAfterNoopProgress"], 2)
+        self.assertEqual(res["timersAfterCopy1"], 1)
+        self.assertEqual(res["timersAfterStreamUpdate"], 0)
+        self.assertEqual(res["replacesBeforeSettle"], 3)
+        self.assertEqual(res["replacesAfterSettle"], 3)
+        self.assertEqual(res["scrollAfterFollow"], 920)
+        self.assertEqual(res["scrollWhenScrolledUp"], 120)
+        self.assertEqual(res["timersAfterCopy2"], 1)
+        self.assertEqual(res["timersAfterDispose"], 0)
 
 
 if __name__ == "__main__":

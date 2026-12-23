@@ -108,6 +108,8 @@ export function createChatView(logEl, {
     if (!view) return;
     ++view.copyVersion;
     view.clearCodeFeedback?.();
+    view.clearCodeFeedback = null;
+    view.renderedAnswer = "";
     clearCopyTimer(view);
     view.turnLight?.destroy();
     destroyActivityBlock(view.activityBlock);
@@ -198,12 +200,32 @@ export function createChatView(logEl, {
     view.copyLabelEl.textContent = "Copy";
   }
 
+  function syncReplyBody(view, answer) {
+    const next = answer || "";
+    if (!next) {
+      if (view.renderedAnswer !== "" || view.clearCodeFeedback) {
+        view.clearCodeFeedback?.();
+        view.clearCodeFeedback = null;
+        view.body.replaceChildren();
+        view.renderedAnswer = "";
+      }
+      view.body.hidden = true;
+      return false;
+    }
+    view.body.hidden = false;
+    if (view.renderedAnswer !== next) {
+      view.clearCodeFeedback?.();
+      view.clearCodeFeedback = renderReply(view.body, next);
+      view.renderedAnswer = next;
+    }
+    latestReplyEl = view.reply;
+    return true;
+  }
+
   function paintProgress(turn, view) {
     view.turn = turn;
     const reduced = prefersReducedMotion();
     const isWaiting = turn.state === "waiting";
-    const hasAnswer = Boolean(turn.answer);
-
     const hasActivity = updateActivityBlock(view.activityBlock, turn, { reducedMotion: reduced });
 
     view.reply.classList.toggle("streaming", isWaiting);
@@ -211,11 +233,7 @@ export function createChatView(logEl, {
       view.reply.classList.toggle("partial", false);
       view.reply.classList.toggle("error", false);
     }
-    view.body.hidden = !hasAnswer;
-    view.body.textContent = turn.answer || "";
-    if (hasAnswer) {
-      latestReplyEl = view.reply;
-    }
+    const hasAnswer = syncReplyBody(view, turn.answer);
 
     const showWaitingIndicator = isWaiting && !hasAnswer && !hasActivity;
     view.activity.hidden = !showWaitingIndicator;
@@ -234,11 +252,6 @@ export function createChatView(logEl, {
     view.activity.hidden = true;
     view.turnLight.setActive(false);
 
-    if (turn.answer) {
-      view.clearCodeFeedback?.();
-      view.clearCodeFeedback = renderReply(view.body, turn.answer);
-      latestReplyEl = view.reply;
-    }
     const note = describeTurn(turn);
     view.notice.replaceChildren();
     view.notice.hidden = !note;
@@ -326,6 +339,7 @@ export function createChatView(logEl, {
       copyResetTimer: null,
       copyVersion: 0,
       clearCodeFeedback: null,
+      renderedAnswer: "",
       retryBtn: null,
       forkBtn: null,
       stats: null,
