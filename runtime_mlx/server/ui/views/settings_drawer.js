@@ -586,6 +586,7 @@ export function createSettingsDrawer({
       title: "Mail",
       action: mailBadgeHost,
       children: [
+        h("p", { className: "muted-note" }, "Requires Proton Mail Bridge on this Mac."),
         mailEnabledToggle.root,
         h("div", { className: "sampling-grid" }, mailHostField, mailPortField.root),
         mailTlsField.root,

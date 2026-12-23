@@ -67,6 +67,7 @@ export function createChatController({
   onConnectionChange,
   onTurnStart,
   onTurnProgress,
+  onActivityChange = null,
   onTurnSettled,
   onConversationCleared,
   onOpenBudget,
@@ -92,6 +93,27 @@ export function createChatController({
 
   function formatTurnUsage(usageRaw) {
     return formatUsageLine(usageRaw, { contextLength: modelContext });
+  }
+
+  function computeReplyPhase(turn) {
+    if (!turn || turn.state !== "waiting") return "";
+    const steps = Array.isArray(turn.steps) ? turn.steps : [];
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const results = Array.isArray(steps[i]?.results) ? steps[i].results : [];
+      for (let j = results.length - 1; j >= 0; j--) {
+        if (results[j]?.status === "running") return `tool:${results[j].name || ""}`;
+      }
+    }
+    if (!turn.answer && (turn.reasoning || turn.finalReasoning)) return "thinking";
+    return "working";
+  }
+
+  function notifyActivityPhase(reply) {
+    if (!reply || activeReply !== reply) return;
+    const nextPhase = computeReplyPhase(reply.turn);
+    if (nextPhase === reply.lastActivityPhase) return;
+    reply.lastActivityPhase = nextPhase;
+    if (typeof onActivityChange === "function") onActivityChange(nextPhase, reply.turn);
   }
 
   function sync() {
@@ -599,6 +621,7 @@ export function createChatController({
 
     activeReply = reply;
     sync();
+    notifyActivityPhase(reply);
     if (typeof onRunStateChange === "function") {
       onRunStateChange({ conversationId: reply.conversationId, runId: reply.runId, active: true });
     }
@@ -844,6 +867,7 @@ export function createChatController({
         );
       } else {
         paintNow(reply);
+        notifyActivityPhase(reply);
       }
       return;
     }
@@ -875,6 +899,7 @@ export function createChatController({
         }
         reply.last = performance.now();
         if (reply.first === null) reply.first = reply.last;
+        notifyActivityPhase(reply);
         schedulePaint(reply);
       } else if (data.channel === "content" && typeof data.text === "string") {
         if (data.text && reply.turn.thinkingDurationMs == null && reply.thinkingStarted != null && (reply.turn.reasoning || reply.turn.finalReasoning)) {
@@ -888,6 +913,7 @@ export function createChatController({
         reply.turn.answer += data.text;
         reply.last = performance.now();
         if (reply.first === null) reply.first = reply.last;
+        notifyActivityPhase(reply);
         schedulePaint(reply);
       }
       return;
@@ -937,6 +963,7 @@ export function createChatController({
       }
       reply.turn.answer = "";
       paintNow(reply);
+      notifyActivityPhase(reply);
       onTurnProgress?.(turns, { serverManaged: true });
       return;
     }
@@ -969,6 +996,7 @@ export function createChatController({
       target.error = typeof data.error === "string" ? data.error : null;
       target.details = data.details && typeof data.details === "object" ? data.details : null;
       paintNow(reply);
+      notifyActivityPhase(reply);
       onTurnProgress?.(turns, { serverManaged: true });
       return;
     }
@@ -1138,6 +1166,7 @@ export function createChatController({
         return;
       }
       paintNow(reply);
+      notifyActivityPhase(reply);
       if (typeof onRunStateChange === "function") {
         onRunStateChange({ conversationId: reply.conversationId, runId: reply.runId, active: true });
       }
@@ -1254,6 +1283,7 @@ export function createChatController({
               if (!content && !reasoning) continue;
               reply.last = performance.now();
               if (reply.first === null) reply.first = reply.last;
+              notifyActivityPhase(reply);
               schedulePaint(reply);
             }
           },
@@ -1329,6 +1359,7 @@ export function createChatController({
         reply.turn.finalReasoning = "";
         reply.turn.answer = "";
         paintNow(reply);
+        notifyActivityPhase(reply);
 
         let authRejected = false;
         await Promise.all(
@@ -1367,6 +1398,7 @@ export function createChatController({
               target.details = null;
             }
             paintNow(reply);
+            notifyActivityPhase(reply);
           }),
         );
 

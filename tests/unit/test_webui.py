@@ -849,7 +849,20 @@ class StubEl {{
     }}
   }}
   removeAttribute(k) {{ delete this.attrs[k]; }}
-  remove() {{ this.removed = true; }}
+  remove() {{
+    if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    this.parentNode = null;
+    this.removed = true;
+  }}
+  insertBefore(node, ref) {{
+    if (node instanceof StubEl) {{
+      if (node.parentNode) node.remove();
+      node.parentNode = this;
+    }}
+    const idx = this.children.indexOf(ref);
+    if (idx >= 0) this.children.splice(idx, 0, node);
+    else this.children.push(node);
+  }}
   addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
   removeEventListener() {{}}
   focus() {{}}
@@ -869,11 +882,20 @@ class StubEl {{
   }}
   append(...items) {{
     for (const item of items) {{
-      if (item instanceof StubEl) this.children.push(item);
-      else if (item !== null && item !== undefined) this.children.push(String(item));
+      if (item instanceof StubEl) {{
+        if (item.parentNode) item.remove();
+        item.parentNode = this;
+        this.children.push(item);
+      }} else if (item !== null && item !== undefined) {{
+        this.children.push(String(item));
+      }}
     }}
   }}
-  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+  replaceChildren(...items) {{
+    for (const c of this.children) if (c instanceof StubEl) c.parentNode = null;
+    this.children = [];
+    this.append(...items);
+  }}
   textDump() {{
     const parts = [];
     if (this.textContent) parts.push(this.textContent);
@@ -1901,7 +1923,20 @@ class StubEl {{
     if (k === "id") {{ this.id = String(v); byId.set(this.id, this); }}
   }}
   removeAttribute(k) {{ delete this.attrs[k]; }}
-  remove() {{ this.removed = true; }}
+  remove() {{
+    if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    this.parentNode = null;
+    this.removed = true;
+  }}
+  insertBefore(node, ref) {{
+    if (node instanceof StubEl) {{
+      if (node.parentNode) node.remove();
+      node.parentNode = this;
+    }}
+    const idx = this.children.indexOf(ref);
+    if (idx >= 0) this.children.splice(idx, 0, node);
+    else this.children.push(node);
+  }}
   addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
   removeEventListener() {{}}
   focus() {{}}
@@ -1921,11 +1956,20 @@ class StubEl {{
   }}
   append(...items) {{
     for (const item of items) {{
-      if (item instanceof StubEl) this.children.push(item);
-      else if (item !== null && item !== undefined) this.children.push(String(item));
+      if (item instanceof StubEl) {{
+        if (item.parentNode) item.remove();
+        item.parentNode = this;
+        this.children.push(item);
+      }} else if (item !== null && item !== undefined) {{
+        this.children.push(String(item));
+      }}
     }}
   }}
-  replaceChildren(...items) {{ this.children = []; this.append(...items); }}
+  replaceChildren(...items) {{
+    for (const c of this.children) if (c instanceof StubEl) c.parentNode = null;
+    this.children = [];
+    this.append(...items);
+  }}
 }}
 
 const byId = new Map();
@@ -3279,6 +3323,7 @@ click(navButtons[3]);
 const mobileViewAfterTap = shell.dataset.mobileView;
 const backHiddenInDetail = settings.el.querySelector(".settings-back").hidden;
 const mailPwdPlaceholder = settings.el.querySelector("#mailPassword").attrs.placeholder;
+const mailNotePresent = settings.el.textDump().includes("Requires Proton Mail Bridge on this Mac.");
 
 // Save Mail without typing password -> payload must omit password so server preserves saved one.
 const intPane = settings.el.querySelectorAll(".settings-pane")[3];
@@ -3353,6 +3398,7 @@ print(JSON.stringify({{
   mobileViewAfterTap,
   backHiddenInDetail,
   mailPwdPlaceholder,
+  mailNotePresent,
   patchedMail: patchedIntegrations[0]?.mail,
   testedConnector: testedIntegrations[0]?.connector,
   mobileViewAfterBack,
@@ -3373,6 +3419,7 @@ print(JSON.stringify({{
         self.assertEqual(res["mobileViewAfterTap"], "detail")
         self.assertFalse(res["backHiddenInDetail"])
         self.assertIn("Saved", res["mailPwdPlaceholder"])
+        self.assertTrue(res["mailNotePresent"])
         self.assertNotIn("password", res["patchedMail"])
         self.assertEqual(res["patchedMail"]["host"], "127.0.0.1")
         self.assertEqual(res["patchedMail"]["port"], 1143)
@@ -3622,6 +3669,258 @@ print(JSON.stringify({{
         self.assertTrue(res["editLastOk"])
         self.assertEqual(res["editingIdx"], 1)
         self.assertEqual(res["draftDuringEditLast"], "queued follow up")
+
+    def test_live_tab_title_transitions_across_thinking_tools_answering_and_background_ready(self):
+        app_mod = (UI_DIR / "app.js").as_posix()
+        script = f"""
+class StubEl {{
+  constructor(tag, id = "") {{
+    this.localName = tag ? tag.toLowerCase() : "";
+    this.tagName = tag;
+    this.id = id;
+    this.className = "";
+    this.attrs = {{}};
+    this.dataset = {{}};
+    this.children = [];
+    this.listeners = {{}};
+    this.hidden = false;
+    this.disabled = false;
+    this.readOnly = false;
+    this.value = "";
+    this.validity = {{ valid: true }};
+    this.valueAsNumber = NaN;
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 400;
+    this.classList = {{ add: () => {{}}, toggle: () => {{}} }};
+  }}
+  get firstElementChild() {{ return this.children[0] || null; }}
+  get lastElementChild() {{ return this.children[this.children.length - 1] || null; }}
+  get childElementCount() {{ return this.children.length; }}
+  get isConnected() {{ return true; }}
+  setAttribute(k, v) {{
+    this.attrs[k] = String(v);
+    if (k === "class") this.className = String(v);
+    if (k === "id") {{ this.id = String(v); byId.set(this.id, this); }}
+  }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
+  remove() {{
+    if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+    this.parentNode = null;
+    this.removed = true;
+  }}
+  insertBefore(node, ref) {{
+    if (node instanceof StubEl) {{
+      if (node.parentNode) node.remove();
+      node.parentNode = this;
+    }}
+    const idx = this.children.indexOf(ref);
+    if (idx >= 0) this.children.splice(idx, 0, node);
+    else this.children.push(node);
+  }}
+  addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }}
+  removeEventListener() {{}}
+  focus() {{}}
+  close() {{ this.open = false; }}
+  showModal() {{ this.open = true; }}
+  contains(t) {{ return t === this || this.children.some((c) => c instanceof StubEl && c.contains(t)); }}
+  querySelector(sel) {{
+    if (sel.startsWith("#")) return byId.get(sel.slice(1)) || null;
+    for (const c of this.children) {{
+      if (c instanceof StubEl) {{
+        if (sel.startsWith(".") && c.className.split(" ").includes(sel.slice(1))) return c;
+        const nested = c.querySelector(sel);
+        if (nested) return nested;
+      }}
+    }}
+    return null;
+  }}
+  append(...items) {{
+    for (const item of items) {{
+      if (item instanceof StubEl) {{
+        if (item.parentNode) item.remove();
+        item.parentNode = this;
+        this.children.push(item);
+      }} else if (item !== null && item !== undefined) {{
+        this.children.push(String(item));
+      }}
+    }}
+  }}
+  replaceChildren(...items) {{
+    for (const c of this.children) if (c instanceof StubEl) c.parentNode = null;
+    this.children = [];
+    this.append(...items);
+  }}
+}}
+
+const byId = new Map();
+for (const id of ["app", "topbar-root", "gate-root", "log", "composer-root", "overlays-root", "toast-root", "announcer"]) {{
+  byId.set(id, new StubEl("div", id));
+}}
+
+const docListeners = {{}};
+const titleHistory = [];
+let rawTitle = "lamq6";
+
+globalThis.Node = StubEl;
+globalThis.HTMLElement = StubEl;
+globalThis.window = {{
+  location: {{ protocol: "https:", hostname: "mac.tailnet.ts.net", href: "https://mac.tailnet.ts.net/", search: "" }},
+  history: {{ replaceState: () => {{}} }},
+  addEventListener: () => {{}},
+  removeEventListener: () => {{}},
+}};
+globalThis.document = {{
+  documentElement: new StubEl("html"),
+  hidden: false,
+  activeElement: null,
+  get title() {{ return rawTitle; }},
+  set title(v) {{
+    rawTitle = String(v);
+    if (titleHistory[titleHistory.length - 1] !== rawTitle) titleHistory.push(rawTitle);
+  }},
+  getElementById: (id) => byId.get(id) || null,
+  querySelector: () => null,
+  createElement: (tag) => new StubEl(tag),
+  createElementNS: (_ns, tag) => new StubEl(tag),
+  createTextNode: (t) => String(t),
+  createDocumentFragment: () => new StubEl("#fragment"),
+  addEventListener: (t, fn) => {{ (docListeners[t] ||= []).push(fn); }},
+  removeEventListener: () => {{}},
+}};
+globalThis.AbortController = class {{
+  constructor() {{ this.signal = {{ aborted: false }}; }}
+  abort() {{ this.signal.aborted = true; }}
+}};
+globalThis.sessionStorage = {{ getItem: () => null, setItem: () => {{}}, removeItem: () => {{}} }};
+globalThis.localStorage = {{ getItem: () => null, setItem: () => {{}}, removeItem: () => {{}} }};
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {{}};
+globalThis.queueMicrotask = (fn) => fn();
+globalThis.performance = {{ now: () => 1000 }};
+globalThis.requestAnimationFrame = (fn) => {{ fn(); return 1; }};
+globalThis.cancelAnimationFrame = () => {{}};
+globalThis.TextDecoder = class {{ decode(v) {{ return v; }} }};
+
+const streamQueue = [];
+let streamWaiter = null;
+function pushFrame(text) {{
+  if (streamWaiter) {{
+    const resolve = streamWaiter;
+    streamWaiter = null;
+    resolve({{ value: text, done: false }});
+  }} else {{
+    streamQueue.push(text);
+  }}
+}}
+
+globalThis.fetch = async (path, init = {{}}) => {{
+  const method = init.method || "GET";
+  if (path.startsWith("/v1/runs/run_title/events")) {{
+    return {{
+      ok: true,
+      status: 200,
+      headers: {{ get: () => "text/event-stream" }},
+      body: {{
+        getReader: () => ({{
+          read: () => {{
+            if (streamQueue.length) return Promise.resolve({{ value: streamQueue.shift(), done: false }});
+            return new Promise((resolve) => {{ streamWaiter = resolve; }});
+          }},
+          cancel: async () => {{}},
+        }}),
+      }},
+    }};
+  }}
+  let payload;
+  if (path === "/v1/status") {{
+    payload = {{ status: "ready", phase: "ready", model: "Qwen4-14.0GB", model_id: "Qwen4-14.0GB", management_enabled: true }};
+  }} else if (path === "/v1/models") {{
+    payload = {{ data: [{{ id: "Qwen4-14.0GB", context_length: 262144 }}] }};
+  }} else if (path === "/v1/tools") {{
+    payload = {{ object: "list", web_search_ready: true, tools: [], openai_tools: [] }};
+  }} else if (path === "/v1/settings") {{
+    payload = {{ management_enabled: true, capacity: 100, reasoning_effort: "high", available_reasoning_efforts: ["off", "low", "high", "xhigh"] }};
+  }} else if (path === "/v1/integrations") {{
+    payload = {{ mail: {{ enabled: false }}, folders: {{ enabled: false, folders: [] }} }};
+  }} else if (path.startsWith("/v1/conversations?")) {{
+    payload = {{ object: "list", data: [], total: 0 }};
+  }} else if (path === "/v1/conversations" && method === "POST") {{
+    payload = {{ id: "c_title", title: "Turramurra pizza", updated_at: 1750000000, messages: [], has_active_run: false }};
+  }} else if (path === "/v1/conversations/c_title/runs" && method === "POST") {{
+    payload = {{ run_id: "run_title", conversation_id: "c_title", status: "running", seq: 0, round: 0, prompt: "Best pizza?", answer: "", reasoning: "", final_reasoning: "", steps: [] }};
+  }} else if (path === "/v1/conversations/c_title") {{
+    payload = {{ id: "c_title", title: "Turramurra pizza", updated_at: 1750000001, messages: [], has_active_run: false }};
+  }} else {{
+    payload = {{}};
+  }}
+  return {{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "application/json" }},
+    json: async () => payload,
+  }};
+}};
+
+await import("{app_mod}");
+for (let i = 0; i < 20; i++) await Promise.resolve();
+
+const inputEl = byId.get("input");
+inputEl.value = "Best pizza?";
+for (const fn of (inputEl.listeners.input || [])) fn({{ target: inputEl }});
+const formEl = byId.get("form");
+for (const fn of (formEl.listeners.submit || [])) fn({{ preventDefault() {{}} }});
+for (let i = 0; i < 16; i++) await Promise.resolve();
+
+// Round 0 reasoning delta -> ● Thinking · lamq6
+pushFrame('id: 1\\nevent: delta\\ndata: {{"round":0,"channel":"reasoning","text":"Checking local ratings"}}\\n\\n');
+for (let i = 0; i < 8; i++) await Promise.resolve();
+const titleWhileThinking = document.title;
+
+// Tool start -> ● Searching · lamq6
+pushFrame(`id: 2\\nevent: tool_start\\ndata: ${{JSON.stringify({{ step_index: 0, call_id: "tc_1", name: "web_search", arguments: '{{"query":"pizza"}}' }})}}\\n\\n`);
+for (let i = 0; i < 8; i++) await Promise.resolve();
+const titleWhileSearching = document.title;
+
+// Tool finish + Round 1 reasoning -> ● Thinking · lamq6
+pushFrame('id: 3\\nevent: tool_result\\ndata: {{"step_index":0,"call_id":"tc_1","name":"web_search","ok":true,"content":"[]"}}\\n\\n');
+pushFrame('id: 4\\nevent: delta\\ndata: {{"round":1,"channel":"reasoning","text":"Comparing results"}}\\n\\n');
+for (let i = 0; i < 8; i++) await Promise.resolve();
+const titleWhileThinkingAgain = document.title;
+
+// First content delta -> ● Working · lamq6
+pushFrame('id: 5\\nevent: delta\\ndata: {{"round":1,"channel":"content","text":"Farina Pizzeria is top rated."}}\\n\\n');
+for (let i = 0; i < 8; i++) await Promise.resolve();
+const titleWhileAnswering = document.title;
+
+// Settle while backgrounded -> ✓ Ready · lamq6, then visibilitychange -> Turramurra pizza · lamq6
+document.hidden = true;
+pushFrame('id: 6\\nevent: done\\ndata: {{"run_id":"run_title","status":"completed","finish_reason":"stop"}}\\n\\n');
+for (let i = 0; i < 12; i++) await Promise.resolve();
+const titleWhenBackgroundReady = document.title;
+
+document.hidden = false;
+for (const fn of (docListeners.visibilitychange || [])) fn();
+for (let i = 0; i < 8; i++) await Promise.resolve();
+const titleAfterVisible = document.title;
+
+print(JSON.stringify({{
+  titleWhileThinking,
+  titleWhileSearching,
+  titleWhileThinkingAgain,
+  titleWhileAnswering,
+  titleWhenBackgroundReady,
+  titleAfterVisible,
+  titleHistory,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["titleWhileThinking"], "● Thinking · lamq6")
+        self.assertEqual(res["titleWhileSearching"], "● Searching · lamq6")
+        self.assertEqual(res["titleWhileThinkingAgain"], "● Thinking · lamq6")
+        self.assertEqual(res["titleWhileAnswering"], "● Working · lamq6")
+        self.assertEqual(res["titleWhenBackgroundReady"], "✓ Ready · lamq6")
+        self.assertEqual(res["titleAfterVisible"], "Turramurra pizza · lamq6")
 
 
 if __name__ == "__main__":

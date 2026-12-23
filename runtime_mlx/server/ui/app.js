@@ -601,6 +601,7 @@ const chat = createChatController({
     syncDocumentTitle(store.get());
     if (!serverManaged) enqueuePersistConversation(turns, { createIfMissing: false });
   },
+  onActivityChange: () => syncDocumentTitle(store.get()),
   onTurnSettled: (turns, _turn, meta = {}) => {
     if (document.hidden) {
       backgroundReady = true;
