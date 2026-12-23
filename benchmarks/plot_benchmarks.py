@@ -98,44 +98,61 @@ def _font(size: float, weight: str) -> ImageFont.FreeTypeFont:
     return font
 
 
-# Official Mistral sitting pixel mascot (13x13 grid from mistral.ai/images/cat/cat-sitting-*.gif).
-MISTRAL_MASCOT = (
-    "...A...A.....",
-    "...AA.AA.....",
-    "...AAAAA.....",
-    "...ABABA.....",
-    "..AAABAAA....",
-    "....CCCC.....",
-    "....ADAAA....",
-    "....AAAAA...A",
-    "....AAAAAA..A",
-    "....AAAAAA..A",
-    "...AAAAAAA.A.",
-    "...AAAAAAA.A.",
-    "AAAAAAAAAAA..",
+# Official Mistral 5 Nano pixel icon (Icon-Model-M5 nano.svg, viewBox 0 0 160 160, bbox 28..132 x 16..144).
+MISTRAL5_NANO_ICON_BBOX = (28, 16, 104, 128)
+MISTRAL5_NANO_ICON_RECTS: tuple[tuple[int, int, int, int, str], ...] = (
+    # Fox ears and head
+    (44, 16, 8, 8, "#FF6529"),
+    (76, 16, 8, 8, "#FF6529"),
+    (44, 24, 8, 8, "#FF8204"),
+    (52, 24, 8, 8, "#FF6529"),
+    (68, 24, 8, 8, "#FF6529"),
+    (76, 24, 8, 8, "#FF8204"),
+    (44, 32, 40, 8, "#FF8204"),
+    (44, 40, 8, 8, "#FF8204"),
+    (52, 40, 8, 8, "#171722"),
+    (60, 40, 8, 8, "#FF8204"),
+    (68, 40, 8, 8, "#171722"),
+    (76, 40, 8, 8, "#FF8204"),
+    (36, 48, 24, 8, "#FF8204"),
+    (60, 48, 8, 8, "#171722"),
+    (68, 48, 24, 8, "#FF8204"),
+    # Collar
+    (51, 56, 26, 8, "#FA500F"),
+    # Green mug body, handle, and shading
+    (28, 64, 72, 64, "#76B900"),
+    (28, 128, 64, 8, "#76B900"),
+    (100, 64, 8, 64, "#648E00"),
+    (108, 80, 16, 8, "#648E00"),
+    (124, 88, 8, 24, "#648E00"),
+    (108, 112, 16, 8, "#648E00"),
+    (92, 128, 16, 8, "#648E00"),
+    (36, 136, 64, 8, "#648E00"),
+    # Mug "M" emblem
+    (44, 80, 8, 8, "#648E00"),
+    (76, 80, 8, 8, "#648E00"),
+    (44, 88, 16, 8, "#648E00"),
+    (68, 88, 16, 8, "#648E00"),
+    (44, 96, 40, 8, "#648E00"),
+    (44, 104, 8, 8, "#648E00"),
+    (60, 104, 8, 8, "#648E00"),
+    (76, 104, 8, 8, "#648E00"),
+    (36, 112, 24, 8, "#648E00"),
+    (68, 112, 24, 8, "#648E00"),
 )
 
 
-def _draw_mistral_mascot(
-    draw: ImageDraw.ImageDraw, x: float, y: float, cell: float, palette: Palette
-) -> float:
-    colours = {
-        "A": palette.ink,
-        "B": palette.background,
-        "C": "#FA500F",
-        "D": "#FFC800",
-    }
-    step = round(cell * SCALE)
+def _draw_mistral_mascot(draw: ImageDraw.ImageDraw, x: float, y: float, height: float) -> float:
+    bx, by, bw, bh = MISTRAL5_NANO_ICON_BBOX
+    unit = round((height * SCALE) / (bh / 8)) / 8
     x0, y0 = round(x * SCALE), round(y * SCALE)
-    for row_idx, row in enumerate(MISTRAL_MASCOT):
-        for col_idx, ch in enumerate(row):
-            colour = colours.get(ch)
-            if colour is None:
-                continue
-            rx = x0 + col_idx * step
-            ry = y0 + row_idx * step
-            draw.rectangle((rx, ry, rx + step - 1, ry + step - 1), fill=colour)
-    return len(MISTRAL_MASCOT[0]) * step / SCALE
+    for rx, ry, rw, rh, colour in MISTRAL5_NANO_ICON_RECTS:
+        px0 = x0 + round((rx - bx) * unit)
+        py0 = y0 + round((ry - by) * unit)
+        px1 = x0 + round((rx - bx + rw) * unit) - 1
+        py1 = y0 + round((ry - by + rh) * unit) - 1
+        draw.rectangle((px0, py0, px1, py1), fill=colour)
+    return (bw * unit) / SCALE
 
 
 def render_chart(
@@ -178,12 +195,13 @@ def render_chart(
     title_x = left
     sub_size = 16
     if show_mistral_mascot:
-        cell = 3.5 if narrow else 4.0
-        mascot_y = 29.0 if narrow else 26.0
-        mascot_w = _draw_mistral_mascot(draw, left, mascot_y, cell, palette)
+        icon_h = 52.0 if narrow else 60.0
+        mascot_y = 24.0 if narrow else 22.0
+        mascot_w = _draw_mistral_mascot(draw, left, mascot_y, icon_h)
         title_x = left + mascot_w + (12 if narrow else 16)
-        if narrow and _font(sub_size, "Regular").getlength(subtitle) / SCALE > (right - title_x):
-            sub_size = 14.5
+        max_sub_w = right - title_x
+        while sub_size > 11.5 and _font(sub_size, "Regular").getlength(subtitle) / SCALE > max_sub_w:
+            sub_size = round(sub_size - 0.5, 1)
     label(title_x, 36, "LamQ6 vs upstream", 28, "Semibold")
     label(title_x, 70, subtitle, sub_size, colour=palette.muted)
     legend = (("LamQ6", palette.accent), (upstream_name, palette.ink))
@@ -243,7 +261,7 @@ def render_mistral5_charts(out_path: Path = MISTRAL5_OUT_PATH) -> None:
     kwargs = dict(
         lamq6=MISTRAL5_LAMQ6,
         upstream=MISTRAL5_UPSTREAM,
-        subtitle="Mistral 5 Nano  ·  24 GB  ·  M6 Mac mini, 24 GB",
+        subtitle="Mistral 5 Nano  ·  10.8 GB split (24 GB quant)  ·  M6 Mac mini, 24 GB",
         upstream_name="Upstream 2de6663",
         missing_label="—",
         missing_muted=True,
