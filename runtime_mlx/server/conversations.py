@@ -287,8 +287,10 @@ class ConversationStore:
 
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        if self._closed:
+            raise RuntimeError("ConversationStore is closed")
         if self._is_memory:
-            if self._closed or self._mem_conn is None:
+            if self._mem_conn is None:
                 raise RuntimeError("ConversationStore is closed")
             yield self._mem_conn
             return
@@ -304,6 +306,8 @@ class ConversationStore:
     def close(self) -> None:
         """Close any open in-memory connection or cleanly checkpoint WAL on shutdown."""
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
             if self._mem_conn is not None:
                 try:

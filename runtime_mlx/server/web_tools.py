@@ -91,6 +91,7 @@ _BLOCKED_V4_NETS: tuple[ipaddress.IPv4Network, ...] = (
 )
 
 _BLOCKED_V6_NETS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("::/96"),  # Unspecified, loopback ::1, and deprecated IPv4-compatible IPv6
     ipaddress.IPv6Network("::/128"),
     ipaddress.IPv6Network("::1/128"),
     ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64 well-known
@@ -102,6 +103,11 @@ _BLOCKED_V6_NETS: tuple[ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network("fec0::/10"),  # Deprecated site-local
     ipaddress.IPv6Network("ff00::/8"),  # Multicast
 )
+
+_STRIPPED_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset({
+    "LAMQ_API_KEY",
+    "BXS_SERVE_TOKEN",
+})
 
 _DOMAIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -1288,6 +1294,12 @@ def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
             pass
 
 
+def _sanitized_subprocess_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    """Return a child process env stripped of server secrets (`LAMQ_API_KEY`, `BXS_SERVE_TOKEN`)."""
+    source = os.environ if env is None else env
+    return {k: v for k, v in source.items() if k not in _STRIPPED_SUBPROCESS_ENV_KEYS}
+
+
 def _run_subprocess_cancellable(
     argv: list[str],
     *,
@@ -1297,7 +1309,7 @@ def _run_subprocess_cancellable(
 ) -> tuple[int, bytes, bytes]:
     """Run a subprocess with selector-based pipe draining, 50ms cancel polling, and zero extra threads."""
     _check_cancelled(cancel_event)
-    proc_env = dict(env) if env is not None else None
+    proc_env = _sanitized_subprocess_env(env)
     try:
         proc = subprocess.Popen(
             argv,

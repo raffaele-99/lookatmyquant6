@@ -259,6 +259,26 @@ def test_in_memory_store() -> None:
     with ConversationStore(":memory:") as store:
         c = store.create_conversation({"messages": [{"role": "user", "content": "Hello memory"}]})
         assert store.get_conversation(c["id"])["title"] == "Hello memory"
+    with pytest.raises(RuntimeError, match="closed"):
+        store.list_conversations()
+
+
+def test_closed_file_backed_store_rejects_operations_and_double_close_is_safe(tmp_path: Path) -> None:
+    store = ConversationStore(tmp_path / "closed.sqlite3")
+    created = store.create_conversation({"title": "Before close"})
+    cid = created["id"]
+    store.close()
+    store.close()  # Idempotent second close
+
+    for op in (
+        lambda: store.list_conversations(),
+        lambda: store.create_conversation({}),
+        lambda: store.get_conversation(cid),
+        lambda: store.update_conversation(cid, {"title": "After close"}),
+        lambda: store.delete_conversation(cid),
+    ):
+        with pytest.raises(RuntimeError, match="closed"):
+            op()
 
 
 def test_concurrent_crud_and_zero_fd_or_thread_leaks(tmp_path: Path) -> None:

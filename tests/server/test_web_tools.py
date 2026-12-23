@@ -518,6 +518,9 @@ def test_web_search_validation_and_truncation(tmp_path: Path) -> None:
         "http://[ff02::1]/",
         "http://[::ffff:127.0.0.1]/",
         "http://[::ffff:100.64.0.1]/",
+        "http://[::127.0.0.1]/",  # Deprecated IPv4-compatible IPv6 (::/96)
+        "http://[::169.254.169.254]/",  # Deprecated IPv4-compatible IPv6 IMDS
+        "http://[::10.0.0.1]/",  # Deprecated IPv4-compatible IPv6 RFC1918
         "http://[64:ff9b::127.0.0.1]/",  # NAT64 embedding loopback
         "http://[2002:7f00:0001::1]/",  # 6to4 embedding loopback
         "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",  # Teredo
@@ -871,4 +874,114 @@ def test_executor_concurrency_limit_returns_429() -> None:
             assert ei.value.status == 429
     finally:
         ex._sem.release()
+
+
+def test_cli_subprocess_strips_server_secrets_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    env_dump = tmp_path / "env.json"
+    fake_cli = tmp_path / "bxs"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os\n"
+        f"open({str(env_dump)!r}, 'w').write(json.dumps(dict(os.environ)))\n"
+        "print(json.dumps([{'title': 'OK', 'url': 'https://example.com'}]))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+    # Case 1: production default (`config.env is None`) inherits os.environ EXCEPT stripped secrets
+    monkeypatch.setenv("LAMQ_API_KEY", "server-admin-secret-xyz")
+    monkeypatch.setenv("BXS_SERVE_TOKEN", "bxs-serve-secret-xyz")
+    monkeypatch.setenv("LAMQ_SEARCH_BACKEND", "bxs_cli")
+    monkeypatch.setenv("SAFE_MARKER_ENV", "keep-me")
+    ex_default = WebToolExecutor(
+        WebToolsConfig(
+            env=None,
+            which=lambda name: str(fake_cli) if name == "bxs" else None,
+            bx_config_path=None,
+        )
+    )
+    res1 = ex_default.execute("web_search", {"query": "test"})
+    assert res1["ok"] is True
+    seen1 = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert "LAMQ_API_KEY" not in seen1
+    assert "BXS_SERVE_TOKEN" not in seen1
+    assert seen1.get("SAFE_MARKER_ENV") == "keep-me"
+
+    # Case 2: explicit `config.env` also strips secrets for `bx_cli`
+    ex_bx = WebToolExecutor(
+        WebToolsConfig(
+            env={
+                "LAMQ_SEARCH_BACKEND": "bx_cli",
+                "LAMQ_API_KEY": "server-admin-secret-abc",
+                "BXS_SERVE_TOKEN": "bxs-serve-secret-abc",
+                "BRAVE_SEARCH_API_KEY": "brave-key-for-bx",
+            },
+            which=lambda name: str(fake_cli) if name == "bx" else None,
+            bx_config_path=None,
+        )
+    )
+    res2 = ex_bx.execute("web_search", {"query": "test"})
+    assert res2["ok"] is True
+    seen2 = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert "LAMQ_API_KEY" not in seen2
+    assert "BXS_SERVE_TOKEN" not in seen2
+    assert seen2.get("BRAVE_SEARCH_API_KEY") == "brave-key-for-bx"
+
+
+def test_search_backend_errors_never_echo_api_key_or_token() -> None:
+    brave_secret = "BSA_TOP_SECRET_NEVER_ECHO_999"
+    serve_secret = "BXS_SERVE_TOP_SECRET_888"
+
+    class FailStub(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            body = b'{"error":"invalid subscription token"}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            body = b"forbidden"
+            self.send_response(403)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with _LocalHTTPFixture(FailStub) as srv:
+        ex_brave = WebToolExecutor(
+            WebToolsConfig(
+                env={
+                    "BRAVE_SEARCH_API_KEY": brave_secret,
+                    "BRAVE_SEARCH_BASE_URL": f"http://127.0.0.1:{srv.port}",
+                },
+                which=lambda _n: None,
+                bx_config_path=None,
+            )
+        )
+        res_brave = ex_brave.execute("web_search", {"query": "test"})
+        assert res_brave["ok"] is False
+        assert brave_secret not in json.dumps(res_brave)
+
+        ex_bxs = WebToolExecutor(
+            WebToolsConfig(
+                env={
+                    "BXS_SERVE_URL": f"http://127.0.0.1:{srv.port}/",
+                    "BXS_SERVE_TOKEN": serve_secret,
+                },
+                which=lambda _n: None,
+                bx_config_path=None,
+            )
+        )
+        res_bxs = ex_bxs.execute("web_search", {"query": "test"})
+        assert res_bxs["ok"] is False
+        assert serve_secret not in json.dumps(res_bxs)
+
 
