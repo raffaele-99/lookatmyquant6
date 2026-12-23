@@ -1,8 +1,15 @@
-import { h, icon } from "../lib/dom.js";
+import { createActivityLight, h, icon, prismMark } from "../lib/dom.js";
 import { renderReply } from "../lib/markdown.js";
-import { Button, ToolDisclosure, updateToolDisclosure } from "../primitives/index.js";
+import { prefersReducedMotion } from "../lib/viewport.js";
+import {
+  Button,
+  ToolDisclosure,
+  destroyToolDisclosure,
+  updateToolDisclosure,
+} from "../primitives/index.js";
 
-const SCROLL_UP_THRESHOLD = 48;
+const SCROLL_SHOW_THRESHOLD = 48;
+const SCROLL_HIDE_THRESHOLD = 32;
 
 function hasRunningTool(turn) {
   if (!Array.isArray(turn?.steps)) return false;
@@ -18,12 +25,14 @@ export function describeTurn(turn) {
       if (turn.contextLimit) return "Context limit reached.";
       return turn.answer.trim() ? "Partial reply — token limit reached." : "Token limit reached before reply.";
     case "stopped":
+    case "cancelled":
       return "Stopped.";
     case "reloaded":
       return "Page reloaded before the reply finished.";
     case "empty":
       return "No reply returned.";
     case "interrupted":
+    case "error":
       return turn.error || "Connection interrupted.";
     default:
       return "";
@@ -31,16 +40,56 @@ export function describeTurn(turn) {
 }
 
 export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onScrollStateChange = null }) {
-  const emptyEl = h("div", { id: "empty", className: "column chat-empty-wrap", hidden: true });
+  const emptyEl = h(
+    "div",
+    { id: "empty", className: "column chat-empty-wrap", hidden: true },
+    prismMark("empty-prism"),
+  );
   const msgsEl = h("div", { id: "msgs", className: "column chat-messages" });
-  logEl.replaceChildren(emptyEl, msgsEl);
+  const tailEl = h("div", { className: "chat-tail", "aria-hidden": "true" });
+  logEl.replaceChildren(emptyEl, msgsEl, tailEl);
 
   let latestReplyEl = null;
   let scrolledUp = false;
+  let emptyAnim = null;
+  const activeViews = new Set();
+
+  function cancelEmptyAnim() {
+    if (emptyAnim) {
+      try {
+        emptyAnim.cancel();
+      } catch {
+        // Ignore.
+      }
+      emptyAnim = null;
+    }
+  }
+
+  function destroyTurnView(view) {
+    if (!view) return;
+    activeViews.delete(view);
+    view.thinkLight?.destroy();
+    view.turnLight?.destroy();
+    if (view.toolChips) {
+      for (const chip of view.toolChips.values()) {
+        destroyToolDisclosure(chip);
+      }
+      view.toolChips.clear();
+    }
+  }
+
+  function destroyAllTurnViews() {
+    for (const view of [...activeViews]) {
+      destroyTurnView(view);
+    }
+    activeViews.clear();
+  }
 
   function computeScrolledUp() {
     if (!latestReplyEl) return false;
-    return logEl.scrollHeight - logEl.clientHeight - logEl.scrollTop > SCROLL_UP_THRESHOLD;
+    const gap = logEl.scrollHeight - logEl.clientHeight - logEl.scrollTop;
+    if (!scrolledUp) return gap > SCROLL_SHOW_THRESHOLD;
+    return gap >= SCROLL_HIDE_THRESHOLD;
   }
 
   function syncScrollState() {
@@ -55,7 +104,7 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
   window.addEventListener("resize", syncScrollState, { passive: true });
 
   function updateScroll(change) {
-    const follow = logEl.scrollHeight - logEl.clientHeight - logEl.scrollTop < 32;
+    const follow = logEl.scrollHeight - logEl.clientHeight - logEl.scrollTop < SCROLL_HIDE_THRESHOLD;
     change();
     if (follow) logEl.scrollTop = logEl.scrollHeight;
     syncScrollState();
@@ -95,6 +144,7 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
 
     for (const [key, chip] of view.toolChips.entries()) {
       if (!seen.has(key)) {
+        destroyToolDisclosure(chip);
         chip.remove();
         view.toolChips.delete(key);
       }
@@ -103,20 +153,50 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
   }
 
   function paintProgress(turn, view) {
-    view.think.hidden = !turn.reasoning;
+    const reduced = prefersReducedMotion();
+    const isWaiting = turn.state === "waiting";
+    const runningTools = hasRunningTool(turn);
+    const hasReasoning = Boolean(turn.reasoning);
+    const hasAnswer = Boolean(turn.answer);
+
+    view.think.hidden = !hasReasoning;
     view.reasoning.textContent = turn.reasoning || "";
+
+    const activeThinking = isWaiting && hasReasoning && !hasAnswer && !runningTools;
+    if (activeThinking) {
+      view.think.dataset.thinking = "true";
+    } else {
+      delete view.think.dataset.thinking;
+    }
+    view.thinkLight.el.hidden = !activeThinking;
+    view.thinkLight.setActive(activeThinking, { reducedMotion: reduced });
+
     syncTools(turn, view);
-    view.reply.classList.toggle("streaming", turn.state === "waiting");
-    view.body.hidden = !turn.answer;
+    view.reply.classList.toggle("streaming", isWaiting);
+    view.body.hidden = !hasAnswer;
     view.body.textContent = turn.answer || "";
-    const note = turn.answer ? "" : describeTurn(turn);
-    view.notice.hidden = !note;
-    view.notice.textContent = note;
+    if (hasAnswer) {
+      latestReplyEl = view.reply;
+    }
+
+    const showWaitingIndicator = isWaiting && !hasAnswer && !runningTools && !activeThinking;
+    view.activity.hidden = !showWaitingIndicator;
+    view.turnLight.setActive(showWaitingIndicator, { reducedMotion: reduced });
+    view.activityText.textContent = showWaitingIndicator ? "Waiting…" : "";
+
+    view.notice.hidden = true;
+    view.notice.textContent = "";
     view.stats.hidden = true;
   }
 
   function paintSettled(turn, view, hasCompleteTurns) {
     paintProgress(turn, view);
+    delete view.think.dataset.thinking;
+    view.thinkLight.el.hidden = true;
+    view.thinkLight.setActive(false);
+    view.activity.hidden = true;
+    view.turnLight.setActive(false);
+
     if (turn.answer) {
       renderReply(view.body, turn.answer);
       latestReplyEl = view.reply;
@@ -149,7 +229,10 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
       }
     }
     view.reply.classList.toggle("partial", Boolean(note && turn.answer.trim()));
-    view.reply.classList.toggle("error", turn.state === "interrupted" || turn.state === "empty");
+    view.reply.classList.toggle(
+      "error",
+      turn.state === "interrupted" || turn.state === "error" || turn.state === "empty",
+    );
     view.statsValue.textContent = turn.usage || "";
     view.stats.hidden = !turn.usage;
     syncScrollState();
@@ -158,14 +241,19 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
   function appendTurn(turn, hasCompleteTurns) {
     const prompt = h("article", { className: "msg user", "aria-label": "You" }, turn.prompt);
     const reasoning = h("div", { className: "reasoning-text" });
+    const thinkLight = createActivityLight({ className: "think-light", period: 2000 });
+    thinkLight.el.hidden = true;
     const think = h(
       "details",
       { className: "think" },
-      h("summary", null, "Reasoning", icon("chevron", "icon--sm disclosure__chevron")),
+      h("summary", null, thinkLight.el, "Reasoning", icon("chevron", "icon--sm disclosure__chevron")),
       reasoning,
     );
     const tools = h("div", { className: "tool-list", hidden: true });
     const body = h("div", { className: "body" });
+    const turnLight = createActivityLight({ period: 1600 });
+    const activityText = h("span", { className: "turn-activity__text" });
+    const activity = h("div", { className: "turn-activity", hidden: true }, turnLight.el, activityText);
     const notice = h("div", { className: "notice" });
     const statsValue = h("div", { className: "stats-value" });
     const stats = h(
@@ -180,31 +268,87 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
       think,
       tools,
       body,
+      activity,
       notice,
       stats,
     );
 
     msgsEl.append(prompt, reply);
-    const view = { prompt, reply, think, reasoning, tools, toolChips: new Map(), body, notice, stats, statsValue };
+    const view = {
+      prompt,
+      reply,
+      think,
+      thinkLight,
+      reasoning,
+      tools,
+      toolChips: new Map(),
+      body,
+      activity,
+      turnLight,
+      activityText,
+      notice,
+      stats,
+      statsValue,
+    };
+    activeViews.add(view);
     if (turn.state === "waiting") paintProgress(turn, view);
     else paintSettled(turn, view, hasCompleteTurns);
     logEl.tabIndex = msgsEl.firstElementChild ? 0 : -1;
     return view;
   }
 
+  function syncEmpty({ connection, turnCount }) {
+    const shouldShow = connection === "ready" && turnCount === 0;
+    const wasHidden = emptyEl.hidden;
+    emptyEl.hidden = !shouldShow;
+    logEl.tabIndex = msgsEl.firstElementChild ? 0 : -1;
+
+    if (!shouldShow) {
+      cancelEmptyAnim();
+      return;
+    }
+    if (wasHidden && !prefersReducedMotion() && typeof emptyEl.animate === "function") {
+      cancelEmptyAnim();
+      try {
+        const anim = emptyEl.animate(
+          [{ opacity: 0 }, { opacity: 1 }],
+          { duration: 320, easing: "cubic-bezier(0.16, 1, 0.30, 1)", fill: "both" },
+        );
+        emptyAnim = anim;
+        anim.onfinish = () => {
+          if (emptyAnim !== anim) return;
+          emptyAnim = null;
+          try {
+            anim.cancel();
+          } catch {
+            // Ignore.
+          }
+        };
+      } catch {
+        emptyAnim = null;
+      }
+    }
+  }
+
   function renderAll(turns, { connection }) {
+    destroyAllTurnViews();
     msgsEl.replaceChildren();
     latestReplyEl = null;
     const hasComplete = turns.some((t) => t.state === "complete");
-    for (const turn of turns) appendTurn(turn, hasComplete);
-    emptyEl.hidden = connection !== "ready" || turns.length !== 0;
-    logEl.tabIndex = msgsEl.firstElementChild ? 0 : -1;
+    let lastView = null;
+    for (const turn of turns) {
+      lastView = appendTurn(turn, hasComplete);
+    }
+    syncEmpty({ connection, turnCount: turns.length });
     syncScrollState();
+    return lastView;
   }
 
-  function syncEmpty({ connection, turnCount }) {
-    emptyEl.hidden = connection !== "ready" || turnCount !== 0;
-    logEl.tabIndex = msgsEl.firstElementChild ? 0 : -1;
+  function removeTurnView(view) {
+    if (!view) return;
+    destroyTurnView(view);
+    view.prompt?.remove();
+    view.reply?.remove();
   }
 
   function scrollToBottom() {
@@ -222,12 +366,15 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
   return {
     logEl,
     msgsEl,
+    tailEl,
     updateScroll,
     appendTurn,
     paintProgress,
     paintSettled,
     renderAll,
+    removeTurnView,
     syncEmpty,
+    syncScrollState,
     scrollToBottom,
     scrollToLatestReply,
     hasLatestReply: () => latestReplyEl !== null,
@@ -237,6 +384,8 @@ export function createChatView(logEl, { onStartFreshWithDraft, onOpenBudget, onS
       syncScrollState();
     },
     destroy() {
+      cancelEmptyAnim();
+      destroyAllTurnViews();
       logEl.removeEventListener("scroll", syncScrollState);
       window.removeEventListener("resize", syncScrollState);
     },

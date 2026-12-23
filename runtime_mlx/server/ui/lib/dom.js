@@ -42,6 +42,11 @@ const ICONS = {
   arrowDown: [
     { tag: "path", d: "M8 3.2v9.6m0 0-3.4-3.4M8 12.8l3.4-3.4" },
   ],
+  more: [
+    { tag: "circle", cx: "4", cy: "8", r: "1.1", fill: "currentColor", stroke: "none" },
+    { tag: "circle", cx: "8", cy: "8", r: "1.1", fill: "currentColor", stroke: "none" },
+    { tag: "circle", cx: "12", cy: "8", r: "1.1", fill: "currentColor", stroke: "none" },
+  ],
   close: [{ tag: "path", d: "M4.5 4.5l7 7M11.5 4.5l-7 7" }],
   refresh: [{ tag: "path", d: "M13 8a5 5 0 1 1-1.4-3.5M13 2.8v2.7h-2.7" }],
   undo: [{ tag: "path", d: "M4.5 6.5H10a3.25 3.25 0 1 1 0 6.5H7.5M4.5 6.5 7 4M4.5 6.5 7 9" }],
@@ -60,6 +65,12 @@ const ICON_VIEWBOX = {
   send: "0 0 20 20",
   stop: "0 0 20 20",
 };
+
+const BREATHING_FRAMES = [
+  { offset: 0, opacity: 0.32, transform: "scale(0.82)" },
+  { offset: 0.5, opacity: 0.90, transform: "scale(1.18)" },
+  { offset: 1, opacity: 0.32, transform: "scale(0.82)" },
+];
 
 export function svgEl(tag, attrs = {}, ...children) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -84,6 +95,86 @@ export function icon(name, extraClass = "") {
     { class: cls, viewBox, "aria-hidden": "true", focusable: "false" },
     shapes.map(({ tag, ...attrs }) => svgEl(tag, attrs)),
   );
+}
+
+/**
+ * 3-facet optical prism brand mark (adapts to Obsidian / Porcelain tokens via CSS).
+ */
+export function prismMark(extraClass = "") {
+  const cls = extraClass ? `prism-mark ${extraClass}` : "prism-mark";
+  return svgEl(
+    "svg",
+    { class: cls, viewBox: "0 0 32 32", fill: "none", "aria-hidden": "true", focusable: "false" },
+    svgEl("path", { class: "prism-mark__left", d: "M16 3 3 25 14 19Z" }),
+    svgEl("path", { class: "prism-mark__right", d: "M16 3 29 25 14 19Z" }),
+    svgEl("path", { class: "prism-mark__base", d: "M3 25 14 19 29 25Z" }),
+  );
+}
+
+/**
+ * Stable luminous breathing point (6px core + WAAPI-animated 12px halo, zero leaked animations).
+ */
+export function createActivityLight({ className = "", period = 1600, ariaLabel = null } = {}) {
+  const halo = h("span", { className: "activity-light__halo", "aria-hidden": "true" });
+  const core = h("span", { className: "activity-light__core", "aria-hidden": "true" });
+  const el = h(
+    "span",
+    {
+      className: className ? `activity-light ${className}` : "activity-light",
+      "aria-hidden": ariaLabel ? null : "true",
+      "aria-label": ariaLabel || null,
+      role: ariaLabel ? "status" : null,
+    },
+    halo,
+    core,
+  );
+
+  let anim = null;
+  let active = false;
+
+  function stopAnim() {
+    if (anim) {
+      try {
+        anim.cancel();
+      } catch {
+        // Ignore already-cancelled animations.
+      }
+      anim = null;
+    }
+  }
+
+  function setActive(next, { reducedMotion = false } = {}) {
+    const want = Boolean(next);
+    if (!want) {
+      active = false;
+      stopAnim();
+      return;
+    }
+    if (reducedMotion || typeof halo.animate !== "function") {
+      active = true;
+      stopAnim();
+      return;
+    }
+    if (active && anim) return;
+    active = true;
+    stopAnim();
+    try {
+      anim = halo.animate(BREATHING_FRAMES, {
+        duration: period,
+        easing: "ease-in-out",
+        iterations: Infinity,
+      });
+    } catch {
+      anim = null;
+    }
+  }
+
+  function destroy() {
+    active = false;
+    stopAnim();
+  }
+
+  return { el, setActive, destroy };
 }
 
 export function appendChildren(parent, children) {
@@ -117,6 +208,7 @@ export function h(tag, props = null, ...children) {
         key === "checked" ||
         key === "disabled" ||
         key === "hidden" ||
+        key === "inert" ||
         key === "readOnly" ||
         key === "required" ||
         key === "open" ||

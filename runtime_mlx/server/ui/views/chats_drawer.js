@@ -1,6 +1,20 @@
 import { h } from "../lib/dom.js";
 import { fmtRelativeTime, shortModelName } from "../lib/format.js";
-import { Button, EmptyState, ListItem, createDrawer } from "../primitives/index.js";
+import { attachSwipeRow, createSwipeRowGroup } from "../lib/gestures.js";
+import {
+  Button,
+  EmptyState,
+  ListItem,
+  createDrawer,
+  destroyListItem,
+  updateListItem,
+} from "../primitives/index.js";
+
+function isFinePointer() {
+  return typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    Boolean(window.matchMedia("(hover: hover) and (pointer: fine)").matches);
+}
 
 export function createChatsDrawer({
   confirmDialog,
@@ -16,6 +30,9 @@ export function createChatsDrawer({
   let searchTimer = null;
   let currentQuery = "";
   let latestState = null;
+  let previewing = false;
+  let swipeGroup = null;
+  const rowsById = new Map();
 
   const newChatBtn = Button({
     label: "New chat",
@@ -35,7 +52,9 @@ export function createChatsDrawer({
     headerActions: newChatBtn,
     onClose: () => {
       clearSearchTimer();
+      swipeGroup?.closeAll({ instant: true });
       editingId = null;
+      previewing = false;
       if (typeof onClose === "function") onClose();
     },
   });
@@ -49,6 +68,7 @@ export function createChatsDrawer({
     "aria-label": "Search chats",
     onInput: (e) => {
       currentQuery = e.target.value;
+      swipeGroup?.closeAll({ instant: true });
       clearSearchTimer();
       searchTimer = setTimeout(() => {
         searchTimer = null;
@@ -73,9 +93,149 @@ export function createChatsDrawer({
     }
   }
 
+  function destroyEntry(entry) {
+    if (!entry) return;
+    entry.swipe?.destroy();
+    destroyListItem(entry.el);
+  }
+
+  function destroyAllRows() {
+    for (const entry of rowsById.values()) {
+      destroyEntry(entry);
+    }
+    rowsById.clear();
+  }
+
+  function attachRowSwipe(entry) {
+    if (!swipeGroup || entry.editing || !entry.el._listRefs?.actions) return;
+    entry.swipe?.destroy();
+    const refs = entry.el._listRefs;
+    entry.swipe = attachSwipeRow({
+      group: swipeGroup,
+      row: entry.el,
+      front: refs.front,
+      actions: refs.actions,
+      toggle: refs.toggle,
+      enabled: () => !isFinePointer(),
+    });
+  }
+
+  function buildRowEntry(conv, { active, isEditing }) {
+    const meta = [
+      fmtRelativeTime(conv.updated_at),
+      conv.model_id ? shortModelName(conv.model_id) : null,
+    ];
+    const entry = {
+      id: conv.id,
+      conv,
+      editing: isEditing,
+      el: null,
+      swipe: null,
+    };
+
+    const el = ListItem({
+      id: conv.id,
+      title: conv.title || "New chat",
+      meta,
+      active,
+      activeRun: Boolean(conv.has_active_run),
+      editing: isEditing,
+      onSelect: () => {
+        if (entry.swipe?.isOpen()) {
+          entry.swipe.closeAnimated();
+          return;
+        }
+        editingId = null;
+        if (typeof onSelectChat === "function") onSelectChat(entry.conv.id);
+        drawer.close({ silent: true });
+      },
+      onCommitEdit: async (nextTitle) => {
+        editingId = null;
+        if (typeof onRenameChat === "function") await onRenameChat(entry.conv.id, nextTitle);
+        if (latestState) render(latestState);
+      },
+      onCancelEdit: () => {
+        editingId = null;
+        if (latestState) render(latestState);
+      },
+      actions: [
+        Button({
+          iconName: "edit",
+          variant: "ghost",
+          size: "sm",
+          ariaLabel: `Rename ${conv.title || "chat"}`,
+          title: "Rename",
+          onClick: (e) => {
+            e.stopPropagation();
+            swipeGroup?.closeAll({ instant: true });
+            editingId = entry.conv.id;
+            if (latestState) render(latestState);
+          },
+        }),
+        Button({
+          iconName: "trash",
+          variant: "ghost",
+          size: "sm",
+          ariaLabel: `Delete ${conv.title || "chat"}`,
+          title: "Delete",
+          onClick: async (e) => {
+            e.stopPropagation();
+            const current = entry.conv;
+            const ok = await confirmDialog.confirm({
+              title: "Delete chat?",
+              body: current.title || "Untitled chat",
+              confirmLabel: "Delete",
+              tone: "danger",
+            });
+            if (ok && typeof onDeleteChat === "function") {
+              swipeGroup?.closeAll({ instant: true });
+              await onDeleteChat(current.id);
+            }
+          },
+        }),
+      ],
+    });
+
+    entry.el = el;
+    attachRowSwipe(entry);
+    return entry;
+  }
+
+  function reconcileOrder(orderedElements) {
+    // Only touch DOM children when structure actually differs so open swipe trays & focus survive polls.
+    const curChildren = [...listHost.children];
+    let identical = curChildren.length === orderedElements.length;
+    if (identical) {
+      for (let i = 0; i < curChildren.length; i++) {
+        if (curChildren[i] !== orderedElements[i]) {
+          identical = false;
+          break;
+        }
+      }
+    }
+    if (identical) return;
+
+    const wantedSet = new Set(orderedElements);
+    for (const child of curChildren) {
+      if (!wantedSet.has(child)) child.remove();
+    }
+
+    for (let i = 0; i < orderedElements.length; i++) {
+      const node = orderedElements[i];
+      const currentAtIdx = listHost.children[i];
+      if (currentAtIdx !== node) {
+        if (currentAtIdx && typeof listHost.insertBefore === "function") {
+          listHost.insertBefore(node, currentAtIdx);
+        } else {
+          listHost.append(node);
+        }
+      }
+    }
+  }
+
   function render(state) {
     latestState = state;
-    if (!drawer.isOpen()) return;
+    if (!drawer.isOpen() && !previewing) return;
 
     const {
       connection,
@@ -87,18 +247,21 @@ export function createChatsDrawer({
     } = state;
 
     if (concealed || connection === "key") {
+      destroyAllRows();
       listHost.replaceChildren();
       moreHost.replaceChildren();
       return;
     }
 
     if (conversationsLoading && !conversations.length) {
+      destroyAllRows();
       listHost.replaceChildren(h("p", { className: "muted-note" }, "Loading…"));
       moreHost.replaceChildren();
       return;
     }
 
     if (!conversations.length) {
+      destroyAllRows();
       listHost.replaceChildren(
         EmptyState({
           iconName: "chats",
@@ -109,69 +272,52 @@ export function createChatsDrawer({
       return;
     }
 
-    const rows = conversations.map((conv) => {
+    const hadExistingRows = rowsById.size > 0;
+    const nextIds = new Set(conversations.map((c) => c.id));
+    for (const [id, entry] of rowsById.entries()) {
+      if (!nextIds.has(id)) {
+        destroyEntry(entry);
+        entry.el.remove();
+        rowsById.delete(id);
+      }
+    }
+
+    const orderedElements = [];
+    for (const conv of conversations) {
       const isEditing = editingId === conv.id;
+      const active = conv.id === activeConversationId;
       const meta = [
         fmtRelativeTime(conv.updated_at),
         conv.model_id ? shortModelName(conv.model_id) : null,
       ];
 
-      return ListItem({
-        title: conv.title || "New chat",
-        meta,
-        active: conv.id === activeConversationId,
-        editing: isEditing,
-        onSelect: () => {
-          editingId = null;
-          if (typeof onSelectChat === "function") onSelectChat(conv.id);
-          drawer.close({ silent: true });
-        },
-        onCommitEdit: async (nextTitle) => {
-          editingId = null;
-          if (typeof onRenameChat === "function") await onRenameChat(conv.id, nextTitle);
-          if (latestState) render(latestState);
-        },
-        onCancelEdit: () => {
-          editingId = null;
-          if (latestState) render(latestState);
-        },
-        actions: [
-          Button({
-            iconName: "edit",
-            variant: "ghost",
-            size: "sm",
-            ariaLabel: `Rename ${conv.title || "chat"}`,
-            title: "Rename",
-            onClick: (e) => {
-              e.stopPropagation();
-              editingId = conv.id;
-              if (latestState) render(latestState);
-            },
-          }),
-          Button({
-            iconName: "trash",
-            variant: "ghost",
-            size: "sm",
-            ariaLabel: `Delete ${conv.title || "chat"}`,
-            title: "Delete",
-            onClick: async (e) => {
-              e.stopPropagation();
-              const ok = await confirmDialog.confirm({
-                title: "Delete chat?",
-                body: conv.title || "Untitled chat",
-                confirmLabel: "Delete",
-                tone: "danger",
-              });
-              if (ok && typeof onDeleteChat === "function") {
-                await onDeleteChat(conv.id);
-              }
-            },
-          }),
-        ],
-      });
-    });
+      let entry = rowsById.get(conv.id);
+      if (entry && entry.editing === isEditing) {
+        entry.conv = conv;
+        if (!isEditing) {
+          updateListItem(entry.el, {
+            title: conv.title || "New chat",
+            meta,
+            active,
+            activeRun: Boolean(conv.has_active_run),
+          });
+        }
+      } else {
+        if (entry) {
+          destroyEntry(entry);
+          entry.el.remove();
+        }
+        entry = buildRowEntry(conv, { active, isEditing });
+        rowsById.set(conv.id, entry);
+      }
+      orderedElements.push(entry.el);
+    }
 
-    listHost.replaceChildren(...rows);
+    if (!hadExistingRows) {
+      listHost.replaceChildren(...orderedElements);
+    } else {
+      reconcileOrder(orderedElements);
+    }
 
     if (conversations.length < conversationsTotal) {
       moreHost.replaceChildren(
@@ -190,14 +336,66 @@ export function createChatsDrawer({
     }
   }
 
+  function preview(state) {
+    previewing = true;
+    drawer.preview();
+    if (state) render(state);
+  }
+
+  function cancelPreview() {
+    previewing = false;
+    drawer.cancelPreview();
+  }
+
+  function open(opts) {
+    previewing = false;
+    drawer.open(opts);
+  }
+
+  function attachGestures({ router, edge = null } = {}) {
+    drawer.attachGestures({ router, edge });
+    if (swipeGroup) {
+      swipeGroup.destroy();
+      swipeGroup = null;
+    }
+    if (router) {
+      swipeGroup = createSwipeRowGroup({
+        router,
+        host: listHost,
+        scrollEl: drawer.body,
+        revealWidth: 104,
+      });
+      for (const entry of rowsById.values()) {
+        attachRowSwipe(entry);
+      }
+    }
+  }
+
+  function destroy() {
+    clearSearchTimer();
+    destroyAllRows();
+    if (swipeGroup) {
+      swipeGroup.destroy();
+      swipeGroup = null;
+    }
+    previewing = false;
+    drawer.destroy();
+  }
+
   return {
     ...drawer,
+    open,
+    preview,
+    cancelPreview,
+    attachGestures,
+    destroy,
     render,
     clearSearch() {
       clearSearchTimer();
       currentQuery = "";
       searchInput.value = "";
       editingId = null;
+      swipeGroup?.closeAll({ instant: true });
     },
     getQuery: () => currentQuery,
   };

@@ -61,7 +61,6 @@ export function createSettingsDrawer({
     id: "systemPrompt",
     label: "System prompt",
     value: initialPrefs.systemPrompt || "",
-    placeholder: "System prompt",
     rows: 3,
     onInput: (val) => onPrefsChange({ systemPrompt: val }),
   });

@@ -123,6 +123,43 @@ export function createApiClient({ getAuthKey, canSendKey }) {
       return requestJSON(`/v1/conversations/${encodeURIComponent(id)}`, { method: "DELETE", ...opts });
     },
 
+    startRun(conversationId, payload, opts = {}) {
+      return requestJSON(`/v1/conversations/${encodeURIComponent(conversationId)}/runs`, {
+        method: "POST",
+        body: payload,
+        ...opts,
+      });
+    },
+
+    getActiveRun(conversationId, opts = {}) {
+      return requestJSON(`/v1/conversations/${encodeURIComponent(conversationId)}/runs/active`, opts);
+    },
+
+    getRun(runId, opts = {}) {
+      return requestJSON(`/v1/runs/${encodeURIComponent(runId)}`, opts);
+    },
+
+    cancelRun(runId, opts = {}) {
+      return requestJSON(`/v1/runs/${encodeURIComponent(runId)}/cancel`, {
+        method: "POST",
+        body: {},
+        ...opts,
+      });
+    },
+
+    async streamRunEvents(runId, { after = 0, authKey = null, signal = undefined } = {}) {
+      const seq = Number.isInteger(after) && after > 0 ? after : 0;
+      const query = seq > 0 ? `?after=${encodeURIComponent(String(seq))}` : "";
+      return fetch(`/v1/runs/${encodeURIComponent(runId)}/events${query}`, {
+        method: "GET",
+        headers: buildHeaders({ authKey, json: false }),
+        mode: "same-origin",
+        redirect: "error",
+        cache: "no-store",
+        signal,
+      });
+    },
+
     async streamChat(request, { signal } = {}) {
       return fetch("/v1/chat/completions", {
         method: "POST",

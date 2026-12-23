@@ -1,6 +1,7 @@
 import { ApiError, createApiClient } from "./lib/api.js";
 import { createChatController } from "./lib/chat_session.js";
 import { fmtBytes, fmtPhase, isTransitionPhase, normalizeEffortForModel, shortModelName } from "./lib/format.js";
+import { attachTactilePress, createGestureRouter } from "./lib/gestures.js";
 import { turnsToMessages } from "./lib/sse.js";
 import {
   AUTH_KEY,
@@ -16,6 +17,7 @@ import {
   writeSession,
 } from "./lib/storage.js";
 import { createStore } from "./lib/store.js";
+import { createViewportController, observeReducedMotion, prefersReducedMotion } from "./lib/viewport.js";
 import { createConfirmDialog, createToastHost } from "./primitives/index.js";
 import { createAuthGate } from "./views/auth_gate.js";
 import { createChatView } from "./views/chat_view.js";
@@ -45,6 +47,15 @@ let searchAbort = null;
 let sysPromptTimer = null;
 let convSessionNonce = 0;
 let persistChain = Promise.resolve();
+let runsSupported = null; // null = probe/auto, true = supported, false = fallback
+
+let gestureRouter = null;
+let viewportController = null;
+let tactilePress = null;
+let unsubReducedMotion = null;
+
+const appShellEl = document.getElementById("app");
+const composerRootEl = document.getElementById("composer-root");
 
 const store = createStore({
   connection: "checking",
@@ -105,9 +116,12 @@ const chatView = createChatView(document.getElementById("log"), {
   onScrollStateChange: (scrolledUp) => store.set({ showReadReply: scrolledUp }),
 });
 
-const composer = createComposer(document.getElementById("composer-root"), {
+const composer = createComposer(composerRootEl, {
   onSubmit: () => chat.submit(),
-  onInput: () => chat.onDraftInput(),
+  onInput: () => {
+    chat.onDraftInput();
+    viewportController?.sync();
+  },
   onStop: () => chat.stop(),
   onReadReply: () => chatView.scrollToLatestReply(),
   onStartFreshWithDraft: () => chat.startNewChat(true),
@@ -175,6 +189,97 @@ document.getElementById("overlays-root").replaceChildren(
   confirmDialog.el,
 );
 
+function anyOtherDrawerActiveForEdge() {
+  return chatsDrawer.isOpen() ||
+    memoryDrawer.isActive() ||
+    modelsDrawer.isActive() ||
+    settingsDrawer.isActive();
+}
+
+function mountInteractiveControllers() {
+  if (!gestureRouter) {
+    gestureRouter = createGestureRouter({
+      doc: document,
+      blocked: () => Boolean(confirmDialog.el.open),
+      reducedMotion: () => prefersReducedMotion(),
+    });
+  }
+
+  chatsDrawer.attachGestures({
+    router: gestureRouter,
+    edge: {
+      root: chatView.logEl,
+      canStart: () => {
+        const state = store.get();
+        return state.conversationsAvailable &&
+          state.connection !== "key" &&
+          !state.concealed &&
+          !confirmDialog.el.open &&
+          !composer.effortControl.isOpen() &&
+          !anyOtherDrawerActiveForEdge();
+      },
+      prepare: () => chatsDrawer.preview(store.get()),
+      commit: () => openDrawer("chats"),
+      cancel: () => chatsDrawer.cancelPreview(),
+    },
+  });
+  memoryDrawer.attachGestures({ router: gestureRouter });
+  modelsDrawer.attachGestures({ router: gestureRouter });
+  settingsDrawer.attachGestures({ router: gestureRouter });
+
+  if (!viewportController) {
+    viewportController = createViewportController({
+      win: window,
+      shell: appShellEl,
+      dock: composerRootEl,
+      form: composer.form,
+      input: composer.input,
+      log: chatView.logEl,
+      tail: chatView.tailEl,
+      popover: composer.effortPanel,
+      updateScroll: (fn) => chatView.updateScroll(fn),
+    });
+  }
+
+  if (!tactilePress) {
+    tactilePress = attachTactilePress({
+      root: document,
+      reducedMotion: () => prefersReducedMotion(),
+    });
+  }
+
+  if (!unsubReducedMotion && typeof observeReducedMotion === "function") {
+    unsubReducedMotion = observeReducedMotion(() => {
+      if (prefersReducedMotion()) {
+        gestureRouter?.reset();
+      }
+    });
+  }
+}
+
+function unmountInteractiveControllers() {
+  if (unsubReducedMotion) {
+    unsubReducedMotion();
+    unsubReducedMotion = null;
+  }
+  if (tactilePress) {
+    tactilePress.destroy();
+    tactilePress = null;
+  }
+  if (viewportController) {
+    viewportController.destroy();
+    viewportController = null;
+  }
+  chatsDrawer.destroy();
+  memoryDrawer.destroy();
+  modelsDrawer.destroy();
+  settingsDrawer.destroy();
+  if (gestureRouter) {
+    gestureRouter.destroy();
+    gestureRouter = null;
+  }
+}
+
 function getAvailableEfforts(state = store.get()) {
   if (Array.isArray(state.status?.available_reasoning_efforts) && state.status.available_reasoning_efforts.length) {
     return state.status.available_reasoning_efforts;
@@ -202,6 +307,45 @@ function resolveActiveTools() {
   return Array.isArray(list) ? list : [];
 }
 
+function updateConversationRunFlag(conversationId, runId, active) {
+  if (!conversationId) return;
+  const current = store.get().conversations;
+  let changed = false;
+  const next = current.map((conv) => {
+    if (conv.id !== conversationId) return conv;
+    changed = true;
+    return {
+      ...conv,
+      has_active_run: Boolean(active),
+      active_run_id: active ? (runId || conv.active_run_id || null) : null,
+    };
+  });
+  if (changed) {
+    store.set({ conversations: next });
+  }
+}
+
+async function ensureActiveConversation() {
+  const state = store.get();
+  if (!state.conversationsAvailable || state.connection === "key") return null;
+  if (state.activeConversationId) return state.activeConversationId;
+
+  const sessionNonce = convSessionNonce;
+  const { systemPrompt } = settingsDrawer.getChatOptions();
+  const created = await api.createConversation({
+    model_id: state.identity?.model || state.status?.model_id || null,
+    reasoning_effort: resolveRequestEffort() || null,
+    system_prompt: systemPrompt || "",
+    tools_enabled: Boolean(state.toolsEnabled),
+    messages: [],
+  });
+  if (sessionNonce !== convSessionNonce) return null;
+  store.set({ activeConversationId: created.id });
+  saveActiveChatId(created.id);
+  upsertConversationSummary(created);
+  return created.id;
+}
+
 const chat = createChatController({
   api,
   chatView,
@@ -213,15 +357,40 @@ const chat = createChatController({
   getGateMessage: () => store.get().gateMessage,
   isAuthSaved: () => authSaved,
   isConversationsAvailable: () => store.get().conversationsAvailable,
+  isRunsAvailable: () => store.get().conversationsAvailable && runsSupported !== false,
+  ensureConversation: () => ensureActiveConversation(),
+  onRunsUnsupported: () => {
+    runsSupported = false;
+  },
+  onRunStateChange: ({ conversationId, runId, active }) => {
+    updateConversationRunFlag(conversationId, runId, active);
+    if (!active && conversationId && store.get().conversationsAvailable) {
+      api.getConversation(conversationId)
+        .then((conv) => upsertConversationSummary(conv))
+        .catch(() => {});
+    }
+  },
+  onReloadConversation: async (conversationId) => {
+    try {
+      const conv = await api.getConversation(conversationId);
+      upsertConversationSummary(conv);
+      return conv;
+    } catch {
+      return null;
+    }
+  },
   getActiveEffort: () => resolveRequestEffort(),
   getActiveTools: () => resolveActiveTools(),
+  getToolsEnabled: () => Boolean(store.get().toolsAvailable && store.get().toolsEnabled),
   onSync: (chatState) => store.set(chatState),
   onRequireKey: (attempted) => requireKey(attempted),
   onConnectionChange: (conn, msg) => setConnection(conn, msg, false),
   onTurnStart: (turns) => enqueuePersistConversation(turns, { createIfMissing: true }),
   onTurnProgress: (turns) => enqueuePersistConversation(turns, { createIfMissing: false }),
-  onTurnSettled: (turns) => {
-    enqueuePersistConversation(turns, { createIfMissing: true });
+  onTurnSettled: (turns, _turn, meta = {}) => {
+    if (!meta.serverManaged) {
+      enqueuePersistConversation(turns, { createIfMissing: true });
+    }
     if (store.get().managementAvailable) pollStatusOnce();
   },
   onConversationCleared: () => {
@@ -258,16 +427,17 @@ store.subscribe((state) => {
   chatView.syncEmpty({ connection: state.connection, turnCount: state.turnCount });
 });
 
-function closeAllDrawers(except = null) {
+function closeAllDrawers(except = null, { immediate = false } = {}) {
   composer.closePopovers();
-  if (except !== "chats") chatsDrawer.close({ silent: true });
-  if (except !== "memory") memoryDrawer.close({ silent: true });
-  if (except !== "models") modelsDrawer.close({ silent: true });
-  if (except !== "settings") settingsDrawer.close({ silent: true });
+  const opts = { silent: true, immediate, restoreFocus: false };
+  if (except !== "chats") chatsDrawer.close(opts);
+  if (except !== "memory") memoryDrawer.close(opts);
+  if (except !== "models") modelsDrawer.close(opts);
+  if (except !== "settings") settingsDrawer.close(opts);
 }
 
 function openDrawer(name) {
-  closeAllDrawers(name);
+  closeAllDrawers(name, { immediate: true });
   if (name === "chats") {
     chatsDrawer.open();
     chatsDrawer.render(store.get());
@@ -290,7 +460,7 @@ function openDrawer(name) {
 }
 
 function openSettingsBudget() {
-  closeAllDrawers("settings");
+  closeAllDrawers("settings", { immediate: true });
   settingsDrawer.resetCacheKey();
   settingsDrawer.openBudget();
   settingsDrawer.render(store.get());
@@ -321,7 +491,7 @@ function requireKey(attempted) {
   stopPolling();
   abortSearch();
   clearSystemPromptTimer();
-  closeAllDrawers();
+  closeAllDrawers(null, { immediate: true });
   chat.concealIfAuthenticated();
   store.set({ conversations: [], conversationsTotal: 0 });
   const note = attempted ? "API key rejected. Enter a key to connect." : "Enter your API key to connect.";
@@ -348,6 +518,12 @@ async function fetchActiveModel(authKey) {
 
 function upsertConversationSummary(conv) {
   if (!conv || !conv.id) return;
+  const activeRunId = conv.active_run?.status === "running"
+    ? conv.active_run.run_id
+    : (conv.active_run_id ?? null);
+  const hasActiveRun = Boolean(
+    conv.has_active_run || (conv.active_run && conv.active_run.status === "running"),
+  );
   const summary = {
     id: conv.id,
     title: conv.title,
@@ -359,6 +535,8 @@ function upsertConversationSummary(conv) {
     preview: conv.preview,
     created_at: conv.created_at,
     updated_at: conv.updated_at,
+    active_run_id: activeRunId,
+    has_active_run: hasActiveRun,
   };
   const current = store.get().conversations;
   const exists = current.some((c) => c.id === summary.id);
@@ -492,6 +670,9 @@ async function refreshConversations({ q = "", offset = 0, append = false, authKe
     if (searchAbort !== ctrl) return false;
     searchAbort = null;
     const rows = Array.isArray(res?.data) ? res.data : [];
+    if (rows.length && "has_active_run" in rows[0]) {
+      runsSupported = true;
+    }
     const merged = append ? [...store.get().conversations, ...rows] : rows;
     store.set({
       conversationsAvailable: true,
@@ -522,6 +703,8 @@ async function handleSelectConversation(id, { silentMissing = false, authKey = n
   try {
     const conv = await api.getConversation(id, { authKey });
     if (sessionNonce !== convSessionNonce) return false;
+    if ("active_run" in conv) runsSupported = true;
+
     const nextPatch = { activeConversationId: conv.id };
     if (typeof conv.reasoning_effort === "string" && conv.reasoning_effort) {
       nextPatch.activeEffort = conv.reasoning_effort;
@@ -534,7 +717,12 @@ async function handleSelectConversation(id, { silentMissing = false, authKey = n
     }
     store.set(nextPatch);
     saveActiveChatId(conv.id);
-    chat.loadConversation(conv, { connection: store.get().connection });
+
+    if (conv.active_run && conv.active_run.status === "running") {
+      chat.attachActiveRun(conv, conv.active_run, { connection: store.get().connection });
+    } else {
+      chat.loadConversation(conv, { connection: store.get().connection });
+    }
     upsertConversationSummary(conv);
     return true;
   } catch (err) {
@@ -581,6 +769,10 @@ async function handleDeleteConversation(id) {
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       requireKey(Boolean(authGate.getKeyValue()));
+      return;
+    }
+    if (err instanceof ApiError && err.status === 409) {
+      toasts.show("Stop the active reply before deleting this chat.", { tone: "warn" });
       return;
     }
     toasts.show(err.message || "Could not delete chat.", { tone: "danger" });
@@ -897,19 +1089,47 @@ async function handleClearCache() {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     stopPolling();
-  } else if (store.get().managementAvailable && store.get().connection !== "key") {
-    pollStatusOnce();
+  } else {
+    if (store.get().managementAvailable && store.get().connection !== "key") {
+      pollStatusOnce();
+    }
+    if (store.get().connection !== "key") {
+      chat.reattachActiveRun();
+    }
   }
 });
 
-window.addEventListener("pagehide", () => {
+window.addEventListener("online", () => {
+  if (store.get().connection !== "key") {
+    chat.reattachActiveRun();
+  }
+});
+
+window.addEventListener("pageshow", (event) => {
+  if (event?.persisted) {
+    mountInteractiveControllers();
+    if (store.get().connection !== "key") {
+      chat.reattachActiveRun();
+      if (store.get().managementAvailable && !document.hidden) pollStatusOnce();
+    }
+  }
+});
+
+window.addEventListener("pagehide", (event) => {
   stopPolling();
   abortSearch();
   clearSystemPromptTimer();
   composer.closePopovers();
-  chat.abortActive();
-  chatView.destroy();
+  chat.detachActiveStream();
+  unmountInteractiveControllers();
+  toasts.destroy();
+  if (!event?.persisted) {
+    composer.destroy();
+    confirmDialog.destroy();
+    chatView.destroy();
+  }
 });
 
+mountInteractiveControllers();
 settingsDrawer.validateBudget();
 connect();

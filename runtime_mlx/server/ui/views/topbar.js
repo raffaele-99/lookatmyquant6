@@ -1,4 +1,4 @@
-import { h } from "../lib/dom.js";
+import { h, prismMark } from "../lib/dom.js";
 import { bytesToGB, fmtBytes, memoryTone, swapTone } from "../lib/format.js";
 import { Badge, Button, MeterBar } from "../primitives/index.js";
 
@@ -35,6 +35,8 @@ export function createTopbar(rootEl, {
     iconName: "undo",
     variant: "ghost",
     size: "sm",
+    ariaLabel: "Undo",
+    hideLabelXs: true,
     hidden: true,
     onClick: onUndo,
   });
@@ -66,6 +68,7 @@ export function createTopbar(rootEl, {
       "div",
       { className: "topbar__brand" },
       chatsBtn,
+      prismMark("topbar__mark"),
       h("h1", { className: "topbar__title" }, "lamq6"),
     ),
     h("div", { className: "topbar__telemetry" }, memoryPill),
@@ -100,6 +103,13 @@ export function createTopbar(rootEl, {
         mTone === "danger" ? " pill-trigger--danger" : mTone === "warn" ? " pill-trigger--warn" : ""
       }`;
 
+      const showSwap = swapBytes >= 64 * 1024 * 1024 || sTone === "warn" || sTone === "danger";
+      const swapDesc = showSwap ? `, swap ${fmtBytes(swapBytes, 1)}` : "";
+      memoryPill.setAttribute(
+        "aria-label",
+        `System memory ${usedGb.toFixed(1)} of ${Math.round(totalGb)} GB${swapDesc}`,
+      );
+
       const miniBar = MeterBar({
         compact: true,
         max: totalBytes,
@@ -115,7 +125,7 @@ export function createTopbar(rootEl, {
         h("span", { className: "tabular" }, `${usedGb.toFixed(1)}/${Math.round(totalGb)}G`),
         miniBar,
       ];
-      if (swapBytes >= 64 * 1024 * 1024 || sTone === "warn" || sTone === "danger") {
+      if (showSwap) {
         parts.push(
           Badge({
             label: `Swap ${fmtBytes(swapBytes, 1)}`,

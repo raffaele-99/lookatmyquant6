@@ -1,13 +1,33 @@
-import { h } from "../lib/dom.js";
+import { createActivityLight, h } from "../lib/dom.js";
+import { prefersReducedMotion } from "../lib/viewport.js";
+import { Button } from "./button.js";
+
+function renderMetaChildren(metaEl, meta) {
+  const cleanMeta = (meta || []).filter(Boolean);
+  metaEl.hidden = cleanMeta.length === 0;
+  if (!cleanMeta.length) {
+    metaEl.replaceChildren();
+    return;
+  }
+  const nodes = [];
+  for (let i = 0; i < cleanMeta.length; i++) {
+    if (i > 0) nodes.push(h("span", { className: "list-item__sep", "aria-hidden": "true" }, "·"));
+    nodes.push(h("span", null, cleanMeta[i]));
+  }
+  metaEl.replaceChildren(...nodes);
+}
 
 /**
  * Reusable selectable list row for navigation drawers (e.g. Chats list),
- * supporting active highlight, meta tags, trailing icon actions, and inline rename.
+ * supporting opaque swipe front over trailing actions, active run breathing light,
+ * accessible overflow button, desktop inline actions, and inline rename.
  */
 export function ListItem({
+  id = "",
   title = "",
   meta = [],
   active = false,
+  activeRun = false,
   editing = false,
   onSelect = null,
   onCommitEdit = null,
@@ -59,7 +79,19 @@ export function ListItem({
     return h("div", { className: classes.join(" ") }, input);
   }
 
-  const cleanMeta = meta.filter(Boolean);
+  const actionsId = id ? `chat-actions-${id}` : null;
+  const activityLight = createActivityLight({
+    className: "list-item__light",
+    period: 1600,
+    ariaLabel: "Running",
+  });
+  activityLight.el.hidden = !activeRun;
+  activityLight.setActive(Boolean(activeRun), { reducedMotion: prefersReducedMotion() });
+
+  const titleEl = h("span", { className: "list-item__title" }, title || "Untitled");
+  const metaEl = h("span", { className: "list-item__meta" });
+  renderMetaChildren(metaEl, meta);
+
   const mainBtn = h(
     "button",
     {
@@ -68,24 +100,70 @@ export function ListItem({
       "aria-current": active ? "true" : null,
       onClick: onSelect,
     },
-    h("span", { className: "list-item__title" }, title || "Untitled"),
-    cleanMeta.length
-      ? h(
-        "span",
-        { className: "list-item__meta" },
-        cleanMeta.map((part, i) => [
-          i > 0 ? h("span", { className: "list-item__sep", "aria-hidden": "true" }, "·") : null,
-          h("span", null, part),
-        ]),
-      )
-      : null,
+    h("span", { className: "list-item__title-row" }, activityLight.el, titleEl),
+    metaEl,
   );
 
   const actionNodes = actions.filter(Boolean);
-  return h(
-    "div",
-    { className: classes.join(" ") },
-    mainBtn,
-    actionNodes.length ? h("div", { className: "list-item__actions" }, actionNodes) : null,
-  );
+  const hasActions = actionNodes.length > 0;
+  const moreBtn = hasActions
+    ? Button({
+      iconName: "more",
+      variant: "ghost",
+      size: "sm",
+      className: "list-item__more",
+      ariaLabel: `Actions for ${title || "chat"}`,
+      title: "Actions",
+    })
+    : null;
+  if (moreBtn) {
+    moreBtn.setAttribute("aria-expanded", "false");
+    if (actionsId) moreBtn.setAttribute("aria-controls", actionsId);
+  }
+
+  const actionsEl = hasActions
+    ? h("div", { id: actionsId, className: "list-item__actions" }, actionNodes)
+    : null;
+  const frontEl = h("div", { className: "list-item__front" }, mainBtn, moreBtn);
+  const rowEl = h("div", { className: classes.join(" ") }, actionsEl, frontEl);
+
+  rowEl._listRefs = {
+    front: frontEl,
+    actions: actionsEl,
+    toggle: moreBtn,
+    main: mainBtn,
+    titleEl,
+    metaEl,
+    activityLight,
+  };
+
+  return rowEl;
+}
+
+/**
+ * In-place metadata update for a keyed ListItem row (preserves DOM identity & active swipe tray).
+ */
+export function updateListItem(rowEl, { title = "", meta = [], active = false, activeRun = false } = {}) {
+  const refs = rowEl?._listRefs;
+  if (!refs) return;
+
+  rowEl.classList.toggle("list-item--active", Boolean(active));
+  if (active) refs.main.setAttribute("aria-current", "true");
+  else refs.main.removeAttribute("aria-current");
+
+  const nextTitle = title || "Untitled";
+  if (refs.titleEl.textContent !== nextTitle) {
+    refs.titleEl.textContent = nextTitle;
+  }
+  if (refs.toggle) {
+    refs.toggle.setAttribute("aria-label", `Actions for ${nextTitle}`);
+  }
+
+  refs.activityLight.el.hidden = !activeRun;
+  refs.activityLight.setActive(Boolean(activeRun), { reducedMotion: prefersReducedMotion() });
+  renderMetaChildren(refs.metaEl, meta);
+}
+
+export function destroyListItem(rowEl) {
+  rowEl?._listRefs?.activityLight?.destroy();
 }

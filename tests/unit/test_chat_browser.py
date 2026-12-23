@@ -11,6 +11,8 @@ from time import sleep
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
+from runtime_mlx.server.static_ui import UI_HEADERS
+
 try:
     from playwright.sync_api import Error, expect, sync_playwright
 except ImportError:
@@ -34,7 +36,7 @@ def _serve_ui_asset(handler, path):
         handler.reply(404, "text/plain; charset=utf-8", b"not found")
         return True
     mime = MIME_TYPES.get(target.suffix, "application/octet-stream")
-    handler.reply(200, mime, target.read_bytes())
+    handler.reply(200, mime, target.read_bytes(), extra_headers=UI_HEADERS)
     return True
 
 
@@ -67,9 +69,12 @@ class ChatBrowserTest(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
-            def reply(self, status, kind, body):
+            def reply(self, status, kind, body, extra_headers=None):
                 self.send_response(status)
                 self.send_header("Content-Type", kind)
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -509,10 +514,37 @@ class ChatBrowserTest(unittest.TestCase):
             raise
         self.addCleanup(browser.close)
         self.page = browser.new_page()
+        self.csp_violations = []
+        self.console_errors = []
+        self.page.add_init_script("""(() => {
+            window.__lamqCspViolations = [];
+            document.addEventListener("securitypolicyviolation", (e) => {
+                window.__lamqCspViolations.push({
+                    violatedDirective: e.violatedDirective,
+                    effectiveDirective: e.effectiveDirective,
+                    blockedURI: e.blockedURI,
+                });
+            });
+        })()""")
+        self.page.on(
+            "console",
+            lambda msg: self.console_errors.append(msg.text)
+            if msg.type == "error" and "Failed to load resource:" not in msg.text
+            else None,
+        )
+        self.page.on("pageerror", lambda err: self.console_errors.append(str(err)))
         self.message = self.page.get_by_role("textbox", name="Message")
         self.send = self.page.get_by_role("button", name="Send", exact=True)
         self.stop = self.page.get_by_role("button", name="Stop", exact=True)
         self.replies = self.page.locator(".msg.assistant .body")
+
+    def tearDown(self):
+        if hasattr(self, "page") and not self.page.is_closed():
+            violations = self.page.evaluate("() => window.__lamqCspViolations || []")
+            inline_styles = self.page.evaluate("() => document.querySelectorAll('[style]').length")
+            self.assertEqual(violations, [], f"CSP violations detected: {violations}")
+            self.assertEqual(inline_styles, 0, "Unexpected inline style= attribute detected in DOM")
+            self.assertEqual(self.console_errors, [], f"Console/page errors detected: {self.console_errors}")
 
     def ready(self):
         expect(self.page.locator("#composerModel")).to_have_attribute("data-model-id", self.model_id)

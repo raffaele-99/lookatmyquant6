@@ -1,6 +1,7 @@
 /**
  * Pure OpenAI-compatible Server-Sent Events (SSE) stream reader,
- * incremental tool-call accumulator, and canonical conversation converters.
+ * resumable run SSE frame reader, incremental tool-call accumulator,
+ * and canonical conversation converters.
  */
 
 import { formatUsageLine } from "./format.js";
@@ -144,22 +145,28 @@ export function buildConversationHistory(turns, systemPrompt = "") {
 
 /**
  * Reconstruct UI turn objects from persisted OpenAI-compatible `messages`.
+ * When `preserveActiveWaiting` is true, keeps the final `waiting` turn and its
+ * in-flight tool results live so an active server-managed run can attach smoothly.
  */
-export function messagesToTurns(messages) {
+export function messagesToTurns(messages, { preserveActiveWaiting = false } = {}) {
   const turns = [];
   let current = null;
   let pendingStep = null;
 
-  function flushTurn() {
+  function flushTurn(isFinalTurn = false) {
     if (!current) return;
+    const keepLive = Boolean(preserveActiveWaiting && isFinalTurn && current.state === "waiting");
     const reasonParts = [];
     for (const s of current.steps) {
       if (s.reasoning) reasonParts.push(s.reasoning);
       for (const r of s.results || []) {
-        if (r._missing || r.status === "running") {
+        if (!keepLive && (r._missing || r.status === "running")) {
           r.status = "done";
           r.ok = false;
           if (!r.error) r.error = "Interrupted.";
+        } else if (keepLive && r._missing) {
+          r.status = "running";
+          r.ok = true;
         }
         delete r._missing;
       }
@@ -167,7 +174,7 @@ export function messagesToTurns(messages) {
     if (current.finalReasoning) reasonParts.push(current.finalReasoning);
     current.reasoning = reasonParts.join("\n\n");
     if (current.state === "waiting") {
-      current.state = "reloaded";
+      if (!keepLive) current.state = "reloaded";
     } else if (!current.state) {
       current.state = current.answer.trim() ? "complete" : "empty";
     }
@@ -182,7 +189,7 @@ export function messagesToTurns(messages) {
     if (role === "system" || role === "developer") continue;
 
     if (role === "user") {
-      flushTurn();
+      flushTurn(false);
       const prompt = typeof msg.content === "string"
         ? msg.content
         : Array.isArray(msg.content)
@@ -271,7 +278,7 @@ export function messagesToTurns(messages) {
     }
   }
 
-  flushTurn();
+  flushTurn(true);
   return turns;
 }
 
@@ -311,6 +318,100 @@ export async function readSSEStream(response, { onEvent, onDone, isCancelled = (
           if (processLine(buffer)) return "done";
         }
         return "interrupted";
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let end;
+      while ((end = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        if (processLine(line)) return "done";
+        if (isCancelled()) return "cancelled";
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+/**
+ * Parse named Server-Sent Event frames (`id:`, `event:`, `data:`) from
+ * `GET /v1/runs/{run_id}/events`. Ignores `: keepalive` comment lines.
+ */
+export async function readRunEventStream(response, { onEvent, isCancelled = () => false }) {
+  if (!response.body || !response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+    throw new Error("Server did not return an event stream.");
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let currentId = null;
+  let currentEvent = "message";
+  let dataLines = [];
+  let sawTerminal = false;
+
+  function dispatchFrame() {
+    if (!dataLines.length) {
+      currentId = null;
+      currentEvent = "message";
+      return false;
+    }
+    const rawData = dataLines.join("\n").trim();
+    const id = currentId;
+    const event = currentEvent || "message";
+    currentId = null;
+    currentEvent = "message";
+    dataLines = [];
+    if (!rawData) return false;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      return false;
+    }
+    if (event === "done" || event === "cancelled" || event === "error") {
+      sawTerminal = true;
+    }
+    if (typeof onEvent === "function") {
+      onEvent({ id, event, data: parsed });
+    }
+    return sawTerminal;
+  }
+
+  function processLine(rawLine) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line === "") {
+      return dispatchFrame();
+    }
+    if (line.startsWith(":")) {
+      return false;
+    }
+    const colon = line.indexOf(":");
+    const field = colon >= 0 ? line.slice(0, colon) : line;
+    let val = colon >= 0 ? line.slice(colon + 1) : "";
+    if (val.startsWith(" ")) val = val.slice(1);
+    if (field === "id") {
+      const parsedId = Number.parseInt(val, 10);
+      currentId = Number.isInteger(parsedId) ? parsedId : null;
+    } else if (field === "event") {
+      currentEvent = val || "message";
+    } else if (field === "data") {
+      dataLines.push(val);
+    }
+    return false;
+  }
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (isCancelled()) return "cancelled";
+      if (done) {
+        if (buffer) {
+          for (const tailLine of buffer.split("\n")) {
+            if (processLine(tailLine)) return "done";
+          }
+        }
+        if (dispatchFrame()) return "done";
+        return sawTerminal ? "done" : "eof";
       }
       buffer += decoder.decode(value, { stream: true });
       let end;

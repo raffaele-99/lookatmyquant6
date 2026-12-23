@@ -66,6 +66,7 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
             (re.compile(r"(?:/Users/|/Volumes/)"), "personal filesystem path"),
             (re.compile(r"\.(?:innerHTML|outerHTML)\b|insertAdjacentHTML|document\.write"), "unsafe HTML injection"),
             (re.compile(r"""["']style["']\s*:|\bsetAttribute\s*\(\s*["']style["']|\.style\."""), "inline style mutation"),
+            (re.compile(r"\bcommitStyles\s*\("), "WAAPI commitStyles() writes inline style= attribute"),
         ]
         for path in _all_ui_files():
             text = path.read_text(encoding="utf-8")
@@ -141,7 +142,9 @@ class WebUIStaticArchitectureTest(unittest.TestCase):
         self.assertIn("prefers-color-scheme: dark", tokens)
         self.assertIn('data-theme="dark"', tokens)
         self.assertIn("--tap: 44px", tokens)
+        self.assertIn("prefers-reduced-motion: reduce", tokens)
         self.assertIn("env(safe-area-inset-bottom)", primitives)
+        self.assertIn("-webkit-backdrop-filter", primitives)
         self.assertIn("grid-template-rows: auto auto minmax(0, 1fr) auto;", primitives)
         self.assertIn("min-height: 0;", primitives)
         self.assertIn("env(safe-area-inset-bottom)", layout)
@@ -302,6 +305,11 @@ await api.createConversation({{ title: "Test" }});
 await api.getConversation("conv_1");
 await api.updateConversation("conv_1", {{ title: "Renamed" }});
 await api.deleteConversation("conv_1");
+await api.startRun("conv_1", {{ prompt: "Hi" }});
+await api.getActiveRun("conv_1");
+await api.getRun("run_1");
+await api.streamRunEvents("run_1", {{ after: 4 }});
+await api.cancelRun("run_1");
 
 let errInfo = null;
 try {{
@@ -347,6 +355,11 @@ print(JSON.stringify({{
                 "GET /v1/conversations/conv_1",
                 "PATCH /v1/conversations/conv_1",
                 "DELETE /v1/conversations/conv_1",
+                "POST /v1/conversations/conv_1/runs",
+                "GET /v1/conversations/conv_1/runs/active",
+                "GET /v1/runs/run_1",
+                "GET /v1/runs/run_1/events?after=4",
+                "POST /v1/runs/run_1/cancel",
                 "POST /v1/model/unload",
             ],
         )
@@ -360,6 +373,7 @@ import {{
   completedTurnState,
   createToolCallAccumulator,
   messagesToTurns,
+  readRunEventStream,
   readSSEStream,
   turnsToMessages,
 }} from "{sse_mod}";
@@ -461,6 +475,35 @@ const outcome = await readSSEStream(fakeResp, {{
   onDone: () => {{}},
 }});
 
+const livePreserved = messagesToTurns(
+  [
+    {{ role: "user", content: "live turn" }},
+    {{ role: "assistant", content: "", state: "waiting" }},
+  ],
+  {{ preserveActiveWaiting: true }},
+);
+
+const runChunks = [
+  ': keepalive\\n\\n',
+  'id: 2\\nevent: delta\\ndata: {{"round":0,"channel":"content","text":"Hel"}}\\n\\n',
+  'id: 3\\nevent: delta\\ndata: {{"round":0,"channel":"content","text":"lo"}}\\n\\n',
+  'id: 4\\nevent: done\\ndata: {{"run_id":"r1","status":"completed","finish_reason":"stop"}}\\n\\n',
+];
+let rIdx = 0;
+const fakeRunResp = {{
+  headers: {{ get: () => "text/event-stream; charset=utf-8" }},
+  body: {{
+    getReader: () => ({{
+      read: async () => (rIdx < runChunks.length ? {{ value: runChunks[rIdx++], done: false }} : {{ value: undefined, done: true }}),
+      cancel: async () => {{}},
+    }}),
+  }},
+}};
+const runEvents = [];
+const runOutcome = await readRunEventStream(fakeRunResp, {{
+  onEvent: (evt) => runEvents.push(evt),
+}});
+
 print(JSON.stringify({{
   finalized,
   storedRoles: stored.map((m) => m.role),
@@ -479,6 +522,9 @@ print(JSON.stringify({{
   reloadedToolRes: interruptedReload[0]?.steps?.[0]?.results?.[0],
   runningToolState: runningToolReload[0]?.state,
   runningToolRes: runningToolReload[0]?.steps?.[0]?.results?.[0],
+  livePreservedState: livePreserved[0]?.state,
+  runOutcome,
+  runEvents,
 }}));
 """
         res = self._run_jsc_module(script)
@@ -503,6 +549,10 @@ print(JSON.stringify({{
         self.assertEqual(res["runningToolRes"]["status"], "done")
         self.assertFalse(res["runningToolRes"]["ok"])
         self.assertEqual(res["runningToolRes"]["error"], "Interrupted.")
+        self.assertEqual(res["livePreservedState"], "waiting")
+        self.assertEqual(res["runOutcome"], "done")
+        self.assertEqual([e["event"] for e in res["runEvents"]], ["delta", "delta", "done"])
+        self.assertEqual([e["id"] for e in res["runEvents"]], [2, 3, 4])
 
     def test_tool_disclosure_security_and_popover_listener_cleanup(self):
         td_mod = (UI_DIR / "primitives" / "tool_disclosure.js").as_posix()
@@ -763,6 +813,7 @@ class StubEl {{
   get isConnected() {{ return true; }}
   setAttribute(k, v) {{
     this.attrs[k] = String(v);
+    if (k === "class") this.className = String(v);
     if (k === "id") {{
       this.id = String(v);
       byId.set(this.id, this);
@@ -803,7 +854,7 @@ class StubEl {{
 }}
 
 const byId = new Map();
-for (const id of ["topbar-root", "gate-root", "log", "composer-root", "overlays-root", "toast-root", "announcer"]) {{
+for (const id of ["app", "topbar-root", "gate-root", "log", "composer-root", "overlays-root", "toast-root", "announcer"]) {{
   byId.set(id, new StubEl("div", id));
 }}
 
@@ -890,7 +941,7 @@ globalThis.fetch = async (path) => {{
     payload = {{
       object: "list",
       data: [
-        {{ id: "c_1", title: "Apple Silicon MLX notes", model_id: "Qwen4-14.0GB", updated_at: 1750000000, message_count: 2, preview: "MLX" }},
+        {{ id: "c_1", title: "Apple Silicon MLX notes", model_id: "Qwen4-14.0GB", updated_at: 1750000000, message_count: 2, preview: "MLX", has_active_run: true, active_run_id: "run_1" }},
       ],
       total: 1,
       limit: 50,
@@ -1010,6 +1061,9 @@ print(JSON.stringify({{
   memText: byId.get("memoryPill")?.textDump(),
   composerModelText: byId.get("composerModel")?.textDump(),
   composerModelTitle: byId.get("composerModel")?.title || byId.get("composerModel")?.attrs?.title,
+  emptyText: byId.get("empty")?.textDump().trim(),
+  emptyHasPrism: Boolean(byId.get("empty")?.querySelector(".empty-prism")),
+  hasDrawerBackdrop: Boolean(byId.get("chats-drawer")?.querySelector(".drawer-backdrop")),
   composerEffortText: byId.get("composerEffort")?.textDump(),
   webToggleHidden: byId.get("composerWebToggle")?.hidden,
   webTogglePressed: byId.get("composerWebToggle")?.attrs?.["aria-pressed"],
@@ -1037,6 +1091,9 @@ print(JSON.stringify({{
         self.assertIn("18.2/24G", res["memText"])
         self.assertIn("Qwen4-14.0GB", res["composerModelText"])
         self.assertEqual(res["composerModelTitle"], "Qwen4-14.0GB")
+        self.assertEqual(res["emptyText"], "")
+        self.assertTrue(res["emptyHasPrism"])
+        self.assertTrue(res["hasDrawerBackdrop"])
         self.assertIn("High", res["composerEffortText"])
         self.assertFalse(res["webToggleHidden"])
         self.assertEqual(res["webTogglePressed"], "true")
@@ -1301,6 +1358,225 @@ print(JSON.stringify({{
         self.assertEqual(res["secondTurnState"], "stopped")
         self.assertTrue(res["abortedSignalSeen"])
         self.assertEqual(res["settledCount"], 2)
+
+    def test_chat_controller_resumable_runs_reconnect_and_cancel(self):
+        ctrl_mod = (UI_DIR / "lib" / "chat_session.js").as_posix()
+        script = f"""
+class El {{
+  constructor(tag) {{
+    this.localName = tag;
+    this.children = [];
+    this.attrs = {{}};
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 200;
+    this.classList = {{ add() {{}}, toggle() {{}} }};
+  }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  addEventListener() {{}}
+  remove() {{}}
+  focus() {{}}
+  append(...items) {{ this.children.push(...items); }}
+  replaceChildren(...items) {{ this.children = [...items]; }}
+}}
+globalThis.Node = El;
+globalThis.document = {{
+  hidden: false,
+  activeElement: null,
+  getElementById: () => null,
+  createElement: (t) => new El(t),
+  createElementNS: (_ns, t) => new El(t),
+  createTextNode: (s) => String(s),
+  createDocumentFragment: () => new El("#frag"),
+}};
+globalThis.window = {{ addEventListener() {{}}, removeEventListener() {{}} }};
+globalThis.sessionStorage = {{ getItem: () => null, setItem() {{}}, removeItem() {{}} }};
+globalThis.performance = {{ now: () => 1000 }};
+globalThis.requestAnimationFrame = (fn) => {{ fn(); return 1; }};
+globalThis.cancelAnimationFrame = () => {{}};
+const timers = [];
+globalThis.setTimeout = (fn) => {{ timers.push(fn); return timers.length; }};
+globalThis.clearTimeout = () => {{}};
+globalThis.TextDecoder = class {{ decode(v) {{ return v; }} }};
+globalThis.AbortController = class {{
+  constructor() {{ this.signal = {{ aborted: false }}; }}
+  abort() {{ this.signal.aborted = true; }}
+}};
+
+import {{ createChatController }} from "{ctrl_mod}";
+
+function makeStream(chunks) {{
+  let idx = 0;
+  return {{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "text/event-stream" }},
+    body: {{
+      getReader: () => ({{
+        read: async () => (idx < chunks.length ? {{ value: chunks[idx++], done: false }} : {{ value: undefined, done: true }}),
+        cancel: async () => {{}},
+      }}),
+    }},
+  }};
+}}
+
+const streamAfters = [];
+const cancelledRuns = [];
+const runStateEvents = [];
+let streamCallNum = 0;
+
+const api = {{
+  async startRun(convId, payload) {{
+    return {{
+      run_id: "run_100",
+      conversation_id: convId,
+      model_id: payload.model,
+      status: "running",
+      seq: 1,
+      round: 0,
+      prompt: payload.prompt,
+      reasoning: "",
+      final_reasoning: "",
+      answer: "",
+      steps: [],
+      usage: null,
+    }};
+  }},
+  async streamRunEvents(runId, {{ after }}) {{
+    streamAfters.push({{ runId, after }});
+    streamCallNum++;
+    if (streamCallNum === 1) {{
+      // Simulates iPhone locking mid-stream (EOF before terminal event).
+      return makeStream([
+        'id: 2\\nevent: delta\\ndata: {{"round":0,"channel":"content","text":"Part 1 "}}\\n\\n',
+      ]);
+    }}
+    if (streamCallNum === 2) {{
+      return makeStream([
+        'id: 3\\nevent: delta\\ndata: {{"round":0,"channel":"content","text":"Part 2."}}\\n\\n',
+        'id: 4\\nevent: done\\ndata: {{"run_id":"run_100","status":"completed","finish_reason":"stop","usage":{{"prompt_tokens":10,"completion_tokens":4,"tps":40.0}}}}\\n\\n',
+      ]);
+    }}
+    // Third stream (attached active run) stays open until explicit stop/cancel.
+    return {{
+      ok: true,
+      status: 200,
+      headers: {{ get: () => "text/event-stream" }},
+      body: {{
+        getReader: () => ({{
+          read: () => new Promise(() => {{}}),
+          cancel: async () => {{}},
+        }}),
+      }},
+    }};
+  }},
+  async cancelRun(runId) {{
+    cancelledRuns.push(runId);
+    return {{ run_id: runId, status: "cancelled", cancelled: true }};
+  }},
+}};
+
+const logEl = new El("main");
+const msgsEl = new El("div");
+const chatView = {{
+  logEl,
+  msgsEl,
+  updateScroll: (fn) => fn(),
+  appendTurn: () => ({{ prompt: new El("article"), reply: new El("article") }}),
+  paintProgress: () => {{}},
+  paintSettled: () => {{}},
+  renderAll: () => ({{ prompt: new El("article"), reply: new El("article") }}),
+  scrollToBottom: () => {{}},
+  clearLatestReply: () => {{}},
+}};
+let draftVal = "";
+const composer = {{
+  input: new El("textarea"),
+  sendBtn: new El("button"),
+  stopBtn: new El("button"),
+  getValue: () => draftVal,
+  setValue: (v) => {{ draftVal = v || ""; }},
+  focus: () => {{}},
+  renderIssue: () => {{}},
+}};
+
+const ctrl = createChatController({{
+  api,
+  chatView,
+  composer,
+  authGate: {{ getKeyValue: () => "", keyInput: new El("input"), reconnectBtn: new El("button") }},
+  settingsDrawer: {{ validateBudget: () => true, getChatOptions: () => ({{ maxTokens: null, systemPrompt: "" }}) }},
+  canSendKey: true,
+  getConnection: () => "ready",
+  getGateMessage: () => "",
+  isAuthSaved: () => true,
+  isConversationsAvailable: () => true,
+  isRunsAvailable: () => true,
+  ensureConversation: async () => "conv_42",
+  onRunStateChange: (e) => runStateEvents.push(e),
+  getActiveEffort: () => "high",
+  getActiveTools: () => [],
+  getToolsEnabled: () => false,
+  onSync: () => {{}},
+  onRequireKey: () => {{}},
+  onConnectionChange: () => {{}},
+  onTurnStart: () => {{}},
+  onTurnProgress: () => {{}},
+  onTurnSettled: () => {{}},
+  onConversationCleared: () => {{}},
+  onOpenBudget: () => {{}},
+}});
+
+ctrl.adoptModel({{ id: "Qwen4-14.0GB", context_length: 262144 }}, "");
+draftVal = "resumable question";
+ctrl.submit();
+for (let i = 0; i < 16; i++) await Promise.resolve();
+// Trigger scheduled reconnect timer after EOF.
+while (timers.length) timers.shift()();
+for (let i = 0; i < 16; i++) await Promise.resolve();
+
+const firstTurn = ctrl.getTurns()[0];
+
+// Cross-device attach -> detachActiveStream must NOT cancel server run.
+ctrl.attachActiveRun(
+  {{ id: "conv_99", messages: [{{ role: "user", content: "other device" }}, {{ role: "assistant", content: "", state: "waiting" }}] }},
+  {{ run_id: "run_99", conversation_id: "conv_99", status: "running", seq: 5, round: 0, prompt: "other device", answer: "Streaming...", reasoning: "", steps: [] }},
+);
+for (let i = 0; i < 8; i++) await Promise.resolve();
+ctrl.detachActiveStream();
+const cancelledAfterDetach = cancelledRuns.length;
+
+// Explicit Stop MUST call cancelRun on server.
+ctrl.attachActiveRun(
+  {{ id: "conv_99", messages: [{{ role: "user", content: "other device" }}, {{ role: "assistant", content: "", state: "waiting" }}] }},
+  {{ run_id: "run_99", conversation_id: "conv_99", status: "running", seq: 5, round: 0, prompt: "other device", answer: "Streaming...", reasoning: "", steps: [] }},
+);
+for (let i = 0; i < 8; i++) await Promise.resolve();
+ctrl.stop();
+for (let i = 0; i < 8; i++) await Promise.resolve();
+
+print(JSON.stringify({{
+  streamAfters,
+  answer: firstTurn?.answer,
+  state: firstTurn?.state,
+  usage: firstTurn?.usage,
+  cancelledAfterDetach,
+  cancelledRuns,
+  stoppedState: ctrl.getTurns()[0]?.state,
+  runStateEvents,
+}}));
+"""
+        res = self._run_jsc_module(script)
+        self.assertEqual(res["streamAfters"][:2], [{"runId": "run_100", "after": 1}, {"runId": "run_100", "after": 2}])
+        self.assertEqual(res["answer"], "Part 1 Part 2.")
+        self.assertEqual(res["state"], "complete")
+        self.assertIn("40.0 tok/s", res["usage"])
+        self.assertEqual(res["cancelledAfterDetach"], 0)
+        self.assertEqual(res["cancelledRuns"], ["run_99"])
+        self.assertEqual(res["stoppedState"], "cancelled")
 
 
 if __name__ == "__main__":

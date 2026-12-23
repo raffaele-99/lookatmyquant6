@@ -20,6 +20,7 @@ import {
   Section,
   SegmentedTabs,
   createDrawer,
+  updateSegmentedTabs,
 } from "../primitives/index.js";
 
 export function createModelsDrawer({
@@ -32,8 +33,15 @@ export function createModelsDrawer({
 }) {
   const drawer = createDrawer({ id: "models-drawer", title: "Models", onClose });
   let filter = "auto";
+  let latestState = null;
+  let filterTabsEl = null;
   const selectedPresets = new Map();
   const selectedSwift = new Map();
+
+  const summaryHost = h("div", { className: "models-region" });
+  const tabsHost = h("div", { className: "models-region" });
+  const listHost = h("div", { id: "models-list-region", className: "models-region" });
+  drawer.body.replaceChildren(summaryHost, tabsHost, listHost);
 
   function effectiveRamFor(model, { presetVal = null, useSwift = false } = {}) {
     if (model.available_presets?.length) {
@@ -288,18 +296,17 @@ export function createModelsDrawer({
   }
 
   function render(state) {
+    latestState = state;
     if (!drawer.isOpen()) return;
     const { catalog, catalogLoading, catalogError, status } = state;
-    const nodes = [];
 
-    nodes.push(renderActiveCard(state));
-
+    const summaryNodes = [renderActiveCard(state)];
     const sysMem = catalog?.system_memory || status?.system_memory;
     if (sysMem?.total_bytes > 0) {
       const availForSwitch = catalog?.switch_available_bytes ??
         Math.min(sysMem.total_bytes, (sysMem.available_bytes || 0) + (status?.memory?.active_bytes || 0) + (status?.memory?.cache_bytes || 0));
       const mTone = memoryTone(sysMem);
-      nodes.push(
+      summaryNodes.push(
         Card({
           tone: mTone === "danger" ? "danger" : mTone === "warn" ? "warn" : null,
           children: [
@@ -317,11 +324,17 @@ export function createModelsDrawer({
         }),
       );
     }
+    summaryHost.replaceChildren(...summaryNodes);
 
+    const listNodes = [];
     if (catalogLoading && !catalog) {
-      nodes.push(h("p", { className: "muted-note" }, "Loading…"));
+      tabsHost.replaceChildren();
+      filterTabsEl = null;
+      listNodes.push(h("p", { className: "muted-note" }, "Loading…"));
     } else if (catalogError) {
-      nodes.push(
+      tabsHost.replaceChildren();
+      filterTabsEl = null;
+      listNodes.push(
         Card({
           title: "Catalog unavailable",
           subtitle: catalogError,
@@ -338,24 +351,34 @@ export function createModelsDrawer({
         ? (downloaded.length > 0 ? "downloaded" : "all")
         : filter;
 
-      nodes.push(
-        SegmentedTabs({
+      const tabOptions = [
+        { value: "downloaded", label: `Downloaded (${downloaded.length})` },
+        { value: "catalog", label: `Catalog (${notDownloaded.length})` },
+        { value: "all", label: `All (${models.length})` },
+      ];
+
+      if (!filterTabsEl) {
+        filterTabsEl = SegmentedTabs({
           ariaLabel: "Model availability filter",
+          controlsId: "models-list-region",
           active: effectiveFilter,
-          options: [
-            { value: "downloaded", label: `Downloaded (${downloaded.length})` },
-            { value: "catalog", label: `Catalog (${notDownloaded.length})` },
-            { value: "all", label: `All (${models.length})` },
-          ],
+          options: tabOptions,
           onChange: (next) => {
             filter = next;
-            render(state);
+            if (latestState) render(latestState);
           },
-        }),
-      );
+        });
+        tabsHost.replaceChildren(filterTabsEl);
+      } else {
+        updateSegmentedTabs(filterTabsEl, {
+          options: tabOptions,
+          active: effectiveFilter,
+          animate: true,
+        });
+      }
 
       if (!status?.management_enabled) {
-        nodes.push(
+        listNodes.push(
           Card({
             title: "Read-only",
             tone: "warn",
@@ -370,7 +393,7 @@ export function createModelsDrawer({
           : models;
 
       if (!visible.length) {
-        nodes.push(
+        listNodes.push(
           EmptyState({
             iconName: "models",
             title: effectiveFilter === "downloaded" ? "No local models" : "All models downloaded",
@@ -381,7 +404,7 @@ export function createModelsDrawer({
                 size: "sm",
                 onClick: () => {
                   filter = "catalog";
-                  render(state);
+                  if (latestState) render(latestState);
                 },
               })
               : null,
@@ -396,7 +419,7 @@ export function createModelsDrawer({
         ];
         for (const group of families) {
           if (!group.items.length) continue;
-          nodes.push(
+          listNodes.push(
             Section({
               title: group.label,
               children: group.items.map((m) => renderModelCard(m, state)),
@@ -404,9 +427,12 @@ export function createModelsDrawer({
           );
         }
       }
+    } else {
+      tabsHost.replaceChildren();
+      filterTabsEl = null;
     }
 
-    drawer.body.replaceChildren(...nodes);
+    listHost.replaceChildren(...listNodes);
     drawer.footer.replaceChildren(
       Button({ label: "Rescan", iconName: "refresh", variant: "secondary", size: "sm", onClick: onRefreshCatalog }),
     );

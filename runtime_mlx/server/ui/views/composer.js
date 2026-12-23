@@ -1,6 +1,28 @@
 import { h, icon } from "../lib/dom.js";
 import { fmtPhase, isTransitionPhase, shortModelName } from "../lib/format.js";
+import { createMotionSlot, prefersReducedMotion } from "../lib/viewport.js";
 import { Button, StatusDot, createEffortControl } from "../primitives/index.js";
+
+const HALO_STREAMING_FRAMES = [
+  { offset: 0, opacity: 0.55 },
+  { offset: 0.5, opacity: 0.90 },
+  { offset: 1, opacity: 0.55 },
+];
+
+const READ_REPLY_ENTER = [
+  { opacity: 0, transform: "translate3d(0, 9px, 0) scale(0.91)" },
+  { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+];
+
+const READ_REPLY_EXIT = [
+  { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+  { opacity: 0, transform: "translate3d(0, 6px, 0) scale(0.96)" },
+];
+
+const ACTION_MORPH_ENTER = [
+  { opacity: 0, transform: "scale(0.76)" },
+  { opacity: 1, transform: "scale(1)" },
+];
 
 function modelToneFor(connection, status) {
   const phase = status?.phase;
@@ -22,13 +44,32 @@ export function createComposer(rootEl, {
   onEffortChange,
   onToggleTools,
 }) {
+  const supportsFieldSizing = typeof CSS !== "undefined" &&
+    typeof CSS.supports === "function" &&
+    CSS.supports("field-sizing", "content");
+
+  function syncFallbackRows() {
+    if (supportsFieldSizing) return;
+    const text = input.value || "";
+    const lines = text ? text.split(/\r?\n/) : [""];
+    let est = 0;
+    const cols = Math.max(24, Math.floor((input.clientWidth || 320) / 8.5));
+    for (const line of lines) {
+      est += Math.max(1, Math.ceil((line.length || 1) / cols));
+    }
+    input.rows = Math.max(1, Math.min(6, est));
+  }
+
   const input = h("textarea", {
     id: "input",
     rows: 1,
     className: "composer__input",
-    placeholder: "Message…",
+    placeholder: "Message",
     autocomplete: "off",
-    onInput: (e) => onInput(e.target.value),
+    onInput: (e) => {
+      syncFallbackRows();
+      onInput(e.target.value);
+    },
     onKeydown: (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
@@ -38,6 +79,7 @@ export function createComposer(rootEl, {
   });
 
   const sendErrorEl = h("p", { id: "sendError", className: "composer__error", hidden: true });
+  const haloEl = h("span", { className: "composer__halo", "aria-hidden": "true" });
 
   const modelDotHost = h("span", { className: "composer-pill__dot" });
   const modelLabelEl = h("span", { className: "composer-pill__text" }, "Connecting…");
@@ -60,11 +102,18 @@ export function createComposer(rootEl, {
     modelChevron,
   );
 
+  let wantReadReply = false;
+  let readReplyVisible = false;
+  let readReplyGen = 0;
+
   const effortControl = createEffortControl({
     id: "composerEffort",
     detachedPanel: true,
     onChange: (val) => {
       if (typeof onEffortChange === "function") onEffortChange(val);
+    },
+    onOpenChange: () => {
+      syncReadReplyVisibility();
     },
   });
 
@@ -125,6 +174,21 @@ export function createComposer(rootEl, {
     onClick: onStop,
   });
 
+  const composerEl = h(
+    "div",
+    { className: "composer" },
+    haloEl,
+    h("label", { className: "sr-only", for: "input" }, "Message"),
+    input,
+    sendErrorEl,
+    h(
+      "div",
+      { className: "composer__bar" },
+      h("div", { className: "composer__left" }, modelBtn, effortControl.el, webToggleBtn),
+      h("div", { className: "composer__right" }, sendBtn, stopBtn),
+    ),
+  );
+
   const form = h(
     "form",
     {
@@ -136,23 +200,150 @@ export function createComposer(rootEl, {
         onSubmit();
       },
     },
-    h(
-      "div",
-      { className: "column composer" },
-      effortControl.panel,
-      h("label", { className: "sr-only", for: "input" }, "Message"),
-      input,
-      sendErrorEl,
-      h(
-        "div",
-        { className: "composer__bar" },
-        h("div", { className: "composer__left" }, modelBtn, effortControl.el, webToggleBtn),
-        h("div", { className: "composer__right" }, readReplyBtn, sendBtn, stopBtn),
-      ),
-    ),
+    composerEl,
+    effortControl.panel,
+    readReplyBtn,
   );
   form.noValidate = true;
   rootEl.replaceChildren(form);
+
+  const readReplyMotion = createMotionSlot(readReplyBtn);
+  const sendMotion = createMotionSlot(sendBtn);
+  const stopMotion = createMotionSlot(stopBtn);
+
+  let haloAnim = null;
+  let haloMode = "idle";
+  let focused = false;
+  let streaming = false;
+  let lastStreamingRendered = null;
+
+  function cancelHaloAnim() {
+    if (haloAnim) {
+      try {
+        haloAnim.cancel();
+      } catch {
+        // Ignore.
+      }
+      haloAnim = null;
+    }
+  }
+
+  function syncHalo() {
+    const nextMode = streaming ? "streaming" : (focused ? "focused" : "idle");
+    if (nextMode === haloMode) return;
+    const prevMode = haloMode;
+    haloMode = nextMode;
+
+    if (streaming) composerEl.dataset.streaming = "true";
+    else delete composerEl.dataset.streaming;
+
+    if (prefersReducedMotion() || typeof haloEl.animate !== "function") {
+      cancelHaloAnim();
+      return;
+    }
+
+    cancelHaloAnim();
+    try {
+      if (nextMode === "streaming") {
+        haloAnim = haloEl.animate(HALO_STREAMING_FRAMES, {
+          duration: 2400,
+          easing: "ease-in-out",
+          iterations: Infinity,
+        });
+      } else if (nextMode === "focused") {
+        const anim = haloEl.animate(
+          [{ opacity: prevMode === "idle" ? 0 : 0.7 }, { opacity: 1 }],
+          { duration: 180, easing: "cubic-bezier(0.16, 1, 0.30, 1)", fill: "both" },
+        );
+        haloAnim = anim;
+        anim.onfinish = () => {
+          if (haloAnim !== anim) return;
+          haloAnim = null;
+          try {
+            anim.cancel();
+          } catch {
+            // Ignore.
+          }
+        };
+      } else {
+        const anim = haloEl.animate(
+          [{ opacity: 1 }, { opacity: 0 }],
+          { duration: 160, easing: "cubic-bezier(0.20, 0, 0, 1)", fill: "both" },
+        );
+        haloAnim = anim;
+        anim.onfinish = () => {
+          if (haloAnim !== anim) return;
+          haloAnim = null;
+          try {
+            anim.cancel();
+          } catch {
+            // Ignore.
+          }
+        };
+      }
+    } catch {
+      haloAnim = null;
+    }
+  }
+
+  function onFocusIn() {
+    focused = true;
+    syncHalo();
+  }
+
+  function onFocusOut(event) {
+    if (!composerEl.contains(event.relatedTarget)) {
+      focused = false;
+      syncHalo();
+    }
+  }
+
+  composerEl.addEventListener("focusin", onFocusIn);
+  composerEl.addEventListener("focusout", onFocusOut);
+
+  function syncReadReplyVisibility() {
+    const shouldShow = Boolean(wantReadReply && !effortControl.isOpen());
+    if (shouldShow === readReplyVisible) return;
+    readReplyVisible = shouldShow;
+    const gen = ++readReplyGen;
+
+    const canAnimate = !prefersReducedMotion() && typeof readReplyBtn.animate === "function";
+
+    if (shouldShow) {
+      readReplyBtn.hidden = false;
+      readReplyBtn.inert = false;
+      if (canAnimate) {
+        readReplyMotion.play(
+          READ_REPLY_ENTER,
+          { duration: 220, easing: "cubic-bezier(0.20, 0.88, 0.22, 1.08)", fill: "both" },
+          () => {
+            if (gen !== readReplyGen) return;
+          },
+        );
+      } else {
+        readReplyMotion.cancel();
+      }
+      return;
+    }
+
+    readReplyBtn.inert = true;
+    if (!canAnimate) {
+      readReplyMotion.cancel();
+      readReplyBtn.hidden = true;
+      readReplyBtn.inert = false;
+      return;
+    }
+
+    readReplyMotion.play(
+      READ_REPLY_EXIT,
+      { duration: 120, easing: "cubic-bezier(0.20, 0, 0, 1)", fill: "both" },
+      () => {
+        if (gen !== readReplyGen || readReplyVisible) return;
+        readReplyBtn.hidden = true;
+        readReplyBtn.inert = false;
+      },
+    );
+  }
 
   function renderIssue(issue, { concealed, hasCompleteTurns }) {
     sendErrorEl.replaceChildren();
@@ -247,32 +438,68 @@ export function createComposer(rootEl, {
       webToggleBtn.setAttribute("aria-label", searchReady ? "Web search" : "Web fetch");
     }
 
-    sendBtn.hidden = isStreaming;
-    stopBtn.hidden = !isStreaming;
-    sendBtn.disabled = isStreaming || connection !== "ready" || !input.value.trim();
-    input.readOnly = isStreaming || Boolean(concealed);
-    readReplyBtn.hidden = !showReadReply;
+    const nextStreaming = Boolean(isStreaming);
+    const streamingChanged = lastStreamingRendered !== null && lastStreamingRendered !== nextStreaming;
+    lastStreamingRendered = nextStreaming;
+
+    sendBtn.hidden = nextStreaming;
+    stopBtn.hidden = !nextStreaming;
+    sendBtn.disabled = nextStreaming || connection !== "ready" || !input.value.trim();
+    input.readOnly = nextStreaming || Boolean(concealed);
+
+    if (streamingChanged && !prefersReducedMotion()) {
+      const incoming = nextStreaming ? stopMotion : sendMotion;
+      const incomingBtn = nextStreaming ? stopBtn : sendBtn;
+      if (typeof incomingBtn.animate === "function") {
+        incoming.play(ACTION_MORPH_ENTER, {
+          duration: 160,
+          easing: "cubic-bezier(0.16, 1, 0.30, 1)",
+          fill: "both",
+        });
+      }
+    }
+
+    streaming = nextStreaming;
+    syncHalo();
+
+    wantReadReply = Boolean(showReadReply);
+    syncReadReplyVisibility();
+  }
+
+  function destroy() {
+    composerEl.removeEventListener("focusin", onFocusIn);
+    composerEl.removeEventListener("focusout", onFocusOut);
+    cancelHaloAnim();
+    effortControl.destroy();
+    readReplyMotion.destroy();
+    sendMotion.destroy();
+    stopMotion.destroy();
   }
 
   return {
     form,
+    composerEl,
     input,
     modelBtn,
     effortControl,
+    effortPanel: effortControl.panel,
     webToggleBtn,
     sendBtn,
     stopBtn,
+    readReplyBtn,
     getValue: () => input.value,
     setValue(text) {
       input.value = text || "";
+      syncFallbackRows();
     },
     focus() {
       input.focus({ preventScroll: true });
     },
     closePopovers() {
-      effortControl.close({ silent: true });
+      effortControl.close({ silent: true, immediate: true });
     },
     renderIssue,
     renderControls,
+    destroy,
   };
 }

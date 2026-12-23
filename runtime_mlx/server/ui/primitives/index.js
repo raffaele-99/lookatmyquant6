@@ -5,8 +5,8 @@ export { MeterBar } from "./meter.js";
 export { createDrawer } from "./drawer.js";
 export { createPopover } from "./popover.js";
 export { createEffortControl } from "./effort_control.js";
-export { ToolDisclosure, updateToolDisclosure } from "./tool_disclosure.js";
-export { ListItem } from "./list_item.js";
+export { ToolDisclosure, updateToolDisclosure, destroyToolDisclosure } from "./tool_disclosure.js";
+export { ListItem, updateListItem, destroyListItem } from "./list_item.js";
 export {
   Field,
   NumberField,
@@ -15,6 +15,7 @@ export {
   SliderField,
   TextAreaField,
   ToggleField,
+  updateSegmentedTabs,
 } from "./fields.js";
 export { createConfirmDialog } from "./dialog.js";
 export { createToastHost } from "./toast.js";

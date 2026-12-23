@@ -1,9 +1,19 @@
 import { h } from "../lib/dom.js";
+import { createMotionSlot, prefersReducedMotion } from "../lib/viewport.js";
+
+const ENTER_FRAMES = [
+  { opacity: 0, transform: "translate3d(0, 8px, 0) scale(0.96)" },
+  { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+];
+
+const EXIT_FRAMES = [
+  { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+  { opacity: 0, transform: "translate3d(0, 6px, 0) scale(0.97)" },
+];
 
 /**
- * Reusable CSS-anchored Popover (zero inline styles, strict listener teardown on close).
- * When `detachedPanel` is true, caller mounts `panel` inside a higher relative container
- * (e.g. `.composer`) so the popover floats cleanly above multi-line input areas.
+ * Reusable CSS-anchored Popover with compositor-only WAAPI enter/exit choreography
+ * and strict immediate listener teardown on close.
  */
 export function createPopover({
   id,
@@ -15,6 +25,7 @@ export function createPopover({
   onClose = null,
 } = {}) {
   let openState = false;
+  let animGen = 0;
 
   const panel = h("div", {
     id,
@@ -23,6 +34,8 @@ export function createPopover({
     "aria-label": ariaLabel,
     hidden: true,
   });
+
+  const motion = createMotionSlot(panel);
 
   const anchor = detachedPanel
     ? h("span", { className: "popover-anchor popover-anchor--detached" }, triggerEl)
@@ -56,30 +69,77 @@ export function createPopover({
 
   function open() {
     if (openState) return;
+    const gen = ++animGen;
     openState = true;
     panel.hidden = false;
+    panel.inert = false;
     if (triggerEl) triggerEl.setAttribute("aria-expanded", "true");
     document.addEventListener("pointerdown", onDocPointerDown, true);
     window.addEventListener("keydown", onKeyDown);
+
+    if (!prefersReducedMotion() && typeof panel.animate === "function") {
+      motion.play(
+        ENTER_FRAMES,
+        { duration: 170, easing: "cubic-bezier(0.16, 1, 0.30, 1)", fill: "both" },
+        () => {
+          if (gen !== animGen) return;
+        },
+      );
+    } else {
+      motion.cancel();
+    }
+
     if (typeof onOpen === "function") onOpen();
   }
 
-  function close({ restoreFocus = false, silent = false } = {}) {
+  function close({ restoreFocus = false, silent = false, immediate = false } = {}) {
     if (!openState) return;
+    const gen = ++animGen;
     openState = false;
-    panel.hidden = true;
     if (triggerEl) triggerEl.setAttribute("aria-expanded", "false");
     document.removeEventListener("pointerdown", onDocPointerDown, true);
     window.removeEventListener("keydown", onKeyDown);
+
     if (!silent && typeof onClose === "function") onClose();
     if (restoreFocus && triggerEl?.isConnected) {
       triggerEl.focus({ preventScroll: true });
     }
+
+    if (immediate || prefersReducedMotion() || typeof panel.animate !== "function") {
+      motion.cancel();
+      panel.hidden = true;
+      panel.inert = false;
+      return;
+    }
+
+    panel.inert = true;
+    motion.play(
+      EXIT_FRAMES,
+      { duration: 120, easing: "cubic-bezier(0.20, 0, 0, 1)", fill: "both" },
+      () => {
+        if (gen !== animGen || openState) return;
+        panel.hidden = true;
+        panel.inert = false;
+      },
+    );
   }
 
   function toggle() {
     if (openState) close();
     else open();
+  }
+
+  function destroy() {
+    ++animGen;
+    if (openState) {
+      openState = false;
+      document.removeEventListener("pointerdown", onDocPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    }
+    motion.destroy();
+    panel.hidden = true;
+    panel.inert = false;
+    if (triggerEl) triggerEl.setAttribute("aria-expanded", "false");
   }
 
   return {
@@ -88,6 +148,7 @@ export function createPopover({
     open,
     close,
     toggle,
+    destroy,
     isOpen: () => openState,
   };
 }

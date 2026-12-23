@@ -1,6 +1,7 @@
-import { h, icon } from "../lib/dom.js";
+import { createActivityLight, h, icon } from "../lib/dom.js";
 import { extractHostname, fmtBytes, safeHttpUrl } from "../lib/format.js";
 import { parseToolArgs } from "../lib/sse.js";
+import { prefersReducedMotion } from "../lib/viewport.js";
 import { Badge, StatusDot } from "./badge.js";
 
 const MAX_PREVIEW_CHARS = 600;
@@ -118,7 +119,10 @@ function renderFetchBody(url, content, ok, error, details) {
   ];
 }
 
-function buildContent({ name, argumentsText, status = "running", ok = true, content = "", error = null, details = null }) {
+function buildContent(
+  { name, argumentsText, status = "running", ok = true, content = "", error = null, details = null },
+  runningLight,
+) {
   const args = parseToolArgs(argumentsText);
   const isRunning = status === "running";
   const isError = !isRunning && !ok;
@@ -173,12 +177,14 @@ function buildContent({ name, argumentsText, status = "running", ok = true, cont
     bodyNodes = isRunning ? [] : [h("div", { className: "tool-chip__preview" }, truncateExcerpt(error || content || "Done."))];
   }
 
+  const leadingNode = isRunning
+    ? runningLight.el
+    : isError
+      ? StatusDot({ tone: "danger" })
+      : icon(summaryIcon, "icon--sm");
+
   const summaryChildren = [
-    isRunning
-      ? StatusDot({ tone: "accent", pulse: true })
-      : isError
-        ? StatusDot({ tone: "danger" })
-        : icon(summaryIcon, "icon--sm"),
+    leadingNode,
     h("span", { className: "tool-chip__label" }, summaryLabel),
     ...summaryBadges,
     !isRunning ? icon("chevron", "icon--sm tool-chip__chevron") : null,
@@ -188,22 +194,42 @@ function buildContent({ name, argumentsText, status = "running", ok = true, cont
   if (isRunning) classes.push("tool-chip--running");
   if (isError) classes.push("tool-chip--error");
 
-  return { classes: classes.join(" "), summaryChildren, bodyNodes, isRunning };
+  return {
+    classes: classes.join(" "),
+    summaryChildren,
+    bodyNodes,
+    isRunning,
+    renderKey: `${classes.join(" ")}|${summaryLabel}|${summaryBadges.length}|${isRunning}|${ok}|${content.length}|${error || ""}`,
+  };
 }
 
 /**
- * Reusable collapsible inline tool-activity chip (zero JSON dumps, safe links).
+ * Reusable collapsible inline tool-activity chip with stable running ActivityLight.
  */
 export function ToolDisclosure(props) {
   const summary = h("summary", { className: "tool-chip__summary" });
   const body = h("div", { className: "tool-chip__body" });
   const detailsEl = h("details", { className: "tool-chip" }, summary, body);
+  detailsEl._toolState = {
+    light: createActivityLight({ period: 1450 }),
+    lastKey: "",
+  };
   updateToolDisclosure(detailsEl, props);
   return detailsEl;
 }
 
 export function updateToolDisclosure(detailsEl, props) {
-  const { classes, summaryChildren, bodyNodes, isRunning } = buildContent(props);
+  let state = detailsEl._toolState;
+  if (!state) {
+    state = { light: createActivityLight({ period: 1450 }), lastKey: "" };
+    detailsEl._toolState = state;
+  }
+
+  const { classes, summaryChildren, bodyNodes, isRunning, renderKey } = buildContent(props, state.light);
+  state.light.setActive(isRunning, { reducedMotion: prefersReducedMotion() });
+  if (renderKey === state.lastKey) return;
+  state.lastKey = renderKey;
+
   detailsEl.className = classes;
   const summary = detailsEl.firstElementChild;
   const body = detailsEl.lastElementChild;
@@ -212,4 +238,8 @@ export function updateToolDisclosure(detailsEl, props) {
     body.hidden = isRunning;
     body.replaceChildren(...bodyNodes.flat().filter(Boolean));
   }
+}
+
+export function destroyToolDisclosure(detailsEl) {
+  detailsEl?._toolState?.light?.destroy();
 }
