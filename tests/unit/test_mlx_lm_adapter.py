@@ -278,20 +278,21 @@ class TestMlxLmAdapterUnit(unittest.TestCase):
         self.assertNotIn("lm_head.weight", cleaned)
 
         # Verify exact prefix-cache greedy parity with uncached continuation.
+        mx.random.seed(0)
         pc = MlxLmPrefixCache()
         ids1 = [1, 5, 9, 12]
-        gen1 = list(stream_mlx_lm(model, ids1, max_tokens=4, eos_ids={63}, temp=0.0, prompt_cache=pc))
+        gen1 = list(stream_mlx_lm(model, ids1, max_tokens=4, eos_ids=set(), temp=0.0, prompt_cache=pc))
         self.assertEqual(len(gen1), 4)
         self.assertEqual(pc.memory_entries, 1)
 
         ids2 = ids1 + gen1 + [7, 8]
         stats_cached: dict[str, object] = {}
         gen2_cached = list(
-            stream_mlx_lm(model, ids2, max_tokens=4, eos_ids={63}, temp=0.0, prompt_cache=pc, stats_out=stats_cached)
+            stream_mlx_lm(model, ids2, max_tokens=4, eos_ids=set(), temp=0.0, prompt_cache=pc, stats_out=stats_cached)
         )
         self.assertEqual(stats_cached["prompt_cached_tokens"], len(ids1) + len(gen1))
 
-        gen2_fresh = list(stream_mlx_lm(model, ids2, max_tokens=4, eos_ids={63}, temp=0.0, prompt_cache=None))
+        gen2_fresh = list(stream_mlx_lm(model, ids2, max_tokens=4, eos_ids=set(), temp=0.0, prompt_cache=None))
         self.assertEqual(gen2_cached, gen2_fresh)
 
 

@@ -506,7 +506,7 @@ class Engine:
         if args.context > max_pos:
             args.context = max_pos
 
-        self.prompt_cache = MlxLmPrefixCache() if (args.prompt_cache or args.prompt_cache is None) else None
+        self.prompt_cache = None if getattr(args, "no_prefix_cache", False) else MlxLmPrefixCache()
         raw_chunk = getattr(args, "prefill_chunk", None)
         chunk_eff = int(raw_chunk) if (isinstance(raw_chunk, int) and raw_chunk > 0) else 2048
         self.effective_prefill_chunk = chunk_eff
