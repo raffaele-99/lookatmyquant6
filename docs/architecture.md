@@ -36,16 +36,19 @@ Server modules under `runtime_mlx/server/` implement the routes documented in [H
 - `management.py`: Live `RuntimeSettings`, catalogue projection, and thread-safe `ModelLifecycleManager` for model unload and switch workflows.
 - `conversations.py`: Thread-safe SQLite WAL `ConversationStore` backing `/v1/conversations`.
 - `web_tools.py`: `WebToolExecutor` implementing `web_search`, `web_fetch`, and SSRF guards for `/v1/tools`.
+- `connectors.py`: `ConnectorManager` implementing read-only Mail IMAP and Local Folders connectors with private `0o600` config storage.
 - `runs.py`: `RunManager` and `AgentRun` coordinating background multi-round runs, SQLite persistence, and bounded SSE replay.
 - `static_ui.py`: Allowlisted static asset resolver for `/` and `/ui/*` with traversal guards and strict CSP headers.
 - `ui/`: Zero-build ES module Web UI for chat and remote management. Contains `index.html`, `app.js`, `lib/`, `primitives/`, `styles/`, and `views/`.
+  - `ui/lib/attachments.js`: Browser image resizing, UTF-8 file ingestion, and strict-CSP `data:` URL attachment validation.
   - `ui/lib/gestures.js`: Strict-CSP touch gesture arbitration, drawer drag physics, swipe-to-reveal row trays, and press feedback.
   - `ui/lib/viewport.js`: Visual viewport keyboard compensation, reduced-motion observers, and WAAPI motion slots.
+  - `ui/primitives/activity_block.js`: Collapsible chronological activity timeline rendering per-round reasoning, tool calls, and live status.
 
 Test suites under `tests/`:
 
 - `tests/unit/`: CLI, shared MLX primitives, system memory telemetry, HTTP server, macOS service CLI, and Web UI tests. Covers Web UI touch gestures, drawer physics, and viewport handling in `test_webui_gestures.py`.
-- `tests/server/`: REST management API, model lifecycle, and Tailscale Serve host and origin security tests. Also covers conversations, web tools, and resumable runs in `test_conversations.py`, `test_conversations_api.py`, `test_web_tools.py`, `test_tools_api.py`, and `test_runs_api.py`.
+- `tests/server/`: REST management API, model lifecycle, and Tailscale Serve host and origin security tests. Also covers conversations, web tools, connectors, and resumable runs in `test_conversations.py`, `test_conversations_api.py`, `test_web_tools.py`, `test_connectors.py`, `test_tools_api.py`, and `test_runs_api.py`.
 - `tests/qwen4/`: End-to-end synthetic MLX Qwen4, MTP, table selection, vision variant, and periodic MoE tests.
 - `tests/mistral5/`: Pure-MLX Mistral 5 Nano kernel, MPP prefill, >2K compiled decode, repack, speculative, and server tests.
 - `tests/legacy/`: Compatibility tests for legacy MLX backends.
