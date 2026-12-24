@@ -1076,7 +1076,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         cache.prefill_chunk = step
         with _prefill_buffers(ids.shape[1]), self._gpu_cache_prefill_scope(), ExitStack() as stack:
             if self.cold_store is not None and ids.shape[1] >= 128:
-                stack.enter_context(self.cold_store.prefill_staging(max_bytes=128 << 20, wait_fn=mx.eval))
+                stack.enter_context(self.cold_store.prefill_staging(max_bytes=160 << 20, wait_fn=mx.eval))
             # Grow a resumed cache once for the whole suffix, before processing its first chunk.
             cache.ensure_capacity(end, batch_size=ids.shape[0])
             if d_kv is not None:

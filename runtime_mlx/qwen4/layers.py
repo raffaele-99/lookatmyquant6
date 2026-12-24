@@ -16,7 +16,7 @@ from .codec import (
     compute_qwen4_ngram_ids_np,
 )
 
-from ..common.dense_stage import _u32
+from ..common.dense_stage import _has_mpp, _u32
 from ..common.repack import (
     RepackedQLinearMLX as _RepackedQLinearMLX,
     can_repack_linear_mlx as _can_repack_linear_mlx,
@@ -41,6 +41,8 @@ from .kernels import (
     _qsa_attention,
     _qsa_live_kv_attention,
     _qsa_tree_attention,
+    _run_q4_gdn_chunk_nax,
+    run_q4_hc_nax_q8,
 )
 from ..common.weight_codecs import bf12_exact_matmul
 from .linear import (
@@ -150,6 +152,20 @@ class Qwen4GatedResidualMLX:
             wq_u, sc_u, bi_u = self._up_q8
             b = self._hc_bits
             if self.use_combine:
+                if (
+                    b == 8
+                    and self._down_m == 256
+                    and self.hc_count == 4
+                    and self.hidden_size == 2048
+                    and h_norm.dtype == mx.bfloat16
+                    and (h_norm.size // 8192) >= 128
+                    and qmm_tile_rows.get() == 0
+                    and mx.default_device() == mx.gpu
+                    and _has_mpp()
+                    and os.environ.get("LAMQ_QWEN4_NAX_HC", "1") != "0"
+                ):
+                    mixed, inj = run_q4_hc_nax_q8(h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u)
+                    return mixed, hyper_input, inj
                 mixed, inj = _hc_q_body_c(
                     h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u,
                     self._down_m, self.inv_hc, self.hc_count, self.hidden_size, b, qmm_tile_rows.get(),
@@ -684,14 +700,27 @@ class Qwen4DecoderLayerMLX:
                     output_shapes=[(T, CD), (3, CD)], output_dtypes=[mx.float32, mixed_qkv.dtype],
                 )
             tiled = T >= 32 and DK == DV == 128
-            step = _q4_gdn_step_tiled_ab_k if tiled else _q4_gdn_step_dyn_ab_k
-            y_gdn, S_out = step(
-                inputs=[x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, S_in, t_m],
-                template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
-                grid=(32, DV // 8 if tiled else DV, HV),
-                threadgroup=(32, 4 if tiled else 8, 1),
-                output_shapes=[(T, HV * DV), (HV, DV, DK)], output_dtypes=[mx.float32, mx.float32],
-            )
+            if (
+                T >= 64
+                and not record_hist
+                and DK == DV == 128
+                and (HV % HK) == 0
+                and _has_mpp()
+                and os.environ.get("LAMQ_QWEN4_NAX_GDN", "1") != "0"
+            ):
+                y_gdn, S_out = _run_q4_gdn_chunk_nax(
+                    x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, S_in, t_m,
+                    T=T, HK=HK, HV=HV,
+                )
+            else:
+                step = _q4_gdn_step_tiled_ab_k if tiled else _q4_gdn_step_dyn_ab_k
+                y_gdn, S_out = step(
+                    inputs=[x_gdn, ab_p[0], self.A_exp_neg, self.dt_bias, S_in, t_m],
+                    template=[("HK", HK), ("HV", HV), ("DK", DK), ("DV", DV)],
+                    grid=(32, DV // 8 if tiled else DV, HV),
+                    threadgroup=(32, 4 if tiled else 8, 1),
+                    output_shapes=[(T, HV * DV), (HV, DV, DK)], output_dtypes=[mx.float32, mx.float32],
+                )
             if record_hist:
                 # The convolution state is just a three-row window into the input.
                 # Keep the two sources and reconstruct it only after a rejection.

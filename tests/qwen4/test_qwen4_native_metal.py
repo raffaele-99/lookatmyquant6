@@ -1435,3 +1435,90 @@ def test_qwen4_split_stream_mtp_sampled_native_and_fallback(tmp_path: Path, monk
             assert len(toks) > 0 and all(0 <= t < model.config.vocab_size for t in toks)
         finally:
             model.close()
+
+
+def test_qwen4_nax_chunk_gdn_and_hc_prefill_parity(synth_model: Qwen4MLXModel, monkeypatch) -> None:
+    """Verify Metal 4 NAX Chunkwise GDN, Fused NAX HC, and full prefill->decode parity vs MLX."""
+    from runtime_mlx.common.dense_stage import _has_mpp, _u32
+    from runtime_mlx.common.metal_ops import gdn_step_tiled_ab_kernel, run_gdn_chunk_nax
+    from runtime_mlx.qwen4.kernels import run_q4_hc_nax_q8
+    from runtime_mlx.qwen4.ops import _hc_q_body_c
+
+    if not _has_mpp() or mx.default_device() != mx.gpu:
+        pytest.skip("Requires Apple M5/M6 Metal 4 NAX GPU")
+
+    rng = np.random.default_rng(8080)
+    HK, HV, D = 16, 32, 128
+    for T in (64, 74, 256):
+        q = mx.array(rng.standard_normal((T, HK, D)).astype(np.float32))
+        q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6) * (D ** -0.5)
+        k = mx.array(rng.standard_normal((T, HK, D)).astype(np.float32))
+        k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+        v = mx.array(rng.standard_normal((T, HV, D)).astype(np.float32))
+        x_gdn = mx.concatenate([q.reshape(T, -1), k.reshape(T, -1), v.reshape(T, -1)], axis=-1)
+        ab_p = mx.array(rng.standard_normal((T, 2 * HV)).astype(np.float32), dtype=mx.bfloat16)
+        A_en = -mx.exp(mx.array((rng.standard_normal(HV) * 0.5 - 1.0).astype(np.float32)))
+        dtb = mx.array(rng.standard_normal(HV).astype(np.float32))
+        S_in = mx.array((rng.standard_normal((HV, D, D)) * 0.1).astype(np.float32))
+        t_m = _u32(T)
+        mx.eval(x_gdn, ab_p, A_en, dtb, S_in, t_m)
+
+        y_ref, S_ref = gdn_step_tiled_ab_kernel(
+            inputs=[x_gdn, ab_p, A_en, dtb, S_in, t_m],
+            template=[("HK", HK), ("HV", HV), ("DK", D), ("DV", D)],
+            grid=(32, D // 8, HV),
+            threadgroup=(32, 4, 1),
+            output_shapes=[(T, HV * D), (HV, D, D)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        y_got, S_got = run_gdn_chunk_nax(x_gdn, ab_p, A_en, dtb, S_in, t_m, T=T, HK=HK, HV=HV)
+        mx.eval(y_ref, S_ref, y_got, S_got)
+        y_cos = float(mx.sum(y_ref * y_got) / (mx.linalg.norm(y_ref) * mx.linalg.norm(y_got) + 1e-12))
+        s_cos = float(mx.sum(S_ref * S_got) / (mx.linalg.norm(S_ref) * mx.linalg.norm(S_got) + 1e-12))
+        assert y_cos > 0.9999 and s_cos > 0.9999, f"GDN T={T}: y_cos={y_cos}, s_cos={s_cos}"
+
+    # Fused NAX HC Q8 parity on real layer weights (128, 137 non-multiple of 64!)
+    hc = synth_model.layers[0].attn_hc
+    assert hc._fast_q8 and hc._hc_bits == 8
+    wq_d, sc_d, bi_d = hc._dn_q8
+    wq_u, sc_u, bi_u = hc._up_q8
+    for T in (128, 137):
+        hn = mx.array((rng.standard_normal((1, T, 8192)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(hn)
+        ref_m, ref_i = _hc_q_body_c(hn, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u, 256, 0.25, 4, 2048, 8, 0)
+        got_m, got_i = run_q4_hc_nax_q8(hn, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u)
+        mx.eval(ref_m, ref_i, got_m, got_i)
+        cm = float(mx.sum(ref_m.astype(mx.float32) * got_m.astype(mx.float32)) / (
+            mx.linalg.norm(ref_m.astype(mx.float32)) * mx.linalg.norm(got_m.astype(mx.float32)) + 1e-12
+        ))
+        ci = float(mx.sum(ref_i.astype(mx.float32) * got_i.astype(mx.float32)) / (
+            mx.linalg.norm(ref_i.astype(mx.float32)) * mx.linalg.norm(got_i.astype(mx.float32)) + 1e-12
+        ))
+        assert cm > 0.9999 and ci > 0.9999, f"HC T={T}: cm={cm}, ci={ci}"
+
+    # Full E2E prefill (137 tokens) -> greedy decode parity with NAX GDN+HC ON vs OFF!
+    prompt = list(rng.integers(1, synth_model.config.vocab_size, size=137))
+    monkeypatch.setenv("LAMQ_QWEN4_NAX_GDN", "0")
+    monkeypatch.setenv("LAMQ_QWEN4_NAX_HC", "0")
+    c_off = synth_model.make_cache(max_seq=256)
+    lg_off, _ = synth_model.prefill(prompt, c_off)
+    mx.eval(lg_off)
+    tok_off = int(mx.argmax(lg_off[0, -1]).item())
+
+    monkeypatch.setenv("LAMQ_QWEN4_NAX_GDN", "1")
+    monkeypatch.setenv("LAMQ_QWEN4_NAX_HC", "1")
+    c_on = synth_model.make_cache(max_seq=256)
+    lg_on, _ = synth_model.prefill(prompt, c_on)
+    mx.eval(lg_on)
+    tok_on = int(mx.argmax(lg_on[0, -1]).item())
+
+    rf = lg_off.reshape(-1).astype(mx.float32)
+    nf = lg_on.reshape(-1).astype(mx.float32)
+    cos_e2e = float(mx.sum(rf * nf) / (mx.linalg.norm(rf) * mx.linalg.norm(nf) + 1e-12))
+    assert cos_e2e > 0.998 and tok_on == tok_off, f"E2E prefill: cos={cos_e2e}, tok={tok_on} vs {tok_off}"
+    # Verify post-prefill native decode step matches too!
+    eng = synth_model._get_native_engine()
+    assert eng is not None
+    nxt_off = eng.forward_greedy_token(tok_off, c_off)
+    nxt_on = eng.forward_greedy_token(tok_on, c_on)
+    assert nxt_on == nxt_off

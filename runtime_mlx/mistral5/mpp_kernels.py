@@ -333,6 +333,8 @@ def _mpp_moe_kernel(
             uint stride = ({n}u * width + 255u) / 256u;
             auto lut = book + 4096u * r;
             auto delta = shifts + 8u * r;
+            uint d0 = uint(delta[0]), d1 = uint(delta[1]), d2 = uint(delta[2]), d3 = uint(delta[3]);
+            uint d4 = uint(delta[4]), d5 = uint(delta[5]), d6 = uint(delta[6]), d7 = uint(delta[7]);
             auto raw = slab + ulong(blocks[e]) * 4ul + {start};
             auto scale = reinterpret_cast<const device half*>(raw + ulong({rows}u) * stride);
         """
@@ -345,7 +347,7 @@ def _mpp_moe_kernel(
             uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
             {tail_mask}
         """
-        vals = [f"lut[(bits >> delta[{i}]) & 4095u]" for i in range(8)]
+        vals = [f"lut[(bits >> d{i}) & 4095u]" for i in range(8)]
         fp4_stage = ""
     else:
         names = ["bank", "ids"]
@@ -478,7 +480,7 @@ def mpp_moe_projection(
     batch, hits, _ = z.shape
     m_tile, sg = 64, 4
     n_tile = 16 if hits <= 16 else (32 if hits <= 32 else 64)
-    k_tile = 64 if (hits > 64 and n % 64 == 0) else 32
+    k_tile = 64 if (n % 64 == 0 and (hits > 64 or (rate == "mixed" and hits <= 16))) else 32
     kernel = _mpp_moe_kernel(rate, down, offsets, rows, n, m_tile, n_tile, k_tile, sg)
     return kernel(
         inputs=[z, *args, table],
@@ -489,6 +491,138 @@ def mpp_moe_projection(
         ),
         threadgroup=(sg * 32, 1, 1),
         output_shapes=[(batch, hits, rows)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+# ---------------------------------------------------------------------------
+# Direct Metal 4 NAX Fused LM6 Prefill GEMM (Zero BF16 DRAM Materialisation)
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=64)
+def _mpp_fused_lm6_kernel(
+    rows: int,
+    cols: int,
+    m_tile: int,
+    n_tile: int,
+    k_tile: int,
+    sg: int,
+):
+    """Single-launch NAX `mpp::tensor_ops::matmul2d` multi-seed `FusedLM6` prefill kernel.
+
+    Decompresses 6-bit LUT weights directly into threadgroup `bfloat` SRAM (`tg_lut[64]` +
+    `tg_w[m_tile * k_tile]`) and multiplies against rotated `device bfloat` inputs across all
+    fused splits in one Metal dispatch with zero intermediate BF16 weight buffers.
+    """
+    n_threads = sg * 32
+    g16_per_row = k_tile // 16
+    tot_g16 = m_tile * g16_per_row
+    assert tot_g16 % n_threads == 0
+    iters_thr = tot_g16 // n_threads
+    src = f"""
+        constexpr uint M = {rows}u, K = {cols}u, MT = {m_tile}u, NT = {n_tile}u, KT = {k_tile}u;
+        constexpr uint G16_ROW = {g16_per_row}u, STRIDE_B = (K * 6u) >> 3u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint m_blk = threadgroup_position_in_grid.x;
+        uint t_blk = threadgroup_position_in_grid.y;
+        uint m0 = m_blk * MT;
+        uint t0 = t_blk * NT;
+        uint T_len = uint(z_shape[1]);
+        if (m0 >= M || t0 >= T_len) return;
+
+        threadgroup bfloat tg_lut[64];
+        if (tid < 64u) tg_lut[tid] = bfloat(book[tid]);
+        threadgroup bfloat tg_w[MT * KT];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint p_idx = uint(tg_part_32[m0 >> 5u]);
+        auto z_ptr = z + ulong(p_idx) * T_len * K;
+
+        constexpr auto desc = matmul2d_descriptor(
+            {m_tile}, {n_tile}, {k_tile}, false, true, false,
+            matmul2d_descriptor::mode::multiply_accumulate
+        );
+        matmul2d<desc, execution_simdgroups<{sg}>> op;
+        auto tW = metal::tensor<threadgroup bfloat, metal::extents<int, {k_tile}, {m_tile}>, metal::tensor_inline>(
+            tg_w, metal::extents<int, {k_tile}, {m_tile}>()
+        );
+        auto tX_full = metal::tensor<device bfloat, metal::extents<int, {cols}, metal::dynamic_extent>, metal::tensor_inline>(
+            (device bfloat*)z_ptr, metal::extents<int, {cols}, metal::dynamic_extent>(int(T_len))
+        );
+        auto tX0 = tX_full.slice<{k_tile}, {n_tile}>(0, int(t0));
+        auto cT = op.get_destination_cooperative_tensor<decltype(tW), decltype(tX0), float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+        for (uint k = 0; k < K; k += KT) {{
+            #pragma unroll
+            for (uint ci = 0; ci < {iters_thr}u; ++ci) {{
+                uint gid = tid + ci * {n_threads}u;
+                uint r_loc = gid / G16_ROW, g_loc = gid - r_loc * G16_ROW;
+                uint row = min(m0 + r_loc, M - 1u);
+                uint col16 = (k >> 4u) + g_loc;
+                auto w = reinterpret_cast<const device uint*>(codes + ulong(row) * STRIDE_B + col16 * 12u);
+                uint a = w[0], b = w[1], c = w[2];
+                auto dst4 = reinterpret_cast<threadgroup bfloat4*>(tg_w + r_loc * KT + g_loc * 16u);
+                dst4[0] = bfloat4(tg_lut[a & 63u], tg_lut[(a >> 6u) & 63u], tg_lut[(a >> 12u) & 63u], tg_lut[(a >> 18u) & 63u]);
+                dst4[1] = bfloat4(tg_lut[(a >> 24u) & 63u], tg_lut[((a >> 30u) | (b << 2u)) & 63u], tg_lut[(b >> 4u) & 63u], tg_lut[(b >> 10u) & 63u]);
+                dst4[2] = bfloat4(tg_lut[(b >> 16u) & 63u], tg_lut[(b >> 22u) & 63u], tg_lut[((b >> 28u) | (c << 4u)) & 63u], tg_lut[(c >> 2u) & 63u]);
+                dst4[3] = bfloat4(tg_lut[(c >> 8u) & 63u], tg_lut[(c >> 14u) & 63u], tg_lut[(c >> 20u) & 63u], tg_lut[(c >> 26u) & 63u]);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tX = tX_full.slice<{k_tile}, {n_tile}>(int(k), int(t0));
+            op.run(tW, tX, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {{
+            if (cT.is_valid_element(i)) {{
+                auto idx = cT.get_multidimensional_index(i);
+                uint tok = t0 + uint(idx[0]), row = m0 + uint(idx[1]);
+                if (tok < T_len && row < M)
+                    out[ulong(tok) * M + row] = bfloat(cT[i] * float(scales[row]));
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"nano_mpp_lm6_r{rows}_c{cols}_m{m_tile}_n{n_tile}_k{k_tile}_s{sg}",
+        input_names=["z", "codes", "scales", "book", "tg_part_32"],
+        output_names=["out"],
+        header=_MPP_HEADER,
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+def mpp_fused_lm6_prefill(
+    z_all: mx.array,
+    codes: mx.array,
+    scales: mx.array,
+    book16: mx.array,
+    tg_part_32: mx.array,
+    rows: int,
+    cols: int,
+    splits: tuple[int, ...],
+) -> mx.array:
+    """Run direct Metal 4 NAX prefill GEMM over a single or multi-seed `FusedLM6`."""
+    t_len = int(z_all.shape[1])
+    aligned64 = (rows % 64) == 0 and all((m % 64) == 0 for m in splits)
+    m_tile = 64 if aligned64 else 32
+    k_tile = 64 if (cols % 64) == 0 else 32
+    if m_tile == 32 and k_tile == 32:
+        sg = 2
+    else:
+        sg = 4
+    n_tile = 16 if t_len <= 16 else (32 if t_len <= 32 else 64)
+    n_thr = sg * 32
+    kern = _mpp_fused_lm6_kernel(rows, cols, m_tile, n_tile, k_tile, sg)
+    return kern(
+        inputs=[mx.contiguous(z_all), codes, scales, book16, tg_part_32],
+        grid=(((rows + m_tile - 1) // m_tile) * n_thr, (t_len + n_tile - 1) // n_tile, 1),
+        threadgroup=(n_thr, 1, 1),
+        output_shapes=[(t_len, rows)],
         output_dtypes=[mx.bfloat16],
     )[0]
 

@@ -822,6 +822,62 @@ def test_mistral5_native_temp_sampling_mtp_and_target():
         tmp_d.cleanup()
 
 
+def test_mistral5_nax_lm6_and_gdp_post_prefill_parity(monkeypatch):
+    """Verify direct Metal 4 NAX FusedLM6 prefill (single & multi-seed) and fused GDP post-norm parity."""
+    from runtime_mlx.mistral5 import metal_kernels as metal
+    from runtime_mlx.mistral5.mpp_kernels import mpp_enabled
+
+    if not mpp_enabled() or mx.default_device() != mx.gpu:
+        pytest.skip("Requires Apple M5/M6 Metal 4 NAX GPU")
+
+    rng = np.random.default_rng(9191)
+    book = mx.array(np.linspace(-2.0, 2.0, 64, dtype=np.float16))
+    cols = 3072
+    parts = []
+    for m, seed in ((128, 11), (192, 22), (64, 33), (128, 44)):
+        parts.append(
+            {
+                "rate": "lm6",
+                "block": 0,
+                "seed": seed,
+                "shape": [m, cols],
+                "codes": mx.array(rng.integers(0, 256, size=(m, (cols * 6) // 8), dtype=np.uint8)),
+                "scales": mx.array(rng.uniform(0.02, 0.08, size=(m,)).astype(np.float16)),
+            }
+        )
+    flm6_multi = metal.build_fused_lm6(parts, book)
+    flm6_single = metal.build_fused_lm6([parts[0]], book)
+    assert flm6_multi is not None and flm6_single is not None
+
+    for flm6 in (flm6_multi, flm6_single):
+        for T in (13, 32, 77):
+            x = mx.array((rng.standard_normal((1, T, cols)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
+            mx.eval(x)
+            monkeypatch.setenv("LAMQ_M5_NAX_LM6", "0")
+            ref = metal.fused_lm6_call(x, flm6)
+            mx.eval(ref)
+            monkeypatch.setenv("LAMQ_M5_NAX_LM6", "1")
+            got = metal.fused_lm6_call(x, flm6)
+            mx.eval(got)
+            assert len(ref) == len(got)
+            for a, b in zip(ref, got):
+                assert _cos(a, b) > 0.9999
+
+    # Fused GDP post-norm-gate parity
+    y_t = mx.array((rng.standard_normal((1, 77, 24, 64)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
+    g_t = mx.array((rng.standard_normal((1, 77, 24 * 64)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
+    w_t = mx.array((rng.standard_normal((24 * 64,)) * 0.5 + 1.0).astype(np.float32), dtype=mx.bfloat16)
+    mx.eval(y_t, g_t, w_t)
+    got_p = metal.gdp_post_gate_norm(y_t, g_t, w_t)
+    gate_r = (g_t.astype(mx.float32) * mx.sigmoid(g_t.astype(mx.float32))).reshape(y_t.shape)
+    ref_p = (
+        mx.fast.rms_norm(y_t.astype(mx.float32) * gate_r, None, 1e-5).reshape(1, 77, 24 * 64)
+        * w_t.astype(mx.float32)
+    ).astype(mx.bfloat16)
+    mx.eval(got_p, ref_p)
+    assert _cos(got_p, ref_p) > 0.99999
+
+
 def test_mistral5_native_dag_isolation():
     code = (
         "import sys; import runtime_mlx.mistral5.native; "

@@ -28,7 +28,7 @@ from .ops import _moe_gather_reduce_c, _moe_reduce_c, _pc_swiglu_c
 _MAX_SLOTS = 256  # The grouped kernel packs each slot into one byte.
 _MAX_COLD = 32  # Bound the number of cold weights in flight independently of the prompt length.
 _MAX_WIDE_SLOTS = 4096  # Kept for explicit wide-sorted unit tests.
-_MAX_MPP_COLD = 96  # ~90 MiB transient cold wave for streamed MPP GEMM prefill (reused & freed per prefill).
+_MAX_MPP_COLD = 128  # ~115 MiB transient cold wave for streamed MPP GEMM prefill (2-slot ring, 2 cold waves/layer).
 _MAX_MPP_SLOTS = 32768  # Keep up to 4096-token pebbled split windows in one cold-expert pass.
 
 
@@ -1276,7 +1276,7 @@ class SplitExpertsMLX:
         def _exec_wave(pos, local_uniq, counts, gu, dn, signs, slot):
             nonlocal pending
             count = len(pos)
-            tile_t = 64 if count >= 2048 else 32
+            tile_t = 64 if count >= 4096 else 32
             units_mx, n_units = _build_sorted_units(local_uniq, counts, tile_t=tile_t)
             unit_count = _u32(n_units)
             pos_mx = mx.array(pos.astype(np.uint32))
@@ -1296,10 +1296,10 @@ class SplitExpertsMLX:
             out = _project_mpp(self.dn, dn, rotated, count, units_mx, unit_count, n_units, 1, pos_mx, sorted_in=True, tile_t=tile_t)
             if slot is not None and hasattr(self.store, "set_stage_fence"):
                 self.store.set_stage_fence(slot, out)
-            # Queue current wave on Metal before syncing the previous wave so GPU stays saturated
-            # while keeping at most two transient wave buffers alive (~120 MiB peak).
+            # Queue current wave asynchronously; only sync previous cold wave when >=2 waves are live
+            # so hot + cold_0 overlap without stalling the Metal pipeline.
             mx.async_eval(out)
-            if pending is not None:
+            if pending is not None and len(outputs) >= 2:
                 mx.eval(pending)
             pending = out
             positions.append(pos)

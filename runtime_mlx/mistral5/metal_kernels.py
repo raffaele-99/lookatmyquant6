@@ -18,6 +18,7 @@ from .mpp_kernels import (
     mpp_chunk_delta,
     mpp_enabled,
     mpp_expert_tile,
+    mpp_fused_lm6_prefill,
     mpp_index_scores,
     mpp_index_topk_prefill,
     mpp_sparse_mqa_prefill,
@@ -925,6 +926,115 @@ def _multi_rotate12_kernel():
 
 
 @lru_cache(None)
+def _multi_rotate12_bf16_kernel():
+    """Single-launch Paley-12 x Sylvester-H RHT across `K` independent seeds directly into BF16."""
+    return mx.fast.metal_kernel(
+        name="nano_multi_rotate12_bf16",
+        input_names=["x", "signs_all"],
+        output_names=["out"],
+        source="""
+        uint tg = threadgroup_position_in_grid.x;
+        uint k = tg / B;
+        uint b = tg - k * B;
+        uint tid = thread_position_in_threadgroup.x;
+        uint x_start = b * H * 12u + tid * 12u;
+        uint s_start = k * H * 12u + tid * 12u;
+        uint o_start = tg * H * 12u + tid * 12u;
+        float val[12];
+        #pragma unroll
+        for (uint j = 0u; j < 12u; ++j) val[j] = float(x[x_start + j]) * signs_all[s_start + j];
+        #pragma unroll
+        for (uint step = 1u; step < 32u; step *= 2u) {
+            #pragma unroll
+            for (uint j = 0u; j < 12u; ++j) {
+                float other = simd_shuffle_xor(val[j], ushort(step));
+                val[j] = other + ((tid & step) ? -val[j] : val[j]);
+            }
+        }
+        threadgroup float buf[12][H];
+        #pragma unroll
+        for (uint step = 32u; step < H; step *= 2u) {
+            for (uint j = 0u; j < 12u; ++j) buf[j][tid] = val[j];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint j = 0u; j < 12u; ++j) val[j] = buf[j][tid ^ step] + ((tid & step) ? -val[j] : val[j]);
+            if (step * 2u < H) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv_s = rsqrt(float(12u * H));
+        #pragma unroll
+        for (uint j = 0u; j < 12u; ++j) val[j] *= inv_s;
+        float u0=val[1], u1=val[2], u2=val[3], u3=val[4], u4=val[5], u5=val[6];
+        float u6=val[7], u7=val[8], u8=val[9], u9=val[10], u10=val[11];
+        float s11 = u0+u1+u2+u3+u4+u5+u6+u7+u8+u9+u10;
+        float Bv = s11 - val[0];
+        float a0=u0+u1, a1=u1+u2, a2=u2+u3, a3=u3+u4, a4=u4+u5, a5=u5+u6;
+        float a6=u6+u7, a7=u7+u8, a8=u8+u9, a9=u9+u10, a10=u10+u0;
+        float b0=u0+u4, b1=u1+u5, b2=u2+u6, b3=u3+u7, b4=u4+u8, b5=u5+u9;
+        float b6=u6+u10, b7=u7+u0, b8=u8+u1, b9=u9+u2, b10=u10+u3;
+        out[o_start+0u]  = bfloat(val[0] + s11);
+        out[o_start+1u]  = bfloat(Bv - 2.0f*(b2 + a7 + u10));
+        out[o_start+2u]  = bfloat(Bv - 2.0f*(b3 + a8 + u0));
+        out[o_start+3u]  = bfloat(Bv - 2.0f*(b4 + a9 + u1));
+        out[o_start+4u]  = bfloat(Bv - 2.0f*(b5 + a10 + u2));
+        out[o_start+5u]  = bfloat(Bv - 2.0f*(b6 + a0 + u3));
+        out[o_start+6u]  = bfloat(Bv - 2.0f*(b7 + a1 + u4));
+        out[o_start+7u]  = bfloat(Bv - 2.0f*(b8 + a2 + u5));
+        out[o_start+8u]  = bfloat(Bv - 2.0f*(b9 + a3 + u6));
+        out[o_start+9u]  = bfloat(Bv - 2.0f*(b10 + a4 + u7));
+        out[o_start+10u] = bfloat(Bv - 2.0f*(b0 + a5 + u8));
+        out[o_start+11u] = bfloat(Bv - 2.0f*(b1 + a6 + u9));
+        """,
+    )
+
+
+@lru_cache(None)
+def _gdp_post_gate_norm_kernel():
+    """Fused GDP post-stage: `rms_norm(y * silu(gate), eps) * o_norm_w -> bf16` (V=64, 0 barriers)."""
+    return mx.fast.metal_kernel(
+        name="nano_gdp_post_gate_norm_v64",
+        input_names=["y", "gate", "o_norm_w"],
+        output_names=["out"],
+        source="""
+        uint th = threadgroup_position_in_grid.x;
+        uint lane = thread_index_in_simdgroup;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint idx = th * 4u + sg;
+        if (idx >= uint(N_TH)) return;
+        uint head = idx % uint(H_DIM);
+        ulong base = ulong(idx) * 64ul;
+        uint w_base = head * 64u;
+        float g0 = float(gate[base + lane]);
+        float g1 = float(gate[base + lane + 32u]);
+        float v0 = float(y[base + lane]) * (g0 / (1.0f + metal::precise::exp(-g0)));
+        float v1 = float(y[base + lane + 32u]) * (g1 / (1.0f + metal::precise::exp(-g1)));
+        float ss = simd_sum(v0 * v0 + v1 * v1);
+        float inv = metal::precise::rsqrt(ss * (1.0f / 64.0f) + 1e-5f);
+        out[base + lane]       = bfloat(v0 * inv * float(o_norm_w[w_base + lane]));
+        out[base + lane + 32u] = bfloat(v1 * inv * float(o_norm_w[w_base + lane + 32u]));
+        """,
+    )
+
+
+def gdp_post_gate_norm(
+    y: mx.array,
+    gate_raw: mx.array,
+    o_norm_w: mx.array,
+) -> mx.array:
+    """Fused GDP `silu(gate) * y -> rms_norm(1e-5) * o_norm_w -> bf16` for `(B, T, H, 64)`."""
+    b, t, h, v = y.shape
+    assert v == 64
+    n_th = b * t * h
+    n_tg = (n_th + 3) // 4
+    return _gdp_post_gate_norm_kernel()(
+        inputs=[mx.contiguous(y).reshape(-1), mx.contiguous(gate_raw).reshape(-1), o_norm_w],
+        template=[("N_TH", n_th), ("H_DIM", h)],
+        grid=(n_tg * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b, t, h * v)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+@lru_cache(None)
 def _lm6_fused_bf16_kernel(sg: int, rps: int, fp32: bool = False, single_tok: bool = False):
     """Zero-`tg_x` 64-LUT multi-seed fused `lm6` BF16-output Metal GEMV (`B=1..8`, `128 B` SRAM, 0 K-loop barriers).
 
@@ -1272,6 +1382,41 @@ def _rotate_fused_lm6(x: mx.array, flm6: FusedLM6) -> mx.array:
     )
 
 
+def _rotate_fused_lm6_bf16(x: mx.array, flm6: FusedLM6) -> mx.array:
+    """Rotate `x` directly into `[K, T, N]` BF16 for NAX `FusedLM6` prefill."""
+    n = flm6.cols
+    t = x.size // n
+    k = len(flm6.seeds)
+    if k == 1:
+        b = _paley(n)
+        if b is not None and b.shape[0] == 12 and 768 <= n <= 6144:
+            h = n // 12
+            if 32 <= h <= 512 and (h & (h - 1)) == 0:
+                return _multi_rotate12_bf16_kernel()(
+                    inputs=[mx.contiguous(x).reshape(-1), _signs(n, flm6.seeds[0])],
+                    template=[("H", h), ("B", t)],
+                    grid=(h * t, 1, 1),
+                    threadgroup=(h, 1, 1),
+                    output_shapes=[(1, t, n)],
+                    output_dtypes=[mx.bfloat16],
+                )[0]
+        return rotate(x, flm6.seeds[0], 0).astype(mx.bfloat16).reshape(1, t, n)
+    if flm6.signs_all is not None:
+        h = n // 12
+        return _multi_rotate12_bf16_kernel()(
+            inputs=[mx.contiguous(x).reshape(-1), flm6.signs_all],
+            template=[("H", h), ("B", t)],
+            grid=(h * t * k, 1, 1),
+            threadgroup=(h, 1, 1),
+            output_shapes=[(k, t, n)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+    return mx.stack(
+        [rotate(x, s, 0).astype(mx.bfloat16).reshape(t, n) for s in flm6.seeds],
+        axis=0,
+    )
+
+
 def fused_lm6_call(x: mx.array, flm6: FusedLM6) -> list[mx.array]:
     """Execute a multi-seed fused (or single) `FusedLM6` projection returning split BF16 outputs."""
     n = flm6.cols
@@ -1318,7 +1463,36 @@ def fused_lm6_call(x: mx.array, flm6: FusedLM6) -> list[mx.array]:
             off += m
         return outs
 
-    # Prefill path (T >= 9): coalesced bfloat4 dequant in <=4096-row tiles (<=24 MiB peak) + MPP matmul!
+    # Direct Metal 4 NAX prefill path (T >= 9): single launch, zero BF16 weight materialisation, zero mx.eval stalls!
+    if (
+        t >= 9
+        and mx.default_device() == mx.gpu
+        and mpp_enabled()
+        and (n % 32) == 0
+        and (flm6.rows % 32) == 0
+        and os.environ.get("LAMQ_M5_NAX_LM6", "1") != "0"
+    ):
+        z_all = _rotate_fused_lm6_bf16(x, flm6)
+        y = mpp_fused_lm6_prefill(
+            z_all,
+            flm6.codes,
+            flm6.scales,
+            flm6.book16,
+            flm6.tg_part_32,
+            flm6.rows,
+            n,
+            flm6.splits,
+        ).reshape(*lead, flm6.rows)
+        if len(flm6.splits) == 1:
+            return [y]
+        outs = []
+        off = 0
+        for m in flm6.splits:
+            outs.append(y[..., off : off + m])
+            off += m
+        return outs
+
+    # Fallback prefill path (non-MPP / CPU): tiled BF16 dequant + matmul.
     z_all = _rotate_fused_lm6(x, flm6).astype(mx.bfloat16)
     outs = []
     row_off = 0
@@ -1781,6 +1955,11 @@ def _prefill(
                 end -= 1
             group = by_count[start:end]
             pick = indices[group]
+            if rate == "mixed" and mpp and isinstance(bank, tuple) and len(bank) >= 3 and len(group) > 1:
+                r_arr = np.asarray(bank[2])
+                r_ord = np.argsort(r_arr[refs[pick]], kind="stable")
+                group = group[r_ord]
+                pick = pick[r_ord]
             pos = np.arange(hits)[None, :]
             valid = pos < sizes[group, None]
             slots = order[starts[group, None] + np.where(valid, pos, 0)].astype(

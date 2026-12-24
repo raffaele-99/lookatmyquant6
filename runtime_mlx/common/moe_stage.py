@@ -1698,7 +1698,7 @@ class UnifiedMoESide:
         # The SIMD fallback has a fixed 32-token layout.
         offsets, order = sorted_cache if sorted_cache is not None else compute_moe_sorted_offsets(eids_flat, self.n_experts)
         mpp = _has_mpp()
-        tile_t = 64 if mpp and self.n_experts == 256 and n_slots >= 4096 else 32
+        tile_t = 64 if mpp and self.n_experts == 256 and n_slots >= 8192 else 32
         units, ucnt, max_u = plan_moe_prefill_units(offsets, self.exp_fid, self.fids, n_slots, tile_t=tile_t)
         if mpp:
             m_tile, sg_p = 64, 4

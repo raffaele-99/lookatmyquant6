@@ -2556,6 +2556,14 @@ class _Decoder(_Linears):
         state.cache[key], state.cache[p] = window, acc
         y = parts[0] if len(parts) == 1 else mx.concatenate(parts, 1)
         gate_raw = gate_proj if gate_proj is not None else linear(x, p + "wo_gate")
+        if (
+            mx.default_device() == mx.gpu
+            and v == 64
+            and x.dtype == mx.bfloat16
+            and abs(c.norm_eps - 1e-5) < 1e-12
+        ):
+            z_bf = metal.gdp_post_gate_norm(y, gate_raw, w[p + "o_norm.weight"])
+            return linear(z_bf, p + "wo")
         gate = _silu(gate_raw.astype(mx.float32)).reshape(y.shape)
         z = y.astype(mx.float32) * gate
         z = mx.fast.rms_norm(z, None, c.norm_eps).reshape(b, t, h * v) * w[

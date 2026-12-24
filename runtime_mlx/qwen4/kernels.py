@@ -1,6 +1,8 @@
 """Qwen4-specific Apple Silicon Metal kernels and QSA sparse attention wrapper."""
 from __future__ import annotations
 
+from functools import lru_cache
+
 import mlx.core as mx
 import numpy as np
 
@@ -27,6 +29,7 @@ from ..common.metal_ops import (
     qsa_score_multi_kernel,
     rht2048_kernel as _q4_rht2048_k,
     rht2048_multi_kernel as _q4_rht2048_multi_k,
+    run_gdn_chunk_nax as _run_q4_gdn_chunk_nax,
     split_k_sdpa_merge as _qsa_split_merge_c,
     swiglu_rht512_kernel as _q4_swiglu_rht512_k,
 )
@@ -74,6 +77,206 @@ _q4_hc_combine_norm_k = mx.fast.metal_kernel(
     output_names=["h_out", "h_norm_out"],
     source=_QWEN4_HC_COMBINE_NORM_SRC,
 )
+
+_Q4_MPP_HDR = (
+    "#include <metal_tensor>\n"
+    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+    "using namespace mpp::tensor_ops;\n"
+)
+
+_Q4_HC_NAX_DN_Q8_SRC = """
+    uint T_len = uint(X_shape[0]);
+    constexpr uint M = 260u, K = 8192u, GPR = 128u, WPR = 2048u;
+    uint tid = thread_position_in_threadgroup.x;
+    uint m0 = threadgroup_position_in_grid.x * 64u;
+    uint t0 = threadgroup_position_in_grid.y * 64u;
+    if (m0 >= M || t0 >= T_len) return;
+
+    threadgroup bfloat tg_w[64u * 64u];
+    uint local_row = tid >> 1u, half_c = tid & 1u;
+    uint row_idx = m0 + local_row;
+    bool valid_r = row_idx < M;
+
+    constexpr auto desc = matmul2d_descriptor(64, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto tW0 = metal::tensor<threadgroup bfloat, metal::extents<int, 32, 64>, metal::tensor_inline>(tg_w, metal::extents<int, 32, 64>(), array<int64_t, 2>{1, 64});
+    auto tW1 = metal::tensor<threadgroup bfloat, metal::extents<int, 32, 64>, metal::tensor_inline>(tg_w + 32, metal::extents<int, 32, 64>(), array<int64_t, 2>{1, 64});
+    auto tX = metal::tensor<device bfloat, metal::extents<int, 8192, metal::dynamic_extent>, metal::tensor_inline>(
+        (device bfloat*)X, metal::extents<int, 8192, metal::dynamic_extent>(int(T_len))
+    );
+    auto x0 = tX.slice<32, 64>(0, int(t0));
+    auto cT = op.get_destination_cooperative_tensor<decltype(tW0), decltype(x0), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+    for (uint g = 0u; g < GPR; ++g) {
+        threadgroup bfloat* dst = tg_w + local_row * 64u + half_c * 32u;
+        if (valid_r) {
+            float s = float(scales[(ulong)row_idx * GPR + g]);
+            float b = float(biases[(ulong)row_idx * GPR + g]);
+            const device uint4* wp = (const device uint4*)(wq + (ulong)row_idx * WPR + g * 16u + half_c * 8u);
+            uint4 p0 = wp[0], p1 = wp[1];
+            uint words[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                uint w = words[i];
+                dst[i*4u+0u] = bfloat(fma(float(w & 255u), s, b));
+                dst[i*4u+1u] = bfloat(fma(float((w >> 8u) & 255u), s, b));
+                dst[i*4u+2u] = bfloat(fma(float((w >> 16u) & 255u), s, b));
+                dst[i*4u+3u] = bfloat(fma(float(w >> 24u), s, b));
+            }
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 32u; ++i) dst[i] = bfloat(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int k0 = int(g * 64u);
+        auto xk0 = tX.slice<32, 64>(k0, int(t0));
+        auto xk1 = tX.slice<32, 64>(k0 + 32, int(t0));
+        op.run(tW0, xk0, cT);
+        op.run(tW1, xk1, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+        auto idx = cT.get_multidimensional_index(i);
+        uint tok = t0 + uint(idx[0]), row = m0 + uint(idx[1]);
+        if (tok < T_len && row < M) {
+            float v = float(bfloat(cT[i])) * 0.25f;
+            float sig = 1.0f / (1.0f + metal::precise::exp(-v));
+            if (row < 256u) {
+                mix_w[ulong(tok) * 256ul + row] = bfloat(v * sig);
+            } else {
+                inj[ulong(tok) * 4ul + (row - 256u)] = bfloat(2.0f * sig);
+            }
+        }
+    }
+"""
+
+_Q4_HC_NAX_UP_MIX_Q8_SRC = """
+    uint T_len = uint(mix_w_shape[0]);
+    constexpr uint H = 2048u, K = 256u, GPR = 4u, WPR = 64u;
+    uint tid = thread_position_in_threadgroup.x;
+    uint h0 = threadgroup_position_in_grid.x * 64u;
+    uint t0 = threadgroup_position_in_grid.y * 64u;
+    if (h0 >= H || t0 >= T_len) return;
+
+    threadgroup bfloat tg_w[64u * 64u];
+    uint local_row = tid >> 1u, half_c = tid & 1u;
+
+    constexpr auto desc = matmul2d_descriptor(64, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto tW0 = metal::tensor<threadgroup bfloat, metal::extents<int, 32, 64>, metal::tensor_inline>(tg_w, metal::extents<int, 32, 64>(), array<int64_t, 2>{1, 64});
+    auto tW1 = metal::tensor<threadgroup bfloat, metal::extents<int, 32, 64>, metal::tensor_inline>(tg_w + 32, metal::extents<int, 32, 64>(), array<int64_t, 2>{1, 64});
+    auto tX = metal::tensor<device bfloat, metal::extents<int, 256, metal::dynamic_extent>, metal::tensor_inline>(
+        (device bfloat*)mix_w, metal::extents<int, 256, metal::dynamic_extent>(int(T_len))
+    );
+    auto x0 = tX.slice<32, 64>(0, int(t0));
+    auto cAcc = op.get_destination_cooperative_tensor<decltype(tW0), decltype(x0), float>();
+    auto cUp  = op.get_destination_cooperative_tensor<decltype(tW0), decltype(x0), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) if (cAcc.is_valid_element(i)) cAcc[i] = 0.0f;
+
+    for (uint c = 0u; c < 4u; ++c) {
+        #pragma unroll
+        for (uint16_t i = 0; i < cUp.get_capacity(); ++i) if (cUp.is_valid_element(i)) cUp[i] = 0.0f;
+        uint row_idx = c * H + h0 + local_row;
+        for (uint g = 0u; g < GPR; ++g) {
+            threadgroup bfloat* dst = tg_w + local_row * 64u + half_c * 32u;
+            float s = float(scales[(ulong)row_idx * GPR + g]);
+            float b = float(biases[(ulong)row_idx * GPR + g]);
+            const device uint4* wp = (const device uint4*)(wq + (ulong)row_idx * WPR + g * 16u + half_c * 8u);
+            uint4 p0 = wp[0], p1 = wp[1];
+            uint words[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                uint w = words[i];
+                dst[i*4u+0u] = bfloat(fma(float(w & 255u), s, b));
+                dst[i*4u+1u] = bfloat(fma(float((w >> 8u) & 255u), s, b));
+                dst[i*4u+2u] = bfloat(fma(float((w >> 16u) & 255u), s, b));
+                dst[i*4u+3u] = bfloat(fma(float(w >> 24u), s, b));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int k0 = int(g * 64u);
+            auto xk0 = tX.slice<32, 64>(k0, int(t0));
+            auto xk1 = tX.slice<32, 64>(k0 + 32, int(t0));
+            op.run(tW0, xk0, cUp);
+            op.run(tW1, xk1, cUp);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma unroll
+        for (uint16_t i = 0; i < cUp.get_capacity(); ++i) if (cUp.is_valid_element(i)) {
+            auto idx = cUp.get_multidimensional_index(i);
+            uint tok = t0 + uint(idx[0]), h_loc = uint(idx[1]);
+            if (tok < T_len) {
+                float wv = 1.0f / (1.0f + metal::precise::exp(-float(bfloat(cUp[i]))));
+                float hv = float(h_norm[ulong(tok) * 8192ul + c * H + h0 + h_loc]);
+                cAcc[i] += wv * hv;
+            }
+        }
+    }
+    #pragma unroll
+    for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) if (cAcc.is_valid_element(i)) {
+        auto idx = cAcc.get_multidimensional_index(i);
+        uint tok = t0 + uint(idx[0]), h_loc = uint(idx[1]);
+        if (tok < T_len) mixed[ulong(tok) * H + h0 + h_loc] = bfloat(cAcc[i] * 0.25f);
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _get_q4_hc_nax_dn_k():
+    return mx.fast.metal_kernel(
+        name="qwen4_hc_nax_dn_q8_8192",
+        input_names=["X", "wq", "scales", "biases"],
+        output_names=["mix_w", "inj"],
+        header=_Q4_MPP_HDR,
+        source=_Q4_HC_NAX_DN_Q8_SRC,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+@lru_cache(maxsize=1)
+def _get_q4_hc_nax_up_mix_k():
+    return mx.fast.metal_kernel(
+        name="qwen4_hc_nax_up_mix_q8_2048",
+        input_names=["mix_w", "wq", "scales", "biases", "h_norm"],
+        output_names=["mixed"],
+        header=_Q4_MPP_HDR,
+        source=_Q4_HC_NAX_UP_MIX_Q8_SRC,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+def run_q4_hc_nax_q8(
+    h_norm: mx.array,
+    wq_d: mx.array,
+    sc_d: mx.array,
+    bi_d: mx.array,
+    wq_u: mx.array,
+    sc_u: mx.array,
+    bi_u: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Fused 2-launch Metal 4 NAX Q8 hyper-connection (`dn+silu+inj` + `up+sigmoid+mean4`, zero `[T, 8192]` intermediate)."""
+    lead = h_norm.shape[:-1]
+    t_len = int(h_norm.size // 8192)
+    h2 = mx.contiguous(h_norm).reshape(t_len, 8192)
+    gy = (t_len + 63) // 64
+    mix_w, inj = _get_q4_hc_nax_dn_k()(
+        inputs=[h2, wq_d, sc_d, bi_d],
+        grid=(5 * 128, gy, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(t_len, 256), (t_len, 4)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16],
+    )
+    mixed = _get_q4_hc_nax_up_mix_k()(
+        inputs=[mix_w, wq_u, sc_u, bi_u, h2],
+        grid=(32 * 128, gy, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(t_len, 2048)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return mixed.reshape(*lead, 2048), inj.reshape(*lead, 4)
 
 
 def _unpack_kv(parts: list[mx.array] | tuple, bits: int) -> mx.array:
@@ -779,6 +982,8 @@ __all__ = [
     "_qsa_live_kv_attention",
     "_qsa_split_merge_c",
     "_qsa_tree_attention",
+    "_run_q4_gdn_chunk_nax",
     "_unpack_kv",
     "build_qwen4_tree_plan",
+    "run_q4_hc_nax_q8",
 ]

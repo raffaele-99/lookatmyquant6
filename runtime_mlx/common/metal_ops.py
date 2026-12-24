@@ -1365,3 +1365,373 @@ router_top8_256_kernel = mx.fast.metal_kernel(
     }
 """,
 )
+
+
+_MPP_HEADER_COMMON = (
+    "#include <metal_tensor>\n"
+    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+    "using namespace mpp::tensor_ops;\n"
+)
+
+_GDN_CHUNK_S1_C32_SRC = """
+    constexpr uint C = 32u, D = 128u;
+    constexpr uint CD = 2u * uint(HK) * D + uint(HV) * D;
+    uint tid = thread_position_in_threadgroup.x;
+    uint c = threadgroup_position_in_grid.x;
+    uint hv = threadgroup_position_in_grid.y;
+    uint rep = uint(HV) / uint(HK);
+    uint hk = hv / rep;
+    bool write_qk = (hv == hk * rep);
+    uint T_len = t_meta[0];
+    uint n_chunks = (T_len + 31u) >> 5u;
+    uint t_base = c * 32u;
+    uint t_cnt = (t_base < T_len) ? min(32u, T_len - t_base) : 0u;
+
+    threadgroup half  tg_K[32u * 128u];
+    threadgroup half  tg_Q[32u * 128u];
+    threadgroup float tg_L[32u * 32u];
+    threadgroup float tg_A[256u];
+    threadgroup float tg_g[32u];
+    threadgroup float tg_cs[32u];
+    threadgroup float tg_beta[32u];
+
+    if (tid < 32u) {
+        uint tok = t_base + tid;
+        if (tok < T_len) {
+            float sp = float(ab_p[ulong(tok) * (2u * uint(HV)) + hv]) + dt_bias[hv];
+            float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
+            tg_g[tid] = A_exp_neg[hv] * softp;
+            tg_beta[tid] = 1.0f / (1.0f + metal::precise::exp(-float(ab_p[ulong(tok) * (2u * uint(HV)) + uint(HV) + hv])));
+        } else {
+            tg_g[tid] = 0.0f;
+            tg_beta[tid] = 0.0f;
+        }
+    }
+    uint q_off = hk * D;
+    uint k_off = uint(HK) * D + hk * D;
+    ulong pack_base = (ulong(hk) * (n_chunks * 32u) + t_base) * D;
+    #pragma unroll
+    for (uint p = 0u; p < 8u; ++p) {
+        uint idx4 = tid + p * 128u;
+        uint r = idx4 >> 5u;
+        uint c4 = (idx4 & 31u) * 4u;
+        uint tok = t_base + r;
+        half4 kh = half4(0.0h), qh = half4(0.0h);
+        if (tok < T_len) {
+            kh = half4(clamp(*(const device float4*)(x + ulong(tok) * CD + k_off + c4), -65504.0f, 65504.0f));
+            qh = half4(clamp(*(const device float4*)(x + ulong(tok) * CD + q_off + c4), -65504.0f, 65504.0f));
+        }
+        *(threadgroup half4*)(tg_K + r * 128u + c4) = kh;
+        *(threadgroup half4*)(tg_Q + r * 128u + c4) = qh;
+        if (write_qk) {
+            *(device half4*)(K_h + pack_base + r * 128u + c4) = kh;
+            *(device half4*)(Q_h + pack_base + r * 128u + c4) = qh;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        tg_cs[tid] = simd_prefix_inclusive_sum(tg_g[tid]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto tKf = metal::tensor<threadgroup half, metal::extents<int, 128, 32>, metal::tensor_inline>(tg_K, metal::extents<int, 128, 32>());
+    auto tQf = metal::tensor<threadgroup half, metal::extents<int, 128, 32>, metal::tensor_inline>(tg_Q, metal::extents<int, 128, 32>());
+    auto k0 = tKf.slice<32, 32>(0, 0);
+    auto q0 = tQf.slice<32, 32>(0, 0);
+    auto cKK = op.get_destination_cooperative_tensor<decltype(k0), decltype(k0), float>();
+    auto cQK = op.get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cKK.get_capacity(); ++i) if (cKK.is_valid_element(i)) { cKK[i] = 0.0f; cQK[i] = 0.0f; }
+    #pragma unroll
+    for (uint dk = 0u; dk < 128u; dk += 32u) {
+        auto tk = tKf.slice<32, 32>(int(dk), 0);
+        auto tq = tQf.slice<32, 32>(int(dk), 0);
+        op.run(tk, tk, cKK);
+        op.run(tq, tk, cQK);
+    }
+
+    ulong blk_off = (ulong(hv) * n_chunks + c) * 1024ul;
+    #pragma unroll
+    for (uint16_t i = 0; i < cKK.get_capacity(); ++i) if (cKK.is_valid_element(i)) {
+        auto idx = cKK.get_multidimensional_index(i);
+        uint j = uint(idx[0]), r = uint(idx[1]);
+        float l_val = (r == j) ? 1.0f : 0.0f;
+        float aqk_val = 0.0f;
+        if (r < t_cnt && j <= r) {
+            float decay_rj = metal::precise::exp(tg_cs[r] - tg_cs[j]);
+            aqk_val = decay_rj * cQK[i];
+            if (r > j) l_val = tg_beta[r] * decay_rj * cKK[i];
+        }
+        tg_L[r * 32u + j] = l_val;
+        AQK_h[blk_off + r * 32u + j] = half(clamp(aqk_val, -65504.0f, 65504.0f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32u) {
+        uint blk = tid >> 3u, c_loc = tid & 7u, b0 = blk * 8u;
+        float col_t[8];
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) col_t[r] = (r == c_loc) ? 1.0f : 0.0f;
+        for (uint r = c_loc + 1u; r < 8u; ++r) {
+            float s = 0.0f;
+            for (uint k_i = c_loc; k_i < r; ++k_i) s -= tg_L[(b0 + r) * 32u + (b0 + k_i)] * col_t[k_i];
+            col_t[r] = s;
+        }
+        #pragma unroll
+        for (uint r = c_loc + 1u; r < 8u; ++r) tg_L[(b0 + r) * 32u + (b0 + c_loc)] = col_t[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        uint blk = tid >> 6u, rem = tid & 63u, r = rem >> 3u, col = rem & 7u, off = blk * 16u;
+        float acc = 0.0f;
+        for (uint k_i = col; k_i < 8u; ++k_i) acc += tg_L[(off + 8u + r) * 32u + (off + k_i)] * tg_L[(off + k_i) * 32u + (off + col)];
+        tg_A[tid] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        uint blk = tid >> 6u, rem = tid & 63u, r = rem >> 3u, col = rem & 7u, off = blk * 16u;
+        float acc = 0.0f;
+        for (uint k_i = 0u; k_i <= r; ++k_i) acc -= tg_L[(off + 8u + r) * 32u + (off + 8u + k_i)] * tg_A[blk * 64u + k_i * 8u + col];
+        tg_L[(off + 8u + r) * 32u + (off + col)] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint p = 0u; p < 2u; ++p) {
+        uint idx = tid + p * 128u, r = idx >> 4u, col = idx & 15u;
+        float acc = 0.0f;
+        for (uint k_i = col; k_i < 16u; ++k_i) acc += tg_L[(16u + r) * 32u + k_i] * tg_L[k_i * 32u + col];
+        tg_A[idx] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint p = 0u; p < 2u; ++p) {
+        uint idx = tid + p * 128u, r = idx >> 4u, col = idx & 15u;
+        float acc = 0.0f;
+        for (uint k_i = 0u; k_i <= r; ++k_i) acc -= tg_L[(16u + r) * 32u + (16u + k_i)] * tg_A[k_i * 16u + col];
+        tg_L[(16u + r) * 32u + col] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint p = 0u; p < 8u; ++p) {
+        uint idx = tid + p * 128u;
+        T_h[blk_off + idx] = half(clamp(tg_L[idx], -65504.0f, 65504.0f));
+    }
+    if (tid < 32u) {
+        float cs_end = (t_cnt > 0u) ? tg_cs[t_cnt - 1u] : 0.0f;
+        device float* f_dst = factors + ((ulong(hv) * n_chunks + c) * 32ul + tid) * 4ul;
+        f_dst[0] = tg_beta[tid];
+        f_dst[1] = (tid < t_cnt) ? metal::precise::exp(tg_cs[tid]) : 0.0f;
+        f_dst[2] = (tid < t_cnt) ? metal::precise::exp(cs_end - tg_cs[tid]) : 0.0f;
+        f_dst[3] = metal::precise::exp(cs_end);
+    }
+"""
+
+_GDN_CHUNK_S2_C32_SRC = """
+    constexpr uint C = 32u, D = 128u;
+    constexpr uint CD = 2u * uint(HK) * D + uint(HV) * D;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = tid & 31u, sg_id = tid >> 5u;
+    uint gid = threadgroup_position_in_grid.x;
+    uint hv = gid >> 2u;
+    uint v0 = (gid & 3u) * 32u;
+    uint hk = hv / (uint(HV) / uint(HK));
+    uint T_len = t_meta[0];
+    uint n_chunks = (T_len + 31u) >> 5u;
+
+    threadgroup half  tg_S[128u * 32u];
+    threadgroup half  tg_B[32u * 32u];
+    threadgroup half  tg_U[32u * 32u];
+    threadgroup float tg_F[32u * 32u];
+    threadgroup float tg_f[32u * 4u];
+
+    constexpr auto desc_mm = matmul2d_descriptor(32, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_mm, execution_simdgroups<4>> op_mm;
+    constexpr auto desc_su = matmul2d_descriptor(32, 32, 32, true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_su, execution_simdgroup> op_su;
+
+    auto tS_full = metal::tensor<threadgroup half, metal::extents<int, 32, 128>, metal::tensor_inline>(tg_S, metal::extents<int, 32, 128>());
+    auto tB = metal::tensor<threadgroup half, metal::extents<int, 32, 32>, metal::tensor_inline>(tg_B, metal::extents<int, 32, 32>());
+    auto tU = metal::tensor<threadgroup half, metal::extents<int, 32, 32>, metal::tensor_inline>(tg_U, metal::extents<int, 32, 32>());
+    auto tF = metal::tensor<threadgroup float, metal::extents<int, 32, 32>, metal::tensor_inline>(tg_F, metal::extents<int, 32, 32>());
+
+    auto tK_all = metal::tensor<device half, metal::extents<int, 128, metal::dynamic_extent>, metal::tensor_inline>(
+        (device half*)(K_h + ulong(hk) * (n_chunks * 32u) * 128ul), metal::extents<int, 128, metal::dynamic_extent>(int(n_chunks * 32u))
+    );
+    auto tQ_all = metal::tensor<device half, metal::extents<int, 128, metal::dynamic_extent>, metal::tensor_inline>(
+        (device half*)(Q_h + ulong(hk) * (n_chunks * 32u) * 128ul), metal::extents<int, 128, metal::dynamic_extent>(int(n_chunks * 32u))
+    );
+
+    auto ks_i = tK_all.slice<32, 32>(int(sg_id * 32u), 0);
+    auto cT_S = op_su.get_destination_cooperative_tensor<decltype(ks_i), decltype(tB), float>();
+    const device float* st_in = state_in + (ulong(hv) * D + v0) * D;
+    for (uint s = 0u; s < 4u; ++s) {
+        #pragma unroll
+        for (uint dv_l = sg_id; dv_l < 32u; dv_l += 4u) {
+            float v = st_in[ulong(dv_l) * D + s * 32u + lane];
+            tg_F[lane * 32u + dv_l] = v;
+            tg_S[(s * 32u + lane) * 32u + dv_l] = half(clamp(v, -65504.0f, 65504.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == s) cT_S.load(tF);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint v_off = 2u * uint(HK) * D + hv * D + v0;
+
+    for (uint c = 0u; c < n_chunks; ++c) {
+        uint t_base = c * 32u;
+        tg_f[tid] = factors[(ulong(hv) * n_chunks + c) * 128ul + tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto k0 = tK_all.slice<32, 32>(0, int(t_base));
+        auto s0 = tS_full.slice<32, 32>(0, 0);
+        auto cKS = op_mm.get_destination_cooperative_tensor<decltype(k0), decltype(s0), float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cKS.get_capacity(); ++i) if (cKS.is_valid_element(i)) cKS[i] = 0.0f;
+        #pragma unroll
+        for (uint d = 0u; d < 128u; d += 32u) {
+            auto kd = tK_all.slice<32, 32>(int(d), int(t_base));
+            auto sd = tS_full.slice<32, 32>(0, int(d));
+            op_mm.run(kd, sd, cKS);
+        }
+        cKS.store(tF);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint r = sg_id; r < 32u; r += 4u) {
+            uint tok = t_base + r;
+            float val = 0.0f;
+            if (tok < T_len) {
+                val = tg_f[r * 4u + 0u] * (x[ulong(tok) * CD + v_off + lane] - tg_f[r * 4u + 1u] * tg_F[r * 32u + lane]);
+            }
+            tg_B[r * 32u + lane] = half(clamp(val, -65504.0f, 65504.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto tT_dev = metal::tensor<device half, metal::extents<int, 32, 32>, metal::tensor_inline>(
+            (device half*)(T_h + (ulong(hv) * n_chunks + c) * 1024ul), metal::extents<int, 32, 32>()
+        );
+        auto cU = op_mm.get_destination_cooperative_tensor<decltype(tT_dev), decltype(tB), float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cU.get_capacity(); ++i) if (cU.is_valid_element(i)) cU[i] = 0.0f;
+        op_mm.run(tT_dev, tB, cU);
+        #pragma unroll
+        for (uint16_t i = 0; i < cU.get_capacity(); ++i) if (cU.is_valid_element(i)) {
+            auto idx = cU.get_multidimensional_index(i);
+            uint col = uint(idx[0]), row = uint(idx[1]);
+            float u = cU[i];
+            tg_U[row * 32u + col] = half(clamp(u, -65504.0f, 65504.0f));
+            tg_B[row * 32u + col] = half(clamp(u * tg_f[row * 4u + 2u], -65504.0f, 65504.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto q0 = tQ_all.slice<32, 32>(0, int(t_base));
+        auto cQS = op_mm.get_destination_cooperative_tensor<decltype(q0), decltype(s0), float>();
+        auto tAQK_dev = metal::tensor<device half, metal::extents<int, 32, 32>, metal::tensor_inline>(
+            (device half*)(AQK_h + (ulong(hv) * n_chunks + c) * 1024ul), metal::extents<int, 32, 32>()
+        );
+        auto cAU = op_mm.get_destination_cooperative_tensor<decltype(tAQK_dev), decltype(tU), float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cQS.get_capacity(); ++i) if (cQS.is_valid_element(i)) { cQS[i] = 0.0f; cAU[i] = 0.0f; }
+        #pragma unroll
+        for (uint d = 0u; d < 128u; d += 32u) {
+            auto qd = tQ_all.slice<32, 32>(int(d), int(t_base));
+            auto sd = tS_full.slice<32, 32>(0, int(d));
+            op_mm.run(qd, sd, cQS);
+        }
+        op_mm.run(tAQK_dev, tU, cAU);
+        #pragma unroll
+        for (uint16_t i = 0; i < cQS.get_capacity(); ++i) if (cQS.is_valid_element(i)) {
+            auto idx = cQS.get_multidimensional_index(i);
+            uint col = uint(idx[0]), row = uint(idx[1]);
+            uint tok = t_base + row;
+            if (tok < T_len) y_out[ulong(tok) * (uint(HV) * D) + hv * D + v0 + col] = tg_f[row * 4u + 1u] * cQS[i] + cAU[i];
+        }
+
+        float gam_end = tg_f[3u];
+        #pragma unroll
+        for (uint16_t i = 0; i < cT_S.get_capacity(); ++i) if (cT_S.is_valid_element(i)) cT_S[i] *= gam_end;
+        auto ks = tK_all.slice<32, 32>(int(sg_id * 32u), int(t_base));
+        op_su.run(ks, tB, cT_S);
+        if (c + 1u < n_chunks) {
+            #pragma unroll
+            for (uint16_t i = 0; i < cT_S.get_capacity(); ++i) if (cT_S.is_valid_element(i)) {
+                auto idx = cT_S.get_multidimensional_index(i);
+                uint col = uint(idx[0]), r = sg_id * 32u + uint(idx[1]);
+                tg_S[r * 32u + col] = half(clamp(cT_S[i], -65504.0f, 65504.0f));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    device float* st_out = state_out + (ulong(hv) * D + v0) * D;
+    for (uint s = 0u; s < 4u; ++s) {
+        if (sg_id == s) cT_S.store(tF);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint dv_l = sg_id; dv_l < 32u; dv_l += 4u) {
+            st_out[ulong(dv_l) * D + s * 32u + lane] = tg_F[lane * 32u + dv_l];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def get_gdn_chunk_stage1_c32_kernel():
+    """Lazy-compiled Metal 4 NAX Stage-1 chunkwise WY factorizer (`C=32, DK=DV=128`)."""
+    return mx.fast.metal_kernel(
+        name="lamq_gdn_chunk_s1_c32",
+        input_names=["x", "ab_p", "A_exp_neg", "dt_bias", "t_meta"],
+        output_names=["T_h", "AQK_h", "factors", "K_h", "Q_h"],
+        header=_MPP_HEADER_COMMON,
+        source=_GDN_CHUNK_S1_C32_SRC,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+@lru_cache(maxsize=1)
+def get_gdn_chunk_stage2_c32_kernel():
+    """Lazy-compiled Metal 4 NAX Stage-2 chunkwise state evolution (`C=32, DK=DV=128`)."""
+    return mx.fast.metal_kernel(
+        name="lamq_gdn_chunk_s2_c32",
+        input_names=["x", "T_h", "AQK_h", "factors", "K_h", "Q_h", "state_in", "t_meta"],
+        output_names=["y_out", "state_out"],
+        header=_MPP_HEADER_COMMON,
+        source=_GDN_CHUNK_S2_C32_SRC,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+def run_gdn_chunk_nax(
+    x_gdn: mx.array,
+    ab_p: mx.array,
+    A_exp_neg: mx.array,
+    dt_bias: mx.array,
+    state_in: mx.array,
+    t_meta: mx.array,
+    *,
+    T: int,
+    HK: int,
+    HV: int,
+) -> tuple[mx.array, mx.array]:
+    """Execute exact chunkwise WY-representation Metal 4 NAX GDN recurrence (`C=32, DK=DV=128`)."""
+    nc = (T + 31) // 32
+    T_h, AQK_h, fac, K_h, Q_h = get_gdn_chunk_stage1_c32_kernel()(
+        inputs=[x_gdn, ab_p, A_exp_neg, dt_bias, t_meta],
+        template=[("HK", HK), ("HV", HV)],
+        grid=(nc * 128, HV, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(HV, nc, 32, 32), (HV, nc, 32, 32), (HV, nc, 32, 4), (HK, nc * 32, 128), (HK, nc * 32, 128)],
+        output_dtypes=[mx.float16, mx.float16, mx.float32, mx.float16, mx.float16],
+    )
+    return get_gdn_chunk_stage2_c32_kernel()(
+        inputs=[x_gdn, T_h, AQK_h, fac, K_h, Q_h, state_in, t_meta],
+        template=[("HK", HK), ("HV", HV)],
+        grid=(HV * 4 * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(T, HV * 128), (HV, 128, 128)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
