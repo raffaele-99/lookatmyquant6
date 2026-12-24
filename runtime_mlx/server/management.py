@@ -550,18 +550,117 @@ def _matches_active_variant(
     return False
 
 
-def _detect_local_family(path: Path) -> str:
+def _read_local_manifest(path: Path) -> dict[str, Any] | None:
     manifest = path / "manifest.json"
-    if manifest.is_file():
+    if not manifest.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _is_servable_local_dir(path: Path) -> bool:
+    """Return True if `path` looks like a complete standalone servable checkpoint directory."""
+    if not path.is_dir():
+        return False
+    manifest = _read_local_manifest(path)
+    if manifest is not None:
+        mfmt = str(manifest.get("format") or "")
+        return mfmt in SUPPORTED_SERVE_FORMATS or mfmt == "qwen4-packed-1-split"
+    if (path / "neutrino-2-mac.weights").is_file():
+        return True
+    if detect_mlx_lm_model_type(path) is not None and (
+        (path / "model.safetensors").exists()
+        or (path / "model.safetensors.index.json").exists()
+        or any(path.glob("*.safetensors"))
+    ):
+        return True
+    return False
+
+
+def _discover_local_model_dirs(
+    resolved_hf_home: Path,
+    local_scan: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Scan local `models/` sibling/child folders and `LAMQ_LOCAL_MODELS_DIRS` for custom checkpoints."""
+    overlays_root = swift_overlays_dir(resolved_hf_home)
+    try:
+        overlays_resolved = overlays_root.resolve()
+    except OSError:
+        overlays_resolved = overlays_root
+
+    catalog_resolved: set[str] = set()
+    for info in local_scan.values():
+        for k in ("snapshot_path", "swift_overlay_path"):
+            sp = info.get(k)
+            if sp:
+                try:
+                    catalog_resolved.add(str(Path(sp).resolve()))
+                except OSError:
+                    catalog_resolved.add(str(Path(sp)))
+
+    roots: list[Path] = []
+    for cand in (resolved_hf_home / "models", resolved_hf_home.parent / "models"):
+        if cand not in roots:
+            roots.append(cand)
+    raw_env = os.environ.get("LAMQ_LOCAL_MODELS_DIRS", "").strip()
+    if raw_env:
+        for item in raw_env.split(os.pathsep):
+            item = item.strip()
+            if item:
+                p = Path(item).expanduser()
+                if p not in roots:
+                    roots.append(p)
+
+    discovered: list[str] = []
+    seen_resolved: set[str] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
         try:
-            data = json.loads(manifest.read_text(encoding="utf-8"))
-            fmt = str(data.get("format") or "")
-            if fmt in NANO_FORMATS:
-                return "mistral5"
-            if fmt.startswith("qwen4"):
-                return "qwen4"
-        except (OSError, ValueError, TypeError):
-            pass
+            children = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            try:
+                resolved = child.resolve()
+            except OSError:
+                continue
+            if resolved == overlays_resolved or overlays_resolved in resolved.parents:
+                continue
+            rkey = str(resolved)
+            if rkey in catalog_resolved or rkey in seen_resolved:
+                continue
+            if not _is_servable_local_dir(child):
+                continue
+            seen_resolved.add(rkey)
+            discovered.append(str(child))
+    return discovered
+
+
+def _local_fit_rating(ram_gb: float, total_ram_gb: float) -> str:
+    margin = total_ram_gb - ram_gb
+    if margin >= 6.0:
+        return "ideal"
+    if margin >= 2.5:
+        return "fits"
+    if margin >= 0.8:
+        return "tight"
+    return "too_large"
+
+
+def _detect_local_family(path: Path) -> str:
+    manifest = _read_local_manifest(path)
+    if manifest is not None:
+        fmt = str(manifest.get("format") or "")
+        if fmt in NANO_FORMATS:
+            return "mistral5"
+        if fmt.startswith("qwen4"):
+            return "qwen4"
     if (path / "neutrino-2-mac.weights").is_file():
         return "neutrino2"
     mtype = detect_mlx_lm_model_type(path)
@@ -754,25 +853,71 @@ def build_catalog_payload(
             "defaults": variant.defaults.to_dict(),
         })
 
-    # Include any custom local directories (e.g. CLI startup local checkpoint) not in the curated catalog.
+    # Include custom local directories (e.g. CLI startup path or sibling/child `models/` folders).
     seen_local: set[str] = set()
     candidates = list(extra_local_paths)
+    candidates.extend(_discover_local_model_dirs(resolved_hf_home, local_scan))
     if active_ref and not matched_active:
         candidates.append(str(active_ref))
+    active_ref_norm = str(Path(active_ref).expanduser()) if active_ref else None
+    active_path_norm = str(Path(active_path).expanduser()) if active_path else None
     for raw_local in candidates:
         p = Path(raw_local).expanduser()
         if not p.is_dir():
             continue
         key = str(p)
-        if key in seen_local:
+        try:
+            rkey = str(p.resolve())
+        except OSError:
+            rkey = key
+        if key in seen_local or rkey in seen_local:
             continue
         seen_local.add(key)
+        seen_local.add(rkey)
         family = _detect_local_family(p)
         defaults = model_defaults_for_family(family)
-        disk_bytes = _directory_size_bytes(p)
-        disk_gb = round(disk_bytes / float(1 << 30), 2)
-        is_active = bool(active_ref and str(Path(active_ref).expanduser()) == key) or bool(
-            active_path and str(Path(active_path).expanduser()) == key
+        manifest = _read_local_manifest(p)
+        raw_disk_bytes = manifest.get("total_disk_bytes") if manifest else None
+        if isinstance(raw_disk_bytes, (int, float)) and raw_disk_bytes > 0:
+            disk_bytes = int(raw_disk_bytes)
+        else:
+            disk_bytes = _directory_size_bytes(p)
+        raw_disk_gb = manifest.get("total_disk_gb") if manifest else None
+        if isinstance(raw_disk_gb, (int, float)) and raw_disk_gb > 0:
+            disk_gb = round(float(raw_disk_gb), 2)
+        else:
+            disk_gb = round(disk_bytes / float(1 << 30), 2)
+        is_split_local = bool(
+            manifest
+            and (
+                str(manifest.get("format") or "").endswith("-split")
+                or manifest.get("is_split")
+                or manifest.get("split_mode")
+                or "split" in str(manifest.get("tier") or "").lower()
+            )
+        )
+        raw_peak_ram = manifest.get("peak_ram_est_gb") if (manifest and is_split_local) else None
+        raw_ram_gb = manifest.get("ram_weights_gb") if manifest else None
+        raw_gpu_bytes = manifest.get("gpu_weight_bytes") if manifest else None
+        if isinstance(raw_peak_ram, (int, float)) and raw_peak_ram > 0:
+            est_ram_gb = round(float(raw_peak_ram), 2)
+        elif isinstance(raw_ram_gb, (int, float)) and raw_ram_gb > 0:
+            est_ram_gb = round(float(raw_ram_gb), 2)
+        elif isinstance(raw_gpu_bytes, (int, float)) and raw_gpu_bytes > 0:
+            est_ram_gb = round(float(raw_gpu_bytes) / 1e9, 2)
+        else:
+            est_ram_gb = disk_gb
+        router_modes = manifest.get("router_modes") if manifest else None
+        rec_router_mode: str | None = None
+        if is_split_local and isinstance(router_modes, list):
+            if "balanced" in router_modes:
+                rec_router_mode = "balanced"
+            elif manifest and isinstance(manifest.get("default_router_mode"), str):
+                rec_router_mode = str(manifest["default_router_mode"])
+        src_repo = manifest.get("source_repo") if manifest else None
+        summary = f"Local {family} checkpoint ({src_repo})." if isinstance(src_repo, str) and src_repo else "Local checkpoint directory."
+        is_active = bool(active_ref_norm and active_ref_norm in (key, rkey)) or bool(
+            active_path_norm and active_path_norm in (key, rkey)
         )
         models.append({
             "id": key,
@@ -781,24 +926,24 @@ def build_catalog_payload(
             "source": "local",
             "short_name": p.name,
             "display_name": p.name,
-            "summary": "Local checkpoint directory.",
-            "is_split": False,
+            "summary": summary,
+            "is_split": is_split_local,
             "downloaded": True,
             "compact_downloaded": True,
             "full_table_repo_id": None,
             "full_table_downloaded": False,
             "disk_bytes": disk_bytes,
             "estimated_disk_gb": disk_gb,
-            "estimated_ram_gb": disk_gb,
-            "resident_ram_gb": disk_gb,
+            "estimated_ram_gb": est_ram_gb,
+            "resident_ram_gb": est_ram_gb,
             "swift_ram_gb": None,
             "supports_swift": False,
             "swift_overlay_ready": False,
             "recommended_preset": None,
             "available_presets": list(_MISTRAL5_CATALOG_PRESETS) if family == "mistral5" else [],
             "preset_memory_gb": {},
-            "recommended_router_mode": None,
-            "hardware_fit": "fits",
+            "recommended_router_mode": rec_router_mode,
+            "hardware_fit": _local_fit_rating(est_ram_gb, hw.total_ram_gb),
             "recommended": False,
             "active": is_active,
             "defaults": defaults.to_dict(),
@@ -1162,9 +1307,16 @@ class ModelLifecycleManager:
             args.cache_gb = None
             args.global_kv = plan["global_kv"]
             variant = plan["variant"]
-            args.router_mode = plan["router_mode"] or (
-                variant.default_router_mode if isinstance(variant, Qwen4Variant) else None
-            )
+            default_router = variant.default_router_mode if isinstance(variant, Qwen4Variant) else None
+            if default_router is None and plan["router_mode"] is None:
+                local_meta = _read_local_manifest(Path(plan["target_spec"]).expanduser())
+                if local_meta and local_meta.get("format") == "qwen4-packed-1-split":
+                    raw_modes = local_meta.get("router_modes")
+                    if isinstance(raw_modes, list) and "balanced" in raw_modes:
+                        default_router = "balanced"
+                    elif isinstance(local_meta.get("default_router_mode"), str):
+                        default_router = local_meta["default_router_mode"]
+            args.router_mode = plan["router_mode"] or default_router
             raw_drafter = plan["drafter"]
             if raw_drafter == "none":
                 args.drafter = False

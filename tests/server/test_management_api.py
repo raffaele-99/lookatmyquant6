@@ -553,3 +553,94 @@ def test_vision_supported_status_and_models_across_engines(engine, supported: bo
             assert all(model["vision_supported"] is supported for model in models)
         finally:
             server.shutdown()
+
+
+def test_catalog_discovers_local_models_dir_and_manifest_metadata(tmp_path: Path) -> None:
+    """Custom local checkpoints under sibling/child `models/` dirs appear in `/v1/catalog` with manifest RAM/disk specs."""
+    hf_home = tmp_path / "ai" / "huggingface"
+    hf_home.mkdir(parents=True)
+    local_models = tmp_path / "ai" / "models"
+    local_models.mkdir(parents=True)
+
+    # Valid custom Qwen4 checkpoint (e.g. Unbound quant)
+    custom = local_models / "Qwen4-35B-A3B-Custom-11.8GB"
+    custom.mkdir()
+    (custom / "manifest.json").write_text(
+        json.dumps({
+            "format": "qwen4-packed-1",
+            "model": "Qwen4-35B-A3B-Custom",
+            "ram_weights_gb": 11.85,
+            "total_disk_bytes": 19_773_069_623,
+            "total_disk_gb": 19.77,
+            "source_repo": "example/Qwen4-35B-A3B-Custom",
+        }),
+        encoding="utf-8",
+    )
+
+    # Valid custom Qwen4 split checkpoint (qwen4-packed-1-split)
+    custom_split = local_models / "Qwen4-35B-A3B-Custom-3.5-17.1GB"
+    custom_split.mkdir()
+    (custom_split / "manifest.json").write_text(
+        json.dumps({
+            "format": "qwen4-packed-1-split",
+            "model": "Qwen4-35B-A3B-Custom",
+            "ram_weights_gb": 2.61,
+            "peak_ram_est_gb": 3.32,
+            "total_disk_bytes": 19_929_165_257,
+            "total_disk_gb": 19.93,
+            "router_modes": ["stock", "balanced", "fast"],
+            "default_router_mode": "stock",
+            "source_repo": "example/Qwen4-35B-A3B-Custom",
+        }),
+        encoding="utf-8",
+    )
+
+    # Companion drafter should NOT be listed as a standalone servable model
+    mtp_dir = local_models / "Qwen4-MTP-Companion"
+    mtp_dir.mkdir()
+    (mtp_dir / "manifest.json").write_text(json.dumps({"format": "qwen4-mtp-1"}), encoding="utf-8")
+
+    # Symlink into lamq6-overlays should NOT be duplicated as a separate local model
+    overlay = hf_home / "lamq6-overlays" / "swift-test-overlay"
+    overlay.mkdir(parents=True)
+    (overlay / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1"}), encoding="utf-8")
+    (local_models / "Swift-Overlay-Link").symlink_to(overlay)
+
+    from runtime_mlx.server.management import build_catalog_payload
+
+    state = ServerState(engine=None, phase="unloaded")
+    payload = build_catalog_payload(state, hf_home=hf_home)
+    local_entries = {m["display_name"]: m for m in payload["models"] if m["source"] == "local"}
+    assert set(local_entries) == {"Qwen4-35B-A3B-Custom-11.8GB", "Qwen4-35B-A3B-Custom-3.5-17.1GB"}
+    entry = local_entries["Qwen4-35B-A3B-Custom-11.8GB"]
+    assert entry["id"] == str(custom)
+    assert entry["load_ref"] == str(custom)
+    assert entry["family"] == "qwen4"
+    assert entry["is_split"] is False
+    assert entry["downloaded"] is True
+    assert entry["estimated_ram_gb"] == 11.85
+    assert entry["estimated_disk_gb"] == 19.77
+    assert entry["disk_bytes"] == 19_773_069_623
+    assert "example/Qwen4-35B-A3B-Custom" in entry["summary"]
+
+    split_entry = local_entries["Qwen4-35B-A3B-Custom-3.5-17.1GB"]
+    assert split_entry["id"] == str(custom_split)
+    assert split_entry["family"] == "qwen4"
+    assert split_entry["is_split"] is True
+    assert split_entry["estimated_ram_gb"] == 3.32
+    assert split_entry["recommended_router_mode"] == "balanced"
+
+    # Verify ModelLifecycleManager._build_load_args defaults local split router_mode to balanced (and honors overrides)
+    mgr = ModelLifecycleManager(
+        state=state,
+        base_args=_make_base_args(str(custom_split)),
+        engine_factory=lambda a: None,
+        hf_home=str(hf_home),
+    )
+    plan_default = mgr._preflight_load({"model": str(custom_split), "allow_download": False})
+    built_default = mgr._build_load_args(plan_default, str(custom_split))
+    assert built_default.router_mode == "balanced"
+
+    plan_fast = mgr._preflight_load({"model": str(custom_split), "router_mode": "fast", "allow_download": False})
+    built_fast = mgr._build_load_args(plan_fast, str(custom_split))
+    assert built_fast.router_mode == "fast"
