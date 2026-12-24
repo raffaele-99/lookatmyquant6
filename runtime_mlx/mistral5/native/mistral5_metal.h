@@ -243,6 +243,9 @@ typedef struct {
     int32_t has_mrsp;
     float   mrsp_tau;
     float   mrsp_probs[16];
+    int32_t cert_allow_prune;  /* 1 = allow Cert5p1 pruning (greedy or min_p>0 with top_p==1) */
+    float   cert_log_margin;   /* <= 0.0f: temp*log(min_p) for min_p pruning, 0.0f for greedy */
+    int32_t extra_seeds[8];    /* per-token extra seed token IDs (<0 = none; guesses[t] during verify) */
 } M5TargetRunState;
 
 /* =========================================================================
@@ -301,6 +304,18 @@ int m5_mtp_kv_only_step(
 
 double m5_mtp_last_gpu_ms(const M5MtpEngine *eng);
 
+/* Exact GPU sampling on M5MtpEngine private logits_scratch (after m5_mtp_step with score_mode==3) */
+int m5_mtp_sample_scratch(
+    M5MtpEngine *eng,
+    const LamqSampleCfg *cfg,
+    const float *u_sample,
+    uint32_t *out_tok,
+    float *out_prob,
+    uint32_t *out_q_cnt,
+    uint32_t *out_q_ids,
+    float *out_q_probs
+);
+
 /* --- Phase 5B: 40-Block Streaming Target Engine --- */
 M5TargetEngine *m5_target_create(
     const char *archive_path,
@@ -343,6 +358,33 @@ int m5_target_commit_deltas(
 /* Per-stage GPU timing telemetry (sum of CB GPU execution times in last target step). */
 double m5_target_last_gpu_ms(const M5TargetEngine *eng);
 uint32_t m5_target_last_io_waits(const M5TargetEngine *eng);
+
+/* Exact GPU sampling & Leviathan verification directly on M5TargetEngine private logits_scratch
+ * (after m5_target_step with score_mode==3; ZERO 262K logits host copy!) */
+int m5_target_sample_scratch(
+    M5TargetEngine *eng,
+    const LamqSampleCfg *cfg,
+    const float *u_sample,
+    uint32_t *out_tok,
+    float *out_prob
+);
+
+int m5_target_verify_scratch(
+    M5TargetEngine *eng,
+    const LamqSampleCfg *cfg,
+    uint32_t K,
+    const uint32_t *proposals,
+    const float *draft_q_sel,
+    uint32_t draft_mode,
+    const uint32_t *draft_q_cnt,
+    uint32_t draft_q_stride,
+    LamqPtrView draft_q_ids_u32,
+    LamqPtrView draft_q_probs_f32,
+    const float *u_accept,
+    float u_final,
+    uint32_t *out_matches,
+    uint32_t *out_final_tok
+);
 
 #ifdef __cplusplus
 }

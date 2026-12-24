@@ -1047,16 +1047,19 @@ kernel void m5_cert5p1_f32_to_f16_norm(
     }
 }
 
-// 2. Score K_seed seed rows in exact 6-bit FP32 and write max threshold per token. Grid: (T, 1, 1), TG: (256, 1, 1).
+// 2. Score K_seed static seeds + optional per-token extra_seed[t] (drafted guess) in exact 6-bit FP32,
+//    then apply optional log_margin = as_type<float>(d.aux) (<= 0, e.g. temp*log(min_p)) -> thresh[t].
+// Grid: (T, 1, 1), TG: (256, 1, 1).
 kernel void m5_cert5p1_seed_thresh(
-    const device float* x_f32    [[buffer(0)]],
-    const device uint*  hi5_u32  [[buffer(1)]],
-    const device uint*  lo1_u32  [[buffer(2)]],
-    const device half*  scales   [[buffer(3)]],
-    const device half*  book     [[buffer(4)]],
-    const device int*   seed_ids [[buffer(5)]],
-    device float*       thresh   [[buffer(6)]],
-    constant M5Dims4&   d        [[buffer(7)]], // M=K_seed, K=N
+    const device float* x_f32       [[buffer(0)]],
+    const device uint*  hi5_u32     [[buffer(1)]],
+    const device uint*  lo1_u32     [[buffer(2)]],
+    const device half*  scales      [[buffer(3)]],
+    const device half*  book        [[buffer(4)]],
+    const device int*   seed_ids    [[buffer(5)]],
+    device float*       thresh      [[buffer(6)]],
+    constant M5Dims4&   d           [[buffer(7)]], // M=K_seed, K=N, aux=as_type<uint>(log_margin)
+    const device int*   extra_seeds [[buffer(8)]], // [T] per-token extra seed ID (<0 -> none)
     uint t    [[threadgroup_position_in_grid]],
     uint tid  [[thread_position_in_threadgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
@@ -1064,6 +1067,9 @@ kernel void m5_cert5p1_seed_thresh(
 ) {
     const uint k_seed = d.M;
     const uint N = d.K;
+    const float log_margin = as_type<float>(d.aux);
+    const int ex_id = extra_seeds[t];
+    const uint tot_seeds = k_seed + ((ex_id >= 0) ? 1u : 0u);
     const uint ru32 = (N >> 5u) * 5u;
     const uint rlo1 = N >> 5u;
     threadgroup half tg_book[64];
@@ -1072,8 +1078,8 @@ kernel void m5_cert5p1_seed_thresh(
 
     const device float* xt = x_f32 + (ulong)t * N;
     float best = -1e30f;
-    for (uint si = sg; si < k_seed; si += 8u) {
-        uint row = (uint)seed_ids[si];
+    for (uint si = sg; si < tot_seeds; si += 8u) {
+        uint row = (si < k_seed) ? (uint)seed_ids[si] : (uint)ex_id;
         float acc = 0.0f;
         for (uint blk = 0u; blk < N; blk += 1024u) {
             uint col = blk + lane * 32u;
@@ -1112,7 +1118,7 @@ kernel void m5_cert5p1_seed_thresh(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         float m = simd_max(lane < 8u ? red[lane] : -1e30f);
-        if (lane == 0u) thresh[t] = m;
+        if (lane == 0u) thresh[t] = m + log_margin;
     }
 }
 
@@ -2883,7 +2889,7 @@ inline half3 m5_dec_r1_12(const device M5Half8* F, uint w15) {
 }
 
 // Uniform pinned `rtr2` Fiber128-Triple W1 (`4096x768`, `mtp_rtr2`).
-// Grid: (256, T * 10, 1), TG: (128, 1, 1) (SG=4, RPS=4 -> 16 rows/TG).
+// Grid: (64, T * 10, 1), TG: (128, 1, 1) (SG=4, RPS=16 -> 64 rows/TG, aligned uint32 + SWP prefetch!).
 kernel void m5_rtr2_f128_w1(
     const device half*    x        [[buffer(0)]],
     const device uint*    bank     [[buffer(1)]],
@@ -2894,41 +2900,46 @@ kernel void m5_rtr2_f128_w1(
     uint2 tg_id [[threadgroup_position_in_grid]],
     uint2 tid2  [[thread_position_in_threadgroup]]
 ) {
-    constexpr uint SG = 4u, RPS = 4u;
+    constexpr uint SG = 4u, RPS = 16u;
     constexpr ulong EB_WORDS = 395648ul; // expert_bytes(768, 4096, "rtr2") / 4
     const uint tid = tid2.x;
     const uint lane = tid & 31u, sg_id = tid >> 5u;
     const uint route = tg_id.y;
     const uint base_row = (tg_id.x * SG + sg_id) * RPS;
+    if (base_row >= 4096u) return;
     const device uint* raw = bank + (ulong)ids[route] * EB_WORDS;
     const device half* scale = (const device half*)(raw + 4096u * 48u);
-    const device half4* vh = (const device half4*)(x + (ulong)(route / top_k) * 768u + lane * 24u);
-    float4 x0 = float4(vh[0]), x1 = float4(vh[1]), x2 = float4(vh[2]);
-    float4 x3 = float4(vh[3]), x4 = float4(vh[4]), x5 = float4(vh[5]);
-    uint u_off = (31u - lane) * 3u;
-    #pragma unroll
+    const uint rl = 31u - lane;
+    const device half4* vh = (const device half4*)(x + (ulong)(route / top_k) * 768u + rl * 24u);
+    const float4 x0 = float4(vh[0]), x1 = float4(vh[1]), x2 = float4(vh[2]);
+    const float4 x3 = float4(vh[3]), x4 = float4(vh[4]), x5 = float4(vh[5]);
+    const uint b_min = lane * 48u;
+    const uint j_base = b_min >> 5u;
+    const uint o_base = b_min & 31u; // 0 or 16
+    const device uint* rd0 = raw + base_row * 48u + j_base;
+    uint nw0 = rd0[0], nw1 = rd0[1], nw2 = (j_base + 2u < 48u) ? rd0[2] : 0u;
     for (uint ri = 0u; ri < RPS; ++ri) {
-        uint row = base_row + ri;
-        if (row >= 4096u) break;
-        float sc = (float)scale[row];
-        const device ushort* us = (const device ushort*)(raw + row * 48u) + u_off;
-        uint lo = (uint)us[0] | ((uint)us[1] << 16u);
-        uint hi = (uint)us[2] | ((lane > 0u ? (uint)us[3] : 0u) << 16u);
-        half3 t0 = m5_dec_t22(F, hi >> 10u);
-        half3 t1 = m5_dec_t22(F, hi >> 4u);
-        half3 t2 = m5_dec_t22(F, (lo >> 30u) | (hi << 2u));
-        half3 t3 = m5_dec_t22(F, (lo >> 24u) | (hi << 8u));
-        half3 t4 = m5_dec_t22(F, (lo >> 18u) | (hi << 14u));
-        half3 t5 = m5_dec_t22(F, lo >> 12u);
-        half3 t6 = m5_dec_t22(F, lo >> 6u);
-        half3 t7 = m5_dec_t22(F, lo);
-        float acc = dot(x0, float4(t0.x, t0.y, t0.z, t1.x))
-                  + dot(x1, float4(t1.y, t1.z, t2.x, t2.y))
-                  + dot(x2, float4(t2.z, t3.x, t3.y, t3.z))
-                  + dot(x3, float4(t4.x, t4.y, t4.z, t5.x))
-                  + dot(x4, float4(t5.y, t5.z, t6.x, t6.y))
-                  + dot(x5, float4(t6.z, t7.x, t7.y, t7.z));
-        float sum = simd_sum(acc) * sc;
+        const uint row = base_row + ri;
+        const uint w0 = nw0, w1 = nw1, w2 = nw2;
+        if (ri + 1u < RPS) {
+            const device uint* rdn = raw + (row + 1u) * 48u + j_base;
+            nw0 = rdn[0]; nw1 = rdn[1]; nw2 = (j_base + 2u < 48u) ? rdn[2] : 0u;
+        }
+        const uint q0 = (o_base == 0u) ? w0 : ((w0 >> 16u) | (w1 << 16u));
+        const uint q1 = (o_base == 0u) ? w1 : ((w1 >> 16u) | (w2 << 16u));
+        const uint bits2 = q0;
+        const uint bits1 = (q0 >> 16u) | (q1 << 16u);
+        const uint bits0 = q1;
+        const half3 a0 = m5_dec_t22(F, bits0 >> 10u), b0v = m5_dec_t22(F, bits0 >> 4u); const half2 c0 = m5_dec_p2(F, bits0);
+        const half3 a1 = m5_dec_t22(F, bits1 >> 10u), b1v = m5_dec_t22(F, bits1 >> 4u); const half2 c1 = m5_dec_p2(F, bits1);
+        const half3 a2 = m5_dec_t22(F, bits2 >> 10u), b2v = m5_dec_t22(F, bits2 >> 4u); const half2 c2 = m5_dec_p2(F, bits2);
+        float4 acc = x0 * float4(a0.x, a0.y, a0.z, b0v.x);
+        acc = fma(x1, float4(b0v.y, b0v.z, c0.x, c0.y), acc);
+        acc = fma(x2, float4(a1.x, a1.y, a1.z, b1v.x), acc);
+        acc = fma(x3, float4(b1v.y, b1v.z, c1.x, c1.y), acc);
+        acc = fma(x4, float4(a2.x, a2.y, a2.z, b2v.x), acc);
+        acc = fma(x5, float4(b2v.y, b2v.z, c2.x, c2.y), acc);
+        const float sum = simd_sum((acc.x + acc.y) + (acc.z + acc.w)) * (float)scale[row];
         if (lane == 0u) {
             float z = (float)(bfloat)(16.0f * tanh(clamp((float)(bfloat)sum * (1.0f / 16.0f), -10.0f, 10.0f)));
             out[(ulong)route * 4096u + row] = (bfloat)(max(z, 0.0f) * max(z, 0.0f));
@@ -2937,7 +2948,7 @@ kernel void m5_rtr2_f128_w1(
 }
 
 // Uniform pinned `rtr2` Fiber128-Triple W2 (`768x4096`, `mtp_rtr2`).
-// Grid: (48, T * 10, 1), TG: (128, 1, 1) (SG=4, RPS=4 -> 16 rows/TG).
+// Grid: (24, T * 10, 1), TG: (128, 1, 1) (SG=4, RPS=8 -> 32 rows/TG, 2x coalesced uint4/lane, zero byte loads!).
 kernel void m5_rtr2_f128_w2(
     const device half*    x    [[buffer(0)]],
     const device uint*    bank [[buffer(1)]],
@@ -2947,59 +2958,38 @@ kernel void m5_rtr2_f128_w2(
     uint2 tg_id [[threadgroup_position_in_grid]],
     uint2 tid2  [[thread_position_in_threadgroup]]
 ) {
-    constexpr uint SG = 4u, RPS = 4u;
+    constexpr uint SG = 4u, RPS = 8u;
     constexpr ulong EB_WORDS = 395648ul;
     const uint tid = tid2.x;
     const uint lane = tid & 31u, sg_id = tid >> 5u;
     const uint route = tg_id.y;
     const uint base_row = (tg_id.x * SG + sg_id) * RPS;
+    if (base_row >= 768u) return;
     const device uint* raw = bank + (ulong)ids[route] * EB_WORDS + (4096u * 48u + 2048u);
     const device half* scale = (const device half*)(raw + 768u * 256u);
-    float acc[RPS] = {0.0f};
-    for (uint blk = 0u; blk < 3840u; blk += 384u) {
-        uint col = blk + lane * 12u;
-        const device half4* vh = (const device half4*)(x + (ulong)route * 4096u + col);
-        float4 x0 = float4(vh[0]), x1 = float4(vh[1]), x2 = float4(vh[2]);
-        uint b_off = ((4084u - col) * 2u) >> 3u;
-        #pragma unroll
-        for (uint ri = 0u; ri < RPS; ++ri) {
-            uint row = base_row + ri;
-            if (row >= 768u) break;
-            const device uchar* bp = (const device uchar*)(raw + row * 256u) + b_off;
-            uint lo = (uint)bp[0] | ((uint)bp[1] << 8u) | ((uint)bp[2] << 16u) | ((uint)bp[3] << 24u);
-            uint hi = (col > 0u) ? (uint)bp[4] : 0u;
-            if (col == 0u) lo &= 0x00FFFFFFu;
-            half3 t0 = m5_dec_t22(F, (lo >> 18u) | (hi << 14u));
-            half3 t1 = m5_dec_t22(F, lo >> 12u);
-            half3 t2 = m5_dec_t22(F, lo >> 6u);
-            half3 t3 = m5_dec_t22(F, lo);
-            acc[ri] += dot(x0, float4(t0.x, t0.y, t0.z, t1.x))
-                     + dot(x1, float4(t1.y, t1.z, t2.x, t2.y))
-                     + dot(x2, float4(t2.z, t3.x, t3.y, t3.z));
-        }
-    }
-    {
-        uint col = 3840u + lane * 8u;
-        const device half4* vh = (const device half4*)(x + (ulong)route * 4096u + col);
-        float4 x0 = float4(vh[0]), x1 = float4(vh[1]);
-        uint u_off = 31u - lane;
-        #pragma unroll
-        for (uint ri = 0u; ri < RPS; ++ri) {
-            uint row = base_row + ri;
-            if (row >= 768u) break;
-            const device ushort* us = (const device ushort*)(raw + row * 256u) + u_off;
-            uint bits = (uint)us[0] | ((uint)us[1] << 16u);
-            half3 t0 = m5_dec_t22(F, bits >> 10u);
-            half3 t1 = m5_dec_t22(F, bits >> 4u);
-            half2 t2 = m5_dec_p2(F, bits);
-            acc[ri] += dot(x0, float4(t0.x, t0.y, t0.z, t1.x)) + dot(x1, float4(t1.y, t1.z, t2.x, t2.y));
-        }
-    }
-    #pragma unroll
+    const uint rl = 31u - lane;
+    const device half4* xp = (const device half4*)(x + (ulong)route * 4096u + rl * 128u);
+    const device uint4* rd4 = (const device uint4*)raw;
     for (uint ri = 0u; ri < RPS; ++ri) {
-        uint row = base_row + ri;
-        if (row >= 768u) break;
-        float s = simd_sum(acc[ri]) * (float)scale[row];
+        const uint row = base_row + ri;
+        const device uint4* r4 = rd4 + (ulong)row * 64u + lane * 2u;
+        const uint4 wa = r4[0], wb = r4[1];
+        const uint w8 = (lane < 31u) ? simd_shuffle_down(wa.x, 1u) : 0u;
+        const uint ws[9] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w, w8};
+        float4 acc = float4(0.0f);
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint m = 7u - j;
+            const uint b_hi = (ws[m] >> 16u) | (ws[m + 1u] << 16u);
+            const uint b_lo = ws[m];
+            const half3 a0 = m5_dec_t22(F, b_hi >> 10u), b0v = m5_dec_t22(F, b_hi >> 4u); const half2 c0 = m5_dec_p2(F, b_hi);
+            const half3 a1 = m5_dec_t22(F, b_lo >> 10u), b1v = m5_dec_t22(F, b_lo >> 4u); const half2 c1 = m5_dec_p2(F, b_lo);
+            acc = fma(float4(xp[j * 4u + 0u]), float4(a0.x, a0.y, a0.z, b0v.x), acc);
+            acc = fma(float4(xp[j * 4u + 1u]), float4(b0v.y, b0v.z, c0.x, c0.y), acc);
+            acc = fma(float4(xp[j * 4u + 2u]), float4(a1.x, a1.y, a1.z, b1v.x), acc);
+            acc = fma(float4(xp[j * 4u + 3u]), float4(b1v.y, b1v.z, c1.x, c1.y), acc);
+        }
+        const float s = simd_sum((acc.x + acc.y) + (acc.z + acc.w)) * (float)scale[row];
         if (lane == 0u) out[(ulong)route * 768u + row] = (bfloat)s;
     }
 }
@@ -3010,6 +3000,8 @@ struct M5MoeDedupParams {
     uint n_u;
 };
 
+// High-throughput r==3 (`rtr1p75`, 83.7% of Mistral 5 Nano experts) W1 (`4096x768`, 42 uint32/row).
+// Grid: (256, n3u, 1), TG: (128, 1, 1) -> SG=4, RPS=4 -> 16 rows/TG, coalesced 42-word load + simd_shuffle!
 kernel void m5_f128_r3_w1_dedup_tok(
     const device half*    x        [[buffer(0)]],
     const device uint*    slab     [[buffer(1)]],
@@ -3182,6 +3174,8 @@ kernel void m5_f128_r3_w1_dedup_tok(
     }
 }
 
+// High-throughput r==3 (`rtr1p75`) W2 (`768x4096`, 224 uint32/row).
+// Grid: (48, n3u, 1), TG: (128, 1, 1) -> SG=4, RPS=4 -> 16 rows/TG, zero TG-SRAM, 4-way cnt batching!
 kernel void m5_f128_r3_w2_dedup(
     const device half*    x        [[buffer(0)]],
     const device uint*    slab     [[buffer(1)]],
@@ -3325,7 +3319,7 @@ kernel void m5_f128_r3_w2_dedup(
     }
 }
 
-// Generic all-7-rates (r=0..6) mixed MoE dedup W1 & W2 (handles r=0,1,2,4,5,6 and r=3 fallback!)
+// Generic all-7-rates (r=0..6) mixed MoE dedup W1 & W2 (weights decoded ONCE across all cnt slots!)
 kernel void m5_f128_mixed_w1_dedup_tok(
     const device half*    x        [[buffer(0)]],
     const device uint*    slab     [[buffer(1)]],
@@ -3359,41 +3353,38 @@ kernel void m5_f128_mixed_w1_dedup_tok(
     const device half* lut = book + 4096u * r;
     const device uchar* delta = shifts + 8u * r;
 
-    // Fast Fiber128 path for r == 4 (rtr2, most common non-r3 rate)
+    // Fast zero-shuffle Fiber128 path for r == 4 (rtr2, 48 uint32/row -> exact 48 bits/lane!)
     if (r == 4u) {
-        const uint b0 = 95u * 16u - lane * 16u, j0 = b0 >> 5u, o0 = b0 & 31u;
-        const uint b1 = 63u * 16u - lane * 16u, j1 = b1 >> 5u, o1 = b1 & 31u;
-        const uint b2 = 31u * 16u - lane * 16u, j2 = b2 >> 5u, o2 = b2 & 31u;
-        #pragma unroll
+        const uint rl = 31u - lane;
+        const uint b_min = lane * 48u;
+        const uint j_base = b_min >> 5u;
+        const uint o_base = b_min & 31u; // 0 or 16!
         for (uint ri = 0u; ri < RPS; ++ri) {
-            uint row = base_row + ri; if (row >= 4096u) break;
-            float sc = (float)scale[row];
-            const device uint* rd = raw + row * 48u;
-            uint w_lo = rd[lane], w_hi = (lane < 16u) ? rd[32u + lane] : 0u;
-            auto gw = [&](uint idx) -> uint {
-                return (idx < 32u) ? simd_shuffle(w_lo, (ushort)idx)
-                                   : ((idx < 48u) ? simd_shuffle(w_hi, (ushort)(idx - 32u)) : 0u);
-            };
-            uint bits0 = (gw(j0) >> o0) | (o0 ? gw(j0 + 1u) << (32u - o0) : 0u);
-            uint bits1 = (gw(j1) >> o1) | (o1 ? gw(j1 + 1u) << (32u - o1) : 0u);
-            uint bits2 = (simd_shuffle(w_lo, (ushort)j2) >> o2) | (o2 ? simd_shuffle(w_lo, (ushort)(j2 + 1u)) << (32u - o2) : 0u);
-            half3 a0 = m5_dec_t22(F, bits0 >> 10u), b0v = m5_dec_t22(F, bits0 >> 4u); half2 c0 = m5_dec_p2(F, bits0);
-            half3 a1 = m5_dec_t22(F, bits1 >> 10u), b1v = m5_dec_t22(F, bits1 >> 4u); half2 c1 = m5_dec_p2(F, bits1);
-            half3 a2 = m5_dec_t22(F, bits2 >> 10u), b2v = m5_dec_t22(F, bits2 >> 4u); half2 c2 = m5_dec_p2(F, bits2);
-            float4 w0a = float4(a0.x, a0.y, a0.z, b0v.x), w0b = float4(b0v.y, b0v.z, c0.x, c0.y);
-            float4 w1a = float4(a1.x, a1.y, a1.z, b1v.x), w1b = float4(b1v.y, b1v.z, c1.x, c1.y);
-            float4 w2a = float4(a2.x, a2.y, a2.z, b2v.x), w2b = float4(b2v.y, b2v.z, c2.x, c2.y);
+            const uint row = base_row + ri; if (row >= 4096u) break;
+            const float sc = (float)scale[row];
+            const device uint* rd = raw + row * 48u + j_base;
+            const uint w0 = rd[0], w1 = rd[1], w2 = (j_base + 2u < 48u) ? rd[2] : 0u;
+            const uint q0 = (o_base == 0u) ? w0 : ((w0 >> 16u) | (w1 << 16u));
+            const uint q1 = (o_base == 0u) ? w1 : ((w1 >> 16u) | (w2 << 16u));
+            const uint bits2 = q0;
+            const uint bits1 = (q0 >> 16u) | (q1 << 16u);
+            const uint bits0 = q1;
+            const half3 a0 = m5_dec_t22(F, bits0 >> 10u), b0v = m5_dec_t22(F, bits0 >> 4u); const half2 c0 = m5_dec_p2(F, bits0);
+            const half3 a1 = m5_dec_t22(F, bits1 >> 10u), b1v = m5_dec_t22(F, bits1 >> 4u); const half2 c1 = m5_dec_p2(F, bits1);
+            const half3 a2 = m5_dec_t22(F, bits2 >> 10u), b2v = m5_dec_t22(F, bits2 >> 4u); const half2 c2 = m5_dec_p2(F, bits2);
+            const float4 w0a = float4(a0.x, a0.y, a0.z, b0v.x), w0b = float4(b0v.y, b0v.z, c0.x, c0.y);
+            const float4 w1a = float4(a1.x, a1.y, a1.z, b1v.x), w1b = float4(b1v.y, b1v.z, c1.x, c1.y);
+            const float4 w2a = float4(a2.x, a2.y, a2.z, b2v.x), w2b = float4(b2v.y, b2v.z, c2.x, c2.y);
             for (uint mi = 0u; mi < cnt; ++mi) {
-                uint sm = (uint)u_slots[u * MM + mi];
-                const device half* xb = x + (ulong)slot_tok[sm] * 768u;
-                const device half4* vh0 = (const device half4*)(xb + lane * 8u);
-                const device half4* vh1 = (const device half4*)(xb + (lane + 32u) * 8u);
-                const device half4* vh2 = (const device half4*)(xb + (lane + 64u) * 8u);
-                float sum = simd_sum(
-                    dot(float4(vh0[0]), w0a) + dot(float4(vh0[1]), w0b)
-                  + dot(float4(vh1[0]), w1a) + dot(float4(vh1[1]), w1b)
-                  + dot(float4(vh2[0]), w2a) + dot(float4(vh2[1]), w2b)
-                ) * sc;
+                const uint sm = (uint)u_slots[u * MM + mi];
+                const device half4* xp = (const device half4*)(x + (ulong)slot_tok[sm] * 768u + rl * 24u);
+                float4 acc = float4(xp[0]) * w0a;
+                acc = fma(float4(xp[1]), w0b, acc);
+                acc = fma(float4(xp[2]), w1a, acc);
+                acc = fma(float4(xp[3]), w1b, acc);
+                acc = fma(float4(xp[4]), w2a, acc);
+                acc = fma(float4(xp[5]), w2b, acc);
+                const float sum = simd_sum((acc.x + acc.y) + (acc.z + acc.w)) * sc;
                 if (lane == 0u) {
                     float z = (float)(bfloat)(16.0f * tanh(clamp((float)(bfloat)sum * (1.0f / 16.0f), -10.0f, 10.0f)));
                     out[(ulong)sm * 4096u + row] = (bfloat)(max(z, 0.0f) * max(z, 0.0f));
@@ -3403,28 +3394,31 @@ kernel void m5_f128_mixed_w1_dedup_tok(
         return;
     }
 
-    // Generic exact path for all remaining rates r ∈ {0, 1, 2, 3, 5, 6}
-    #pragma unroll
+    // Generic exact path for all remaining rates r ∈ {0, 1, 2, 3, 5, 6}: decode weights ONCE across all cnt slots!
+    const uint d0 = delta[0], d1 = delta[1], d2 = delta[2], d3 = delta[3];
+    const uint d4 = delta[4], d5 = delta[5], d6 = delta[6], d7 = delta[7];
     for (uint ri = 0u; ri < RPS; ++ri) {
-        uint row = base_row + ri; if (row >= 4096u) break;
-        float sc = (float)scale[row];
+        const uint row = base_row + ri; if (row >= 4096u) break;
+        const float sc = (float)scale[row];
         const device uint* rd = raw + row * stride;
-        for (uint mi = 0u; mi < cnt; ++mi) {
-            uint sm = (uint)u_slots[u * MM + mi];
-            const device half* xb = x + (ulong)slot_tok[sm] * 768u;
-            float acc = 0.0f;
-            for (uint k = 0u; k < 3u; ++k) {
-                uint g = lane + k * 32u;
-                uint bit = (95u - g) * width;
-                uint j = bit >> 5u, off = bit & 31u;
-                uint lo = rd[j], hi = (j + 1u < stride) ? rd[j + 1u] : 0u;
-                uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
-                float4 wa = float4(lut[(bits>>delta[0])&4095u], lut[(bits>>delta[1])&4095u], lut[(bits>>delta[2])&4095u], lut[(bits>>delta[3])&4095u]);
-                float4 wb = float4(lut[(bits>>delta[4])&4095u], lut[(bits>>delta[5])&4095u], lut[(bits>>delta[6])&4095u], lut[(bits>>delta[7])&4095u]);
-                const device half4* vh = (const device half4*)(xb + g * 8u);
-                acc += dot(float4(vh[0]), wa) + dot(float4(vh[1]), wb);
+        float acc[8] = {0,0,0,0,0,0,0,0};
+        for (uint k = 0u; k < 3u; ++k) {
+            const uint g = lane + k * 32u;
+            const uint bit = (95u - g) * width;
+            const uint j = bit >> 5u, off = bit & 31u;
+            const uint lo = rd[j], hi = (j + 1u < stride) ? rd[j + 1u] : 0u;
+            const uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+            const float4 wa = float4(lut[(bits>>d0)&4095u], lut[(bits>>d1)&4095u], lut[(bits>>d2)&4095u], lut[(bits>>d3)&4095u]);
+            const float4 wb = float4(lut[(bits>>d4)&4095u], lut[(bits>>d5)&4095u], lut[(bits>>d6)&4095u], lut[(bits>>d7)&4095u]);
+            for (uint mi = 0u; mi < cnt; ++mi) {
+                const uint sm = (uint)u_slots[u * MM + mi];
+                const device half4* vh = (const device half4*)(x + (ulong)slot_tok[sm] * 768u + g * 8u);
+                acc[mi] += dot(float4(vh[0]), wa) + dot(float4(vh[1]), wb);
             }
-            float sum = simd_sum(acc) * sc;
+        }
+        for (uint mi = 0u; mi < cnt; ++mi) {
+            const uint sm = (uint)u_slots[u * MM + mi];
+            const float sum = simd_sum(acc[mi]) * sc;
             if (lane == 0u) {
                 float z = (float)(bfloat)(16.0f * tanh(clamp((float)(bfloat)sum * (1.0f / 16.0f), -10.0f, 10.0f)));
                 out[(ulong)sm * 4096u + row] = (bfloat)(max(z, 0.0f) * max(z, 0.0f));
@@ -3526,29 +3520,30 @@ kernel void m5_f128_mixed_w2_dedup(
         return;
     }
 
-    for (uint mi = 0u; mi < cnt; ++mi) {
-        uint sm = (uint)u_slots[u * MM + mi];
-        float acc[RPS] = {0.0f};
+    // Generic exact path for r ∈ {0, 1, 2, 3}: decode weights ONCE across all cnt slots!
+    const uint d0 = delta[0], d1 = delta[1], d2 = delta[2], d3 = delta[3];
+    const uint d4 = delta[4], d5 = delta[5], d6 = delta[6], d7 = delta[7];
+    for (uint ri = 0u; ri < RPS; ++ri) {
+        const uint row = base_row + ri; if (row >= 768u) break;
+        const device uint* rd = raw + row * stride;
+        const float sc = (float)scale[row];
+        float acc[8] = {0,0,0,0,0,0,0,0};
         for (uint col = lane * 8u; col < 4096u; col += 256u) {
-            const device half4* vh = (const device half4*)(x + (ulong)sm * 4096u + col);
-            float4 x0 = float4(vh[0]), x1 = float4(vh[1]);
-            uint bit = (511u - (col >> 3u)) * width;
-            uint j = bit >> 5u, off = bit & 31u;
-            #pragma unroll
-            for (uint ri = 0u; ri < RPS; ++ri) {
-                uint row = base_row + ri; if (row >= 768u) break;
-                const device uint* rd = raw + row * stride;
-                uint lo = rd[j], hi = (j + 1u < stride) ? rd[j + 1u] : 0u;
-                uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
-                float4 w0 = float4(lut[(bits>>delta[0])&4095u], lut[(bits>>delta[1])&4095u], lut[(bits>>delta[2])&4095u], lut[(bits>>delta[3])&4095u]);
-                float4 w1 = float4(lut[(bits>>delta[4])&4095u], lut[(bits>>delta[5])&4095u], lut[(bits>>delta[6])&4095u], lut[(bits>>delta[7])&4095u]);
-                acc[ri] += dot(x0, w0) + dot(x1, w1);
+            const uint bit = (511u - (col >> 3u)) * width;
+            const uint j = bit >> 5u, off = bit & 31u;
+            const uint lo = rd[j], hi = (j + 1u < stride) ? rd[j + 1u] : 0u;
+            const uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+            const float4 w0 = float4(lut[(bits>>d0)&4095u], lut[(bits>>d1)&4095u], lut[(bits>>d2)&4095u], lut[(bits>>d3)&4095u]);
+            const float4 w1 = float4(lut[(bits>>d4)&4095u], lut[(bits>>d5)&4095u], lut[(bits>>d6)&4095u], lut[(bits>>d7)&4095u]);
+            for (uint mi = 0u; mi < cnt; ++mi) {
+                const uint sm = (uint)u_slots[u * MM + mi];
+                const device half4* vh = (const device half4*)(x + (ulong)sm * 4096u + col);
+                acc[mi] += dot(float4(vh[0]), w0) + dot(float4(vh[1]), w1);
             }
         }
-        #pragma unroll
-        for (uint ri = 0u; ri < RPS; ++ri) {
-            uint row = base_row + ri; if (row >= 768u) break;
-            float s = simd_sum(acc[ri]) * (float)scale[row];
+        for (uint mi = 0u; mi < cnt; ++mi) {
+            const uint sm = (uint)u_slots[u * MM + mi];
+            const float s = simd_sum(acc[mi]) * sc;
             if (lane == 0u) out[(ulong)sm * 768u + row] = (bfloat)s;
         }
     }

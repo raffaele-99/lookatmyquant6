@@ -189,6 +189,10 @@ struct M5PsoTable {
     id<MTLComputePipelineState> p_q4_wk_bf16[9]{};
     id<MTLComputePipelineState> p_bf16_bf16[9]{};
     id<MTLComputePipelineState> p_bf12_bf16[9]{};
+    id<MTLComputePipelineState> p_nax_bf16 = nil;
+    id<MTLComputePipelineState> p_nax_q8 = nil;
+    id<MTLComputePipelineState> p_nax_q6 = nil;
+    id<MTLComputePipelineState> p_nax_q4 = nil;
 
     // Mistral 5 LM6 / Cert5p1 / F32-out linears (T=1..8)
     id<MTLComputePipelineState> p_lm6_fused_bf16[9]{};
@@ -331,6 +335,12 @@ struct M5PsoTable {
         p_argmax_reduce = ctx->pso("lamq_argmax_reduce_f32");
         p_top2_prob = ctx->pso("lamq_top2_prob_f32");
         p_lookup_gate = ctx->pso("m5_lookup_gate_f32");
+        if (ctx->supports_metal4) {
+            p_nax_bf16 = ctx->pso("lamq_nax_bf16_gemm");
+            p_nax_q8   = ctx->pso("lamq_nax_q8_g64_gemm");
+            p_nax_q6   = ctx->pso("lamq_nax_q6_g64_gemm");
+            p_nax_q4   = ctx->pso("lamq_nax_q4_g64_gemm");
+        }
 
         if (!is_target) {
             p_rtr2_w1 = ctx->pso("m5_rtr2_f128_w1");
@@ -357,11 +367,45 @@ struct M5PsoTable {
 };
 
 // ============================================================================
-// Shared Encoding Helpers (Zero Allocation, Pure Metal Command Encoding)
+// Unified Concurrent Encoder Wrapper (Metal 4 `LamqMtl4Pass` or MTL3 Concurrent)
 // ============================================================================
 
+struct M5Enc {
+    LamqMtl4Pass *pass4 = nullptr;
+    id<MTLComputeCommandEncoder> enc3 = nil;
+    bool concurrent = true;
+
+    inline void set_pso(id<MTLComputePipelineState> p) const {
+        if (pass4) pass4->set_pso(p);
+        else [enc3 setComputePipelineState:p];
+    }
+    inline void set_buf(NSUInteger idx, id<MTLBuffer> b, NSUInteger off = 0) const {
+        if (pass4) pass4->set_buf(idx, b, off);
+        else [enc3 setBuffer:b offset:off atIndex:idx];
+    }
+    inline void set_buf(NSUInteger idx, const LamqBufRef &r) const {
+        set_buf(idx, r.buf, r.offset);
+    }
+    inline void set_bytes(NSUInteger idx, const void *data, size_t nbytes) const {
+        if (pass4) pass4->set_bytes(idx, data, nbytes);
+        else [enc3 setBytes:data length:nbytes atIndex:idx];
+    }
+    inline void dispatch(MTLSize grid, MTLSize tg) const {
+        if (pass4) pass4->dispatch_tgs(grid, tg);
+        else [enc3 dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    }
+    inline void barrier() const {
+        if (pass4) pass4->barrier();
+        else if (concurrent) [enc3 memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+};
+
+static inline bool lin_needs_rot(const WrappedLin &w) {
+    return w.kind == M5_LIN_LM6 || w.kind == M5_LIN_LM6_RAW || w.kind == M5_LIN_CERT5P1;
+}
+
 static inline void enc_rotate_bf16_to_f32(
-    id<MTLComputeCommandEncoder> enc,
+    const M5Enc &enc,
     const M5PsoTable &ps,
     uint32_t T,
     uint32_t K,
@@ -373,34 +417,50 @@ static inline void enc_rotate_bf16_to_f32(
     if (K == 1536u || K == 3072u || K == 6144u) {
         id<MTLComputePipelineState> pso = (K == 1536u) ? ps.p_rot12_h128 : ((K == 3072u) ? ps.p_rot12_h256 : ps.p_rot12_h512);
         uint32_t H = K / 12u;
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:x_buf offset:x_off atIndex:0];
-        [enc setBuffer:signs.buf offset:signs.offset atIndex:1];
-        [enc setBuffer:z_buf offset:z_off atIndex:2];
-        [enc setBytes:&T length:sizeof(uint32_t) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(T * n_seeds, 1, 1) threadsPerThreadgroup:MTLSizeMake(H, 1, 1)];
+        enc.set_pso(pso);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, signs);
+        enc.set_buf(2, z_buf, z_off);
+        enc.set_bytes(3, &T, sizeof(uint32_t));
+        enc.dispatch(MTLSizeMake(T * n_seeds, 1, 1), MTLSizeMake(H, 1, 1));
     } else if (K == 4096u) {
-        [enc setComputePipelineState:ps.p_fwht4096_f32];
+        enc.set_pso(ps.p_fwht4096_f32);
         for (uint32_t s = 0; s < n_seeds; ++s) {
-            [enc setBuffer:x_buf offset:x_off atIndex:0];
-            [enc setBuffer:signs.buf offset:signs.offset + (NSUInteger)s * 4096u * 4u atIndex:1];
-            [enc setBuffer:z_buf offset:z_off + (NSUInteger)s * T * 4096u * 4u atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_buf(0, x_buf, x_off);
+            enc.set_buf(1, signs.buf, signs.offset + (NSUInteger)s * 4096u * 4u);
+            enc.set_buf(2, z_buf, z_off + (NSUInteger)s * T * 4096u * 4u);
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
         }
     } else {
-        [enc setComputePipelineState:ps.p_fwht_small_f32];
+        enc.set_pso(ps.p_fwht_small_f32);
         for (uint32_t s = 0; s < n_seeds; ++s) {
-            [enc setBuffer:x_buf offset:x_off atIndex:0];
-            [enc setBuffer:signs.buf offset:signs.offset + (NSUInteger)s * K * 4u atIndex:1];
-            [enc setBuffer:z_buf offset:z_off + (NSUInteger)s * T * K * 4u atIndex:2];
-            [enc setBytes:&K length:sizeof(uint32_t) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_buf(0, x_buf, x_off);
+            enc.set_buf(1, signs.buf, signs.offset + (NSUInteger)s * K * 4u);
+            enc.set_buf(2, z_buf, z_off + (NSUInteger)s * T * K * 4u);
+            enc.set_bytes(3, &K, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
         }
     }
 }
 
-static void enc_linear_bf16(
-    id<MTLComputeCommandEncoder> enc,
+static inline void enc_linear_rot_only(
+    const M5Enc &enc,
+    const M5PsoTable &ps,
+    uint32_t T,
+    const WrappedLin &w,
+    id<MTLBuffer> x_buf, NSUInteger x_off,
+    id<MTLBuffer> rot_buf, NSUInteger rot_off
+) {
+    if (w.kind == M5_LIN_LM6) {
+        uint32_t n_seeds = w.aux ? w.aux : 1u;
+        enc_rotate_bf16_to_f32(enc, ps, T, w.K, n_seeds, x_buf, x_off, w.b3, rot_buf, rot_off);
+    } else if (w.kind == M5_LIN_LM6_RAW || w.kind == M5_LIN_CERT5P1) {
+        enc_rotate_bf16_to_f32(enc, ps, T, w.K, 1u, x_buf, x_off, w.b4, rot_buf, rot_off);
+    }
+}
+
+static void enc_linear_body_bf16(
+    const M5Enc &enc,
     const M5PsoTable &ps,
     uint32_t T,
     const WrappedLin &w,
@@ -410,109 +470,170 @@ static void enc_linear_bf16(
 ) {
     M5Dims4 d{T, w.M, w.K, w.aux};
     if (w.kind == M5_LIN_LM6) {
-        uint32_t n_seeds = w.aux ? w.aux : 1u;
-        enc_rotate_bf16_to_f32(enc, ps, T, w.K, n_seeds, x_buf, x_off, w.b3, rot_buf, rot_off);
         if (T == 1u && w.M > 4096u && ps.p_lm6_fused_t1_large != nil) {
             uint32_t tgs = (w.M + 31u) / 32u;
-            [enc setComputePipelineState:ps.p_lm6_fused_t1_large];
-            [enc setBuffer:rot_buf offset:rot_off atIndex:0];
-            [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-            [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-            [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-            [enc setBuffer:w.b4.buf offset:w.b4.offset atIndex:4];
-            [enc setBuffer:y_buf offset:y_off atIndex:5];
-            [enc setBytes:&d length:sizeof(d) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(ps.p_lm6_fused_t1_large);
+            enc.set_buf(0, rot_buf, rot_off);
+            enc.set_buf(1, w.b0);
+            enc.set_buf(2, w.b1);
+            enc.set_buf(3, w.b2);
+            enc.set_buf(4, w.b4);
+            enc.set_buf(5, y_buf, y_off);
+            enc.set_bytes(6, &d, sizeof(d));
+            enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(256, 1, 1));
             return;
         }
         if (T == 1u && ps.p_lm6_fused_t1_small != nil) {
             uint32_t tgs = (w.M + 7u) / 8u;
-            [enc setComputePipelineState:ps.p_lm6_fused_t1_small];
-            [enc setBuffer:rot_buf offset:rot_off atIndex:0];
-            [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-            [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-            [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-            [enc setBuffer:w.b4.buf offset:w.b4.offset atIndex:4];
-            [enc setBuffer:y_buf offset:y_off atIndex:5];
-            [enc setBytes:&d length:sizeof(d) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc.set_pso(ps.p_lm6_fused_t1_small);
+            enc.set_buf(0, rot_buf, rot_off);
+            enc.set_buf(1, w.b0);
+            enc.set_buf(2, w.b1);
+            enc.set_buf(3, w.b2);
+            enc.set_buf(4, w.b4);
+            enc.set_buf(5, y_buf, y_off);
+            enc.set_bytes(6, &d, sizeof(d));
+            enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
             return;
         }
         uint32_t sg = (T >= 2u && T <= 4u) ? 4u : 2u;
         uint32_t rps = (T >= 2u && T <= 4u) ? 2u : ((T <= 6u) ? 4u : 3u);
         uint32_t tgs = (w.M + sg * rps - 1u) / (sg * rps);
-        [enc setComputePipelineState:ps.p_lm6_fused_bf16[T]];
-        [enc setBuffer:rot_buf offset:rot_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-        [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-        [enc setBuffer:w.b4.buf offset:w.b4.offset atIndex:4];
-        [enc setBuffer:y_buf offset:y_off atIndex:5];
-        [enc setBytes:&d length:sizeof(d) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(sg * 32u, 1, 1)];
+        enc.set_pso(ps.p_lm6_fused_bf16[T]);
+        enc.set_buf(0, rot_buf, rot_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, w.b4);
+        enc.set_buf(5, y_buf, y_off);
+        enc.set_bytes(6, &d, sizeof(d));
+        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(sg * 32u, 1, 1));
         return;
     }
     uint32_t tgs = (w.M + 7u) / 8u;
     if (w.kind == M5_LIN_BF12) {
-        [enc setComputePipelineState:ps.p_bf12_bf16[T]];
-        [enc setBuffer:x_buf offset:x_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-        [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-        [enc setBuffer:w.b3.buf offset:w.b3.offset atIndex:4];
-        [enc setBuffer:y_buf offset:y_off atIndex:5];
-        [enc setBytes:&d length:sizeof(d) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_bf12_bf16[T]);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, w.b3);
+        enc.set_buf(5, y_buf, y_off);
+        enc.set_bytes(6, &d, sizeof(d));
+        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
+        return;
+    }
+    // Apple Silicon Metal 4 NAX `matmul2d` fast paths (wins for T >= 12 prefill; T <= 8 uses split-K GEMV)
+    if (w.kind == M5_LIN_Q8 && T >= 12u && ps.p_nax_q8 != nil && w.M >= 512u && w.K >= 512u && (w.K & 63u) == 0u) {
+        M5Dims4 nd{T, w.M, w.K, 0u};
+        enc.set_pso(ps.p_nax_q8);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, y_buf, y_off);
+        enc.set_bytes(5, &nd, sizeof(nd));
+        enc.dispatch(MTLSizeMake((w.M + 63u) / 64u, (T + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+        return;
+    }
+    if (w.kind == M5_LIN_Q6 && T >= 12u && ps.p_nax_q6 != nil && w.M >= 512u && w.K >= 512u && (w.K & 63u) == 0u) {
+        M5Dims4 nd{T, w.M, w.K, 0u};
+        enc.set_pso(ps.p_nax_q6);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, y_buf, y_off);
+        enc.set_bytes(5, &nd, sizeof(nd));
+        enc.dispatch(MTLSizeMake((w.M + 63u) / 64u, (T + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+        return;
+    }
+    if (w.kind == M5_LIN_Q4 && T >= 12u && ps.p_nax_q4 != nil && w.M >= 512u && w.K >= 512u && (w.K & 63u) == 0u) {
+        M5Dims4 nd{T, w.M, w.K, 0u};
+        enc.set_pso(ps.p_nax_q4);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, y_buf, y_off);
+        enc.set_bytes(5, &nd, sizeof(nd));
+        enc.dispatch(MTLSizeMake((w.M + 63u) / 64u, (T + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+        return;
+    }
+    if (w.kind == M5_LIN_BF16 && T >= 12u && ps.p_nax_bf16 != nil && w.M >= 512u && w.K >= 512u && (w.K & 31u) == 0u) {
+        M5Dims4 nd{T, w.M, w.K, 0u};
+        enc.set_pso(ps.p_nax_bf16);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, y_buf, y_off);
+        enc.set_bytes(3, &nd, sizeof(nd));
+        enc.dispatch(MTLSizeMake((w.M + 255u) / 256u, (T + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
         return;
     }
     if (w.kind == M5_LIN_Q8 && (w.K & 511u) == 0u && w.K >= 2048u && ps.p_q8_sk_bf16[T] != nil) {
         uint32_t sk_tgs = (w.M + 3u) / 4u;
-        [enc setComputePipelineState:ps.p_q8_sk_bf16[T]];
-        [enc setBuffer:x_buf offset:x_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-        [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-        [enc setBuffer:y_buf offset:y_off atIndex:4];
-        [enc setBytes:&d length:sizeof(d) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(sk_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_q8_sk_bf16[T]);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, y_buf, y_off);
+        enc.set_bytes(5, &d, sizeof(d));
+        enc.dispatch(MTLSizeMake(sk_tgs, 1, 1), MTLSizeMake(128, 1, 1));
         return;
     }
     if (w.kind == M5_LIN_Q4 && (w.K & 511u) == 0u && ps.p_q4_wk_bf16[T] != nil) {
-        [enc setComputePipelineState:ps.p_q4_wk_bf16[T]];
-        [enc setBuffer:x_buf offset:x_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-        [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-        [enc setBuffer:y_buf offset:y_off atIndex:4];
-        [enc setBytes:&d length:sizeof(d) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_q4_wk_bf16[T]);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, y_buf, y_off);
+        enc.set_bytes(5, &d, sizeof(d));
+        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
         return;
     }
     if (w.kind == M5_LIN_Q8 || w.kind == M5_LIN_Q6 || w.kind == M5_LIN_Q4) {
         id<MTLComputePipelineState> pso = (w.kind == M5_LIN_Q8) ? ps.p_q8_bf16[T]
                                         : ((w.kind == M5_LIN_Q6) ? ps.p_q6_bf16[T] : ps.p_q4_bf16[T]);
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:x_buf offset:x_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-        [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-        [enc setBuffer:y_buf offset:y_off atIndex:4];
-        [enc setBytes:&d length:sizeof(d) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(pso);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, y_buf, y_off);
+        enc.set_bytes(5, &d, sizeof(d));
+        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
         return;
     }
     if (w.kind == M5_LIN_BF16) {
-        [enc setComputePipelineState:ps.p_bf16_bf16[T]];
-        [enc setBuffer:x_buf offset:x_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:y_buf offset:y_off atIndex:2];
-        [enc setBytes:&d length:sizeof(d) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_bf16_bf16[T]);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, y_buf, y_off);
+        enc.set_bytes(3, &d, sizeof(d));
+        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
     }
 }
 
-static void enc_linear_f32(
-    id<MTLComputeCommandEncoder> enc,
+static inline void enc_linear_bf16(
+    const M5Enc &enc,
+    const M5PsoTable &ps,
+    uint32_t T,
+    const WrappedLin &w,
+    id<MTLBuffer> x_buf, NSUInteger x_off,
+    id<MTLBuffer> y_buf, NSUInteger y_off,
+    id<MTLBuffer> rot_buf, NSUInteger rot_off
+) {
+    if (lin_needs_rot(w)) {
+        enc_linear_rot_only(enc, ps, T, w, x_buf, x_off, rot_buf, rot_off);
+        enc.barrier();
+    }
+    enc_linear_body_bf16(enc, ps, T, w, x_buf, x_off, y_buf, y_off, rot_buf, rot_off);
+}
+
+static void enc_linear_body_f32(
+    const M5Enc &enc,
     const M5PsoTable &ps,
     uint32_t T,
     const WrappedLin &w,
@@ -524,95 +645,110 @@ static void enc_linear_f32(
     M5Dims4 d{T, w.M, w.K, w.aux};
     uint32_t tgs = (w.M + 7u) / 8u;
     if (w.kind == M5_LIN_CERT5P1) {
-        enc_rotate_bf16_to_f32(enc, ps, T, w.K, 1u, x_buf, x_off, w.b4, rot_buf, rot_off);
-        [enc setComputePipelineState:ps.p_cert5p1_full_f32[T]];
-        [enc setBuffer:rot_buf offset:rot_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-        [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-        [enc setBuffer:w.b3.buf offset:w.b3.offset atIndex:4];
-        [enc setBuffer:y_buf offset:y_off atIndex:5];
-        [enc setBytes:&d length:sizeof(d) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_cert5p1_full_f32[T]);
+        enc.set_buf(0, rot_buf, rot_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, w.b3);
+        enc.set_buf(5, y_buf, y_off);
+        enc.set_bytes(6, &d, sizeof(d));
+        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
         return;
     }
     if (w.kind == M5_LIN_LM6_RAW) {
-        enc_rotate_bf16_to_f32(enc, ps, T, w.K, 1u, x_buf, x_off, w.b4, rot_buf, rot_off);
-        [enc setComputePipelineState:ps.p_lm6_f32[T]];
-        [enc setBuffer:rot_buf offset:rot_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-        [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-        [enc setBuffer:y_buf offset:y_off atIndex:4];
-        [enc setBytes:&d length:sizeof(d) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_lm6_f32[T]);
+        enc.set_buf(0, rot_buf, rot_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, y_buf, y_off);
+        enc.set_bytes(5, &d, sizeof(d));
+        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
         return;
     }
     if (w.kind == M5_LIN_BF12) {
-        [enc setComputePipelineState:ps.p_bf12_f32[T]];
-        [enc setBuffer:x_buf offset:x_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-        [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-        [enc setBuffer:w.b3.buf offset:w.b3.offset atIndex:4];
-        [enc setBuffer:y_buf offset:y_off atIndex:5];
-        [enc setBytes:&d length:sizeof(d) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_bf12_f32[T]);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, w.b3);
+        enc.set_buf(5, y_buf, y_off);
+        enc.set_bytes(6, &d, sizeof(d));
+        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
         return;
     }
     if (w.kind == M5_LIN_Q8 || w.kind == M5_LIN_Q6) {
-        [enc setComputePipelineState:(w.kind == M5_LIN_Q8 ? ps.p_q8_f32[T] : ps.p_q6_f32[T])];
-        [enc setBuffer:x_buf offset:x_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:w.b1.buf offset:w.b1.offset atIndex:2];
-        [enc setBuffer:w.b2.buf offset:w.b2.offset atIndex:3];
-        [enc setBuffer:y_buf offset:y_off atIndex:4];
-        [enc setBytes:&d length:sizeof(d) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(w.kind == M5_LIN_Q8 ? ps.p_q8_f32[T] : ps.p_q6_f32[T]);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, w.b1);
+        enc.set_buf(3, w.b2);
+        enc.set_buf(4, y_buf, y_off);
+        enc.set_bytes(5, &d, sizeof(d));
+        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
         return;
     }
     if (w.kind == M5_LIN_BF16) {
         M5ScaledDims sd{T, w.M, w.K, bf16_scale};
-        [enc setComputePipelineState:ps.p_bf16_sf32[T]];
-        [enc setBuffer:x_buf offset:x_off atIndex:0];
-        [enc setBuffer:w.b0.buf offset:w.b0.offset atIndex:1];
-        [enc setBuffer:y_buf offset:y_off atIndex:2];
-        [enc setBytes:&sd length:sizeof(sd) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_bf16_sf32[T]);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, w.b0);
+        enc.set_buf(2, y_buf, y_off);
+        enc.set_bytes(3, &sd, sizeof(sd));
+        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
     }
 }
 
+static inline void enc_linear_f32(
+    const M5Enc &enc,
+    const M5PsoTable &ps,
+    uint32_t T,
+    const WrappedLin &w,
+    id<MTLBuffer> x_buf, NSUInteger x_off,
+    id<MTLBuffer> y_buf, NSUInteger y_off,
+    id<MTLBuffer> rot_buf, NSUInteger rot_off,
+    float bf16_scale = 1.0f
+) {
+    if (lin_needs_rot(w)) {
+        enc_linear_rot_only(enc, ps, T, w, x_buf, x_off, rot_buf, rot_off);
+        enc.barrier();
+    }
+    enc_linear_body_f32(enc, ps, T, w, x_buf, x_off, y_buf, y_off, rot_buf, rot_off, bf16_scale);
+}
+
 static inline void enc_rmsnorm(
-    id<MTLComputeCommandEncoder> enc, const M5PsoTable &ps,
+    const M5Enc &enc, const M5PsoTable &ps,
     uint32_t T, uint32_t D, float eps,
     id<MTLBuffer> x_buf, NSUInteger x_off,
     const LamqBufRef &w,
     id<MTLBuffer> y_buf, NSUInteger y_off
 ) {
     M5NormParams p{D, eps};
-    [enc setComputePipelineState:ps.p_rmsnorm];
-    [enc setBuffer:x_buf offset:x_off atIndex:0];
-    [enc setBuffer:w.buf offset:w.offset atIndex:1];
-    [enc setBuffer:y_buf offset:y_off atIndex:2];
-    [enc setBytes:&p length:sizeof(p) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    enc.set_pso(ps.p_rmsnorm);
+    enc.set_buf(0, x_buf, x_off);
+    enc.set_buf(1, w);
+    enc.set_buf(2, y_buf, y_off);
+    enc.set_bytes(3, &p, sizeof(p));
+    enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 static inline void enc_layernorm(
-    id<MTLComputeCommandEncoder> enc, const M5PsoTable &ps,
+    const M5Enc &enc, const M5PsoTable &ps,
     uint32_t T, uint32_t D, float eps,
     id<MTLBuffer> x_buf, NSUInteger x_off,
     const LamqBufRef &w, const LamqBufRef &b,
     id<MTLBuffer> y_buf, NSUInteger y_off
 ) {
     M5NormParams p{D, eps};
-    [enc setComputePipelineState:ps.p_layernorm];
-    [enc setBuffer:x_buf offset:x_off atIndex:0];
-    [enc setBuffer:w.buf offset:w.offset atIndex:1];
-    [enc setBuffer:b.buf offset:b.offset atIndex:2];
-    [enc setBuffer:y_buf offset:y_off atIndex:3];
-    [enc setBytes:&p length:sizeof(p) atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    enc.set_pso(ps.p_layernorm);
+    enc.set_buf(0, x_buf, x_off);
+    enc.set_buf(1, w);
+    enc.set_buf(2, b);
+    enc.set_buf(3, y_buf, y_off);
+    enc.set_bytes(4, &p, sizeof(p));
+    enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 // Encode DSA attention + KV/indexer append + optional sparse top-K + shared-KV MQA -> attn_out [T, dim]
@@ -634,13 +770,15 @@ struct DsaScratchLayout {
     NSUInteger mqa_out_off; // [T, 16*256] bf16
     NSUInteger mqa_part_off;// [T, 4, 16, 256] f32
     NSUInteger mqa_stat_off;// [T, 4, 16, 2] f32
-    NSUInteger rot_off;     // [4, T, 6144] f32
+    NSUInteger rot_off;     // slot A: [4, T, max_K] f32
+    NSUInteger rot_off_b;   // slot B: [4, T, max_K] f32
+    NSUInteger rot_off_c;   // slot C: [4, T, max_K] f32
     NSUInteger idx_ids_off; // [T, 2048] u32
     // Separate dynamic score/parallel-topk scratch buffer allocated on demand for sparse >2048!
 };
 
 static void enc_dsa_block(
-    id<MTLComputeCommandEncoder> enc,
+    const M5Enc &enc,
     const M5PsoTable &ps,
     uint32_t T,
     uint32_t pos,
@@ -658,122 +796,145 @@ static void enc_dsa_block(
     const LamqBufRef &cik, const LamqBufRef &ciks,
     id<MTLBuffer> scratch,
     const DsaScratchLayout &sl,
-    id<MTLBuffer> sparse_buf, // holds scores + parallel-topk temp when pos+T > index_topk
+    id<MTLBuffer> sparse_buf,
     id<MTLBuffer> out_buf, NSUInteger out_off,
     bool kv_only = false
 ) {
-    // 1. K/V projections + append into cache at `pos`
+    const uint32_t n_keys = pos + T;
+    const bool is_sparse = (!kv_only && n_keys > index_topk && sparse_buf != nil);
+
+    // Wave 1 (CONCURRENT): kv/wk+wv || idx_wk || wq || idx_qn_norm || idx_weights_proj
     if (dw.kv.kind != M5_LIN_NONE) {
-        enc_linear_bf16(enc, ps, T, dw.kv, ax_buf, ax_off, scratch, sl.kv_off, scratch, sl.rot_off);
-        M5AppendParams pk{T, head_dim, pos, 2u * head_dim, 0u};
-        M5AppendParams pv{T, head_dim, pos, 2u * head_dim, head_dim};
-        if (fp8_kv) {
-            [enc setComputePipelineState:ps.p_pack_fp8_append];
-            [enc setBuffer:scratch offset:sl.kv_off atIndex:0];
-            [enc setBuffer:ck.buf offset:ck.offset atIndex:1];
-            [enc setBuffer:cks.buf offset:cks.offset atIndex:2];
-            [enc setBytes:&pk length:sizeof(pk) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(T * (head_dim / 128u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        bool any_rot = false;
+        if (lin_needs_rot(dw.kv)) { enc_linear_rot_only(enc, ps, T, dw.kv, ax_buf, ax_off, scratch, sl.rot_off); any_rot = true; }
+        if (lin_needs_rot(dw.idx_wk)) { enc_linear_rot_only(enc, ps, T, dw.idx_wk, ax_buf, ax_off, scratch, sl.rot_off_b); any_rot = true; }
+        if (!kv_only && lin_needs_rot(dw.wq)) { enc_linear_rot_only(enc, ps, T, dw.wq, ax_buf, ax_off, scratch, sl.rot_off_c); any_rot = true; }
+        if (any_rot) enc.barrier();
 
-            [enc setBuffer:scratch offset:sl.kv_off atIndex:0];
-            [enc setBuffer:cv.buf offset:cv.offset atIndex:1];
-            [enc setBuffer:cvs.buf offset:cvs.offset atIndex:2];
-            [enc setBytes:&pv length:sizeof(pv) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(T * (head_dim / 128u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else {
-            [enc setComputePipelineState:ps.p_bf16_append];
-            [enc setBuffer:scratch offset:sl.kv_off atIndex:0];
-            [enc setBuffer:ck.buf offset:ck.offset atIndex:1];
-            [enc setBytes:&pk length:sizeof(pk) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc setBuffer:scratch offset:sl.kv_off atIndex:0];
-            [enc setBuffer:cv.buf offset:cv.offset atIndex:1];
-            [enc setBytes:&pv length:sizeof(pv) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_linear_body_bf16(enc, ps, T, dw.kv, ax_buf, ax_off, scratch, sl.kv_off, scratch, sl.rot_off);
+        enc_linear_body_bf16(enc, ps, T, dw.idx_wk, ax_buf, ax_off, scratch, sl.ik_raw_off, scratch, sl.rot_off_b);
+        if (!kv_only) {
+            enc_linear_body_bf16(enc, ps, T, dw.wq, ax_buf, ax_off, scratch, sl.q_off, scratch, sl.rot_off_c);
         }
     } else {
-        enc_linear_bf16(enc, ps, T, dw.wk, ax_buf, ax_off, scratch, sl.kv_off, scratch, sl.rot_off);
-        enc_linear_bf16(enc, ps, T, dw.wv, ax_buf, ax_off, scratch, sl.kv_off + (NSUInteger)T * head_dim * 2u, scratch, sl.rot_off);
-        M5AppendParams pk{T, head_dim, pos, head_dim, 0u};
-        if (fp8_kv) {
-            [enc setComputePipelineState:ps.p_pack_fp8_append];
-            [enc setBuffer:scratch offset:sl.kv_off atIndex:0];
-            [enc setBuffer:ck.buf offset:ck.offset atIndex:1];
-            [enc setBuffer:cks.buf offset:cks.offset atIndex:2];
-            [enc setBytes:&pk length:sizeof(pk) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(T * (head_dim / 128u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        bool any_rot = false;
+        if (lin_needs_rot(dw.wk)) { enc_linear_rot_only(enc, ps, T, dw.wk, ax_buf, ax_off, scratch, sl.rot_off); any_rot = true; }
+        if (lin_needs_rot(dw.wv)) { enc_linear_rot_only(enc, ps, T, dw.wv, ax_buf, ax_off, scratch, sl.rot_off_b); any_rot = true; }
+        if (lin_needs_rot(dw.idx_wk)) { enc_linear_rot_only(enc, ps, T, dw.idx_wk, ax_buf, ax_off, scratch, sl.rot_off_c); any_rot = true; }
+        if (any_rot) enc.barrier();
 
-            [enc setBuffer:scratch offset:sl.kv_off + (NSUInteger)T * head_dim * 2u atIndex:0];
-            [enc setBuffer:cv.buf offset:cv.offset atIndex:1];
-            [enc setBuffer:cvs.buf offset:cvs.offset atIndex:2];
-            [enc setBytes:&pk length:sizeof(pk) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(T * (head_dim / 128u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else {
-            [enc setComputePipelineState:ps.p_bf16_append];
-            [enc setBuffer:scratch offset:sl.kv_off atIndex:0];
-            [enc setBuffer:ck.buf offset:ck.offset atIndex:1];
-            [enc setBytes:&pk length:sizeof(pk) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc setBuffer:scratch offset:sl.kv_off + (NSUInteger)T * head_dim * 2u atIndex:0];
-            [enc setBuffer:cv.buf offset:cv.offset atIndex:1];
-            [enc setBytes:&pk length:sizeof(pk) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
+        enc_linear_body_bf16(enc, ps, T, dw.wk, ax_buf, ax_off, scratch, sl.kv_off, scratch, sl.rot_off);
+        enc_linear_body_bf16(enc, ps, T, dw.wv, ax_buf, ax_off, scratch, sl.kv_off + (NSUInteger)T * head_dim * 2u, scratch, sl.rot_off_b);
+        enc_linear_body_bf16(enc, ps, T, dw.idx_wk, ax_buf, ax_off, scratch, sl.ik_raw_off, scratch, sl.rot_off_c);
     }
-
-    // 2. Indexer key projection + LayerNorm + FP8 pack/append into indexer cache
-    enc_linear_bf16(enc, ps, T, dw.idx_wk, ax_buf, ax_off, scratch, sl.ik_raw_off, scratch, sl.rot_off);
-    enc_layernorm(enc, ps, T, index_dim, index_eps, scratch, sl.ik_raw_off, dw.idx_kn_w, dw.idx_kn_b, scratch, sl.ik_nrm_off);
-    {
-        M5AppendParams pik{T, index_dim, pos, index_dim, 0u};
-        [enc setComputePipelineState:ps.p_pack_fp8_append];
-        [enc setBuffer:scratch offset:sl.ik_nrm_off atIndex:0];
-        [enc setBuffer:cik.buf offset:cik.offset atIndex:1];
-        [enc setBuffer:ciks.buf offset:ciks.offset atIndex:2];
-        [enc setBytes:&pik length:sizeof(pik) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(T * (index_dim / 128u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    }
-
-    if (kv_only) return;
-
-    // 3. Query projection
-    enc_linear_bf16(enc, ps, T, dw.wq, ax_buf, ax_off, scratch, sl.q_off, scratch, sl.rot_off);
-
-    // 4. Optional sparse indexer scoring + radix top-K (when pos + T > index_topk)
-    const uint32_t n_keys = pos + T;
-    const bool is_sparse = (n_keys > index_topk);
-    if (is_sparse && sparse_buf != nil) {
+    if (is_sparse) {
         enc_layernorm(enc, ps, T, dim, index_eps, ax_buf, ax_off, dw.idx_qn_w, dw.idx_qn_b, scratch, sl.iq_in_off);
-        enc_linear_bf16(enc, ps, T, dw.idx_wq_b, scratch, sl.iq_in_off, scratch, sl.iq_off, scratch, sl.rot_off);
-        // FP8 block-128 round iq in-place
-        [enc setComputePipelineState:ps.p_fp8_round_128];
-        [enc setBuffer:scratch offset:sl.iq_off atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(T * index_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-        // weights_proj -> [T, 4] f32 scaled by (index_dim * index_heads)^-0.5
         WrappedLin wp;
         wp.kind = M5_LIN_BF16;
         wp.M = index_heads;
         wp.K = dim;
         wp.b0 = dw.idx_weights_proj;
         float w_scale = 1.0f / std::sqrt((float)(index_dim * index_heads));
-        enc_linear_f32(enc, ps, T, wp, ax_buf, ax_off, scratch, sl.iw_off, scratch, sl.rot_off, w_scale);
+        enc_linear_body_f32(enc, ps, T, wp, ax_buf, ax_off, scratch, sl.iw_off, scratch, sl.rot_off, w_scale);
+    }
+    enc.barrier();
 
-        // Score all n_keys
+    // Wave 2 (CONCURRENT): K append || V append || idx_k_norm || (if unfused: wq) || (if sparse: idx_wq_b)
+    if (dw.kv.kind != M5_LIN_NONE) {
+        M5AppendParams pk{T, head_dim, pos, 2u * head_dim, 0u};
+        M5AppendParams pv{T, head_dim, pos, 2u * head_dim, head_dim};
+        if (fp8_kv) {
+            enc.set_pso(ps.p_pack_fp8_append);
+            enc.set_buf(0, scratch, sl.kv_off);
+            enc.set_buf(1, ck);
+            enc.set_buf(2, cks);
+            enc.set_bytes(3, &pk, sizeof(pk));
+            enc.dispatch(MTLSizeMake(T * (head_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+
+            enc.set_buf(0, scratch, sl.kv_off);
+            enc.set_buf(1, cv);
+            enc.set_buf(2, cvs);
+            enc.set_bytes(3, &pv, sizeof(pv));
+            enc.dispatch(MTLSizeMake(T * (head_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+        } else {
+            enc.set_pso(ps.p_bf16_append);
+            enc.set_buf(0, scratch, sl.kv_off);
+            enc.set_buf(1, ck);
+            enc.set_bytes(2, &pk, sizeof(pk));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+
+            enc.set_buf(0, scratch, sl.kv_off);
+            enc.set_buf(1, cv);
+            enc.set_bytes(2, &pv, sizeof(pv));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+        }
+    } else {
+        M5AppendParams pk{T, head_dim, pos, head_dim, 0u};
+        if (fp8_kv) {
+            enc.set_pso(ps.p_pack_fp8_append);
+            enc.set_buf(0, scratch, sl.kv_off);
+            enc.set_buf(1, ck);
+            enc.set_buf(2, cks);
+            enc.set_bytes(3, &pk, sizeof(pk));
+            enc.dispatch(MTLSizeMake(T * (head_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+
+            enc.set_buf(0, scratch, sl.kv_off + (NSUInteger)T * head_dim * 2u);
+            enc.set_buf(1, cv);
+            enc.set_buf(2, cvs);
+            enc.set_bytes(3, &pk, sizeof(pk));
+            enc.dispatch(MTLSizeMake(T * (head_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+        } else {
+            enc.set_pso(ps.p_bf16_append);
+            enc.set_buf(0, scratch, sl.kv_off);
+            enc.set_buf(1, ck);
+            enc.set_bytes(2, &pk, sizeof(pk));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+
+            enc.set_buf(0, scratch, sl.kv_off + (NSUInteger)T * head_dim * 2u);
+            enc.set_buf(1, cv);
+            enc.set_bytes(2, &pk, sizeof(pk));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+        }
+        if (!kv_only) {
+            enc_linear_bf16(enc, ps, T, dw.wq, ax_buf, ax_off, scratch, sl.q_off, scratch, sl.rot_off_b);
+        }
+    }
+    enc_layernorm(enc, ps, T, index_dim, index_eps, scratch, sl.ik_raw_off, dw.idx_kn_w, dw.idx_kn_b, scratch, sl.ik_nrm_off);
+    if (is_sparse) {
+        enc_linear_bf16(enc, ps, T, dw.idx_wq_b, scratch, sl.iq_in_off, scratch, sl.iq_off, scratch, sl.rot_off);
+    }
+    enc.barrier();
+
+    // Wave 3 (CONCURRENT): indexer key FP8 append || (if sparse: iq FP8 round)
+    {
+        M5AppendParams pik{T, index_dim, pos, index_dim, 0u};
+        enc.set_pso(ps.p_pack_fp8_append);
+        enc.set_buf(0, scratch, sl.ik_nrm_off);
+        enc.set_buf(1, cik);
+        enc.set_buf(2, ciks);
+        enc.set_bytes(3, &pik, sizeof(pik));
+        enc.dispatch(MTLSizeMake(T * (index_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+    }
+    if (kv_only) return;
+    if (is_sparse) {
+        enc.set_pso(ps.p_fp8_round_128);
+        enc.set_buf(0, scratch, sl.iq_off);
+        enc.dispatch(MTLSizeMake(T * index_heads, 1, 1), MTLSizeMake(32, 1, 1));
+        enc.barrier();
+
+        // Wave 4: Score all n_keys -> Top-K
         uint32_t stride = n_keys;
         M5IndexParams ip{pos, n_keys, stride, index_heads};
-        [enc setComputePipelineState:ps.p_index_u32[T]];
-        [enc setBuffer:scratch offset:sl.iq_off atIndex:0];
-        [enc setBuffer:cik.buf offset:cik.offset atIndex:1];
-        [enc setBuffer:ciks.buf offset:ciks.offset atIndex:2];
-        [enc setBuffer:scratch offset:sl.iw_off atIndex:3];
-        [enc setBuffer:sparse_buf offset:0 atIndex:4];
-        [enc setBytes:&ip length:sizeof(ip) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((n_keys + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc.set_pso(ps.p_index_u32[T]);
+        enc.set_buf(0, scratch, sl.iq_off);
+        enc.set_buf(1, cik);
+        enc.set_buf(2, ciks);
+        enc.set_buf(3, scratch, sl.iw_off);
+        enc.set_buf(4, sparse_buf, 0);
+        enc.set_bytes(5, &ip, sizeof(ip));
+        enc.dispatch(MTLSizeMake((n_keys + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1));
+        enc.barrier();
 
-        // Top-K: parallel 4-stage when n_keys >= 16384, single-stage 4-pass radix otherwise
         if (n_keys >= 16384u) {
             constexpr uint32_t P = 32u, EQ_CAP = 8192u;
             NSUInteger off_ph = lamq_align_up((size_t)T * stride * 4u, 256u);
@@ -784,86 +945,94 @@ static void enc_dsa_block(
             NSUInteger off_eqi = lamq_align_up(off_eqk + (size_t)T * EQ_CAP * 4u, 256u);
             M5TopkParams tp{n_keys, stride, index_topk, P, EQ_CAP};
 
-            [enc setComputePipelineState:ps.p_topk_s1];
-            [enc setBuffer:sparse_buf offset:0 atIndex:0];
-            [enc setBuffer:sparse_buf offset:off_ph atIndex:1];
-            [enc setBytes:&tp length:sizeof(tp) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(P, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(ps.p_topk_s1);
+            enc.set_buf(0, sparse_buf, 0);
+            enc.set_buf(1, sparse_buf, off_ph);
+            enc.set_bytes(2, &tp, sizeof(tp));
+            enc.dispatch(MTLSizeMake(P, T, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
 
-            [enc setComputePipelineState:ps.p_topk_s2];
-            [enc setBuffer:sparse_buf offset:off_ph atIndex:0];
-            [enc setBuffer:sparse_buf offset:off_meta atIndex:1];
-            [enc setBuffer:sparse_buf offset:off_tgo atIndex:2];
-            [enc setBytes:&tp length:sizeof(tp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(1, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(ps.p_topk_s2);
+            enc.set_buf(0, sparse_buf, off_ph);
+            enc.set_buf(1, sparse_buf, off_meta);
+            enc.set_buf(2, sparse_buf, off_tgo);
+            enc.set_bytes(3, &tp, sizeof(tp));
+            enc.dispatch(MTLSizeMake(1, T, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
 
-            [enc setComputePipelineState:ps.p_topk_s3];
-            [enc setBuffer:sparse_buf offset:0 atIndex:0];
-            [enc setBuffer:sparse_buf offset:off_meta atIndex:1];
-            [enc setBuffer:sparse_buf offset:off_tgo atIndex:2];
-            [enc setBuffer:sparse_buf offset:off_gt atIndex:3];
-            [enc setBuffer:sparse_buf offset:off_eqk atIndex:4];
-            [enc setBuffer:sparse_buf offset:off_eqi atIndex:5];
-            [enc setBytes:&tp length:sizeof(tp) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(P, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(ps.p_topk_s3);
+            enc.set_buf(0, sparse_buf, 0);
+            enc.set_buf(1, sparse_buf, off_meta);
+            enc.set_buf(2, sparse_buf, off_tgo);
+            enc.set_buf(3, sparse_buf, off_gt);
+            enc.set_buf(4, sparse_buf, off_eqk);
+            enc.set_buf(5, sparse_buf, off_eqi);
+            enc.set_bytes(6, &tp, sizeof(tp));
+            enc.dispatch(MTLSizeMake(P, T, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
 
-            [enc setComputePipelineState:ps.p_topk_s4];
-            [enc setBuffer:sparse_buf offset:0 atIndex:0];
-            [enc setBuffer:sparse_buf offset:off_meta atIndex:1];
-            [enc setBuffer:sparse_buf offset:off_gt atIndex:2];
-            [enc setBuffer:sparse_buf offset:off_eqk atIndex:3];
-            [enc setBuffer:sparse_buf offset:off_eqi atIndex:4];
-            [enc setBuffer:scratch offset:sl.idx_ids_off atIndex:5];
-            [enc setBytes:&tp length:sizeof(tp) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(1, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(ps.p_topk_s4);
+            enc.set_buf(0, sparse_buf, 0);
+            enc.set_buf(1, sparse_buf, off_meta);
+            enc.set_buf(2, sparse_buf, off_gt);
+            enc.set_buf(3, sparse_buf, off_eqk);
+            enc.set_buf(4, sparse_buf, off_eqi);
+            enc.set_buf(5, scratch, sl.idx_ids_off);
+            enc.set_bytes(6, &tp, sizeof(tp));
+            enc.dispatch(MTLSizeMake(1, T, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
         } else {
             M5TopkParams tp{n_keys, stride, index_topk, 1u, 0u};
-            [enc setComputePipelineState:ps.p_radix_topk];
-            [enc setBuffer:sparse_buf offset:0 atIndex:0];
-            [enc setBuffer:scratch offset:sl.idx_ids_off atIndex:1];
-            [enc setBytes:&tp length:sizeof(tp) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(ps.p_radix_topk);
+            enc.set_buf(0, sparse_buf, 0);
+            enc.set_buf(1, scratch, sl.idx_ids_off);
+            enc.set_bytes(2, &tp, sizeof(tp));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
         }
     }
 
-    // 5. 16-head shared-KV MQA (Split-K S=4 when active keys >= 512, S=1 otherwise)
+    // Wave 5: 16-head shared-KV MQA (already safe to overlap with cik append when !is_sparse!)
     uint32_t est = is_sparse ? index_topk : n_keys;
     uint32_t splits = (est >= 512u) ? 4u : 1u;
     M5MqaParams mp{pos, T, index_topk, is_sparse ? 1u : 0u, splits};
     if (splits == 1u) {
-        [enc setComputePipelineState:(fp8_kv ? ps.p_mqa_fp8_s1 : ps.p_mqa_bf16_s1)];
-        [enc setBuffer:scratch offset:sl.q_off atIndex:0];
-        [enc setBuffer:ck.buf offset:ck.offset atIndex:1];
-        [enc setBuffer:(fp8_kv ? cks.buf : ck.buf) offset:(fp8_kv ? cks.offset : ck.offset) atIndex:2];
-        [enc setBuffer:cv.buf offset:cv.offset atIndex:3];
-        [enc setBuffer:(fp8_kv ? cvs.buf : cv.buf) offset:(fp8_kv ? cvs.offset : cv.offset) atIndex:4];
-        [enc setBuffer:scratch offset:sl.idx_ids_off atIndex:5];
-        [enc setBuffer:scratch offset:sl.mqa_out_off atIndex:6];
-        [enc setBuffer:scratch offset:sl.mqa_stat_off atIndex:7];
-        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        enc.set_pso(fp8_kv ? ps.p_mqa_fp8_s1 : ps.p_mqa_bf16_s1);
+        enc.set_buf(0, scratch, sl.q_off);
+        enc.set_buf(1, ck);
+        enc.set_buf(2, fp8_kv ? cks : ck);
+        enc.set_buf(3, cv);
+        enc.set_buf(4, fp8_kv ? cvs : cv);
+        enc.set_buf(5, scratch, sl.idx_ids_off);
+        enc.set_buf(6, scratch, sl.mqa_out_off);
+        enc.set_buf(7, scratch, sl.mqa_stat_off);
+        enc.set_bytes(8, &mp, sizeof(mp));
+        enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(512, 1, 1));
+        enc.barrier();
     } else {
-        [enc setComputePipelineState:(fp8_kv ? ps.p_mqa_fp8_sk : ps.p_mqa_bf16_sk)];
-        [enc setBuffer:scratch offset:sl.q_off atIndex:0];
-        [enc setBuffer:ck.buf offset:ck.offset atIndex:1];
-        [enc setBuffer:(fp8_kv ? cks.buf : ck.buf) offset:(fp8_kv ? cks.offset : ck.offset) atIndex:2];
-        [enc setBuffer:cv.buf offset:cv.offset atIndex:3];
-        [enc setBuffer:(fp8_kv ? cvs.buf : cv.buf) offset:(fp8_kv ? cvs.offset : cv.offset) atIndex:4];
-        [enc setBuffer:scratch offset:sl.idx_ids_off atIndex:5];
-        [enc setBuffer:scratch offset:sl.mqa_part_off atIndex:6];
-        [enc setBuffer:scratch offset:sl.mqa_stat_off atIndex:7];
-        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(T, splits, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        enc.set_pso(fp8_kv ? ps.p_mqa_fp8_sk : ps.p_mqa_bf16_sk);
+        enc.set_buf(0, scratch, sl.q_off);
+        enc.set_buf(1, ck);
+        enc.set_buf(2, fp8_kv ? cks : ck);
+        enc.set_buf(3, cv);
+        enc.set_buf(4, fp8_kv ? cvs : cv);
+        enc.set_buf(5, scratch, sl.idx_ids_off);
+        enc.set_buf(6, scratch, sl.mqa_part_off);
+        enc.set_buf(7, scratch, sl.mqa_stat_off);
+        enc.set_bytes(8, &mp, sizeof(mp));
+        enc.dispatch(MTLSizeMake(T, splits, 1), MTLSizeMake(512, 1, 1));
+        enc.barrier();
 
-        [enc setComputePipelineState:ps.p_mqa_reduce];
-        [enc setBuffer:scratch offset:sl.mqa_part_off atIndex:0];
-        [enc setBuffer:scratch offset:sl.mqa_stat_off atIndex:1];
-        [enc setBuffer:scratch offset:sl.mqa_out_off atIndex:2];
-        [enc setBytes:&splits length:sizeof(uint32_t) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(T * 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_mqa_reduce);
+        enc.set_buf(0, scratch, sl.mqa_part_off);
+        enc.set_buf(1, scratch, sl.mqa_stat_off);
+        enc.set_buf(2, scratch, sl.mqa_out_off);
+        enc.set_bytes(3, &splits, sizeof(uint32_t));
+        enc.dispatch(MTLSizeMake(T * 4u, 1, 1), MTLSizeMake(128, 1, 1));
+        enc.barrier();
     }
 
-    // 6. Output projection wo -> out_buf
+    // Wave 6: Output projection wo -> out_buf
     enc_linear_bf16(enc, ps, T, dw.wo, scratch, sl.mqa_out_off, out_buf, out_off, scratch, sl.rot_off);
 }
 
@@ -922,17 +1091,21 @@ struct M5MtpEngine {
 
     id<MTLBuffer> ensure_sparse(size_t need) {
         if (sparse_buf && sparse_cap >= need) return sparse_buf;
+        if (sparse_buf) ctx->remove_resident_static(sparse_buf);
         size_t cap = lamq_align_up(std::max(need, (size_t)256 << 10), 16384u);
         sparse_buf = [ctx->device newBufferWithLength:cap options:MTLResourceStorageModePrivate];
         sparse_cap = sparse_buf ? cap : 0;
+        if (sparse_buf) ctx->ensure_resident_static(sparse_buf);
         return sparse_buf;
     }
 
     id<MTLBuffer> ensure_logits_scratch(size_t need) {
         if (logits_scratch && logits_scratch_cap >= need) return logits_scratch;
+        if (logits_scratch) ctx->remove_resident_static(logits_scratch);
         size_t cap = lamq_align_up(need, 16384u);
         logits_scratch = [ctx->device newBufferWithLength:cap options:MTLResourceStorageModePrivate];
         logits_scratch_cap = logits_scratch ? cap : 0;
+        if (logits_scratch) ctx->ensure_resident_static(logits_scratch);
         return logits_scratch;
     }
 };
@@ -1023,6 +1196,7 @@ extern "C" M5MtpEngine *m5_mtp_create(
         eng->draft_head = wrap_lin(ctx, desc->draft_head);
 
         eng->host_io_buf = [ctx->device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        if (eng->host_io_buf) ctx->ensure_resident_static(eng->host_io_buf);
         return eng;
     }
 }
@@ -1031,6 +1205,11 @@ extern "C" void m5_mtp_destroy(M5MtpEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
         LamqMetalContext *ctx = eng->ctx;
+        if (ctx) {
+            if (eng->host_io_buf) ctx->remove_resident_static(eng->host_io_buf);
+            if (eng->sparse_buf) ctx->remove_resident_static(eng->sparse_buf);
+            if (eng->logits_scratch) ctx->remove_resident_static(eng->logits_scratch);
+        }
         delete eng;
         lamq_metal_destroy(ctx);
     }
@@ -1076,34 +1255,41 @@ extern "C" int m5_mtp_kv_only_step(
         NSUInteger pair_off = alloc((size_t)T * 2u * D * 2u);
         NSUInteger x_off    = alloc((size_t)T * D * 2u);
         NSUInteger ax_off   = alloc((size_t)T * D * 2u);
+        size_t rot_sz = (size_t)4u * T * std::max(2u * D, 4096u) * 4u;
         DsaScratchLayout sl{};
         sl.kv_off     = alloc((size_t)T * 2u * eng->head_dim * 2u);
         sl.ik_raw_off = alloc((size_t)T * eng->index_dim * 2u);
         sl.ik_nrm_off = alloc((size_t)T * eng->index_dim * 2u);
-        sl.rot_off    = alloc((size_t)T * 2u * D * 4u);
+        sl.rot_off    = alloc(rot_sz);
+        sl.rot_off_b  = alloc(rot_sz);
+        sl.rot_off_c  = alloc(rot_sz);
 
         id<MTLBuffer> scratch = ctx->ensure_scratch(off);
         if (!scratch) return -3;
 
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        LamqMtl4Pass pass;
+        if (!pass.begin(ctx, true)) return -5;
+        M5Enc enc{&pass, nil, true};
 
         // 1. concat(rmsnorm(emb), rmsnorm(hid)) -> pair [T, 2*D]
         {
             M5NormParams np{D, eng->norm_eps};
-            [enc setComputePipelineState:eng->ps.p_mtp_concat_norm];
-            [enc setBuffer:b_emb.buf offset:b_emb.offset atIndex:0];
-            [enc setBuffer:b_hid.buf offset:b_hid.offset atIndex:1];
-            [enc setBuffer:eng->mtp_norm_e.buf offset:eng->mtp_norm_e.offset atIndex:2];
-            [enc setBuffer:eng->mtp_norm_h.buf offset:eng->mtp_norm_h.offset atIndex:3];
-            [enc setBuffer:scratch offset:pair_off atIndex:4];
-            [enc setBytes:&np length:sizeof(np) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(2u * T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_mtp_concat_norm);
+            enc.set_buf(0, b_emb);
+            enc.set_buf(1, b_hid);
+            enc.set_buf(2, eng->mtp_norm_e);
+            enc.set_buf(3, eng->mtp_norm_h);
+            enc.set_buf(4, scratch, pair_off);
+            enc.set_bytes(5, &np, sizeof(np));
+            enc.dispatch(MTLSizeMake(2u * T, 1, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
         }
         // 2. mtp_linear(pair) -> x [T, D]
         enc_linear_bf16(enc, eng->ps, T, eng->mtp_linear, scratch, pair_off, scratch, x_off, scratch, sl.rot_off);
+        enc.barrier();
         // 3. attention_norm(x) -> ax [T, D]
         enc_rmsnorm(enc, eng->ps, T, D, eng->norm_eps, scratch, x_off, eng->attn_norm, scratch, ax_off);
+        enc.barrier();
         // 4. KV + indexer key append only
         enc_dsa_block(
             enc, eng->ps, T, pos, D, eng->head_dim, eng->index_dim, eng->index_heads, eng->index_topk,
@@ -1111,11 +1297,9 @@ extern "C" int m5_mtp_kv_only_step(
             ck, cks, cv, cvs, cik, ciks, scratch, sl, nil, nil, 0, true
         );
 
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) return -10;
-        eng->last_gpu_ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+        int rc = pass.commit_and_wait();
+        if (rc != 0) return -10;
+        eng->last_gpu_ms = ctx->last_gpu_ms;
         return 0;
     }
 }
@@ -1188,6 +1372,7 @@ extern "C" int m5_mtp_step(
         NSUInteger moe_z_off    = alloc((size_t)T * eng->latent * 2u);
         NSUInteger routed_off   = alloc((size_t)T * D * 2u);
 
+        size_t rot_sz = (size_t)4u * T * std::max(2u * D, 4096u) * 4u;
         DsaScratchLayout sl{};
         sl.q_off        = alloc((size_t)T * eng->heads * eng->head_dim * 2u);
         sl.kv_off       = alloc((size_t)T * 2u * eng->head_dim * 2u);
@@ -1199,23 +1384,23 @@ extern "C" int m5_mtp_step(
         sl.mqa_out_off  = alloc((size_t)T * eng->heads * eng->head_dim * 2u);
         sl.mqa_part_off = alloc((size_t)T * 4u * eng->heads * eng->head_dim * 4u);
         sl.mqa_stat_off = alloc((size_t)T * 4u * eng->heads * 2u * 4u);
-        sl.rot_off      = alloc((size_t)T * 2u * D * 4u);
+        sl.rot_off      = alloc(rot_sz);
+        sl.rot_off_b    = alloc(rot_sz);
+        sl.rot_off_c    = alloc(rot_sz);
+        NSUInteger rot_off_d = alloc(rot_sz);
         sl.idx_ids_off  = alloc((size_t)T * eng->index_topk * 4u);
 
         id<MTLBuffer> scratch = ctx->ensure_scratch(off);
         if (!scratch) return -3;
 
+        const uint32_t n_keys = pos + T;
         id<MTLBuffer> sparse_buf = nil;
-        if (pos + T > eng->index_topk) {
-            sparse_buf = eng->ensure_sparse(sparse_scratch_needed(T, pos + T, eng->index_topk));
+        if (n_keys > eng->index_topk) {
+            sparse_buf = eng->ensure_sparse(sparse_scratch_needed(T, n_keys, eng->index_topk));
             if (!sparse_buf) return -3;
         }
+        const bool is_sparse = (n_keys > eng->index_topk && sparse_buf != nil);
 
-        // Prepare shared host_io_buf layout:
-        //   [0..63]:    token_id (u32) + lookup_cand_ids (up to 8 u32)
-        //   [64..127]:  top2_ids (2*T u32)
-        //   [128..191]: top2_probs (2*T f32)
-        //   [256..383]: lookup_stats (16 f32)
         uint8_t *io_base = (uint8_t *)[eng->host_io_buf contents];
         uint32_t *io_tok = (uint32_t *)(io_base + 0);
         uint32_t *io_cands = (uint32_t *)(io_base + 16);
@@ -1233,24 +1418,26 @@ extern "C" int m5_mtp_step(
         if (score_mode == 2) {
             lg_buf = b_logits_out.buf;
             lg_off = b_logits_out.offset;
-        } else if (score_mode == 1 && eng->draft_head.kind != M5_LIN_NONE) {
+        } else if ((score_mode == 1 || score_mode == 3) && eng->draft_head.kind != M5_LIN_NONE) {
             lg_buf = eng->ensure_logits_scratch((size_t)T * eng->draft_vocab_size * 4u);
             if (!lg_buf) return -3;
         }
 
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        LamqMtl4Pass pass;
+        if (!pass.begin(ctx, true)) return -5;
+        M5Enc enc{&pass, nil, true};
 
         // 0. Optional GPU HotEmbedCache lookup
         id<MTLBuffer> emb_b = b_emb.buf;
         NSUInteger emb_o = b_emb.offset;
         if (gather_hot) {
-            [enc setComputePipelineState:eng->ps.p_embed_gather];
-            [enc setBuffer:eng->hot_embed_table.buf offset:eng->hot_embed_table.offset atIndex:0];
-            [enc setBuffer:eng->host_io_buf offset:0 atIndex:1];
-            [enc setBuffer:scratch offset:emb_tmp_off atIndex:2];
-            [enc setBytes:&D length:sizeof(uint32_t) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_embed_gather);
+            enc.set_buf(0, eng->hot_embed_table);
+            enc.set_buf(1, eng->host_io_buf, 0);
+            enc.set_buf(2, scratch, emb_tmp_off);
+            enc.set_bytes(3, &D, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
             emb_b = scratch;
             emb_o = emb_tmp_off;
         }
@@ -1258,140 +1445,414 @@ extern "C" int m5_mtp_step(
         // 1. Entry: concat(rmsnorm(emb), rmsnorm(hid)) -> mtp_linear -> x
         {
             M5NormParams np{D, eng->norm_eps};
-            [enc setComputePipelineState:eng->ps.p_mtp_concat_norm];
-            [enc setBuffer:emb_b offset:emb_o atIndex:0];
-            [enc setBuffer:b_hid.buf offset:b_hid.offset atIndex:1];
-            [enc setBuffer:eng->mtp_norm_e.buf offset:eng->mtp_norm_e.offset atIndex:2];
-            [enc setBuffer:eng->mtp_norm_h.buf offset:eng->mtp_norm_h.offset atIndex:3];
-            [enc setBuffer:scratch offset:pair_off atIndex:4];
-            [enc setBytes:&np length:sizeof(np) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(2u * T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_mtp_concat_norm);
+            enc.set_buf(0, emb_b, emb_o);
+            enc.set_buf(1, b_hid);
+            enc.set_buf(2, eng->mtp_norm_e);
+            enc.set_buf(3, eng->mtp_norm_h);
+            enc.set_buf(4, scratch, pair_off);
+            enc.set_bytes(5, &np, sizeof(np));
+            enc.dispatch(MTLSizeMake(2u * T, 1, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
         }
         enc_linear_bf16(enc, eng->ps, T, eng->mtp_linear, scratch, pair_off, scratch, x_off, scratch, sl.rot_off);
+        enc.barrier();
 
-        // 2. Shortcut MoE pre-norm + router gate + top-10 routing + down_proj
+        // 2. CONCURRENT pre-norms: sc_pre_norm(x) || attn_norm(x)
         enc_rmsnorm(enc, eng->ps, T, D, eng->norm_eps, scratch, x_off, eng->sc_pre_norm, scratch, sc_off);
-        enc_linear_f32(enc, eng->ps, T, eng->gate, scratch, sc_off, scratch, gate_lg_off, scratch, sl.rot_off);
-        {
-            [enc setComputePipelineState:eng->ps.p_route_512];
-            [enc setBuffer:scratch offset:gate_lg_off atIndex:0];
-            [enc setBuffer:eng->router_biases.buf offset:eng->router_biases.offset atIndex:1];
-            [enc setBuffer:scratch offset:ids_off atIndex:2];
-            [enc setBuffer:scratch offset:wts_off atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        }
-        enc_linear_bf16(enc, eng->ps, T, eng->down_proj, scratch, sc_off, scratch, lat_off, scratch, sl.rot_off);
-
-        // 3. DSA attention -> x += attn_out
         enc_rmsnorm(enc, eng->ps, T, D, eng->norm_eps, scratch, x_off, eng->attn_norm, scratch, ax_off);
-        enc_dsa_block(
-            enc, eng->ps, T, pos, D, eng->head_dim, eng->index_dim, eng->index_heads, eng->index_topk,
-            eng->fp8_kv, eng->index_eps, eng->dsa, scratch, ax_off,
-            ck, cks, cv, cvs, cik, ciks, scratch, sl, sparse_buf, scratch, attn_out_off, false
-        );
+        enc.barrier();
+
+        // 3. CONCURRENT Wave A: MoE(gate || down_proj) || DSA(kv/wk+wv || idx_wk || wq || idx_qn_norm || idx_weights_proj)
+        const DsaWeights &dw = eng->dsa;
+        const bool fused_kv = (dw.kv.kind != M5_LIN_NONE);
         {
-            uint32_t n_el = T * D;
-            [enc setComputePipelineState:eng->ps.p_add_inplace];
-            [enc setBuffer:scratch offset:x_off atIndex:0];
-            [enc setBuffer:scratch offset:attn_out_off atIndex:1];
-            [enc setBytes:&n_el length:sizeof(n_el) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bool any_rot = false;
+            if (lin_needs_rot(eng->down_proj)) { enc_linear_rot_only(enc, eng->ps, T, eng->down_proj, scratch, sc_off, scratch, sl.rot_off); any_rot = true; }
+            if (fused_kv) {
+                if (lin_needs_rot(dw.kv))     { enc_linear_rot_only(enc, eng->ps, T, dw.kv, scratch, ax_off, scratch, sl.rot_off_b); any_rot = true; }
+                if (lin_needs_rot(dw.idx_wk)) { enc_linear_rot_only(enc, eng->ps, T, dw.idx_wk, scratch, ax_off, scratch, sl.rot_off_c); any_rot = true; }
+                if (lin_needs_rot(dw.wq))     { enc_linear_rot_only(enc, eng->ps, T, dw.wq, scratch, ax_off, scratch, rot_off_d); any_rot = true; }
+            } else {
+                if (lin_needs_rot(dw.wk))     { enc_linear_rot_only(enc, eng->ps, T, dw.wk, scratch, ax_off, scratch, sl.rot_off_b); any_rot = true; }
+                if (lin_needs_rot(dw.wv))     { enc_linear_rot_only(enc, eng->ps, T, dw.wv, scratch, ax_off, scratch, sl.rot_off_c); any_rot = true; }
+                if (lin_needs_rot(dw.idx_wk)) { enc_linear_rot_only(enc, eng->ps, T, dw.idx_wk, scratch, ax_off, scratch, rot_off_d); any_rot = true; }
+            }
+            if (any_rot) enc.barrier();
+
+            if (!lin_needs_rot(eng->gate)) {
+                enc_linear_body_f32(enc, eng->ps, T, eng->gate, scratch, sc_off, scratch, gate_lg_off, scratch, sl.rot_off);
+            }
+            enc_linear_body_bf16(enc, eng->ps, T, eng->down_proj, scratch, sc_off, scratch, lat_off, scratch, sl.rot_off);
+            if (fused_kv) {
+                enc_linear_body_bf16(enc, eng->ps, T, dw.kv, scratch, ax_off, scratch, sl.kv_off, scratch, sl.rot_off_b);
+                enc_linear_body_bf16(enc, eng->ps, T, dw.idx_wk, scratch, ax_off, scratch, sl.ik_raw_off, scratch, sl.rot_off_c);
+                enc_linear_body_bf16(enc, eng->ps, T, dw.wq, scratch, ax_off, scratch, sl.q_off, scratch, rot_off_d);
+            } else {
+                enc_linear_body_bf16(enc, eng->ps, T, dw.wk, scratch, ax_off, scratch, sl.kv_off, scratch, sl.rot_off_b);
+                enc_linear_body_bf16(enc, eng->ps, T, dw.wv, scratch, ax_off, scratch, sl.kv_off + (NSUInteger)T * eng->head_dim * 2u, scratch, sl.rot_off_c);
+                enc_linear_body_bf16(enc, eng->ps, T, dw.idx_wk, scratch, ax_off, scratch, sl.ik_raw_off, scratch, rot_off_d);
+            }
+            if (is_sparse) {
+                enc_layernorm(enc, eng->ps, T, D, eng->index_eps, scratch, ax_off, dw.idx_qn_w, dw.idx_qn_b, scratch, sl.iq_in_off);
+                WrappedLin wp;
+                wp.kind = M5_LIN_BF16;
+                wp.M = eng->index_heads;
+                wp.K = D;
+                wp.b0 = dw.idx_weights_proj;
+                float w_scale = 1.0f / std::sqrt((float)(eng->index_dim * eng->index_heads));
+                enc_linear_body_f32(enc, eng->ps, T, wp, scratch, ax_off, scratch, sl.iw_off, scratch, sl.rot_off, w_scale);
+            }
+            enc.barrier();
+            if (lin_needs_rot(eng->gate)) {
+                enc_linear_f32(enc, eng->ps, T, eng->gate, scratch, sc_off, scratch, gate_lg_off, scratch, sl.rot_off);
+                enc.barrier();
+            }
         }
 
-        // 4. Shared FFN: ffn_norm -> sh_w1 -> clamped_relu2 -> sh_w2
-        enc_rmsnorm(enc, eng->ps, T, D, eng->norm_eps, scratch, x_off, eng->ffn_norm, scratch, fx_off);
+        // 4. CONCURRENT Wave B: MoE(route_512 || qrot768) || DSA(K/V pack || idx_k_norm || unfused wq || sparse idx_wq_b)
+        {
+            enc.set_pso(eng->ps.p_route_512);
+            enc.set_buf(0, scratch, gate_lg_off);
+            enc.set_buf(1, eng->router_biases);
+            enc.set_buf(2, scratch, ids_off);
+            enc.set_buf(3, scratch, wts_off);
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(32, 1, 1));
+
+            enc.set_pso(eng->ps.p_qrot768);
+            enc.set_buf(0, scratch, lat_off);
+            enc.set_buf(1, eng->signs_768);
+            enc.set_buf(2, scratch, z1_off);
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(64, 1, 1));
+
+            if (fused_kv) {
+                M5AppendParams pk{T, eng->head_dim, pos, 2u * eng->head_dim, 0u};
+                M5AppendParams pv{T, eng->head_dim, pos, 2u * eng->head_dim, eng->head_dim};
+                if (eng->fp8_kv) {
+                    enc.set_pso(eng->ps.p_pack_fp8_append);
+                    enc.set_buf(0, scratch, sl.kv_off); enc.set_buf(1, ck); enc.set_buf(2, cks);
+                    enc.set_bytes(3, &pk, sizeof(pk));
+                    enc.dispatch(MTLSizeMake(T * (eng->head_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+                    enc.set_buf(0, scratch, sl.kv_off); enc.set_buf(1, cv); enc.set_buf(2, cvs);
+                    enc.set_bytes(3, &pv, sizeof(pv));
+                    enc.dispatch(MTLSizeMake(T * (eng->head_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+                } else {
+                    enc.set_pso(eng->ps.p_bf16_append);
+                    enc.set_buf(0, scratch, sl.kv_off); enc.set_buf(1, ck); enc.set_bytes(2, &pk, sizeof(pk));
+                    enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                    enc.set_buf(0, scratch, sl.kv_off); enc.set_buf(1, cv); enc.set_bytes(2, &pv, sizeof(pv));
+                    enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+            } else {
+                M5AppendParams pk{T, eng->head_dim, pos, eng->head_dim, 0u};
+                if (eng->fp8_kv) {
+                    enc.set_pso(eng->ps.p_pack_fp8_append);
+                    enc.set_buf(0, scratch, sl.kv_off); enc.set_buf(1, ck); enc.set_buf(2, cks);
+                    enc.set_bytes(3, &pk, sizeof(pk));
+                    enc.dispatch(MTLSizeMake(T * (eng->head_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+                    enc.set_buf(0, scratch, sl.kv_off + (NSUInteger)T * eng->head_dim * 2u); enc.set_buf(1, cv); enc.set_buf(2, cvs);
+                    enc.set_bytes(3, &pk, sizeof(pk));
+                    enc.dispatch(MTLSizeMake(T * (eng->head_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+                } else {
+                    enc.set_pso(eng->ps.p_bf16_append);
+                    enc.set_buf(0, scratch, sl.kv_off); enc.set_buf(1, ck); enc.set_bytes(2, &pk, sizeof(pk));
+                    enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                    enc.set_buf(0, scratch, sl.kv_off + (NSUInteger)T * eng->head_dim * 2u); enc.set_buf(1, cv); enc.set_bytes(2, &pk, sizeof(pk));
+                    enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+                enc_linear_bf16(enc, eng->ps, T, dw.wq, scratch, ax_off, scratch, sl.q_off, scratch, sl.rot_off_b);
+            }
+            enc_layernorm(enc, eng->ps, T, eng->index_dim, eng->index_eps, scratch, sl.ik_raw_off, dw.idx_kn_w, dw.idx_kn_b, scratch, sl.ik_nrm_off);
+            if (is_sparse) {
+                enc_linear_bf16(enc, eng->ps, T, dw.idx_wq_b, scratch, sl.iq_in_off, scratch, sl.iq_off, scratch, sl.rot_off);
+            }
+            enc.barrier();
+        }
+
+        // 5. CONCURRENT MoE(rtr2_w1 -> qhad4096 -> rtr2_w2 -> wsum_norm -> up_proj) || DSA(cik -> sparse/MQA -> wo -> x+=attn)
+        uint32_t est = is_sparse ? eng->index_topk : n_keys;
+        uint32_t splits = (est >= 512u) ? 4u : 1u;
+        M5MqaParams mp{pos, T, eng->index_topk, is_sparse ? 1u : 0u, splits};
+        M5AppendParams pik{T, eng->index_dim, pos, eng->index_dim, 0u};
+
+        if (!is_sparse) {
+            // Wave C: rtr2_w1 || pack cik || MQA
+            enc.set_pso(eng->ps.p_rtr2_w1);
+            enc.set_buf(0, scratch, z1_off);
+            enc.set_buf(1, eng->expert_bank);
+            enc.set_buf(2, scratch, ids_off);
+            enc.set_buf(3, eng->fiber128_rtr2);
+            enc.set_buf(4, scratch, moe_h_off);
+            enc.set_bytes(5, &eng->top_k, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(64u, routes, 1), MTLSizeMake(128, 1, 1));
+
+            enc.set_pso(eng->ps.p_pack_fp8_append);
+            enc.set_buf(0, scratch, sl.ik_nrm_off); enc.set_buf(1, cik); enc.set_buf(2, ciks);
+            enc.set_bytes(3, &pik, sizeof(pik));
+            enc.dispatch(MTLSizeMake(T * (eng->index_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+
+            if (splits == 1u) {
+                enc.set_pso(eng->fp8_kv ? eng->ps.p_mqa_fp8_s1 : eng->ps.p_mqa_bf16_s1);
+                enc.set_buf(0, scratch, sl.q_off);
+                enc.set_buf(1, ck); enc.set_buf(2, eng->fp8_kv ? cks : ck);
+                enc.set_buf(3, cv); enc.set_buf(4, eng->fp8_kv ? cvs : cv);
+                enc.set_buf(5, scratch, sl.idx_ids_off);
+                enc.set_buf(6, scratch, sl.mqa_out_off);
+                enc.set_buf(7, scratch, sl.mqa_stat_off);
+                enc.set_bytes(8, &mp, sizeof(mp));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(512, 1, 1));
+            } else {
+                enc.set_pso(eng->fp8_kv ? eng->ps.p_mqa_fp8_sk : eng->ps.p_mqa_bf16_sk);
+                enc.set_buf(0, scratch, sl.q_off);
+                enc.set_buf(1, ck); enc.set_buf(2, eng->fp8_kv ? cks : ck);
+                enc.set_buf(3, cv); enc.set_buf(4, eng->fp8_kv ? cvs : cv);
+                enc.set_buf(5, scratch, sl.idx_ids_off);
+                enc.set_buf(6, scratch, sl.mqa_part_off);
+                enc.set_buf(7, scratch, sl.mqa_stat_off);
+                enc.set_bytes(8, &mp, sizeof(mp));
+                enc.dispatch(MTLSizeMake(T, splits, 1), MTLSizeMake(512, 1, 1));
+            }
+            enc.barrier();
+
+            // Wave D: qhad4096 || (mqa_reduce if splits > 1)
+            enc.set_pso(eng->ps.p_qhad4096);
+            enc.set_buf(0, scratch, moe_h_off);
+            enc.set_buf(1, eng->signs_4096);
+            enc.set_buf(2, scratch, z2_off);
+            enc.dispatch(MTLSizeMake(routes, 1, 1), MTLSizeMake(256, 1, 1));
+            if (splits > 1u) {
+                enc.set_pso(eng->ps.p_mqa_reduce);
+                enc.set_buf(0, scratch, sl.mqa_part_off);
+                enc.set_buf(1, scratch, sl.mqa_stat_off);
+                enc.set_buf(2, scratch, sl.mqa_out_off);
+                enc.set_bytes(3, &splits, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(T * 4u, 1, 1), MTLSizeMake(128, 1, 1));
+            }
+            enc.barrier();
+
+            // Wave E: rtr2_w2 || dsa.wo
+            enc.set_pso(eng->ps.p_rtr2_w2);
+            enc.set_buf(0, scratch, z2_off);
+            enc.set_buf(1, eng->expert_bank);
+            enc.set_buf(2, scratch, ids_off);
+            enc.set_buf(3, eng->fiber128_rtr2);
+            enc.set_buf(4, scratch, moe_y_off);
+            enc.dispatch(MTLSizeMake(24u, routes, 1), MTLSizeMake(128, 1, 1));
+            enc_linear_bf16(enc, eng->ps, T, dw.wo, scratch, sl.mqa_out_off, scratch, attn_out_off, scratch, sl.rot_off);
+            enc.barrier();
+
+            // Wave F: wsum_norm || x += attn_out
+            enc.set_pso(eng->ps.p_wsum_norm);
+            enc.set_buf(0, scratch, moe_y_off);
+            enc.set_buf(1, scratch, wts_off);
+            enc.set_buf(2, eng->routed_norm);
+            enc.set_buf(3, scratch, moe_z_off);
+            enc.set_bytes(4, &eng->top_k, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+            {
+                uint32_t n_el = T * D;
+                enc.set_pso(eng->ps.p_add_inplace);
+                enc.set_buf(0, scratch, x_off);
+                enc.set_buf(1, scratch, attn_out_off);
+                enc.set_bytes(2, &n_el, sizeof(n_el));
+                enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            enc.barrier();
+
+            // Wave G: up_proj(moe_z -> routed) || ffn_norm(x -> fx)
+            enc_linear_bf16(enc, eng->ps, T, eng->up_proj, scratch, moe_z_off, scratch, routed_off, scratch, sl.rot_off);
+            enc_rmsnorm(enc, eng->ps, T, D, eng->norm_eps, scratch, x_off, eng->ffn_norm, scratch, fx_off);
+            enc.barrier();
+        } else {
+            // Sparse path (>2048 keys): overlap rtr2_w1/qhad/rtr2_w2/wsum_norm/up_proj with indexer + topk + MQA!
+            // Wave C: rtr2_w1 || pack cik || iq FP8 round
+            enc.set_pso(eng->ps.p_rtr2_w1);
+            enc.set_buf(0, scratch, z1_off);
+            enc.set_buf(1, eng->expert_bank);
+            enc.set_buf(2, scratch, ids_off);
+            enc.set_buf(3, eng->fiber128_rtr2);
+            enc.set_buf(4, scratch, moe_h_off);
+            enc.set_bytes(5, &eng->top_k, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(64u, routes, 1), MTLSizeMake(128, 1, 1));
+
+            enc.set_pso(eng->ps.p_pack_fp8_append);
+            enc.set_buf(0, scratch, sl.ik_nrm_off); enc.set_buf(1, cik); enc.set_buf(2, ciks);
+            enc.set_bytes(3, &pik, sizeof(pik));
+            enc.dispatch(MTLSizeMake(T * (eng->index_dim / 128u), 1, 1), MTLSizeMake(32, 1, 1));
+
+            enc.set_pso(eng->ps.p_fp8_round_128);
+            enc.set_buf(0, scratch, sl.iq_off);
+            enc.dispatch(MTLSizeMake(T * eng->index_heads, 1, 1), MTLSizeMake(32, 1, 1));
+            enc.barrier();
+
+            // Wave D: qhad4096 || index_u32
+            enc.set_pso(eng->ps.p_qhad4096);
+            enc.set_buf(0, scratch, moe_h_off);
+            enc.set_buf(1, eng->signs_4096);
+            enc.set_buf(2, scratch, z2_off);
+            enc.dispatch(MTLSizeMake(routes, 1, 1), MTLSizeMake(256, 1, 1));
+
+            uint32_t stride = n_keys;
+            M5IndexParams ip{pos, n_keys, stride, eng->index_heads};
+            enc.set_pso(eng->ps.p_index_u32[T]);
+            enc.set_buf(0, scratch, sl.iq_off);
+            enc.set_buf(1, cik); enc.set_buf(2, ciks);
+            enc.set_buf(3, scratch, sl.iw_off);
+            enc.set_buf(4, sparse_buf, 0);
+            enc.set_bytes(5, &ip, sizeof(ip));
+            enc.dispatch(MTLSizeMake((n_keys + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
+
+            // Wave E: rtr2_w2 || top-K
+            enc.set_pso(eng->ps.p_rtr2_w2);
+            enc.set_buf(0, scratch, z2_off);
+            enc.set_buf(1, eng->expert_bank);
+            enc.set_buf(2, scratch, ids_off);
+            enc.set_buf(3, eng->fiber128_rtr2);
+            enc.set_buf(4, scratch, moe_y_off);
+            enc.dispatch(MTLSizeMake(24u, routes, 1), MTLSizeMake(128, 1, 1));
+
+            if (n_keys >= 16384u) {
+                constexpr uint32_t P = 32u, EQ_CAP = 8192u;
+                NSUInteger off_ph = lamq_align_up((size_t)T * stride * 4u, 256u);
+                NSUInteger off_meta = lamq_align_up(off_ph + (size_t)T * P * 2048u * 4u, 256u);
+                NSUInteger off_tgo = lamq_align_up(off_meta + (size_t)T * 4u * 4u, 256u);
+                NSUInteger off_gt = lamq_align_up(off_tgo + (size_t)T * P * 2u * 4u, 256u);
+                NSUInteger off_eqk = lamq_align_up(off_gt + (size_t)T * eng->index_topk * 4u, 256u);
+                NSUInteger off_eqi = lamq_align_up(off_eqk + (size_t)T * EQ_CAP * 4u, 256u);
+                M5TopkParams tp{n_keys, stride, eng->index_topk, P, EQ_CAP};
+                enc.set_pso(eng->ps.p_topk_s1);
+                enc.set_buf(0, sparse_buf, 0); enc.set_buf(1, sparse_buf, off_ph); enc.set_bytes(2, &tp, sizeof(tp));
+                enc.dispatch(MTLSizeMake(P, T, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
+                enc.set_pso(eng->ps.p_topk_s2);
+                enc.set_buf(0, sparse_buf, off_ph); enc.set_buf(1, sparse_buf, off_meta); enc.set_buf(2, sparse_buf, off_tgo); enc.set_bytes(3, &tp, sizeof(tp));
+                enc.dispatch(MTLSizeMake(1, T, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
+                enc.set_pso(eng->ps.p_topk_s3);
+                enc.set_buf(0, sparse_buf, 0); enc.set_buf(1, sparse_buf, off_meta); enc.set_buf(2, sparse_buf, off_tgo);
+                enc.set_buf(3, sparse_buf, off_gt); enc.set_buf(4, sparse_buf, off_eqk); enc.set_buf(5, sparse_buf, off_eqi); enc.set_bytes(6, &tp, sizeof(tp));
+                enc.dispatch(MTLSizeMake(P, T, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
+                enc.set_pso(eng->ps.p_topk_s4);
+                enc.set_buf(0, sparse_buf, 0); enc.set_buf(1, sparse_buf, off_meta); enc.set_buf(2, sparse_buf, off_gt);
+                enc.set_buf(3, sparse_buf, off_eqk); enc.set_buf(4, sparse_buf, off_eqi); enc.set_buf(5, scratch, sl.idx_ids_off); enc.set_bytes(6, &tp, sizeof(tp));
+                enc.dispatch(MTLSizeMake(1, T, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
+            } else {
+                M5TopkParams tp{n_keys, stride, eng->index_topk, 1u, 0u};
+                enc.set_pso(eng->ps.p_radix_topk);
+                enc.set_buf(0, sparse_buf, 0); enc.set_buf(1, scratch, sl.idx_ids_off); enc.set_bytes(2, &tp, sizeof(tp));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
+            }
+
+            // Wave F: wsum_norm || MQA
+            enc.set_pso(eng->ps.p_wsum_norm);
+            enc.set_buf(0, scratch, moe_y_off); enc.set_buf(1, scratch, wts_off);
+            enc.set_buf(2, eng->routed_norm); enc.set_buf(3, scratch, moe_z_off);
+            enc.set_bytes(4, &eng->top_k, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+
+            if (splits == 1u) {
+                enc.set_pso(eng->fp8_kv ? eng->ps.p_mqa_fp8_s1 : eng->ps.p_mqa_bf16_s1);
+                enc.set_buf(0, scratch, sl.q_off);
+                enc.set_buf(1, ck); enc.set_buf(2, eng->fp8_kv ? cks : ck);
+                enc.set_buf(3, cv); enc.set_buf(4, eng->fp8_kv ? cvs : cv);
+                enc.set_buf(5, scratch, sl.idx_ids_off); enc.set_buf(6, scratch, sl.mqa_out_off); enc.set_buf(7, scratch, sl.mqa_stat_off);
+                enc.set_bytes(8, &mp, sizeof(mp));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(512, 1, 1));
+            } else {
+                enc.set_pso(eng->fp8_kv ? eng->ps.p_mqa_fp8_sk : eng->ps.p_mqa_bf16_sk);
+                enc.set_buf(0, scratch, sl.q_off);
+                enc.set_buf(1, ck); enc.set_buf(2, eng->fp8_kv ? cks : ck);
+                enc.set_buf(3, cv); enc.set_buf(4, eng->fp8_kv ? cvs : cv);
+                enc.set_buf(5, scratch, sl.idx_ids_off); enc.set_buf(6, scratch, sl.mqa_part_off); enc.set_buf(7, scratch, sl.mqa_stat_off);
+                enc.set_bytes(8, &mp, sizeof(mp));
+                enc.dispatch(MTLSizeMake(T, splits, 1), MTLSizeMake(512, 1, 1));
+            }
+            enc.barrier();
+
+            // Wave G: up_proj || (mqa_reduce if splits > 1)
+            enc_linear_bf16(enc, eng->ps, T, eng->up_proj, scratch, moe_z_off, scratch, routed_off, scratch, sl.rot_off);
+            if (splits > 1u) {
+                enc.set_pso(eng->ps.p_mqa_reduce);
+                enc.set_buf(0, scratch, sl.mqa_part_off); enc.set_buf(1, scratch, sl.mqa_stat_off); enc.set_buf(2, scratch, sl.mqa_out_off);
+                enc.set_bytes(3, &splits, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(T * 4u, 1, 1), MTLSizeMake(128, 1, 1));
+            }
+            enc.barrier();
+
+            // Wave H: dsa.wo -> x += attn_out -> ffn_norm
+            enc_linear_bf16(enc, eng->ps, T, dw.wo, scratch, sl.mqa_out_off, scratch, attn_out_off, scratch, sl.rot_off);
+            enc.barrier();
+            {
+                uint32_t n_el = T * D;
+                enc.set_pso(eng->ps.p_add_inplace);
+                enc.set_buf(0, scratch, x_off); enc.set_buf(1, scratch, attn_out_off); enc.set_bytes(2, &n_el, sizeof(n_el));
+                enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            enc.barrier();
+            enc_rmsnorm(enc, eng->ps, T, D, eng->norm_eps, scratch, x_off, eng->ffn_norm, scratch, fx_off);
+            enc.barrier();
+        }
+
+        // Shared FFN: sh_w1 -> clamped_relu2 -> sh_w2
         enc_linear_bf16(enc, eng->ps, T, eng->sh_w1, scratch, fx_off, scratch, sh_mid_off, scratch, sl.rot_off);
+        enc.barrier();
         {
             uint32_t n_el = T * eng->expert_hidden;
-            [enc setComputePipelineState:eng->ps.p_clamped_relu2];
-            [enc setBuffer:scratch offset:sh_mid_off atIndex:0];
-            [enc setBuffer:scratch offset:sh_mid_off atIndex:1];
-            [enc setBytes:&n_el length:sizeof(n_el) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_clamped_relu2);
+            enc.set_buf(0, scratch, sh_mid_off);
+            enc.set_buf(1, scratch, sh_mid_off);
+            enc.set_bytes(2, &n_el, sizeof(n_el));
+            enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
         }
         enc_linear_bf16(enc, eng->ps, T, eng->sh_w2, scratch, sh_mid_off, scratch, sh_out_off, scratch, sl.rot_off);
-
-        // 5. Pinned 512-expert rtr2 Fiber128-Triple MoE: qrot768 -> w1 -> qhad4096 -> w2 -> wsum_rmsnorm -> up_proj
-        {
-            [enc setComputePipelineState:eng->ps.p_qrot768];
-            [enc setBuffer:scratch offset:lat_off atIndex:0];
-            [enc setBuffer:eng->signs_768.buf offset:eng->signs_768.offset atIndex:1];
-            [enc setBuffer:scratch offset:z1_off atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-
-            [enc setComputePipelineState:eng->ps.p_rtr2_w1];
-            [enc setBuffer:scratch offset:z1_off atIndex:0];
-            [enc setBuffer:eng->expert_bank.buf offset:eng->expert_bank.offset atIndex:1];
-            [enc setBuffer:scratch offset:ids_off atIndex:2];
-            [enc setBuffer:eng->fiber128_rtr2.buf offset:eng->fiber128_rtr2.offset atIndex:3];
-            [enc setBuffer:scratch offset:moe_h_off atIndex:4];
-            [enc setBytes:&eng->top_k length:sizeof(uint32_t) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(256u, routes, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            [enc setComputePipelineState:eng->ps.p_qhad4096];
-            [enc setBuffer:scratch offset:moe_h_off atIndex:0];
-            [enc setBuffer:eng->signs_4096.buf offset:eng->signs_4096.offset atIndex:1];
-            [enc setBuffer:scratch offset:z2_off atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(routes, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc setComputePipelineState:eng->ps.p_rtr2_w2];
-            [enc setBuffer:scratch offset:z2_off atIndex:0];
-            [enc setBuffer:eng->expert_bank.buf offset:eng->expert_bank.offset atIndex:1];
-            [enc setBuffer:scratch offset:ids_off atIndex:2];
-            [enc setBuffer:eng->fiber128_rtr2.buf offset:eng->fiber128_rtr2.offset atIndex:3];
-            [enc setBuffer:scratch offset:moe_y_off atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(48u, routes, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            [enc setComputePipelineState:eng->ps.p_wsum_norm];
-            [enc setBuffer:scratch offset:moe_y_off atIndex:0];
-            [enc setBuffer:scratch offset:wts_off atIndex:1];
-            [enc setBuffer:eng->routed_norm.buf offset:eng->routed_norm.offset atIndex:2];
-            [enc setBuffer:scratch offset:moe_z_off atIndex:3];
-            [enc setBytes:&eng->top_k length:sizeof(uint32_t) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
-        enc_linear_bf16(enc, eng->ps, T, eng->up_proj, scratch, moe_z_off, scratch, routed_off, scratch, sl.rot_off);
+        enc.barrier();
 
         // 6. x += routed + shared; h_out = mtp_norm(x)
         {
             uint32_t n_el = T * D;
-            [enc setComputePipelineState:eng->ps.p_add2_inplace];
-            [enc setBuffer:scratch offset:x_off atIndex:0];
-            [enc setBuffer:scratch offset:routed_off atIndex:1];
-            [enc setBuffer:scratch offset:sh_out_off atIndex:2];
-            [enc setBytes:&n_el length:sizeof(n_el) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_add2_inplace);
+            enc.set_buf(0, scratch, x_off);
+            enc.set_buf(1, scratch, routed_off);
+            enc.set_buf(2, scratch, sh_out_off);
+            enc.set_bytes(3, &n_el, sizeof(n_el));
+            enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
         }
         enc_rmsnorm(enc, eng->ps, T, D, eng->norm_eps, scratch, x_off, eng->mtp_norm, b_hout.buf, b_hout.offset);
 
-        // 7. Optional DraftHead + top2_prob + lookup_gate inside the SAME 1-CB!
+        // 7. Optional DraftHead + CONCURRENT (top2_prob || lookup_gate) inside the SAME 1-CB!
         if (score_mode >= 1 && eng->draft_head.kind != M5_LIN_NONE && lg_buf != nil) {
+            enc.barrier();
             enc_linear_f32(enc, eng->ps, T, eng->draft_head, b_hout.buf, b_hout.offset, lg_buf, lg_off, scratch, sl.rot_off);
+            if (score_mode == 1 || n_lu > 0u) enc.barrier();
             if (score_mode == 1) {
                 M5Dims4 td{T, eng->draft_vocab_size, 0u, 0u};
-                [enc setComputePipelineState:eng->ps.p_top2_prob];
-                [enc setBuffer:lg_buf offset:lg_off atIndex:0];
-                [enc setBuffer:eng->host_io_buf offset:64 atIndex:1];
-                [enc setBuffer:eng->host_io_buf offset:128 atIndex:2];
-                [enc setBytes:&td length:sizeof(td) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc.set_pso(eng->ps.p_top2_prob);
+                enc.set_buf(0, lg_buf, lg_off);
+                enc.set_buf(1, eng->host_io_buf, 64);
+                enc.set_buf(2, eng->host_io_buf, 128);
+                enc.set_bytes(3, &td, sizeof(td));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
             }
             if (n_lu > 0u) {
                 M5LookupGateParams lp{eng->draft_vocab_size, n_lu, lookup_inv_temp};
-                [enc setComputePipelineState:eng->ps.p_lookup_gate];
-                [enc setBuffer:lg_buf offset:lg_off atIndex:0];
-                [enc setBuffer:eng->host_io_buf offset:16 atIndex:1];
-                [enc setBuffer:eng->host_io_buf offset:256 atIndex:2];
-                [enc setBytes:&lp length:sizeof(lp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc.set_pso(eng->ps.p_lookup_gate);
+                enc.set_buf(0, lg_buf, lg_off);
+                enc.set_buf(1, eng->host_io_buf, 16);
+                enc.set_buf(2, eng->host_io_buf, 256);
+                enc.set_bytes(3, &lp, sizeof(lp));
+                enc.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
             }
         }
 
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) return -10;
-        eng->last_gpu_ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+        int rc = pass.commit_and_wait();
+        if (rc != 0) return -10;
+        eng->last_gpu_ms = ctx->last_gpu_ms;
 
         if (score_mode == 1 && out_top2_ids && out_top2_probs) {
             memcpy(out_top2_ids, io_top2_ids, 2u * T * sizeof(uint32_t));
@@ -1402,6 +1863,29 @@ extern "C" int m5_mtp_step(
         }
         return 0;
     }
+}
+
+extern "C" int m5_mtp_sample_scratch(
+    M5MtpEngine *eng,
+    const LamqSampleCfg *cfg,
+    const float *u_sample,
+    uint32_t *out_tok,
+    float *out_prob,
+    uint32_t *out_q_cnt,
+    uint32_t *out_q_ids,
+    float *out_q_probs
+) {
+    if (!eng || !eng->ctx || !eng->logits_scratch || !cfg) return -1;
+    LamqBufRef b_lg{
+        eng->logits_scratch,
+        0,
+        (NSUInteger)((size_t)cfg->T * (size_t)cfg->V * sizeof(float))
+    };
+    return lamq_metal_sample_buf_f32(
+        eng->ctx, cfg, b_lg, u_sample, out_tok, out_prob,
+        nullptr, nullptr, nullptr,
+        out_q_cnt, out_q_ids, out_q_probs
+    );
 }
 
 // ============================================================================
@@ -1508,17 +1992,21 @@ struct M5TargetEngine {
 
     id<MTLBuffer> ensure_sparse(size_t need) {
         if (sparse_buf && sparse_cap >= need) return sparse_buf;
+        if (sparse_buf) ctx->remove_resident_static(sparse_buf);
         size_t cap = lamq_align_up(std::max(need, (size_t)256 << 10), 16384u);
         sparse_buf = [ctx->device newBufferWithLength:cap options:MTLResourceStorageModePrivate];
         sparse_cap = sparse_buf ? cap : 0;
+        if (sparse_buf) ctx->ensure_resident_static(sparse_buf);
         return sparse_buf;
     }
 
     id<MTLBuffer> ensure_logits_scratch(size_t need) {
         if (logits_scratch && logits_scratch_cap >= need) return logits_scratch;
+        if (logits_scratch) ctx->remove_resident_static(logits_scratch);
         size_t cap = lamq_align_up(need, 16384u);
         logits_scratch = [ctx->device newBufferWithLength:cap options:MTLResourceStorageModePrivate];
         logits_scratch_cap = logits_scratch ? cap : 0;
+        if (logits_scratch) ctx->ensure_resident_static(logits_scratch);
         return logits_scratch;
     }
 
@@ -1539,6 +2027,7 @@ struct M5TargetEngine {
         size_t total = lamq_align_up(delta_layer_stride * std::max(1u, n_gdp_blocks), 16384u);
         delta_buf = [ctx->device newBufferWithLength:total options:MTLResourceStorageModePrivate];
         delta_cap = delta_buf ? total : 0;
+        if (delta_buf) ctx->ensure_resident_static(delta_buf);
         return delta_buf != nil;
     }
 };
@@ -1612,7 +2101,7 @@ static void resident_resolve_split(
 }
 
 static void enc_moe_split_group(
-    id<MTLComputeCommandEncoder> enc,
+    const M5Enc &enc,
     const M5TargetEngine *eng,
     const LamqBufRef &slab,
     id<MTLBuffer> scratch,
@@ -1635,83 +2124,86 @@ static void enc_moe_split_group(
 ) {
     if (nu == 0u || nr == 0u) return;
     const M5PsoTable &ps = eng->ps;
+    const uint32_t nou = nu - n3u;
+    const uint32_t nor = nr - n3r;
+    const NSUInteger oth_h_off  = moe_h_off + (NSUInteger)n3r * 4096u * 2u;
+    const NSUInteger oth_z2_off = z2_off    + (NSUInteger)n3r * 4096u * 2u;
 
-    // 1. Dedicated fast-path r == 3 (`rtr1p75`, 83.7% of Mistral 5 Nano experts)
+    // Wave 1 (CONCURRENT): r3_w1 (rows 0..n3r-1) || mixed_w1 (rows n3r..nr-1)
     if (n3u > 0u && n3r > 0u) {
         M5MoeDedupParams mp{max_m, n3u};
-        [enc setComputePipelineState:ps.p_r3_w1];
-        [enc setBuffer:scratch offset:z1_off atIndex:0];
-        [enc setBuffer:slab.buf offset:slab.offset atIndex:1];
-        [enc setBuffer:meta_buf offset:blks_off atIndex:2];
-        [enc setBuffer:meta_buf offset:cnts_off atIndex:3];
-        [enc setBuffer:meta_buf offset:slts_off atIndex:4];
-        [enc setBuffer:meta_buf offset:toks_off atIndex:5];
-        [enc setBuffer:eng->fiber128_shared.buf offset:eng->fiber128_shared.offset atIndex:6];
-        [enc setBuffer:scratch offset:moe_h_off atIndex:7];
-        [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(256u, n3u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-        [enc setComputePipelineState:ps.p_qhad4096];
-        [enc setBuffer:scratch offset:moe_h_off atIndex:0];
-        [enc setBuffer:eng->signs_4096.buf offset:eng->signs_4096.offset atIndex:1];
-        [enc setBuffer:scratch offset:z2_off atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(n3r, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        NSUInteger dst_off = moe_out_base_off + (NSUInteger)out_route_offset * 768u * 2u;
-        [enc setComputePipelineState:ps.p_r3_w2];
-        [enc setBuffer:scratch offset:z2_off atIndex:0];
-        [enc setBuffer:slab.buf offset:slab.offset atIndex:1];
-        [enc setBuffer:meta_buf offset:blks_off atIndex:2];
-        [enc setBuffer:meta_buf offset:cnts_off atIndex:3];
-        [enc setBuffer:meta_buf offset:slts_off atIndex:4];
-        [enc setBuffer:eng->fiber128_shared.buf offset:eng->fiber128_shared.offset atIndex:5];
-        [enc setBuffer:scratch offset:dst_off atIndex:6];
-        [enc setBytes:&mp length:sizeof(mp) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(48u, n3u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_r3_w1);
+        enc.set_buf(0, scratch, z1_off);
+        enc.set_buf(1, slab);
+        enc.set_buf(2, meta_buf, blks_off);
+        enc.set_buf(3, meta_buf, cnts_off);
+        enc.set_buf(4, meta_buf, slts_off);
+        enc.set_buf(5, meta_buf, toks_off);
+        enc.set_buf(6, eng->fiber128_shared);
+        enc.set_buf(7, scratch, moe_h_off);
+        enc.set_bytes(8, &mp, sizeof(mp));
+        enc.dispatch(MTLSizeMake(256u, n3u, 1), MTLSizeMake(128, 1, 1));
     }
-
-    // 2. Remaining mixed rates r != 3 (packed right after r == 3)
-    uint32_t nou = nu - n3u;
-    uint32_t nor = nr - n3r;
     if (nou > 0u && nor > 0u) {
         M5MoeDedupParams mp{max_m, nou};
-        [enc setComputePipelineState:ps.p_mixed_w1];
-        [enc setBuffer:scratch offset:z1_off atIndex:0];
-        [enc setBuffer:slab.buf offset:slab.offset atIndex:1];
-        [enc setBuffer:meta_buf offset:blks_off + (NSUInteger)n3u * 4u atIndex:2];
-        [enc setBuffer:meta_buf offset:rts_off + (NSUInteger)n3u atIndex:3];
-        [enc setBuffer:meta_buf offset:cnts_off + (NSUInteger)n3u * 4u atIndex:4];
-        [enc setBuffer:meta_buf offset:slts_off + (NSUInteger)n3u * max_m atIndex:5];
-        [enc setBuffer:meta_buf offset:toks_off + (NSUInteger)n3r atIndex:6];
-        [enc setBuffer:eng->mixed_shifts.buf offset:eng->mixed_shifts.offset atIndex:7];
-        [enc setBuffer:eng->mixed_books.buf offset:eng->mixed_books.offset atIndex:8];
-        [enc setBuffer:eng->fiber128_shared.buf offset:eng->fiber128_shared.offset atIndex:9];
-        [enc setBuffer:eng->fiber128_r1.buf offset:eng->fiber128_r1.offset atIndex:10];
-        [enc setBuffer:scratch offset:moe_h_off atIndex:11];
-        [enc setBytes:&mp length:sizeof(mp) atIndex:12];
-        [enc dispatchThreadgroups:MTLSizeMake(256u, nou, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_mixed_w1);
+        enc.set_buf(0, scratch, z1_off);
+        enc.set_buf(1, slab);
+        enc.set_buf(2, meta_buf, blks_off + (NSUInteger)n3u * 4u);
+        enc.set_buf(3, meta_buf, rts_off + (NSUInteger)n3u);
+        enc.set_buf(4, meta_buf, cnts_off + (NSUInteger)n3u * 4u);
+        enc.set_buf(5, meta_buf, slts_off + (NSUInteger)n3u * max_m);
+        enc.set_buf(6, meta_buf, toks_off + (NSUInteger)n3r);
+        enc.set_buf(7, eng->mixed_shifts);
+        enc.set_buf(8, eng->mixed_books);
+        enc.set_buf(9, eng->fiber128_shared);
+        enc.set_buf(10, eng->fiber128_r1);
+        enc.set_buf(11, scratch, oth_h_off);
+        enc.set_bytes(12, &mp, sizeof(mp));
+        enc.dispatch(MTLSizeMake(256u, nou, 1), MTLSizeMake(128, 1, 1));
+    }
+    enc.barrier();
 
-        [enc setComputePipelineState:ps.p_qhad4096];
-        [enc setBuffer:scratch offset:moe_h_off atIndex:0];
-        [enc setBuffer:eng->signs_4096.buf offset:eng->signs_4096.offset atIndex:1];
-        [enc setBuffer:scratch offset:z2_off atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(nor, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    // Wave 2: Single merged qhad4096 across ALL nr routes (both r3 and mixed)!
+    enc.set_pso(ps.p_qhad4096);
+    enc.set_buf(0, scratch, moe_h_off);
+    enc.set_buf(1, eng->signs_4096);
+    enc.set_buf(2, scratch, z2_off);
+    enc.dispatch(MTLSizeMake(nr, 1, 1), MTLSizeMake(256, 1, 1));
+    enc.barrier();
 
+    // Wave 3 (CONCURRENT): r3_w2 || mixed_w2
+    if (n3u > 0u && n3r > 0u) {
+        M5MoeDedupParams mp{max_m, n3u};
+        NSUInteger dst_off = moe_out_base_off + (NSUInteger)out_route_offset * 768u * 2u;
+        enc.set_pso(ps.p_r3_w2);
+        enc.set_buf(0, scratch, z2_off);
+        enc.set_buf(1, slab);
+        enc.set_buf(2, meta_buf, blks_off);
+        enc.set_buf(3, meta_buf, cnts_off);
+        enc.set_buf(4, meta_buf, slts_off);
+        enc.set_buf(5, eng->fiber128_shared);
+        enc.set_buf(6, scratch, dst_off);
+        enc.set_bytes(7, &mp, sizeof(mp));
+        enc.dispatch(MTLSizeMake(48u, n3u, 1), MTLSizeMake(128, 1, 1));
+    }
+    if (nou > 0u && nor > 0u) {
+        M5MoeDedupParams mp{max_m, nou};
         NSUInteger dst_off = moe_out_base_off + (NSUInteger)(out_route_offset + n3r) * 768u * 2u;
-        [enc setComputePipelineState:ps.p_mixed_w2];
-        [enc setBuffer:scratch offset:z2_off atIndex:0];
-        [enc setBuffer:slab.buf offset:slab.offset atIndex:1];
-        [enc setBuffer:meta_buf offset:blks_off + (NSUInteger)n3u * 4u atIndex:2];
-        [enc setBuffer:meta_buf offset:rts_off + (NSUInteger)n3u atIndex:3];
-        [enc setBuffer:meta_buf offset:cnts_off + (NSUInteger)n3u * 4u atIndex:4];
-        [enc setBuffer:meta_buf offset:slts_off + (NSUInteger)n3u * max_m atIndex:5];
-        [enc setBuffer:eng->mixed_shifts.buf offset:eng->mixed_shifts.offset atIndex:6];
-        [enc setBuffer:eng->mixed_books.buf offset:eng->mixed_books.offset atIndex:7];
-        [enc setBuffer:eng->fiber128_shared.buf offset:eng->fiber128_shared.offset atIndex:8];
-        [enc setBuffer:eng->fiber128_r1.buf offset:eng->fiber128_r1.offset atIndex:9];
-        [enc setBuffer:scratch offset:dst_off atIndex:10];
-        [enc setBytes:&mp length:sizeof(mp) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(48u, nou, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc.set_pso(ps.p_mixed_w2);
+        enc.set_buf(0, scratch, oth_z2_off);
+        enc.set_buf(1, slab);
+        enc.set_buf(2, meta_buf, blks_off + (NSUInteger)n3u * 4u);
+        enc.set_buf(3, meta_buf, rts_off + (NSUInteger)n3u);
+        enc.set_buf(4, meta_buf, cnts_off + (NSUInteger)n3u * 4u);
+        enc.set_buf(5, meta_buf, slts_off + (NSUInteger)n3u * max_m);
+        enc.set_buf(6, eng->mixed_shifts);
+        enc.set_buf(7, eng->mixed_books);
+        enc.set_buf(8, eng->fiber128_shared);
+        enc.set_buf(9, eng->fiber128_r1);
+        enc.set_buf(10, scratch, dst_off);
+        enc.set_bytes(11, &mp, sizeof(mp));
+        enc.dispatch(MTLSizeMake(48u, nou, 1), MTLSizeMake(128, 1, 1));
     }
 }
 
@@ -1852,6 +2344,7 @@ extern "C" M5TargetEngine *m5_target_create(
         eng->argmax_io_off = meta_sz;
         size_t total_meta = lamq_align_up(meta_sz + 4096u, 16384u);
         eng->meta_buf = [ctx->device newBufferWithLength:total_meta options:MTLResourceStorageModeShared];
+        if (eng->meta_buf) ctx->ensure_resident_static(eng->meta_buf);
         return eng;
     }
 }
@@ -1860,6 +2353,13 @@ extern "C" void m5_target_destroy(M5TargetEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
         LamqMetalContext *ctx = eng->ctx;
+        if (ctx) {
+            if (eng->meta_buf) ctx->remove_resident_static(eng->meta_buf);
+            if (eng->sparse_buf) ctx->remove_resident_static(eng->sparse_buf);
+            if (eng->logits_scratch) ctx->remove_resident_static(eng->logits_scratch);
+            if (eng->delta_buf) ctx->remove_resident_static(eng->delta_buf);
+            if (eng->cached_arena_slab.buf) ctx->remove_resident_static(eng->cached_arena_slab.buf);
+        }
         delete eng;
         lamq_metal_destroy(ctx);
     }
@@ -1888,12 +2388,23 @@ extern "C" int m5_target_commit_deltas(
     if (count == 0u) return 0;
     @autoreleasepool {
         LamqMetalContext *ctx = eng->ctx;
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        bool any_replayed = false;
+        for (uint32_t bi = 0; bi < n_blocks; ++bi) {
+            const TargetBlock &tb = eng->blocks[bi];
+            if (!tb.is_dsa && tb.gdp_ordinal >= 0 && tb.gdp_ordinal < 64 && eng->saved_delta_L_per_gdp[tb.gdp_ordinal] > count) {
+                any_replayed = true;
+                break;
+            }
+        }
+        if (!any_replayed) return 0;
+
+        LamqMtl4Pass pass;
+        if (!pass.begin(ctx, true)) return -5;
+        M5Enc enc{&pass, nil, true};
         const uint32_t H = eng->linear_heads;
         const uint32_t WD = H * 704u;
-        bool any_replayed = false;
 
+        // ALL 32 GDP layers' replay_deltas + replay_window touch disjoint buffers -> 100% concurrent!
         for (uint32_t bi = 0; bi < n_blocks; ++bi) {
             const TargetBlock &tb = eng->blocks[bi];
             if (tb.is_dsa || tb.gdp_ordinal < 0 || tb.gdp_ordinal >= 64) continue;
@@ -1902,34 +2413,28 @@ extern "C" int m5_target_commit_deltas(
             LamqBufRef cw = wrap_view(ctx, gdp_caches[bi].window, true);
             LamqBufRef cs = wrap_view(ctx, gdp_caches[bi].state, true);
             if (!cw.buf || !cs.buf) continue;
-            any_replayed = true;
             NSUInteger lbase = (NSUInteger)tb.gdp_ordinal * eng->delta_layer_stride;
 
             M5Dims4 ds{count, H, 0u, 0u};
-            [enc setComputePipelineState:eng->ps.p_gdp_replay_deltas];
-            [enc setBuffer:eng->delta_buf offset:lbase + eng->off_d_old_state atIndex:0];
-            [enc setBuffer:eng->delta_buf offset:lbase + eng->off_d_flog atIndex:1];
-            [enc setBuffer:eng->delta_buf offset:lbase + eng->off_d_klog atIndex:2];
-            [enc setBuffer:eng->delta_buf offset:lbase + eng->off_d_elog atIndex:3];
-            [enc setBuffer:cs.buf offset:cs.offset atIndex:4];
-            [enc setBytes:&ds length:sizeof(ds) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_gdp_replay_deltas);
+            enc.set_buf(0, eng->delta_buf, lbase + eng->off_d_old_state);
+            enc.set_buf(1, eng->delta_buf, lbase + eng->off_d_flog);
+            enc.set_buf(2, eng->delta_buf, lbase + eng->off_d_klog);
+            enc.set_buf(3, eng->delta_buf, lbase + eng->off_d_elog);
+            enc.set_buf(4, cs);
+            enc.set_bytes(5, &ds, sizeof(ds));
+            enc.dispatch(MTLSizeMake(H, 1, 1), MTLSizeMake(256, 1, 1));
 
             M5Dims4 dw{count, WD, 0u, 0u};
-            [enc setComputePipelineState:eng->ps.p_gdp_replay_window];
-            [enc setBuffer:eng->delta_buf offset:lbase + eng->off_d_old_win atIndex:0];
-            [enc setBuffer:eng->delta_buf offset:lbase + eng->off_d_wlog atIndex:1];
-            [enc setBuffer:cw.buf offset:cw.offset atIndex:2];
-            [enc setBytes:&dw length:sizeof(dw) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((WD + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_gdp_replay_window);
+            enc.set_buf(0, eng->delta_buf, lbase + eng->off_d_old_win);
+            enc.set_buf(1, eng->delta_buf, lbase + eng->off_d_wlog);
+            enc.set_buf(2, cw);
+            enc.set_bytes(3, &dw, sizeof(dw));
+            enc.dispatch(MTLSizeMake((WD + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
         }
 
-        [enc endEncoding];
-        if (!any_replayed) return 0;
-        [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] != MTLCommandBufferStatusCompleted) return -10;
-        return 0;
+        return (pass.commit_and_wait() == 0) ? 0 : -10;
     }
 }
 
@@ -1964,9 +2469,11 @@ extern "C" int m5_target_step(
             if (eng->cached_arena_slab.buf == nil
                 || eng->cached_arena_ptr != run->arena_slab.ptr
                 || eng->cached_arena_bytes != run->arena_slab.nbytes) {
+                if (eng->cached_arena_slab.buf) ctx->remove_resident_static(eng->cached_arena_slab.buf);
                 eng->cached_arena_slab = ctx->wrap_fresh(run->arena_slab);
                 eng->cached_arena_ptr = run->arena_slab.ptr;
                 eng->cached_arena_bytes = run->arena_slab.nbytes;
+                if (eng->cached_arena_slab.buf) ctx->ensure_resident_static(eng->cached_arena_slab.buf);
             }
             arena_slab = eng->cached_arena_slab;
             if (!arena_slab.buf) return -2;
@@ -2009,41 +2516,41 @@ extern "C" int m5_target_step(
             off = r + bytes;
             return r;
         };
-        NSUInteger streams_off  = alloc((size_t)T_init * eng->streams * D * 2u);
-        NSUInteger x_mix_off    = alloc((size_t)T_init * D * 2u);
-        NSUInteger mix_out_off  = alloc((size_t)T_init * D * 2u);
-        NSUInteger qkvg_off     = alloc((size_t)T_init * qkv_stride * 2u);
-        NSUInteger db_off       = alloc((size_t)T_init * 4u * H * 2u);
-        NSUInteger gdp_z_off    = alloc((size_t)T_init * H * 64u * 2u);
-        NSUInteger ffn_x_off    = alloc((size_t)T_init * D * 2u);
-        NSUInteger ffn_mid_off  = alloc((size_t)T_init * 12288u * 2u); // dense FFN up to 12288, shared 4096
-        NSUInteger sh_out_off   = alloc((size_t)T_init * D * 2u);
-        NSUInteger sc_off       = alloc((size_t)T_init * D * 2u);
-        NSUInteger sc_next_off  = alloc((size_t)T_init * D * 2u);
-        NSUInteger gate_lg_off  = alloc((size_t)T_init * eng->experts * 4u);
-        NSUInteger wts_off      = alloc((size_t)max_routes * 4u);
-        NSUInteger wts_next_off = alloc((size_t)max_routes * 4u);
-        NSUInteger lat_off      = alloc((size_t)T_init * eng->latent * 2u);
-        NSUInteger z1_off       = alloc((size_t)T_init * eng->latent * 2u);
-        NSUInteger moe_h_off    = alloc((size_t)max_routes * eng->expert_hidden * 2u);
-        NSUInteger z2_off       = alloc((size_t)max_routes * eng->expert_hidden * 2u);
-        NSUInteger moe_out_off  = alloc((size_t)max_routes * eng->latent * 2u);
-        NSUInteger moe_z_off    = alloc((size_t)T_init * eng->latent * 2u);
-        NSUInteger routed_off   = alloc((size_t)T_init * D * 2u);
-        // Temp split buffers (only used if gdp_qkv_gate or gdp_decay_beta isn't fused)
-        NSUInteger tmp_q_off    = alloc((size_t)T_init * H * 128u * 2u);
-        NSUInteger tmp_k_off    = alloc((size_t)T_init * 3u * H * 128u * 2u);
-        NSUInteger tmp_v_off    = alloc((size_t)T_init * 3u * H * 64u * 2u);
-        NSUInteger tmp_g_off    = alloc((size_t)T_init * H * 64u * 2u);
-        NSUInteger tmp_dec_off  = alloc((size_t)T_init * H * 2u);
-        NSUInteger tmp_bet_off  = alloc((size_t)T_init * 3u * H * 2u);
-        // Argmax partial buffers (64 parts) + Cert5p1 pruned temp buffers
-        NSUInteger am_pids_off   = alloc((size_t)T_init * 64u * 4u);
-        NSUInteger am_pvals_off  = alloc((size_t)T_init * 64u * 4u);
-        NSUInteger c5_f16_off    = alloc((size_t)T_init * D * 2u);
-        NSUInteger c5_norm_off   = alloc(256u);
-        NSUInteger c5_thresh_off = alloc(256u);
+        NSUInteger streams_off    = alloc((size_t)T_init * eng->streams * D * 2u);
+        NSUInteger x_mix_off      = alloc((size_t)T_init * D * 2u);
+        NSUInteger mix_out_off    = alloc((size_t)T_init * D * 2u);
+        NSUInteger qkvg_off       = alloc((size_t)T_init * qkv_stride * 2u);
+        NSUInteger db_off         = alloc((size_t)T_init * 4u * H * 2u);
+        NSUInteger gdp_z_off      = alloc((size_t)T_init * H * 64u * 2u);
+        NSUInteger ffn_x_off      = alloc((size_t)T_init * D * 2u);
+        NSUInteger ffn_mid_off    = alloc((size_t)T_init * 12288u * 2u);
+        NSUInteger sh_out_off     = alloc((size_t)T_init * D * 2u);
+        NSUInteger sc_off         = alloc((size_t)T_init * D * 2u);
+        NSUInteger sc_next_off    = alloc((size_t)T_init * D * 2u);
+        NSUInteger gate_lg_off    = alloc((size_t)T_init * eng->experts * 4u);
+        NSUInteger gate_lg_b_off  = alloc((size_t)T_init * eng->experts * 4u);
+        NSUInteger wts_off        = alloc((size_t)max_routes * 4u);
+        NSUInteger wts_next_off   = alloc((size_t)max_routes * 4u);
+        NSUInteger lat_off        = alloc((size_t)T_init * eng->latent * 2u);
+        NSUInteger z1_off         = alloc((size_t)T_init * eng->latent * 2u);
+        NSUInteger moe_h_off      = alloc((size_t)max_routes * eng->expert_hidden * 2u);
+        NSUInteger z2_off         = alloc((size_t)max_routes * eng->expert_hidden * 2u);
+        NSUInteger moe_out_off    = alloc((size_t)max_routes * eng->latent * 2u);
+        NSUInteger moe_z_off      = alloc((size_t)T_init * eng->latent * 2u);
+        NSUInteger routed_off     = alloc((size_t)T_init * D * 2u);
+        NSUInteger tmp_q_off      = alloc((size_t)T_init * H * 128u * 2u);
+        NSUInteger tmp_k_off      = alloc((size_t)T_init * 3u * H * 128u * 2u);
+        NSUInteger tmp_v_off      = alloc((size_t)T_init * 3u * H * 64u * 2u);
+        NSUInteger tmp_g_off      = alloc((size_t)T_init * H * 64u * 2u);
+        NSUInteger tmp_dec_off    = alloc((size_t)T_init * H * 2u);
+        NSUInteger tmp_bet_off    = alloc((size_t)T_init * 3u * H * 2u);
+        NSUInteger am_pids_off    = alloc((size_t)T_init * 64u * 4u);
+        NSUInteger am_pvals_off   = alloc((size_t)T_init * 64u * 4u);
+        NSUInteger c5_f16_off     = alloc((size_t)T_init * D * 2u);
+        NSUInteger c5_norm_off    = alloc(256u);
+        NSUInteger c5_thresh_off  = alloc(256u);
 
+        size_t rot_sz = (size_t)4u * T_init * std::max(D, 4096u) * 4u;
         DsaScratchLayout sl{};
         sl.q_off        = alloc((size_t)T_init * eng->heads * eng->head_dim * 2u);
         sl.kv_off       = alloc((size_t)T_init * 2u * eng->head_dim * 2u);
@@ -2055,7 +2562,10 @@ extern "C" int m5_target_step(
         sl.mqa_out_off  = alloc((size_t)T_init * eng->heads * eng->head_dim * 2u);
         sl.mqa_part_off = alloc((size_t)T_init * 4u * eng->heads * eng->head_dim * 4u);
         sl.mqa_stat_off = alloc((size_t)T_init * 4u * eng->heads * 2u * 4u);
-        sl.rot_off      = alloc((size_t)4u * T_init * std::max(D, 4096u) * 4u);
+        sl.rot_off      = alloc(rot_sz);
+        sl.rot_off_b    = alloc(rot_sz);
+        sl.rot_off_c    = alloc(rot_sz);
+        NSUInteger rot_off_d = alloc(rot_sz);
         sl.idx_ids_off  = alloc((size_t)T_init * eng->index_topk * 4u);
 
         id<MTLBuffer> scratch = ctx->ensure_scratch(off);
@@ -2072,7 +2582,7 @@ extern "C" int m5_target_step(
         if (score_mode == 2) {
             lg_buf = b_logits_out.buf;
             lg_off = b_logits_out.offset;
-        } else if (score_mode == 1 && eng->lm_head.kind != M5_LIN_NONE) {
+        } else if ((score_mode == 1 || score_mode == 3) && eng->lm_head.kind != M5_LIN_NONE) {
             lg_buf = eng->ensure_logits_scratch((size_t)T_init * eng->vocab_size * 4u);
             if (!lg_buf) return -3;
         }
@@ -2090,58 +2600,77 @@ extern "C" int m5_target_step(
         if (cur_mrsp) memcpy(mrsp_probs, run->mrsp_probs, T * sizeof(float));
         uint32_t mrsp_tail_misses = 0u;
 
-        // Track submitted CBs for total GPU timing & pipelined synchronization
+        // Track submitted CBs for total GPU timing & pipelined synchronization.
+        // Use MTLDispatchTypeConcurrent inside every pipelined micro-CB so independent projections overlap!
         static const bool do_prof = (getenv("LAMQ_M5_PROFILE") != nullptr && getenv("LAMQ_M5_PROFILE")[0] == '1');
         std::vector<std::pair<id<MTLCommandBuffer>, int>> all_cbs;
         all_cbs.reserve(96);
         id<MTLCommandBuffer> cur_cb = [ctx->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cur_cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> raw_enc = [cur_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        M5Enc enc{nullptr, raw_enc, true};
 
         auto commit_current_cb = [&](int tag = 0) -> id<MTLCommandBuffer> {
-            [enc endEncoding];
+            [raw_enc endEncoding];
             [cur_cb commit];
             id<MTLCommandBuffer> committed = cur_cb;
             all_cbs.push_back({committed, tag});
             cur_cb = [ctx->queue commandBuffer];
-            enc = [cur_cb computeCommandEncoder];
+            raw_enc = [cur_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            enc.enc3 = raw_enc;
             return committed;
         };
         double prof_wait_gate_ms = 0.0, prof_resolve_ms = 0.0, prof_join_ms = 0.0, prof_final_wait_ms = 0.0;
         CFAbsoluteTime prof_t0 = do_prof ? CFAbsoluteTimeGetCurrent() : 0.0;
 
-        // Helper: encode GDP mixer for block `tb` on `x_mix_off` -> `mix_out_off`
+        // Helper: encode CONCURRENT GDP mixer for block `tb` on `x_mix_off` -> `mix_out_off`
         auto enc_gdp_mixer = [&](uint32_t bi, const TargetBlock &tb) {
-            if (tb.gdp_qkv_gate.kind != M5_LIN_NONE) {
-                enc_linear_bf16(enc, eng->ps, T, tb.gdp_qkv_gate, scratch, x_mix_off, scratch, qkvg_off, scratch, sl.rot_off);
+            const bool fused_qkvg = (tb.gdp_qkv_gate.kind != M5_LIN_NONE);
+            const bool fused_db   = (tb.gdp_decay_beta.kind != M5_LIN_NONE);
+            if (fused_qkvg && fused_db) {
+                bool any_rot = false;
+                if (lin_needs_rot(tb.gdp_qkv_gate))   { enc_linear_rot_only(enc, eng->ps, T, tb.gdp_qkv_gate, scratch, x_mix_off, scratch, sl.rot_off); any_rot = true; }
+                if (lin_needs_rot(tb.gdp_decay_beta)) { enc_linear_rot_only(enc, eng->ps, T, tb.gdp_decay_beta, scratch, x_mix_off, scratch, sl.rot_off_b); any_rot = true; }
+                if (any_rot) enc.barrier();
+                enc_linear_body_bf16(enc, eng->ps, T, tb.gdp_qkv_gate, scratch, x_mix_off, scratch, qkvg_off, scratch, sl.rot_off);
+                enc_linear_body_bf16(enc, eng->ps, T, tb.gdp_decay_beta, scratch, x_mix_off, scratch, db_off, scratch, sl.rot_off_b);
+                enc.barrier();
             } else {
-                enc_linear_bf16(enc, eng->ps, T, tb.gdp_wq, scratch, x_mix_off, scratch, tmp_q_off, scratch, sl.rot_off);
-                enc_linear_bf16(enc, eng->ps, T, tb.gdp_wk, scratch, x_mix_off, scratch, tmp_k_off, scratch, sl.rot_off);
-                enc_linear_bf16(enc, eng->ps, T, tb.gdp_wv, scratch, x_mix_off, scratch, tmp_v_off, scratch, sl.rot_off);
-                enc_linear_bf16(enc, eng->ps, T, tb.gdp_wo_gate, scratch, x_mix_off, scratch, tmp_g_off, scratch, sl.rot_off);
-                M5Pack4Params pp{T, H * 128u, 3u * H * 128u, 3u * H * 64u, H * 64u};
-                uint32_t n_el = T * qkv_stride;
-                [enc setComputePipelineState:eng->ps.p_pack4];
-                [enc setBuffer:scratch offset:tmp_q_off atIndex:0];
-                [enc setBuffer:scratch offset:tmp_k_off atIndex:1];
-                [enc setBuffer:scratch offset:tmp_v_off atIndex:2];
-                [enc setBuffer:scratch offset:tmp_g_off atIndex:3];
-                [enc setBuffer:scratch offset:qkvg_off atIndex:4];
-                [enc setBytes:&pp length:sizeof(pp) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-            if (tb.gdp_decay_beta.kind != M5_LIN_NONE) {
-                enc_linear_bf16(enc, eng->ps, T, tb.gdp_decay_beta, scratch, x_mix_off, scratch, db_off, scratch, sl.rot_off);
-            } else {
-                enc_linear_bf16(enc, eng->ps, T, tb.gdp_w_decay, scratch, x_mix_off, scratch, tmp_dec_off, scratch, sl.rot_off);
-                enc_linear_bf16(enc, eng->ps, T, tb.gdp_w_beta, scratch, x_mix_off, scratch, tmp_bet_off, scratch, sl.rot_off);
-                M5Pack2Params pp{T, H, 3u * H};
-                uint32_t n_el = T * 4u * H;
-                [enc setComputePipelineState:eng->ps.p_pack2];
-                [enc setBuffer:scratch offset:tmp_dec_off atIndex:0];
-                [enc setBuffer:scratch offset:tmp_bet_off atIndex:1];
-                [enc setBuffer:scratch offset:db_off atIndex:2];
-                [enc setBytes:&pp length:sizeof(pp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (fused_qkvg) {
+                    enc_linear_bf16(enc, eng->ps, T, tb.gdp_qkv_gate, scratch, x_mix_off, scratch, qkvg_off, scratch, sl.rot_off);
+                } else {
+                    enc_linear_bf16(enc, eng->ps, T, tb.gdp_wq, scratch, x_mix_off, scratch, tmp_q_off, scratch, sl.rot_off);
+                    enc_linear_bf16(enc, eng->ps, T, tb.gdp_wk, scratch, x_mix_off, scratch, tmp_k_off, scratch, sl.rot_off_b);
+                    enc_linear_bf16(enc, eng->ps, T, tb.gdp_wv, scratch, x_mix_off, scratch, tmp_v_off, scratch, sl.rot_off_c);
+                    enc.barrier();
+                    enc_linear_bf16(enc, eng->ps, T, tb.gdp_wo_gate, scratch, x_mix_off, scratch, tmp_g_off, scratch, sl.rot_off);
+                    enc.barrier();
+                    M5Pack4Params pp{T, H * 128u, 3u * H * 128u, 3u * H * 64u, H * 64u};
+                    uint32_t n_el = T * qkv_stride;
+                    enc.set_pso(eng->ps.p_pack4);
+                    enc.set_buf(0, scratch, tmp_q_off);
+                    enc.set_buf(1, scratch, tmp_k_off);
+                    enc.set_buf(2, scratch, tmp_v_off);
+                    enc.set_buf(3, scratch, tmp_g_off);
+                    enc.set_buf(4, scratch, qkvg_off);
+                    enc.set_bytes(5, &pp, sizeof(pp));
+                    enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+                if (fused_db) {
+                    enc_linear_bf16(enc, eng->ps, T, tb.gdp_decay_beta, scratch, x_mix_off, scratch, db_off, scratch, sl.rot_off_b);
+                } else {
+                    enc_linear_bf16(enc, eng->ps, T, tb.gdp_w_decay, scratch, x_mix_off, scratch, tmp_dec_off, scratch, sl.rot_off_b);
+                    enc_linear_bf16(enc, eng->ps, T, tb.gdp_w_beta, scratch, x_mix_off, scratch, tmp_bet_off, scratch, sl.rot_off_c);
+                    enc.barrier();
+                    M5Pack2Params pp{T, H, 3u * H};
+                    uint32_t n_el = T * 4u * H;
+                    enc.set_pso(eng->ps.p_pack2);
+                    enc.set_buf(0, scratch, tmp_dec_off);
+                    enc.set_buf(1, scratch, tmp_bet_off);
+                    enc.set_buf(2, scratch, db_off);
+                    enc.set_bytes(3, &pp, sizeof(pp));
+                    enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+                enc.barrier();
             }
 
             M5GdpParams gp{T, H, save_delta ? 1u : 0u, qkv_stride};
@@ -2150,75 +2679,125 @@ extern "C" int m5_target_step(
             }
             id<MTLBuffer> d_buf = save_delta ? eng->delta_buf : gdp_st[bi].buf;
             NSUInteger lbase = save_delta ? (NSUInteger)tb.gdp_ordinal * eng->delta_layer_stride : 0u;
-            [enc setComputePipelineState:eng->ps.p_gdp_step];
-            [enc setBuffer:scratch offset:qkvg_off atIndex:0];
-            [enc setBuffer:scratch offset:db_off atIndex:1];
-            [enc setBuffer:tb.gdp_conv.buf offset:tb.gdp_conv.offset atIndex:2];
-            [enc setBuffer:tb.gdp_a_log.buf offset:tb.gdp_a_log.offset atIndex:3];
-            [enc setBuffer:tb.gdp_dt_bias.buf offset:tb.gdp_dt_bias.offset atIndex:4];
-            [enc setBuffer:tb.gdp_o_norm.buf offset:tb.gdp_o_norm.offset atIndex:5];
-            [enc setBuffer:gdp_win[bi].buf offset:gdp_win[bi].offset atIndex:6];
-            [enc setBuffer:gdp_st[bi].buf offset:gdp_st[bi].offset atIndex:7];
-            [enc setBuffer:scratch offset:gdp_z_off atIndex:8];
-            [enc setBuffer:d_buf offset:(save_delta ? lbase + eng->off_d_wlog : 0u) atIndex:9];
-            [enc setBuffer:d_buf offset:(save_delta ? lbase + eng->off_d_flog : 0u) atIndex:10];
-            [enc setBuffer:d_buf offset:(save_delta ? lbase + eng->off_d_klog : 0u) atIndex:11];
-            [enc setBuffer:d_buf offset:(save_delta ? lbase + eng->off_d_elog : 0u) atIndex:12];
-            [enc setBuffer:d_buf offset:(save_delta ? lbase + eng->off_d_old_win : 0u) atIndex:13];
-            [enc setBuffer:d_buf offset:(save_delta ? lbase + eng->off_d_old_state : 0u) atIndex:14];
-            [enc setBytes:&gp length:sizeof(gp) atIndex:15];
-            [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            enc.set_pso(eng->ps.p_gdp_step);
+            enc.set_buf(0, scratch, qkvg_off);
+            enc.set_buf(1, scratch, db_off);
+            enc.set_buf(2, tb.gdp_conv);
+            enc.set_buf(3, tb.gdp_a_log);
+            enc.set_buf(4, tb.gdp_dt_bias);
+            enc.set_buf(5, tb.gdp_o_norm);
+            enc.set_buf(6, gdp_win[bi]);
+            enc.set_buf(7, gdp_st[bi]);
+            enc.set_buf(8, scratch, gdp_z_off);
+            enc.set_buf(9, d_buf, save_delta ? lbase + eng->off_d_wlog : 0u);
+            enc.set_buf(10, d_buf, save_delta ? lbase + eng->off_d_flog : 0u);
+            enc.set_buf(11, d_buf, save_delta ? lbase + eng->off_d_klog : 0u);
+            enc.set_buf(12, d_buf, save_delta ? lbase + eng->off_d_elog : 0u);
+            enc.set_buf(13, d_buf, save_delta ? lbase + eng->off_d_old_win : 0u);
+            enc.set_buf(14, d_buf, save_delta ? lbase + eng->off_d_old_state : 0u);
+            enc.set_bytes(15, &gp, sizeof(gp));
+            enc.dispatch(MTLSizeMake(H, 1, 1), MTLSizeMake(512, 1, 1));
+            enc.barrier();
 
             enc_linear_bf16(enc, eng->ps, T, tb.gdp_wo, scratch, gdp_z_off, scratch, mix_out_off, scratch, sl.rot_off);
         };
 
-        // Helper: encode shortcut + gate + route_512 for MoE block `mbi` into its MetaSlot + `wts_dst_off`
+        // Helper: encode shortcut + gate + route_512 for MoE block `mbi`
         auto enc_moe_gate = [&](uint32_t mbi, NSUInteger sc_dst_off, NSUInteger wts_dst_off, bool read_sc) {
             const TargetBlock &mb = eng->blocks[mbi];
             if (read_sc) {
-                [enc setComputePipelineState:eng->ps.p_read_norm];
-                [enc setBuffer:scratch offset:streams_off atIndex:0];
-                [enc setBuffer:mb.sc_reader.buf offset:mb.sc_reader.offset atIndex:1];
-                [enc setBuffer:mb.sc_pre_norm.buf offset:mb.sc_pre_norm.offset atIndex:2];
-                [enc setBuffer:scratch offset:sc_dst_off atIndex:3];
-                [enc setBytes:&D length:sizeof(uint32_t) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc.set_pso(eng->ps.p_read_norm);
+                enc.set_buf(0, scratch, streams_off);
+                enc.set_buf(1, mb.sc_reader);
+                enc.set_buf(2, mb.sc_pre_norm);
+                enc.set_buf(3, scratch, sc_dst_off);
+                enc.set_bytes(4, &D, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
             }
             enc_linear_f32(enc, eng->ps, T, mb.gate, scratch, sc_dst_off, scratch, gate_lg_off, scratch, sl.rot_off);
-            [enc setComputePipelineState:eng->ps.p_route_512];
-            [enc setBuffer:scratch offset:gate_lg_off atIndex:0];
-            [enc setBuffer:mb.router_biases.buf offset:mb.router_biases.offset atIndex:1];
-            [enc setBuffer:eng->meta_buf offset:slot_byte_off(mb.moe_ordinal) + offsetof(MoeMetaSlot, ids) atIndex:2];
-            [enc setBuffer:scratch offset:wts_dst_off atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            enc.barrier();
+            enc.set_pso(eng->ps.p_route_512);
+            enc.set_buf(0, scratch, gate_lg_off);
+            enc.set_buf(1, mb.router_biases);
+            enc.set_buf(2, eng->meta_buf, slot_byte_off(mb.moe_ordinal) + offsetof(MoeMetaSlot, ids));
+            enc.set_buf(3, scratch, wts_dst_off);
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(32, 1, 1));
         };
 
-        // Helper: encode lookahead scores for target MoE block `la_bi` into `la_bi`'s MetaSlot.la_scores
+        // Helper: encode lookahead scores for target MoE block `la_bi`
         auto enc_la_scores = [&](uint32_t la_bi) {
             const TargetBlock &lb = eng->blocks[la_bi];
-            [enc setComputePipelineState:eng->ps.p_read_norm];
-            [enc setBuffer:scratch offset:streams_off atIndex:0];
-            [enc setBuffer:lb.sc_reader.buf offset:lb.sc_reader.offset atIndex:1];
-            [enc setBuffer:lb.sc_pre_norm.buf offset:lb.sc_pre_norm.offset atIndex:2];
-            [enc setBuffer:scratch offset:ffn_x_off atIndex:3];
-            [enc setBytes:&D length:sizeof(uint32_t) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_read_norm);
+            enc.set_buf(0, scratch, streams_off);
+            enc.set_buf(1, lb.sc_reader);
+            enc.set_buf(2, lb.sc_pre_norm);
+            enc.set_buf(3, scratch, ffn_x_off);
+            enc.set_bytes(4, &D, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
 
-            enc_linear_f32(enc, eng->ps, T, lb.gate, scratch, ffn_x_off, scratch, gate_lg_off, scratch, sl.rot_off);
-            [enc setComputePipelineState:eng->ps.p_la_scores_512];
-            [enc setBuffer:scratch offset:gate_lg_off atIndex:0];
-            [enc setBuffer:lb.router_biases.buf offset:lb.router_biases.offset atIndex:1];
-            [enc setBuffer:eng->meta_buf offset:slot_byte_off(lb.moe_ordinal) + offsetof(MoeMetaSlot, la_scores) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_linear_f32(enc, eng->ps, T, lb.gate, scratch, ffn_x_off, scratch, gate_lg_b_off, scratch, sl.rot_off_b);
+            enc.barrier();
+            enc.set_pso(eng->ps.p_la_scores_512);
+            enc.set_buf(0, scratch, gate_lg_b_off);
+            enc.set_buf(1, lb.router_biases);
+            enc.set_buf(2, eng->meta_buf, slot_byte_off(lb.moe_ordinal) + offsetof(MoeMetaSlot, la_scores));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+        };
+
+        // Helper: encode CONCURRENT (enc_moe_gate(mbi) || enc_la_scores(la_bi))!
+        auto enc_moe_gate_and_la = [&](uint32_t mbi, NSUInteger sc_dst_off, NSUInteger wts_dst_off, bool read_sc, uint32_t la_bi) {
+            const TargetBlock &mb = eng->blocks[mbi];
+            const TargetBlock &lb = eng->blocks[la_bi];
+            enc.set_pso(eng->ps.p_read_norm);
+            enc.set_buf(0, scratch, streams_off);
+            enc.set_buf(1, lb.sc_reader);
+            enc.set_buf(2, lb.sc_pre_norm);
+            enc.set_buf(3, scratch, ffn_x_off);
+            enc.set_bytes(4, &D, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+            if (read_sc) {
+                enc.set_pso(eng->ps.p_read_norm);
+                enc.set_buf(0, scratch, streams_off);
+                enc.set_buf(1, mb.sc_reader);
+                enc.set_buf(2, mb.sc_pre_norm);
+                enc.set_buf(3, scratch, sc_dst_off);
+                enc.set_bytes(4, &D, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            enc.barrier();
+
+            bool any_rot = false;
+            if (lin_needs_rot(mb.gate)) { enc_linear_rot_only(enc, eng->ps, T, mb.gate, scratch, sc_dst_off, scratch, sl.rot_off); any_rot = true; }
+            if (lin_needs_rot(lb.gate)) { enc_linear_rot_only(enc, eng->ps, T, lb.gate, scratch, ffn_x_off, scratch, sl.rot_off_b); any_rot = true; }
+            if (any_rot) enc.barrier();
+            enc_linear_body_f32(enc, eng->ps, T, mb.gate, scratch, sc_dst_off, scratch, gate_lg_off, scratch, sl.rot_off);
+            enc_linear_body_f32(enc, eng->ps, T, lb.gate, scratch, ffn_x_off, scratch, gate_lg_b_off, scratch, sl.rot_off_b);
+            enc.barrier();
+
+            enc.set_pso(eng->ps.p_route_512);
+            enc.set_buf(0, scratch, gate_lg_off);
+            enc.set_buf(1, mb.router_biases);
+            enc.set_buf(2, eng->meta_buf, slot_byte_off(mb.moe_ordinal) + offsetof(MoeMetaSlot, ids));
+            enc.set_buf(3, scratch, wts_dst_off);
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(32, 1, 1));
+
+            enc.set_pso(eng->ps.p_la_scores_512);
+            enc.set_buf(0, scratch, gate_lg_b_off);
+            enc.set_buf(1, lb.router_biases);
+            enc.set_buf(2, eng->meta_buf, slot_byte_off(lb.moe_ordinal) + offsetof(MoeMetaSlot, la_scores));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
         };
 
         // Initialize 3-stream wide residual: [T, D] -> [T, 3, D]
         {
-            [enc setComputePipelineState:eng->ps.p_wide_init];
-            [enc setBuffer:bx.buf offset:bx.offset atIndex:0];
-            [enc setBuffer:scratch offset:streams_off atIndex:1];
-            [enc setBytes:&D length:sizeof(uint32_t) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_wide_init);
+            enc.set_buf(0, bx);
+            enc.set_buf(1, scratch, streams_off);
+            enc.set_bytes(2, &D, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+            enc.barrier();
         }
 
         // State for pipelined pre-computed gate + lookahead
@@ -2234,14 +2813,14 @@ extern "C" int m5_target_step(
             const TargetBlock &tb = eng->blocks[bi];
 
             if (tb.ffn_kind != 2) {
-                // Non-MoE block: M- (GDP + dense FFN) or M* (GDP only) — fuse straight into current CB!
-                [enc setComputePipelineState:eng->ps.p_read_norm];
-                [enc setBuffer:scratch offset:streams_off atIndex:0];
-                [enc setBuffer:tb.attn_reader.buf offset:tb.attn_reader.offset atIndex:1];
-                [enc setBuffer:tb.attn_norm.buf offset:tb.attn_norm.offset atIndex:2];
-                [enc setBuffer:scratch offset:x_mix_off atIndex:3];
-                [enc setBytes:&D length:sizeof(uint32_t) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc.set_pso(eng->ps.p_read_norm);
+                enc.set_buf(0, scratch, streams_off);
+                enc.set_buf(1, tb.attn_reader);
+                enc.set_buf(2, tb.attn_norm);
+                enc.set_buf(3, scratch, x_mix_off);
+                enc.set_bytes(4, &D, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
 
                 if (!tb.is_dsa) {
                     enc_gdp_mixer(bi, tb);
@@ -2253,56 +2832,57 @@ extern "C" int m5_target_step(
                         scratch, sl, sparse_buf, scratch, mix_out_off, false
                     );
                 }
+                enc.barrier();
 
                 if (tb.ffn_kind == 1) {
-                    // Fuse residual_write(attn) + read_norm(dense_ffn)
-                    [enc setComputePipelineState:eng->ps.p_fused_wrn];
-                    [enc setBuffer:scratch offset:streams_off atIndex:0];
-                    [enc setBuffer:scratch offset:mix_out_off atIndex:1];
-                    [enc setBuffer:tb.attn_write_w.buf offset:tb.attn_write_w.offset atIndex:2];
-                    [enc setBuffer:tb.attn_keep_w.buf offset:tb.attn_keep_w.offset atIndex:3];
-                    [enc setBuffer:tb.dense_reader.buf offset:tb.dense_reader.offset atIndex:4];
-                    [enc setBuffer:tb.dense_norm.buf offset:tb.dense_norm.offset atIndex:5];
-                    [enc setBuffer:scratch offset:ffn_x_off atIndex:6];
-                    [enc setBytes:&D length:sizeof(uint32_t) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    enc.set_pso(eng->ps.p_fused_wrn);
+                    enc.set_buf(0, scratch, streams_off);
+                    enc.set_buf(1, scratch, mix_out_off);
+                    enc.set_buf(2, tb.attn_write_w);
+                    enc.set_buf(3, tb.attn_keep_w);
+                    enc.set_buf(4, tb.dense_reader);
+                    enc.set_buf(5, tb.dense_norm);
+                    enc.set_buf(6, scratch, ffn_x_off);
+                    enc.set_bytes(7, &D, sizeof(uint32_t));
+                    enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                    enc.barrier();
 
                     enc_linear_bf16(enc, eng->ps, T, tb.dense_w1, scratch, ffn_x_off, scratch, ffn_mid_off, scratch, sl.rot_off);
+                    enc.barrier();
                     {
                         uint32_t n_el = T * tb.dense_w1.M;
-                        [enc setComputePipelineState:eng->ps.p_clamped_relu2];
-                        [enc setBuffer:scratch offset:ffn_mid_off atIndex:0];
-                        [enc setBuffer:scratch offset:ffn_mid_off atIndex:1];
-                        [enc setBytes:&n_el length:sizeof(n_el) atIndex:2];
-                        [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        enc.set_pso(eng->ps.p_clamped_relu2);
+                        enc.set_buf(0, scratch, ffn_mid_off);
+                        enc.set_buf(1, scratch, ffn_mid_off);
+                        enc.set_bytes(2, &n_el, sizeof(n_el));
+                        enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+                        enc.barrier();
                     }
                     enc_linear_bf16(enc, eng->ps, T, tb.dense_w2, scratch, ffn_mid_off, scratch, sh_out_off, scratch, sl.rot_off);
+                    enc.barrier();
 
-                    // Write dense FFN back into streams
-                    [enc setComputePipelineState:eng->ps.p_res_write];
-                    [enc setBuffer:scratch offset:streams_off atIndex:0];
-                    [enc setBuffer:scratch offset:sh_out_off atIndex:1];
-                    [enc setBuffer:tb.dense_write_w.buf offset:tb.dense_write_w.offset atIndex:2];
-                    [enc setBuffer:tb.dense_keep_w.buf offset:tb.dense_keep_w.offset atIndex:3];
-                    [enc setBytes:&D length:sizeof(uint32_t) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    enc.set_pso(eng->ps.p_res_write);
+                    enc.set_buf(0, scratch, streams_off);
+                    enc.set_buf(1, scratch, sh_out_off);
+                    enc.set_buf(2, tb.dense_write_w);
+                    enc.set_buf(3, tb.dense_keep_w);
+                    enc.set_bytes(4, &D, sizeof(uint32_t));
+                    enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                    enc.barrier();
                 } else {
-                    // M* block: write attention update into streams
-                    [enc setComputePipelineState:eng->ps.p_res_write];
-                    [enc setBuffer:scratch offset:streams_off atIndex:0];
-                    [enc setBuffer:scratch offset:mix_out_off atIndex:1];
-                    [enc setBuffer:tb.attn_write_w.buf offset:tb.attn_write_w.offset atIndex:2];
-                    [enc setBuffer:tb.attn_keep_w.buf offset:tb.attn_keep_w.offset atIndex:3];
-                    [enc setBytes:&D length:sizeof(uint32_t) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    enc.set_pso(eng->ps.p_res_write);
+                    enc.set_buf(0, scratch, streams_off);
+                    enc.set_buf(1, scratch, mix_out_off);
+                    enc.set_buf(2, tb.attn_write_w);
+                    enc.set_buf(3, tb.attn_keep_w);
+                    enc.set_bytes(4, &D, sizeof(uint32_t));
+                    enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                    enc.barrier();
                 }
 
-                // If next block is a MoE layer (`*E` right after `M*`!), emit its gate + k=+2 LA scores NOW & commit CB
-                // so CPU submits M*-preceded DSA lookahead WHILE M* executes on GPU and starts P0 preads on `*E`!
                 if (tb.next_moe_block >= 0) {
                     uint32_t nxt = (uint32_t)tb.next_moe_block;
                     const TargetBlock &nb = eng->blocks[nxt];
-                    enc_moe_gate(nxt, sc_off, wts_off, true);
                     pending_gate_bi = (int32_t)nxt;
                     active_sc_off = sc_off;
                     active_wts_off = wts_off;
@@ -2313,10 +2893,11 @@ extern "C" int m5_target_step(
                     pending_la_cb = nil;
 
                     if (use_la && nb.next_moe_block >= 0) {
-                        enc_la_scores((uint32_t)nb.next_moe_block);
+                        enc_moe_gate_and_la(nxt, sc_off, wts_off, true, (uint32_t)nb.next_moe_block);
                         pending_la_bi = nb.next_moe_block;
+                    } else {
+                        enc_moe_gate(nxt, sc_off, wts_off, true);
                     }
-                    // Commit M* + Gate(*E) + LA(next_ME) FIRST so GPU runs M* while CPU submits prev_la!
                     pending_gate_cb = commit_current_cb(0);
                     if (pending_la_bi >= 0) pending_la_cb = pending_gate_cb;
 
@@ -2340,7 +2921,7 @@ extern "C" int m5_target_step(
             }
 
             // ================================================================
-            // MoE Block (`ME` or `*E`): 0-Bubble GPU / NVMe Split-MoE Pipeline!
+            // MoE Block (`ME` or `*E`): 0-Bubble Concurrent GPU / NVMe Pipeline!
             // ================================================================
             if (pending_gate_bi != (int32_t)bi) {
                 enc_moe_gate(bi, sc_off, wts_off, true);
@@ -2350,16 +2931,31 @@ extern "C" int m5_target_step(
                 pending_gate_cb = commit_current_cb();
             }
 
-            // Stage A (CB_a): Mixer + Shared FFN + down_proj + qrot768 — COMMIT IMMEDIATELY before waiting on gate CB!
-            // GPU runs CB_a immediately after pending_gate_cb with 0.000 ms GPU bubble!
-            [enc setComputePipelineState:eng->ps.p_read_norm];
-            [enc setBuffer:scratch offset:streams_off atIndex:0];
-            [enc setBuffer:tb.attn_reader.buf offset:tb.attn_reader.offset atIndex:1];
-            [enc setBuffer:tb.attn_norm.buf offset:tb.attn_norm.offset atIndex:2];
-            [enc setBuffer:scratch offset:x_mix_off atIndex:3];
-            [enc setBytes:&D length:sizeof(uint32_t) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            // Stage A (CB_a): OVERLAP (down_proj + qrot768) CONCURRENTLY with (read_norm + GDP/DSA + Shared FFN)!
+            const bool dp_needs_rot = lin_needs_rot(tb.down_proj);
+            enc.set_pso(eng->ps.p_read_norm);
+            enc.set_buf(0, scratch, streams_off);
+            enc.set_buf(1, tb.attn_reader);
+            enc.set_buf(2, tb.attn_norm);
+            enc.set_buf(3, scratch, x_mix_off);
+            enc.set_bytes(4, &D, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+            if (dp_needs_rot) {
+                enc_linear_rot_only(enc, eng->ps, T, tb.down_proj, scratch, active_sc_off, scratch, rot_off_d);
+            } else {
+                enc_linear_body_bf16(enc, eng->ps, T, tb.down_proj, scratch, active_sc_off, scratch, lat_off, scratch, rot_off_d);
+            }
+            enc.barrier();
 
+            if (dp_needs_rot) {
+                enc_linear_body_bf16(enc, eng->ps, T, tb.down_proj, scratch, active_sc_off, scratch, lat_off, scratch, rot_off_d);
+            } else {
+                enc.set_pso(eng->ps.p_qrot768);
+                enc.set_buf(0, scratch, lat_off);
+                enc.set_buf(1, eng->signs_768);
+                enc.set_buf(2, scratch, z1_off);
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(64, 1, 1));
+            }
             if (!tb.is_dsa) {
                 enc_gdp_mixer(bi, tb);
             } else {
@@ -2370,44 +2966,42 @@ extern "C" int m5_target_step(
                     scratch, sl, sparse_buf, scratch, mix_out_off, false
                 );
             }
+            enc.barrier();
 
-            // Fuse residual_write(attn) + read_norm(shared_ffn)
-            [enc setComputePipelineState:eng->ps.p_fused_wrn];
-            [enc setBuffer:scratch offset:streams_off atIndex:0];
-            [enc setBuffer:scratch offset:mix_out_off atIndex:1];
-            [enc setBuffer:tb.attn_write_w.buf offset:tb.attn_write_w.offset atIndex:2];
-            [enc setBuffer:tb.attn_keep_w.buf offset:tb.attn_keep_w.offset atIndex:3];
-            [enc setBuffer:tb.ffn_reader.buf offset:tb.ffn_reader.offset atIndex:4];
-            [enc setBuffer:tb.ffn_norm.buf offset:tb.ffn_norm.offset atIndex:5];
-            [enc setBuffer:scratch offset:ffn_x_off atIndex:6];
-            [enc setBytes:&D length:sizeof(uint32_t) atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_fused_wrn);
+            enc.set_buf(0, scratch, streams_off);
+            enc.set_buf(1, scratch, mix_out_off);
+            enc.set_buf(2, tb.attn_write_w);
+            enc.set_buf(3, tb.attn_keep_w);
+            enc.set_buf(4, tb.ffn_reader);
+            enc.set_buf(5, tb.ffn_norm);
+            enc.set_buf(6, scratch, ffn_x_off);
+            enc.set_bytes(7, &D, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+            if (dp_needs_rot) {
+                enc.set_pso(eng->ps.p_qrot768);
+                enc.set_buf(0, scratch, lat_off);
+                enc.set_buf(1, eng->signs_768);
+                enc.set_buf(2, scratch, z1_off);
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(64, 1, 1));
+            }
+            enc.barrier();
 
-            // Shared FFN
             enc_linear_bf16(enc, eng->ps, T, tb.sh_w1, scratch, ffn_x_off, scratch, ffn_mid_off, scratch, sl.rot_off);
+            enc.barrier();
             {
                 uint32_t n_el = T * eng->expert_hidden;
-                [enc setComputePipelineState:eng->ps.p_clamped_relu2];
-                [enc setBuffer:scratch offset:ffn_mid_off atIndex:0];
-                [enc setBuffer:scratch offset:ffn_mid_off atIndex:1];
-                [enc setBytes:&n_el length:sizeof(n_el) atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc.set_pso(eng->ps.p_clamped_relu2);
+                enc.set_buf(0, scratch, ffn_mid_off);
+                enc.set_buf(1, scratch, ffn_mid_off);
+                enc.set_bytes(2, &n_el, sizeof(n_el));
+                enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
             }
             enc_linear_bf16(enc, eng->ps, T, tb.sh_w2, scratch, ffn_mid_off, scratch, sh_out_off, scratch, sl.rot_off);
 
-            // Routed down_proj + qrot768 -> z1
-            enc_linear_bf16(enc, eng->ps, T, tb.down_proj, scratch, active_sc_off, scratch, lat_off, scratch, sl.rot_off);
-            {
-                [enc setComputePipelineState:eng->ps.p_qrot768];
-                [enc setBuffer:scratch offset:lat_off atIndex:0];
-                [enc setBuffer:eng->signs_768.buf offset:eng->signs_768.offset atIndex:1];
-                [enc setBuffer:scratch offset:z1_off atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            }
-            // Commit CB_a NOW -> GPU starts Mixer+Shared+down_proj+qrot768 immediately!
             commit_current_cb(1);
 
-            // Wait on pending_gate_cb (already completed or finishing!) to read ids[T*10] on CPU
             if (pending_gate_cb != nil) {
                 CFAbsoluteTime tw0 = do_prof ? CFAbsoluteTimeGetCurrent() : 0.0;
                 [pending_gate_cb waitUntilCompleted];
@@ -2420,7 +3014,6 @@ extern "C" int m5_target_step(
             MoeMetaSlot *ms = &meta_slots[tb.moe_ordinal];
             NSUInteger m_base = slot_byte_off(tb.moe_ordinal);
 
-            // Mid-Flight Routing-Aware Speculative Pruning (MRSP at L5, L7, L9)
             if (cur_mrsp && (tb.layer_idx == 5 || tb.layer_idx == 7 || tb.layer_idx == 9) && T >= 3u) {
                 bool prev_seen[512] = {false};
                 for (uint32_t j = 0; j < (T - 1u) * eng->top_k; ++j) {
@@ -2447,7 +3040,6 @@ extern "C" int m5_target_step(
                 }
             }
 
-            // Direct C++ split resolution -> starts P0 NVMe preads IMMEDIATELY while CB_a runs on GPU!
             uint32_t n_routes = T * eng->top_k;
             uint32_t max_m = (T <= 4u) ? 4u : 8u;
             int32_t counts8[8] = {0};
@@ -2478,7 +3070,6 @@ extern "C" int m5_target_step(
             uint32_t n_r3_u = (uint32_t)counts8[4], n_r3_r = (uint32_t)counts8[5];
             uint32_t n_p3_u = (uint32_t)counts8[6], n_p3_r = (uint32_t)counts8[7];
 
-            // Pass A: Ready experts (overlaps on GPU while CPU waits for P0 NVMe preads!)
             if (n_ru > 0u) {
                 enc_moe_split_group(
                     enc, eng, active_slab, scratch, z1_off, moe_h_off, z2_off, moe_out_off, 0u,
@@ -2492,11 +3083,9 @@ extern "C" int m5_target_step(
                 );
             }
 
-            // If there are pending P0 NVMe reads, commit Pass A NOW so Pass A overlaps with join_layer!
             if (n_crit > 0 || n_pu > 0u) {
                 if (n_ru > 0u) commit_current_cb(2);
 
-                // Overlap C11 lookahead ranking (<8 us) DURING P0 I/O wait if next MoE LA scores exist!
                 bool prepared_la = false;
                 int32_t la_target_arena_idx = -1;
                 bool la_th = (eng->la_throttle_floor > 0.0 && eng->ema_miss_rate < eng->la_throttle_floor);
@@ -2525,7 +3114,6 @@ extern "C" int m5_target_step(
                     eng->arena_fns.commit_la(run->arena_ring_ptr, la_target_arena_idx);
                 }
 
-                // Pass B: Newly arrived pending experts
                 if (n_pu > 0u) {
                     enc_moe_split_group(
                         enc, eng, active_slab, scratch, z1_off, moe_h_off, z2_off, moe_out_off, n_rr,
@@ -2537,75 +3125,80 @@ extern "C" int m5_target_step(
                         m_base + offsetof(MoeMetaSlot, p_tok),
                         n_pu, n_pr, n_p3_u, n_p3_r, max_m
                     );
+                    enc.barrier();
                 }
-            } else if (use_c_pred && pending_la_bi >= 0) {
-                bool la_th = (eng->la_throttle_floor > 0.0 && eng->ema_miss_rate < eng->la_throttle_floor);
-                if (!la_th) {
-                    const TargetBlock &lb = eng->blocks[pending_la_bi];
-                    if (pending_la_cb != nil) [pending_la_cb waitUntilCompleted];
-                    eng->arena_fns.submit_oco_la(
-                        run->arena_ring_ptr, lb.arena_layer_idx,
-                        meta_slots[lb.moe_ordinal].la_scores, (int32_t)T, lb.is_dsa ? 1 : 0
-                    );
+            } else {
+                if (n_ru > 0u) enc.barrier();
+                if (use_c_pred && pending_la_bi >= 0) {
+                    bool la_th = (eng->la_throttle_floor > 0.0 && eng->ema_miss_rate < eng->la_throttle_floor);
+                    if (!la_th) {
+                        const TargetBlock &lb = eng->blocks[pending_la_bi];
+                        if (pending_la_cb != nil) [pending_la_cb waitUntilCompleted];
+                        eng->arena_fns.submit_oco_la(
+                            run->arena_ring_ptr, lb.arena_layer_idx,
+                            meta_slots[lb.moe_ordinal].la_scores, (int32_t)T, lb.is_dsa ? 1 : 0
+                        );
+                    }
+                    pending_la_bi = -1;
+                    pending_la_cb = nil;
                 }
-                pending_la_bi = -1;
-                pending_la_cb = nil;
             }
 
-            // Finish MoE: weighted_sum_rmsnorm_perm -> up_proj -> combine_write (+ next gate!)
             {
-                [enc setComputePipelineState:eng->ps.p_wsum_norm_perm];
-                [enc setBuffer:scratch offset:moe_out_off atIndex:0];
-                [enc setBuffer:eng->meta_buf offset:m_base + offsetof(MoeMetaSlot, inv_perm) atIndex:1];
-                [enc setBuffer:scratch offset:active_wts_off atIndex:2];
-                [enc setBuffer:tb.routed_norm.buf offset:tb.routed_norm.offset atIndex:3];
-                [enc setBuffer:scratch offset:moe_z_off atIndex:4];
-                [enc setBytes:&eng->top_k length:sizeof(uint32_t) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc.set_pso(eng->ps.p_wsum_norm_perm);
+                enc.set_buf(0, scratch, moe_out_off);
+                enc.set_buf(1, eng->meta_buf, m_base + offsetof(MoeMetaSlot, inv_perm));
+                enc.set_buf(2, scratch, active_wts_off);
+                enc.set_buf(3, tb.routed_norm);
+                enc.set_buf(4, scratch, moe_z_off);
+                enc.set_bytes(5, &eng->top_k, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
             }
             enc_linear_bf16(enc, eng->ps, T, tb.up_proj, scratch, moe_z_off, scratch, routed_off, scratch, sl.rot_off);
+            enc.barrier();
 
-            // Ping-pong next shortcut & weights buffers so they don't collide while current CB finishes!
             NSUInteger nxt_sc_off = (active_sc_off == sc_off) ? sc_next_off : sc_off;
             NSUInteger nxt_wts_off = (active_wts_off == wts_off) ? wts_next_off : wts_off;
 
             if (tb.next_moe_block >= 0) {
                 uint32_t nxt = (uint32_t)tb.next_moe_block;
                 const TargetBlock &nb = eng->blocks[nxt];
-                // Fused combine_write + read_norm(next_moe.shortcut) in ONE kernel!
-                [enc setComputePipelineState:eng->ps.p_fused_cwrn];
-                [enc setBuffer:scratch offset:streams_off atIndex:0];
-                [enc setBuffer:scratch offset:routed_off atIndex:1];
-                [enc setBuffer:scratch offset:sh_out_off atIndex:2];
-                [enc setBuffer:tb.ffn_write_w.buf offset:tb.ffn_write_w.offset atIndex:3];
-                [enc setBuffer:tb.ffn_keep_w.buf offset:tb.ffn_keep_w.offset atIndex:4];
-                [enc setBuffer:nb.sc_reader.buf offset:nb.sc_reader.offset atIndex:5];
-                [enc setBuffer:nb.sc_pre_norm.buf offset:nb.sc_pre_norm.offset atIndex:6];
-                [enc setBuffer:scratch offset:nxt_sc_off atIndex:7];
-                [enc setBytes:&D length:sizeof(uint32_t) atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc.set_pso(eng->ps.p_fused_cwrn);
+                enc.set_buf(0, scratch, streams_off);
+                enc.set_buf(1, scratch, routed_off);
+                enc.set_buf(2, scratch, sh_out_off);
+                enc.set_buf(3, tb.ffn_write_w);
+                enc.set_buf(4, tb.ffn_keep_w);
+                enc.set_buf(5, nb.sc_reader);
+                enc.set_buf(6, nb.sc_pre_norm);
+                enc.set_buf(7, scratch, nxt_sc_off);
+                enc.set_bytes(8, &D, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
 
-                enc_moe_gate(nxt, nxt_sc_off, nxt_wts_off, false);
                 pending_gate_bi = (int32_t)nxt;
                 active_sc_off = nxt_sc_off;
                 active_wts_off = nxt_wts_off;
 
-                // Optional k=+2 lookahead scores for block after `nxt`
                 if (use_la && nb.next_moe_block >= 0) {
-                    enc_la_scores((uint32_t)nb.next_moe_block);
+                    enc_moe_gate_and_la(nxt, nxt_sc_off, nxt_wts_off, false, (uint32_t)nb.next_moe_block);
                     pending_la_bi = nb.next_moe_block;
+                } else {
+                    enc_moe_gate(nxt, nxt_sc_off, nxt_wts_off, false);
                 }
                 pending_gate_cb = commit_current_cb(3);
                 if (pending_la_bi >= 0) pending_la_cb = pending_gate_cb;
             } else {
-                [enc setComputePipelineState:eng->ps.p_fused_cw];
-                [enc setBuffer:scratch offset:streams_off atIndex:0];
-                [enc setBuffer:scratch offset:routed_off atIndex:1];
-                [enc setBuffer:scratch offset:sh_out_off atIndex:2];
-                [enc setBuffer:tb.ffn_write_w.buf offset:tb.ffn_write_w.offset atIndex:3];
-                [enc setBuffer:tb.ffn_keep_w.buf offset:tb.ffn_keep_w.offset atIndex:4];
-                [enc setBytes:&D length:sizeof(uint32_t) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc.set_pso(eng->ps.p_fused_cw);
+                enc.set_buf(0, scratch, streams_off);
+                enc.set_buf(1, scratch, routed_off);
+                enc.set_buf(2, scratch, sh_out_off);
+                enc.set_buf(3, tb.ffn_write_w);
+                enc.set_buf(4, tb.ffn_keep_w);
+                enc.set_bytes(5, &D, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
 
                 if (use_la && tb.la_only_block >= 0) {
                     enc_la_scores((uint32_t)tb.la_only_block);
@@ -2617,19 +3210,21 @@ extern "C" int m5_target_step(
 
         // Final readout: wide_residual_readout + final_norm -> out_h_bf16
         {
-            [enc setComputePipelineState:eng->ps.p_read_norm];
-            [enc setBuffer:scratch offset:streams_off atIndex:0];
-            [enc setBuffer:eng->readout_reader.buf offset:eng->readout_reader.offset atIndex:1];
-            [enc setBuffer:eng->final_norm.buf offset:eng->final_norm.offset atIndex:2];
-            [enc setBuffer:bhout.buf offset:bhout.offset atIndex:3];
-            [enc setBytes:&D length:sizeof(uint32_t) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc.set_pso(eng->ps.p_read_norm);
+            enc.set_buf(0, scratch, streams_off);
+            enc.set_buf(1, eng->readout_reader);
+            enc.set_buf(2, eng->final_norm);
+            enc.set_buf(3, bhout);
+            enc.set_bytes(4, &D, sizeof(uint32_t));
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
         }
 
-        // Optional fused full-vocab 262K LM head + 2-pass argmax inside final CB!
+        // Optional fused full-vocab 262K LM head + Cert5p1 pruning (with per-token draft seeds & log_margin)
         if (score_mode >= 1 && eng->lm_head.kind != M5_LIN_NONE && lg_buf != nil) {
+            enc.barrier();
+            const bool allow_prune = (score_mode == 1) || (score_mode == 3 && run->cert_allow_prune != 0);
             bool use_pruned = (
-                score_mode == 1
+                allow_prune
                 && eng->lm_head.kind == M5_LIN_CERT5P1
                 && eng->lm_head.b5.buf != nil
                 && eng->lm_head.b6.buf != nil
@@ -2641,69 +3236,85 @@ extern "C" int m5_target_step(
             );
             if (use_pruned) {
                 const WrappedLin &lh = eng->lm_head;
+                int32_t *ex_dst = (int32_t *)((uint8_t *)[eng->meta_buf contents] + eng->argmax_io_off + 512u);
+                for (uint32_t t = 0; t < T; ++t) {
+                    int32_t s_id = run->extra_seeds[t];
+                    ex_dst[t] = (s_id >= 0 && (uint32_t)s_id < lh.M) ? s_id : -1;
+                }
+                const float margin_f = (score_mode == 1) ? 0.0f : run->cert_log_margin;
+                uint32_t margin_bits = 0u;
+                memcpy(&margin_bits, &margin_f, sizeof(uint32_t));
+
                 enc_rotate_bf16_to_f32(enc, eng->ps, T, lh.K, 1u, bhout.buf, bhout.offset, lh.b4, scratch, sl.rot_off);
-                [enc setComputePipelineState:eng->ps.p_cert5p1_f16_norm];
-                [enc setBuffer:scratch offset:sl.rot_off atIndex:0];
-                [enc setBuffer:scratch offset:c5_f16_off atIndex:1];
-                [enc setBuffer:scratch offset:c5_norm_off atIndex:2];
-                [enc setBytes:&lh.K length:sizeof(uint32_t) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc.barrier();
 
-                M5Dims4 sd{T, lh.aux2, lh.K, 0u};
-                [enc setComputePipelineState:eng->ps.p_cert5p1_seed_thresh];
-                [enc setBuffer:scratch offset:sl.rot_off atIndex:0];
-                [enc setBuffer:lh.b0.buf offset:lh.b0.offset atIndex:1];
-                [enc setBuffer:lh.b1.buf offset:lh.b1.offset atIndex:2];
-                [enc setBuffer:lh.b2.buf offset:lh.b2.offset atIndex:3];
-                [enc setBuffer:lh.b3.buf offset:lh.b3.offset atIndex:4];
-                [enc setBuffer:lh.b6.buf offset:lh.b6.offset atIndex:5];
-                [enc setBuffer:scratch offset:c5_thresh_off atIndex:6];
-                [enc setBytes:&sd length:sizeof(sd) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                // CONCURRENT: f16_norm || seed_thresh
+                enc.set_pso(eng->ps.p_cert5p1_f16_norm);
+                enc.set_buf(0, scratch, sl.rot_off);
+                enc.set_buf(1, scratch, c5_f16_off);
+                enc.set_buf(2, scratch, c5_norm_off);
+                enc.set_bytes(3, &lh.K, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
 
-                // Split T > 4 into two zero-spill <=4 chunks (4 + (T-4)) so pruned pass never spills registers!
+                M5Dims4 sd{T, lh.aux2, lh.K, margin_bits};
+                enc.set_pso(eng->ps.p_cert5p1_seed_thresh);
+                enc.set_buf(0, scratch, sl.rot_off);
+                enc.set_buf(1, lh.b0);
+                enc.set_buf(2, lh.b1);
+                enc.set_buf(3, lh.b2);
+                enc.set_buf(4, lh.b3);
+                enc.set_buf(5, lh.b6);
+                enc.set_buf(6, scratch, c5_thresh_off);
+                enc.set_bytes(7, &sd, sizeof(sd));
+                enc.set_buf(8, eng->meta_buf, eng->argmax_io_off + 512u);
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
+
+                // CONCURRENT: Split T > 4 into zero-spill <=4 chunks running in parallel (avoids TT>4 register spill!)
                 for (uint32_t t0 = 0u; t0 < T; t0 += 4u) {
                     uint32_t tc = std::min<uint32_t>(4u, T - t0);
                     uint32_t ptgs = (lh.M + 15u) / 16u;
                     M5Dims4 cd{tc, lh.M, lh.K, 0u};
-                    [enc setComputePipelineState:eng->ps.p_cert5p1_pruned_f32[tc]];
-                    [enc setBuffer:scratch offset:sl.rot_off + (NSUInteger)t0 * lh.K * 4u atIndex:0];
-                    [enc setBuffer:scratch offset:c5_f16_off + (NSUInteger)t0 * lh.K * 2u atIndex:1];
-                    [enc setBuffer:lh.b0.buf offset:lh.b0.offset atIndex:2];
-                    [enc setBuffer:lh.b1.buf offset:lh.b1.offset atIndex:3];
-                    [enc setBuffer:lh.b2.buf offset:lh.b2.offset atIndex:4];
-                    [enc setBuffer:lh.b3.buf offset:lh.b3.offset atIndex:5];
-                    [enc setBuffer:scratch offset:c5_thresh_off + (NSUInteger)t0 * 4u atIndex:6];
-                    [enc setBuffer:lh.b5.buf offset:lh.b5.offset atIndex:7];
-                    [enc setBuffer:scratch offset:c5_norm_off + (NSUInteger)t0 * 4u atIndex:8];
-                    [enc setBuffer:lg_buf offset:lg_off + (NSUInteger)t0 * lh.M * 4u atIndex:9];
-                    [enc setBytes:&cd length:sizeof(cd) atIndex:10];
-                    [enc dispatchThreadgroups:MTLSizeMake(ptgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    enc.set_pso(eng->ps.p_cert5p1_pruned_f32[tc]);
+                    enc.set_buf(0, scratch, sl.rot_off + (NSUInteger)t0 * lh.K * 4u);
+                    enc.set_buf(1, scratch, c5_f16_off + (NSUInteger)t0 * lh.K * 2u);
+                    enc.set_buf(2, lh.b0);
+                    enc.set_buf(3, lh.b1);
+                    enc.set_buf(4, lh.b2);
+                    enc.set_buf(5, lh.b3);
+                    enc.set_buf(6, scratch, c5_thresh_off + (NSUInteger)t0 * 4u);
+                    enc.set_buf(7, lh.b5);
+                    enc.set_buf(8, scratch, c5_norm_off + (NSUInteger)t0 * 4u);
+                    enc.set_buf(9, lg_buf, lg_off + (NSUInteger)t0 * lh.M * 4u);
+                    enc.set_bytes(10, &cd, sizeof(cd));
+                    enc.dispatch(MTLSizeMake(ptgs, 1, 1), MTLSizeMake(128, 1, 1));
                 }
             } else {
                 enc_linear_f32(enc, eng->ps, T, eng->lm_head, bhout.buf, bhout.offset, lg_buf, lg_off, scratch, sl.rot_off);
             }
             if (score_mode == 1) {
+                enc.barrier();
                 M5Dims4 pd{T, eng->vocab_size, 64u, 0u};
-                [enc setComputePipelineState:eng->ps.p_argmax_part];
-                [enc setBuffer:lg_buf offset:lg_off atIndex:0];
-                [enc setBuffer:scratch offset:am_pids_off atIndex:1];
-                [enc setBuffer:scratch offset:am_pvals_off atIndex:2];
-                [enc setBytes:&pd length:sizeof(pd) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(64u, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc.set_pso(eng->ps.p_argmax_part);
+                enc.set_buf(0, lg_buf, lg_off);
+                enc.set_buf(1, scratch, am_pids_off);
+                enc.set_buf(2, scratch, am_pvals_off);
+                enc.set_bytes(3, &pd, sizeof(pd));
+                enc.dispatch(MTLSizeMake(64u, T, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
 
-                [enc setComputePipelineState:eng->ps.p_argmax_reduce];
-                [enc setBuffer:scratch offset:am_pids_off atIndex:0];
-                [enc setBuffer:scratch offset:am_pvals_off atIndex:1];
-                [enc setBuffer:eng->meta_buf offset:eng->argmax_io_off atIndex:2];
-                [enc setBuffer:eng->meta_buf offset:eng->argmax_io_off + 256u atIndex:3];
-                [enc setBytes:&pd length:sizeof(pd) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                enc.set_pso(eng->ps.p_argmax_reduce);
+                enc.set_buf(0, scratch, am_pids_off);
+                enc.set_buf(1, scratch, am_pvals_off);
+                enc.set_buf(2, eng->meta_buf, eng->argmax_io_off);
+                enc.set_buf(3, eng->meta_buf, eng->argmax_io_off + 256u);
+                enc.set_bytes(4, &pd, sizeof(pd));
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(64, 1, 1));
             }
         }
 
         // Commit final CB & wait
-        [enc endEncoding];
+        [raw_enc endEncoding];
         [cur_cb commit];
         all_cbs.push_back({cur_cb, 4});
         CFAbsoluteTime tf0 = do_prof ? CFAbsoluteTimeGetCurrent() : 0.0;
@@ -2747,4 +3358,53 @@ extern "C" int m5_target_step(
         }
         return 0;
     }
+}
+
+extern "C" int m5_target_sample_scratch(
+    M5TargetEngine *eng,
+    const LamqSampleCfg *cfg,
+    const float *u_sample,
+    uint32_t *out_tok,
+    float *out_prob
+) {
+    if (!eng || !eng->ctx || !eng->logits_scratch || !cfg) return -1;
+    LamqBufRef b_lg{
+        eng->logits_scratch,
+        0,
+        (NSUInteger)((size_t)cfg->T * (size_t)cfg->V * sizeof(float))
+    };
+    return lamq_metal_sample_buf_f32(
+        eng->ctx, cfg, b_lg, u_sample, out_tok, out_prob,
+        nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr
+    );
+}
+
+extern "C" int m5_target_verify_scratch(
+    M5TargetEngine *eng,
+    const LamqSampleCfg *cfg,
+    uint32_t K,
+    const uint32_t *proposals,
+    const float *draft_q_sel,
+    uint32_t draft_mode,
+    const uint32_t *draft_q_cnt,
+    uint32_t draft_q_stride,
+    LamqPtrView draft_q_ids_u32,
+    LamqPtrView draft_q_probs_f32,
+    const float *u_accept,
+    float u_final,
+    uint32_t *out_matches,
+    uint32_t *out_final_tok
+) {
+    if (!eng || !eng->ctx || !eng->logits_scratch || !cfg) return -1;
+    LamqBufRef b_lg{
+        eng->logits_scratch,
+        0,
+        (NSUInteger)((size_t)cfg->T * (size_t)cfg->V * sizeof(float))
+    };
+    return lamq_metal_verify_buf_f32(
+        eng->ctx, cfg, b_lg, K, proposals, draft_q_sel, draft_mode,
+        draft_q_cnt, draft_q_stride, draft_q_ids_u32, draft_q_probs_f32,
+        u_accept, u_final, out_matches, out_final_tok
+    );
 }

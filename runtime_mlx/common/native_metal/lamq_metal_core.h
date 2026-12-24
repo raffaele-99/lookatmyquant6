@@ -26,12 +26,88 @@ int lamq_metal_compile_source(
 );
 
 int lamq_metal_has_kernel(LamqMetalContext *ctx, const char *fn_name);
+int lamq_metal_supports_metal4(const LamqMetalContext *ctx);
 int lamq_metal_save_archive(LamqMetalContext *ctx);
 double lamq_metal_last_gpu_ms(const LamqMetalContext *ctx);
 uint64_t lamq_metal_scratch_bytes(const LamqMetalContext *ctx);
 
+/* Exact GPU sampling configuration shared across Qwen4 & Mistral 5 Nano */
+typedef struct {
+    uint32_t T;           /* number of rows (1..8) */
+    uint32_t V;           /* vocabulary size */
+    float    temp;        /* <=0 -> greedy argmax; >0 -> temperature sampling */
+    float    min_p;       /* 0 -> disabled; (0,1] -> keep z >= log(min_p) */
+    float    top_p;       /* 1 -> disabled; (0,1) -> nucleus cumulative cutoff */
+    uint32_t top_k;       /* 0 or >=V -> disabled; else keep top_k highest logits */
+    uint32_t flags;       /* bit0: inclusive_top_p (1=Qwen4 <=, 0=Mistral <); bit1: has_forbid; bit2: write_sparse_q */
+    uint32_t n_parts;     /* multi-TG chunk count (default 64) */
+} LamqSampleCfg;
+
+/* Exact GPU sampling on [T, V] FP32 logits (runs on MTL4 when available).
+ * u_sample[T]: uniform random draws in [0, 1).
+ * out_tok[T]: sampled uint32 token IDs.
+ * out_prob[T]: exact post-filter sampling probability of out_tok[t].
+ * eval_tok[T] (optional, nullable): extra token IDs whose post-filter prob is returned in out_eval_prob[T].
+ * forbid_tok[T] (optional, nullable): token IDs to exclude when flags bit 1 is set.
+ * out_q_cnt[T], out_q_ids[T*1024], out_q_probs[T*1024] (optional, nullable): sparse kept (id, prob) when flags bit 2 is set.
+ */
+int lamq_metal_sample_logits_f32(
+    LamqMetalContext *ctx,
+    const LamqSampleCfg *cfg,
+    LamqPtrView logits_f32,
+    const float *u_sample,
+    uint32_t *out_tok,
+    float *out_prob,
+    const uint32_t *eval_tok,
+    float *out_eval_prob,
+    const uint32_t *forbid_tok,
+    uint32_t *out_q_cnt,
+    uint32_t *out_q_ids,
+    float *out_q_probs
+);
+
+/* Exact GPU Leviathan rejection verification on target_logits[K+1, V].
+ * proposals[K]: drafted token IDs.
+ * draft_q_sel[K]: drafted proposal probabilities q_j(proposals[j]) (ignored if draft_mode==0 deterministic).
+ * draft_mode: 0 = deterministic (q(d_j)=1), 1 = sparse/subset per-row (q_cnt[K], q_ids, q_probs with stride q_stride).
+ * u_accept[K]: uniform draws in [0, 1) for acceptance checks.
+ * u_final: uniform draw in [0, 1) for bonus or residual correction token.
+ * out_matches: number of accepted draft tokens in [0..K].
+ * out_final_tok: bonus token (if matches==K) or residual correction token (if matches<K).
+ */
+int lamq_metal_verify_sampled_f32(
+    LamqMetalContext *ctx,
+    const LamqSampleCfg *cfg,   /* cfg->T must be K + 1 */
+    LamqPtrView target_logits_f32,
+    uint32_t K,
+    const uint32_t *proposals,
+    const float *draft_q_sel,
+    uint32_t draft_mode,
+    const uint32_t *draft_q_cnt,
+    uint32_t draft_q_stride,
+    LamqPtrView draft_q_ids_u32,
+    LamqPtrView draft_q_probs_f32,
+    const float *u_accept,
+    float u_final,
+    uint32_t *out_matches,
+    uint32_t *out_final_tok
+);
+
 /* Smoke / unit-test C-ABI entry points for common primitives (single CB) */
 int lamq_metal_test_qlinear(
+    LamqMetalContext *ctx,
+    int bits,           /* 4, 6, 8, or 16 (bf16 dense) */
+    uint32_t T,
+    uint32_t M,
+    uint32_t K,
+    LamqPtrView x_bf16,
+    LamqPtrView w_codes,
+    LamqPtrView w_scales,
+    LamqPtrView w_biases,
+    LamqPtrView y_bf16
+);
+
+int lamq_metal_test_nax_gemm(
     LamqMetalContext *ctx,
     int bits,           /* 4, 6, 8, or 16 (bf16 dense) */
     uint32_t T,
@@ -98,6 +174,7 @@ int lamq_metal_test_top2(
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct LamqBufRef {
@@ -133,6 +210,29 @@ struct LamqMetalContext {
     bool archive_dirty = false;
     bool supports_metal4 = false;
 
+    /* Native Metal 4 command infrastructure (macOS 26+, Apple Silicon Metal4 family) */
+    id<NSObject> queue4_obj = nil;        /* id<MTL4CommandQueue> */
+    id<NSObject> alloc4_obj = nil;        /* id<MTL4CommandAllocator> */
+    id<NSObject> cb4_obj = nil;           /* id<MTL4CommandBuffer> */
+    id<NSObject> arg_table4_obj = nil;    /* id<MTL4ArgumentTable> */
+    id<NSObject> res_static_obj = nil;    /* id<MTLResidencySet> */
+    id<NSObject> res_dynamic_obj = nil;   /* id<MTLResidencySet> */
+    id<MTLSharedEvent> sync_event = nil;
+    uint64_t sync_val = 0;
+    id<MTLBuffer> uniform_buf = nil;      /* 256 KiB StorageModeShared bump uniform ring */
+    uint8_t *uniform_ptr = nullptr;
+    uint64_t uniform_gpu = 0;
+    size_t uniform_cap = 0;
+    size_t uniform_off = 0;
+    std::unordered_set<const void *> res_static_seen;
+    std::unordered_set<const void *> res_dynamic_seen;
+    bool res_static_dirty = false;
+    bool res_dynamic_dirty = false;
+
+    /* Dedicated static scratch buffer for GPU sampling / verification (~2.5 MB, allocated lazily once) */
+    id<MTLBuffer> sample_scratch_buf = nil;
+    size_t sample_scratch_cap = 0;
+
     std::mutex mu;
     std::unordered_map<std::string, id<MTLComputePipelineState>> psos;
     std::unordered_map<std::string, id<MTLLibrary>> libs;
@@ -153,8 +253,19 @@ struct LamqMetalContext {
     LamqBufRef wrap_fresh(LamqPtrView v) { return wrap_fresh(v.ptr, v.nbytes); }
     void clear_dynamic_maps();
 
+    /* Metal 4 Residency helpers (O(1) pointer-set dedup, lazy commit before MTL4 queue submit). */
+    void ensure_resident_static(id<MTLBuffer> buf);
+    void remove_resident_static(id<MTLBuffer> buf);
+    void ensure_resident_dynamic(id<MTLBuffer> buf);
+    void commit_residency_sets();
+
     /* Static scratch arena (bump allocated per command buffer, zero per-step malloc). */
     id<MTLBuffer> ensure_scratch(size_t needed_bytes);
+    id<MTLBuffer> ensure_sample_scratch(size_t needed_bytes);
+
+    /* Bump-allocate small uniform constants inside uniform_buf (16B aligned). */
+    uint64_t alloc_uniform(const void *data, size_t nbytes);
+    void reset_uniforms() { uniform_off = 0; }
 
     /* Lookup cached pipeline state. */
     id<MTLComputePipelineState> pso(const char *name);
@@ -167,4 +278,64 @@ struct LamqMetalContext {
 static inline size_t lamq_align_up(size_t v, size_t align) {
     return (v + align - 1u) & ~(align - 1u);
 }
+
+/* Lightweight unified compute encoder supporting Metal 4 (MTL4CommandBuffer + MTL4ArgumentTable +
+ * explicit barriers + MTLSharedEvent) with seamless Metal 3 concurrent fallback. */
+struct LamqMtl4Pass {
+    LamqMetalContext *ctx = nullptr;
+    bool use_mtl4 = false;
+    id<MTLCommandBuffer> cb3 = nil;
+    id<MTLComputeCommandEncoder> enc3 = nil;
+    id<NSObject> enc4_obj = nil;        /* id<MTL4ComputeCommandEncoder> */
+    id<MTLComputePipelineState> cur_pso = nil;
+
+    bool begin(LamqMetalContext *c, bool prefer_mtl4 = true);
+    void set_pso(id<MTLComputePipelineState> p);
+    void set_buf(NSUInteger idx, id<MTLBuffer> buf, NSUInteger offset = 0);
+    void set_buf(NSUInteger idx, const LamqBufRef &r) { set_buf(idx, r.buf, r.offset); }
+    void set_bytes(NSUInteger idx, const void *data, size_t nbytes);
+    void dispatch_tgs(MTLSize grid, MTLSize tg);
+    void dispatch_indirect(id<MTLBuffer> indirect_buf, NSUInteger offset, MTLSize tg);
+    void fill_zero(id<MTLBuffer> buf, NSUInteger offset, NSUInteger length);
+    void copy_buf(id<MTLBuffer> src, NSUInteger src_off, id<MTLBuffer> dst, NSUInteger dst_off, NSUInteger length);
+    void barrier();
+    void barrier_blit_to_dispatch();
+    void barrier_dispatch_to_blit();
+    int commit_and_wait();
+};
+
+/* Direct MTLBuffer sampling & Leviathan verify entry points (for Qwen4 & Mistral 5 Nano internal GPU buffers,
+ * including MTLResourceStorageModePrivate scratch buffers!). */
+int lamq_metal_sample_buf_f32(
+    LamqMetalContext *ctx,
+    const LamqSampleCfg *cfg,
+    LamqBufRef logits_f32,
+    const float *u_sample,
+    uint32_t *out_tok,
+    float *out_prob,
+    const uint32_t *eval_tok,
+    float *out_eval_prob,
+    const uint32_t *forbid_tok,
+    uint32_t *out_q_cnt,
+    uint32_t *out_q_ids,
+    float *out_q_probs
+);
+
+int lamq_metal_verify_buf_f32(
+    LamqMetalContext *ctx,
+    const LamqSampleCfg *cfg,
+    LamqBufRef target_logits_f32,
+    uint32_t K,
+    const uint32_t *proposals,
+    const float *draft_q_sel,
+    uint32_t draft_mode,
+    const uint32_t *draft_q_cnt,
+    uint32_t draft_q_stride,
+    LamqPtrView draft_q_ids_u32,
+    LamqPtrView draft_q_probs_f32,
+    const float *u_accept,
+    float u_final,
+    uint32_t *out_matches,
+    uint32_t *out_final_tok
+);
 #endif

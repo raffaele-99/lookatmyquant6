@@ -561,6 +561,17 @@ def _draft_one_step(
     return tok_d, z_next, conf_d, gate_info
 
 
+def _m5_draw_uniforms_np(n: int, key: mx.array | None) -> np.ndarray:
+    """Draw `n` uniform float32 values in [0, 1) without MLX dispatch overhead when unseeded."""
+    if n <= 0:
+        return np.empty((0,), dtype=np.float32)
+    if key is None:
+        return np.random.random(n).astype(np.float32)
+    u = mx.random.uniform(shape=(n,), key=key)
+    mx.eval(u)
+    return np.asarray(u, dtype=np.float32)
+
+
 def _draft_mtp_block(
     runtime: Any,
     draft_head: DraftHead | None,
@@ -602,6 +613,7 @@ def _draft_mtp_block(
         "spec_tree": None,
         "tree_kind": None,
         "hedge_lookup_branch": None,
+        "native_q": None,
     }
     draft_ids: list[int] = []
     draft_embs: list[mx.array] = []
@@ -633,6 +645,120 @@ def _draft_mtp_block(
         else:
             meta["short_rejected"] = True
             short_cand = None
+
+    # Pure Metal 4 sampled MTP drafting fast path: runs 65K draft head + GPU sampling on private scratch (ZERO 65K copy!)
+    mtp_dec_n = getattr(runtime, "mtp", None)
+    nat_mtp_n = mtp_dec_n._get_native_mtp() if (mtp_dec_n is not None and hasattr(mtp_dec_n, "_get_native_mtp")) else None
+    if (
+        sampling
+        and (2.0**-126 <= temp <= 2.0**126)
+        and nat_mtp_n is not None
+        and nat_mtp_n.has_draft_head
+        and nat_mtp_n.can_run(draft_state, 1)
+        and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
+    ):
+        saved_pos = int(draft_state.position)
+        z_cur = h_cur
+        cur_tok = int(token)
+        inv_t_lu = 1.0 / float(temp)
+        nat_q_sel: list[float] = []
+        nat_q_rows: list[tuple[int, np.ndarray, np.ndarray]] = []
+        nat_ok = True
+        cum_c = 1.0
+        for j_n in range(k_max):
+            use_hot_j = 0 <= cur_tok < nat_mtp_n.hot_embed_rows
+            emb_j = None if use_hot_j else _embed_ids(runtime, hot_embed, [[cur_tok]])
+            lu_cands_j = (
+                [int(sp[0]) for _, _, sp, _ in valid_lookup]
+                if (j_n == 0 and valid_lookup)
+                else ([int(short_cand_idx)] if (j_n == 0 and short_cand_idx is not None) else None)
+            )
+            u_j = float(_m5_draw_uniforms_np(1, next_key())[0])
+            z_cur, tok_j, p_j, qc_j, qids_j, qprs_j, lu_np_j = nat_mtp_n.draft_step_sample(
+                emb_j,
+                z_cur,
+                draft_state,
+                token_id=cur_tok,
+                temp=temp,
+                min_p=min_p,
+                top_p=top_p,
+                top_k=top_k,
+                u_val=u_j,
+                lookup_cand_ids=lu_cands_j,
+                lookup_inv_temp=inv_t_lu,
+            )
+            meta["steps_run"] += 1
+            if j_n == 0 and lu_np_j is not None:
+                chosen_span_n: list[int] | None = None
+                if valid_lookup:
+                    best_sc = -1.0
+                    best_it: tuple[int, int, list[int]] | None = None
+                    for b_idx, (mlen, ep, span, p_th) in enumerate(valid_lookup):
+                        pr = float(lu_np_j[b_idx, 0])
+                        rk = int(lu_np_j[b_idx, 1])
+                        if ((rk == 0) or (rk < 3 and pr >= p_th)) and pr > best_sc:
+                            best_sc = pr
+                            best_it = (mlen, ep, span)
+                    if best_it is not None:
+                        meta["chosen_mlen"], meta["chosen_ep"], chosen_span_n = best_it
+                elif short_cand is not None:
+                    pr0, rk0 = float(lu_np_j[0, 0]), int(lu_np_j[0, 1])
+                    if (rk0 == 0) or (rk0 < 3 and pr0 >= short_gate_prob):
+                        chosen_span_n = list(short_cand)
+                if chosen_span_n is not None:
+                    meta["short_accepted"] = True
+                    v_embs_n = _embed_ids(runtime, hot_embed, [[int(token), *chosen_span_n]])
+                    return list(chosen_span_n), v_embs_n, [], [], meta
+                meta["short_rejected"] = True
+
+            if qc_j > 1024:
+                # Rare >1024 flat distribution in draft vocab: rewind draft_state & fall back cleanly to MLX path.
+                draft_state.position = saved_pos
+                meta["steps_run"] = 0
+                meta["short_rejected"] = False
+                nat_ok = False
+                break
+            draft_ids.append(tok_j)
+            nat_q_sel.append(p_j)
+            nat_q_rows.append((qc_j, qids_j[:qc_j].copy(), qprs_j[:qc_j].copy()))
+            cur_tok = tok_j
+            if tok_j == eos_id:
+                break
+            step_done_n = j_n + 1
+            cum_c *= p_j
+            if confidence_policy is not None:
+                if not confidence_policy.should_continue_step(step_done_n, p_j, cum_c, max_draft):
+                    if step_done_n < k_base:
+                        meta["early_exit"] = True
+                    elif step_done_n > k_base:
+                        meta["extended"] = True
+                    break
+            elif step_done_n >= k_base:
+                break
+        else:
+            if len(draft_ids) > k_base:
+                meta["extended"] = True
+
+        if nat_ok and draft_ids:
+            k_act = len(nat_q_rows)
+            q_stride = max(1, max(r[0] for r in nat_q_rows))
+            q_cnt_arr = np.empty(k_act, dtype=np.uint32)
+            q_ids_2d = np.zeros((k_act, q_stride), dtype=np.uint32)
+            q_prs_2d = np.zeros((k_act, q_stride), dtype=np.float32)
+            for idx_q, (qc_i, qid_i, qpr_i) in enumerate(nat_q_rows):
+                q_cnt_arr[idx_q] = qc_i
+                q_ids_2d[idx_q, :qc_i] = qid_i
+                q_prs_2d[idx_q, :qc_i] = qpr_i
+            meta["native_q"] = (
+                np.array(nat_q_sel, dtype=np.float32),
+                q_cnt_arr,
+                q_stride,
+                q_ids_2d,
+                q_prs_2d,
+            )
+            v_embs_n = _embed_ids(runtime, hot_embed, [[int(token), *draft_ids]])
+            return draft_ids, v_embs_n, [], [], meta
+        draft_ids.clear()
 
     can_chain = (
         hot_embed is not None
@@ -1465,11 +1591,12 @@ def generate_optimized(
             _check_cancelled()
 
             # Single-token fallback when only 1 token remains or neither MTP nor lookup can propose.
+            can_nat_temp = (not sampling) or (2.0**-126 <= temp <= 2.0**126)
             if remaining == 1 or (not use_mtp and lookup is None):
                 emb = _embed_ids(runtime, active_hot_embed, [[token]])
                 t_eng = (
                     runtime.target._get_native_target()
-                    if (not sampling and hasattr(runtime.target, "_get_native_target"))
+                    if (can_nat_temp and hasattr(runtime.target, "_get_native_target"))
                     else None
                 )
                 if (
@@ -1478,8 +1605,17 @@ def generate_optimized(
                     and t_eng.can_run(emb, state)
                     and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
                 ):
-                    h, winners_nat = t_eng.step(emb, state, save_delta=False, score_mode=1)
-                    produced = [int(winners_nat[0])]
+                    if sampling:
+                        u0 = float(_m5_draw_uniforms_np(1, next_key())[0])
+                        h, tok_s = t_eng.step_sample(
+                            emb, state,
+                            temp=temp, min_p=min_p, top_p=top_p, top_k=top_k, u_val=u0,
+                            cert_allow_prune=can_prune_full, cert_log_margin=full_margin,
+                        )
+                        produced = [tok_s]
+                    else:
+                        h, winners_nat = t_eng.step(emb, state, save_delta=False, score_mode=1)
+                        produced = [int(winners_nat[0])]
                 else:
                     h = runtime.target.run(emb, state)
                     lg = _score_full_logits(
@@ -1533,7 +1669,7 @@ def generate_optimized(
                     emb = _embed_ids(runtime, active_hot_embed, [[token]])
                     t_eng = (
                         runtime.target._get_native_target()
-                        if (not sampling and hasattr(runtime.target, "_get_native_target"))
+                        if (can_nat_temp and hasattr(runtime.target, "_get_native_target"))
                         else None
                     )
                     if (
@@ -1542,8 +1678,17 @@ def generate_optimized(
                         and t_eng.can_run(emb, state)
                         and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
                     ):
-                        h, winners_nat = t_eng.step(emb, state, save_delta=False, score_mode=1)
-                        produced = [int(winners_nat[0])]
+                        if sampling:
+                            u0 = float(_m5_draw_uniforms_np(1, next_key())[0])
+                            h, tok_s = t_eng.step_sample(
+                                emb, state,
+                                temp=temp, min_p=min_p, top_p=top_p, top_k=top_k, u_val=u0,
+                                cert_allow_prune=can_prune_full, cert_log_margin=full_margin,
+                            )
+                            produced = [tok_s]
+                        else:
+                            h, winners_nat = t_eng.step(emb, state, save_delta=False, score_mode=1)
+                            produced = [int(winners_nat[0])]
                     else:
                         h = runtime.target.run(emb, state)
                         lg = _score_full_logits(
@@ -1737,10 +1882,14 @@ def generate_optimized(
                         else 0.45
                     )
                     verify_t0 = time.perf_counter()
+                    native_q_m5 = dmeta.get("native_q") if (not from_history and use_mtp) else None
+                    can_nat_v_samp = (not sampling) or (
+                        can_nat_temp and (is_lookup_proposal or native_q_m5 is not None)
+                    )
                     t_eng_v = (
                         runtime.target._get_native_target()
                         if (
-                            not sampling
+                            can_nat_v_samp
                             and hasattr(runtime.target, "_get_native_target")
                             and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
                         )
@@ -1770,27 +1919,67 @@ def generate_optimized(
                             _needs_cow_gdp=state._needs_cow_gdp,
                         )
                         state.cache = {}
-                        check, predictions = t_eng_v.step(
-                            candidate_embs,
-                            work,
-                            save_delta=has_gdp,
-                            mrsp_probs=mrsp_probs_cur,
-                            mrsp_tau=tau_cur,
-                            score_mode=1,
-                        )
-                        if has_gdp and work.journal is not None:
-                            work.journal["__native_target__"] = (t_eng_v, start_pos_v)
-                        t_actual = int(check.shape[1])
-                        if t_actual < orig_cand_len:
-                            mrsp_pruned += orig_cand_len - t_actual
-                            candidates = candidates[:t_actual]
-                            guesses = guesses[: t_actual - 1]
-                            candidate_embs = candidate_embs[:, :t_actual]
-                        depth = len(guesses)
-                        accepted = next(
-                            (i for i, g in enumerate(guesses) if g != predictions[i]), depth
-                        )
-                        produced = guesses[:accepted] + [int(predictions[accepted])]
+                        if sampling:
+                            u_acc_m5 = _m5_draw_uniforms_np(len(guesses), next_key())
+                            u_fin_m5 = float(_m5_draw_uniforms_np(1, next_key())[0])
+                            if is_lookup_proposal:
+                                d_mode_m5, q_sel_m5, q_cnt_m5, q_str_m5, q_ids_m5, q_prs_m5 = 0, None, None, 0, None, None
+                            else:
+                                assert native_q_m5 is not None
+                                d_mode_m5 = 1
+                                q_sel_m5, q_cnt_m5, q_str_m5, q_ids_m5, q_prs_m5 = native_q_m5
+                            check, produced, accepted = t_eng_v.step_verify_sampled(
+                                candidate_embs,
+                                work,
+                                temp=temp,
+                                min_p=min_p,
+                                top_p=top_p,
+                                top_k=top_k,
+                                proposals=guesses,
+                                draft_q_sel=q_sel_m5,
+                                draft_mode=d_mode_m5,
+                                draft_q_cnt=q_cnt_m5,
+                                draft_q_stride=q_str_m5,
+                                draft_q_ids_np=q_ids_m5,
+                                draft_q_probs_np=q_prs_m5,
+                                u_accept=u_acc_m5,
+                                u_final=u_fin_m5,
+                                save_delta=has_gdp,
+                                cert_allow_prune=can_prune_full,
+                                cert_log_margin=full_margin,
+                            )
+                            if has_gdp and work.journal is not None:
+                                work.journal["__native_target__"] = (t_eng_v, start_pos_v)
+                            t_actual = int(check.shape[1])
+                            if t_actual < orig_cand_len:
+                                mrsp_pruned += orig_cand_len - t_actual
+                                candidates = candidates[:t_actual]
+                                guesses = guesses[: t_actual - 1]
+                                candidate_embs = candidate_embs[:, :t_actual]
+                            depth = len(guesses)
+                        else:
+                            check, predictions = t_eng_v.step(
+                                candidate_embs,
+                                work,
+                                save_delta=has_gdp,
+                                mrsp_probs=mrsp_probs_cur,
+                                mrsp_tau=tau_cur,
+                                score_mode=1,
+                                extra_seeds=guesses,
+                            )
+                            if has_gdp and work.journal is not None:
+                                work.journal["__native_target__"] = (t_eng_v, start_pos_v)
+                            t_actual = int(check.shape[1])
+                            if t_actual < orig_cand_len:
+                                mrsp_pruned += orig_cand_len - t_actual
+                                candidates = candidates[:t_actual]
+                                guesses = guesses[: t_actual - 1]
+                                candidate_embs = candidate_embs[:, :t_actual]
+                            depth = len(guesses)
+                            accepted = next(
+                                (i for i, g in enumerate(guesses) if g != predictions[i]), depth
+                            )
+                            produced = guesses[:accepted] + [int(predictions[accepted])]
                         verify_s = time.perf_counter() - verify_t0
                     else:
                         check, work, has_gdp, gdp_backup = _verify_and_commit(

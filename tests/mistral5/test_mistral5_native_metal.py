@@ -731,6 +731,97 @@ def test_mistral5_native_target_streaming_fast_arena_ring_split_moe():
         eng.close()
 
 
+def test_mistral5_native_temp_sampling_mtp_and_target():
+    """Verify Mistral 5 Nano Metal 4 MTP draft_step_sample + Target step_sample / step_verify_sampled."""
+    from runtime_mlx.mistral5.speculative import nano_probabilities
+
+    rng = np.random.default_rng(1337)
+    dec_t, dh_t = _build_synthetic_target(rng, index_topk=16, use_arena=False)
+    eng_t = Mistral5NativeTargetEngine(dec_t, draft_head=dh_t)
+    assert eng_t.active and eng_t.has_lm_head
+
+    st_mlx = ModelState()
+    st_nat = ModelState()
+    x1 = _rand_bf16(rng, (1, 1, 3072), 0.25)
+    h_m = dec_t._layers(x1, st_mlx)
+    lg_m = dh_t.full_logits(h_m)[0, 0]
+    mx.eval(h_m, lg_m)
+    p_ref = np.asarray(nano_probabilities(lg_m, temp=1.0, min_p=0.005, top_p=1.0, top_k=0), dtype=np.float64)
+
+    # 1. Plain T=1 sampled target with Cert5p1 min_p pruning!
+    h_n, tok_s = eng_t.step_sample(
+        x1, st_nat,
+        temp=1.0, min_p=0.005, top_p=1.0, top_k=0, u_val=0.23,
+        cert_allow_prune=True, cert_log_margin=float(np.log(0.005)),
+    )
+    assert _cos(h_n, h_m) > 0.9998
+    assert p_ref[tok_s] > 0.0, f"Sampled token {tok_s} has zero reference prob!"
+
+    # 2. Target T=4 sampled verification with Cert5p1 extra_seeds + min_p pruning!
+    x4 = _rand_bf16(rng, (1, 4, 3072), 0.25)
+    h_m4 = dec_t._layers(x4, st_mlx)
+    lg_m4 = dh_t.full_logits(h_m4)[0]
+    mx.eval(h_m4, lg_m4)
+    p4_ref = np.asarray(nano_probabilities(lg_m4, temp=1.0, min_p=0.005, top_p=1.0, top_k=0), dtype=np.float64)
+    props = [int(np.argmax(p4_ref[j])) for j in range(3)]
+
+    h_n4, prod, acc = eng_t.step_verify_sampled(
+        x4, st_nat,
+        temp=1.0, min_p=0.005, top_p=1.0, top_k=0,
+        proposals=props,
+        draft_q_sel=None,
+        draft_mode=0,
+        draft_q_cnt=None,
+        draft_q_stride=0,
+        draft_q_ids_np=None,
+        draft_q_probs_np=None,
+        u_accept=np.array([0.001, 0.001, 0.001], dtype=np.float32),
+        u_final=0.37,
+        save_delta=True,
+        cert_allow_prune=True,
+        cert_log_margin=float(np.log(0.005)),
+    )
+    assert _cos(h_n4, h_m4) > 0.9998
+    assert len(prod) == acc + 1
+    assert prod[:acc] == props[:acc]
+    assert p4_ref[acc, prod[-1]] > 0.0
+    eng_t.close()
+
+    # 3. MTP draft_step_sample (ZERO 65K logits copy!)
+    dec_d, dh_d, hot_d, tmp_d = _build_synthetic_mtp(rng, index_topk=16, fp8_kv=True)
+    try:
+        eng_d = Mistral5NativeMtpEngine(dec_d, draft_head=dh_d, hot_embed=hot_d)
+        assert eng_d.active and eng_d.has_draft_head
+        sd_m = ModelState()
+        sd_n = ModelState()
+        hid1 = _rand_bf16(rng, (1, 1, 3072), 0.25)
+        emb1 = hot_d.lookup_gpu(mx.array([[5]], mx.int32))
+        hm_d = dec_d._draft(emb1, hid1, sd_m)
+        lg_d = dh_d.draft_logits(hm_d)[0, 0]
+        mx.eval(hm_d, lg_d)
+        pd_ref = np.asarray(nano_probabilities(lg_d, temp=0.9, min_p=0.05, top_p=1.0, top_k=0), dtype=np.float64)
+
+        hn_d, tok_d, p_d, qc_d, qids_d, qprs_d, lu_d = eng_d.draft_step_sample(
+            None, hid1, sd_n, token_id=5,
+            temp=0.9, min_p=0.05, top_p=1.0, top_k=0, u_val=0.41,
+            lookup_cand_ids=[1, 2, 3], lookup_inv_temp=1.0 / 0.9,
+        )
+        assert _cos(hn_d, hm_d) > 0.9998
+        pd_nat_ref = np.asarray(
+            nano_probabilities(dh_d.draft_logits(hn_d)[0, 0], temp=0.9, min_p=0.05, top_p=1.0, top_k=0),
+            dtype=np.float64,
+        )
+        assert pd_nat_ref[tok_d] > 0.0
+        assert abs(p_d - float(pd_nat_ref[tok_d])) < 2e-4
+        assert pd_ref[tok_d] > 0.0
+        assert abs(p_d - float(pd_ref[tok_d])) < 1e-2
+        assert 1 <= qc_d <= 1024
+        assert lu_d is not None and lu_d.shape == (3, 2)
+        eng_d.close()
+    finally:
+        tmp_d.cleanup()
+
+
 def test_mistral5_native_dag_isolation():
     code = (
         "import sys; import runtime_mlx.mistral5.native; "

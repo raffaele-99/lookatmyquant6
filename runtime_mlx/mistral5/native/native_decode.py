@@ -22,6 +22,7 @@ import numpy as np
 from ...common.native_metal import (
     NATIVE_METAL_DIR,
     LamqPtrView,
+    LamqSampleCfg,
     cache_dir,
     compile_objc_dylib,
     mx_ptr_view,
@@ -241,6 +242,9 @@ class M5TargetRunState(ctypes.Structure):
         ("has_mrsp", ctypes.c_int32),
         ("mrsp_tau", ctypes.c_float),
         ("mrsp_probs", ctypes.c_float * 16),
+        ("cert_allow_prune", ctypes.c_int32),
+        ("cert_log_margin", ctypes.c_float),
+        ("extra_seeds", ctypes.c_int32 * 8),
     ]
 
 
@@ -294,6 +298,10 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     lib.m5_mtp_invalidate_cache.restype = None
     lib.m5_mtp_last_gpu_ms.argtypes = [vp]
     lib.m5_mtp_last_gpu_ms.restype = ctypes.c_double
+    lib.m5_mtp_sample_scratch.argtypes = [
+        vp, ctypes.POINTER(LamqSampleCfg), f32p, u32p, f32p, u32p, u32p, f32p,
+    ]
+    lib.m5_mtp_sample_scratch.restype = i32
     lib.m5_mtp_kv_only_step.argtypes = [
         vp, u32, u32, LamqPtrView, LamqPtrView, ctypes.POINTER(M5DsaCacheViews)
     ]
@@ -322,6 +330,13 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     lib.m5_target_step.restype = i32
     lib.m5_target_commit_deltas.argtypes = [vp, u32, ctypes.POINTER(M5GdpCacheViews), u32]
     lib.m5_target_commit_deltas.restype = i32
+    lib.m5_target_sample_scratch.argtypes = [vp, ctypes.POINTER(LamqSampleCfg), f32p, u32p, f32p]
+    lib.m5_target_sample_scratch.restype = i32
+    lib.m5_target_verify_scratch.argtypes = [
+        vp, ctypes.POINTER(LamqSampleCfg), u32, u32p, f32p, u32, u32p, u32,
+        LamqPtrView, LamqPtrView, f32p, f32, u32p, u32p,
+    ]
+    lib.m5_target_verify_scratch.restype = i32
 
     _M5_LIB = lib
     return lib
@@ -847,6 +862,115 @@ class Mistral5NativeMtpEngine:
             and not state.live_idx
         )
 
+    def draft_step_sample(
+        self,
+        embeddings: mx.array | None,
+        hidden: mx.array,
+        state: Any,
+        *,
+        token_id: int | None = None,
+        temp: float,
+        min_p: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        u_val: float = 0.5,
+        lookup_cand_ids: list[int] | None = None,
+        lookup_inv_temp: float = 1.0,
+    ) -> tuple[mx.array, int, float, int, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Pure Metal 4 1-CB MTP draft step + GPU sampling on private `logits_scratch` (ZERO 65K copy!)."""
+        t = 1 if (embeddings is None) else int(embeddings.shape[1])
+        assert t == 1
+        use_hot = (
+            embeddings is None
+            and token_id is not None
+            and 0 <= int(token_id) < self.hot_embed_rows
+        )
+        if use_hot:
+            emb_view = LamqPtrView(0, 0)
+            emb_ref = None
+        else:
+            assert embeddings is not None
+            emb_ref = mx.contiguous(embeddings.astype(mx.bfloat16))
+            mx.eval(emb_ref)
+            emb_view = mx_ptr_view(emb_ref)
+
+        hid = mx.contiguous(hidden.astype(mx.bfloat16))
+        h_out = mx.empty((1, 1, int(self._c.dim)), mx.bfloat16)
+        mx.eval(hid, h_out)
+
+        c = self._c
+        pos = int(state.position)
+        cview, grew = _ensure_dsa_cache_buffers(
+            state, "mtp_layers.0.attention.", pos + 1, int(c.head_dim), int(c.index_dim), bool(c.mtp_fp8_kv)
+        )
+        self._sync_cache_generation(state, grew)
+
+        n_lu = len(lookup_cand_ids) if lookup_cand_ids else 0
+        lu_cands_arr = (ctypes.c_uint32 * max(1, n_lu))()
+        for idx_l in range(n_lu):
+            lu_cands_arr[idx_l] = int(lookup_cand_ids[idx_l])
+        lu_stats_np = np.empty((n_lu, 2), dtype=np.float32) if n_lu > 0 else None
+
+        rc = int(
+            self._lib.m5_mtp_step(
+                self._ptr,
+                1,
+                pos,
+                1 if use_hot else 0,
+                int(token_id or 0),
+                emb_view,
+                mx_ptr_view(hid),
+                ctypes.byref(cview),
+                mx_ptr_view(h_out),
+                3,
+                LamqPtrView(0, 0),
+                None,
+                None,
+                n_lu,
+                lu_cands_arr if n_lu > 0 else None,
+                ctypes.c_float(float(lookup_inv_temp)),
+                lu_stats_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if lu_stats_np is not None else None,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"m5_mtp_step(sample) failed (rc={rc})")
+        state.position = pos + 1
+
+        v_draft = int(self.draft_vocab_size)
+        eff_k = min(int(top_k), v_draft) if top_k > 0 else 0
+        u_arr = np.array([u_val], dtype=np.float32)
+        out_tok = np.zeros(1, dtype=np.uint32)
+        out_prob = np.zeros(1, dtype=np.float32)
+        out_q_cnt = np.zeros(1, dtype=np.uint32)
+        out_q_ids = np.zeros(1024, dtype=np.uint32)
+        out_q_prs = np.zeros(1024, dtype=np.float32)
+        cfg = LamqSampleCfg(
+            T=1,
+            V=v_draft,
+            temp=float(temp),
+            min_p=float(min_p),
+            top_p=float(top_p),
+            top_k=eff_k,
+            flags=4,  # inclusive_top_p=0 (Mistral <), write_sparse_q=1
+            n_parts=64,
+        )
+        rc_s = int(
+            self._lib.m5_mtp_sample_scratch(
+                self._ptr,
+                ctypes.byref(cfg),
+                u_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                out_tok.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                out_prob.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                out_q_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                out_q_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                out_q_prs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        if rc_s != 0:
+            raise RuntimeError(f"m5_mtp_sample_scratch failed (rc={rc_s})")
+        qc = int(out_q_cnt[0])
+        return h_out, int(out_tok[0]), float(out_prob[0]), qc, out_q_ids, out_q_prs, lu_stats_np
+
     def kv_only_step(self, embeddings: mx.array, hidden: mx.array, state: Any) -> bool:
         t = int(embeddings.shape[1])
         if not self.can_run(state, t) or int(embeddings.shape[0]) != 1:
@@ -1306,6 +1430,9 @@ class Mistral5NativeTargetEngine:
         mrsp_probs: list[float] | None = None,
         mrsp_tau: float = 0.45,
         score_mode: int = 0,
+        extra_seeds: list[int] | None = None,
+        cert_allow_prune: bool = True,
+        cert_log_margin: float = 0.0,
     ) -> tuple[mx.array, Any]:
         """Run all 40 target blocks in pure ObjC++/Metal 4.
 
@@ -1365,7 +1492,14 @@ class Mistral5NativeTargetEngine:
             use_c_pred=use_c_pred,
             has_mrsp=0,
             mrsp_tau=float(mrsp_tau),
+            cert_allow_prune=1 if cert_allow_prune else 0,
+            cert_log_margin=float(cert_log_margin),
         )
+        for k in range(8):
+            run.extra_seeds[k] = -1
+        if extra_seeds:
+            for k, sid in enumerate(extra_seeds[:8]):
+                run.extra_seeds[k] = int(sid)
         if (
             mrsp_probs is not None
             and save_delta
@@ -1414,6 +1548,133 @@ class Mistral5NativeTargetEngine:
         if score_mode == 2:
             return h_out, logits_mx
         return h_out, None
+
+    def step_sample(
+        self,
+        x: mx.array,
+        state: Any,
+        *,
+        temp: float,
+        min_p: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        u_val: float = 0.5,
+        cert_allow_prune: bool = False,
+        cert_log_margin: float = 0.0,
+    ) -> tuple[mx.array, int]:
+        """Pure Metal 4 T=1 target step + Cert5p1 pruning + GPU sampling (ZERO 262K host copy!)."""
+        h_out, _ = self.step(
+            x,
+            state,
+            save_delta=False,
+            score_mode=3,
+            cert_allow_prune=cert_allow_prune,
+            cert_log_margin=cert_log_margin,
+        )
+        u_arr = np.array([u_val], dtype=np.float32)
+        out_tok = np.zeros(1, dtype=np.uint32)
+        out_prob = np.zeros(1, dtype=np.float32)
+        cfg = LamqSampleCfg(
+            T=1,
+            V=int(self._c.vocab_size),
+            temp=float(temp),
+            min_p=float(min_p),
+            top_p=float(top_p),
+            top_k=int(top_k),
+            flags=0,
+            n_parts=64,
+        )
+        rc = int(
+            self._lib.m5_target_sample_scratch(
+                self._ptr,
+                ctypes.byref(cfg),
+                u_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                out_tok.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                out_prob.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"m5_target_sample_scratch failed (rc={rc})")
+        return h_out, int(out_tok[0])
+
+    def step_verify_sampled(
+        self,
+        x: mx.array,
+        state: Any,
+        *,
+        temp: float,
+        min_p: float,
+        top_p: float,
+        top_k: int,
+        proposals: list[int],
+        draft_q_sel: np.ndarray | None,
+        draft_mode: int,
+        draft_q_cnt: np.ndarray | None,
+        draft_q_stride: int,
+        draft_q_ids_np: np.ndarray | None,
+        draft_q_probs_np: np.ndarray | None,
+        u_accept: np.ndarray,
+        u_final: float,
+        save_delta: bool = True,
+        cert_allow_prune: bool = False,
+        cert_log_margin: float = 0.0,
+    ) -> tuple[mx.array, list[int], int]:
+        """Pure Metal 4 target verify + Cert5p1 (with draft seeds!) + exact GPU Leviathan rejection!"""
+        h_out, _ = self.step(
+            x,
+            state,
+            save_delta=save_delta,
+            score_mode=3,
+            extra_seeds=proposals,
+            cert_allow_prune=cert_allow_prune,
+            cert_log_margin=cert_log_margin,
+        )
+        T = int(h_out.shape[1])
+        K = T - 1
+        props = proposals[:K]
+        prop_u32 = np.ascontiguousarray(props, dtype=np.uint32)
+        qsel_f32 = np.ascontiguousarray(draft_q_sel[:K], dtype=np.float32) if draft_q_sel is not None else None
+        qcnt_u32 = np.ascontiguousarray(draft_q_cnt[:K], dtype=np.uint32) if draft_q_cnt is not None else None
+        qids_mx = mx.array(np.ascontiguousarray(draft_q_ids_np[:K], dtype=np.uint32)) if (draft_mode == 1 and draft_q_ids_np is not None) else None
+        qprs_mx = mx.array(np.ascontiguousarray(draft_q_probs_np[:K], dtype=np.float32)) if (draft_mode == 1 and draft_q_probs_np is not None) else None
+        if qids_mx is not None and qprs_mx is not None:
+            mx.eval(qids_mx, qprs_mx)
+        uacc_f32 = np.ascontiguousarray(u_accept[:K], dtype=np.float32)
+
+        cfg = LamqSampleCfg(
+            T=T,
+            V=int(self._c.vocab_size),
+            temp=float(temp),
+            min_p=float(min_p),
+            top_p=float(top_p),
+            top_k=int(top_k),
+            flags=0,
+            n_parts=64,
+        )
+        out_m = ctypes.c_uint32(0)
+        out_f = ctypes.c_uint32(0)
+        rc = int(
+            self._lib.m5_target_verify_scratch(
+                self._ptr,
+                ctypes.byref(cfg),
+                int(K),
+                prop_u32.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if K > 0 else None,
+                qsel_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if qsel_f32 is not None else None,
+                int(draft_mode),
+                qcnt_u32.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if qcnt_u32 is not None else None,
+                int(draft_q_stride),
+                mx_ptr_view(qids_mx),
+                mx_ptr_view(qprs_mx),
+                uacc_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if K > 0 else None,
+                ctypes.c_float(float(u_final)),
+                ctypes.byref(out_m),
+                ctypes.byref(out_f),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"m5_target_verify_scratch failed (rc={rc})")
+        acc = int(out_m.value)
+        return h_out, props[:acc] + [int(out_f.value)], acc
 
     def commit_deltas(self, state: Any, start_pos: int, count: int) -> None:
         """1-CB O(1) rollback of all 32 GDP layers to `count` accepted tokens."""

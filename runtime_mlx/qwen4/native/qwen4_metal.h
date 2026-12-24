@@ -388,6 +388,37 @@ int q4_engine_df2_propose(Q4NativeEngine *eng, const Q4DF2CacheDesc *cache, Q4DF
 int q4_engine_df2_sync_propose(Q4NativeEngine *eng, const Q4CacheDesc *target_cache, const Q4DF2CacheDesc *df2_cache, Q4DF2SyncProposeArgs *args);
 void q4_engine_clear_dynamic_maps(Q4NativeEngine *eng);
 
+/* Exact GPU sampling & Leviathan verification directly on eng->io_buf (zero MLX logits transfer!) */
+int q4_engine_sample_io_logits(
+    Q4NativeEngine *eng,
+    const LamqSampleCfg *cfg,
+    const float *u_sample,
+    uint32_t *out_tok,
+    float *out_prob,
+    const uint32_t *eval_tok,
+    float *out_eval_prob,
+    uint32_t *out_q_cnt,
+    uint32_t *out_q_ids,
+    float *out_q_probs
+);
+
+int q4_engine_verify_io_logits(
+    Q4NativeEngine *eng,
+    const LamqSampleCfg *cfg,
+    uint32_t K,
+    const uint32_t *proposals,
+    const float *draft_q_sel,
+    uint32_t draft_mode,
+    const uint32_t *draft_q_cnt,
+    uint32_t draft_q_stride,
+    LamqPtrView draft_q_ids_u32,
+    LamqPtrView draft_q_probs_f32,
+    const float *u_accept,
+    float u_final,
+    uint32_t *out_matches,
+    uint32_t *out_final_tok
+);
+
 double q4_engine_last_gpu_ms(const Q4NativeEngine *eng);
 uint64_t q4_engine_scratch_bytes(const Q4NativeEngine *eng);
 int q4_engine_test_topk(

@@ -6,6 +6,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -1715,11 +1716,45 @@ int arena_submit_candidates(
     int fd_ubc = a->layer_fds[next_layer_idx];
     int fd_dir = a->layer_dir_fds[next_layer_idx];
     const int64_t *foffs = a->layer_file_offs[next_layer_idx];
-    int submitted = 0;
 
-    for (int32_t i = 0; i < n_cand && submitted < max_submit; ++i) {
+    /* 1. Select up to `max_submit` absent candidates (preserving admission priority) */
+    int32_t sel_e[64];
+    int32_t n_sel = 0;
+    int32_t cap = max_submit;
+    if (cap > 64) cap = 64;
+    int32_t q_room = (MAX_LA_QUEUE - 8) - a->n_active_la;
+    if (q_room <= 0) return 0;
+    if (cap > q_room) cap = q_room;
+
+    for (int32_t i = 0; i < n_cand && n_sel < cap; ++i) {
         int e = cand_ids[i];
         if (e < 0 || e >= n_exp) continue;
+        int32_t k = next_layer_idx * MAX_EXPERTS + e;
+        if (a->entries[k].state != ST_ABSENT) continue;
+        bool dup = false;
+        for (int32_t s = 0; s < n_sel; ++s) {
+            if (sel_e[s] == e) { dup = true; break; }
+        }
+        if (!dup) sel_e[n_sel++] = e;
+    }
+    if (n_sel <= 0) return 0;
+
+    /* 2. Sort selected P1 lookahead reads by ascending file offset (sequential NVMe/APFS access) */
+    for (int32_t i = 1; i < n_sel; ++i) {
+        int32_t key_e = sel_e[i];
+        int64_t key_off = foffs[key_e];
+        int32_t j = i - 1;
+        while (j >= 0 && foffs[sel_e[j]] > key_off) {
+            sel_e[j + 1] = sel_e[j];
+            j--;
+        }
+        sel_e[j + 1] = key_e;
+    }
+
+    /* 3. Issue non-blocking UBC read-ahead hints + submit P1 pread jobs */
+    int submitted = 0;
+    for (int32_t i = 0; i < n_sel; ++i) {
+        int e = sel_e[i];
         int32_t k = next_layer_idx * MAX_EXPERTS + e;
         ExpertEntry *ent = &a->entries[k];
         if (ent->state != ST_ABSENT) continue;
@@ -1736,6 +1771,14 @@ int arena_submit_candidates(
         bool warm_reuse = (ent->freq >= 1.0f)
             || (a->pred.enabled && a->pred.online_freq[next_layer_idx][e] >= 1.0f);
         int use_fd = (a->dual_fd_decode && !warm_reuse) ? fd_dir : fd_ubc;
+#ifdef F_RDADVISE
+        if (!a->dry_run && use_fd == fd_ubc && fd_ubc >= 0) {
+            struct radvisory ra;
+            ra.ra_offset = (off_t)foffs[e];
+            ra.ra_count = (int)sz;
+            (void)fcntl(fd_ubc, F_RDADVISE, &ra);
+        }
+#endif
         void *dst = a->slab_base ? (void *)(a->slab_base + woff * 4ULL) : NULL;
         int32_t jid = submit_job(a, use_fd, foffs[e], dst, sz, k, next_layer_idx, 1);
         if (jid < 0) {

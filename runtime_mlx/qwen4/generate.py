@@ -54,6 +54,17 @@ if TYPE_CHECKING:
 _DRAFT_ID_MAPS: "weakref.WeakKeyDictionary[Any, dict[int, int]]" = weakref.WeakKeyDictionary()
 
 
+def _draw_uniforms_np(n: int, key: mx.array | None) -> np.ndarray:
+    """Draw `n` uniform float32 values in [0, 1) without MLX dispatch overhead when unseeded."""
+    if n <= 0:
+        return np.empty((0,), dtype=np.float32)
+    if key is None:
+        return np.random.random(n).astype(np.float32)
+    u = mx.random.uniform(shape=(n,), key=key)
+    mx.eval(u)
+    return np.asarray(u, dtype=np.float32)
+
+
 def _draft_vocab_id_map(model: "Qwen4MLXModel", draft_cache: tuple[mx.array, dict[int, int]] | None) -> dict[int, int] | None:
     """Return a cached `token_id -> local_draft_idx` mapping when draft vocabulary pruning is active."""
     if draft_cache is not None:
@@ -260,6 +271,11 @@ def _draft_block_native_mtp(
     k_d: int,
     *,
     remaining: int,
+    sampling: bool = False,
+    temp: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    next_key: Callable[[], mx.array | None] | None = None,
     confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None,
     short_cand: list[int] | None,
     short_gate_prob: float,
@@ -269,13 +285,14 @@ def _draft_block_native_mtp(
     eos_ids: set[int] | None,
     allow_tree: bool,
 ):
-    """ZERO-MLX single-CB Native Metal 4 MTP drafting (GPU embed lookup, io_wide_off stay-resident)."""
+    """ZERO-MLX single-CB Native Metal 4 MTP drafting (greedy AND temp > 0 GPU sampling)."""
     d_vids_np = model.lm_head.draft_vocab_ids_np
     assert d_vids_np is not None
+    d_vids_u32 = np.ascontiguousarray(d_vids_np, dtype=np.uint32)
     draft_cache = model.get_draft_embed_cache() if model.embed._gpu_dense is None else None
     id_map = _draft_vocab_id_map(model, draft_cache)
     rope_delta = int(getattr(d_kv, "rope_delta", 0))
-    want_tree = bool(allow_tree and remaining >= 2)
+    want_tree = bool(allow_tree and (not sampling) and remaining >= 2)
     k_base = min(k_d, remaining)
     k_max = min(confidence_policy.max_steps, remaining) if confidence_policy is not None else k_base
     meta: dict[str, Any] = {
@@ -290,6 +307,7 @@ def _draft_block_native_mtp(
         "spec_tree": None,
         "tree_kind": None,
         "hedge_lookup_branch": None,
+        "native_q": None,
     }
 
     valid_lookup: list[tuple[int, int, list[int], float, int]] = []
@@ -372,6 +390,8 @@ def _draft_block_native_mtp(
 
     t_d = next_id
     cum_conf_val = 1.0
+    nat_q_sel: list[float] = []
+    nat_q_rows: list[tuple[int, np.ndarray, np.ndarray]] = []
     for j in range(k_max):
         if j == 0:
             lg_np, top2 = nat_eng.mtp_step_fast(
@@ -381,25 +401,82 @@ def _draft_block_native_mtp(
                 row_off=(h_cur_io_row or 0),
                 rope_delta=rope_delta,
                 logits_mode=2,
+                compute_top2=(not sampling),
             )
         else:
             lg_np, top2 = nat_eng.mtp_step_fast(
                 t_d, None, d_kv, row_off=0, rope_delta=rope_delta, logits_mode=2,
+                compute_top2=(not sampling),
             )
         meta["steps_run"] += 1
-        l1, p1, l2, p2 = top2
-        tok_int = int(d_vids_np[l1])
+        out_v = int(lg_np.shape[1])
+        if sampling:
+            u_j = _draw_uniforms_np(1, next_key() if next_key is not None else None)
+            tok_loc, prob_sel, q_cnt, q_ids_loc, q_prs = nat_eng.sample_io_logits(
+                1, out_v, temp=temp, top_p=top_p, top_k=top_k, u_arr=u_j,
+                inclusive_top_p=True, write_sparse_q=True,
+            )
+            l1 = int(tok_loc[0])
+            p1 = float(prob_sel[0])
+            l2, p2 = l1, 0.0
+            tok_int = int(d_vids_np[l1])
+            assert q_cnt is not None and q_ids_loc is not None and q_prs is not None
+            qc = int(q_cnt[0])
+            if qc <= 1024:
+                q_full_ids = d_vids_u32[q_ids_loc[0, :qc]]
+                q_row_prs = q_prs[0, :qc].copy()
+            else:
+                # Rare >1024 flat distribution in draft vocab: build exact subset row on CPU
+                row_f = lg_np[0].astype(np.float64)
+                mx_r = float(row_f.max())
+                z_r = (row_f - mx_r) / float(temp)
+                if 0 < top_k < out_v:
+                    ord_r = np.argsort(-z_r, kind="stable")[:top_k]
+                    e_r = np.exp(z_r[ord_r])
+                    pr_r = e_r / e_r.sum()
+                    if 0.0 < top_p < 1.0:
+                        prior = np.concatenate([[0.0], np.cumsum(pr_r[:-1])])
+                        keep = prior <= top_p
+                        keep[0] = True
+                        pr_r = np.where(keep, pr_r, 0.0)
+                        pr_r /= pr_r.sum()
+                    q_full_ids = d_vids_u32[ord_r]
+                    q_row_prs = pr_r.astype(np.float32)
+                    qc = int(ord_r.size)
+                else:
+                    e_r = np.exp(z_r)
+                    pr_r = e_r / e_r.sum()
+                    if 0.0 < top_p < 1.0:
+                        ord_r = np.argsort(-z_r, kind="stable")
+                        pr_ord = pr_r[ord_r]
+                        prior = np.concatenate([[0.0], np.cumsum(pr_ord[:-1])])
+                        keep = prior <= top_p
+                        keep[0] = True
+                        n_k = int(keep.sum())
+                        pr_k = pr_ord[:n_k]
+                        pr_k = pr_k / pr_k.sum()
+                        q_full_ids = d_vids_u32[ord_r[:n_k]]
+                        q_row_prs = pr_k.astype(np.float32)
+                        qc = n_k
+                    else:
+                        q_full_ids = d_vids_u32
+                        q_row_prs = pr_r.astype(np.float32)
+                        qc = out_v
+        else:
+            l1, p1, l2, p2 = top2
+            tok_int = int(d_vids_np[l1])
         if j == 0 and want_tree:
             step0_top2 = (int(d_vids_np[l2]), float(p2))
 
         if j == 0 and (valid_lookup or (short_cand is not None and short_local_idx is not None)):
             row = lg_np[0]
+            inv_t_g = (1.0 / float(temp)) if sampling else 1.0
             chosen_span: list[int] | None = None
             if valid_lookup:
-                m_val = float(row[l1])
-                # Only compute full logsumexp if at least one candidate is within 8 nats of top1
-                c_vals = [float(row[item[4]]) for item in valid_lookup]
-                lse = m_val + float(np.log(np.sum(np.exp(row.astype(np.float64) - m_val))))
+                scaled_row = row.astype(np.float64) * inv_t_g if inv_t_g != 1.0 else row.astype(np.float64)
+                m_val = float(scaled_row.max()) if sampling else float(scaled_row[l1])
+                c_vals = [float(scaled_row[item[4]]) for item in valid_lookup]
+                lse = m_val + float(np.log(np.sum(np.exp(scaled_row - m_val))))
                 best_score = -1.0
                 best_item: tuple[int, int, list[int]] | None = None
                 best_hedge_score = -1.0
@@ -407,7 +484,7 @@ def _draft_block_native_mtp(
                 for b_idx, (mlen, ep, span, p_th, _) in enumerate(valid_lookup):
                     cv = c_vals[b_idx]
                     pr = float(np.exp(cv - lse))
-                    rk = int(np.sum(row > cv))
+                    rk = int(np.sum(scaled_row > cv))
                     passes_direct = (rk == 0) or (
                         rk < 3 and pr >= p_th and (not want_tree or pr >= 0.65)
                     )
@@ -427,13 +504,14 @@ def _draft_block_native_mtp(
                 elif best_hedge_item is not None:
                     hedge_cand = best_hedge_item
             elif short_cand is not None and short_local_idx is not None:
-                cv = float(row[short_local_idx])
-                rk = int(np.sum(row > cv))
+                scaled_row = row.astype(np.float64) * inv_t_g if inv_t_g != 1.0 else row.astype(np.float64)
+                cv = float(scaled_row[short_local_idx])
+                rk = int(np.sum(scaled_row > cv))
                 if rk == 0:
                     ok = True
                 elif rk < 3:
-                    m_val = float(row[l1])
-                    lse = m_val + float(np.log(np.sum(np.exp(row.astype(np.float64) - m_val))))
+                    m_val = float(scaled_row.max()) if sampling else float(scaled_row[l1])
+                    lse = m_val + float(np.log(np.sum(np.exp(scaled_row - m_val))))
                     ok = float(np.exp(cv - lse)) >= short_gate_prob
                 else:
                     ok = False
@@ -451,11 +529,14 @@ def _draft_block_native_mtp(
             d_kv.mark_anchor()
         t_d = tok_int
         draft_ids.append(t_d)
+        if sampling:
+            nat_q_sel.append(p1)
+            nat_q_rows.append((qc, q_full_ids, q_row_prs))
         if eos_ids is not None and t_d in eos_ids:
             break
         step_done = j + 1
         cum_conf_val *= float(p1)
-        if step_done == 1 and hedge_cand is None:
+        if step_done == 1 and not sampling and hedge_cand is None:
             grafted = _try_graft_nat(t_d, float(p1))
             if grafted is not None:
                 return grafted, None, [], [], None, meta
@@ -471,6 +552,24 @@ def _draft_block_native_mtp(
     else:
         if len(draft_ids) > k_base:
             meta["extended"] = True
+
+    if sampling and nat_q_rows:
+        k_act = len(nat_q_rows)
+        q_stride = max(1, max(r[0] for r in nat_q_rows))
+        q_cnt_arr = np.empty(k_act, dtype=np.uint32)
+        q_ids_2d = np.zeros((k_act, q_stride), dtype=np.uint32)
+        q_prs_2d = np.zeros((k_act, q_stride), dtype=np.float32)
+        for idx_q, (qc_i, qid_i, qpr_i) in enumerate(nat_q_rows):
+            q_cnt_arr[idx_q] = qc_i
+            q_ids_2d[idx_q, :qc_i] = qid_i
+            q_prs_2d[idx_q, :qc_i] = qpr_i
+        meta["native_q"] = (
+            np.array(nat_q_sel, dtype=np.float32),
+            q_cnt_arr,
+            q_stride,
+            q_ids_2d,
+            q_prs_2d,
+        )
 
     if want_tree and (hedge_cand is not None or step0_top2 is not None):
         built = _try_build_tree_nat(draft_ids)
@@ -509,7 +608,7 @@ def _draft_block(
     """Run learned MTP drafting with multi-branch lookup gating, Mid-Tree SA-IS grafting, Dinkelbach stopping, and compact trees."""
     if (
         wide
-        and not sampling
+        and ((not sampling) or (2.0**-126 <= temp <= 2.0**126))
         and model.lm_head.can_draft_vocab
         and model.lm_head._draft_cfg is not None
         and getattr(d_kv, "live_kv_mode", "off") == "off"
@@ -520,7 +619,8 @@ def _draft_block(
         if nat_eng is not None:
             return _draft_block_native_mtp(
                 model, drafter, nat_eng, d_kv, int(next_id), h_cur, h_cur_io_row, k_d,
-                remaining=remaining, confidence_policy=confidence_policy,
+                remaining=remaining, sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
+                next_key=next_key, confidence_policy=confidence_policy,
                 short_cand=short_cand, short_gate_prob=short_gate_prob,
                 lookup_cands=lookup_cands, lookup_obj=lookup_obj,
                 graft_limit=graft_limit, eos_ids=eos_ids, allow_tree=allow_tree,
@@ -1331,10 +1431,11 @@ def stream_qwen4(
             k_d = min(cur_draft_steps, remaining) if drafter is not None else 0
             if k_d <= 0:
                 prev_tok = next_id
+                can_nat_temp = (not sampling) or (2.0**-126 <= temp <= 2.0**126)
                 native_eng = (
                     model._get_native_engine()
                     if (
-                        not sampling
+                        can_nat_temp
                         and not has_vision_or_3d
                         and getattr(cache, "live_kv_mode", "off") == "off"
                         and hasattr(model, "_get_native_engine")
@@ -1342,7 +1443,13 @@ def stream_qwen4(
                     else None
                 )
                 if native_eng is not None:
-                    next_id = native_eng.forward_greedy_token(prev_tok, cache)
+                    if sampling:
+                        u_tok = float(_draw_uniforms_np(1, next_key())[0])
+                        next_id = native_eng.forward_sample_token(
+                            prev_tok, cache, temp=temp, top_p=top_p, top_k=top_k, u_val=u_tok,
+                        )
+                    else:
+                        next_id = native_eng.forward_greedy_token(prev_tok, cache)
                     if cache_active:
                         cached_tokens.append(prev_tok)
                         _maybe_capture_checkpoint()
@@ -1446,7 +1553,7 @@ def stream_qwen4(
                     fused_arg: tuple[Any, bool, int, int, mx.array | None] | None = None
                     fused_vids: list[int] | None = None
                     fused_nkeep = 0
-                    if df_nat_eng is not None and not sampling:
+                    if df_nat_eng is not None:
                         dflash_anc_emb = None
                         if pending_df2_sync is not None:
                             do_rb, n_k, s_pos, v_ids_p, aux_mx = pending_df2_sync
@@ -1560,10 +1667,18 @@ def stream_qwen4(
                 start_pos = cache.seen_tokens
                 verify_ids = list(spec_tree.tokens) if spec_tree is not None else ([next_id] + draft_ids)
                 v_np = np.array([verify_ids], dtype=np.int64)
+                native_q_pack = draft_meta.get("native_q") if (not from_history and not is_dflash2) else None
+                can_native_verify_samp = (
+                    (not sampling)
+                    or (
+                        (2.0**-126 <= temp <= 2.0**126)
+                        and (is_lookup_proposal or is_dflash2 or native_q_pack is not None)
+                    )
+                )
                 native_v_eng = (
                     model._get_native_engine()
                     if (
-                        not sampling
+                        can_native_verify_samp
                         and not has_vision_or_3d
                         and getattr(cache, "live_kv_mode", "off") == "off"
                         and hasattr(model, "_get_native_engine")
@@ -1741,10 +1856,56 @@ def stream_qwen4(
                     continue
                 # Preserve 4-row greedy rounding on wide lookup tiles; sampled & DFlash2 runs skip redundant tiling.
                 native_verify_toks: list[int] | None = None
+                native_sampled_res: tuple[list[int], int] | None = None
                 native_df2_io_aux = False
                 if native_v_eng is not None:
                     # Pass ids directly (zero mx.eval on concatenated verify_embs!)
-                    if is_dflash2:
+                    if sampling:
+                        u_acc = _draw_uniforms_np(k_d, next_key())
+                        u_fin = float(_draw_uniforms_np(1, next_key())[0])
+                        if is_lookup_proposal:
+                            d_mode, q_sel, q_cnt, q_stride, q_ids_2d, q_prs_2d = 0, None, None, 0, None, None
+                        elif is_dflash2:
+                            assert dflash_q_idxs is not None and dflash_q_probs is not None
+                            d_mode = 1
+                            q_ids_2d = np.ascontiguousarray(np.asarray(dflash_q_idxs, dtype=np.uint32))
+                            q_prs_2d = np.ascontiguousarray(np.asarray(dflash_q_probs, dtype=np.float32))
+                            q_stride = int(q_ids_2d.shape[1])
+                            q_cnt = np.full(k_d, q_stride, dtype=np.uint32)
+                            q_sel = np.zeros(k_d, dtype=np.float32)
+                            for j_s in range(k_d):
+                                hits = np.nonzero(q_ids_2d[j_s] == draft_ids[j_s])[0]
+                                q_sel[j_s] = float(q_prs_2d[j_s, int(hits[0])]) if hits.size > 0 else 0.0
+                        else:
+                            assert native_q_pack is not None
+                            d_mode = 1
+                            q_sel, q_cnt, q_stride, q_ids_2d, q_prs_2d = native_q_pack
+                        if is_dflash2:
+                            native_df2_io_aux = drafter._get_native_engine(model) is not None
+                            acc_s, n_m_s, v_h = native_v_eng.forward_verify_sampled(
+                                v_np, cache,
+                                temp=temp, top_p=top_p, top_k=top_k,
+                                proposals=draft_ids, draft_q_sel=q_sel, draft_mode=d_mode,
+                                draft_q_cnt=q_cnt, draft_q_stride=q_stride,
+                                draft_q_ids_np=q_ids_2d, draft_q_probs_np=q_prs_2d,
+                                u_accept=u_acc, u_final=u_fin,
+                                record_hist=True, aux_layer_ids=drafter.target_layer_ids,
+                                skip_aux_copy=native_df2_io_aux,
+                            )
+                        else:
+                            acc_s, n_m_s, v_h = native_v_eng.forward_verify_sampled(
+                                v_np, cache,
+                                temp=temp, top_p=top_p, top_k=top_k,
+                                proposals=draft_ids, draft_q_sel=q_sel, draft_mode=d_mode,
+                                draft_q_cnt=q_cnt, draft_q_stride=q_stride,
+                                draft_q_ids_np=q_ids_2d, draft_q_probs_np=q_prs_2d,
+                                u_accept=u_acc, u_final=u_fin,
+                                record_hist=True, return_hidden=True,
+                                return_wide_hidden=wide,
+                                skip_wide_copy=(native_mtp_eng is not None),
+                            )
+                        native_sampled_res = (acc_s, n_m_s)
+                    elif is_dflash2:
                         native_df2_io_aux = drafter._get_native_engine(model) is not None
                         native_verify_toks, v_h = native_v_eng.forward_verify_greedy(
                             v_np, cache, record_hist=True,
@@ -1780,7 +1941,11 @@ def stream_qwen4(
                                 inputs_embeds=verify_embs,
                             )
                 verify_calls += 1
-                if is_lookup_proposal and sampling:
+                if native_sampled_res is not None:
+                    accepted, n_match = native_sampled_res
+                    if generated + len(accepted) > max_tokens:
+                        accepted = accepted[: max(1, max_tokens - generated)]
+                elif is_lookup_proposal and sampling:
                     if use_sparse_samp:
                         pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)
                         accepted, n_match = _verify_deterministic_sparse(v_in[0, 1:], pi, pp, key=next_key())
@@ -1925,7 +2090,6 @@ def stream_qwen4(
                 df2_drafter_only_fuse = (
                     is_dflash2
                     and not native_df2_io_aux
-                    and not sampling
                     and not has_vision_or_3d
                     and getattr(cache, "live_kv_mode", "off") == "off"
                     and hasattr(drafter, "_get_native_engine")

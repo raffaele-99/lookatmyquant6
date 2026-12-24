@@ -21,6 +21,7 @@ from ...common.moe_stage import emit_moe_plan_metal_source, emit_unified_moe_met
 from ...common.native_metal import (
     NATIVE_METAL_DIR,
     LamqPtrView,
+    LamqSampleCfg,
     cache_dir,
     compile_objc_dylib,
     mx_ptr_view,
@@ -467,6 +468,36 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_df2_sync_propose.restype = ctypes.c_int
     lib.q4_engine_clear_dynamic_maps.argtypes = [vp]
     lib.q4_engine_clear_dynamic_maps.restype = None
+    lib.q4_engine_sample_io_logits.argtypes = [
+        vp,
+        ctypes.POINTER(LamqSampleCfg),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.q4_engine_sample_io_logits.restype = ctypes.c_int
+    lib.q4_engine_verify_io_logits.argtypes = [
+        vp,
+        ctypes.POINTER(LamqSampleCfg),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+        LamqPtrView,
+        LamqPtrView,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_float,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.q4_engine_verify_io_logits.restype = ctypes.c_int
     _Q4_LIB = lib
     return lib
 
@@ -1423,6 +1454,294 @@ class Qwen4NativeEngine:
         cache._native_rollback = None
         return int(fargs.argmax_out[0])
 
+    def sample_io_logits(
+        self,
+        T: int,
+        V: int,
+        *,
+        temp: float,
+        min_p: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        u_arr: np.ndarray,
+        inclusive_top_p: bool = True,
+        write_sparse_q: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """Sample `[T, V]` logits currently resident in `io_buf` directly on Metal 4 GPU (ZERO copy!)."""
+        u_f32 = np.ascontiguousarray(u_arr, dtype=np.float32)
+        out_tok = np.zeros(T, dtype=np.uint32)
+        out_prob = np.zeros(T, dtype=np.float32)
+        out_q_cnt = np.zeros(T, dtype=np.uint32) if write_sparse_q else None
+        out_q_ids = np.zeros((T, 1024), dtype=np.uint32) if write_sparse_q else None
+        out_q_probs = np.zeros((T, 1024), dtype=np.float32) if write_sparse_q else None
+        flags = (1 if inclusive_top_p else 0) | (4 if write_sparse_q else 0)
+        cfg = LamqSampleCfg(
+            T=int(T),
+            V=int(V),
+            temp=float(temp),
+            min_p=float(min_p),
+            top_p=float(top_p),
+            top_k=int(top_k),
+            flags=flags,
+            n_parts=64,
+        )
+        rc = self.lib.q4_engine_sample_io_logits(
+            self._handle,
+            ctypes.byref(cfg),
+            u_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_tok.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            out_prob.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            None,
+            None,
+            out_q_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if out_q_cnt is not None else None,
+            out_q_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if out_q_ids is not None else None,
+            out_q_probs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if out_q_probs is not None else None,
+        )
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_sample_io_logits failed (rc={rc})")
+        return out_tok, out_prob, out_q_cnt, out_q_ids, out_q_probs
+
+    def forward_sample_token(
+        self,
+        tok_id: int,
+        cache: "Qwen4CacheMLX",
+        *,
+        temp: float,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        u_val: float = 0.5,
+        pending_ple=None,
+    ) -> int:
+        """Pure Metal 4 T=1 sampled decode: forward + GPU top_k/top_p/min_p draw with ZERO MLX logits copy!"""
+        ids_np = np.array([[int(tok_id)]], dtype=np.int64)
+        start_pos = int(cache.seen_tokens)
+        end_pos = start_pos + 1
+        self._ensure_cache_ready(cache, end_pos, record_hist=False)
+
+        ple_u16: np.ndarray | None = None
+        for lyr in self.model._ple_layers:
+            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
+            if pending is not None:
+                emb_np, _, new_ctx = pending.result()
+            else:
+                prev = cache.ple_ctx.get(lyr.layer_idx)
+                emb_np, _, new_ctx = lyr.read_ple(ids_np, prev)
+            cache.ple_ctx[lyr.layer_idx] = new_ctx
+            f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
+            ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+        x_emb_u16: np.ndarray | None = None
+        x_emb_mx: mx.array | None = None
+        use_x_emb = 0
+        if self.model.embed._gpu_dense is None:
+            stream = self.model.embed._stream
+            if stream is not None and stream.dtype == "BF16":
+                x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
+            else:
+                x_emb_mx = mx.contiguous(self.model.embed.lookup_np(ids_np).astype(mx.bfloat16))
+                mx.eval(x_emb_mx)
+            use_x_emb = 1
+
+        cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
+        tok_arr = (ctypes.c_int32 * 8)()
+        tok_arr[0] = int(tok_id)
+        fargs = Q4ForwardArgs(
+            1, start_pos, 0, 2, use_x_emb, 0, tok_arr,
+            ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
+            ctypes.c_void_p(int(ple_u16.ctypes.data)) if ple_u16 is not None else None,
+            mx_ptr_view(x_emb_mx),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            0, 0,
+            LamqPtrView(0, 0),
+        )
+        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        del keep_c
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_forward(sample) failed (rc={rc})")
+        cache.seen_tokens = end_pos
+        cache._native_rollback = None
+        toks, _, _, _, _ = self.sample_io_logits(
+            1, int(self.model.lm_head.V),
+            temp=temp, min_p=min_p, top_p=top_p, top_k=top_k,
+            u_arr=np.array([u_val], dtype=np.float32),
+            inclusive_top_p=True,
+            write_sparse_q=False,
+        )
+        return int(toks[0])
+
+    def forward_verify_sampled(
+        self,
+        ids_np: np.ndarray,
+        cache: "Qwen4CacheMLX",
+        *,
+        temp: float,
+        top_p: float,
+        top_k: int,
+        proposals: list[int],
+        draft_q_sel: np.ndarray | None,
+        draft_mode: int,
+        draft_q_cnt: np.ndarray | None,
+        draft_q_stride: int,
+        draft_q_ids_np: np.ndarray | None,
+        draft_q_probs_np: np.ndarray | None,
+        u_accept: np.ndarray,
+        u_final: float,
+        min_p: float = 0.0,
+        record_hist: bool = True,
+        return_hidden: bool = False,
+        return_wide_hidden: bool = False,
+        inputs_embeds: mx.array | None = None,
+        aux_layer_ids: tuple[int, ...] | None = None,
+        skip_aux_copy: bool = False,
+        skip_wide_copy: bool = False,
+        pending_ple=None,
+    ) -> tuple[list[int], int, mx.array | None]:
+        """Pure Metal 4 sampled verification (`T=1..8`): 1-CB target forward + exact GPU Leviathan rejection!"""
+        T = int(ids_np.shape[1])
+        K = len(proposals)
+        assert T == K + 1
+        start_pos = int(cache.seen_tokens)
+        end_pos = start_pos + T
+        s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=record_hist)
+
+        ple_u16: np.ndarray | None = None
+        for lyr in self.model._ple_layers:
+            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
+            if pending is not None:
+                emb_np, prev_ctx, new_ctx = pending.result()
+            else:
+                prev = cache.ple_ctx.get(lyr.layer_idx)
+                emb_np, prev_ctx, new_ctx = lyr.read_ple(ids_np, prev)
+            cache.ple_ctx[lyr.layer_idx] = new_ctx
+            if record_hist:
+                cache.ple_ctx_hist[lyr.layer_idx] = np.concatenate([prev_ctx, ids_np], axis=1)
+            f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
+            ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+        x_emb_mx: mx.array | None = None
+        x_emb_u16: np.ndarray | None = None
+        use_x_emb = 0
+        if inputs_embeds is not None:
+            x_emb_mx = mx.contiguous(inputs_embeds.astype(mx.bfloat16))
+            mx.eval(x_emb_mx)
+            use_x_emb = 1
+        elif self.model.embed._gpu_dense is None:
+            stream = self.model.embed._stream
+            if stream is not None and stream.dtype == "BF16":
+                x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
+            else:
+                x_emb_mx = mx.contiguous(self.model.embed.lookup_np(ids_np).astype(mx.bfloat16))
+                mx.eval(x_emb_mx)
+            use_x_emb = 1
+
+        aux_mask = 0
+        aux_final = 0
+        aux_slots = 0
+        if aux_layer_ids is not None:
+            n_layers = len(self.model.layers)
+            for lid in aux_layer_ids:
+                cap_li = lid + 1
+                if cap_li < n_layers:
+                    aux_mask |= (1 << cap_li)
+                    aux_slots += 1
+                elif cap_li == n_layers:
+                    aux_final = 1
+                    aux_slots += 1
+
+        cdesc, keep_c = self._build_cache_desc(cache, s_alt, swap_rec=False)
+        tok_arr = (ctypes.c_int32 * 8)()
+        for t in range(T):
+            tok_arr[t] = int(ids_np[0, t])
+
+        fargs = Q4ForwardArgs(
+            T, start_pos, 1 if record_hist else 0, 2, use_x_emb, 0, tok_arr,
+            ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
+            ctypes.c_void_p(int(ple_u16.ctypes.data)) if ple_u16 is not None else None,
+            mx_ptr_view(x_emb_mx),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, T * 8192 * 2) if return_wide_hidden else LamqPtrView(0, 0),
+            LamqPtrView(0, T * 2048 * 2) if (return_hidden and not return_wide_hidden and aux_layer_ids is None) else LamqPtrView(0, 0),
+            aux_mask,
+            aux_final,
+            LamqPtrView(0, T * aux_slots * 2048 * 2) if aux_slots > 0 else LamqPtrView(0, 0),
+        )
+        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        del keep_c
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_forward(verify_sampled) failed (rc={rc})")
+
+        cache.seen_tokens = end_pos
+        if record_hist and s_alt is not None:
+            for li in list(s_alt.keys()):
+                cache.gdn_rec[li], s_alt[li] = s_alt[li], cache.gdn_rec[li]
+            cache._native_rollback = (self, start_pos, T)
+        else:
+            cache._native_rollback = None
+        cache._native_tree_commit = None
+
+        prop_u32 = np.ascontiguousarray(proposals, dtype=np.uint32)
+        qsel_f32 = np.ascontiguousarray(draft_q_sel, dtype=np.float32) if draft_q_sel is not None else None
+        qcnt_u32 = np.ascontiguousarray(draft_q_cnt, dtype=np.uint32) if draft_q_cnt is not None else None
+        qids_mx = mx.array(np.ascontiguousarray(draft_q_ids_np, dtype=np.uint32)) if (draft_mode == 1 and draft_q_ids_np is not None) else None
+        qprs_mx = mx.array(np.ascontiguousarray(draft_q_probs_np, dtype=np.float32)) if (draft_mode == 1 and draft_q_probs_np is not None) else None
+        if qids_mx is not None and qprs_mx is not None:
+            mx.eval(qids_mx, qprs_mx)
+        uacc_f32 = np.ascontiguousarray(u_accept, dtype=np.float32)
+
+        cfg = LamqSampleCfg(
+            T=T,
+            V=int(self.model.lm_head.V),
+            temp=float(temp),
+            min_p=float(min_p),
+            top_p=float(top_p),
+            top_k=int(top_k),
+            flags=1,
+            n_parts=64,
+        )
+        out_m = ctypes.c_uint32(0)
+        out_f = ctypes.c_uint32(0)
+        rc_v = self.lib.q4_engine_verify_io_logits(
+            self._handle,
+            ctypes.byref(cfg),
+            int(K),
+            prop_u32.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if K > 0 else None,
+            qsel_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if qsel_f32 is not None else None,
+            int(draft_mode),
+            qcnt_u32.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if qcnt_u32 is not None else None,
+            int(draft_q_stride),
+            mx_ptr_view(qids_mx),
+            mx_ptr_view(qprs_mx),
+            uacc_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if K > 0 else None,
+            ctypes.c_float(float(u_final)),
+            ctypes.byref(out_m),
+            ctypes.byref(out_f),
+        )
+        if rc_v != 0:
+            raise RuntimeError(f"q4_engine_verify_io_logits failed (rc={rc_v})")
+        n_match = int(out_m.value)
+        accepted = proposals[:n_match] + [int(out_f.value)]
+
+        if aux_layer_ids is not None:
+            if skip_aux_copy:
+                return accepted, n_match, None
+            aux_u16 = np.ctypeslib.as_array(
+                ctypes.cast(self.lib.q4_engine_io_aux_ptr(self._handle, aux_slots), ctypes.POINTER(ctypes.c_uint16)),
+                shape=(T, aux_slots * 2048),
+            )
+            return accepted, n_match, mx.array(aux_u16.copy()).view(mx.bfloat16)[None]
+        if return_wide_hidden:
+            if skip_wide_copy:
+                return accepted, n_match, None
+            return accepted, n_match, mx.array(self._io_wide_u16[:T]).view(mx.bfloat16)[None]
+        if return_hidden:
+            return accepted, n_match, mx.array(self._io_final_u16[:T]).view(mx.bfloat16)[None]
+        return accepted, n_match, None
+
     def forward_verify_greedy(
         self,
         ids_np: np.ndarray,
@@ -1973,6 +2292,7 @@ class Qwen4NativeEngine:
         row_off: int = 0,
         rope_delta: int = 0,
         logits_mode: int = 2,
+        compute_top2: bool = True,
     ) -> tuple[np.ndarray, tuple[int, float, int, float]]:
         """ZERO-MLX 1-CB MTP draft step (`T=1`): GPU embed lookup, reads/writes `io_wide_off` directly!"""
         start_pos = int(kv_cache.seen_tokens)
@@ -1996,7 +2316,7 @@ class Qwen4NativeEngine:
                 hw_view = mx_ptr_view(hw)
             keep_hw = hw
         args = Q4MTPArgs(
-            1, start_pos, int(rope_delta), 0, int(logits_mode), 1,
+            1, start_pos, int(rope_delta), 0, int(logits_mode), 1 if compute_top2 else 0,
             use_gpu, use_io_hw, int(row_off), t_arr, tok_cpu_ptr,
             LamqPtrView(0, 0), hw_view,
         )

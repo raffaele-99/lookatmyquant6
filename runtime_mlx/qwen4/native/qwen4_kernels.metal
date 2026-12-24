@@ -1854,6 +1854,75 @@ kernel void q4_moe_reduce_bf16(
     m_out[(ulong)t * 2048u + j] = (bfloat)((float)(bfloat)acc + (float)sh);
 }
 
+// FUSED MoE Reduce + Gated Shared Add + Post-MLP HC Residual Combine + Optional Next Group-2048 RMSNorm!
+// Eliminates 40 kernel launches + 40 full-GPU barriers + m_out DRAM round-trip per forward!
+// Bit-exact match to `q4_moe_reduce_bf16` -> `q4_hc_combine_norm_2048`.
+// Grid: (T * 4, 1, 1), TG: (256, 1, 1).
+kernel void q4_moe_reduce_hc_combine_norm_bf16(
+    const device float*  dn_out     [[buffer(0)]], // [T * 8, 2048]
+    const device float*  top_w      [[buffer(1)]], // [T, 8]
+    const device bfloat* sh_dn      [[buffer(2)]], // [T, 2048]
+    const device bfloat* sh_gate    [[buffer(3)]], // [T, 1]
+    const device bfloat* hyper_in   [[buffer(4)]], // [T, 8192]
+    const device bfloat* inj        [[buffer(5)]], // [T, 4]
+    const device bfloat* norm_w     [[buffer(6)]], // [8192]
+    device bfloat*       h_out      [[buffer(7)]], // [T, 8192]
+    device bfloat*       h_norm_out [[buffer(8)]], // [T, 8192]
+    constant Q4Dims&     cfg        [[buffer(9)]], // a=T, b=has_next_norm
+    uint blk  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint t = blk >> 2u;
+    if (t >= cfg.a) return;
+    const uint c = blk & 3u;
+    const float inj_v = (float)inj[t * 4u + c];
+    const ulong h_off = (ulong)blk * 2048u;
+    const ulong d_off = (ulong)t * 2048u;
+    const ulong base_slot = (ulong)t * 8u;
+
+    const float sig = 1.0f / (1.0f + metal::precise::exp(-(float)sh_gate[t]));
+    float tw[8];
+    #pragma unroll
+    for (uint e = 0u; e < 8u; ++e) tw[e] = top_w[base_slot + e];
+
+    float vals[8];
+    float ss = 0.0f;
+    #pragma unroll
+    for (uint k = 0u; k < 8u; ++k) {
+        const uint idx = tid + k * 256u;
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint e = 0u; e < 8u; ++e) {
+            acc = fma(dn_out[(base_slot + e) * 2048u + idx], tw[e], acc);
+        }
+        const bfloat sh = (bfloat)((float)sh_dn[d_off + idx] * sig);
+        const bfloat delta = (bfloat)((float)(bfloat)acc + (float)sh);
+        const bfloat vb = (bfloat)((float)hyper_in[h_off + idx] + (float)delta * inj_v);
+        h_out[h_off + idx] = vb;
+        const float vf = (float)vb;
+        vals[k] = vf;
+        ss = fma(vf, vf, ss);
+    }
+    if (cfg.b != 0u) {
+        threadgroup float red[8];
+        ss = simd_sum(ss);
+        if (lane == 0u) red[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) tot += red[i];
+        const float inv = metal::precise::rsqrt(tot * (1.0f / 2048.0f) + 1e-6f);
+        const ulong w_off = (ulong)c * 2048u;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            const uint idx = tid + k * 256u;
+            h_norm_out[h_off + idx] = (bfloat)(vals[k] * inv * (1.0f + (float)norm_w[w_off + idx]));
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 9. LM Head Scatter / Inverse Permutation: [y_fp16(M0) | y_stage(M1)] -> logits[T, V]
 // ----------------------------------------------------------------------------
@@ -2255,13 +2324,13 @@ kernel void q4_moe_plan_f456(
         uint tot = 0u;
         #pragma unroll
         for (uint s = 0u; s < 8u; ++s) tot += tg_wsum[tid][s];
-        // TGs per unit (sg=4):
-        //   c1 (0..5): GU f4=32(rps8), f5=128(rps2), f6=64(rps4); DN f4/f5/f6=16(rps8,lpr8)
-        //   cm (6..11): GU f4/f5/f6=64 (2x2 rows/sg), DN f4/f5/f6=32 (4x2 rows/half-sg -> 4x fewer TGs!)
-        uint mult = 16u;
-        if (tid == 0u || tid >= 9u) mult = 32u;
-        else if (tid == 2u || (tid >= 6u && tid <= 8u)) mult = 64u;
-        else if (tid == 1u) mult = 128u;
+        // TGs per unit:
+        //   c1 (0..5, SG=8 / 256 threads): GU f4=16(rps8), f5=16(rps8), f6=32(rps4); DN f4/f5/f6=8(rps8,lpr8)
+        //   cm (6..11, SG=4 / 128 threads): GU f4/f5/f6=64 (2x2 rows/sg), DN f4/f5/f6=32 (4x2 rows/half-sg)
+        uint mult = 8u;
+        if (tid == 0u || tid == 1u) mult = 16u;
+        else if (tid == 2u || tid >= 9u) mult = 32u;
+        else if (tid >= 6u && tid <= 8u) mult = 64u;
         out[tid * 4u + 0u] = tot * mult;
         out[tid * 4u + 1u] = 1u;
         out[tid * 4u + 2u] = 1u;
@@ -2413,10 +2482,10 @@ kernel void q4_router_top8_plan_f456(
         uint tot = 0u;
         #pragma unroll
         for (uint s = 0u; s < 8u; ++s) tot += tg_wsum[tid][s];
-        uint mult = 16u;
-        if (tid == 0u || tid >= 9u) mult = 32u;
-        else if (tid == 2u || (tid >= 6u && tid <= 8u)) mult = 64u;
-        else if (tid == 1u) mult = 128u;
+        uint mult = 8u;
+        if (tid == 0u || tid == 1u) mult = 16u;
+        else if (tid == 2u || tid >= 9u) mult = 32u;
+        else if (tid >= 6u && tid <= 8u) mult = 64u;
         out[tid * 4u + 0u] = tot * mult;
         out[tid * 4u + 1u] = 1u;
         out[tid * 4u + 2u] = 1u;
@@ -2461,16 +2530,16 @@ kernel void q4_router_top8_plan_f456(
     }
 }
 
-// --- GU (n=2048, m=1024), 32 lanes/row, sg=4 (128 threads/TG) ---
-// Single-slot (cnt==1, works for ALL T=1..8 via tr0 = sl0 >> 3u!): ZERO spills, 76 GB/s!
+// --- GU (n=2048, m=1024), 32 lanes/row, sg=8 (256 threads/TG -> +17% on M6!) ---
+// Single-slot (cnt==1, works for ALL T=1..8 via tr0 = sl0 >> 3u!): RPS=8 -> 16 TGs/unit!
 kernel void q4_moe_gu_r2_t1(
     const device half* x [[buffer(0)]], const device uint* codes [[buffer(1)]], const device half* scales [[buffer(2)]],
     const device uint* exp_code_off [[buffer(3)]], const device uint* exp_scale_off [[buffer(4)]],
     const device Q4F128Half8* F2 [[buffer(5)]], const device uint4* units [[buffer(6)]], device float* y [[buffer(7)]],
     uint tg [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint u = tg >> 5u;
-    const uint r0 = (((tg & 31u) << 2u) + simd) * 8u;
+    const uint u = tg >> 4u;
+    const uint r0 = (((tg & 15u) << 3u) + simd) * 8u;
     const uint4 uv = units[u];
     const uint eid = uv.x, sl0 = uv.z & 0xFFu;
     const device uint4* ec4 = (const device uint4*)(codes + exp_code_off[eid]);
@@ -2585,15 +2654,15 @@ kernel void q4_moe_gu_r2_g(
     }
 }
 
-// rtr3 GU: RPS=2 -> 128 TGs/unit
+// rtr3 GU: SG=8 (256 threads/TG), RPS=8 -> 16 TGs/unit (down from 128 TGs/unit!) + SWP prefetch!
 kernel void q4_moe_gu_r3_t1(
     const device half* x [[buffer(0)]], const device uint* codes [[buffer(1)]], const device half* scales [[buffer(2)]],
     const device uint* exp_code_off [[buffer(3)]], const device uint* exp_scale_off [[buffer(4)]],
     const device half2* G3 [[buffer(5)]], const device uint4* units [[buffer(6)]], device float* y [[buffer(7)]],
     uint tg [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint u = tg >> 7u;
-    const uint r0 = (((tg & 127u) << 2u) + simd) * 2u;
+    const uint u = tg >> 4u;
+    const uint r0 = (((tg & 15u) << 3u) + simd) * 8u;
     const uint4 uv = units[u];
     const uint eid = uv.x, sl0 = uv.z & 0xFFu;
     const device uint* ec = codes + exp_code_off[eid];
@@ -2603,10 +2672,15 @@ kernel void q4_moe_gu_r3_t1(
     #pragma unroll
     for (uint q = 0u; q < 16u; ++q) xv[q] = xp[q];
     const uint w_off = (31u - lane) * 6u;
-    for (uint r = 0u; r < 2u; ++r) {
+    const device uint* p0 = ec + (ulong)r0 * 192u + w_off;
+    uint nw0 = p0[0], nw1 = p0[1], nw2 = p0[2], nw3 = p0[3], nw4 = p0[4], nw5 = p0[5];
+    for (uint r = 0u; r < 8u; ++r) {
         const uint row = r0 + r;
-        const device uint* p = ec + (ulong)row * 192u + w_off;
-        const uint w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3], w4 = p[4], w5 = p[5];
+        const uint w0 = nw0, w1 = nw1, w2 = nw2, w3 = nw3, w4 = nw4, w5 = nw5;
+        if (r < 7u) {
+            const device uint* pn = ec + (ulong)(row + 1u) * 192u + w_off;
+            nw0 = pn[0]; nw1 = pn[1]; nw2 = pn[2]; nw3 = pn[3]; nw4 = pn[4]; nw5 = pn[5];
+        }
         const uint w6 = (lane == 0u) ? 0u : simd_shuffle_up(w0, 1u);
         float4 acc = float4(0.0f);
         #pragma unroll
@@ -2696,15 +2770,15 @@ kernel void q4_moe_gu_r3_g(
     }
 }
 
-// rtr4 GU: RPS=4 -> 64 TGs/unit
+// rtr4 GU: SG=8 (256 threads/TG), RPS=4 -> 32 TGs/unit
 kernel void q4_moe_gu_r4_t1(
     const device half* x [[buffer(0)]], const device uint* codes [[buffer(1)]], const device half* scales [[buffer(2)]],
     const device uint* exp_code_off [[buffer(3)]], const device uint* exp_scale_off [[buffer(4)]],
     const device half* L4 [[buffer(5)]], const device uint4* units [[buffer(6)]], device float* y [[buffer(7)]],
     uint tg [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint u = tg >> 6u;
-    const uint r0 = (((tg & 63u) << 2u) + simd) * 4u;
+    const uint u = tg >> 5u;
+    const uint r0 = (((tg & 31u) << 3u) + simd) * 4u;
     const uint4 uv = units[u];
     const uint eid = uv.x, sl0 = uv.z & 0xFFu;
     const device uint4* ec4 = (const device uint4*)(codes + exp_code_off[eid]);
@@ -2825,8 +2899,8 @@ kernel void q4_moe_dn_r2_t1(
     uint tg [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint hw = lane >> 3u, hl = lane & 7u;
-    const uint u = tg >> 4u;
-    const uint r0 = (((tg & 15u) << 4u) + (simd << 2u) + hw) * 8u;
+    const uint u = tg >> 3u;
+    const uint r0 = (((tg & 7u) << 5u) + (simd << 2u) + hw) * 8u;
     const uint4 uv = units[u];
     const uint eid = uv.x, sl0 = uv.z & 0xFFu;
     const device uint4* ec4 = (const device uint4*)(codes + exp_code_off[eid]);
@@ -2957,8 +3031,8 @@ kernel void q4_moe_dn_r3_t1(
     uint tg [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint hw = lane >> 3u, hl = lane & 7u;
-    const uint u = tg >> 4u;
-    const uint r0 = (((tg & 15u) << 4u) + (simd << 2u) + hw) * 8u;
+    const uint u = tg >> 3u;
+    const uint r0 = (((tg & 7u) << 5u) + (simd << 2u) + hw) * 8u;
     const uint4 uv = units[u];
     const uint eid = uv.x, sl0 = uv.z & 0xFFu;
     const device uint* ec = codes + exp_code_off[eid];
@@ -3069,8 +3143,8 @@ kernel void q4_moe_dn_r4_t1(
     uint tg [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint hw = lane >> 3u, hl = lane & 7u;
-    const uint u = tg >> 4u;
-    const uint r0 = (((tg & 15u) << 4u) + (simd << 2u) + hw) * 8u;
+    const uint u = tg >> 3u;
+    const uint r0 = (((tg & 7u) << 5u) + (simd << 2u) + hw) * 8u;
     const uint4 uv = units[u];
     const uint eid = uv.x, sl0 = uv.z & 0xFFu;
     const device uint4* ec4 = (const device uint4*)(codes + exp_code_off[eid]);

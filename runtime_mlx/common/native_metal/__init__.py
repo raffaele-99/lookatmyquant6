@@ -4,6 +4,7 @@ from __future__ import annotations
 from .loader import (
     NATIVE_METAL_DIR,
     LamqPtrView,
+    LamqSampleCfg,
     cache_dir,
     compile_objc_dylib,
     get_common_metal_ctx,
@@ -15,6 +16,7 @@ from .loader import (
 __all__ = [
     "NATIVE_METAL_DIR",
     "LamqPtrView",
+    "LamqSampleCfg",
     "cache_dir",
     "compile_objc_dylib",
     "get_common_metal_ctx",

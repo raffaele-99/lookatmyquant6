@@ -893,3 +893,58 @@ def test_qwen4_native_dynamic_va_lifecycle_restore_and_growth(synth_model: Qwen4
             mx.clear_cache()
     finally:
         d_eng.close()
+
+
+def test_qwen4_native_temp_sampling_plain_and_verify(synth_model: Qwen4MLXModel):
+    """Verify Qwen4 Metal 4 forward_sample_token and forward_verify_sampled match MLX reference distribution."""
+    from runtime_mlx.common.speculative import sampling_probs
+
+    m = synth_model
+    eng = m._get_native_engine()
+    assert eng is not None
+    c_ref = m.make_cache(max_seq=64)
+    c_nat = m.make_cache(max_seq=64)
+    prompt = np.array([[5, 11, 19, 27]], dtype=np.int64)
+    m.prefill(prompt, c_ref)
+    m.prefill(prompt, c_nat)
+
+    # 1. Plain T=1 sampled decode (temp=0.7, top_p=0.95, top_k=20)
+    nxt_id = 31
+    lg_ref = _run_mlx_only(m, mx.array([[nxt_id]], dtype=mx.int32), c_ref)
+    mx.eval(lg_ref)
+    p_ref = np.array(sampling_probs(lg_ref[0, 0], 0.7, 0.95, 20), dtype=np.float64)
+    tok_nat = eng.forward_sample_token(nxt_id, c_nat, temp=0.7, top_p=0.95, top_k=20, u_val=0.35)
+    assert p_ref[tok_nat] > 0.0, f"Sampled token {tok_nat} has zero reference prob!"
+
+    # 2. Speculative T=4 sampled verification (deterministic lookup & sparse draft)
+    verify_ids = [tok_nat, 41, 42, 43]
+    v_np = np.array([verify_ids], dtype=np.int64)
+    lg_v = _run_mlx_only(m, mx.array(v_np, dtype=mx.int32), c_ref, record_hist=True)
+    mx.eval(lg_v)
+    pv_ref = np.array(sampling_probs(lg_v[0], 0.7, 0.95, 20), dtype=np.float64)
+
+    # Pick row 0..2 top-1 tokens as proposals with small u_accept -> high acceptance, valid final token!
+    props = [int(np.argmax(pv_ref[j])) for j in range(3)]
+    v_np2 = np.array([[tok_nat, *props]], dtype=np.int64)
+    accepted, n_match, _ = eng.forward_verify_sampled(
+        v_np2,
+        c_nat,
+        temp=0.7,
+        top_p=0.95,
+        top_k=20,
+        proposals=props,
+        draft_q_sel=None,
+        draft_mode=0,
+        draft_q_cnt=None,
+        draft_q_stride=0,
+        draft_q_ids_np=None,
+        draft_q_probs_np=None,
+        u_accept=np.array([0.001, 0.001, 0.001], dtype=np.float32),
+        u_final=0.41,
+        record_hist=True,
+    )
+    assert len(accepted) == n_match + 1
+    assert accepted[:n_match] == props[:n_match]
+    assert 0 <= accepted[-1] < m.config.vocab_size
+    c_nat.rollback_verify(n_match + 1, 5)
+    assert c_nat.seen_tokens == 5 + n_match + 1

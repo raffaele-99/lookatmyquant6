@@ -24,6 +24,19 @@ class LamqPtrView(ctypes.Structure):
     _fields_ = [("ptr", ctypes.c_uint64), ("nbytes", ctypes.c_uint64)]
 
 
+class LamqSampleCfg(ctypes.Structure):
+    _fields_ = [
+        ("T", ctypes.c_uint32),
+        ("V", ctypes.c_uint32),
+        ("temp", ctypes.c_float),
+        ("min_p", ctypes.c_float),
+        ("top_p", ctypes.c_float),
+        ("top_k", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("n_parts", ctypes.c_uint32),
+    ]
+
+
 def native_metal_enabled() -> bool:
     """Return True when running on macOS arm64 with native Metal 4 decode enabled."""
     if os.environ.get("LAMQ_DISABLE_NATIVE_METAL", "0").strip().lower() in ("1", "true", "yes", "on"):
@@ -138,17 +151,57 @@ def load_common_metal_lib() -> ctypes.CDLL | None:
     lib.lamq_metal_compile_source.restype = ctypes.c_int
     lib.lamq_metal_has_kernel.argtypes = [vp, ctypes.c_char_p]
     lib.lamq_metal_has_kernel.restype = ctypes.c_int
+    lib.lamq_metal_supports_metal4.argtypes = [vp]
+    lib.lamq_metal_supports_metal4.restype = ctypes.c_int
     lib.lamq_metal_save_archive.argtypes = [vp]
     lib.lamq_metal_save_archive.restype = ctypes.c_int
     lib.lamq_metal_last_gpu_ms.argtypes = [vp]
     lib.lamq_metal_last_gpu_ms.restype = ctypes.c_double
     lib.lamq_metal_scratch_bytes.argtypes = [vp]
     lib.lamq_metal_scratch_bytes.restype = ctypes.c_uint64
+    lib.lamq_metal_sample_logits_f32.argtypes = [
+        vp,
+        ctypes.POINTER(LamqSampleCfg),
+        LamqPtrView,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.lamq_metal_sample_logits_f32.restype = ctypes.c_int
+    lib.lamq_metal_verify_sampled_f32.argtypes = [
+        vp,
+        ctypes.POINTER(LamqSampleCfg),
+        LamqPtrView,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+        LamqPtrView,
+        LamqPtrView,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_float,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.lamq_metal_verify_sampled_f32.restype = ctypes.c_int
     lib.lamq_metal_test_qlinear.argtypes = [
         vp, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
         LamqPtrView, LamqPtrView, LamqPtrView, LamqPtrView, LamqPtrView,
     ]
     lib.lamq_metal_test_qlinear.restype = ctypes.c_int
+    lib.lamq_metal_test_nax_gemm.argtypes = [
+        vp, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        LamqPtrView, LamqPtrView, LamqPtrView, LamqPtrView, LamqPtrView,
+    ]
+    lib.lamq_metal_test_nax_gemm.restype = ctypes.c_int
     lib.lamq_metal_test_lm_bucket.argtypes = [
         vp, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
         LamqPtrView, LamqPtrView, LamqPtrView, LamqPtrView, LamqPtrView,

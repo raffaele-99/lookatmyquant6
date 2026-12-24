@@ -1,4 +1,8 @@
 #include <metal_stdlib>
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 // ============================================================================
@@ -1499,3 +1503,1249 @@ kernel void lamq_top2_prob_f32(
         out_prob[t * 2u + 1u] = metal::precise::exp(g_b2 - m) * inv;
     }
 }
+
+// ============================================================================
+// 9. Exact Metal 4 GPU Sampling (temp / min_p / top_p / top_k) &
+//    Lossless Leviathan Speculative Verification + Residual Sampling
+// ============================================================================
+struct LamqSampleParams {
+    uint  T;
+    uint  V;
+    float temp;
+    float min_p;
+    float top_p;
+    uint  top_k;
+    uint  flags;      // bit0: inclusive_top_p (1=Qwen4 <=, 0=Mistral <); bit1: has_forbid; bit2: write_sparse_q; bit3: has_eval_tok
+    uint  n_parts;    // 64
+};
+
+// Order-preserving float32 <-> uint32 bijective key (NaN/inf handled cleanly; higher float -> higher uint)
+inline uint lamq_f32_to_ord(float f) {
+    uint u = as_type<uint>(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+inline float lamq_ord_to_f32(uint k) {
+    uint u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
+    return as_type<float>(u);
+}
+
+// Pass 1: Multi-TG max logit per chunk (Grid: (n_parts, T, 1), TG: (256, 1, 1)).
+kernel void lamq_sample_max_part_f32(
+    const device float* logits     [[buffer(0)]],
+    const device uint*  forbid_tok [[buffer(1)]],
+    device float*       part_max   [[buffer(2)]], // [T * n_parts]
+    constant LamqSampleParams& sp  [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint2 tid2  [[thread_position_in_threadgroup]],
+    uint  sg    [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]]
+) {
+    const uint tid = tid2.x;
+    const uint blk = tg_id.x;
+    const uint t = tg_id.y;
+    if (t >= sp.T) return;
+    const uint V = sp.V;
+    const uint n_parts = sp.n_parts;
+    const uint chunk = (V + n_parts - 1u) / n_parts;
+    const uint lo = blk * chunk;
+    const uint hi = min(V, lo + chunk);
+    const bool has_forbid = (sp.flags & 2u) != 0u;
+    const uint ftok = has_forbid ? forbid_tok[t] : 0xFFFFFFFFu;
+    const device float* row = logits + (ulong)t * V;
+
+    float best = -INFINITY;
+    for (uint i = lo + tid; i < hi; i += 256u) {
+        if (i == ftok) continue;
+        float v = row[i];
+        if (v > best) best = v;
+    }
+    float sm = simd_max(best);
+    threadgroup float tg_m[8];
+    if (lane == 0u) tg_m[sg] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float gm = tg_m[0];
+        #pragma unroll
+        for (uint s = 1u; s < 8u; ++s) gm = max(gm, tg_m[s]);
+        part_max[t * n_parts + blk] = gm;
+    }
+}
+
+// Pass 1B: Reduce chunk maxes -> row_max[T] and zero atomic cand_cnt[T] + need_radix[T].
+// Grid: (T, 1, 1), TG: (64, 1, 1).
+kernel void lamq_sample_max_reduce_f32(
+    const device float* part_max   [[buffer(0)]],
+    device float*       row_max    [[buffer(1)]],
+    device uint*        cand_cnt   [[buffer(2)]],
+    device uint*        need_radix [[buffer(3)]],
+    constant LamqSampleParams& sp  [[buffer(4)]],
+    uint t    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (t >= sp.T) return;
+    const uint n_parts = sp.n_parts;
+    float v = (tid < n_parts) ? part_max[t * n_parts + tid] : -INFINITY;
+    float sm = simd_max(v);
+    threadgroup float tg_m[2];
+    if (lane == 0u) tg_m[sg] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        row_max[t] = max(tg_m[0], tg_m[1]);
+        cand_cnt[t] = 0u;
+        need_radix[t] = 0u;
+    }
+}
+
+// Pass 2: Compute chunk exp sums + collect fast candidates (z >= max(log_min_p, -10.5f), cap 1024/row).
+// Grid: (n_parts, T, 1), TG: (256, 1, 1).
+kernel void lamq_sample_collect_part_f32(
+    const device float* logits     [[buffer(0)]],
+    const device uint*  forbid_tok [[buffer(1)]],
+    const device float* row_max    [[buffer(2)]],
+    device float*       chunk_sum  [[buffer(3)]], // [T * n_parts]: filtered sum (if !need_sort) or unfilt Z (if need_sort)
+    device float*       chunk_cmass[[buffer(4)]], // [T * n_parts]: sum exp of collected candidates
+    device atomic_uint* cand_cnt   [[buffer(5)]], // [T]
+    device uint*        cand_ids   [[buffer(6)]], // [T * 1024]
+    device float*       cand_z     [[buffer(7)]], // [T * 1024]
+    constant LamqSampleParams& sp  [[buffer(8)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint2 tid2  [[thread_position_in_threadgroup]],
+    uint  sg    [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]]
+) {
+    const uint tid = tid2.x;
+    const uint blk = tg_id.x;
+    const uint t = tg_id.y;
+    if (t >= sp.T) return;
+    const uint V = sp.V;
+    const uint n_parts = sp.n_parts;
+    const uint chunk = (V + n_parts - 1u) / n_parts;
+    const uint lo = blk * chunk;
+    const uint hi = min(V, lo + chunk);
+    const bool has_forbid = (sp.flags & 2u) != 0u;
+    const uint ftok = has_forbid ? forbid_tok[t] : 0xFFFFFFFFu;
+    const bool need_sort = (sp.top_k > 0u && sp.top_k < V) || (sp.top_p < 1.0f);
+    const bool want_q = (sp.flags & 4u) != 0u;
+    const float inv_t = 1.0f / sp.temp;
+    const float rm = row_max[t];
+    const float log_min_p = (sp.min_p > 0.0f) ? metal::precise::log(sp.min_p) : -1e30f;
+    // Collect threshold: when top_k==0 && min_p>0 we can prune below log_min_p; otherwise collect z >= -10.5f.
+    const float collect_thr = (!need_sort)
+        ? log_min_p
+        : ((sp.top_k == 0u && sp.min_p > 0.0f) ? max(log_min_p, -10.5f) : -10.5f);
+    const bool do_collect = need_sort || want_q;
+
+    const device float* row = logits + (ulong)t * V;
+    float sum_main = 0.0f;
+    float sum_cand = 0.0f;
+    for (uint i = lo + tid; i < hi; i += 256u) {
+        if (i == ftok) continue;
+        float z = (row[i] - rm) * inv_t;
+        if (!need_sort) {
+            if (z >= log_min_p) {
+                float e = metal::precise::exp(z);
+                sum_main += e;
+                if (want_q) {
+                    uint pos = atomic_fetch_add_explicit(&cand_cnt[t], 1u, memory_order_relaxed);
+                    if (pos < 1024u) {
+                        cand_ids[t * 1024u + pos] = i;
+                        cand_z[t * 1024u + pos] = z;
+                    }
+                    sum_cand += e;
+                }
+            }
+        } else {
+            float e = metal::precise::exp(z);
+            sum_main += e;
+            if (z >= collect_thr) {
+                uint pos = atomic_fetch_add_explicit(&cand_cnt[t], 1u, memory_order_relaxed);
+                if (pos < 1024u) {
+                    cand_ids[t * 1024u + pos] = i;
+                    cand_z[t * 1024u + pos] = z;
+                }
+                sum_cand += e;
+            }
+        }
+    }
+    float sm = simd_sum(sum_main);
+    float sc = simd_sum(sum_cand);
+    threadgroup float tg_m[8], tg_c[8];
+    if (lane == 0u) { tg_m[sg] = sm; tg_c[sg] = sc; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tm = 0.0f, tc = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) { tm += tg_m[s]; tc += tg_c[s]; }
+        chunk_sum[t * n_parts + blk] = tm;
+        chunk_cmass[t * n_parts + blk] = tc;
+    }
+}
+
+// Pass 3: Fast exact draw (handles 100% of direct min_p/temp cases AND 99.9%+ of top_k/top_p cases via 1024-elem TG bitonic sort!).
+// Sets need_radix[t] = 1 ONLY for flat distributions where >1024 tokens are needed for top_p/top_k.
+// Also populates row_tau[t], row_zkept[t] so speculative verify can reuse exact distribution parameters!
+// Grid: (T, 1, 1), TG: (256, 1, 1).
+kernel void lamq_sample_fast_draw_f32(
+    const device float* logits       [[buffer(0)]],
+    const device uint*  forbid_tok   [[buffer(1)]],
+    const device float* row_max      [[buffer(2)]],
+    const device float* chunk_sum    [[buffer(3)]], // [T * n_parts]
+    const device float* chunk_cmass  [[buffer(4)]], // [T * n_parts]
+    const device uint*  cand_cnt     [[buffer(5)]], // [T]
+    const device uint*  cand_ids     [[buffer(6)]], // [T * 1024]
+    const device float* cand_z       [[buffer(7)]], // [T * 1024]
+    const device float* u_sample     [[buffer(8)]], // [T]
+    const device uint*  eval_tok     [[buffer(9)]], // [T] (optional)
+    device uint*        out_tok      [[buffer(10)]], // [T]
+    device float*       out_prob     [[buffer(11)]], // [T]
+    device float*       out_eval_p   [[buffer(12)]], // [T]
+    device float*       row_tau      [[buffer(13)]], // [T]: exact logit cutoff (for verify/radix)
+    device float*       row_zkept    [[buffer(14)]], // [T]: exact kept exp sum
+    device uint*        need_radix   [[buffer(15)]], // [T]
+    device uint*        out_q_cnt    [[buffer(16)]], // [T] (optional)
+    device uint*        out_q_ids    [[buffer(17)]], // [T * 1024] (optional)
+    device float*       out_q_probs  [[buffer(18)]], // [T * 1024] (optional)
+    constant LamqSampleParams& sp    [[buffer(19)]],
+    uint t    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (t >= sp.T) return;
+    const uint V = sp.V;
+    const uint n_parts = sp.n_parts;
+    const bool need_sort = (sp.top_k > 0u && sp.top_k < V) || (sp.top_p < 1.0f);
+    const bool inclusive_tp = (sp.flags & 1u) != 0u;
+    const bool has_forbid = (sp.flags & 2u) != 0u;
+    const bool want_q = (sp.flags & 4u) != 0u;
+    const bool has_eval = (sp.flags & 8u) != 0u;
+    const uint ftok = has_forbid ? forbid_tok[t] : 0xFFFFFFFFu;
+    const float inv_t = 1.0f / sp.temp;
+    const float rm = row_max[t];
+    const float log_min_p = (sp.min_p > 0.0f) ? metal::precise::log(sp.min_p) : -1e30f;
+
+    threadgroup float tg_z[1024];
+    threadgroup uint  tg_id[1024];
+    threadgroup float tg_cs[64];
+    threadgroup float tg_red[8];
+    threadgroup uint  tg_win_blk;
+    threadgroup float tg_target_rem;
+    threadgroup float tg_Z;
+
+    if (!need_sort) {
+        // Direct exact fast path: prefix-sum the 64 chunks, then scan ONLY the single winning chunk (~4096 tokens)!
+        if (tid < n_parts) tg_cs[tid] = chunk_sum[t * n_parts + tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = 0.0f;
+            for (uint b = 0u; b < n_parts; ++b) tot += tg_cs[b];
+            tg_Z = tot;
+            float u = clamp(u_sample[t], 0.0f, 0.99999994f) * tot;
+            float acc = 0.0f;
+            uint wb = n_parts - 1u;
+            for (uint b = 0u; b < n_parts; ++b) {
+                if (acc + tg_cs[b] > u || b + 1u == n_parts) { wb = b; break; }
+                acc += tg_cs[b];
+            }
+            tg_win_blk = wb;
+            tg_target_rem = max(u - acc, 0.0f);
+            row_tau[t] = (sp.min_p > 0.0f) ? (rm + log_min_p * sp.temp) : -INFINITY;
+            row_zkept[t] = tot;
+            if (has_eval) {
+                uint et = eval_tok[t];
+                if (et < V && et != ftok) {
+                    float ez = (logits[(ulong)t * V + et] - rm) * inv_t;
+                    out_eval_p[t] = (ez >= log_min_p && tot > 0.0f) ? (metal::precise::exp(ez) / tot) : 0.0f;
+                } else {
+                    out_eval_p[t] = 0.0f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Scan winning chunk in parallel using 256 threads (each thread scans a contiguous sub-slice of the chunk!)
+        const uint chunk = (V + n_parts - 1u) / n_parts;
+        const uint wb = tg_win_blk;
+        const uint lo = wb * chunk;
+        const uint hi = min(V, lo + chunk);
+        const uint len = (hi > lo) ? (hi - lo) : 0u;
+        const uint per_t = (len + 255u) / 256u;
+        const uint t_lo = lo + min(len, tid * per_t);
+        const uint t_hi = lo + min(len, (tid + 1u) * per_t);
+        const device float* row = logits + (ulong)t * V;
+
+        float my_s = 0.0f;
+        uint last_valid = lo;
+        float last_e = 0.0f;
+        for (uint i = t_lo; i < t_hi; ++i) {
+            if (i == ftok) continue;
+            float z = (row[i] - rm) * inv_t;
+            if (z >= log_min_p) {
+                float e = metal::precise::exp(z);
+                my_s += e;
+                last_valid = i;
+                last_e = e;
+            }
+        }
+        // Prefix sum across 256 threads in TG
+        float spfx = simd_prefix_exclusive_sum(my_s);
+        float ssum = simd_sum(my_s);
+        if (lane == 0u) tg_red[sg] = ssum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sg_off = 0.0f;
+        for (uint s = 0u; s < sg; ++s) sg_off += tg_red[s];
+        float start_p = sg_off + spfx;
+        float end_p = start_p + my_s;
+        float rem = tg_target_rem;
+
+        // First thread with end_p > rem (or last non-empty thread if rounding pushed rem >= sum) wins!
+        bool hit = (my_s > 0.0f) && (start_p <= rem && rem < end_p);
+        uint hit_tid = hit ? tid : 999u;
+        uint min_hit = simd_min(hit_tid);
+        uint last_nz = simd_max((my_s > 0.0f) ? tid : 0u);
+        if (lane == 0u) {
+            tg_id[sg] = min_hit;
+            tg_id[8u + sg] = last_nz;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint win_tid = 999u, fb_tid = 0u;
+        for (uint s = 0u; s < 8u; ++s) {
+            win_tid = min(win_tid, tg_id[s]);
+            fb_tid = max(fb_tid, tg_id[8u + s]);
+        }
+        if (win_tid == 999u) win_tid = fb_tid;
+        if (tid == win_tid) {
+            float acc = start_p;
+            uint chosen = last_valid;
+            float chosen_e = last_e;
+            for (uint i = t_lo; i < t_hi; ++i) {
+                if (i == ftok) continue;
+                float z = (row[i] - rm) * inv_t;
+                if (z >= log_min_p) {
+                    float e = metal::precise::exp(z);
+                    acc += e;
+                    chosen = i;
+                    chosen_e = e;
+                    if (acc > rem) break;
+                }
+            }
+            out_tok[t] = chosen;
+            out_prob[t] = (tg_Z > 0.0f) ? (chosen_e / tg_Z) : 1.0f;
+        }
+        if (want_q) {
+            const uint cnt = cand_cnt[t];
+            if (cnt <= 1024u) {
+                if (tid == 0u) out_q_cnt[t] = cnt;
+                const float inv_z = (tg_Z > 0.0f) ? (1.0f / tg_Z) : 0.0f;
+                for (uint i = tid; i < cnt; i += 256u) {
+                    out_q_ids[t * 1024u + i] = cand_ids[t * 1024u + i];
+                    out_q_probs[t * 1024u + i] = metal::precise::exp(cand_z[t * 1024u + i]) * inv_z;
+                }
+            } else if (tid == 0u) {
+                out_q_cnt[t] = 0xFFFFFFFFu; // signal dense/overflow
+            }
+        }
+        return;
+    }
+
+    // Need top_k and/or top_p: check whether collected candidates (<=1024) cover everything exactly!
+    if (tid < n_parts) {
+        tg_cs[tid] = chunk_sum[t * n_parts + tid];
+        tg_z[tid] = chunk_cmass[t * n_parts + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup uint tg_ok;
+    threadgroup float tg_Z_unfilt;
+    if (tid == 0u) {
+        float zu = 0.0f, cm = 0.0f;
+        for (uint b = 0u; b < n_parts; ++b) { zu += tg_cs[b]; cm += tg_z[b]; }
+        tg_Z_unfilt = zu;
+        uint cnt = cand_cnt[t];
+        bool ok = (cnt > 0u) && (cnt <= 1024u);
+        if (sp.top_k > 0u && sp.top_k < V) {
+            // Exact fast path when cnt >= top_k, OR when all remaining V-cnt tokens sum to <1e-7 of cm (exact FP32 Z_topk == cm) and top_p < 1!
+            bool exact_spiky = (sp.top_p < 1.0f) && ((zu - cm) <= 1e-7f * cm) && (cm > sp.top_p * zu);
+            if ((cnt < sp.top_k && !exact_spiky) || sp.top_k > 1024u) ok = false;
+        } else if (sp.top_p < 1.0f) {
+            // If min_p >= exp(-10.5) we already collected 100% of tokens surviving min_p; otherwise require cm > top_p * zu.
+            if (!(sp.min_p > 0.0f && log_min_p >= -10.5f) && cm <= sp.top_p * zu) ok = false;
+        }
+        tg_ok = ok ? 1u : 0u;
+        if (!ok) {
+            need_radix[t] = 1u;
+            row_zkept[t] = zu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_ok == 0u) return;
+
+    // Exact TG-SRAM bitonic sort on N <= 1024 candidates!
+    const uint cnt = cand_cnt[t];
+    uint N = 1u;
+    while (N < cnt) N <<= 1u;
+    if (N < 256u) N = 256u; // ensures stride fits neatly across 256 threads (1..4 elems/thread)
+    for (uint i = tid; i < N; i += 256u) {
+        if (i < cnt) {
+            tg_z[i] = cand_z[t * 1024u + i];
+            tg_id[i] = cand_ids[t * 1024u + i];
+        } else {
+            tg_z[i] = -INFINITY;
+            tg_id[i] = 0xFFFFFFFFu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Parallel bitonic sort descending by (z, -id)
+    for (uint k = 2u; k <= N; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = tid; i < N; i += 256u) {
+                uint ixj = i ^ j;
+                if (ixj > i) {
+                    bool asc = ((i & k) != 0u); // i&k==0 -> descending!
+                    float za = tg_z[i], zb = tg_z[ixj];
+                    uint ia = tg_id[i], ib = tg_id[ixj];
+                    bool a_less_b = (za < zb) || (za == zb && ia > ib);
+                    bool do_swap = asc ? !a_less_b : a_less_b;
+                    if (do_swap) {
+                        tg_z[i] = zb; tg_z[ixj] = za;
+                        tg_id[i] = ib; tg_id[ixj] = ia;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Apply exact top_k, top_p, min_p & draw! (Single-threaded scan over <=1024 sorted items in TG SRAM = ~3 us!)
+    if (tid == 0u) {
+        uint limit = cnt;
+        if (sp.top_k > 0u && sp.top_k < limit) limit = sp.top_k;
+        float z_denom = tg_Z_unfilt;
+        if (sp.top_k > 0u && sp.top_k < V) {
+            float ztk = 0.0f;
+            for (uint i = 0u; i < limit; ++i) ztk += metal::precise::exp(tg_z[i]);
+            z_denom = ztk;
+        }
+        const float inv_denom = (z_denom > 0.0f) ? (1.0f / z_denom) : 0.0f;
+        float prior = 0.0f;
+        float z_kept = 0.0f;
+        uint n_kept = 0u;
+        float last_kept_z = tg_z[0];
+        for (uint i = 0u; i < limit; ++i) {
+            float zi = tg_z[i];
+            float ei = metal::precise::exp(zi);
+            float pi = ei * inv_denom;
+            bool keep_tp = (sp.top_p >= 1.0f) || (i == 0u) || (inclusive_tp ? (prior <= sp.top_p) : (prior < sp.top_p));
+            bool keep_mp = (sp.min_p <= 0.0f) || (zi >= log_min_p);
+            prior += pi;
+            if (keep_tp && keep_mp) {
+                tg_z[n_kept] = ei;
+                tg_id[n_kept] = tg_id[i];
+                z_kept += ei;
+                last_kept_z = zi;
+                ++n_kept;
+            } else if (!keep_tp && !keep_mp) {
+                break;
+            }
+        }
+        if (n_kept == 0u) {
+            tg_z[0] = 1.0f;
+            n_kept = 1u;
+            z_kept = 1.0f;
+        }
+        row_tau[t] = rm + last_kept_z * sp.temp;
+        row_zkept[t] = z_kept;
+        const float inv_zk = 1.0f / max(z_kept, 1e-30f);
+        float u = clamp(u_sample[t], 0.0f, 0.99999994f) * z_kept;
+        float acc = 0.0f;
+        uint chosen = tg_id[n_kept - 1u];
+        float chosen_e = tg_z[n_kept - 1u];
+        for (uint i = 0u; i < n_kept; ++i) {
+            acc += tg_z[i];
+            if (acc > u) {
+                chosen = tg_id[i];
+                chosen_e = tg_z[i];
+                break;
+            }
+        }
+        out_tok[t] = chosen;
+        out_prob[t] = chosen_e * inv_zk;
+        if (has_eval) {
+            uint et = eval_tok[t];
+            float ep = 0.0f;
+            for (uint i = 0u; i < n_kept; ++i) {
+                if (tg_id[i] == et) { ep = tg_z[i] * inv_zk; break; }
+            }
+            out_eval_p[t] = ep;
+        }
+        if (want_q) {
+            out_q_cnt[t] = n_kept;
+            for (uint i = 0u; i < n_kept; ++i) {
+                out_q_ids[t * 1024u + i] = tg_id[i];
+                out_q_probs[t * 1024u + i] = tg_z[i] * inv_zk;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Exact 256-bin Radix Threshold Fallback (runs ONLY for rare flat distributions
+// where >1024 tokens participate in top_p or top_k > 1024!)
+// ============================================================================
+struct LamqRadixState {
+    uint  prefix;       // known upper bits of threshold ord key
+    uint  shift;        // 24, 16, 8, 0
+    uint  cnt_above;    // count strictly above current prefix
+    float mass_above;   // exp mass strictly above current prefix
+    uint  mode;         // 0 = find top_k cutoff, 1 = find top_p cutoff
+    uint  k_target;     // top_k
+    float p_target;     // top_p * Z_denom
+    uint  tau_k_ord;    // resolved top_k ord key (0 if disabled)
+    uint  tau_k_ties;   // how many ties at tau_k_ord to keep
+    float z_denom;      // Z_unfilt (or Z_topk)
+    uint  tau_p_ord;    // resolved top_p ord key
+    uint  tau_p_ties;   // how many ties at tau_p_ord to keep
+};
+
+// Clear histogram buffers [T * 256] (cnt + mass)
+kernel void lamq_radix_zero_hist(
+    device uint*  hist_cnt  [[buffer(0)]],
+    device float* hist_mass [[buffer(1)]],
+    constant uint& total    [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < total) { hist_cnt[gid] = 0u; hist_mass[gid] = 0.0f; }
+}
+
+// Histogram one byte (shift = 24, 16, 8, 0) for rows with need_radix[t] != 0.
+// Grid: (n_parts, T, 1), TG: (256, 1, 1).
+kernel void lamq_radix_hist_pass(
+    const device float*         logits     [[buffer(0)]],
+    const device uint*          forbid_tok [[buffer(1)]],
+    const device float*         row_max    [[buffer(2)]],
+    const device uint*          need_radix [[buffer(3)]],
+    const device LamqRadixState* rstate    [[buffer(4)]],
+    device atomic_uint*         hist_cnt   [[buffer(5)]], // [T * 256]
+    device atomic_float*        hist_mass  [[buffer(6)]], // [T * 256]
+    constant LamqSampleParams&  sp         [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint2 tid2  [[thread_position_in_threadgroup]]
+) {
+    const uint tid = tid2.x;
+    const uint blk = tg_id.x;
+    const uint t = tg_id.y;
+    if (t >= sp.T || need_radix[t] == 0u) return;
+
+    const LamqRadixState st = rstate[t];
+    const uint V = sp.V;
+    const uint chunk = (V + sp.n_parts - 1u) / sp.n_parts;
+    const uint lo = blk * chunk;
+    const uint hi = min(V, lo + chunk);
+    const bool has_forbid = (sp.flags & 2u) != 0u;
+    const uint ftok = has_forbid ? forbid_tok[t] : 0xFFFFFFFFu;
+    const float rm = row_max[t];
+    const float inv_t = 1.0f / sp.temp;
+    const uint mask = (st.shift == 24u) ? 0u : (~((1u << (st.shift + 8u)) - 1u));
+    const device float* row = logits + (ulong)t * V;
+
+    threadgroup atomic_uint tg_cnt[256];
+    threadgroup atomic_uint tg_mass[256];
+    atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&tg_mass[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = lo + tid; i < hi; i += 256u) {
+        if (i == ftok) continue;
+        float v = row[i];
+        uint ord = lamq_f32_to_ord(v);
+        if (st.mode == 1u && sp.top_k > 0u && sp.top_k < V && ord < st.tau_k_ord) continue;
+        if ((ord & mask) == st.prefix) {
+            uint bin = (ord >> st.shift) & 255u;
+            atomic_fetch_add_explicit(&tg_cnt[bin], 1u, memory_order_relaxed);
+            if (st.mode == 1u || sp.top_p < 1.0f) {
+                float e = metal::precise::exp((v - rm) * inv_t);
+                uint expected = atomic_load_explicit(&tg_mass[bin], memory_order_relaxed);
+                while (!atomic_compare_exchange_weak_explicit(
+                    &tg_mass[bin], &expected, as_type<uint>(as_type<float>(expected) + e),
+                    memory_order_relaxed, memory_order_relaxed)) {}
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint c = atomic_load_explicit(&tg_cnt[tid], memory_order_relaxed);
+    if (c > 0u) atomic_fetch_add_explicit(&hist_cnt[t * 256u + tid], c, memory_order_relaxed);
+    float m = as_type<float>(atomic_load_explicit(&tg_mass[tid], memory_order_relaxed));
+    if (m != 0.0f) atomic_fetch_add_explicit(&hist_mass[t * 256u + tid], m, memory_order_relaxed);
+}
+
+// Advance radix state one byte (Grid: (T, 1, 1), TG: (1, 1, 1)).
+kernel void lamq_radix_step(
+    const device uint*         need_radix [[buffer(0)]],
+    const device uint*         hist_cnt   [[buffer(1)]],
+    const device float*        hist_mass  [[buffer(2)]],
+    device LamqRadixState*     rstate     [[buffer(3)]],
+    constant LamqSampleParams& sp         [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]]
+) {
+    if (t >= sp.T || need_radix[t] == 0u) return;
+    LamqRadixState st = rstate[t];
+    const bool inclusive_tp = (sp.flags & 1u) != 0u;
+    uint ca = st.cnt_above;
+    float ma = st.mass_above;
+    uint chosen_bin = 0u;
+    if (st.mode == 0u) {
+        // Finding top_k cutoff
+        for (int b = 255; b >= 0; --b) {
+            uint c = hist_cnt[t * 256u + (uint)b];
+            float m = hist_mass[t * 256u + (uint)b];
+            if (ca + c >= st.k_target) {
+                chosen_bin = (uint)b;
+                break;
+            }
+            ca += c;
+            ma += m;
+        }
+        st.prefix |= (chosen_bin << st.shift);
+        st.cnt_above = ca;
+        st.mass_above = ma;
+        if (st.shift == 0u) {
+            st.tau_k_ord = st.prefix;
+            st.tau_k_ties = (st.k_target > ca) ? (st.k_target - ca) : 0u;
+            // Compute exact Z over top_k items (strictly above + tie fraction)
+            float tie_v = lamq_ord_to_f32(st.tau_k_ord);
+            uint tie_c = hist_cnt[t * 256u + chosen_bin];
+            float tie_m = hist_mass[t * 256u + chosen_bin];
+            float tie_each = (tie_c > 0u) ? (tie_m / (float)tie_c) : 0.0f;
+            st.z_denom = ma + (float)st.tau_k_ties * tie_each;
+            (void)tie_v;
+            if (sp.top_p < 1.0f) {
+                st.mode = 1u;
+                st.prefix = 0u;
+                st.shift = 24u;
+                st.cnt_above = 0u;
+                st.mass_above = 0.0f;
+                st.p_target = sp.top_p * st.z_denom;
+            }
+        } else {
+            st.shift -= 8u;
+        }
+    } else {
+        // Finding top_p cutoff
+        for (int b = 255; b >= 0; --b) {
+            uint c = hist_cnt[t * 256u + (uint)b];
+            float m = hist_mass[t * 256u + (uint)b];
+            bool crossed = inclusive_tp ? (ma + m > st.p_target) : (ma + m >= st.p_target);
+            if (crossed || b == 0) {
+                chosen_bin = (uint)b;
+                break;
+            }
+            ca += c;
+            ma += m;
+        }
+        st.prefix |= (chosen_bin << st.shift);
+        st.cnt_above = ca;
+        st.mass_above = ma;
+        if (st.shift == 0u) {
+            st.tau_p_ord = st.prefix;
+            uint tie_c = hist_cnt[t * 256u + chosen_bin];
+            float tie_m = hist_mass[t * 256u + chosen_bin];
+            float tie_each = (tie_c > 0u) ? (tie_m / (float)tie_c) : 0.0f;
+            float rem_m = max(st.p_target - ma, 0.0f);
+            uint keep_ties = (tie_each > 0.0f) ? (uint)ceil(rem_m / tie_each) : 1u;
+            if (inclusive_tp && tie_each > 0.0f && ma + (float)keep_ties * tie_each <= st.p_target) keep_ties += 1u;
+            st.tau_p_ties = clamp(keep_ties, 1u, max(tie_c, 1u));
+        } else {
+            st.shift -= 8u;
+        }
+    }
+    rstate[t] = st;
+}
+
+// Compute chunk sums after radix threshold resolved (Grid: (n_parts, T, 1), TG: (256, 1, 1)).
+kernel void lamq_radix_sum_part_f32(
+    const device float*          logits     [[buffer(0)]],
+    const device uint*           forbid_tok [[buffer(1)]],
+    const device float*          row_max    [[buffer(2)]],
+    const device uint*           need_radix [[buffer(3)]],
+    const device LamqRadixState* rstate     [[buffer(4)]],
+    device float*                chunk_sum  [[buffer(5)]],
+    device uint*                 chunk_ties [[buffer(6)]],
+    constant LamqSampleParams&   sp         [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint2 tid2  [[thread_position_in_threadgroup]],
+    uint  sg    [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]]
+) {
+    const uint tid = tid2.x;
+    const uint blk = tg_id.x;
+    const uint t = tg_id.y;
+    if (t >= sp.T || need_radix[t] == 0u) return;
+    const LamqRadixState st = rstate[t];
+    const uint V = sp.V;
+    const uint chunk = (V + sp.n_parts - 1u) / sp.n_parts;
+    const uint lo = blk * chunk;
+    const uint hi = min(V, lo + chunk);
+    const bool has_forbid = (sp.flags & 2u) != 0u;
+    const uint ftok = has_forbid ? forbid_tok[t] : 0xFFFFFFFFu;
+    const float rm = row_max[t];
+    const float inv_t = 1.0f / sp.temp;
+    const float min_v_mp = (sp.min_p > 0.0f) ? (rm + metal::precise::log(sp.min_p) * sp.temp) : -INFINITY;
+    const uint mp_ord = (sp.min_p > 0.0f) ? lamq_f32_to_ord(min_v_mp) : 0u;
+
+    uint cut_ord = mp_ord;
+    if (sp.top_k > 0u && sp.top_k < V && st.tau_k_ord > cut_ord) cut_ord = st.tau_k_ord;
+    if (sp.top_p < 1.0f && st.tau_p_ord > cut_ord) cut_ord = st.tau_p_ord;
+
+    const device float* row = logits + (ulong)t * V;
+    float sm = 0.0f;
+    uint tc = 0u;
+    for (uint i = lo + tid; i < hi; i += 256u) {
+        if (i == ftok) continue;
+        float v = row[i];
+        uint ord = lamq_f32_to_ord(v);
+        if (ord > cut_ord) {
+            sm += metal::precise::exp((v - rm) * inv_t);
+        } else if (ord == cut_ord) {
+            tc += 1u;
+        }
+    }
+    float s = simd_sum(sm);
+    uint c = simd_sum(tc);
+    threadgroup float tg_s[8];
+    threadgroup uint  tg_c[8];
+    if (lane == 0u) { tg_s[sg] = s; tg_c[sg] = c; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float ts = 0.0f; uint tcc = 0u;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) { ts += tg_s[k]; tcc += tg_c[k]; }
+        chunk_sum[t * sp.n_parts + blk] = ts;
+        chunk_ties[t * sp.n_parts + blk] = tcc;
+    }
+}
+
+// Finalize draw for radix fallback rows (Grid: (T, 1, 1), TG: (256, 1, 1)).
+kernel void lamq_radix_draw_f32(
+    const device float*          logits     [[buffer(0)]],
+    const device uint*           forbid_tok [[buffer(1)]],
+    const device float*          row_max    [[buffer(2)]],
+    const device uint*           need_radix [[buffer(3)]],
+    const device LamqRadixState* rstate     [[buffer(4)]],
+    const device float*          chunk_sum  [[buffer(5)]],
+    const device uint*           chunk_ties [[buffer(6)]],
+    const device float*          u_sample   [[buffer(7)]],
+    const device uint*           eval_tok   [[buffer(8)]],
+    device uint*                 out_tok    [[buffer(9)]],
+    device float*                out_prob   [[buffer(10)]],
+    device float*                out_eval_p [[buffer(11)]],
+    device float*                row_tau    [[buffer(12)]],
+    device float*                row_zkept  [[buffer(13)]],
+    constant LamqSampleParams&   sp         [[buffer(14)]],
+    uint t    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (t >= sp.T || need_radix[t] == 0u) return;
+    const LamqRadixState st = rstate[t];
+    const uint V = sp.V;
+    const uint n_parts = sp.n_parts;
+    const bool has_forbid = (sp.flags & 2u) != 0u;
+    const bool has_eval = (sp.flags & 8u) != 0u;
+    const uint ftok = has_forbid ? forbid_tok[t] : 0xFFFFFFFFu;
+    const float rm = row_max[t];
+    const float inv_t = 1.0f / sp.temp;
+    const float min_v_mp = (sp.min_p > 0.0f) ? (rm + metal::precise::log(sp.min_p) * sp.temp) : -INFINITY;
+    const uint mp_ord = (sp.min_p > 0.0f) ? lamq_f32_to_ord(min_v_mp) : 0u;
+
+    uint cut_ord = mp_ord;
+    uint tie_budget = 0xFFFFFFFFu;
+    if (sp.top_k > 0u && sp.top_k < V && st.tau_k_ord >= cut_ord) {
+        if (st.tau_k_ord > cut_ord) tie_budget = st.tau_k_ties;
+        else tie_budget = min(tie_budget, st.tau_k_ties);
+        cut_ord = st.tau_k_ord;
+    }
+    if (sp.top_p < 1.0f && st.tau_p_ord >= cut_ord) {
+        if (st.tau_p_ord > cut_ord) tie_budget = st.tau_p_ties;
+        else tie_budget = min(tie_budget, st.tau_p_ties);
+        cut_ord = st.tau_p_ord;
+    }
+    const float cut_val = lamq_ord_to_f32(cut_ord);
+    const float tie_exp = metal::precise::exp((cut_val - rm) * inv_t);
+
+    threadgroup float tg_cs[64];
+    threadgroup uint  tg_ties_before[64];
+    threadgroup uint  tg_win_blk;
+    threadgroup float tg_target_rem;
+    threadgroup float tg_Z;
+
+    if (tid == 0u) {
+        float tot = 0.0f;
+        uint ties_acc = 0u;
+        for (uint b = 0u; b < n_parts; ++b) {
+            uint bt = chunk_ties[t * n_parts + b];
+            uint kept_t = (ties_acc < tie_budget) ? min(bt, tie_budget - ties_acc) : 0u;
+            tg_ties_before[b] = ties_acc;
+            float bsum = chunk_sum[t * n_parts + b] + (float)kept_t * tie_exp;
+            tg_cs[b] = bsum;
+            tot += bsum;
+            ties_acc += bt;
+        }
+        tg_Z = tot;
+        row_tau[t] = cut_val;
+        row_zkept[t] = tot;
+        float u = clamp(u_sample[t], 0.0f, 0.99999994f) * tot;
+        float acc = 0.0f;
+        uint wb = n_parts - 1u;
+        for (uint b = 0u; b < n_parts; ++b) {
+            if (acc + tg_cs[b] > u || b + 1u == n_parts) { wb = b; break; }
+            acc += tg_cs[b];
+        }
+        tg_win_blk = wb;
+        tg_target_rem = max(u - acc, 0.0f);
+        if (has_eval) {
+            uint et = eval_tok[t];
+            float ep = 0.0f;
+            if (et < V && et != ftok && tot > 0.0f) {
+                float ev = logits[(ulong)t * V + et];
+                uint eord = lamq_f32_to_ord(ev);
+                if (eord > cut_ord) ep = metal::precise::exp((ev - rm) * inv_t) / tot;
+                else if (eord == cut_ord && tie_budget > 0u) {
+                    // Exact rank check among ties before et
+                    uint chunk = (V + n_parts - 1u) / n_parts;
+                    uint eblk = et / chunk;
+                    uint tb = tg_ties_before[eblk];
+                    const device float* row = logits + (ulong)t * V;
+                    for (uint i = eblk * chunk; i < et; ++i) {
+                        if (i != ftok && lamq_f32_to_ord(row[i]) == cut_ord) ++tb;
+                    }
+                    if (tb < tie_budget) ep = tie_exp / tot;
+                }
+            }
+            out_eval_p[t] = ep;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Scan winning chunk sequentially in tid==0 (<=4096 items, ~10 us, rare flat fallback only!)
+    if (tid == 0u) {
+        const uint chunk = (V + n_parts - 1u) / n_parts;
+        const uint wb = tg_win_blk;
+        const uint lo = wb * chunk;
+        const uint hi = min(V, lo + chunk);
+        uint tb = tg_ties_before[wb];
+        float acc = 0.0f;
+        float rem = tg_target_rem;
+        uint chosen = lo;
+        float chosen_e = 0.0f;
+        const device float* row = logits + (ulong)t * V;
+        for (uint i = lo; i < hi; ++i) {
+            if (i == ftok) continue;
+            float v = row[i];
+            uint ord = lamq_f32_to_ord(v);
+            float e = 0.0f;
+            if (ord > cut_ord) {
+                e = metal::precise::exp((v - rm) * inv_t);
+            } else if (ord == cut_ord) {
+                if (tb < tie_budget) e = tie_exp;
+                ++tb;
+            }
+            if (e > 0.0f) {
+                acc += e;
+                chosen = i;
+                chosen_e = e;
+                if (acc > rem) break;
+            }
+        }
+        out_tok[t] = chosen;
+        out_prob[t] = (tg_Z > 0.0f) ? (chosen_e / tg_Z) : 1.0f;
+    }
+}
+
+// ============================================================================
+// Exact GPU Residual Distribution Sampler for Leviathan Speculative Rejection
+// Given rejected row m (with row_max[m], row_tau[m], row_zkept[m]) and dense
+// draft probabilities q_dense[V] (scattered from sparse/subset q_m), draws from
+// max(p_m(x) - q_m(x), 0) in 2 tiny multi-TG passes (~20 us on 262K vocab)!
+// ============================================================================
+kernel void lamq_scatter_q_f32(
+    const device uint*  q_ids   [[buffer(0)]],
+    const device float* q_probs [[buffer(1)]],
+    device float*       q_dense [[buffer(2)]],
+    constant uint4&     cfg     [[buffer(3)]], // x=count, y=V
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= cfg.x) return;
+    uint id = q_ids[gid];
+    if (id < cfg.y) q_dense[id] = q_probs[gid];
+}
+
+// Pass 1: Compute per-chunk residual sum max(p_m(i) - q_dense[i], 0) (Grid: (64, 1, 1), TG: (256, 1, 1)).
+kernel void lamq_residual_sum_part_f32(
+    const device float* logits    [[buffer(0)]], // row m base pointer
+    const device float* q_dense   [[buffer(1)]], // [V]
+    device float*       chunk_sum [[buffer(2)]], // [64]
+    constant float4&    fcfg      [[buffer(3)]], // x=row_max, y=inv_t, z=row_tau, w=inv_zkept
+    constant uint4&     ucfg      [[buffer(4)]], // x=V, y=n_parts, z=has_tau(1), w=0
+    uint blk  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint V = ucfg.x;
+    const uint n_parts = ucfg.y;
+    const uint chunk = (V + n_parts - 1u) / n_parts;
+    const uint lo = blk * chunk;
+    const uint hi = min(V, lo + chunk);
+    const float rm = fcfg.x, inv_t = fcfg.y, tau = fcfg.z, inv_zk = fcfg.w;
+    float s = 0.0f;
+    for (uint i = lo + tid; i < hi; i += 256u) {
+        float v = logits[i];
+        float p = (v >= tau) ? (metal::precise::exp((v - rm) * inv_t) * inv_zk) : 0.0f;
+        float r = max(p - q_dense[i], 0.0f);
+        s += r;
+    }
+    s = simd_sum(s);
+    threadgroup float tg_s[8];
+    if (lane == 0u) tg_s[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) tot += tg_s[k];
+        chunk_sum[blk] = tot;
+    }
+}
+
+// Pass 2: Draw exact token from residual chunk (Grid: (1, 1, 1), TG: (256, 1, 1)).
+kernel void lamq_residual_draw_f32(
+    const device float* logits       [[buffer(0)]],
+    const device float* q_dense      [[buffer(1)]],
+    const device float* chunk_sum    [[buffer(2)]],
+    device uint*        out_tok      [[buffer(3)]],
+    device float*       out_res_sum  [[buffer(4)]],
+    constant float4&    fcfg         [[buffer(5)]], // x=row_max, y=inv_t, z=row_tau, w=inv_zkept
+    constant float4&    fcfg2        [[buffer(6)]], // x=u_final
+    constant uint4&     ucfg         [[buffer(7)]], // x=V, y=n_parts, z=fallback_tok
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint V = ucfg.x;
+    const uint n_parts = ucfg.y;
+    const float rm = fcfg.x, inv_t = fcfg.y, tau = fcfg.z, inv_zk = fcfg.w;
+    threadgroup float tg_cs[64];
+    threadgroup float tg_red[8];
+    threadgroup uint  tg_id[16];
+    threadgroup uint  tg_win_blk;
+    threadgroup float tg_rem;
+    threadgroup float tg_tot;
+    if (tid < n_parts) tg_cs[tid] = chunk_sum[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint b = 0u; b < n_parts; ++b) tot += tg_cs[b];
+        tg_tot = tot;
+        out_res_sum[0] = tot;
+        if (tot <= 0.0f) {
+            out_tok[0] = ucfg.z;
+            tg_win_blk = 0xFFFFFFFFu;
+        } else {
+            float u = clamp(fcfg2.x, 0.0f, 0.99999994f) * tot;
+            float acc = 0.0f;
+            uint wb = n_parts - 1u;
+            for (uint b = 0u; b < n_parts; ++b) {
+                if (acc + tg_cs[b] > u || b + 1u == n_parts) { wb = b; break; }
+                acc += tg_cs[b];
+            }
+            tg_win_blk = wb;
+            tg_rem = max(u - acc, 0.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_win_blk == 0xFFFFFFFFu) return;
+
+    const uint chunk = (V + n_parts - 1u) / n_parts;
+    const uint lo = tg_win_blk * chunk;
+    const uint hi = min(V, lo + chunk);
+    const uint len = (hi > lo) ? (hi - lo) : 0u;
+    const uint per_t = (len + 255u) / 256u;
+    const uint t_lo = lo + min(len, tid * per_t);
+    const uint t_hi = lo + min(len, (tid + 1u) * per_t);
+
+    float my_s = 0.0f;
+    uint last_valid = ucfg.z;
+    for (uint i = t_lo; i < t_hi; ++i) {
+        float v = logits[i];
+        float p = (v >= tau) ? (metal::precise::exp((v - rm) * inv_t) * inv_zk) : 0.0f;
+        float r = max(p - q_dense[i], 0.0f);
+        if (r > 0.0f) { my_s += r; last_valid = i; }
+    }
+    float spfx = simd_prefix_exclusive_sum(my_s);
+    float ssum = simd_sum(my_s);
+    if (lane == 0u) tg_red[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sg_off = 0.0f;
+    for (uint s = 0u; s < sg; ++s) sg_off += tg_red[s];
+    float start_p = sg_off + spfx;
+    float end_p = start_p + my_s;
+    float rem = tg_rem;
+    uint min_hit = simd_min((my_s > 0.0f && start_p <= rem && rem < end_p) ? tid : 999u);
+    uint last_nz = simd_max((my_s > 0.0f) ? tid : 0u);
+    if (lane == 0u) { tg_id[sg] = min_hit; tg_id[8u + sg] = last_nz; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint win_tid = 999u, fb_tid = 0u;
+    for (uint s = 0u; s < 8u; ++s) {
+        win_tid = min(win_tid, tg_id[s]);
+        fb_tid = max(fb_tid, tg_id[8u + s]);
+    }
+    if (win_tid == 999u) win_tid = fb_tid;
+    if (tid == win_tid) {
+        float acc = start_p;
+        uint chosen = last_valid;
+        for (uint i = t_lo; i < t_hi; ++i) {
+            float v = logits[i];
+            float p = (v >= tau) ? (metal::precise::exp((v - rm) * inv_t) * inv_zk) : 0.0f;
+            float r = max(p - q_dense[i], 0.0f);
+            if (r > 0.0f) {
+                acc += r;
+                chosen = i;
+                if (acc > rem) break;
+            }
+        }
+        out_tok[0] = chosen;
+    }
+}
+
+#if __METAL_VERSION__ >= 400
+// ============================================================================
+// Apple Silicon Metal 4 Neural Accelerator (NAX) GEMM Primitives (T >= 8)
+// Uses `mpp::tensor_ops::matmul2d` for BF16 and on-the-fly dequantized
+// Q8_G64 / Q6_G64 / Q4_G64 (group_size=64) linear projections.
+// Grid: (ceil(M / 256), ceil(T / 16), 1), TG: (128, 1, 1) [BF16]
+// Grid: (ceil(M / 64),  ceil(T / 16), 1), TG: (128, 1, 1) [Q8/Q6/Q4]
+// ============================================================================
+
+// Dense BF16 GEMM: Y[T, M] = X[T, K] @ W[M, K]^T (exact FP32 accumulation -> BF16)
+kernel void lamq_nax_bf16_gemm(
+    const device bfloat* X    [[buffer(0)]], // [T, K]
+    const device bfloat* W    [[buffer(1)]], // [M, K]
+    device bfloat*       Y    [[buffer(2)]], // [T, M]
+    constant Dims4&      d    [[buffer(3)]], // T, M, K, 0
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg  [[simdgroup_index_in_threadgroup]]
+) {
+    const int T = (int)d.T, M = (int)d.M, K = (int)d.K;
+    const int t0 = (int)tg.y * 16;
+    const int m0 = (int)(tg.x * 4u + sg) * 64;
+    if (t0 >= T || m0 >= M) return;
+    const int rows = min(16, T - t0);
+    const int cols = min(64, M - m0);
+
+    using ext_t = extents<int, dynamic_extent, dynamic_extent>;
+    using str_t = array<int64_t, 2>;
+    using tens_t = tensor<device bfloat, ext_t, tensor_inline>;
+
+    tens_t tX((device bfloat*)(X + (int64_t)t0 * K), ext_t(K, rows), str_t{1, K});
+    tens_t tW((device bfloat*)(W + (int64_t)m0 * K), ext_t(K, cols), str_t{1, K});
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 64, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+
+    auto x0 = tX.slice<32, 16>(0, 0);
+    auto w0 = tW.slice<32, 64>(0, 0);
+    using x_t = decltype(x0);
+    using w_t = decltype(w0);
+    auto D = op.get_destination_cooperative_tensor<x_t, w_t, float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < D.get_capacity(); ++i) D[i] = 0.0f;
+
+    if (rows == 16 && cols == 64 && (K & 31) == 0) {
+        for (int k = 0; k < K; k += 32) {
+            auto xk = tX.slice<32, 16>(k, 0);
+            auto wk = tW.slice<32, 64>(k, 0);
+            op.run(xk, wk, D);
+        }
+        auto Dout = op.get_destination_cooperative_tensor<x_t, w_t, bfloat>();
+        #pragma unroll
+        for (uint16_t i = 0; i < D.get_capacity(); ++i) Dout[i] = (bfloat)D[i];
+        using out_t = tensor<device bfloat, extents<int, 64, 16>, tensor_inline>;
+        out_t tY(Y + (int64_t)t0 * M + m0, extents<int, 64, 16>(), str_t{1, M});
+        Dout.store(tY);
+    } else {
+        for (int k = 0; k < K; k += 32) {
+            const int klen = min(32, K - k);
+            tens_t vX((device bfloat*)(X + (int64_t)t0 * K + k), ext_t(klen, rows), str_t{1, K});
+            tens_t vW((device bfloat*)(W + (int64_t)m0 * K + k), ext_t(klen, cols), str_t{1, K});
+            op.run(vX, vW, D);
+        }
+        auto Dout = op.get_destination_cooperative_tensor<x_t, w_t, bfloat>();
+        #pragma unroll
+        for (uint16_t i = 0; i < D.get_capacity(); ++i) Dout[i] = (bfloat)D[i];
+        tens_t tY(Y + (int64_t)t0 * M + m0, ext_t(cols, rows), str_t{1, M});
+        Dout.store(tY);
+    }
+}
+
+// Quantized Q8/Q6/Q4 (group_size=64) NAX GEMM: dequantizes 1 quant group (64 cols x 64 rows = 8 KiB)
+// cooperatively across 4 simdgroups (128 threads -> 2 threads/row, 32 weights/thread), then runs
+// two 16x64x32 `mpp::tensor_ops::matmul2d` NAX steps directly from threadgroup SRAM!
+template <uint BITS>
+inline void impl_nax_quant_g64_gemm(
+    const device bfloat* X,
+    const device uint*   wq,
+    const device bfloat* scales,
+    const device bfloat* biases,
+    device bfloat*       Y,
+    Dims4                d,
+    uint2                tg,
+    uint                 tid,
+    threadgroup bfloat*  tg_w // [64 * 64]
+) {
+    const int T = (int)d.T, M = (int)d.M, K = (int)d.K;
+    const int t0 = (int)tg.y * 16;
+    const int m0 = (int)tg.x * 64;
+    if (t0 >= T || m0 >= M) return;
+    const int rows = min(16, T - t0);
+    const int cols = min(64, M - m0);
+    const uint gpr = d.K >> 6u;
+
+    const uint local_row = tid >> 1u;   // 0..63
+    const uint half_c    = tid & 1u;    // 0 -> cols 0..31, 1 -> cols 32..63
+    const uint row_idx   = (uint)m0 + local_row;
+    const bool valid_r   = (row_idx < d.M);
+
+    using dev_ext_t = extents<int, dynamic_extent, dynamic_extent>;
+    using tg_ext_t  = extents<int, 32, 64>;
+    using str_t     = array<int64_t, 2>;
+    using dev_t     = tensor<device bfloat, dev_ext_t, tensor_inline>;
+    using tg_t      = tensor<threadgroup bfloat, tg_ext_t, tensor_inline>;
+
+    dev_t tX((device bfloat*)(X + (int64_t)t0 * K), dev_ext_t(K, rows), str_t{1, K});
+    tg_t tW0(tg_w, tg_ext_t(), str_t{1, 64});
+    tg_t tW1(tg_w + 32, tg_ext_t(), str_t{1, 64});
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 64, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto x_ref = tX.slice<32, 16>(0, 0);
+    using x_t = decltype(x_ref);
+    auto D = op.get_destination_cooperative_tensor<x_t, tg_t, float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < D.get_capacity(); ++i) D[i] = 0.0f;
+
+    const uint wpr_q8 = d.K >> 2u;
+    const uint wpr_q6 = (d.K * 3u) >> 4u;
+    const uint wpr_q4 = d.K >> 3u;
+
+    for (uint g = 0u; g < gpr; ++g) {
+        threadgroup bfloat* dst = tg_w + local_row * 64u + half_c * 32u;
+        if (valid_r) {
+            const float s = (float)scales[(ulong)row_idx * gpr + g];
+            const float b = (float)biases[(ulong)row_idx * gpr + g];
+            if (BITS == 8u) {
+                const device uint4* wp = (const device uint4*)(wq + (ulong)row_idx * wpr_q8 + g * 16u + half_c * 8u);
+                const uint4 p0 = wp[0], p1 = wp[1];
+                const uint words[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    const uint w = words[i];
+                    dst[i * 4u + 0u] = (bfloat)fma((float)(w & 255u), s, b);
+                    dst[i * 4u + 1u] = (bfloat)fma((float)((w >> 8u) & 255u), s, b);
+                    dst[i * 4u + 2u] = (bfloat)fma((float)((w >> 16u) & 255u), s, b);
+                    dst[i * 4u + 3u] = (bfloat)fma((float)(w >> 24u), s, b);
+                }
+            } else if (BITS == 6u) {
+                const device uint* wp = wq + (ulong)row_idx * wpr_q6 + g * 12u + half_c * 6u;
+                #pragma unroll
+                for (uint p = 0u; p < 2u; ++p) {
+                    const uint u0 = wp[p * 3u + 0u], u1 = wp[p * 3u + 1u], u2 = wp[p * 3u + 2u];
+                    float4 q0, q1, q2, q3;
+                    unpack_q6_16_raw(u0, u1, u2, q0, q1, q2, q3);
+                    const uint o = p * 16u;
+                    dst[o +  0u] = (bfloat)fma(q0.x, s, b); dst[o +  1u] = (bfloat)fma(q0.y, s, b);
+                    dst[o +  2u] = (bfloat)fma(q0.z, s, b); dst[o +  3u] = (bfloat)fma(q0.w, s, b);
+                    dst[o +  4u] = (bfloat)fma(q1.x, s, b); dst[o +  5u] = (bfloat)fma(q1.y, s, b);
+                    dst[o +  6u] = (bfloat)fma(q1.z, s, b); dst[o +  7u] = (bfloat)fma(q1.w, s, b);
+                    dst[o +  8u] = (bfloat)fma(q2.x, s, b); dst[o +  9u] = (bfloat)fma(q2.y, s, b);
+                    dst[o + 10u] = (bfloat)fma(q2.z, s, b); dst[o + 11u] = (bfloat)fma(q2.w, s, b);
+                    dst[o + 12u] = (bfloat)fma(q3.x, s, b); dst[o + 13u] = (bfloat)fma(q3.y, s, b);
+                    dst[o + 14u] = (bfloat)fma(q3.z, s, b); dst[o + 15u] = (bfloat)fma(q3.w, s, b);
+                }
+            } else {
+                const uint4 p = *(const device uint4*)(wq + (ulong)row_idx * wpr_q4 + g * 8u + half_c * 4u);
+                const uint words[4] = {p.x, p.y, p.z, p.w};
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint w = words[i];
+                    dst[i * 8u + 0u] = (bfloat)fma((float)(w & 15u), s, b);
+                    dst[i * 8u + 1u] = (bfloat)fma((float)((w >> 4u) & 15u), s, b);
+                    dst[i * 8u + 2u] = (bfloat)fma((float)((w >> 8u) & 15u), s, b);
+                    dst[i * 8u + 3u] = (bfloat)fma((float)((w >> 12u) & 15u), s, b);
+                    dst[i * 8u + 4u] = (bfloat)fma((float)((w >> 16u) & 15u), s, b);
+                    dst[i * 8u + 5u] = (bfloat)fma((float)((w >> 20u) & 15u), s, b);
+                    dst[i * 8u + 6u] = (bfloat)fma((float)((w >> 24u) & 15u), s, b);
+                    dst[i * 8u + 7u] = (bfloat)fma((float)(w >> 28u), s, b);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 32u; ++i) dst[i] = (bfloat)0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int k0 = (int)(g * 64u);
+        if (rows == 16) {
+            auto xk0 = tX.slice<32, 16>(k0, 0);
+            auto xk1 = tX.slice<32, 16>(k0 + 32, 0);
+            op.run(xk0, tW0, D);
+            op.run(xk1, tW1, D);
+        } else {
+            dev_t vX0((device bfloat*)(X + (int64_t)t0 * K + k0), dev_ext_t(32, rows), str_t{1, K});
+            dev_t vX1((device bfloat*)(X + (int64_t)t0 * K + k0 + 32), dev_ext_t(32, rows), str_t{1, K});
+            op.run(vX0, tW0, D);
+            op.run(vX1, tW1, D);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto Dout = op.get_destination_cooperative_tensor<x_t, tg_t, bfloat>();
+    #pragma unroll
+    for (uint16_t i = 0; i < D.get_capacity(); ++i) Dout[i] = (bfloat)D[i];
+    if (rows == 16 && cols == 64) {
+        using out_t = tensor<device bfloat, extents<int, 64, 16>, tensor_inline>;
+        out_t tY(Y + (int64_t)t0 * M + m0, extents<int, 64, 16>(), str_t{1, M});
+        Dout.store(tY);
+    } else {
+        dev_t tY(Y + (int64_t)t0 * M + m0, dev_ext_t(cols, rows), str_t{1, M});
+        Dout.store(tY);
+    }
+}
+
+kernel void lamq_nax_q8_g64_gemm(
+    const device bfloat* X [[buffer(0)]], const device uint* wq [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]], constant Dims4& d [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]]
+) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<8u>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
+
+kernel void lamq_nax_q6_g64_gemm(
+    const device bfloat* X [[buffer(0)]], const device uint* wq [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]], constant Dims4& d [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]]
+) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<6u>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
+
+kernel void lamq_nax_q4_g64_gemm(
+    const device bfloat* X [[buffer(0)]], const device uint* wq [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]], constant Dims4& d [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]]
+) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<4u>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
+#endif
