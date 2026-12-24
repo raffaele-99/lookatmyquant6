@@ -144,6 +144,8 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_REPACK_HEAD` (default: `0`): Keep `0` to leave `lm_head` in unpadded `DenseStage`.
 - Set `LAMQ_QWEN4_FAST_T4=0` to restore padding for [small batches](architecture.md#unpadded-small-batch-matmuls).
 - `LAMQ_QWEN4_BF12` (default: `1`): Set `0` to disable lossless `BF12-Exact` packing on `--swift` BF16 projections.
+- `LAMQ_DISABLE_NATIVE_METAL` (default: `0`): Set `1` to disable the [native Metal 4 Qwen4 decode engine](architecture.md#native-metal-4-decode-engine).
+- `LAMQ_M5_NATIVE_METAL` (default: `1`): Set `0` to disable the [native Metal 4 Mistral 5 Nano decode engine](architecture.md#compiled-decode-and-prefill).
 - `LAMQ_FORCE_MPP` (default: enabled): Set `0` to disable Metal 4 Neural Accelerator (MPP) MoE prefill.
 - `LAMQ_M4_TUNE` (default: enabled): Set `0` to disable M4+ Metal kernel tuning.
 - Set `LAMQ_M5_REPACK=0` to disable default Q8 repacking for `lm8` and BF16 MoE projections.

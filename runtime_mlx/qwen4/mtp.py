@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import ctypes
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -11,6 +12,7 @@ import mlx.core as mx
 from .codec import is_rtr_fmt, qwen4_drafter_format, read_qwen4_mtp_meta
 
 from ..common.dense_stage import build_fast_luts
+from ..common.native_metal import mx_ptr_view
 from ..common.repack import repacked_matmul
 from .cache import Qwen4CacheMLX, _Qwen4RotaryMLX, _pad_capacity, _write_ring
 from .drafter import Qwen4DrafterMLX
@@ -76,9 +78,14 @@ class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
         self._anchor = None
 
     def mark_anchor(self):
-        # _write_ring returns a new array on each append. Holding this small
-        # reference preserves all rotations even if a draft wraps the ring.
-        self._anchor = self.seen, self.qsa_k_raw[0]
+        # _write_ring returns a new array on each append, while native Metal mutates
+        # qsa_k_raw[0] in place. Snapshot raw bytes (4-8 KB) in 0.3 us with zero MLX ops!
+        ring = self.qsa_k_raw[0]
+        if getattr(self, "_native_owned", False):
+            v = mx_ptr_view(ring)
+            self._anchor = (self.seen, ctypes.string_at(v.ptr, v.nbytes))
+            return
+        self._anchor = self.seen, ring
 
     def write_raw_ring(self, li, ring, raw, start):
         # A rewind can land inside any compressed group. Keep its original
@@ -114,14 +121,30 @@ class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
         if self._streaming:
             if self._anchor is None or pos != self._anchor[0]:
                 raise ValueError("Streaming MTP can only rewind to the saved draft anchor")
-            ring = self._anchor[1]
+            saved = self._anchor[1]
             self._anchor = None
+            was_native = getattr(self, "_native_owned", False)
+            if isinstance(saved, bytes):
+                ring = self.qsa_k_raw[0]
+                if was_native and len(saved) == int(ring.nbytes):
+                    v = mx_ptr_view(ring)
+                    ctypes.memmove(v.ptr, saved, v.nbytes)
+                    self.seen_tokens = pos
+                    self.last_hidden = None
+                    return
+                ring = mx.array(memoryview(saved)).view(ring.dtype).reshape(ring.shape)
+                was_native = False
+            else:
+                ring = saved
         else:
             first = max(0, pos - self.raw_ring)
             ring = mx.zeros_like(self.qsa_k_raw[0])
             if pos:
                 ring = _write_ring(ring, self.raw_history[:, first:pos], first)
+            was_native = False
         self.qsa_k_raw[0] = ring
+        self._native_owned = was_native
+        self._alloc_gen += 1
         self.seen_tokens = pos
         if self.live_kv_mode == "e8":
             for lv in self.live_kv.values():
@@ -172,6 +195,9 @@ class Qwen4NativeMTPMLX:
         self._prefix_identity = uuid4().hex
         self.embed = target.embed
         self.lm_head = target.lm_head
+        self._target = target
+        self._native_checked = False
+        self._native_engine = None
         theta = self.config.mtp_rope_theta or self.config.rope_theta
         self.rotary = (target if isinstance(target, _Qwen4RotaryMLX) and theta == self.config.rope_theta
                        else _Qwen4RotaryMLX(self.config, theta))
@@ -224,6 +250,18 @@ class Qwen4NativeMTPMLX:
     def make_cache(self, max_seq=2048, kv_mode: str | None = None):
         return Qwen4NativeMTPCacheMLX(self.config, max_seq, kv_mode=kv_mode or self.kv_mode)
 
+    def _get_native_engine(self):
+        if not self._native_checked:
+            self._native_checked = True
+            t_eng = (
+                self._target._get_native_drafter_engine()
+                if hasattr(self._target, "_get_native_drafter_engine")
+                else (self._target._get_native_engine() if hasattr(self._target, "_get_native_engine") else None)
+            )
+            if t_eng is not None and t_eng.bind_mtp(self):
+                self._native_engine = t_eng
+        return self._native_engine
+
     def step(self, tok_emb, h_wide, kv_cache=None, *, logits=True, position=None, position_ids_3d=None,
              rope_delta=None):
         """Return optional draft logits and the wide residual for the next proposal."""
@@ -250,6 +288,23 @@ class Qwen4NativeMTPMLX:
         if position is not None and position != start + 1:
             raise ValueError(f"Expected absolute next position {start + 1}, got {position}")
         delta = kv_cache.rope_delta if rope_delta is None else int(rope_delta)
+        if (
+            batch == 1
+            and 1 <= length <= 8
+            and position_ids_3d is None
+            and kv_cache.live_kv_mode == "off"
+            and getattr(kv_cache, "_streaming", True)
+        ):
+            native_eng = self._get_native_engine()
+            if native_eng is not None:
+                lm_mode = 0 if cache_only else (1 if logits is True else 0)
+                out, h_out, _ = native_eng.mtp_forward(
+                    tok_emb, h_wide, kv_cache,
+                    rope_delta=delta, cache_only=cache_only, logits_mode=lm_mode,
+                )
+                if cache_only:
+                    return None
+                return out, h_out
         cos, sin = self.rotary.angles(start + 1, length, delta, position_ids_3d)
         kv_cache.ensure_capacity(start + length, batch_size=batch)
 

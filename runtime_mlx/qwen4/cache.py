@@ -1,6 +1,7 @@
 """Pre-allocated inference caches and rotary tables for Qwen4 MLX."""
 from __future__ import annotations
 
+import itertools
 from typing import Any
 
 import mlx.core as mx
@@ -10,6 +11,8 @@ from ..common.dense_stage import _u32
 from .codec import Qwen4Config, normalize_qwen4_kv
 from .kernels import _q4_gdn_rollback_ab_k, _q4_gdn_rollback_path_ab_k, _q4_gdn_step_multi_k
 from .live_kv import Qwen4SympQE8Layer
+
+_CACHE_UID_GEN = itertools.count(1)
 
 
 def _grown_capacity(cap: int, needed: int, alignment: int = 1) -> int:
@@ -51,6 +54,7 @@ class _Qwen4RotaryMLX:
         self._mrope_axes = np.tile(axes, 2)
         self.inv_freq = 1.0 / (theta ** (mx.arange(0, rot_dim, 2, dtype=mx.float32) / rot_dim))
         self._rope_len = 0
+        self._rope_gen = 0
         self.cos_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
         self.sin_table = mx.zeros((0, rot_dim), dtype=mx.bfloat16)
 
@@ -71,6 +75,7 @@ class _Qwen4RotaryMLX:
         self.sin_table = extend(self.sin_table, mx.sin)
         mx.eval(self.cos_table, self.sin_table)
         self._rope_len = new_len
+        self._rope_gen += 1
 
     @staticmethod
     def _positions_3d(position_ids_3d: Any, length: int) -> np.ndarray:
@@ -124,12 +129,19 @@ class Qwen4CacheMLX:
         self.raw_ring = max(8, 2 * cfg.indexer_compress_ratio)
         gs = cfg.indexer_compress_ratio
         self.cap = ((max(64, int(max_seq)) + gs - 1) // gs) * gs
+        self._cache_uid = next(_CACHE_UID_GEN)
+        self._alloc_gen = 0
         self.clear()
 
     def clear(self) -> None:
+        self._alloc_gen = getattr(self, "_alloc_gen", 0) + 1
         self.seen_tokens = 0
         self.prefill_chunk: int | None = None
         self.rope_delta = 0
+        self._native_owned: bool = False
+        self._native_aliased: bool = False
+        self._native_rollback: Any = None
+        self._native_tree_commit: Any = None
         self.gdn_conv: dict[int, mx.array | None] = {}
         self.gdn_rec: dict[int, mx.array | None] = {}
         self.k_cache: dict[int, mx.array] = {}
@@ -154,6 +166,8 @@ class Qwen4CacheMLX:
         self.ple_ctx_hist: dict[int, np.ndarray | tuple[np.ndarray, np.ndarray]] = {}
 
     def clear_verify_history(self) -> None:
+        self._native_rollback = None
+        self._native_tree_commit = None
         self.gdn_conv_hist.clear()
         self.gdn_rec_hist.clear()
         self.gdn_rec_rollback.clear()
@@ -173,6 +187,19 @@ class Qwen4CacheMLX:
     ) -> None:
         """Bit-exact commit of ANY accepted tree path across GDN, PLE, QSA KV, and QSA indexer."""
         n_keep = len(path_nodes)
+        if self._native_tree_commit is not None:
+            engine, _, _ = self._native_tree_commit
+            engine.commit_tree(self, path_nodes, start_pos)
+            for li, pch in self.ple_ctx_hist.items():
+                assert isinstance(pch, tuple)
+                prev_ctx, ids_np = pch
+                ctx_len = self.cfg.ngram_size - 1
+                kept_ids = ids_np[:, path_nodes]
+                full = np.concatenate([prev_ctx, kept_ids], axis=1)
+                self.ple_ctx[li] = full[:, -ctx_len:].copy()
+            self.seen_tokens = start_pos + n_keep
+            self.clear_verify_history()
+            return
         path_mx = mx.array(path_nodes, dtype=mx.uint32)
         path_i32 = mx.array(path_nodes, dtype=mx.int32)
         is_linear_prefix = path_nodes == list(range(n_keep))
@@ -233,6 +260,7 @@ class Qwen4CacheMLX:
             )
 
         self.seen_tokens = start_pos + n_keep
+        self._alloc_gen += 1
         if self.live_kv_mode == "e8":
             for lv in self.live_kv.values():
                 lv.truncate(self.seen_tokens)
@@ -246,6 +274,20 @@ class Qwen4CacheMLX:
         kept_ids: list[int] | None = None,
     ) -> None:
         """Restore recurrent states and the raw indexer ring at the accepted boundary."""
+        if self._native_rollback is not None:
+            engine, _, _ = self._native_rollback
+            engine.rollback(self, n_keep, start_pos)
+            if self.ple_ctx_hist:
+                for li, hist in self.ple_ctx_hist.items():
+                    self.ple_ctx[li] = hist[:, n_keep : n_keep + self.cfg.ngram_size - 1].copy()
+            elif prev_ple_ctx is not None and kept_ids is not None:
+                ctx_len = self.cfg.ngram_size - 1
+                for li, prev in prev_ple_ctx.items():
+                    seq = np.concatenate([prev[0], np.asarray(kept_ids, dtype=np.int64)])
+                    self.ple_ctx[li] = seq[-ctx_len:].reshape(1, ctx_len).copy()
+            self.seen_tokens = start_pos + n_keep
+            self.clear_verify_history()
+            return
         idx = n_keep - 1
         for li, hl in self.gdn_conv_hist.items():
             if isinstance(hl, tuple):
@@ -295,6 +337,7 @@ class Qwen4CacheMLX:
                 seq = np.concatenate([prev[0], np.asarray(kept_ids, dtype=np.int64)])
                 self.ple_ctx[li] = seq[-ctx_len:].reshape(1, ctx_len).copy()
         self.seen_tokens = start_pos + n_keep
+        self._alloc_gen += 1
         if self.live_kv_mode == "e8":
             for lv in self.live_kv.values():
                 lv.truncate(self.seen_tokens)
@@ -350,6 +393,7 @@ class Qwen4CacheMLX:
     def ensure_capacity(self, needed: int, batch_size: int = 1) -> None:
         if needed <= self.cap:
             return
+        self._native_owned = False
         gs = self.cfg.indexer_compress_ratio
         new_cap = self._capacity_for(needed)
         if self.live_kv_mode != "e8":
@@ -360,6 +404,7 @@ class Qwen4CacheMLX:
         for li in self.qsa_k_cmp:
             self.qsa_k_cmp[li] = _pad_capacity(self.qsa_k_cmp[li], 1, new_cap // gs)
         self.cap = new_cap
+        self._alloc_gen += 1
 
     def pending_kv_bytes(self, needed: int, batch_size: int = 1) -> int:
         """Estimate additional KV and pooled indexer storage before the first chunk."""
@@ -397,6 +442,7 @@ class Qwen4CacheMLX:
                 if li not in buffers:
                     b, h, _, d = part.shape
                     buffers[li] = mx.zeros((b, h, self.cap, d), dtype=part.dtype)
+                    self._alloc_gen += 1
                 buffers[li][:, :, start : start + x.shape[2]] = part
                 group.append(buffers[li])
             stored.append(group)
@@ -404,6 +450,7 @@ class Qwen4CacheMLX:
 
     def write_raw_ring(self, li: int, ring: mx.array, raw: mx.array, start: int) -> None:
         self.qsa_k_raw[li] = _write_ring(ring, raw, start)
+        self._alloc_gen += 1
 
     def materialize(self, *outputs) -> None:
         live_arrays = [a for lv in self.live_kv.values() for a in lv.pending_arrays()]
@@ -419,6 +466,8 @@ class Qwen4CacheMLX:
         )
 
     def clone_state(self) -> dict[str, Any]:
+        self._native_owned = False
+        self._native_aliased = True
         return {
             "seen": self.seen_tokens,
             "rope_delta": self.rope_delta,
@@ -430,6 +479,9 @@ class Qwen4CacheMLX:
         }
 
     def restore_state(self, snap: dict[str, Any]) -> None:
+        self._native_owned = False
+        self._native_aliased = True
+        self._alloc_gen += 1
         self.seen_tokens = snap["seen"]
         self.rope_delta = snap.get("rope_delta", 0)
         self.qsa_k_raw = {li: None if r is None else mx.array(r) for li, r in snap["qsa_k_raw"].items()}

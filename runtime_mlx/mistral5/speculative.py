@@ -412,6 +412,84 @@ def _draft_one_step(
     top2_out: list[tuple[mx.array, mx.array]] | None = None,
 ) -> tuple[mx.array, mx.array, mx.array | None, mx.array | None]:
     """Run one MTP step and return `(tok_mx, z_next, conf_mx, gate_info_mx)`."""
+    # Pure Metal 4 1-CB fast path: fuses mtp_layers.0 + 65K DraftHead + top2_prob + lookup_gate!
+    mtp_dec = getattr(runtime, "mtp", None)
+    nat_mtp = mtp_dec._get_native_mtp() if (mtp_dec is not None and hasattr(mtp_dec, "_get_native_mtp")) else None
+    if (
+        nat_mtp is not None
+        and nat_mtp.has_draft_head
+        and nat_mtp.can_run(draft_state, int(emb_d.shape[1]))
+        and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
+    ):
+        lu_cands = (
+            list(lookup_cand_idxs)
+            if lookup_cand_idxs
+            else ([int(short_cand_idx)] if short_cand_idx is not None else None)
+        )
+        inv_t = (1.0 / float(temp)) if (sampling and 2.0**-126 <= temp <= 2.0**126) else 1.0
+        if not sampling:
+            z_next, (ids_np, pr_np, lu_np) = nat_mtp.draft_step(
+                emb_d,
+                z_in,
+                draft_state,
+                score_mode=1,
+                lookup_cand_ids=lu_cands,
+                lookup_inv_temp=1.0,
+            )
+            gate_info = None
+            if lookup_cand_idxs and lu_np is not None:
+                gate_info = mx.array(lu_np, dtype=mx.float32)
+            elif short_cand_idx is not None and lu_np is not None:
+                pr0, rk0 = float(lu_np[0, 0]), int(lu_np[0, 1])
+                gate_info = mx.array((rk0 == 0) or (rk0 < 3 and pr0 >= short_gate_prob), dtype=mx.bool_)
+            tok_d = mx.array(int(ids_np[0, 0]), dtype=mx.int32)
+            conf_d = mx.array(float(pr_np[0, 0]), dtype=mx.float32) if (need_conf or top2_out is not None) else None
+            if top2_out is not None:
+                top2_out.append((mx.array(int(ids_np[0, 1]), dtype=mx.int32), mx.array(float(pr_np[0, 1]), dtype=mx.float32)))
+            return tok_d, z_next, conf_d, gate_info
+        else:
+            z_next, (lg_all, lu_np) = nat_mtp.draft_step(
+                emb_d,
+                z_in,
+                draft_state,
+                score_mode=2,
+                lookup_cand_ids=lu_cands,
+                lookup_inv_temp=inv_t,
+            )
+            lg_row = lg_all[0, 0]
+            gate_info = None
+            if lookup_cand_idxs and lu_np is not None:
+                gate_info = mx.array(lu_np, dtype=mx.float32)
+            elif short_cand_idx is not None and lu_np is not None:
+                pr0, rk0 = float(lu_np[0, 0]), int(lu_np[0, 1])
+                gate_info = mx.array((rk0 == 0) or (rk0 < 3 and pr0 >= short_gate_prob), dtype=mx.bool_)
+            conf_d: mx.array | None = None
+            if use_sparse:
+                s_vocab = int(lg_row.shape[-1])
+                eff_k = min(top_k, s_vocab)
+                qi, qp = nano_probabilities_sparse(lg_row, temp, min_p, top_p, eff_k)
+                draft_q_idxs.append(qi)
+                draft_probs.append(qp)
+                draw_pos = draw_token(qp, next_key())
+                tok_d = qi[draw_pos]
+                if need_conf:
+                    conf_d = qp[draw_pos]
+            elif use_subset:
+                q_sub = nano_probabilities(lg_row, temp, min_p, top_p, top_k)
+                tok_d = draw_token(q_sub, next_key())
+                p_sel = q_sub[tok_d]
+                draft_q_idxs.append(p_sel)
+                draft_probs.append(q_sub)
+                if need_conf:
+                    conf_d = p_sel
+            else:
+                q = nano_probabilities(lg_row, temp, min_p, top_p, top_k)
+                draft_probs.append(q)
+                tok_d = draw_token(q, next_key())
+                if need_conf:
+                    conf_d = q[tok_d]
+            return tok_d, z_next, conf_d, gate_info
+
     z_next = runtime.mtp.draft_step(emb_d, z_in, draft_state)
     has_gate = (short_cand_idx is not None) or bool(lookup_cand_idxs)
     # Never prune draft logits when exact softmax confidence (`need_conf`) is needed
@@ -1055,6 +1133,9 @@ def _verify_and_commit(
         live_kv_enabled=state.live_kv_enabled,
         live_kv_mode=state.live_kv_mode,
         live_idx_enabled=state.live_idx_enabled,
+        _cache_uid=state._cache_uid,
+        _alloc_gen=state._alloc_gen,
+        _needs_cow_gdp=state._needs_cow_gdp,
     )
     state.cache = {}
     if mrsp_probs is not None and getattr(runtime.target, "bank", None) is not None:
@@ -1185,6 +1266,9 @@ def _commit_verified_state(
     if count != expected_len:
         if not has_gdp:
             work.position = state.position + count
+        elif work.journal and "__native_target__" in work.journal:
+            t_eng, start_pos = work.journal["__native_target__"]
+            t_eng.commit_deltas(work, start_pos, count)
         elif work.journal:
             work.position = state.position + count
             for name, history in work.journal.items():
@@ -1383,13 +1467,27 @@ def generate_optimized(
             # Single-token fallback when only 1 token remains or neither MTP nor lookup can propose.
             if remaining == 1 or (not use_mtp and lookup is None):
                 emb = _embed_ids(runtime, active_hot_embed, [[token]])
-                h = runtime.target.run(emb, state)
-                lg = _score_full_logits(
-                    runtime, active_draft_head, h, pruned=can_prune_full, log_margin=full_margin
-                )[0, 0]
-                choice = sample_nano_token(lg, temp, min_p, top_p, top_k, key=next_key())
-                mx.eval(choice, state.cache)
-                produced = [int(choice.item())]
+                t_eng = (
+                    runtime.target._get_native_target()
+                    if (not sampling and hasattr(runtime.target, "_get_native_target"))
+                    else None
+                )
+                if (
+                    t_eng is not None
+                    and t_eng.has_lm_head
+                    and t_eng.can_run(emb, state)
+                    and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
+                ):
+                    h, winners_nat = t_eng.step(emb, state, save_delta=False, score_mode=1)
+                    produced = [int(winners_nat[0])]
+                else:
+                    h = runtime.target.run(emb, state)
+                    lg = _score_full_logits(
+                        runtime, active_draft_head, h, pruned=can_prune_full, log_margin=full_margin
+                    )[0, 0]
+                    choice = sample_nano_token(lg, temp, min_p, top_p, top_k, key=next_key())
+                    mx.eval(choice, state.cache)
+                    produced = [int(choice.item())]
             else:
                 mark = draft_state.position
                 max_prop = remaining - 1
@@ -1433,13 +1531,27 @@ def generate_optimized(
                 elif not use_mtp:
                     # No long lookup hit and no MTP companion: single target decode step.
                     emb = _embed_ids(runtime, active_hot_embed, [[token]])
-                    h = runtime.target.run(emb, state)
-                    lg = _score_full_logits(
-                        runtime, active_draft_head, h, pruned=can_prune_full, log_margin=full_margin
-                    )[0, 0]
-                    choice = sample_nano_token(lg, temp, min_p, top_p, top_k, key=next_key())
-                    mx.eval(choice, state.cache)
-                    produced = [int(choice.item())]
+                    t_eng = (
+                        runtime.target._get_native_target()
+                        if (not sampling and hasattr(runtime.target, "_get_native_target"))
+                        else None
+                    )
+                    if (
+                        t_eng is not None
+                        and t_eng.has_lm_head
+                        and t_eng.can_run(emb, state)
+                        and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
+                    ):
+                        h, winners_nat = t_eng.step(emb, state, save_delta=False, score_mode=1)
+                        produced = [int(winners_nat[0])]
+                    else:
+                        h = runtime.target.run(emb, state)
+                        lg = _score_full_logits(
+                            runtime, active_draft_head, h, pruned=can_prune_full, log_margin=full_margin
+                        )[0, 0]
+                        choice = sample_nano_token(lg, temp, min_p, top_p, top_k, key=next_key())
+                        mx.eval(choice, state.cache)
+                        produced = [int(choice.item())]
                     stats.decode_seconds += time.perf_counter() - cycle_t0
                     tok_out = produced[0]
                     stats.generated += 1
@@ -1625,80 +1737,136 @@ def generate_optimized(
                         else 0.45
                     )
                     verify_t0 = time.perf_counter()
-                    check, work, has_gdp, gdp_backup = _verify_and_commit(
-                        runtime,
-                        state,
-                        candidates,
-                        candidate_embs,
-                        mrsp_probs=mrsp_probs_cur if (not sampling) else None,
-                        mrsp_tau=tau_cur,
+                    t_eng_v = (
+                        runtime.target._get_native_target()
+                        if (
+                            not sampling
+                            and hasattr(runtime.target, "_get_native_target")
+                            and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
+                        )
+                        else None
                     )
-                    # If MRSP pruned cold-bomb tail token(s) at L5/L9, trim candidate arrays cleanly!
-                    t_actual = int(check.shape[1])
-                    if t_actual < orig_cand_len:
-                        mrsp_pruned += orig_cand_len - t_actual
-                        candidates = candidates[:t_actual]
-                        guesses = guesses[: t_actual - 1]
-                        candidate_embs = candidate_embs[:, :t_actual]
-                    depth = len(guesses)
-                    v_logits = _score_full_logits(
-                        runtime,
-                        active_draft_head,
-                        check,
-                        pruned=can_prune_full,
-                        extra_seeds=guesses,
-                        log_margin=full_margin,
-                    )[0]
-
-                    if not sampling:
-                        winners = mx.argmax(v_logits, axis=-1)
-                        mx.eval(winners, work.cache)
-                        predictions = winners.tolist()
+                    if (
+                        t_eng_v is not None
+                        and t_eng_v.has_lm_head
+                        and t_eng_v.can_run(candidate_embs, state)
+                    ):
+                        has_gdp = any(kind == "M" for _, kind, _ in runtime.config.blocks)
+                        gdp_backup = {}
+                        start_pos_v = int(state.position)
+                        work = ModelState(
+                            state.position,
+                            state.cache,
+                            journal={} if has_gdp else None,
+                            mixer_chunk=state.mixer_chunk,
+                            live_kv=state.live_kv,
+                            live_idx=state.live_idx,
+                            live_q_cov=state.live_q_cov,
+                            live_kv_enabled=state.live_kv_enabled,
+                            live_kv_mode=state.live_kv_mode,
+                            live_idx_enabled=state.live_idx_enabled,
+                            _cache_uid=state._cache_uid,
+                            _alloc_gen=state._alloc_gen,
+                            _needs_cow_gdp=state._needs_cow_gdp,
+                        )
+                        state.cache = {}
+                        check, predictions = t_eng_v.step(
+                            candidate_embs,
+                            work,
+                            save_delta=has_gdp,
+                            mrsp_probs=mrsp_probs_cur,
+                            mrsp_tau=tau_cur,
+                            score_mode=1,
+                        )
+                        if has_gdp and work.journal is not None:
+                            work.journal["__native_target__"] = (t_eng_v, start_pos_v)
+                        t_actual = int(check.shape[1])
+                        if t_actual < orig_cand_len:
+                            mrsp_pruned += orig_cand_len - t_actual
+                            candidates = candidates[:t_actual]
+                            guesses = guesses[: t_actual - 1]
+                            candidate_embs = candidate_embs[:, :t_actual]
+                        depth = len(guesses)
                         accepted = next(
                             (i for i, g in enumerate(guesses) if g != predictions[i]), depth
                         )
                         produced = guesses[:accepted] + [int(predictions[accepted])]
+                        verify_s = time.perf_counter() - verify_t0
                     else:
-                        props_mx = mx.array(guesses, dtype=mx.int32)
-                        if is_lookup_proposal:
-                            if use_sparse:
+                        check, work, has_gdp, gdp_backup = _verify_and_commit(
+                            runtime,
+                            state,
+                            candidates,
+                            candidate_embs,
+                            mrsp_probs=mrsp_probs_cur if (not sampling) else None,
+                            mrsp_tau=tau_cur,
+                        )
+                        # If MRSP pruned cold-bomb tail token(s) at L5/L9, trim candidate arrays cleanly!
+                        t_actual = int(check.shape[1])
+                        if t_actual < orig_cand_len:
+                            mrsp_pruned += orig_cand_len - t_actual
+                            candidates = candidates[:t_actual]
+                            guesses = guesses[: t_actual - 1]
+                            candidate_embs = candidate_embs[:, :t_actual]
+                        depth = len(guesses)
+                        v_logits = _score_full_logits(
+                            runtime,
+                            active_draft_head,
+                            check,
+                            pruned=can_prune_full,
+                            extra_seeds=guesses,
+                            log_margin=full_margin,
+                        )[0]
+
+                        if not sampling:
+                            winners = mx.argmax(v_logits, axis=-1)
+                            mx.eval(winners, work.cache)
+                            predictions = winners.tolist()
+                            accepted = next(
+                                (i for i, g in enumerate(guesses) if g != predictions[i]), depth
+                            )
+                            produced = guesses[:accepted] + [int(predictions[accepted])]
+                        else:
+                            props_mx = mx.array(guesses, dtype=mx.int32)
+                            if is_lookup_proposal:
+                                if use_sparse:
+                                    pi, pp = nano_probabilities_sparse(v_logits, temp, min_p, top_p, top_k)
+                                    produced, accepted = verify_deterministic_sparse(
+                                        props_mx, pi, pp, key=next_key()
+                                    )
+                                else:
+                                    p = nano_probabilities(v_logits, temp, min_p, top_p, top_k)
+                                    produced, accepted = verify_deterministic(
+                                        props_mx, p, key=next_key()
+                                    )
+                            elif use_sparse:
                                 pi, pp = nano_probabilities_sparse(v_logits, temp, min_p, top_p, top_k)
-                                produced, accepted = verify_deterministic_sparse(
-                                    props_mx, pi, pp, key=next_key()
+                                produced, accepted = verify_sampled_sparse(
+                                    props_mx,
+                                    mx.stack(draft_q_idxs),
+                                    mx.stack(draft_probs),
+                                    pi,
+                                    pp,
+                                    key=next_key(),
+                                )
+                            elif use_subset:
+                                assert active_draft_head is not None
+                                p = nano_probabilities(v_logits, temp, min_p, top_p, top_k)
+                                produced, accepted = verify_sampled_subset(
+                                    props_mx,
+                                    mx.stack(draft_q_idxs),
+                                    mx.stack(draft_probs),
+                                    active_draft_head.draft_vocab_ids,
+                                    p,
+                                    key=next_key(),
                                 )
                             else:
                                 p = nano_probabilities(v_logits, temp, min_p, top_p, top_k)
-                                produced, accepted = verify_deterministic(
-                                    props_mx, p, key=next_key()
+                                produced, accepted = verify_sampled(
+                                    props_mx, mx.stack(draft_probs), p, key=next_key()
                                 )
-                        elif use_sparse:
-                            pi, pp = nano_probabilities_sparse(v_logits, temp, min_p, top_p, top_k)
-                            produced, accepted = verify_sampled_sparse(
-                                props_mx,
-                                mx.stack(draft_q_idxs),
-                                mx.stack(draft_probs),
-                                pi,
-                                pp,
-                                key=next_key(),
-                            )
-                        elif use_subset:
-                            assert active_draft_head is not None
-                            p = nano_probabilities(v_logits, temp, min_p, top_p, top_k)
-                            produced, accepted = verify_sampled_subset(
-                                props_mx,
-                                mx.stack(draft_q_idxs),
-                                mx.stack(draft_probs),
-                                active_draft_head.draft_vocab_ids,
-                                p,
-                                key=next_key(),
-                            )
-                        else:
-                            p = nano_probabilities(v_logits, temp, min_p, top_p, top_k)
-                            produced, accepted = verify_sampled(
-                                props_mx, mx.stack(draft_probs), p, key=next_key()
-                            )
-                        mx.eval(work.cache)
-                    verify_s = time.perf_counter() - verify_t0
+                            mx.eval(work.cache)
+                        verify_s = time.perf_counter() - verify_t0
 
                     stats.blocks += 1
                     stats.proposed += depth

@@ -187,6 +187,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         self._disk_fp_cache: dict[tuple, str] = {}
         self._draft_embed_cache: tuple[mx.array, dict[int, int]] | None = None
         self._draft_embed_checked: bool = False
+        self._native_engine: Any = None
+        self._native_checked: bool = False
         self._repack_config: tuple[int, int, int] = (
             int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "8")),
             int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "6")),
@@ -427,9 +429,47 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         self._init_split_lookahead()
 
     def close(self) -> None:
+        if getattr(self, "_native_drafter_engine", None) is not None and self._native_drafter_engine is not self._native_engine:
+            self._native_drafter_engine.close()
+        self._native_drafter_engine = None
+        self._native_drafter_checked = False
+        if self._native_engine is not None:
+            self._native_engine.close()
+            self._native_engine = None
+        self._native_checked = False
         self._draft_embed_cache = None
         self._draft_embed_checked = False
         self._close_files()
+
+    def _get_native_engine(self):
+        from ..common.native_metal import native_metal_enabled
+
+        if not native_metal_enabled():
+            return None
+        if not self._native_checked:
+            self._native_checked = True
+            from .native import Qwen4NativeEngine, can_use_native_qwen4
+
+            if can_use_native_qwen4(self):
+                self._native_engine = Qwen4NativeEngine(self)
+        return self._native_engine
+
+    def _get_native_drafter_engine(self):
+        """Return full native engine for whole-RAM packs, or drafter-only Metal 4 engine for split packs."""
+        from ..common.native_metal import native_metal_enabled
+
+        if not native_metal_enabled():
+            return None
+        eng = self._get_native_engine()
+        if eng is not None:
+            return eng
+        if not getattr(self, "_native_drafter_checked", False):
+            self._native_drafter_checked = True
+            from .native import Qwen4NativeEngine, can_use_native_qwen4_drafters
+
+            if can_use_native_qwen4_drafters(self):
+                self._native_drafter_engine = Qwen4NativeEngine(self, drafter_only=True)
+        return getattr(self, "_native_drafter_engine", None)
 
     def gpu_expert_cache_stats(self) -> dict[str, int | float]:
         """Return aggregated dynamic GPU expert cache stats across all split MoE layers."""
@@ -580,6 +620,34 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             if spec_tree is not None
             else None
         )
+        # Pure Objective-C++ / Metal 4 single-CB decode path (T=1..8, zero extra weight RAM).
+        if (
+            cache is not None
+            and B == 1
+            and 1 <= T <= 8
+            and tree_plan is None
+            and position_ids_3d is None
+            and delta == 0
+            and image_embeds is None
+            and cache.live_kv_mode == "off"
+            and final_norm_rows == 0
+            and all(r is None or int(r.shape[-1]) == self.config.indexer_head_dim for r in cache.qsa_k_raw.values())
+        ):
+            native_eng = self._get_native_engine()
+            if native_eng is not None:
+                return native_eng.forward(
+                    ids_np,
+                    cache,
+                    record_hist=record_hist,
+                    return_hidden=return_hidden,
+                    return_wide_hidden=return_wide_hidden,
+                    logits_mode=logits_mode,
+                    inputs_embeds=inputs_embeds,
+                    aux_layer_ids=aux_layer_ids,
+                    pending_ple=pending_ple,
+                )
+        if cache is not None:
+            cache._native_owned = False
         # Overlap Layer-1 PLE n-gram lookup with token embedding + Layer-0 GPU work during decode.
         if pending_ple is None and self._ple_pool is not None and cache is not None and T <= 32:
             if tree_plan is not None:

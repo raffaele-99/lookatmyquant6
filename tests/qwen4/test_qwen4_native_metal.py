@@ -1,0 +1,895 @@
+"""Full-geometry parity & safety tests for the pure ObjC++ / Metal 4 Qwen4 decode engine."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from runtime_mlx.common.native_metal import native_metal_enabled
+from runtime_mlx.qwen4 import Qwen4MLXModel
+from runtime_mlx.qwen4.codec import FMT_TO_ID
+from runtime_mlx.qwen4.native import can_use_native_qwen4
+
+
+pytestmark = pytest.mark.skipif(
+    not native_metal_enabled() or mx.default_device() != mx.gpu,
+    reason="Requires Apple Silicon Metal GPU with native Metal 4 enabled",
+)
+
+
+def _pack_signs_bits(signs_pm1: np.ndarray) -> np.ndarray:
+    return np.packbits((signs_pm1 > 0).astype(np.uint8), axis=-1, bitorder="little")
+
+
+def _make_packed_lin(
+    rng: np.random.Generator,
+    sub: str,
+    m: int,
+    n: int,
+    fmt: str,
+    tensors: dict[str, mx.array],
+    linears_meta: dict[str, Any],
+) -> None:
+    linears_meta[sub] = {"fmt": fmt, "shape": [m, n]}
+    pref = f"lin.{sub}."
+    if fmt == "fp16":
+        tensors[pref + "dense"] = mx.array(
+            (rng.standard_normal((m, n)) * 0.03).astype(np.float32), dtype=mx.bfloat16,
+        )
+        return
+    if fmt == "lm8":
+        codes = rng.integers(0, 256, size=(m, n), dtype=np.uint8)
+    elif fmt == "lm6":
+        codes = rng.integers(0, 256, size=(m, (n * 6) // 8), dtype=np.uint8)
+    else:
+        raise ValueError(fmt)
+    tensors[pref + "codes"] = mx.array(codes)
+    tensors[pref + "scales"] = mx.array(rng.uniform(0.01, 0.03, size=(m,)).astype(np.float32), dtype=mx.float16)
+    tensors[pref + "s_in"] = mx.array(rng.choice([-1.0, 1.0], size=(n,)).astype(np.float32))
+
+
+def _build_full_geom_qwen4(root: Path, seed: int = 2026) -> Path:
+    """Build a 3-layer full-geometry Qwen4 (`H=2048, HC=4, E=256, I=512`, GDN+PLE+QSA, `budget=16`)."""
+    rng = np.random.default_rng(seed)
+    target_dir = root / "qwen4_full_geom"
+    target_dir.mkdir(parents=True)
+
+    V, H, HC, I, SI, E = 512, 2048, 4, 512, 512, 256
+    HC_W = HC * H
+    cfg_dict: dict[str, Any] = {
+        "model_type": "qwen4",
+        "vocab_size": V,
+        "hidden_size": H,
+        "num_hidden_layers": 3,
+        "layer_types": ["linear_attention", "linear_attention", "full_attention"],
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "hc_count": HC,
+        "hc_lowrank": 256,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "moe_intermediate_size": I,
+        "shared_expert_intermediate_size": SI,
+        "num_experts": E,
+        "num_experts_per_tok": 8,
+        "norm_topk_prob": True,
+        "rms_norm_eps": 1e-6,
+        "partial_rotary_factor": 0.25,
+        "rope_theta": 1000000.0,
+        "max_position_embeddings": 4096,
+        "mrope_section": [11, 11, 10],
+        "indexer_n_heads": 4,
+        "indexer_head_dim": 128,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 16,
+        "ple_layer_ids": [2],  # layer_idx=1 has PLE (matches real Qwen4-35B-A3B!)
+        "ple_embed_dim": H,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 4,
+        "eos_token_id": 2,
+        "output_gate_type": "sigmoid",
+    }
+    (target_dir / "config.json").write_text(json.dumps(cfg_dict))
+
+    luts = {
+        "lm5": mx.array(np.linspace(-2.0, 2.0, 32, dtype=np.float32)),
+        "lm6": mx.array(np.linspace(-2.0, 2.0, 64, dtype=np.float32)),
+        "lm8": mx.array(np.linspace(-2.0, 2.0, 256, dtype=np.float32)),
+        "rtr2": mx.array(rng.standard_normal((4096,)).astype(np.float32) * 0.5),
+        "rtr3": mx.array(rng.standard_normal((4096,)).astype(np.float32) * 0.5),
+        "rtr4": mx.array(rng.standard_normal((4096,)).astype(np.float32) * 0.5),
+    }
+    mx.save_safetensors(str(target_dir / "luts.safetensors"), luts)
+
+    # Sharded BF16 PLE n-gram table (8 heads x 32 = 256 rows; per-head dim = 2048 // 8 = 256)
+    ple_rows = 8 * 32
+    ple_dim = H // 8
+    ple_arr = mx.array((rng.standard_normal((ple_rows, ple_dim)) * 0.04).astype(np.float32), dtype=mx.bfloat16)
+    mx.eval(ple_arr)
+    (target_dir / "ple_shard_00.bin").write_bytes(memoryview(ple_arr.view(mx.uint16)).tobytes())
+    (target_dir / "ple_ngram_meta.json").write_text(json.dumps({
+        "format": "bf16_sharded",
+        "dtype": "bfloat16",
+        "num_rows": ple_rows,
+        "dim": ple_dim,
+        "rows_per_shard": ple_rows,
+        "total_bytes": ple_rows * ple_dim * 2,
+        "shards": ["ple_shard_00.bin"],
+    }))
+
+    # Embed
+    mx.save_safetensors(
+        str(target_dir / "embed_packed.safetensors"),
+        {
+            "b0.rows": mx.array(np.arange(V, dtype=np.int32)),
+            "b0.dense": mx.array((rng.standard_normal((V, H)) * 0.04).astype(np.float32), dtype=mx.bfloat16),
+        },
+    )
+    (target_dir / "embed_meta.json").write_text(
+        json.dumps({"shape": [V, H], "buckets": [{"bucket": 0, "fmt": "fp16", "rows": V}]})
+    )
+
+    # Bucketed LM head: b0=fp16 (64 rows), b1=lm8 (128 rows), b2=lm6 (128 rows), b3=lm5 (192 rows)
+    perm = rng.permutation(V).astype(np.int32)
+    head_t: dict[str, mx.array] = {
+        "b0.rows": mx.array(perm[:64]),
+        "b0.dense": mx.array((rng.standard_normal((64, H)) * 0.04).astype(np.float32), dtype=mx.bfloat16),
+    }
+    head_buckets = [{"bucket": 0, "fmt": "fp16", "rows": 64}]
+    offs = [(1, "lm8", 64, 192, 8), (2, "lm6", 192, 320, 6), (3, "lm5", 320, 512, 5)]
+    for bk, fmt, lo, hi, bits in offs:
+        m = hi - lo
+        head_t[f"b{bk}.rows"] = mx.array(perm[lo:hi])
+        head_t[f"b{bk}.codes"] = mx.array(rng.integers(0, 256, size=(m, (H * bits) // 8), dtype=np.uint8))
+        head_t[f"b{bk}.scales"] = mx.array(rng.uniform(0.01, 0.04, size=(m,)).astype(np.float32), dtype=mx.float16)
+        head_t[f"b{bk}.s_in"] = mx.array(rng.choice([-1.0, 1.0], size=(H,)).astype(np.float32))
+        head_buckets.append({"bucket": bk, "fmt": fmt, "rows": m})
+    mx.save_safetensors(str(target_dir / "head_packed.safetensors"), head_t)
+    (target_dir / "head_meta.json").write_text(json.dumps({"shape": [V, H], "buckets": head_buckets}))
+
+    steering: dict[str, mx.array] = {}
+    steering["model.language_model.hyper_connection_mixer.hc_norm.weight"] = mx.array(
+        (rng.standard_normal((HC_W,)) * 0.05).astype(np.float32), dtype=mx.bfloat16,
+    )
+    steering["model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"] = mx.array(
+        (rng.standard_normal((256, HC_W)) * 0.02).astype(np.float32), dtype=mx.bfloat16,
+    )
+    steering["model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"] = mx.array(
+        (rng.standard_normal((HC_W, 256)) * 0.02).astype(np.float32), dtype=mx.bfloat16,
+    )
+
+    fid2 = FMT_TO_ID["rtr2"]
+    fid3 = FMT_TO_ID["rtr3"]
+    fid4 = FMT_TO_ID["rtr4"]
+    for li, ltype in enumerate(cfg_dict["layer_types"]):
+        pref = f"model.language_model.layers.{li}"
+        lt: dict[str, mx.array] = {}
+        lmeta: dict[str, Any] = {}
+        for hcn in ("attn_hyper_connection", "mlp_hyper_connection"):
+            steering[f"{pref}.{hcn}.hc_norm.weight"] = mx.array(
+                (rng.standard_normal((HC_W,)) * 0.05).astype(np.float32), dtype=mx.bfloat16,
+            )
+            steering[f"{pref}.{hcn}.block_inject_weight.weight"] = mx.array(
+                (rng.standard_normal((HC, HC_W)) * 0.02).astype(np.float32), dtype=mx.bfloat16,
+            )
+            _make_packed_lin(rng, f"{hcn}.input_mix_weight_down", 256, HC_W, "lm8", lt, lmeta)
+            _make_packed_lin(rng, f"{hcn}.input_mix_weight_up", HC_W, 256, "lm8", lt, lmeta)
+        if li == 1:
+            _make_packed_lin(rng, "ple.key_proj", HC_W, H, "lm6", lt, lmeta)
+            _make_packed_lin(rng, "ple.value_proj", H, H, "fp16", lt, lmeta)
+            steering[f"{pref}.ple.norm_key.weight"] = mx.array((rng.standard_normal((HC_W,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+            steering[f"{pref}.ple.norm_query.weight"] = mx.array((rng.standard_normal((HC_W,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+            steering[f"{pref}.ple.norm_conv.weight"] = mx.array((rng.standard_normal((HC_W,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+            steering[f"{pref}.ple.conv1d.weight"] = mx.array((rng.standard_normal((HC_W, 1, 4)) * 0.05).astype(np.float32), dtype=mx.float32)
+            steering[f"{pref}.ple.ple_embedding.layer_multipliers"] = mx.array(np.array([31, 17, 13], dtype=np.int64))
+            steering[f"{pref}.ple.ple_embedding.ngram_heads_vocab_sizes"] = mx.array(np.full((8,), 32, dtype=np.int64))
+            steering[f"{pref}.ple.ple_embedding.ngram_heads_offsets"] = mx.array(np.arange(8, dtype=np.int64) * 32)
+        if ltype == "linear_attention":
+            _make_packed_lin(rng, "linear_attn.in_proj_qkv", 8192, H, "lm6", lt, lmeta)
+            _make_packed_lin(rng, "linear_attn.in_proj_z", 4096, H, "lm6", lt, lmeta)
+            _make_packed_lin(rng, "linear_attn.out_proj", H, 4096, "lm6", lt, lmeta)
+            steering[f"{pref}.linear_attn.in_proj_a.weight"] = mx.array((rng.standard_normal((32, H)) * 0.04).astype(np.float32), dtype=mx.bfloat16)
+            steering[f"{pref}.linear_attn.in_proj_b.weight"] = mx.array((rng.standard_normal((32, H)) * 0.04).astype(np.float32), dtype=mx.bfloat16)
+            steering[f"{pref}.linear_attn.conv1d.weight"] = mx.array((rng.standard_normal((8192, 1, 4)) * 0.05).astype(np.float32), dtype=mx.float32)
+            steering[f"{pref}.linear_attn.A_log"] = mx.array(rng.uniform(-2.0, -0.2, size=(32,)).astype(np.float32), dtype=mx.float32)
+            steering[f"{pref}.linear_attn.dt_bias"] = mx.array((rng.standard_normal((32,)) * 0.1).astype(np.float32), dtype=mx.float32)
+            steering[f"{pref}.linear_attn.norm.weight"] = mx.array((rng.standard_normal((128,)) * 0.05 + 1.0).astype(np.float32), dtype=mx.bfloat16)
+        else:
+            _make_packed_lin(rng, "self_attn.q_proj", 8192, H, "lm6", lt, lmeta)
+            _make_packed_lin(rng, "self_attn.o_proj", H, 4096, "lm6", lt, lmeta)
+            _make_packed_lin(rng, "self_attn.k_proj", 512, H, "fp16", lt, lmeta)
+            _make_packed_lin(rng, "self_attn.v_proj", 512, H, "fp16", lt, lmeta)
+            steering[f"{pref}.self_attn.q_norm.weight"] = mx.array((rng.standard_normal((256,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+            steering[f"{pref}.self_attn.k_norm.weight"] = mx.array((rng.standard_normal((256,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+            steering[f"{pref}.self_attn.indexer.index_qk_proj.weight"] = mx.array((rng.standard_normal((640, H)) * 0.04).astype(np.float32), dtype=mx.bfloat16)
+            steering[f"{pref}.self_attn.indexer.q_layernorm.weight"] = mx.array((rng.standard_normal((128,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+            steering[f"{pref}.self_attn.indexer.k_layernorm.weight"] = mx.array((rng.standard_normal((128,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+
+        steering[f"{pref}.mlp.gate.weight"] = mx.array((rng.standard_normal((E, H)) * 0.08).astype(np.float32), dtype=mx.bfloat16)
+        steering[f"{pref}.mlp.shared_expert_gate.weight"] = mx.array((rng.standard_normal((1, H)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+        _make_packed_lin(rng, "mlp.shared_expert.gate_proj", SI, H, "lm8", lt, lmeta)
+        _make_packed_lin(rng, "mlp.shared_expert.up_proj", SI, H, "lm8", lt, lmeta)
+        _make_packed_lin(rng, "mlp.shared_expert.down_proj", H, SI, "lm8", lt, lmeta)
+
+        # Mix rtr2 (160) + rtr3 (64) + rtr4 (32) experts -> exercises ALL 3 f456 formats (GU & DN, _t1 & _g)!
+        lt["exp.gu.s_in"] = mx.array(rng.choice([-1.0, 1.0], size=(H,)).astype(np.float32))
+        gu_fmt = np.array([fid2] * 160 + [fid3] * 64 + [fid4] * 32, dtype=np.uint8)
+        gu_slot = np.array(list(range(160)) + list(range(64)) + list(range(32)), dtype=np.int32)
+        lt["exp.gu.fmt"] = mx.array(gu_fmt)
+        lt["exp.dn.fmt"] = mx.array(gu_fmt)
+        lt["exp.gu.slot"] = mx.array(gu_slot)
+        lt["exp.dn.slot"] = mx.array(gu_slot)
+        lt["exp.gu.rtr2.codes"] = mx.array(rng.integers(0, 256, size=(160, 2 * I, (H * 2) // 8), dtype=np.uint8))
+        lt["exp.gu.rtr2.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(160, 2 * I)).astype(np.float32), dtype=mx.float16)
+        lt["exp.gu.rtr3.codes"] = mx.array(rng.integers(0, 256, size=(64, 2 * I, (H * 3) // 8), dtype=np.uint8))
+        lt["exp.gu.rtr3.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(64, 2 * I)).astype(np.float32), dtype=mx.float16)
+        lt["exp.gu.rtr4.codes"] = mx.array(rng.integers(0, 256, size=(32, 2 * I, (H * 4) // 8), dtype=np.uint8))
+        lt["exp.gu.rtr4.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(32, 2 * I)).astype(np.float32), dtype=mx.float16)
+        lt["exp.dn.rtr2.codes"] = mx.array(rng.integers(0, 256, size=(160, H, (I * 2) // 8), dtype=np.uint8))
+        lt["exp.dn.rtr2.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(160, H)).astype(np.float32), dtype=mx.float16)
+        lt["exp.dn.rtr2.s_in_bits"] = mx.array(_pack_signs_bits(rng.choice([-1, 1], size=(160, I)).astype(np.int8)))
+        lt["exp.dn.rtr3.codes"] = mx.array(rng.integers(0, 256, size=(64, H, (I * 3) // 8), dtype=np.uint8))
+        lt["exp.dn.rtr3.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(64, H)).astype(np.float32), dtype=mx.float16)
+        lt["exp.dn.rtr3.s_in_bits"] = mx.array(_pack_signs_bits(rng.choice([-1, 1], size=(64, I)).astype(np.int8)))
+        lt["exp.dn.rtr4.codes"] = mx.array(rng.integers(0, 256, size=(32, H, (I * 4) // 8), dtype=np.uint8))
+        lt["exp.dn.rtr4.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(32, H)).astype(np.float32), dtype=mx.float16)
+        lt["exp.dn.rtr4.s_in_bits"] = mx.array(_pack_signs_bits(rng.choice([-1, 1], size=(32, I)).astype(np.int8)))
+
+        mx.save_safetensors(str(target_dir / f"layer_{li:02d}_packed.safetensors"), lt)
+        (target_dir / f"layer_{li:02d}_meta.json").write_text(
+            json.dumps({
+                "layer_idx": li,
+                "layer_type": ltype,
+                "linears": lmeta,
+                "experts": {
+                    "hidden_size": H,
+                    "intermediate_size": I,
+                    "num_experts": E,
+                    "gu_formats": {
+                        "rtr2": {"count": 160, "out_rot": False},
+                        "rtr3": {"count": 64, "out_rot": False},
+                        "rtr4": {"count": 32, "out_rot": False},
+                    },
+                    "dn_formats": {
+                        "rtr2": {"count": 160, "out_rot": False},
+                        "rtr3": {"count": 64, "out_rot": False},
+                        "rtr4": {"count": 32, "out_rot": False},
+                    },
+                },
+            })
+        )
+
+    mx.save_safetensors(str(target_dir / "steering.safetensors"), steering)
+    (target_dir / "manifest.json").write_text(
+        json.dumps({"format": "qwen4-packed-1", "ple_table_dir": "ple_table"})
+    )
+    return target_dir
+
+
+def _run_mlx_only(model: Qwen4MLXModel, *args, **kwargs):
+    """Run the Python/MLX reference path on the exact same model weights."""
+    saved_eng = model._native_engine
+    saved_chk = model._native_checked
+    model._native_engine = None
+    model._native_checked = True
+    try:
+        return model(*args, **kwargs)
+    finally:
+        model._native_engine = saved_eng
+        model._native_checked = saved_chk
+
+
+@pytest.fixture(scope="module")
+def synth_model(tmp_path_factory):
+    import shutil
+
+    root = tmp_path_factory.mktemp("q4_native_metal")
+    p = _build_full_geom_qwen4(root)
+    model = Qwen4MLXModel(p, kv_mode="q8_0")
+    assert can_use_native_qwen4(model)
+    try:
+        yield model
+    finally:
+        model.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.parametrize("kv_mode", ["bf16", "q8_0", "q4_0"])
+def test_qwen4_native_t1_dense_and_sparse_parity(synth_model: Qwen4MLXModel, kv_mode: str):
+    """Step 24 single-token decode steps crossing indexer_budget=16 (dense -> sparse QSA)."""
+    m = synth_model
+    c_ref = m.make_cache(max_seq=64)
+    c_nat = m.make_cache(max_seq=64)
+    c_ref.kv_mode = c_nat.kv_mode = kv_mode
+    c_ref.bits = c_nat.bits = {"bf16": 0, "q8_0": 8, "q4_0": 4}[kv_mode]
+
+    # Shared prefill of 10 tokens (via MLX prefill!)
+    prompt = np.array([[5, 11, 42, 7, 19, 100, 200, 33, 88, 12]], dtype=np.int64)
+    m.prefill(prompt, c_ref)
+    m.prefill(prompt, c_nat)
+
+    rng = np.random.default_rng(777)
+    toks = rng.integers(0, 512, size=(14,), dtype=np.int64)
+    tol = 0.06 if kv_mode != "q4_0" else 0.18
+    for step, tok in enumerate(toks):
+        ids = mx.array([[int(tok)]], dtype=mx.int32)
+        # Compare from identical pre-step state so discrete random-noise top-k flips don't mask real bugs.
+        snap = c_ref.snapshot_cpu()
+        c_same = m.make_cache(max_seq=64)
+        c_same.kv_mode = kv_mode
+        c_same.bits = c_ref.bits
+        c_same.restore_from_snapshot(snap)
+
+        lg_ref = _run_mlx_only(m, ids, c_ref)
+        lg_same = m(ids, c_same)
+        lg_nat = m(ids, c_nat)
+        mx.eval(lg_ref, lg_same, lg_nat)
+        r = np.array(lg_ref).reshape(-1)
+        s = np.array(lg_same).reshape(-1)
+        diff = float(np.abs(r - s).max())
+        cos = float(np.dot(r, s) / (np.linalg.norm(r) * np.linalg.norm(s) + 1e-12))
+        assert diff < tol, f"kv={kv_mode} step={step} same-state max_diff={diff}"
+        assert cos > 0.999, f"kv={kv_mode} step={step} same-state cos={cos}"
+    assert c_nat.seen_tokens == c_ref.seen_tokens == 24
+    # Verify continuous multi-step cache state parity across all layers!
+    for li in (0, 1):
+        assert float(np.abs(np.array(c_ref.gdn_rec[li]) - np.array(c_nat.gdn_rec[li])).max()) < 5e-3
+        assert float(np.abs(np.array(c_ref.gdn_conv[li].astype(mx.float32)) - np.array(c_nat.gdn_conv[li].astype(mx.float32))).max()) < 0.06
+    assert float(np.abs(np.array(c_ref.ple_conv[1].astype(mx.float32)) - np.array(c_nat.ple_conv[1].astype(mx.float32))).max()) < 0.06
+    assert np.array_equal(c_ref.ple_ctx[1], c_nat.ple_ctx[1])
+    assert float(np.abs(np.array(c_ref.qsa_k_cmp[2][:, :6].astype(mx.float32)) - np.array(c_nat.qsa_k_cmp[2][:, :6].astype(mx.float32))).max()) < 0.08
+    assert m._native_engine is not None and m._native_engine.last_gpu_ms > 0.0
+
+
+def test_qwen4_native_spec_verify_rollback_and_hidden_outputs(synth_model: Qwen4MLXModel):
+    """Verify T=4/T=8 record_hist, rollback_verify(n_keep=2), wide_hidden, aux_hidden, and clone_state safety."""
+    m = synth_model
+    c_ref = m.make_cache(max_seq=64)
+    c_nat = m.make_cache(max_seq=64)
+    prompt = np.array([[3, 14, 15, 92, 65, 35, 89, 79, 32, 38, 46, 26, 43, 38, 32, 79, 50, 28]], dtype=np.int64)
+    m.prefill(prompt, c_ref)
+    m.prefill(prompt, c_nat)
+
+    # 1. Clone snapshot BEFORE native mutation -> verify snapshot stays untouched after decode!
+    snap = c_nat.clone_state()
+    snap_gdn0_before = np.array(snap["gdn_rec"][0]).copy()
+
+    # 2. T=4 verify with record_hist=True + return_wide_hidden=True
+    draft4 = mx.array([[10, 20, 30, 40]], dtype=mx.int32)
+    lg_r, wh_r = _run_mlx_only(m, draft4, c_ref, record_hist=True, return_wide_hidden=True)
+    lg_n, wh_n = m(draft4, c_nat, record_hist=True, return_wide_hidden=True)
+    mx.eval(lg_r, wh_r, lg_n, wh_n)
+    assert float(np.abs(np.array(lg_r) - np.array(lg_n)).max()) < 0.12
+    assert float(np.abs(np.array(wh_r.astype(mx.float32)) - np.array(wh_n.astype(mx.float32))).max()) < 0.05
+    # Verify clone_state snapshot was NOT corrupted!
+    assert np.array_equal(np.array(snap["gdn_rec"][0]), snap_gdn0_before)
+
+    # 3. Rollback to n_keep=2 and run next T=1 + aux_layer_ids=(0, 1, 2) (exercises 1-CB rollback!)
+    start_pos = 18
+    c_ref.rollback_verify(2, start_pos)
+    c_nat.rollback_verify(2, start_pos)
+    assert c_nat.seen_tokens == c_ref.seen_tokens == 20
+    # Verify exact cache state parity after rollback!
+    for li in (0, 1):
+        assert float(np.abs(np.array(c_ref.gdn_rec[li]) - np.array(c_nat.gdn_rec[li])).max()) < 2e-3
+        assert float(np.abs(np.array(c_ref.gdn_conv[li].astype(mx.float32)) - np.array(c_nat.gdn_conv[li].astype(mx.float32))).max()) < 0.05
+    assert float(np.abs(np.array(c_ref.ple_conv[1].astype(mx.float32)) - np.array(c_nat.ple_conv[1].astype(mx.float32))).max()) < 0.05
+    assert np.array_equal(c_ref.ple_ctx[1], c_nat.ple_ctx[1])
+    assert float(np.abs(np.array(c_ref.qsa_k_raw[2].astype(mx.float32)) - np.array(c_nat.qsa_k_raw[2].astype(mx.float32))).max()) < 0.05
+
+    nxt = mx.array([[77]], dtype=mx.int32)
+    lg_r2, aux_r2 = _run_mlx_only(m, nxt, c_ref, aux_layer_ids=(0, 1, 2))
+    lg_n2, aux_n2 = m(nxt, c_nat, aux_layer_ids=(0, 1, 2))
+    mx.eval(lg_r2, aux_r2, lg_n2, aux_n2)
+    assert float(np.abs(np.array(lg_r2) - np.array(lg_n2)).max()) < 0.12
+    assert float(np.abs(np.array(aux_r2.astype(mx.float32)) - np.array(aux_n2.astype(mx.float32))).max()) < 0.05
+
+    # 4. T=8 verify (tests raw_ring=8 wraparound safety & full accept without rollback!)
+    draft8 = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=mx.int32)
+    lg_r8 = _run_mlx_only(m, draft8, c_ref, record_hist=True, logits_mode="last")
+    lg_n8 = m(draft8, c_nat, record_hist=True, logits_mode="last")
+    mx.eval(lg_r8, lg_n8)
+    c_ref.clear_verify_history()
+    c_nat.clear_verify_history()
+    assert lg_n8.shape == (1, 1, 512)
+    assert float(np.abs(np.array(lg_r8) - np.array(lg_n8)).max()) < 0.15
+
+    # 5. Verify exact cache state parity after T=8 full accept (confirms O(1) s_alt swap!)
+    for li in (0, 1):
+        assert float(np.abs(np.array(c_ref.gdn_rec[li]) - np.array(c_nat.gdn_rec[li])).max()) < 3e-3
+    # Verify exact single-step sparse parity starting from identical pos=29 state!
+    snap29 = c_ref.snapshot_cpu()
+    c_nat29 = m.make_cache(max_seq=64)
+    c_nat29.restore_from_snapshot(snap29)
+    nxt2 = mx.array([[99]], dtype=mx.int32)
+    lg_r3 = _run_mlx_only(m, nxt2, c_ref)
+    lg_n3 = m(nxt2, c_nat29)
+    mx.eval(lg_r3, lg_n3)
+    assert float(np.abs(np.array(lg_r3) - np.array(lg_n3)).max()) < 0.06
+
+
+def test_qwen4_native_greedy_and_verify_greedy(synth_model: Qwen4MLXModel):
+    """Verify 2-pass GPU argmax in forward_greedy_token and forward_verify_greedy matches MLX argmax."""
+    m = synth_model
+    eng = m._get_native_engine()
+    assert eng is not None
+
+    c_ref = m.make_cache(max_seq=64)
+    c_nat = m.make_cache(max_seq=64)
+    prompt = np.array([[5, 11, 42, 7, 19, 100]], dtype=np.int64)
+    m.prefill(prompt, c_ref)
+    m.prefill(prompt, c_nat)
+
+    # Single-token greedy fast path
+    tok_ref = 13
+    tok_nat = 13
+    for _ in range(5):
+        lg_r = _run_mlx_only(m, mx.array([[tok_ref]], dtype=mx.int32), c_ref)
+        tok_ref = int(mx.argmax(lg_r[0, -1]).item())
+        tok_nat = eng.forward_greedy_token(tok_nat, c_nat)
+        assert tok_nat == tok_ref
+
+    # Multi-token greedy verify fast path + wide hidden
+    v_np = np.array([[tok_ref, 7, 21, 99]], dtype=np.int64)
+    lg_r, wh_r = _run_mlx_only(m, mx.array(v_np, dtype=mx.int32), c_ref, record_hist=True, return_wide_hidden=True)
+    mx.eval(lg_r, wh_r)
+    ref_toks = [int(x) for x in mx.argmax(lg_r[0], axis=-1).tolist()]
+    nat_toks, wh_n = eng.forward_verify_greedy(v_np, c_nat, record_hist=True, return_wide_hidden=True)
+    assert nat_toks == ref_toks
+    assert wh_n is not None
+    assert float(np.abs(np.array(wh_r.astype(mx.float32)) - np.array(wh_n.astype(mx.float32))).max()) < 0.05
+
+
+@pytest.mark.parametrize("n_groups", [1000, 16384, 65536])
+def test_q4_qsa_topk_radix_exact(synth_model: Qwen4MLXModel, n_groups: int):
+    """Verify single-launch 3-stage 11+11+10-bit radix top-K matches exact reference with ties & -inf masks."""
+    from runtime_mlx.common.native_metal import mx_ptr_view
+
+    eng = synth_model._get_native_engine()
+    assert eng is not None
+    keep = 512
+    rng = np.random.default_rng(1234 + n_groups)
+    # Row 0: random continuous floats + -inf tail
+    r0 = rng.standard_normal((n_groups,)).astype(np.float32) * 5.0
+    r0[n_groups - 77 :] = -np.inf
+    # Row 1: heavy exact ties across boundary + negative values + -inf mask
+    r1 = rng.choice(np.array([-3.5, -1.0, 0.0, 0.5, 1.25, 2.0, 4.0], dtype=np.float32), size=(n_groups,))
+    r1[n_groups - 10 :] = -np.inf
+    scores_np = np.stack([r0, r1], axis=0)
+    scores_mx = mx.array(scores_np)
+    out_mx = mx.zeros((2, keep), dtype=mx.uint32)
+    mx.eval(scores_mx, out_mx)
+
+    rc = eng.lib.q4_engine_test_topk(eng._handle, 2, n_groups, keep, mx_ptr_view(scores_mx), mx_ptr_view(out_mx))
+    assert rc == 0
+    out_np = np.array(out_mx)
+    for row_i in range(2):
+        got = set(int(x) for x in out_np[row_i].tolist())
+        assert len(got) == keep
+        # Deterministic lowest-index tie-breaking: sort by (-score, idx)
+        order = np.lexsort((np.arange(n_groups), -scores_np[row_i]))
+        expected = set(int(x) for x in order[:keep].tolist())
+        assert got == expected, f"Mismatch at n_groups={n_groups} row={row_i}"
+
+
+@pytest.mark.parametrize("kv_mode", ["bf16", "q8_0"])
+@pytest.mark.parametrize("path_kind", ["linear", "alt_branch"])
+def test_qwen4_native_spec_tree_dense_sparse_and_commit(synth_model: Qwen4MLXModel, kv_mode: str, path_kind: str):
+    """Verify 1-CB SpecTree forward + commit_tree matches MLX in dense & sparse QSA for linear and alt-branch wins."""
+    from runtime_mlx.common.speculative import build_dfs_tree
+
+    m = synth_model
+    eng = m._get_native_engine()
+    assert eng is not None
+
+    for prompt_len in (6, 22):  # 6 < budget(16) dense; 22 > budget(16) sparse!
+        c_ref = m.make_cache(max_seq=64)
+        c_nat = m.make_cache(max_seq=64)
+        c_ref.kv_mode = c_nat.kv_mode = kv_mode
+        c_ref.bits = c_nat.bits = {"bf16": 0, "q8_0": 8}[kv_mode]
+
+        prompt = np.array([[(i * 17 + 3) % 512 for i in range(prompt_len)]], dtype=np.int64)
+        m.prefill(prompt, c_ref)
+        m.prefill(prompt, c_nat)
+
+        tree = build_dfs_tree(42, [[10, 20, 30], [77, 88]])
+        assert tree.size == 6
+        v_np = np.array([list(tree.tokens)], dtype=np.int64)
+        v_mx = mx.array(v_np, dtype=mx.int32)
+
+        lg_r, wh_r = _run_mlx_only(
+            m, v_mx, c_ref, return_hidden=True, ids_np=v_np,
+            record_hist=True, return_wide_hidden=True, spec_tree=tree,
+        )
+        mx.eval(lg_r, wh_r)
+        ref_toks = [int(x) for x in mx.argmax(lg_r[0], axis=-1).tolist()]
+
+        nat_toks, wh_n = eng.forward_verify_tree_greedy(v_np, c_nat, tree, return_wide_hidden=True)
+        assert wh_n is not None
+        diff = np.abs(np.array(wh_r.astype(mx.float32)) - np.array(wh_n.astype(mx.float32)))[0]
+        if prompt_len < m.config.indexer_budget:
+            assert float(diff.max()) < 0.06
+            assert nat_toks == ref_toks
+        else:
+            # Node 0 does not complete an extra group (22 % 4 + 1 = 3 < 4), so it matches exactly;
+            # deeper nodes attend to all local tree ancestors + top-keep past groups (tiny delta at budget=2048).
+            assert float(diff[0].max()) < 0.06
+            assert nat_toks[0] == ref_toks[0]
+
+        # Commit either linear prefix [0, 1, 2] or alt branch [0, 4, 5]!
+        commit_path = [0, 1, 2] if path_kind == "linear" else [0, 4, 5]
+        c_ref.commit_tree_verify(
+            commit_path, prompt_len, layers=m.layers, cos_table=m.cos_table, sin_table=m.sin_table,
+        )
+        c_nat.commit_tree_verify(
+            commit_path, prompt_len, layers=m.layers, cos_table=m.cos_table, sin_table=m.sin_table,
+        )
+        assert c_nat.seen_tokens == c_ref.seen_tokens == prompt_len + len(commit_path)
+        for li in (0, 1):
+            assert float(np.abs(np.array(c_ref.gdn_rec[li]) - np.array(c_nat.gdn_rec[li])).max()) < 3e-3
+            assert float(np.abs(np.array(c_ref.gdn_conv[li].astype(mx.float32)) - np.array(c_nat.gdn_conv[li].astype(mx.float32))).max()) < 0.06
+        assert float(np.abs(np.array(c_ref.ple_conv[1].astype(mx.float32)) - np.array(c_nat.ple_conv[1].astype(mx.float32))).max()) < 0.06
+        assert np.array_equal(c_ref.ple_ctx[1], c_nat.ple_ctx[1])
+        assert float(np.abs(np.array(c_ref.qsa_k_raw[2].astype(mx.float32)) - np.array(c_nat.qsa_k_raw[2].astype(mx.float32))).max()) < 0.06
+        # Next T=1 step after commit matches closely!
+        nxt = mx.array([[123]], dtype=mx.int32)
+        lg_r2 = _run_mlx_only(m, nxt, c_ref)
+        lg_n2 = m(nxt, c_nat)
+        mx.eval(lg_r2, lg_n2)
+        r2, n2 = np.array(lg_r2).reshape(-1), np.array(lg_n2).reshape(-1)
+        cos = float(np.dot(r2, n2) / (np.linalg.norm(r2) * np.linalg.norm(n2) + 1e-12))
+        assert cos > 0.998, f"post-commit cos={cos} ({kv_mode}, {path_kind}, len={prompt_len})"
+
+
+def _build_synth_mtp_dir(root: Path, seed: int = 3030) -> Path:
+    rng = np.random.default_rng(seed)
+    d = root / "qwen4_mtp_synth"
+    d.mkdir(parents=True)
+    H, HC, I, SI, E = 2048, 4, 512, 512, 256
+    HC_W = HC * H
+    luts = {
+        "lm6": mx.array(np.linspace(-2.0, 2.0, 64, dtype=np.float32)),
+        "lm8": mx.array(np.linspace(-2.0, 2.0, 256, dtype=np.float32)),
+        "rtr2": mx.array(rng.standard_normal((4096,)).astype(np.float32) * 0.5),
+        "rtr3": mx.array(rng.standard_normal((4096,)).astype(np.float32) * 0.5),
+    }
+    mx.save_safetensors(str(d / "luts.safetensors"), luts)
+
+    steering: dict[str, mx.array] = {
+        "mtp.pre_fc_norm_embedding.weight": mx.array((rng.standard_normal((H,)) * 0.05).astype(np.float32), dtype=mx.bfloat16),
+        "mtp.pre_fc_norm_hidden.weight": mx.array((rng.standard_normal((HC_W,)) * 0.05).astype(np.float32), dtype=mx.bfloat16),
+        "mtp.fc_embedding.weight": mx.array((rng.standard_normal((H, H)) * 0.02).astype(np.float32), dtype=mx.bfloat16),
+        "mtp.fc_hidden.weight": mx.array((rng.standard_normal((H, H)) * 0.02).astype(np.float32), dtype=mx.bfloat16),
+        "mtp.hyper_connection_mixer.hc_norm.weight": mx.array((rng.standard_normal((HC_W,)) * 0.05).astype(np.float32), dtype=mx.bfloat16),
+        "mtp.hyper_connection_mixer.input_mix_weight_down.weight": mx.array((rng.standard_normal((256, HC_W)) * 0.02).astype(np.float32), dtype=mx.bfloat16),
+        "mtp.hyper_connection_mixer.input_mix_weight_up.weight": mx.array((rng.standard_normal((HC_W, 256)) * 0.02).astype(np.float32), dtype=mx.bfloat16),
+    }
+    pref = "mtp.layers.0"
+    lt: dict[str, mx.array] = {}
+    lmeta: dict[str, Any] = {}
+    for hcn in ("attn_hyper_connection", "mlp_hyper_connection"):
+        steering[f"{pref}.{hcn}.hc_norm.weight"] = mx.array((rng.standard_normal((HC_W,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+        steering[f"{pref}.{hcn}.block_inject_weight.weight"] = mx.array((rng.standard_normal((HC, HC_W)) * 0.02).astype(np.float32), dtype=mx.bfloat16)
+        _make_packed_lin(rng, f"{hcn}.input_mix_weight_down", 256, HC_W, "lm8", lt, lmeta)
+        _make_packed_lin(rng, f"{hcn}.input_mix_weight_up", HC_W, 256, "lm8", lt, lmeta)
+    _make_packed_lin(rng, "self_attn.q_proj", 8192, H, "lm6", lt, lmeta)
+    _make_packed_lin(rng, "self_attn.o_proj", H, 4096, "lm6", lt, lmeta)
+    steering[f"{pref}.self_attn.k_proj.weight"] = mx.array((rng.standard_normal((512, H)) * 0.03).astype(np.float32), dtype=mx.bfloat16)
+    steering[f"{pref}.self_attn.v_proj.weight"] = mx.array((rng.standard_normal((512, H)) * 0.03).astype(np.float32), dtype=mx.bfloat16)
+    steering[f"{pref}.self_attn.q_norm.weight"] = mx.array((rng.standard_normal((256,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+    steering[f"{pref}.self_attn.k_norm.weight"] = mx.array((rng.standard_normal((256,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+    steering[f"{pref}.self_attn.indexer.index_qk_proj.weight"] = mx.array((rng.standard_normal((640, H)) * 0.04).astype(np.float32), dtype=mx.bfloat16)
+    steering[f"{pref}.self_attn.indexer.q_layernorm.weight"] = mx.array((rng.standard_normal((128,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+    steering[f"{pref}.self_attn.indexer.k_layernorm.weight"] = mx.array((rng.standard_normal((128,)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+    steering[f"{pref}.mlp.gate.weight"] = mx.array((rng.standard_normal((E, H)) * 0.08).astype(np.float32), dtype=mx.bfloat16)
+    steering[f"{pref}.mlp.shared_expert_gate.weight"] = mx.array((rng.standard_normal((1, H)) * 0.05).astype(np.float32), dtype=mx.bfloat16)
+    _make_packed_lin(rng, "mlp.shared_expert.gate_proj", SI, H, "lm8", lt, lmeta)
+    _make_packed_lin(rng, "mlp.shared_expert.up_proj", SI, H, "lm8", lt, lmeta)
+    _make_packed_lin(rng, "mlp.shared_expert.down_proj", H, SI, "lm8", lt, lmeta)
+
+    fid2, fid3 = FMT_TO_ID["rtr2"], FMT_TO_ID["rtr3"]
+    lt["exp.gu.s_in"] = mx.array(rng.choice([-1.0, 1.0], size=(H,)).astype(np.float32))
+    gu_fmt = np.array([fid2] * 192 + [fid3] * 64, dtype=np.uint8)
+    gu_slot = np.array(list(range(192)) + list(range(64)), dtype=np.int32)
+    lt["exp.gu.fmt"] = lt["exp.dn.fmt"] = mx.array(gu_fmt)
+    lt["exp.gu.slot"] = lt["exp.dn.slot"] = mx.array(gu_slot)
+    lt["exp.gu.rtr2.codes"] = mx.array(rng.integers(0, 256, size=(192, 2 * I, (H * 2) // 8), dtype=np.uint8))
+    lt["exp.gu.rtr2.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(192, 2 * I)).astype(np.float32), dtype=mx.float16)
+    lt["exp.gu.rtr3.codes"] = mx.array(rng.integers(0, 256, size=(64, 2 * I, (H * 3) // 8), dtype=np.uint8))
+    lt["exp.gu.rtr3.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(64, 2 * I)).astype(np.float32), dtype=mx.float16)
+    lt["exp.dn.rtr2.codes"] = mx.array(rng.integers(0, 256, size=(192, H, (I * 2) // 8), dtype=np.uint8))
+    lt["exp.dn.rtr2.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(192, H)).astype(np.float32), dtype=mx.float16)
+    lt["exp.dn.rtr2.s_in_bits"] = mx.array(_pack_signs_bits(rng.choice([-1, 1], size=(192, I)).astype(np.int8)))
+    lt["exp.dn.rtr3.codes"] = mx.array(rng.integers(0, 256, size=(64, H, (I * 3) // 8), dtype=np.uint8))
+    lt["exp.dn.rtr3.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(64, H)).astype(np.float32), dtype=mx.float16)
+    lt["exp.dn.rtr3.s_in_bits"] = mx.array(_pack_signs_bits(rng.choice([-1, 1], size=(64, I)).astype(np.int8)))
+    mx.save_safetensors(str(d / "layer_00_packed.safetensors"), lt)
+    mx.save_safetensors(str(d / "steering.safetensors"), steering)
+    meta = {
+        "format": "qwen4-mtp-1",
+        "layer_idx": 0,
+        "layer_type": "full_attention",
+        "linears": lmeta,
+        "experts": {
+            "hidden_size": H,
+            "intermediate_size": I,
+            "num_experts": E,
+            "gu_formats": {"rtr2": {"count": 192, "out_rot": False}, "rtr3": {"count": 64, "out_rot": False}},
+            "dn_formats": {"rtr2": {"count": 192, "out_rot": False}, "rtr3": {"count": 64, "out_rot": False}},
+        },
+    }
+    (d / "layer_00_meta.json").write_text(json.dumps(meta))
+    (d / "manifest.json").write_text(json.dumps({"format": "qwen4-mtp-1"}))
+    return d
+
+
+def _build_synth_df2_dir(root: Path, seed: int = 4040) -> Path:
+    rng = np.random.default_rng(seed)
+    d = root / "qwen4_df2_synth"
+    d.mkdir(parents=True)
+    V, H, INTER, L, R = 512, 2048, 1024, 2, 256
+    cfg = {
+        "model_type": "qwen4_dflash2",
+        "vocab_size": V,
+        "hidden_size": H,
+        "num_hidden_layers": L,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "intermediate_size": INTER,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000000.0,
+        "is_causal": True,
+        "sliding_window": 8,
+        "dflash_config": {
+            "block_size": 4,
+            "target_layer_ids": [0, 1, 2],
+            "mask_token_id": 5,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": R,
+            "selector_top_k": 16,
+            "output_multiplier": 1.0,
+        },
+    }
+    (d / "config.json").write_text(json.dumps(cfg))
+    (d / "manifest.json").write_text(json.dumps({"format": "qwen4-dflash2-1"}))
+
+    def bf(shape, s=0.03):
+        return mx.array((rng.standard_normal(shape) * s).astype(np.float32), dtype=mx.bfloat16)
+
+    w: dict[str, mx.array] = {
+        "fc.weight": bf((H, 3 * H), 0.02),
+        "hidden_norm.weight": bf((H,), 0.05) + 1.0,
+        "norm.weight": bf((H,), 0.05) + 1.0,
+        "candidate_selector.hidden_projection.weight": bf((R, H), 0.03),
+        "candidate_selector.predecessor_codebook": bf((V, R), 0.1),
+        "candidate_selector.successor_codebook": bf((V, R), 0.1),
+    }
+    for i in range(L):
+        p = f"layers.{i}"
+        w[f"{p}.input_layernorm.weight"] = bf((H,), 0.05) + 1.0
+        w[f"{p}.post_attention_layernorm.weight"] = bf((H,), 0.05) + 1.0
+        w[f"{p}.self_attn.q_norm.weight"] = bf((128,), 0.05) + 1.0
+        w[f"{p}.self_attn.k_norm.weight"] = bf((128,), 0.05) + 1.0
+        w[f"{p}.self_attn.q_proj.weight"] = bf((2048, H))
+        w[f"{p}.self_attn.k_proj.weight"] = bf((256, H))
+        w[f"{p}.self_attn.v_proj.weight"] = bf((256, H))
+        w[f"{p}.self_attn.o_proj.weight"] = bf((H, 2048))
+        w[f"{p}.mlp.gate_proj.weight"] = bf((INTER, H))
+        w[f"{p}.mlp.up_proj.weight"] = bf((INTER, H))
+        w[f"{p}.mlp.down_proj.weight"] = bf((H, INTER))
+        w[f"{p}.attention_conv.base_kernel"] = bf((2, 2, 128, 16), 0.1)
+        w[f"{p}.attention_conv.kernel_projection.weight"] = bf((512, H))
+        w[f"{p}.mlp_conv.base_kernel"] = bf((2, 2, 128, 16), 0.1)
+        w[f"{p}.mlp_conv.kernel_projection.weight"] = bf((512, H))
+    mx.save_safetensors(str(d / "model.safetensors"), w)
+    return d
+
+
+def test_qwen4_native_mtp_and_dflash2_and_drafter_switch(synth_model: Qwen4MLXModel, tmp_path: Path):
+    """Verify 1-CB Native MTP, zero-MLX mtp_step_fast + anchor + mtp_sync_fast, AND switching to DFlash2 with ring wrap!"""
+    import gc
+    from runtime_mlx.qwen4.mtp import load_qwen4_drafter_mlx
+
+    m = synth_model
+    eng = m._get_native_engine()
+    assert eng is not None
+
+    # --- Part 1: Native MTP parity, zero-MLX step, bytes anchor rewind, fused sync ---
+    mtp_dir = _build_synth_mtp_dir(tmp_path)
+    mtp = load_qwen4_drafter_mlx(mtp_dir, m)
+    assert mtp._get_native_engine() is eng
+
+    c_ref = m.make_cache(max_seq=64)
+    c_nat = m.make_cache(max_seq=64)
+    dk_ref = mtp.make_cache(max_seq=64)
+    dk_nat = mtp.make_cache(max_seq=64)
+    dk_ref.start_streaming()
+    dk_nat.start_streaming()
+
+    prompt = [5, 11, 42, 7, 19, 100, 200, 33]
+    _, h_ref = m.prefill(prompt, c_ref, drafter=mtp, d_kv=dk_ref)
+    _, h_nat = m.prefill(prompt, c_nat, drafter=mtp, d_kv=dk_nat)
+    mx.eval(h_ref, h_nat)
+
+    # Run 2 chained MTP steps via MLX reference vs zero-MLX mtp_step_fast + bytes mark_anchor/truncate!
+    tok0 = 17
+    emb0 = m.embed.lookup_np(np.array([[tok0]], dtype=np.int64))
+    saved_deng = mtp._native_engine
+    mtp._native_engine = None
+    mtp._native_checked = True
+    try:
+        lg_r0, h_r1 = mtp.step(emb0, h_ref, kv_cache=dk_ref, logits=True)
+        dk_ref.mark_anchor()
+        tok1 = int(mx.argmax(lg_r0[0, 0]).item())
+        emb1 = m.embed.lookup_np(np.array([[tok1]], dtype=np.int64))
+        lg_r1, _ = mtp.step(emb1, h_r1, kv_cache=dk_ref, logits=True)
+        mx.eval(lg_r0, lg_r1)
+    finally:
+        mtp._native_engine = saved_deng
+
+    lg_n0, top2_0 = eng.mtp_step_fast(tok0, h_nat, dk_nat, logits_mode=1)
+    dk_nat.mark_anchor()
+    assert isinstance(dk_nat._anchor[1], bytes)  # 0.3 us raw bytes snapshot!
+    assert top2_0[0] == tok1
+    assert float(np.abs(np.array(lg_r0[0, 0]) - lg_n0[0]).max()) < 0.08
+
+    lg_n1, top2_1 = eng.mtp_step_fast(tok1, None, dk_nat, row_off=0, logits_mode=1)
+    assert top2_1[0] == int(mx.argmax(lg_r1[0, 0]).item())
+    assert float(np.abs(np.array(lg_r1[0, 0]) - lg_n1[0]).max()) < 0.08
+
+    # Rewind both caches to anchor and verify fused mtp_sync_fast (concurrent target rollback + MTP cache update)!
+    v_np = np.array([[tok0, tok1, 55, 66]], dtype=np.int64)
+    eng.forward_verify_greedy(v_np, c_nat, record_hist=True, return_wide_hidden=True, skip_wide_copy=True)
+    dk_nat.truncate(len(prompt))
+    assert dk_nat._native_owned is True
+    eng.mtp_sync_fast(
+        c_nat, dk_nat, sync_mode=1, n_keep=2, target_start_pos=len(prompt),
+        upd_tok_ids=[tok1], upd_h_rows=[0],
+    )
+    assert c_nat.seen_tokens == len(prompt) + 2
+    assert dk_nat.seen == len(prompt) + 1
+
+    # Unload MTP and GC before loading DFlash2 on the EXACT SAME engine (regression test for wrap_fresh!)
+    del mtp, dk_ref, dk_nat
+    gc.collect()
+    mx.clear_cache()
+
+    # --- Part 2: DFlash2 on SAME engine (including sliding-window ring wrap seen > ring_cap!) ---
+    df2_dir = _build_synth_df2_dir(tmp_path)
+    df2 = load_qwen4_drafter_mlx(df2_dir, m)
+    assert df2._get_native_engine(m) is eng
+
+    c_df_ref = m.make_cache(max_seq=64)
+    c_df_nat = m.make_cache(max_seq=64)
+    dk_df_ref = df2.make_cache(max_seq=64)
+    dk_df_nat = df2.make_cache(max_seq=64)
+    # 10 prompt tokens > sliding_window(8) -> exercises ring wrap!
+    p_wrap = [3, 9, 27, 81, 14, 28, 56, 112, 224, 15]
+    m.prefill(p_wrap, c_df_ref, drafter=df2, d_kv=dk_df_ref)
+    m.prefill(p_wrap, c_df_nat, drafter=df2, d_kv=dk_df_nat)
+
+    # Verify target forward + fused 1-CB df2_sync_propose (rollback + append_kv + propose across ring wrap!)
+    v2 = np.array([[15, 22, 33, 44]], dtype=np.int64)
+    _, aux_r = _run_mlx_only(m, mx.array(v2, dtype=mx.int32), c_df_ref, record_hist=True, aux_layer_ids=df2.target_layer_ids)
+    c_df_ref.rollback_verify(2, len(p_wrap))
+    # Force MLX append & propose on reference
+    saved_df_eng = df2._native_engine
+    df2._native_engine = None
+    df2._native_checked = True
+    try:
+        df2.append_target_hidden(aux_r[:, :2, :], dk_df_ref, start_pos=len(p_wrap))
+        anc_emb = m.embed.lookup_np(np.array([[99]], dtype=np.int64))
+        h_dr = df2.forward_block(anc_emb, dk_df_ref, target=m, block_size=4)
+        cid_r, uval_r = df2._topk_candidates(h_dr[:, 1:, :], m)
+        cand_r, sc_r = df2._score_lattice(h_dr[:, 1:, :], cid_r, uval_r, 99)
+    finally:
+        df2._native_engine = saved_df_eng
+
+    eng.forward_verify_greedy(v2, c_df_nat, record_hist=True, aux_layer_ids=df2.target_layer_ids, skip_aux_copy=True)
+    cand_n, sc_n = eng.df2_sync_propose(
+        c_df_nat, dk_df_nat, 99, 4, do_rollback=True, n_keep=2, start_pos=len(p_wrap),
+    )
+    assert c_df_nat.seen_tokens == c_df_ref.seen_tokens == len(p_wrap) + 2
+    assert dk_df_nat.seen == dk_df_ref.seen == len(p_wrap) + 2
+    # High top-16 candidate overlap and exact top-1 score agreement across ring wrap!
+    for slot in range(3):
+        ov = len(set(cand_r[slot].tolist()) & set(cand_n[slot].tolist()))
+        assert ov >= 14, f"DF2 ring-wrap slot={slot} overlap={ov}/16"
+    assert int(cand_n[0, int(np.argmax(sc_n[0, 0]))]) == int(cand_r[0, int(np.argmax(sc_r[0, 0]))])
+
+
+def test_qwen4_native_dynamic_va_lifecycle_restore_and_growth(synth_model: Qwen4MLXModel, tmp_path: Path):
+    """Regression test for B2 (VA aliasing after snapshot restore, capacity growth, and drafter_only DFlash2 reuse)."""
+    import gc
+    from runtime_mlx.qwen4.mtp import load_qwen4_drafter_mlx
+    from runtime_mlx.qwen4.native.native_decode import Qwen4NativeEngine
+
+    m = synth_model
+    eng = m._get_native_engine()
+    assert eng is not None
+
+    # 1. Prompt-cache snapshot -> restore -> ensure_capacity growth -> multi-token T=4 & T=8 parity (zero NaN / drift!)
+    prompt = [4, 17, 29, 88, 102, 211, 305, 412, 9, 21, 33, 45, 57, 69, 81, 93, 105, 117, 129, 141]
+    c_ref = m.make_cache(max_seq=64)
+    c_nat = m.make_cache(max_seq=64)
+    m.prefill(prompt, c_ref)
+    m.prefill(prompt, c_nat)
+    snap_ref = c_ref.snapshot_cpu()
+    snap_nat = c_nat.snapshot_cpu()
+
+    # Decode a few tokens to populate mapped_dynamic_cache at cap=64
+    for tok in (11, 22, 33):
+        _run_mlx_only(m, mx.array([[tok]], dtype=mx.int32), c_ref)
+        m(mx.array([[tok]], dtype=mx.int32), c_nat)
+
+    # Restore snapshot into the SAME cache object AND force capacity growth (64 -> 128 -> 256)
+    c_ref.restore_from_snapshot(snap_ref)
+    c_nat.restore_from_snapshot(snap_nat)
+    c_ref.ensure_capacity(140)
+    c_nat.ensure_capacity(140)
+    gc.collect()
+    mx.clear_cache()
+
+    for blk_toks in ([12, 34, 56, 78], [90, 101, 112, 123, 134, 145, 156, 167]):
+        arr = mx.array([blk_toks], dtype=mx.int32)
+        lg_r = _run_mlx_only(m, arr, c_ref)
+        lg_n = m(arr, c_nat)
+        mx.eval(lg_r, lg_n)
+        rn = np.array(lg_r, dtype=np.float32).reshape(-1)
+        nn = np.array(lg_n, dtype=np.float32).reshape(-1)
+        assert np.all(np.isfinite(nn)), "NaN/Inf detected after snapshot restore + capacity growth!"
+        cos = float(np.dot(rn, nn) / (np.linalg.norm(rn) * np.linalg.norm(nn) + 1e-12))
+        assert cos > 0.998, f"post-restore/growth parity dropped: cos={cos}"
+        assert np.array_equal(np.argmax(np.array(lg_r[0]), axis=-1), np.argmax(np.array(lg_n[0]), axis=-1))
+
+    # 2. drafter_only=True engine: 4 consecutive DFlash2 cache lifecycles (forcing VA reuse!) + fused 1-CB aux_hidden sync
+    df2_dir = _build_synth_df2_dir(tmp_path, seed=5050)
+    df2 = load_qwen4_drafter_mlx(df2_dir, m)
+    d_eng = Qwen4NativeEngine(m, drafter_only=True)
+    try:
+        assert d_eng.bind_dflash2(df2)
+        rng = np.random.default_rng(777)
+        for rep in range(4):
+            dk_r = df2.make_cache(max_seq=16)
+            dk_n = df2.make_cache(max_seq=16)
+            aux1 = mx.array((rng.standard_normal((1, 4, 3 * 2048)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
+            aux2 = mx.array((rng.standard_normal((1, 6, 3 * 2048)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
+            mx.eval(aux1, aux2)
+            # MLX reference (disable native engine temporarily)
+            saved_e, saved_c = df2._native_engine, df2._native_checked
+            df2._native_engine, df2._native_checked = None, True
+            try:
+                df2.append_target_hidden(aux1, dk_r, start_pos=0)
+                df2.append_target_hidden(aux2[:, :3, :], dk_r, start_pos=4)
+                anc_id = 30 + rep
+                anc_emb = m.embed.lookup_np(np.array([[anc_id]], dtype=np.int64))
+                h_dr = df2.forward_block(anc_emb, dk_r, target=m, block_size=4)
+                cid_r, uval_r = df2._topk_candidates(h_dr[:, 1:, :], m)
+                cand_r, sc_r = df2._score_lattice(h_dr[:, 1:, :], cid_r, uval_r, anc_id)
+            finally:
+                df2._native_engine, df2._native_checked = saved_e, saved_c
+
+            # Native drafter_only: append aux1 then fused 1-CB df2_sync_propose with aux_hidden=aux2, n_keep=3, do_rollback=False!
+            d_eng.df2_append_kv(aux1, dk_n, start_pos=0)
+            cand_n, sc_n = d_eng.df2_sync_propose(
+                None, dk_n, anc_id, 4, do_rollback=False, n_keep=3, start_pos=4, aux_hidden=aux2,
+            )
+            assert dk_n.seen == dk_r.seen == 7
+            assert np.all(np.isfinite(sc_n))
+            assert int(cand_n[0, int(np.argmax(sc_n[0, 0]))]) == int(cand_r[0, int(np.argmax(sc_r[0, 0]))])
+            del dk_r, dk_n, aux1, aux2
+            gc.collect()
+            mx.clear_cache()
+    finally:
+        d_eng.close()

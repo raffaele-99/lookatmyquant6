@@ -27,10 +27,13 @@
 
 - `runtime_mlx/common/` provides shared Metal kernels, `Fiber128-Triple` stages, codecs, priority reads, quotas, and speculative helpers.
   Its `sysmem.py` module reads host RAM, swap, and macOS memory pressure.
+  Its `native_metal/` subpackage wraps MLX allocations zero-copy into native Objective-C++ and Metal 4 engines.
 - `runtime_mlx/qwen4/` implements Qwen4 layers, split MoE, vision, and drafters.
   It also handles `SympQ-E8` live KV and the disk prompt cache.
+  Its `native/` subpackage runs pure Metal 4 decode without MLX dispatch.
 - `runtime_mlx/mistral5/` implements Mistral 5 Nano layers, Metal kernels, the Tekken tokeniser, speculative drafting, and vision.
   It also handles spine repacking and KV codecs.
+  Its `native/` subpackage runs pure Metal 4 target and MTP decode.
 - `runtime_mlx/server/` provides HTTP inference, telemetry, and model management.
 - `runtime_mlx/legacy/` isolates compatibility backends from the two model packages.
 
@@ -104,6 +107,15 @@ Dedicated Metal kernels implement the following decode operations.
 - Exact FP32 256-expert MoE router GEMV reading BF16 weights directly (`-41.9 MB`) and parallel top-8 softmax for `T=1..8`
 - Lossless `BF12-Exact` packing on `--swift` BF16 attention projections (`-640 MB`, bit-exact)
 - Fused FP32 QSA indexer scorer reading BF16 compressed keys directly
+
+#### Native Metal 4 Decode Engine
+
+The `qwen4/native/` package compiles a cached Objective-C++ library and Metal 4 binary archive on first run.
+It wraps MLX weight and KV buffers zero-copy with zero extra weight memory.
+Whole checkpoints encode all 40 layers, `lm_head`, and argmax into one command buffer for `T=1..8`.
+Split checkpoints dispatch cold expert reads directly through the C11 `pread` pool during decode.
+Sparse QSA attention, native MTP, and `DFlash2` drafting execute natively inside the same engine.
+Disable this path with `LAMQ_DISABLE_NATIVE_METAL=1`.
 
 #### MoE Multi-Weight Lookup Tables and Occupancy
 
@@ -195,6 +207,10 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
   `lookahead.py` uses disk-cached router SVDs for rank-32 lookahead across all 28 MoE layers.
 - `metal_kernels.py` separates resident and pending routes for `T=1..12` to overlap GPU work with SSD reads.
   Dedicated `rtr1p75` and three-weight 128 KiB lookup kernels cover all seven trellis rates.
+- `mistral5/native/` compiles a cached Objective-C++ library and Metal 4 binary archive for target and MTP decode.
+  The target engine drives C11 `FastArenaRing` directly across all 40 blocks with Certified `5+1` pruned argmax.
+  The pinned `mtp_rtr2` engine runs attention, MoE, `DraftHead`, and lookup gating in one command buffer.
+  Disable this path with `LAMQ_M5_NATIVE_METAL=0`.
 
 #### Verification and KV State
 

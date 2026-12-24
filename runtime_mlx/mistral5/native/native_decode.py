@@ -1,0 +1,1439 @@
+"""Pure Objective-C++ / Metal 4 native decode bridges for Mistral 5 Nano.
+
+Provides two zero-copy Apple Silicon native Metal 4 engines sharing ONLY
+`runtime_mlx/common/native_metal/` (zero dependency on `qwen4/` or `legacy/`):
+  - `Mistral5NativeMtpEngine`: 1-CB pinned 1-layer `mtp_rtr2` drafter + `HotEmbedCache`
+    + `DraftHead` (65K `Cert5p1LM6` / `lm6` / `Q6`/`Q8` / `BF16`) + `kv_only_step`.
+  - `Mistral5NativeTargetEngine`: 40-block pipelined target decoder driving C11
+    `FastArenaRing` directly in Objective-C++ with 0-bubble Split-MoE NVMe overlap,
+    O(1) GDP rank-3 delta journal/rollback, and optional fused 262K `lm_head` + argmax.
+"""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+
+from ...common.native_metal import (
+    NATIVE_METAL_DIR,
+    LamqPtrView,
+    cache_dir,
+    compile_objc_dylib,
+    mx_ptr_view,
+    native_metal_enabled,
+)
+from .. import metal_kernels as metal
+
+M5_NATIVE_DIR = Path(__file__).resolve().parent
+
+M5_LIN_NONE = 0
+M5_LIN_BF16 = 1
+M5_LIN_Q8 = 2
+M5_LIN_Q6 = 3
+M5_LIN_Q4 = 4
+M5_LIN_BF12 = 5
+M5_LIN_LM6 = 6
+M5_LIN_CERT5P1 = 7
+M5_LIN_LM6_RAW = 8
+
+
+class M5LinearDesc(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("M", ctypes.c_uint32),
+        ("K", ctypes.c_uint32),
+        ("aux", ctypes.c_uint32),
+        ("aux2", ctypes.c_uint32),
+        ("w0", LamqPtrView),
+        ("w1", LamqPtrView),
+        ("w2", LamqPtrView),
+        ("w3", LamqPtrView),
+        ("w4", LamqPtrView),
+        ("w5", LamqPtrView),
+        ("w6", LamqPtrView),
+    ]
+
+
+class M5MtpDesc(ctypes.Structure):
+    _fields_ = [
+        ("dim", ctypes.c_uint32),
+        ("heads", ctypes.c_uint32),
+        ("head_dim", ctypes.c_uint32),
+        ("index_heads", ctypes.c_uint32),
+        ("index_dim", ctypes.c_uint32),
+        ("index_topk", ctypes.c_uint32),
+        ("experts", ctypes.c_uint32),
+        ("top_k", ctypes.c_uint32),
+        ("latent", ctypes.c_uint32),
+        ("expert_hidden", ctypes.c_uint32),
+        ("fp8_kv", ctypes.c_int32),
+        ("fp8_index", ctypes.c_int32),
+        ("norm_eps", ctypes.c_float),
+        ("index_eps", ctypes.c_float),
+        ("mtp_norm_e", LamqPtrView),
+        ("mtp_norm_h", LamqPtrView),
+        ("mtp_linear", M5LinearDesc),
+        ("mtp_norm", LamqPtrView),
+        ("attn_norm", LamqPtrView),
+        ("wq", M5LinearDesc),
+        ("kv", M5LinearDesc),
+        ("wk", M5LinearDesc),
+        ("wv", M5LinearDesc),
+        ("wo", M5LinearDesc),
+        ("idx_k_norm_w", LamqPtrView),
+        ("idx_k_norm_b", LamqPtrView),
+        ("idx_q_norm_w", LamqPtrView),
+        ("idx_q_norm_b", LamqPtrView),
+        ("idx_wk", M5LinearDesc),
+        ("idx_wq_b", M5LinearDesc),
+        ("idx_weights_proj", LamqPtrView),
+        ("shortcut_pre_norm", LamqPtrView),
+        ("gate", M5LinearDesc),
+        ("router_biases", LamqPtrView),
+        ("down_proj", M5LinearDesc),
+        ("routed_norm", LamqPtrView),
+        ("up_proj", M5LinearDesc),
+        ("ffn_norm", LamqPtrView),
+        ("sh_w1", M5LinearDesc),
+        ("sh_w2", M5LinearDesc),
+        ("expert_bank", LamqPtrView),
+        ("fiber128_rtr2", LamqPtrView),
+        ("signs_768", LamqPtrView),
+        ("signs_4096", LamqPtrView),
+        ("hot_embed_rows", ctypes.c_uint32),
+        ("hot_embed_table", LamqPtrView),
+        ("draft_vocab_size", ctypes.c_uint32),
+        ("draft_head", M5LinearDesc),
+    ]
+
+
+class M5DsaCacheViews(ctypes.Structure):
+    _fields_ = [
+        ("k", LamqPtrView),
+        ("k_scale", LamqPtrView),
+        ("v", LamqPtrView),
+        ("v_scale", LamqPtrView),
+        ("ik", LamqPtrView),
+        ("ik_scale", LamqPtrView),
+        ("cap", ctypes.c_uint32),
+    ]
+
+
+class M5TargetBlockDesc(ctypes.Structure):
+    _fields_ = [
+        ("layer_idx", ctypes.c_int32),
+        ("is_dsa", ctypes.c_int32),
+        ("ffn_kind", ctypes.c_int32),
+        ("arena_layer_idx", ctypes.c_int32),
+        ("next_moe_block", ctypes.c_int32),
+        ("la_only_block", ctypes.c_int32),
+        ("attn_reader", LamqPtrView),
+        ("attn_norm", LamqPtrView),
+        ("attn_write_w", LamqPtrView),
+        ("attn_keep_w", LamqPtrView),
+        ("gdp_qkv_gate", M5LinearDesc),
+        ("gdp_wq", M5LinearDesc),
+        ("gdp_wk", M5LinearDesc),
+        ("gdp_wv", M5LinearDesc),
+        ("gdp_wo_gate", M5LinearDesc),
+        ("gdp_decay_beta", M5LinearDesc),
+        ("gdp_w_decay", M5LinearDesc),
+        ("gdp_w_beta", M5LinearDesc),
+        ("gdp_wo", M5LinearDesc),
+        ("gdp_conv", LamqPtrView),
+        ("gdp_a_log", LamqPtrView),
+        ("gdp_dt_bias", LamqPtrView),
+        ("gdp_o_norm", LamqPtrView),
+        ("dsa_wq", M5LinearDesc),
+        ("dsa_kv", M5LinearDesc),
+        ("dsa_wk", M5LinearDesc),
+        ("dsa_wv", M5LinearDesc),
+        ("dsa_wo", M5LinearDesc),
+        ("idx_k_norm_w", LamqPtrView),
+        ("idx_k_norm_b", LamqPtrView),
+        ("idx_q_norm_w", LamqPtrView),
+        ("idx_q_norm_b", LamqPtrView),
+        ("idx_wk", M5LinearDesc),
+        ("idx_wq_b", M5LinearDesc),
+        ("idx_weights_proj", LamqPtrView),
+        ("dense_reader", LamqPtrView),
+        ("dense_norm", LamqPtrView),
+        ("dense_write_w", LamqPtrView),
+        ("dense_keep_w", LamqPtrView),
+        ("dense_w1", M5LinearDesc),
+        ("dense_w2", M5LinearDesc),
+        ("sc_reader", LamqPtrView),
+        ("sc_pre_norm", LamqPtrView),
+        ("gate", M5LinearDesc),
+        ("router_biases", LamqPtrView),
+        ("down_proj", M5LinearDesc),
+        ("routed_norm", LamqPtrView),
+        ("up_proj", M5LinearDesc),
+        ("ffn_reader", LamqPtrView),
+        ("ffn_norm", LamqPtrView),
+        ("ffn_write_w", LamqPtrView),
+        ("ffn_keep_w", LamqPtrView),
+        ("sh_w1", M5LinearDesc),
+        ("sh_w2", M5LinearDesc),
+        ("res_slab", LamqPtrView),
+        ("res_blocks", LamqPtrView),
+        ("res_rates", LamqPtrView),
+    ]
+
+
+class M5TargetDesc(ctypes.Structure):
+    _fields_ = [
+        ("dim", ctypes.c_uint32),
+        ("streams", ctypes.c_uint32),
+        ("heads", ctypes.c_uint32),
+        ("head_dim", ctypes.c_uint32),
+        ("linear_heads", ctypes.c_uint32),
+        ("index_heads", ctypes.c_uint32),
+        ("index_dim", ctypes.c_uint32),
+        ("index_topk", ctypes.c_uint32),
+        ("experts", ctypes.c_uint32),
+        ("top_k", ctypes.c_uint32),
+        ("latent", ctypes.c_uint32),
+        ("expert_hidden", ctypes.c_uint32),
+        ("vocab_size", ctypes.c_uint32),
+        ("fp8_kv", ctypes.c_int32),
+        ("fp8_index", ctypes.c_int32),
+        ("norm_eps", ctypes.c_float),
+        ("index_eps", ctypes.c_float),
+        ("n_blocks", ctypes.c_uint32),
+        ("blocks", ctypes.POINTER(M5TargetBlockDesc)),
+        ("readout_reader", LamqPtrView),
+        ("final_norm", LamqPtrView),
+        ("mixed_books", LamqPtrView),
+        ("mixed_shifts", LamqPtrView),
+        ("fiber128_shared", LamqPtrView),
+        ("fiber128_r1", LamqPtrView),
+        ("signs_768", LamqPtrView),
+        ("signs_4096", LamqPtrView),
+        ("lm_head", M5LinearDesc),
+    ]
+
+
+class M5GdpCacheViews(ctypes.Structure):
+    _fields_ = [
+        ("window", LamqPtrView),
+        ("state", LamqPtrView),
+    ]
+
+
+class M5TargetRunState(ctypes.Structure):
+    _fields_ = [
+        ("gdp_caches", ctypes.POINTER(M5GdpCacheViews)),
+        ("dsa_caches", ctypes.POINTER(M5DsaCacheViews)),
+        ("n_blocks", ctypes.c_uint32),
+        ("pos", ctypes.c_uint32),
+        ("save_delta", ctypes.c_int32),
+        ("arena_slab", LamqPtrView),
+        ("arena_ring_ptr", ctypes.c_void_p),
+        ("arena_lib_handle", ctypes.c_void_p),
+        ("use_lookahead", ctypes.c_int32),
+        ("use_c_pred", ctypes.c_int32),
+        ("has_mrsp", ctypes.c_int32),
+        ("mrsp_tau", ctypes.c_float),
+        ("mrsp_probs", ctypes.c_float * 16),
+    ]
+
+
+_M5_LIB: ctypes.CDLL | None = None
+_M5_TRIED = False
+
+
+def mistral5_native_enabled() -> bool:
+    """Return True if the pure Objective-C++ / Metal 4 Mistral 5 Nano runtime is enabled."""
+    if not native_metal_enabled():
+        return False
+    raw = os.environ.get("LAMQ_M5_NATIVE_METAL", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def load_m5_metal_lib() -> ctypes.CDLL | None:
+    """Lazily compile and load `liblamq6_mistral5_metal_<hash>.dylib`."""
+    global _M5_LIB, _M5_TRIED
+    if not mistral5_native_enabled():
+        return None
+    if _M5_TRIED:
+        return _M5_LIB
+    _M5_TRIED = True
+
+    sources = [
+        NATIVE_METAL_DIR / "lamq_metal_core.mm",
+        M5_NATIVE_DIR / "mistral5_metal.mm",
+    ]
+    headers = [
+        NATIVE_METAL_DIR / "lamq_metal_core.h",
+        M5_NATIVE_DIR / "mistral5_metal.h",
+    ]
+    lib_path = compile_objc_dylib("mistral5_metal", sources, headers=headers)
+    if lib_path is None:
+        return None
+    lib = ctypes.CDLL(str(lib_path))
+
+    vp = ctypes.c_void_p
+    cp = ctypes.c_char_p
+    u32 = ctypes.c_uint32
+    i32 = ctypes.c_int32
+    f32 = ctypes.c_float
+    u32p = ctypes.POINTER(u32)
+    f32p = ctypes.POINTER(f32)
+
+    lib.m5_mtp_create.argtypes = [cp, cp, cp, ctypes.POINTER(M5MtpDesc), cp, ctypes.c_size_t]
+    lib.m5_mtp_create.restype = vp
+    lib.m5_mtp_destroy.argtypes = [vp]
+    lib.m5_mtp_destroy.restype = None
+    lib.m5_mtp_invalidate_cache.argtypes = [vp]
+    lib.m5_mtp_invalidate_cache.restype = None
+    lib.m5_mtp_last_gpu_ms.argtypes = [vp]
+    lib.m5_mtp_last_gpu_ms.restype = ctypes.c_double
+    lib.m5_mtp_kv_only_step.argtypes = [
+        vp, u32, u32, LamqPtrView, LamqPtrView, ctypes.POINTER(M5DsaCacheViews)
+    ]
+    lib.m5_mtp_kv_only_step.restype = i32
+    lib.m5_mtp_step.argtypes = [
+        vp, u32, u32, i32, u32, LamqPtrView, LamqPtrView,
+        ctypes.POINTER(M5DsaCacheViews), LamqPtrView,
+        i32, LamqPtrView, u32p, f32p, u32, u32p, f32, f32p,
+    ]
+    lib.m5_mtp_step.restype = i32
+
+    lib.m5_target_create.argtypes = [cp, cp, cp, ctypes.POINTER(M5TargetDesc), cp, ctypes.c_size_t]
+    lib.m5_target_create.restype = vp
+    lib.m5_target_destroy.argtypes = [vp]
+    lib.m5_target_destroy.restype = None
+    lib.m5_target_invalidate_cache.argtypes = [vp]
+    lib.m5_target_invalidate_cache.restype = None
+    lib.m5_target_last_gpu_ms.argtypes = [vp]
+    lib.m5_target_last_gpu_ms.restype = ctypes.c_double
+    lib.m5_target_last_io_waits.argtypes = [vp]
+    lib.m5_target_last_io_waits.restype = u32
+    lib.m5_target_step.argtypes = [
+        vp, u32, LamqPtrView, ctypes.POINTER(M5TargetRunState),
+        LamqPtrView, u32p, i32, LamqPtrView, u32p,
+    ]
+    lib.m5_target_step.restype = i32
+    lib.m5_target_commit_deltas.argtypes = [vp, u32, ctypes.POINTER(M5GdpCacheViews), u32]
+    lib.m5_target_commit_deltas.restype = i32
+
+    _M5_LIB = lib
+    return lib
+
+
+def _metal_sources_and_archive(tag: str) -> tuple[bytes, bytes, bytes]:
+    common_src = (NATIVE_METAL_DIR / "lamq_common_kernels.metal").read_bytes()
+    m5_src = (M5_NATIVE_DIR / "mistral5_kernels.metal").read_bytes()
+    h = hashlib.sha256(common_src + m5_src).hexdigest()[:12]
+    arch = str(cache_dir() / f"lamq6_m5_{tag}_{h}.metallib").encode("utf-8")
+    return common_src, m5_src, arch
+
+
+def _view(arr: mx.array, owned: list[Any], *, dtype: Any | None = None) -> LamqPtrView:
+    a = arr if (dtype is None or arr.dtype == dtype) else arr.astype(dtype)
+    a = mx.contiguous(a)
+    mx.eval(a)
+    owned.append(a)
+    return mx_ptr_view(a)
+
+
+def _pack_linear_from_decoder(decoder: Any, name: str, owned: list[Any]) -> M5LinearDesc | None:
+    """Zero-copy pack a named linear (`name + '.weight'`) from `_Decoder` into `M5LinearDesc`."""
+    key = name + ".weight"
+    rep = getattr(decoder, "repacked", {}).get(key)
+    if rep is not None:
+        wq, sc, bi, bits = rep
+        kind = M5_LIN_Q8 if bits == 8 else (M5_LIN_Q6 if bits == 6 else M5_LIN_Q4)
+        return M5LinearDesc(
+            kind=kind,
+            M=int(wq.shape[0]),
+            K=int(sc.shape[1]) * 64,
+            aux=0,
+            w0=_view(wq, owned),
+            w1=_view(sc, owned, dtype=mx.bfloat16),
+            w2=_view(bi, owned, dtype=mx.bfloat16),
+        )
+    flm6 = getattr(decoder, "lm6_native", {}).get(key)
+    if flm6 is not None:
+        return _pack_fused_lm6(flm6, owned)
+    bf12 = getattr(decoder, "bf12", {}).get(key)
+    if bf12 is not None:
+        return _pack_bf12(bf12, owned)
+    c5 = getattr(decoder, "cert5p1", {}).get(key)
+    if c5 is not None:
+        return _pack_cert5p1(c5, decoder.tables["lm6"], owned)
+    packed = getattr(decoder, "packed", {}).get(key)
+    if packed is not None:
+        rate = packed.get("rate")
+        if rate == "q4_g64":
+            return M5LinearDesc(
+                kind=M5_LIN_Q4,
+                M=int(packed["shape"][0]),
+                K=int(packed["shape"][1]),
+                aux=0,
+                w0=_view(packed["codes"], owned),
+                w1=_view(packed["scales"], owned, dtype=mx.bfloat16),
+                w2=_view(packed["biases"], owned, dtype=mx.bfloat16),
+            )
+        if rate == "lm6" and packed.get("block", 0) == 0:
+            rows, cols = int(packed["shape"][0]), int(packed["shape"][1])
+            signs = metal._signs(cols, int(packed["seed"]))
+            book16 = decoder.tables["lm6"].astype(mx.float16)
+            return M5LinearDesc(
+                kind=M5_LIN_LM6_RAW,
+                M=rows,
+                K=cols,
+                aux=1,
+                w0=_view(packed["codes"], owned),
+                w1=_view(packed["scales"], owned, dtype=mx.float16),
+                w2=_view(book16, owned),
+                w4=_view(signs, owned, dtype=mx.float32),
+            )
+        return None
+    w = getattr(decoder, "weights", {}).get(key)
+    if w is not None and w.ndim == 2:
+        return M5LinearDesc(
+            kind=M5_LIN_BF16,
+            M=int(w.shape[0]),
+            K=int(w.shape[1]),
+            aux=0,
+            w0=_view(w, owned, dtype=mx.bfloat16),
+        )
+    return None
+
+
+def _pack_fused_entry(decoder: Any, fname: str, owned: list[Any]) -> M5LinearDesc | None:
+    """Zero-copy pack a fused group (`decoder.fused[fname]`) into `M5LinearDesc`."""
+    entry = getattr(decoder, "fused", {}).get(fname)
+    if entry is None:
+        return None
+    if len(entry) == 2 and entry[0] == "lm6_fused":
+        return _pack_fused_lm6(entry[1], owned)
+    if len(entry) == 5:
+        wq, sc, bi, bits, _ = entry
+        kind = M5_LIN_Q8 if bits == 8 else (M5_LIN_Q6 if bits == 6 else M5_LIN_Q4)
+        return M5LinearDesc(
+            kind=kind,
+            M=int(wq.shape[0]),
+            K=int(sc.shape[1]) * 64,
+            aux=0,
+            w0=_view(wq, owned),
+            w1=_view(sc, owned, dtype=mx.bfloat16),
+            w2=_view(bi, owned, dtype=mx.bfloat16),
+        )
+    if len(entry) == 3 and entry[0] == "bf12":
+        return _pack_bf12(entry[1], owned)
+    if len(entry) == 2 and isinstance(entry[0], mx.array):
+        w_cat = entry[0]
+        return M5LinearDesc(
+            kind=M5_LIN_BF16,
+            M=int(w_cat.shape[0]),
+            K=int(w_cat.shape[1]),
+            aux=0,
+            w0=_view(w_cat, owned, dtype=mx.bfloat16),
+        )
+    return None
+
+
+def _pack_fused_lm6(flm6: Any, owned: list[Any]) -> M5LinearDesc | None:
+    if flm6 is None or flm6.cols % 512 != 0:
+        return None
+    if flm6.signs_all is not None:
+        signs = flm6.signs_all
+    elif len(flm6.seeds) == 1:
+        signs = metal._signs(int(flm6.cols), int(flm6.seeds[0]))
+    else:
+        signs = mx.concatenate(
+            [metal._signs(int(flm6.cols), int(s)) for s in flm6.seeds], axis=0
+        )
+    return M5LinearDesc(
+        kind=M5_LIN_LM6,
+        M=int(flm6.rows),
+        K=int(flm6.cols),
+        aux=len(flm6.seeds),
+        w0=_view(flm6.codes, owned),
+        w1=_view(flm6.scales, owned, dtype=mx.float16),
+        w2=_view(flm6.book16, owned, dtype=mx.float16),
+        w3=_view(signs, owned, dtype=mx.float32),
+        w4=_view(flm6.tg_part_8, owned, dtype=mx.uint8),
+    )
+
+
+def _pack_bf12(mat: Any, owned: list[Any]) -> M5LinearDesc:
+    return M5LinearDesc(
+        kind=M5_LIN_BF12,
+        M=int(mat.rows),
+        K=int(mat.cols),
+        aux=int(mat.e_base),
+        w0=_view(mat.sm, owned),
+        w1=_view(mat.c4, owned),
+        w2=_view(mat.esc, owned),
+        w3=_view(mat.row_ptr, owned),
+    )
+
+
+def _pack_cert5p1(
+    head: Any,
+    book: mx.array,
+    owned: list[Any],
+    *,
+    seed_ids: mx.array | None = None,
+) -> M5LinearDesc | None:
+    if head is None or head.block != 0:
+        return None
+    signs = metal._signs(int(head.cols), int(head.seed))
+    book16 = book.astype(mx.float16)
+    has_r2 = getattr(head, "row_r2", None) is not None
+    if seed_ids is None and has_r2:
+        rows = int(head.rows)
+        if rows >= 1256:
+            s_np = np.concatenate([np.arange(0, 64, dtype=np.int32), np.arange(1000, 1192, dtype=np.int32)])
+        else:
+            s_np = np.arange(0, min(256, rows), dtype=np.int32)
+        seed_ids = mx.array(s_np, dtype=mx.int32)
+        mx.eval(seed_ids)
+    r2_view = _view(head.row_r2, owned, dtype=mx.float16) if has_r2 else LamqPtrView(0, 0)
+    seed_view = _view(seed_ids, owned, dtype=mx.int32) if seed_ids is not None else LamqPtrView(0, 0)
+    k_seed = int(seed_ids.size) if seed_ids is not None else 0
+    return M5LinearDesc(
+        kind=M5_LIN_CERT5P1,
+        M=int(head.rows),
+        K=int(head.cols),
+        aux=0,
+        aux2=k_seed,
+        w0=_view(head.hi5_u32, owned),
+        w1=_view(head.lo1_u32, owned),
+        w2=_view(head.scales, owned, dtype=mx.float16),
+        w3=_view(book16, owned),
+        w4=_view(signs, owned, dtype=mx.float32),
+        w5=r2_view,
+        w6=seed_view,
+    )
+
+
+def _pack_draft_head_linear(
+    draft_head: Any, owned: list[Any], *, shortlist: bool
+) -> tuple[M5LinearDesc | None, int]:
+    if draft_head is None:
+        return None, 0
+    if shortlist:
+        if draft_head._shortlist_cert5p1 is not None:
+            return _pack_cert5p1(draft_head._shortlist_cert5p1, draft_head._table, owned), int(draft_head.shortlist_size)
+        if draft_head._shortlist_repacked is not None:
+            wq, sc, bi, bits = draft_head._shortlist_repacked
+            if bits in (6, 8):
+                return (
+                    M5LinearDesc(
+                        kind=M5_LIN_Q8 if bits == 8 else M5_LIN_Q6,
+                        M=int(wq.shape[0]),
+                        K=int(sc.shape[1]) * 64,
+                        w0=_view(wq, owned),
+                        w1=_view(sc, owned, dtype=mx.bfloat16),
+                        w2=_view(bi, owned, dtype=mx.bfloat16),
+                    ),
+                    int(wq.shape[0]),
+                )
+        if draft_head._shortlist_packed is not None:
+            p = draft_head._shortlist_packed
+            if p.get("rate") == "lm6" and p.get("block", 0) == 0:
+                rows, cols = int(p["shape"][0]), int(p["shape"][1])
+                signs = metal._signs(cols, int(p["seed"]))
+                return (
+                    M5LinearDesc(
+                        kind=M5_LIN_LM6_RAW,
+                        M=rows,
+                        K=cols,
+                        aux=1,
+                        w0=_view(p["codes"], owned),
+                        w1=_view(p["scales"], owned, dtype=mx.float16),
+                        w2=_view(draft_head._table, owned, dtype=mx.float16),
+                        w4=_view(signs, owned, dtype=mx.float32),
+                    ),
+                    rows,
+                )
+        if draft_head._shortlist_weight is not None:
+            w = draft_head._shortlist_weight
+            return (
+                M5LinearDesc(
+                    kind=M5_LIN_BF16,
+                    M=int(w.shape[0]),
+                    K=int(w.shape[1]),
+                    w0=_view(w, owned, dtype=mx.bfloat16),
+                ),
+                int(w.shape[0]),
+            )
+    else:
+        if draft_head._cert5p1 is not None:
+            return (
+                _pack_cert5p1(
+                    draft_head._cert5p1,
+                    draft_head._table,
+                    owned,
+                    seed_ids=getattr(draft_head, "_default_seed_ids", None),
+                ),
+                int(draft_head.vocab_size),
+            )
+        if draft_head._repacked is not None:
+            wq, sc, bi, bits = draft_head._repacked
+            if bits in (6, 8):
+                return (
+                    M5LinearDesc(
+                        kind=M5_LIN_Q8 if bits == 8 else M5_LIN_Q6,
+                        M=int(wq.shape[0]),
+                        K=int(sc.shape[1]) * 64,
+                        w0=_view(wq, owned),
+                        w1=_view(sc, owned, dtype=mx.bfloat16),
+                        w2=_view(bi, owned, dtype=mx.bfloat16),
+                    ),
+                    int(wq.shape[0]),
+                )
+        if draft_head._packed is not None:
+            p = draft_head._packed
+            if p.get("rate") == "lm6" and p.get("block", 0) == 0:
+                rows, cols = int(p["shape"][0]), int(p["shape"][1])
+                signs = metal._signs(cols, int(p["seed"]))
+                return (
+                    M5LinearDesc(
+                        kind=M5_LIN_LM6_RAW,
+                        M=rows,
+                        K=cols,
+                        aux=1,
+                        w0=_view(p["codes"], owned),
+                        w1=_view(p["scales"], owned, dtype=mx.float16),
+                        w2=_view(draft_head._table, owned, dtype=mx.float16),
+                        w4=_view(signs, owned, dtype=mx.float32),
+                    ),
+                    rows,
+                )
+        if draft_head._weight is not None:
+            w = draft_head._weight
+            return (
+                M5LinearDesc(
+                    kind=M5_LIN_BF16,
+                    M=int(w.shape[0]),
+                    K=int(w.shape[1]),
+                    w0=_view(w, owned, dtype=mx.bfloat16),
+                ),
+                int(w.shape[0]),
+            )
+    return None, 0
+
+
+def _ensure_dsa_cache_buffers(
+    state: Any,
+    prefix: str,
+    end: int,
+    head_dim: int,
+    index_dim: int,
+    fp8_kv: bool,
+) -> tuple[M5DsaCacheViews, bool]:
+    """Ensure contiguous evaluated DSA K/V/indexer cache buffers in `state.cache` for `end`."""
+    from ..model import _next_cache_capacity
+
+    grew = False
+    cap_req = max(_next_cache_capacity(end), int(getattr(state, "min_capacity", 0)))
+
+    def ensure_buf(key: str, d: int, dtype: Any) -> mx.array:
+        nonlocal grew
+        arr = state.cache.get(key)
+        if arr is None:
+            arr = mx.zeros((1, cap_req, d), dtype)
+            mx.eval(arr)
+            state.cache[key] = arr
+            grew = True
+            return arr
+        if arr.shape[1] < end:
+            new_cap = max(cap_req, _next_cache_capacity(end))
+            arr = mx.pad(arr, [(0, 0), (0, new_cap - arr.shape[1]), (0, 0)])
+            mx.eval(arr)
+            state.cache[key] = arr
+            grew = True
+            return arr
+        return arr
+
+    if fp8_kv:
+        k = ensure_buf(prefix + "k", head_dim, mx.uint8)
+        ks = ensure_buf(prefix + "k.scale", head_dim // 128, mx.uint8)
+        v = ensure_buf(prefix + "v", head_dim, mx.uint8)
+        vs = ensure_buf(prefix + "v.scale", head_dim // 128, mx.uint8)
+    else:
+        k = ensure_buf(prefix + "k", head_dim, mx.bfloat16)
+        ks = None
+        v = ensure_buf(prefix + "v", head_dim, mx.bfloat16)
+        vs = None
+    ik = ensure_buf(prefix + "indexer.", index_dim, mx.uint8)
+    iks = ensure_buf(prefix + "indexer..scale", index_dim // 128, mx.uint8)
+
+    # Evaluate any pending MLX lazy writes before handing pointers to Metal!
+    to_eval = [a for a in (k, ks, v, vs, ik, iks) if a is not None]
+    mx.eval(*to_eval)
+    view = M5DsaCacheViews(
+        k=mx_ptr_view(k),
+        k_scale=mx_ptr_view(ks) if ks is not None else LamqPtrView(0, 0),
+        v=mx_ptr_view(v),
+        v_scale=mx_ptr_view(vs) if vs is not None else LamqPtrView(0, 0),
+        ik=mx_ptr_view(ik),
+        ik_scale=mx_ptr_view(iks),
+        cap=int(k.shape[1]),
+    )
+    return view, grew
+
+
+class Mistral5NativeMtpEngine:
+    """1-CB Pure Objective-C++ / Metal 4 pinned 1-layer `mtp_rtr2` drafter."""
+
+    def __init__(
+        self,
+        mtp_decoder: Any,
+        *,
+        draft_head: Any = None,
+        hot_embed: Any = None,
+    ) -> None:
+        self._lib = load_m5_metal_lib()
+        self._ptr: Any = None
+        self._owned: list[Any] = []
+        self._cache_sig: tuple[int, int] | None = None
+        self.draft_vocab_size: int = 0
+        self.has_draft_head: bool = False
+        self.hot_embed_rows: int = 0
+
+        if self._lib is None or mtp_decoder is None:
+            return
+        c = mtp_decoder.c
+        if (
+            int(c.mtp_layers) != 1
+            or int(c.heads) != 16
+            or int(c.head_dim) != 256
+            or int(c.index_heads) != 4
+            or int(c.index_dim) != 128
+            or int(c.experts) != 512
+            or int(c.top_k) != 10
+            or int(c.latent) != 768
+            or int(c.expert_hidden) != 4096
+            or not c.fp8_index
+            or mtp_decoder.bank.cache is not None
+            or mtp_decoder.bank.mixed
+            or mtp_decoder.bank.rates.get(0) != "rtr2"
+            or mtp_decoder.fiber128_rtr2 is None
+            or 0 not in mtp_decoder.bank.slabs
+        ):
+            return
+
+        owned = self._owned
+        p = "mtp_layers.0."
+        pa = p + "attention."
+        pi = pa + "indexer."
+
+        mtp_lin = _pack_linear_from_decoder(mtp_decoder, "mtp_linear", owned)
+        wq = _pack_linear_from_decoder(mtp_decoder, pa + "wq", owned)
+        kv = _pack_fused_entry(mtp_decoder, pa + "kv", owned)
+        wk = _pack_linear_from_decoder(mtp_decoder, pa + "wk", owned) if kv is None else M5LinearDesc()
+        wv = _pack_linear_from_decoder(mtp_decoder, pa + "wv", owned) if kv is None else M5LinearDesc()
+        wo = _pack_linear_from_decoder(mtp_decoder, pa + "wo", owned)
+        idx_wk = _pack_linear_from_decoder(mtp_decoder, pi + "wk", owned)
+        idx_wq_b = _pack_linear_from_decoder(mtp_decoder, pi + "wq_b", owned)
+        gate = _pack_linear_from_decoder(mtp_decoder, p + "gate", owned)
+        down_proj = _pack_linear_from_decoder(mtp_decoder, p + "routed_expert_down_proj", owned)
+        up_proj = _pack_linear_from_decoder(mtp_decoder, p + "routed_expert_up_proj", owned)
+        sh_w1 = _pack_linear_from_decoder(mtp_decoder, p + "shared_experts.w1", owned)
+        sh_w2 = _pack_linear_from_decoder(mtp_decoder, p + "shared_experts.w2", owned)
+
+        if any(
+            x is None
+            for x in (mtp_lin, wq, wo, idx_wk, idx_wq_b, gate, down_proj, up_proj, sh_w1, sh_w2)
+        ):
+            return
+        if kv is None and (wk is None or wv is None):
+            return
+
+        dh_desc, dh_vocab = _pack_draft_head_linear(draft_head, owned, shortlist=True)
+        hot_rows = 0
+        hot_view = LamqPtrView(0, 0)
+        if hot_embed is not None and hot_embed.table is not None and hot_embed.num_rows > 0:
+            hot_rows = int(hot_embed.num_rows)
+            hot_view = _view(hot_embed.table, owned, dtype=mx.bfloat16)
+
+        w = mtp_decoder.weights
+        desc = M5MtpDesc(
+            dim=int(c.dim),
+            heads=int(c.heads),
+            head_dim=int(c.head_dim),
+            index_heads=int(c.index_heads),
+            index_dim=int(c.index_dim),
+            index_topk=int(c.index_topk),
+            experts=int(c.experts),
+            top_k=int(c.top_k),
+            latent=int(c.latent),
+            expert_hidden=int(c.expert_hidden),
+            fp8_kv=1 if c.mtp_fp8_kv else 0,
+            fp8_index=1 if c.fp8_index else 0,
+            norm_eps=float(c.norm_eps),
+            index_eps=float(c.index_eps),
+            mtp_norm_e=_view(w["mtp_norm_e.weight"], owned, dtype=mx.bfloat16),
+            mtp_norm_h=_view(w["mtp_norm_h.weight"], owned, dtype=mx.bfloat16),
+            mtp_linear=mtp_lin,
+            mtp_norm=_view(w["mtp_norm.weight"], owned, dtype=mx.bfloat16),
+            attn_norm=_view(w[p + "attention_norm.weight"], owned, dtype=mx.bfloat16),
+            wq=wq,
+            kv=kv if kv is not None else M5LinearDesc(),
+            wk=wk if wk is not None else M5LinearDesc(),
+            wv=wv if wv is not None else M5LinearDesc(),
+            wo=wo,
+            idx_k_norm_w=_view(w[pi + "k_norm.weight"], owned, dtype=mx.bfloat16),
+            idx_k_norm_b=_view(w[pi + "k_norm.bias"], owned, dtype=mx.bfloat16),
+            idx_q_norm_w=_view(w[pi + "q_input_norm.weight"], owned, dtype=mx.bfloat16),
+            idx_q_norm_b=_view(w[pi + "q_input_norm.bias"], owned, dtype=mx.bfloat16),
+            idx_wk=idx_wk,
+            idx_wq_b=idx_wq_b,
+            idx_weights_proj=_view(w[pi + "weights_proj.weight"], owned, dtype=mx.bfloat16),
+            shortcut_pre_norm=_view(w[p + "shortcut_moe_pre_norm.weight"], owned, dtype=mx.bfloat16),
+            gate=gate,
+            router_biases=_view(w[p + "router_biases"], owned, dtype=mx.float32),
+            down_proj=down_proj,
+            routed_norm=_view(w[p + "routed_expert_norm.weight"], owned, dtype=mx.bfloat16),
+            up_proj=up_proj,
+            ffn_norm=_view(w[p + "ffn_norm.weight"], owned, dtype=mx.bfloat16),
+            sh_w1=sh_w1,
+            sh_w2=sh_w2,
+            expert_bank=_view(mtp_decoder.bank.slabs[0], owned),
+            fiber128_rtr2=_view(mtp_decoder.fiber128_rtr2, owned, dtype=mx.float16),
+            signs_768=_view(metal._signs(768, 0), owned, dtype=mx.float32),
+            signs_4096=_view(metal._signs(4096, 0), owned, dtype=mx.float32),
+            hot_embed_rows=hot_rows,
+            hot_embed_table=hot_view,
+            draft_vocab_size=dh_vocab,
+            draft_head=dh_desc if dh_desc is not None else M5LinearDesc(),
+        )
+
+        common_src, m5_src, arch = _metal_sources_and_archive("mtp")
+        err = ctypes.create_string_buffer(2048)
+        ptr = self._lib.m5_mtp_create(arch, common_src, m5_src, ctypes.byref(desc), err, len(err))
+        if not ptr:
+            return
+        self._ptr = ptr
+        self._c = c
+        self.draft_vocab_size = dh_vocab
+        self.has_draft_head = dh_desc is not None
+        self.hot_embed_rows = hot_rows
+
+    @property
+    def active(self) -> bool:
+        return self._ptr is not None
+
+    @property
+    def last_gpu_ms(self) -> float:
+        return float(self._lib.m5_mtp_last_gpu_ms(self._ptr)) if self._ptr else 0.0
+
+    def _sync_cache_generation(self, state: Any, grew: bool) -> None:
+        sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
+        if grew or self._cache_sig != sig:
+            self._lib.m5_mtp_invalidate_cache(self._ptr)
+            if grew and hasattr(state, "_bump_alloc_gen"):
+                state._bump_alloc_gen()
+                sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
+            self._cache_sig = sig
+
+    def can_run(self, state: Any, t: int) -> bool:
+        return (
+            self._ptr is not None
+            and 1 <= t <= 8
+            and not state.live_kv
+            and not state.live_idx
+        )
+
+    def kv_only_step(self, embeddings: mx.array, hidden: mx.array, state: Any) -> bool:
+        t = int(embeddings.shape[1])
+        if not self.can_run(state, t) or int(embeddings.shape[0]) != 1:
+            return False
+        emb = mx.contiguous(embeddings.astype(mx.bfloat16))
+        hid = mx.contiguous(hidden.astype(mx.bfloat16))
+        mx.eval(emb, hid)
+        c = self._c
+        pos = int(state.position)
+        cview, grew = _ensure_dsa_cache_buffers(
+            state, "mtp_layers.0.attention.", pos + t, int(c.head_dim), int(c.index_dim), bool(c.mtp_fp8_kv)
+        )
+        self._sync_cache_generation(state, grew)
+        rc = int(
+            self._lib.m5_mtp_kv_only_step(
+                self._ptr, t, pos, mx_ptr_view(emb), mx_ptr_view(hid), ctypes.byref(cview)
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"m5_mtp_kv_only_step failed (rc={rc})")
+        state.position = pos + t
+        return True
+
+    def draft_step(
+        self,
+        embeddings: mx.array | None,
+        hidden: mx.array,
+        state: Any,
+        *,
+        token_id: int | None = None,
+        score_mode: int = 0,
+        lookup_cand_ids: list[int] | None = None,
+        lookup_inv_temp: float = 1.0,
+    ) -> tuple[mx.array, Any]:
+        """Run 1-CB MTP draft step.
+
+        `score_mode`:
+          - `0`: return `(h_out [1, T, D], None)`
+          - `1`: return `(h_out, (top2_ids_np, top2_probs_np, lookup_stats_np_or_None))`
+          - `2`: return `(h_out, (logits_mx [1, T, V_draft], lookup_stats_np_or_None))`
+        """
+        t = 1 if (embeddings is None) else int(embeddings.shape[1])
+        use_hot = (
+            embeddings is None
+            and token_id is not None
+            and 0 <= int(token_id) < self.hot_embed_rows
+        )
+        if use_hot:
+            emb_view = LamqPtrView(0, 0)
+            emb_ref = None
+        else:
+            assert embeddings is not None
+            emb_ref = mx.contiguous(embeddings.astype(mx.bfloat16))
+            mx.eval(emb_ref)
+            emb_view = mx_ptr_view(emb_ref)
+
+        hid = mx.contiguous(hidden.astype(mx.bfloat16))
+        h_out = mx.empty((1, t, int(self._c.dim)), mx.bfloat16)
+        mx.eval(hid, h_out)
+
+        c = self._c
+        pos = int(state.position)
+        cview, grew = _ensure_dsa_cache_buffers(
+            state, "mtp_layers.0.attention.", pos + t, int(c.head_dim), int(c.index_dim), bool(c.mtp_fp8_kv)
+        )
+        self._sync_cache_generation(state, grew)
+
+        logits_mx = None
+        logits_view = LamqPtrView(0, 0)
+        if score_mode == 2:
+            logits_mx = mx.empty((1, t, self.draft_vocab_size), mx.float32)
+            mx.eval(logits_mx)
+            logits_view = mx_ptr_view(logits_mx)
+
+        top2_ids = (ctypes.c_uint32 * (2 * t))() if score_mode == 1 else None
+        top2_probs = (ctypes.c_float * (2 * t))() if score_mode == 1 else None
+        n_lu = len(lookup_cand_ids) if lookup_cand_ids else 0
+        if n_lu > 8:
+            n_lu = 8
+        lu_cands = (ctypes.c_uint32 * n_lu)(*[int(x) for x in lookup_cand_ids[:n_lu]]) if n_lu > 0 else None
+        lu_stats = (ctypes.c_float * (2 * n_lu))() if n_lu > 0 else None
+
+        rc = int(
+            self._lib.m5_mtp_step(
+                self._ptr,
+                t,
+                pos,
+                1 if use_hot else 0,
+                int(token_id or 0),
+                emb_view,
+                mx_ptr_view(hid),
+                ctypes.byref(cview),
+                mx_ptr_view(h_out),
+                int(score_mode),
+                logits_view,
+                top2_ids,
+                top2_probs,
+                n_lu,
+                lu_cands,
+                float(lookup_inv_temp),
+                lu_stats,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"m5_mtp_step failed (rc={rc})")
+        state.position = pos + t
+
+        lu_np = (
+            np.ctypeslib.as_array(lu_stats).reshape(n_lu, 2).copy()
+            if (n_lu > 0 and lu_stats is not None)
+            else None
+        )
+        if score_mode == 1:
+            ids_np = np.ctypeslib.as_array(top2_ids).reshape(t, 2).copy()
+            pr_np = np.ctypeslib.as_array(top2_probs).reshape(t, 2).copy()
+            return h_out, (ids_np, pr_np, lu_np)
+        if score_mode == 2:
+            return h_out, (logits_mx, lu_np)
+        return h_out, None
+
+    def close(self) -> None:
+        if self._ptr is not None and self._lib is not None:
+            self._lib.m5_mtp_destroy(self._ptr)
+            self._ptr = None
+        self._owned.clear()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class Mistral5NativeTargetEngine:
+    """40-block pure Objective-C++ / Metal 4 streaming target decoder for Mistral 5 Nano."""
+
+    def __init__(self, target_decoder: Any, *, draft_head: Any = None) -> None:
+        self._lib = load_m5_metal_lib()
+        self._ptr: Any = None
+        self._owned: list[Any] = []
+        self._cache_sig: tuple[int, int] | None = None
+        self._decoder = target_decoder
+        self.has_lm_head: bool = False
+
+        if self._lib is None or target_decoder is None:
+            return
+        c = target_decoder.c
+        if (
+            int(c.streams) != 3
+            or int(c.heads) != 16
+            or int(c.head_dim) != 256
+            or int(c.key_dim) != 128
+            or int(c.value_dim) != 64
+            or int(c.kernel) != 4
+            or c.decay_floor is not None
+            or int(c.index_heads) != 4
+            or int(c.index_dim) != 128
+            or int(c.experts) != 512
+            or int(c.top_k) != 10
+            or int(c.latent) != 768
+            or int(c.expert_hidden) != 4096
+            or not c.fp8_index
+            or not target_decoder.bank.mixed
+            or target_decoder.mixed_fiber128 is None
+        ):
+            return
+
+        owned = self._owned
+        blocks = list(c.blocks)
+        n_blocks = len(blocks)
+        # Map actual MoE layer numbers (e.g. 5, 7, ..., 66) -> dense 0..27 arena layer idx
+        moe_layer_ids = sorted(i for i, _, f in blocks if f == "E")
+        moe_to_arena = {lyr: idx for idx, lyr in enumerate(moe_layer_ids)}
+
+        next_moe_blk = [
+            (bi + 1) if (bi + 1 < n_blocks and blocks[bi + 1][2] == "E") else -1
+            for bi in range(n_blocks)
+        ]
+        la_only_blk = [
+            (bi + 2)
+            if (bi + 2 < n_blocks and blocks[bi + 1][2] == "*" and blocks[bi + 2][2] == "E")
+            else -1
+            for bi in range(n_blocks)
+        ]
+
+        c_blocks = (M5TargetBlockDesc * n_blocks)()
+        w = target_decoder.weights
+        readers = target_decoder.readers
+        writers = target_decoder.writers
+        convs = target_decoder.conv
+
+        for bi, (i, kind, ffn) in enumerate(blocks):
+            p = f"layers.{i}."
+            pa = p + "attention"
+            is_dsa = 1 if kind == "*" else 0
+            ffn_kind = 2 if ffn == "E" else (1 if ffn == "-" else 0)
+
+            b = c_blocks[bi]
+            b.layer_idx = int(i)
+            b.is_dsa = is_dsa
+            b.ffn_kind = ffn_kind
+            b.arena_layer_idx = int(moe_to_arena.get(i, -1))
+            b.next_moe_block = int(next_moe_blk[bi])
+            b.la_only_block = int(la_only_blk[bi])
+
+            aw_w, aw_k = writers[pa + "_connection.writer."]
+            b.attn_reader = _view(readers[pa + "_connection.reader"], owned, dtype=mx.bfloat16)
+            b.attn_norm = _view(w[pa + "_norm.weight"], owned, dtype=mx.bfloat16)
+            b.attn_write_w = _view(aw_w, owned, dtype=mx.float32)
+            b.attn_keep_w = _view(aw_k, owned, dtype=mx.float32)
+
+            if not is_dsa:
+                pap = pa + "."
+                qkvg = _pack_fused_entry(target_decoder, pap + "qkv_gate", owned)
+                if qkvg is not None:
+                    b.gdp_qkv_gate = qkvg
+                else:
+                    wq = _pack_linear_from_decoder(target_decoder, pap + "wq", owned)
+                    wk = _pack_linear_from_decoder(target_decoder, pap + "wk", owned)
+                    wv = _pack_linear_from_decoder(target_decoder, pap + "wv", owned)
+                    wg = _pack_linear_from_decoder(target_decoder, pap + "wo_gate", owned)
+                    if any(x is None for x in (wq, wk, wv, wg)):
+                        return
+                    b.gdp_wq, b.gdp_wk, b.gdp_wv, b.gdp_wo_gate = wq, wk, wv, wg
+
+                db = _pack_fused_entry(target_decoder, pap + "decay_beta", owned)
+                if db is not None:
+                    b.gdp_decay_beta = db
+                else:
+                    wd = _pack_linear_from_decoder(target_decoder, pap + "w_decay", owned)
+                    wb = _pack_linear_from_decoder(target_decoder, pap + "w_beta", owned)
+                    if wd is None or wb is None:
+                        return
+                    b.gdp_w_decay, b.gdp_w_beta = wd, wb
+
+                wo = _pack_linear_from_decoder(target_decoder, pap + "wo", owned)
+                if wo is None:
+                    return
+                b.gdp_wo = wo
+                b.gdp_conv = _view(convs[pap], owned, dtype=mx.bfloat16)
+                b.gdp_a_log = _view(w[pap + "decay.A_log"], owned, dtype=mx.bfloat16)
+                b.gdp_dt_bias = _view(w[pap + "decay.dt_bias"], owned, dtype=mx.bfloat16)
+                b.gdp_o_norm = _view(w[pap + "o_norm.weight"], owned, dtype=mx.bfloat16)
+            else:
+                pap = pa + "."
+                pip = pap + "indexer."
+                wq = _pack_linear_from_decoder(target_decoder, pap + "wq", owned)
+                kv = _pack_fused_entry(target_decoder, pap + "kv", owned)
+                wk = _pack_linear_from_decoder(target_decoder, pap + "wk", owned) if kv is None else M5LinearDesc()
+                wv = _pack_linear_from_decoder(target_decoder, pap + "wv", owned) if kv is None else M5LinearDesc()
+                wo = _pack_linear_from_decoder(target_decoder, pap + "wo", owned)
+                iwk = _pack_linear_from_decoder(target_decoder, pip + "wk", owned)
+                iwqb = _pack_linear_from_decoder(target_decoder, pip + "wq_b", owned)
+                if any(x is None for x in (wq, wo, iwk, iwqb)) or (kv is None and (wk is None or wv is None)):
+                    return
+                b.dsa_wq = wq
+                b.dsa_kv = kv if kv is not None else M5LinearDesc()
+                b.dsa_wk = wk if wk is not None else M5LinearDesc()
+                b.dsa_wv = wv if wv is not None else M5LinearDesc()
+                b.dsa_wo = wo
+                b.idx_k_norm_w = _view(w[pip + "k_norm.weight"], owned, dtype=mx.bfloat16)
+                b.idx_k_norm_b = _view(w[pip + "k_norm.bias"], owned, dtype=mx.bfloat16)
+                b.idx_q_norm_w = _view(w[pip + "q_input_norm.weight"], owned, dtype=mx.bfloat16)
+                b.idx_q_norm_b = _view(w[pip + "q_input_norm.bias"], owned, dtype=mx.bfloat16)
+                b.idx_wk = iwk
+                b.idx_wq_b = iwqb
+                b.idx_weights_proj = _view(w[pip + "weights_proj.weight"], owned, dtype=mx.bfloat16)
+
+            if ffn_kind == 1:
+                fp = f"layers.{i + 1}.ffn"
+                dw_w, dw_k = writers[fp + "_connection.writer."]
+                b.dense_reader = _view(readers[fp + "_connection.reader"], owned, dtype=mx.bfloat16)
+                b.dense_norm = _view(w[fp + "_norm.weight"], owned, dtype=mx.bfloat16)
+                b.dense_write_w = _view(dw_w, owned, dtype=mx.float32)
+                b.dense_keep_w = _view(dw_k, owned, dtype=mx.float32)
+                dw1 = _pack_linear_from_decoder(target_decoder, fp + ".ffn.w1", owned)
+                dw2 = _pack_linear_from_decoder(target_decoder, fp + ".ffn.w2", owned)
+                if dw1 is None or dw2 is None:
+                    return
+                b.dense_w1, b.dense_w2 = dw1, dw2
+            elif ffn_kind == 2:
+                fw_w, fw_k = writers[p + "ffn_connection.writer."]
+                b.sc_reader = _view(readers[p + "shortcut_moe_reader"], owned, dtype=mx.bfloat16)
+                b.sc_pre_norm = _view(w[p + "shortcut_moe_pre_norm.weight"], owned, dtype=mx.bfloat16)
+                gt = _pack_linear_from_decoder(target_decoder, p + "gate", owned)
+                dp = _pack_linear_from_decoder(target_decoder, p + "routed_expert_down_proj", owned)
+                up = _pack_linear_from_decoder(target_decoder, p + "routed_expert_up_proj", owned)
+                sw1 = _pack_linear_from_decoder(target_decoder, p + "shared_experts.w1", owned)
+                sw2 = _pack_linear_from_decoder(target_decoder, p + "shared_experts.w2", owned)
+                if any(x is None for x in (gt, dp, up, sw1, sw2)):
+                    return
+                b.gate = gt
+                b.router_biases = _view(w[p + "router_biases"], owned, dtype=mx.float32)
+                b.down_proj = dp
+                b.routed_norm = _view(w[p + "routed_expert_norm.weight"], owned, dtype=mx.bfloat16)
+                b.up_proj = up
+                b.ffn_reader = _view(readers[p + "ffn_connection.reader"], owned, dtype=mx.bfloat16)
+                b.ffn_norm = _view(w[p + "ffn_norm.weight"], owned, dtype=mx.bfloat16)
+                b.ffn_write_w = _view(fw_w, owned, dtype=mx.float32)
+                b.ffn_keep_w = _view(fw_k, owned, dtype=mx.float32)
+                b.sh_w1 = sw1
+                b.sh_w2 = sw2
+
+                if i in target_decoder.bank.slabs:
+                    slab_mx, blks_mx, rts_mx = target_decoder.bank.slabs[i]
+                    b.res_slab = _view(slab_mx, owned)
+                    b.res_blocks = _view(blks_mx, owned, dtype=mx.uint32)
+                    b.res_rates = _view(rts_mx, owned, dtype=mx.uint8)
+
+        lm_desc, _ = _pack_draft_head_linear(draft_head, owned, shortlist=False)
+        if lm_desc is None:
+            lm_desc = _pack_linear_from_decoder(target_decoder, "output", owned)
+
+        f128_sh, f128_r1 = target_decoder.mixed_fiber128
+        desc = M5TargetDesc(
+            dim=int(c.dim),
+            streams=int(c.streams),
+            heads=int(c.heads),
+            head_dim=int(c.head_dim),
+            linear_heads=int(c.linear_heads),
+            index_heads=int(c.index_heads),
+            index_dim=int(c.index_dim),
+            index_topk=int(c.index_topk),
+            experts=int(c.experts),
+            top_k=int(c.top_k),
+            latent=int(c.latent),
+            expert_hidden=int(c.expert_hidden),
+            vocab_size=int(c.vocab_size),
+            fp8_kv=1 if c.fp8_kv else 0,
+            fp8_index=1 if c.fp8_index else 0,
+            norm_eps=float(c.norm_eps),
+            index_eps=float(c.index_eps),
+            n_blocks=n_blocks,
+            blocks=c_blocks,
+            readout_reader=_view(readers["wide_residual_readout"], owned, dtype=mx.bfloat16),
+            final_norm=_view(w["norm.weight"], owned, dtype=mx.bfloat16),
+            mixed_books=_view(target_decoder.books, owned, dtype=mx.float16),
+            mixed_shifts=_view(metal.mixed_shifts(), owned, dtype=mx.uint8),
+            fiber128_shared=_view(f128_sh, owned, dtype=mx.float16),
+            fiber128_r1=_view(f128_r1, owned, dtype=mx.float16),
+            signs_768=_view(metal._signs(768, 0), owned, dtype=mx.float32),
+            signs_4096=_view(metal._signs(4096, 0), owned, dtype=mx.float32),
+            lm_head=lm_desc if lm_desc is not None else M5LinearDesc(),
+        )
+
+        common_src, m5_src, arch = _metal_sources_and_archive("target")
+        err = ctypes.create_string_buffer(2048)
+        ptr = self._lib.m5_target_create(arch, common_src, m5_src, ctypes.byref(desc), err, len(err))
+        if not ptr:
+            return
+        self._ptr = ptr
+        self._c = c
+        self._blocks = blocks
+        self.has_lm_head = lm_desc is not None
+        self._gdp_views = (M5GdpCacheViews * n_blocks)()
+        self._dsa_views = (M5DsaCacheViews * n_blocks)()
+
+    @property
+    def active(self) -> bool:
+        return self._ptr is not None
+
+    @property
+    def last_gpu_ms(self) -> float:
+        return float(self._lib.m5_target_last_gpu_ms(self._ptr)) if self._ptr else 0.0
+
+    @property
+    def last_io_waits(self) -> int:
+        return int(self._lib.m5_target_last_io_waits(self._ptr)) if self._ptr else 0
+
+    def can_run(self, x: mx.array, state: Any) -> bool:
+        if self._ptr is None:
+            return False
+        if int(x.shape[0]) != 1 or not (1 <= int(x.shape[1]) <= 8):
+            return False
+        if state.live_kv or state.live_idx or state.tree_meta is not None:
+            return False
+        # Require either FastArenaRing (streaming) or all MoE slabs resident
+        bank = self._decoder.bank
+        if bank.cache is not None:
+            return bank.mixed and bank.cache.slots is None
+        return all(i in bank.slabs for i, _, f in self._blocks if f == "E")
+
+    def _prepare_caches(self, state: Any, end: int) -> bool:
+        c = self._c
+        h_lin = int(c.linear_heads)
+        w_dim = h_lin * 704
+        grew = False
+        cow_gdp = bool(getattr(state, "_needs_cow_gdp", False))
+        to_eval: list[mx.array] = []
+
+        for bi, (i, kind, _) in enumerate(self._blocks):
+            p = f"layers.{i}.attention."
+            if kind == "M":
+                w_key = p + "window"
+                s_key = p
+                win = state.cache.get(w_key)
+                if win is None:
+                    win = mx.zeros((1, 3, w_dim), mx.bfloat16)
+                    state.cache[w_key] = win
+                    grew = True
+                elif win.dtype != mx.bfloat16:
+                    win = win.astype(mx.bfloat16)
+                    state.cache[w_key] = win
+                    grew = True
+                elif cow_gdp:
+                    win = mx.contiguous(win + mx.zeros(win.shape, mx.bfloat16))
+                    state.cache[w_key] = win
+                    grew = True
+                st = state.cache.get(s_key)
+                if st is None:
+                    st = mx.zeros((1, h_lin, 128, 64), mx.float32)
+                    state.cache[s_key] = st
+                    grew = True
+                elif st.dtype != mx.float32:
+                    st = st.astype(mx.float32)
+                    state.cache[s_key] = st
+                    grew = True
+                elif cow_gdp:
+                    st = mx.contiguous(st + mx.zeros(st.shape, mx.float32))
+                    state.cache[s_key] = st
+                    grew = True
+                to_eval.extend((win, st))
+            else:
+                dv, dg = _ensure_dsa_cache_buffers(
+                    state, p, end, int(c.head_dim), int(c.index_dim), bool(c.fp8_kv)
+                )
+                self._dsa_views[bi] = dv
+                if dg:
+                    grew = True
+        if cow_gdp:
+            state._needs_cow_gdp = False
+
+        if to_eval:
+            mx.eval(*to_eval)
+        for bi, (i, kind, _) in enumerate(self._blocks):
+            if kind == "M":
+                p = f"layers.{i}.attention."
+                self._gdp_views[bi] = M5GdpCacheViews(
+                    window=mx_ptr_view(state.cache[p + "window"]),
+                    state=mx_ptr_view(state.cache[p]),
+                )
+        sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
+        if grew or self._cache_sig != sig:
+            self._lib.m5_target_invalidate_cache(self._ptr)
+            if grew and hasattr(state, "_bump_alloc_gen"):
+                state._bump_alloc_gen()
+                sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
+            self._cache_sig = sig
+        return grew
+
+    def step(
+        self,
+        x: mx.array,
+        state: Any,
+        *,
+        save_delta: bool = False,
+        mrsp_probs: list[float] | None = None,
+        mrsp_tau: float = 0.45,
+        score_mode: int = 0,
+    ) -> tuple[mx.array, Any]:
+        """Run all 40 target blocks in pure ObjC++/Metal 4.
+
+        `score_mode`:
+          - `0`: return `(h_out [1, T_actual, D], None)`
+          - `1`: return `(h_out, argmax_ids_list)` (fuses 262K `lm_head` + 2-pass argmax!)
+          - `2`: return `(h_out, logits_mx [1, T_actual, V])`
+        """
+        t_init = int(x.shape[1])
+        pos = int(state.position)
+        x_bf = mx.contiguous(x.astype(mx.bfloat16))
+        h_out = mx.empty((1, t_init, int(self._c.dim)), mx.bfloat16)
+        mx.eval(x_bf, h_out)
+
+        self._prepare_caches(state, pos + t_init)
+
+        # Attach C11 FastArenaRing directly if streaming
+        bank = self._decoder.bank
+        ring = None
+        arena_slab_view = LamqPtrView(0, 0)
+        ring_ptr = None
+        ring_lib_handle = None
+        use_la = 0
+        use_c_pred = 0
+        if bank.cache is not None:
+            want_la = (
+                bank.mixed
+                and bank.cache.slots is None
+                and os.environ.get("LAMQ_M5_LOOKAHEAD", "1") != "0"
+            )
+            ring = bank.cache.get_lookahead_ring(n_slots=56, bank=bank)
+            if ring is None or not hasattr(ring, "_ptr") or ring._ptr is None:
+                raise RuntimeError("FastArenaRing required for native streaming target")
+            if want_la and hasattr(ring, "predictor") and ring.predictor is None:
+                if not getattr(self._decoder, "_la_predictor_built", False):
+                    self._decoder._la_predictor_built = True
+                    from ..lookahead import OnlineLookaheadPredictor
+
+                    self._decoder._la_predictor = OnlineLookaheadPredictor.from_decoder(self._decoder)
+                ring.predictor = self._decoder._la_predictor
+            arena_slab_view = mx_ptr_view(bank.cache.slab)
+            ring_ptr = ring._ptr
+            ring_lib_handle = ring._lib._handle
+            use_la = 1 if want_la else 0
+            use_c_pred = 1 if (want_la and getattr(ring, "_c_pred_active", False)) else 0
+
+        run = M5TargetRunState(
+            gdp_caches=self._gdp_views,
+            dsa_caches=self._dsa_views,
+            n_blocks=len(self._blocks),
+            pos=pos,
+            save_delta=1 if save_delta else 0,
+            arena_slab=arena_slab_view,
+            arena_ring_ptr=ring_ptr,
+            arena_lib_handle=ring_lib_handle,
+            use_lookahead=use_la,
+            use_c_pred=use_c_pred,
+            has_mrsp=0,
+            mrsp_tau=float(mrsp_tau),
+        )
+        if (
+            mrsp_probs is not None
+            and save_delta
+            and t_init >= 3
+            and len(mrsp_probs) == t_init
+            and os.environ.get("LAMQ_M5_MRSP", "1") != "0"
+        ):
+            run.has_mrsp = 1
+            for k in range(t_init):
+                run.mrsp_probs[k] = float(mrsp_probs[k])
+
+        logits_mx = None
+        logits_view = LamqPtrView(0, 0)
+        if score_mode == 2:
+            logits_mx = mx.empty((1, t_init, int(self._c.vocab_size)), mx.float32)
+            mx.eval(logits_mx)
+            logits_view = mx_ptr_view(logits_mx)
+
+        am_buf = (ctypes.c_uint32 * t_init)() if score_mode == 1 else None
+        t_actual = ctypes.c_uint32(t_init)
+
+        rc = int(
+            self._lib.m5_target_step(
+                self._ptr,
+                t_init,
+                mx_ptr_view(x_bf),
+                ctypes.byref(run),
+                mx_ptr_view(h_out),
+                ctypes.byref(t_actual),
+                int(score_mode),
+                logits_view,
+                am_buf,
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"m5_target_step failed (rc={rc})")
+
+        ta = int(t_actual.value)
+        state.position = pos + ta
+        if ta < t_init:
+            h_out = h_out[:, :ta]
+            if logits_mx is not None:
+                logits_mx = logits_mx[:, :ta]
+        if score_mode == 1:
+            return h_out, [int(am_buf[k]) for k in range(ta)]
+        if score_mode == 2:
+            return h_out, logits_mx
+        return h_out, None
+
+    def commit_deltas(self, state: Any, start_pos: int, count: int) -> None:
+        """1-CB O(1) rollback of all 32 GDP layers to `count` accepted tokens."""
+        state.position = int(start_pos) + int(count)
+        rc = int(
+            self._lib.m5_target_commit_deltas(
+                self._ptr, int(count), self._gdp_views, len(self._blocks)
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"m5_target_commit_deltas failed (rc={rc})")
+
+    def close(self) -> None:
+        if self._ptr is not None and self._lib is not None:
+            self._lib.m5_target_destroy(self._ptr)
+            self._ptr = None
+        self._owned.clear()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

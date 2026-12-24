@@ -1017,8 +1017,15 @@ def _emit_decode_ch16(
 
 # ----------------------------------------------------------------------------- Fused Multi-Matrix DenseStage
 
-@lru_cache(maxsize=128)
-def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int, sg: int, stage_rtr: bool = False, matrix_luts: bool = False):
+def _build_dense_stage_metal(
+    n: int,
+    fids: tuple[int, ...],
+    t_blk: int,
+    rps: int,
+    sg: int,
+    stage_rtr: bool = False,
+    matrix_luts: bool = False,
+) -> tuple[str, str, str]:
     assert n % 16 == 0
     iters = (n + 255) // 256
     has_ht1 = not matrix_luts and 0 in fids
@@ -1134,13 +1141,62 @@ def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int
     a("    }")
     a("}")
     tag = "_".join(str(f) for f in fids)
+    name = f"ink_dstage_n{n}_f{tag}_t{t_blk}_r{rps}_s{sg}_rtr{int(stage_rtr)}_ml{int(matrix_luts)}"
+    return name, "\n".join(H), "\n".join(L)
+
+
+@lru_cache(maxsize=128)
+def _make_dense_stage_kernel(n: int, fids: tuple[int, ...], t_blk: int, rps: int, sg: int, stage_rtr: bool = False, matrix_luts: bool = False):
+    name, header, source = _build_dense_stage_metal(n, fids, t_blk, rps, sg, stage_rtr=stage_rtr, matrix_luts=matrix_luts)
     return mx.fast.metal_kernel(
-        name=f"ink_dstage_n{n}_f{tag}_t{t_blk}_r{rps}_s{sg}_rtr{int(stage_rtr)}_ml{int(matrix_luts)}",
+        name=name,
         input_names=["x", "codes", "scales", "levels", "dims", "lut_ht1", "lut_ht2", "lut_ht3", "lut_rtr1", "lut_rtr2", "lut_rtr3", "scalar_luts", "meta"],
         output_names=["y"],
-        header="\n".join(H),
-        source="\n".join(L),
+        header=header,
+        source=source,
     )
+
+
+def emit_dense_stage_metal_source(
+    n: int,
+    fids: tuple[int, ...],
+    t_blk: int,
+    rps: int,
+    sg: int,
+    *,
+    stage_rtr: bool = False,
+    matrix_luts: bool = False,
+    n_mats_cap: int = 32,
+) -> tuple[str, str]:
+    """Emit standalone Metal 4 source for a `DenseStage` small-T kernel (exact parity with `_make_dense_stage_kernel`)."""
+    name, header, body = _build_dense_stage_metal(n, fids, t_blk, rps, sg, stage_rtr=stage_rtr, matrix_luts=matrix_luts)
+    src = f"""#include <metal_stdlib>
+using namespace metal;
+#define N_MATS {max(1, int(n_mats_cap))}u
+{header}
+kernel void {name}(
+    const device half* x [[buffer(0)]],
+    const device uint* codes [[buffer(1)]],
+    const device half* scales [[buffer(2)]],
+    const device half* levels [[buffer(3)]],
+    const device uint* dims [[buffer(4)]],
+    const device half* lut_ht1 [[buffer(5)]],
+    const device half* lut_ht2 [[buffer(6)]],
+    const device half* lut_ht3 [[buffer(7)]],
+    const device half* lut_rtr1 [[buffer(8)]],
+    const device half* lut_rtr2 [[buffer(9)]],
+    const device half* lut_rtr3 [[buffer(10)]],
+    const device half* scalar_luts [[buffer(11)]],
+    constant uint* meta [[buffer(12)]],
+    device float* y [[buffer(13)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]
+) {{
+{body}
+}}
+"""
+    return name, src
 
 
 @lru_cache(maxsize=64)
@@ -1690,4 +1746,5 @@ __all__ = [
     "build_fast_luts",
     "build_rtr_multitable",
     "dense_stage_matmul_evolved",
+    "emit_dense_stage_metal_source",
 ]

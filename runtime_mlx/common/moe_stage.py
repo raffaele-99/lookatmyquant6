@@ -145,8 +145,7 @@ def _moe_scalar_lut(fids: tuple[int, ...], fid: int) -> str | None:
 
 # ----------------------------------------------------------------------------- Unified 1-Launch Multi-Format MoE
 
-@lru_cache(maxsize=64)
-def _make_unified_moe_kernel(
+def _build_unified_moe_metal(
     n: int,
     fids: tuple[int, ...],
     t_mode: str,
@@ -157,13 +156,8 @@ def _make_unified_moe_kernel(
     stage_rtr: bool = False,
     sentinel_safe: bool = True,
     fiber128: bool = True,
-):
-    """Single-launch MoE kernel for hashed, scalar (including periodic), and NVFP4 slabs.
-
-    Modes:
-      - `t1`: T=1 (8 active slots, 1 token/expert, zero compaction, half-warp c1)
-      - `grouped`: T=2..8 (up to 64 slots, pre-compacted plan, low-reg c3/c4, lpr=8 RPS=4 SG=8 -> 12.6ms!)
-    """
+) -> tuple[str, str, str, list[str]]:
+    """Build MSL `(name, header, source, in_names)` for a single-launch `UnifiedMoESide` kernel."""
     if lpr is None:
         lpr = 8 if (t_mode in ("grouped", "grouped_sorted", "grouped_sorted_tok") or n == 1152) else 16
     assert n % 16 == 0
@@ -409,13 +403,8 @@ def _make_unified_moe_kernel(
         nv_sfx = "_nvp2" if has_nv else ""
         mode_sfx = {"grouped": "", "grouped_sorted": "_gs", "grouped_sorted_tok": "_gst"}[t_mode]
         f128_sfx = "_f128" if use_f128 else ""
-        return mx.fast.metal_kernel(
-            name=f"ink_umoe_pp{mode_sfx}_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{nv_sfx}{f128_sfx}",
-            input_names=in_names,
-            output_names=["y"],
-            header="\n".join(H),
-            source="\n".join(L),
-        )
+        name = f"ink_umoe_pp{mode_sfx}_n{n}_f{tag}_r{rps}_s{sg}_l{lpr}_rg{n_rg}_rtr{int(stage_rtr)}{nv_sfx}{f128_sfx}"
+        return name, "\n".join(H), "\n".join(L), in_names
 
     # t1: ultra-fast half-warp c1 kernel (up to 8 active experts, sentinel-safe compaction)
     H = [f"#define SG {sg}u\n#define RPS {rps}u\n"]
@@ -579,13 +568,100 @@ def _make_unified_moe_kernel(
     tag = "_".join(str(f) for f in fids)
     ns_sfx = "" if sentinel_safe else "_ns"
     f128_sfx = "_f128" if use_f128 else ""
+    name = f"ink_umoe_t1_n{n}_f{tag}_r{rps}_s{sg}_rg{n_rg}_rtr{int(stage_rtr)}{ns_sfx}{f128_sfx}"
+    return name, "\n".join(H), "\n".join(L), in_names
+
+
+@lru_cache(maxsize=64)
+def _make_unified_moe_kernel(
+    n: int,
+    fids: tuple[int, ...],
+    t_mode: str,
+    rps: int,
+    sg: int,
+    n_rg: int = 1,
+    lpr: int | None = None,
+    stage_rtr: bool = False,
+    sentinel_safe: bool = True,
+    fiber128: bool = True,
+):
+    """Single-launch MoE kernel for hashed, scalar (including periodic), and NVFP4 slabs."""
+    name, header, source, in_names = _build_unified_moe_metal(
+        n, fids, t_mode, rps, sg, n_rg=n_rg, lpr=lpr, stage_rtr=stage_rtr,
+        sentinel_safe=sentinel_safe, fiber128=fiber128,
+    )
     return mx.fast.metal_kernel(
-        name=f"ink_umoe_t1_n{n}_f{tag}_r{rps}_s{sg}_rg{n_rg}_rtr{int(stage_rtr)}{ns_sfx}{f128_sfx}",
+        name=name,
         input_names=in_names,
         output_names=["y"],
-        header="\n".join(H),
-        source="\n".join(L),
+        header=header,
+        source=source,
     )
+
+
+_UMOE_BUF_TYPES: dict[str, str] = {
+    "x": "const device half*",
+    "codes": "const device uint*",
+    "scales": "const device half*",
+    "exp_fid": "const device uint*",
+    "exp_code_off": "const device uint*",
+    "exp_scale_off": "const device uint*",
+    "lut_ht1": "const device half*",
+    "lut_ht2": "const device half*",
+    "lut_ht3": "const device half*",
+    "lut_rtr1": "const device half*",
+    "lut_rtr2": "const device half*",
+    "lut_rtr3": "const device half*",
+    "scalar_luts": "const device half*",
+    "expert_ids": "const device uint*",
+    "plan": "const device uint*",
+    "meta": "constant uint*",
+    "slot_tok": "const device uint*",
+    "x_raw": "const device half*",
+    "nv_scales": "const device uchar*",
+    "exp_nv_scale_off": "const device uint*",
+    "nv_outer": "const device float*",
+    "lut_e2m1": "const device half*",
+    "lut_e4m3": "const device half*",
+}
+
+
+def emit_unified_moe_metal_source(
+    n: int,
+    fids: tuple[int, ...],
+    t_mode: str,
+    rps: int,
+    sg: int,
+    *,
+    n_rg: int = 1,
+    lpr: int | None = None,
+    stage_rtr: bool = False,
+    sentinel_safe: bool = True,
+    fiber128: bool = True,
+) -> tuple[str, str]:
+    """Emit standalone Metal 4 source for a `UnifiedMoESide` kernel (bit-exact with `_make_unified_moe_kernel`)."""
+    name, header, body, in_names = _build_unified_moe_metal(
+        n, fids, t_mode, rps, sg, n_rg=n_rg, lpr=lpr, stage_rtr=stage_rtr,
+        sentinel_safe=sentinel_safe, fiber128=fiber128,
+    )
+    params = [f"    {_UMOE_BUF_TYPES[nm]} {nm} [[buffer({i})]]" for i, nm in enumerate(in_names)]
+    params.append(f"    device float* y [[buffer({len(in_names)})]]")
+    params.extend([
+        "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
+        "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
+        "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]",
+    ])
+    param_str = ",\n".join(params)
+    src = f"""#include <metal_stdlib>
+using namespace metal;
+{header}
+kernel void {name}(
+{param_str}
+) {{
+{body}
+}}
+"""
+    return name, src
 
 
 def _emit_decode_ch16_tg(a, fid: int, n: int, ptr_expr: str, out_expr: str, scalar_lut: str | None = None):
@@ -1306,9 +1382,8 @@ def compute_moe_sorted_offsets(eids_flat: mx.array, n_experts: int = 128) -> tup
     return offsets, order
 
 
-@lru_cache(maxsize=64)
-def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64, n_experts: int = 128):
-    """Single-threadgroup parallel compaction of `eids[0..n_slots-1]` -> `plan[1 + 2 * plan_cap]`."""
+def _build_moe_plan_only_metal(fids: tuple[int, ...], plan_cap: int = 64, n_experts: int = 128) -> tuple[str, str]:
+    """Build MSL `(name, body)` for single-threadgroup parallel compaction of `eids` -> `plan`."""
     n_tg = 128 if n_experts <= 128 else 256
     n_simds = n_tg // 32
     L = [
@@ -1352,12 +1427,40 @@ def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64, n_expe
     tag = "_".join(str(f) for f in fids)
     pc_sfx = "" if plan_cap == 64 else f"_pc{plan_cap}"
     ne_sfx = "" if n_experts == 128 else f"_e{n_experts}"
+    name = f"ink_moe_plan_only_f{tag}{pc_sfx}{ne_sfx}"
+    return name, "\n".join(L)
+
+
+@lru_cache(maxsize=64)
+def _make_moe_plan_only_kernel(fids: tuple[int, ...], plan_cap: int = 64, n_experts: int = 128):
+    """Single-threadgroup parallel compaction of `eids[0..n_slots-1]` -> `plan[1 + 2 * plan_cap]`."""
+    name, body = _build_moe_plan_only_metal(fids, plan_cap=plan_cap, n_experts=n_experts)
     return mx.fast.metal_kernel(
-        name=f"ink_moe_plan_only_f{tag}{pc_sfx}{ne_sfx}",
+        name=name,
         input_names=["expert_ids", "exp_fid", "meta"],
         output_names=["plan"],
-        source="\n".join(L),
+        source=body,
     )
+
+
+def emit_moe_plan_metal_source(fids: tuple[int, ...], *, plan_cap: int = 64, n_experts: int = 256) -> tuple[str, str]:
+    """Emit standalone Metal 4 source for `_make_moe_plan_only_kernel`."""
+    name, body = _build_moe_plan_only_metal(fids, plan_cap=plan_cap, n_experts=n_experts)
+    src = f"""#include <metal_stdlib>
+using namespace metal;
+kernel void {name}(
+    const device uint* expert_ids [[buffer(0)]],
+    const device uint* exp_fid [[buffer(1)]],
+    constant uint* meta [[buffer(2)]],
+    device uint* plan [[buffer(3)]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]
+) {{
+{body}
+}}
+"""
+    return name, src
 
 
 class UnifiedMoESide:
@@ -1641,5 +1744,7 @@ __all__ = [
     "_use_fiber128",
     "build_moe_decode_luts",
     "compute_moe_sorted_offsets",
+    "emit_moe_plan_metal_source",
+    "emit_unified_moe_metal_source",
     "plan_moe_prefill_units",
 ]

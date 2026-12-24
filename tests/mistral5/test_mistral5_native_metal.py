@@ -1,0 +1,741 @@
+"""Synthetic parity, O(1) GDP rollback, FastArenaRing split-MoE, and cache lifecycle tests for Mistral 5 native Metal 4."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from runtime_mlx.common.native_metal import native_metal_enabled
+from runtime_mlx.mistral5 import MIXED_RATES
+from runtime_mlx.mistral5 import metal_kernels as metal
+from runtime_mlx.mistral5.model import ModelState, _Arena, _Decoder
+from runtime_mlx.mistral5.native import (
+    Mistral5NativeMtpEngine,
+    Mistral5NativeTargetEngine,
+    mistral5_native_enabled,
+)
+from runtime_mlx.mistral5.repack import DraftHead, HotEmbedCache, repack_decoder_linears
+
+
+pytestmark = pytest.mark.skipif(
+    not (native_metal_enabled() and mistral5_native_enabled() and mx.default_device() == mx.gpu),
+    reason="Requires Apple Silicon Metal 4 GPU and LAMQ_M5_NATIVE_METAL=1",
+)
+
+
+def _cos(a: mx.array, b: mx.array) -> float:
+    af = np.asarray(a.astype(mx.float32), dtype=np.float64).ravel()
+    bf = np.asarray(b.astype(mx.float32), dtype=np.float64).ravel()
+    na, nb = np.linalg.norm(af), np.linalg.norm(bf)
+    if na == 0.0 and nb == 0.0:
+        return 1.0
+    return float(np.dot(af, bf) / (na * nb + 1e-12))
+
+
+def _rand_bf16(rng: np.random.Generator, shape: tuple[int, ...], scale: float = 0.05) -> mx.array:
+    return mx.array((rng.standard_normal(shape) * scale).astype(np.float32)).astype(mx.bfloat16)
+
+
+def _make_lm6_packed(rng: np.random.Generator, rows: int, cols: int, seed: int) -> dict:
+    row_bytes = (cols * 6) // 8
+    codes = mx.array(rng.integers(0, 256, size=(rows, row_bytes), dtype=np.uint8))
+    scales = mx.array((rng.uniform(0.01, 0.04, size=(rows,))).astype(np.float16))
+    return {
+        "rate": "lm6",
+        "shape": [rows, cols],
+        "seed": seed,
+        "block": 0,
+        "codes": codes,
+        "scales": scales,
+    }
+
+
+def _make_q4_packed(rng: np.random.Generator, rows: int, cols: int) -> dict:
+    w = _rand_bf16(rng, (rows, cols), scale=0.04)
+    wq, sc, bi = mx.quantize(w, group_size=64, bits=4)
+    mx.eval(wq, sc, bi)
+    return {
+        "rate": "q4_g64",
+        "shape": [rows, cols],
+        "group_size": 64,
+        "bits": 4,
+        "codes": wq,
+        "scales": sc,
+        "biases": bi,
+    }
+
+
+def _make_books(rng: np.random.Generator) -> dict[str, mx.array]:
+    lm6_book = mx.array(np.linspace(-2.0, 2.0, 64, dtype=np.float16))
+    # Rates 3..6 share one codebook (matching real Mistral 5 Nano so mixed_fiber128_tables activates!)
+    shared_r36 = mx.array(rng.uniform(-1.5, 1.5, size=(4096,)).astype(np.float16))
+    r1_book = mx.array(rng.uniform(-1.5, 1.5, size=(4096,)).astype(np.float16))
+    other_book = mx.array(rng.uniform(-1.5, 1.5, size=(4096,)).astype(np.float16))
+    tables = {"lm6": lm6_book}
+    for idx, rate in enumerate(MIXED_RATES):
+        if idx in (3, 4, 5, 6):
+            tables[rate] = shared_r36
+        elif idx == 1:
+            tables[rate] = r1_book
+        else:
+            tables[rate] = other_book
+    mx.eval(tables)
+    return tables
+
+
+def _make_rtr2_expert_record(rng: np.random.Generator) -> np.ndarray:
+    """Create one compact random `rtr2` expert record (1,582,592 bytes = 395,648 uint32 words) with small scales."""
+    eb_words = metal.expert_bytes(768, 4096, "rtr2") // 4
+    rec = rng.integers(0, 1 << 32, size=(eb_words,), dtype=np.uint32)
+    # Clamp W1 scales (4096 halfs at word offset 4096*48) and W2 scales (768 halfs at word offset 4096*48+2048+768*256)
+    w1_sc_u16 = (rng.uniform(0.005, 0.02, size=(4096,)).astype(np.float16)).view(np.uint16)
+    rec[4096 * 48 : 4096 * 48 + 2048] = w1_sc_u16.view(np.uint32)
+    w2_base = 4096 * 48 + 2048
+    w2_sc_u16 = (rng.uniform(0.005, 0.02, size=(768,)).astype(np.float16)).view(np.uint16)
+    rec[w2_base + 768 * 256 : w2_base + 768 * 256 + 384] = w2_sc_u16.view(np.uint32)
+    return rec
+
+
+def _make_mixed_expert_record(rng: np.random.Generator, rate_idx: int) -> np.ndarray:
+    rate = MIXED_RATES[rate_idx]
+    width = 8 + 2 * rate_idx
+    w1_stride = (768 * width + 255) // 256
+    w2_stride = (4096 * width + 255) // 256
+    eb_words = metal.expert_bytes(768, 4096, rate) // 4
+    rec = rng.integers(0, 1 << 32, size=(eb_words,), dtype=np.uint32)
+    w1_sc = (rng.uniform(0.005, 0.02, size=(4096,)).astype(np.float16)).view(np.uint16)
+    rec[4096 * w1_stride : 4096 * w1_stride + 2048] = w1_sc.view(np.uint32)
+    w2_base = 4096 * w1_stride + 2048
+    w2_sc = (rng.uniform(0.005, 0.02, size=(768,)).astype(np.float16)).view(np.uint16)
+    rec[w2_base + 768 * w2_stride : w2_base + 768 * w2_stride + 384] = w2_sc.view(np.uint32)
+    return rec
+
+
+def _build_synthetic_mtp(
+    rng: np.random.Generator,
+    *,
+    index_topk: int = 32,
+    fp8_kv: bool = True,
+    vocab_size: int = 2048,
+    shortlist_size: int = 1024,
+) -> tuple[_Decoder, DraftHead, HotEmbedCache, tempfile.TemporaryDirectory]:
+    c = SimpleNamespace(
+        dim=3072,
+        vocab_size=vocab_size,
+        blocks=[],
+        heads=16,
+        head_dim=256,
+        norm_eps=1e-5,
+        sharing=["full"],
+        index_heads=4,
+        index_dim=128,
+        index_topk=index_topk,
+        index_eps=1e-6,
+        fp8_index=True,
+        fp8_kv=fp8_kv,
+        linear_heads=24,
+        key_dim=128,
+        value_dim=64,
+        kernel=4,
+        decay_floor=None,
+        experts=512,
+        top_k=10,
+        latent=768,
+        expert_hidden=4096,
+        routed_scale=3.16,
+        streams=3,
+        max_forget=0.1,
+        max_position_embeddings=8192,
+        mtp_layers=1,
+        mtp_depth=3,
+        mtp_fp8_kv=fp8_kv,
+    )
+    dec = object.__new__(_Decoder)
+    dec.c = c
+    dec.draft = True
+    dec.tables = _make_books(rng)
+    dec.weights = {
+        "mtp_norm_e.weight": _rand_bf16(rng, (3072,), 0.5) + mx.array(1.0, mx.bfloat16),
+        "mtp_norm_h.weight": _rand_bf16(rng, (3072,), 0.5) + mx.array(1.0, mx.bfloat16),
+        "mtp_norm.weight": _rand_bf16(rng, (3072,), 0.5) + mx.array(1.0, mx.bfloat16),
+        "mtp_layers.0.attention_norm.weight": _rand_bf16(rng, (3072,), 0.5) + mx.array(1.0, mx.bfloat16),
+        "mtp_layers.0.attention.wk.weight": _rand_bf16(rng, (256, 3072), 0.04),
+        "mtp_layers.0.attention.wv.weight": _rand_bf16(rng, (256, 3072), 0.04),
+        "mtp_layers.0.attention.indexer.k_norm.weight": _rand_bf16(rng, (128,), 0.5) + mx.array(1.0, mx.bfloat16),
+        "mtp_layers.0.attention.indexer.k_norm.bias": _rand_bf16(rng, (128,), 0.05),
+        "mtp_layers.0.attention.indexer.q_input_norm.weight": _rand_bf16(rng, (3072,), 0.5) + mx.array(1.0, mx.bfloat16),
+        "mtp_layers.0.attention.indexer.q_input_norm.bias": _rand_bf16(rng, (3072,), 0.05),
+        "mtp_layers.0.attention.indexer.wk.weight": _rand_bf16(rng, (128, 3072), 0.04),
+        "mtp_layers.0.attention.indexer.wq_b.weight": _rand_bf16(rng, (512, 3072), 0.04),
+        "mtp_layers.0.attention.indexer.weights_proj.weight": _rand_bf16(rng, (4, 3072), 0.04),
+        "mtp_layers.0.shortcut_moe_pre_norm.weight": _rand_bf16(rng, (3072,), 0.5) + mx.array(1.0, mx.bfloat16),
+        "mtp_layers.0.gate.weight": _rand_bf16(rng, (512, 3072), 0.04),
+        "mtp_layers.0.router_biases": mx.array(rng.standard_normal((512,)).astype(np.float32) * 0.05),
+        "mtp_layers.0.routed_expert_down_proj.weight": _rand_bf16(rng, (768, 3072), 0.04),
+        "mtp_layers.0.routed_expert_norm.weight": _rand_bf16(rng, (768,), 0.5) + mx.array(1.0, mx.bfloat16),
+        "mtp_layers.0.routed_expert_up_proj.weight": _rand_bf16(rng, (3072, 768), 0.04),
+        "mtp_layers.0.ffn_norm.weight": _rand_bf16(rng, (3072,), 0.5) + mx.array(1.0, mx.bfloat16),
+    }
+    dec.packed = {
+        "mtp_linear.weight": _make_lm6_packed(rng, 3072, 6144, 111),
+        "mtp_layers.0.attention.wq.weight": _make_lm6_packed(rng, 4096, 3072, 222),
+        "mtp_layers.0.attention.wo.weight": _make_lm6_packed(rng, 3072, 4096, 333),
+        "mtp_layers.0.shared_experts.w1.weight": _make_lm6_packed(rng, 4096, 3072, 444),
+        "mtp_layers.0.shared_experts.w2.weight": _make_lm6_packed(rng, 3072, 4096, 555),
+    }
+    dec.repacked = {}
+    dec.fused = {}
+    dec.bf12 = {}
+    dec.zp16 = {}
+    dec.sparse_w2 = {}
+    dec.cert5p1 = {}
+    dec.lm6_native = {}
+    dec.readers = {}
+    dec.writers = {}
+    dec.conv = {}
+    dec.graphs = {}
+    dec._la_predictor = None
+    dec._la_predictor_built = False
+    dec._native_mtp = None
+    dec._native_mtp_checked = True  # control explicitly in tests
+    dec._native_target = None
+    dec._native_target_checked = True
+    dec._native_draft_head = None
+    dec._native_hot_embed = None
+
+    # Build a compact 16-unique-record tiled 512-expert pinned rtr2 bank (~25 MB instead of 810 MB, same layout!)
+    rec0 = _make_rtr2_expert_record(rng)
+    rec1 = _make_rtr2_expert_record(rng)
+    # Use small unique set repeated to 512 experts? Wait: 512 * 1.58 MB = 810 MB is huge for unit test!
+    # Instead bias router_biases so ONLY experts 0..15 win top-10, and allocate a 16-expert slab (25 MB)!
+    # Note: m5_rtr2_f128_w1 indexes `bank + ids[route] * 395648`, so experts 0..15 reside in [0..15]!
+    bias_np = np.full((512,), -20.0, dtype=np.float32)
+    bias_np[:16] = rng.uniform(0.0, 0.5, size=(16,)).astype(np.float32)
+    dec.weights["mtp_layers.0.router_biases"] = mx.array(bias_np)
+    slab_np = np.stack([_make_rtr2_expert_record(rng) for _ in range(16)], axis=0)
+    slab_mx = mx.array(slab_np)
+    mx.eval(slab_mx)
+
+    dec.bank = SimpleNamespace(
+        cache=None,
+        mixed=False,
+        rates={0: "rtr2"},
+        slabs={0: slab_mx},
+        sizes={0: metal.expert_bytes(768, 4096, "rtr2")},
+        layer_base=-1,
+        prefetch=lambda i, ids, offsets=False: (slab_mx, []),
+    )
+    dec.pairs = {"rtr2": metal.paired_table("rtr2", dec.tables["rtr2"])}
+    dec.mixed_pairs = None
+    dec.mixed_fiber128 = None
+    dec.fiber128_rtr2 = metal.build_fiber128_table(dec.tables["rtr2"])
+    mx.eval(dec.weights, dec.fiber128_rtr2, dec.pairs["rtr2"])
+
+    repack_decoder_linears(dec, is_draft=True)
+
+    # Build Cert5p1LM6 DraftHead + HotEmbedCache
+    out_p = _make_lm6_packed(rng, vocab_size, 3072, 999)
+    from runtime_mlx.common.weight_codecs import encode_cert5p1_lm6
+
+    c5 = encode_cert5p1_lm6(
+        out_p["codes"], out_p["scales"], vocab_size, 3072, book=dec.tables["lm6"], seed=999, block=0
+    )
+    assert c5 is not None
+    dh = DraftHead(
+        None, dec.tables["lm6"], output_cert5p1=c5, shortlist_size=shortlist_size, repack_shortlist=False
+    )
+
+    tmp = tempfile.TemporaryDirectory()
+    emb_path = Path(tmp.name) / "embed.bin"
+    emb_u16 = np.asarray(_rand_bf16(rng, (64, 3072), 0.1).view(mx.uint16))
+    emb_path.write_bytes(emb_u16.tobytes())
+    fd = os.open(emb_path, os.O_RDONLY)
+    try:
+        hot = HotEmbedCache(fd, 64, 3072, 64)
+    finally:
+        os.close(fd)
+    return dec, dh, hot, tmp
+
+
+def _build_synthetic_target(
+    rng: np.random.Generator,
+    *,
+    index_topk: int = 32,
+    use_arena: bool = False,
+    stack: ExitStack | None = None,
+    tmp_dir: Path | None = None,
+) -> tuple[_Decoder, DraftHead]:
+    # 4 blocks covering ALL 4 Mistral 5 Nano block patterns: M-, M*, *E, ME!
+    blocks = [(0, "M", "-"), (2, "M", "*"), (3, "*", "E"), (5, "M", "E")]
+    c = SimpleNamespace(
+        dim=3072,
+        vocab_size=2048,
+        blocks=blocks,
+        heads=16,
+        head_dim=256,
+        norm_eps=1e-5,
+        sharing=["off", "off", "off", "full", "off", "off"],
+        index_heads=4,
+        index_dim=128,
+        index_topk=index_topk,
+        index_eps=1e-6,
+        fp8_index=True,
+        fp8_kv=True,
+        linear_heads=24,
+        key_dim=128,
+        value_dim=64,
+        kernel=4,
+        decay_floor=None,
+        experts=512,
+        top_k=10,
+        latent=768,
+        expert_hidden=4096,
+        routed_scale=3.16,
+        streams=3,
+        max_forget=0.1,
+        max_position_embeddings=8192,
+        mtp_layers=1,
+        mtp_depth=3,
+        mtp_fp8_kv=True,
+    )
+    dec = object.__new__(_Decoder)
+    dec.c = c
+    dec.draft = False
+    dec.tables = _make_books(rng)
+    dec.books = mx.stack([dec.tables[r] for r in MIXED_RATES])
+    dec.mixed_pairs = metal.mixed_pair_tables(dec.books)
+    dec.mixed_fiber128 = metal.mixed_fiber128_tables(dec.books)
+    dec.pairs = {}
+    dec.fiber128_rtr2 = None
+    dec.weights = {
+        "wide_residual_readout.read_logit": _rand_bf16(rng, (3,), 0.2),
+        "norm.weight": _rand_bf16(rng, (3072,), 0.3) + mx.array(1.0, mx.bfloat16),
+    }
+    dec.packed = {"output.weight": _make_lm6_packed(rng, 2048, 3072, 7777)}
+    dec.repacked = {}
+    dec.fused = {}
+    dec.bf12 = {}
+    dec.zp16 = {}
+    dec.sparse_w2 = {}
+    dec.cert5p1 = {}
+    dec.lm6_native = {}
+    dec.readers = {}
+    dec.writers = {}
+    dec.conv = {}
+    dec.graphs = {}
+    dec._la_predictor = None
+    dec._la_predictor_built = False
+    dec._native_mtp = None
+    dec._native_mtp_checked = True
+    dec._native_target = None
+    dec._native_target_checked = True
+    dec._native_draft_head = None
+    dec._native_hot_embed = None
+
+    seed_cur = 1000
+    for i, kind, ffn in blocks:
+        p = f"layers.{i}."
+        pa = p + "attention"
+        dec.weights[pa + "_connection.reader.read_logit"] = _rand_bf16(rng, (3,), 0.2)
+        dec.weights[pa + "_connection.writer.write_logit"] = _rand_bf16(rng, (3,), 0.2)
+        dec.weights[pa + "_connection.writer.discount.retention_logit"] = _rand_bf16(rng, (3,), 0.2)
+        dec.weights[pa + "_norm.weight"] = _rand_bf16(rng, (3072,), 0.3) + mx.array(1.0, mx.bfloat16)
+
+        if kind == "M":
+            pap = pa + "."
+            dec.packed[pap + "wq.weight"] = _make_lm6_packed(rng, 3072, 3072, seed_cur); seed_cur += 1
+            dec.packed[pap + "wk.weight"] = _make_lm6_packed(rng, 9216, 3072, seed_cur); seed_cur += 1
+            dec.packed[pap + "wv.weight"] = _make_lm6_packed(rng, 4608, 3072, seed_cur); seed_cur += 1
+            dec.packed[pap + "wo_gate.weight"] = _make_lm6_packed(rng, 1536, 3072, seed_cur); seed_cur += 1
+            dec.packed[pap + "wo.weight"] = _make_lm6_packed(rng, 3072, 1536, seed_cur); seed_cur += 1
+            dec.weights[pap + "w_decay.weight"] = _rand_bf16(rng, (24, 3072), 0.04)
+            dec.weights[pap + "w_beta.weight"] = _rand_bf16(rng, (72, 3072), 0.04)
+            dec.weights[pap + "decay.A_log"] = _rand_bf16(rng, (24,), 0.2)
+            dec.weights[pap + "decay.dt_bias"] = _rand_bf16(rng, (24,), 0.2)
+            dec.weights[pap + "o_norm.weight"] = _rand_bf16(rng, (1536,), 0.3) + mx.array(1.0, mx.bfloat16)
+            dec.weights[pap + "q_conv1d.weight"] = _rand_bf16(rng, (3072, 4), 0.1)
+            dec.weights[pap + "k_conv1d.weight"] = _rand_bf16(rng, (9216, 4), 0.1)
+            dec.weights[pap + "v_conv1d.weight"] = _rand_bf16(rng, (4608, 4), 0.1)
+        else:
+            pap = pa + "."
+            pip = pap + "indexer."
+            dec.packed[pap + "wq.weight"] = _make_lm6_packed(rng, 4096, 3072, seed_cur); seed_cur += 1
+            dec.packed[pap + "wo.weight"] = _make_lm6_packed(rng, 3072, 4096, seed_cur); seed_cur += 1
+            dec.weights[pap + "wk.weight"] = _rand_bf16(rng, (256, 3072), 0.04)
+            dec.weights[pap + "wv.weight"] = _rand_bf16(rng, (256, 3072), 0.04)
+            dec.weights[pip + "k_norm.weight"] = _rand_bf16(rng, (128,), 0.3) + mx.array(1.0, mx.bfloat16)
+            dec.weights[pip + "k_norm.bias"] = _rand_bf16(rng, (128,), 0.05)
+            dec.weights[pip + "q_input_norm.weight"] = _rand_bf16(rng, (3072,), 0.3) + mx.array(1.0, mx.bfloat16)
+            dec.weights[pip + "q_input_norm.bias"] = _rand_bf16(rng, (3072,), 0.05)
+            dec.weights[pip + "wk.weight"] = _rand_bf16(rng, (128, 3072), 0.04)
+            dec.weights[pip + "wq_b.weight"] = _rand_bf16(rng, (512, 3072), 0.04)
+            dec.weights[pip + "weights_proj.weight"] = _rand_bf16(rng, (4, 3072), 0.04)
+
+        if ffn == "-":
+            fp = f"layers.{i + 1}.ffn"
+            dec.weights[fp + "_connection.reader.read_logit"] = _rand_bf16(rng, (3,), 0.2)
+            dec.weights[fp + "_connection.writer.write_logit"] = _rand_bf16(rng, (3,), 0.2)
+            dec.weights[fp + "_connection.writer.discount.retention_logit"] = _rand_bf16(rng, (3,), 0.2)
+            dec.weights[fp + "_norm.weight"] = _rand_bf16(rng, (3072,), 0.3) + mx.array(1.0, mx.bfloat16)
+            dec.packed[fp + ".ffn.w1.weight"] = _make_q4_packed(rng, 4096, 3072)
+            dec.packed[fp + ".ffn.w2.weight"] = _make_q4_packed(rng, 3072, 4096)
+        elif ffn == "E":
+            dec.weights[p + "shortcut_moe_reader.read_logit"] = _rand_bf16(rng, (3,), 0.2)
+            dec.weights[p + "shortcut_moe_pre_norm.weight"] = _rand_bf16(rng, (3072,), 0.3) + mx.array(1.0, mx.bfloat16)
+            dec.weights[p + "gate.weight"] = _rand_bf16(rng, (512, 3072), 0.04)
+            # Restrict active routes to experts 0..23 so compact synthetic slab/file stays tiny (<40 MB)!
+            bias_np = np.full((512,), -20.0, dtype=np.float32)
+            bias_np[:24] = rng.uniform(0.0, 0.5, size=(24,)).astype(np.float32)
+            dec.weights[p + "router_biases"] = mx.array(bias_np)
+            dec.weights[p + "routed_expert_down_proj.weight"] = _rand_bf16(rng, (768, 3072), 0.04)
+            dec.weights[p + "routed_expert_norm.weight"] = _rand_bf16(rng, (768,), 0.3) + mx.array(1.0, mx.bfloat16)
+            dec.weights[p + "routed_expert_up_proj.weight"] = _rand_bf16(rng, (3072, 768), 0.04)
+            dec.weights[p + "ffn_connection.reader.read_logit"] = _rand_bf16(rng, (3,), 0.2)
+            dec.weights[p + "ffn_connection.writer.write_logit"] = _rand_bf16(rng, (3,), 0.2)
+            dec.weights[p + "ffn_connection.writer.discount.retention_logit"] = _rand_bf16(rng, (3,), 0.2)
+            dec.weights[p + "ffn_norm.weight"] = _rand_bf16(rng, (3072,), 0.3) + mx.array(1.0, mx.bfloat16)
+            dec.packed[p + "shared_experts.w1.weight"] = _make_q4_packed(rng, 4096, 3072)
+            dec.packed[p + "shared_experts.w2.weight"] = _make_q4_packed(rng, 3072, 4096)
+
+    # Precompute readers, writers, convs identically to _Decoder.__init__
+    for name, w in list(dec.weights.items()):
+        if name.endswith(".read_logit"):
+            dec.readers[name.removesuffix(".read_logit")] = mx.sigmoid(w.astype(mx.float32)).astype(mx.bfloat16)
+        if name.endswith(".write_logit"):
+            p = name.removesuffix("write_logit")
+            dec.writers[p] = (
+                2 * mx.sigmoid(w.astype(mx.float32)),
+                1 - c.max_forget * mx.sigmoid(-dec.weights[p + "discount.retention_logit"].astype(mx.float32)),
+            )
+        if name.endswith(".q_conv1d.weight"):
+            p = name.removesuffix("q_conv1d.weight")
+            dec.conv[p] = mx.concatenate([dec.weights.pop(p + a + "_conv1d.weight") for a in "qkv"])
+
+    # Mix rates across experts 0..23: majority r=3 (rtr1p75) + r=1, r=4, r=5 to test BOTH r3 fast-path & mixed path!
+    rate_pattern = [3, 3, 3, 4, 3, 1, 3, 5, 3, 4, 3, 3, 3, 4, 3, 3, 5, 3, 1, 3, 4, 3, 3, 3]
+    moe_layers = [3, 5]
+
+    if not use_arena:
+        slabs = {}
+        rates_map = {}
+        sizes_map = {}
+        for lyr in moe_layers:
+            recs = []
+            blks = np.zeros((512,), dtype=np.uint32)
+            rts = np.full((512,), 3, dtype=np.uint8)
+            word_off = 0
+            for e in range(24):
+                ri = rate_pattern[e]
+                rec = _make_mixed_expert_record(rng, ri)
+                blks[e] = word_off >> 2
+                rts[e] = ri
+                recs.append(rec)
+                word_off += rec.size
+            # Unused experts 24..511 alias expert 0
+            slab_mx = mx.array(np.concatenate(recs, axis=0))
+            blks_mx = mx.array(blks)
+            rts_mx = mx.array(rts)
+            mx.eval(slab_mx, blks_mx, rts_mx)
+            slabs[lyr] = (slab_mx, blks_mx, rts_mx)
+            rates_map[lyr] = rts.tolist()
+            sizes_map[lyr] = [metal.expert_bytes(768, 4096, MIXED_RATES[int(r)]) for r in rts]
+        dec.bank = SimpleNamespace(
+            cache=None,
+            mixed=True,
+            slabs=slabs,
+            rates=rates_map,
+            sizes=sizes_map,
+            layer_base=0,
+            prefetch=lambda i, ids, offsets=False: (slabs[i], []),
+        )
+    else:
+        assert stack is not None and tmp_dir is not None
+        # Real on-disk expert files + real _Arena + C11 FastArenaRing!
+        fds = {}
+        ubc_fds = {}
+        rates_map = {}
+        rate_np_map = {}
+        sizes_map = {}
+        offs_map = {}
+        # Capacity >= 128 * max_rec (after eff_cap multi-rate page rounding) activates C11 FastArenaRing.
+        max_rec = metal.expert_bytes(768, 4096, "rtr2p25")
+        arena = _Arena(stack, capacity=180 * max_rec, slots=None)
+        for lyr in moe_layers:
+            fpath = tmp_dir / f"experts_layer_{lyr:02d}.bin"
+            recs = []
+            rts = np.full((512,), 3, dtype=np.uint8)
+            szs = [metal.expert_bytes(768, 4096, "rtr1p75")] * 512
+            foffs = [0] * 512
+            pos_b = 0
+            for e in range(24):
+                ri = rate_pattern[e]
+                rec = _make_mixed_expert_record(rng, ri)
+                rts[e] = ri
+                szs[e] = rec.nbytes
+                foffs[e] = pos_b
+                recs.append(rec.tobytes())
+                pos_b += rec.nbytes
+            fpath.write_bytes(b"".join(recs))
+            fd = os.open(fpath, os.O_RDONLY)
+            stack.callback(os.close, fd)
+            fds[lyr] = fd
+            ubc_fds[lyr] = fd
+            rates_map[lyr] = rts.tolist()
+            rate_np_map[lyr] = rts
+            sizes_map[lyr] = szs
+            offs_map[lyr] = foffs
+            arena.register_layer(lyr, 512)
+        unique_sizes = sorted({sz for szs in sizes_map.values() for sz in szs})
+        arena.reserve(unique_sizes, 512, 8 * 10, min_bytes=16 * max_rec)
+        # Keep arena hot capacity small enough that layer 3+5 have BOTH resident hits AND cold NVMe misses!
+        dec.bank = SimpleNamespace(
+            cache=arena,
+            mixed=True,
+            slabs={},
+            fds=fds,
+            ubc_fds=ubc_fds,
+            dsa_layers=(3,),
+            rates=rates_map,
+            _rate_np=rate_np_map,
+            sizes=sizes_map,
+            file_offsets=offs_map,
+            layer_base=0,
+        )
+
+    mx.eval(dec.weights, dec.books, dec.mixed_pairs, *dec.mixed_fiber128, dec.readers, dec.writers, dec.conv)
+    repack_decoder_linears(dec, is_draft=False)
+    dh = DraftHead.from_runtime(SimpleNamespace(target=dec))
+    assert dh is not None
+    return dec, dh
+
+
+def test_mistral5_native_mtp_dense_sparse_kv_only_and_draft_head():
+    rng = np.random.default_rng(42)
+    dec, dh, hot, tmp = _build_synthetic_mtp(rng, index_topk=16, fp8_kv=True)
+    try:
+        eng = Mistral5NativeMtpEngine(dec, draft_head=dh, hot_embed=hot)
+        assert eng.active, "Mistral5NativeMtpEngine failed to initialize"
+        assert eng.has_draft_head
+        assert eng.hot_embed_rows == 64
+
+        st_mlx = ModelState()
+        st_nat = ModelState()
+
+        # 1. kv_only_step (T=4) parity: KV + indexer FP8 caches must match MLX!
+        emb4 = _rand_bf16(rng, (1, 4, 3072), 0.2)
+        hid4 = _rand_bf16(rng, (1, 4, 3072), 0.2)
+        dec._kv_only_draft(emb4, hid4, st_mlx)
+        assert eng.kv_only_step(emb4, hid4, st_nat)
+        assert st_nat.position == st_mlx.position == 4
+        for suf in ("k", "k.scale", "v", "v.scale", "indexer.", "indexer..scale"):
+            key = "mtp_layers.0.attention." + suf
+            a = np.asarray(st_mlx.cache[key][:, :4])
+            b = np.asarray(st_nat.cache[key][:, :4])
+            assert np.array_equal(a, b), f"kv_only cache mismatch on {key}"
+
+        # 2. Dense draft_step (T=1, pos=4 < topk=16) + HotEmbedCache + DraftHead top2 + LookupGate!
+        tok_id = 7
+        emb1 = hot.lookup_gpu(mx.array([[tok_id]], mx.int32))
+        hid1 = _rand_bf16(rng, (1, 1, 3072), 0.2)
+        h_mlx = dec._draft(emb1, hid1, st_mlx)
+        lg_mlx = dh.draft_logits(h_mlx)[0, 0]
+        mx.eval(h_mlx, lg_mlx)
+
+        lu_cands = [3, 19, 105]
+        h_nat, (ids_np, pr_np, lu_np) = eng.draft_step(
+            None, hid1, st_nat, token_id=tok_id, score_mode=1, lookup_cand_ids=lu_cands, lookup_inv_temp=1.0
+        )
+        assert st_nat.position == st_mlx.position == 5
+        assert _cos(h_nat, h_mlx) > 0.9999
+
+        lg_np = np.asarray(lg_mlx, dtype=np.float64)
+        order = np.argsort(-lg_np, kind="stable")
+        probs = np.exp(lg_np - lg_np.max())
+        probs /= probs.sum()
+        # Also cross-check fused GPU softmax/rank against exact softmax of native logits (h_nat).
+        lg_nat_ref = np.asarray(dh.draft_logits(h_nat)[0, 0], dtype=np.float64)
+        probs_nat_ref = np.exp(lg_nat_ref - lg_nat_ref.max())
+        probs_nat_ref /= probs_nat_ref.sum()
+        assert int(ids_np[0, 0]) == int(order[0])
+        assert int(ids_np[0, 1]) == int(order[1])
+        assert abs(float(pr_np[0, 0]) - float(probs_nat_ref[int(ids_np[0, 0])])) < 2e-4
+        assert abs(float(pr_np[0, 1]) - float(probs_nat_ref[int(ids_np[0, 1])])) < 2e-4
+        assert abs(float(pr_np[0, 0]) - float(probs[order[0]])) < 2e-3
+        assert abs(float(pr_np[0, 1]) - float(probs[order[1]])) < 2e-3
+        for ci, cid in enumerate(lu_cands):
+            exp_rank = int(np.sum(lg_nat_ref > lg_nat_ref[cid]))
+            assert abs(float(lu_np[ci, 0]) - float(probs_nat_ref[cid])) < 2e-4
+            assert abs(float(lu_np[ci, 0]) - float(probs[cid])) < 2e-3
+            assert int(round(float(lu_np[ci, 1]))) == exp_rank
+
+        # 3. Full draft logits mode (score_mode=2) + multi-token T=3
+        emb3 = _rand_bf16(rng, (1, 3, 3072), 0.2)
+        hid3 = _rand_bf16(rng, (1, 3, 3072), 0.2)
+        h_mlx3 = dec._draft(emb3, hid3, st_mlx)
+        lg_mlx3 = dh.draft_logits(h_mlx3)
+        mx.eval(h_mlx3, lg_mlx3)
+        h_nat3, (lg_nat3, _) = eng.draft_step(emb3, hid3, st_nat, score_mode=2)
+        assert _cos(h_nat3, h_mlx3) > 0.9999
+        assert _cos(lg_nat3, lg_mlx3) > 0.9999
+
+        # 4. Sparse mode (grow past index_topk=16, crossing cache capacity growth 64 -> 128!)
+        for _ in range(15):
+            ek = _rand_bf16(rng, (1, 4, 3072), 0.2)
+            hk = _rand_bf16(rng, (1, 4, 3072), 0.2)
+            dec._kv_only_draft(ek, hk, st_mlx)
+            assert eng.kv_only_step(ek, hk, st_nat)
+        assert st_nat.position == st_mlx.position == 68
+        # Now run sparse draft_step (pos=68 > topk=16, cache grew from 64 -> 128!)
+        emb_s = _rand_bf16(rng, (1, 2, 3072), 0.2)
+        hid_s = _rand_bf16(rng, (1, 2, 3072), 0.2)
+        h_mlx_s = dec._draft(emb_s, hid_s, st_mlx)
+        mx.eval(h_mlx_s)
+        h_nat_s, _ = eng.draft_step(emb_s, hid_s, st_nat, score_mode=0)
+        assert _cos(h_nat_s, h_mlx_s) > 0.9998
+
+        # 5. Snapshot restore lifecycle test (new ModelState UID invalidates dynamic VA maps!)
+        snap_mlx = st_mlx.snapshot()
+        snap_nat = st_nat.snapshot()
+        e_a = _rand_bf16(rng, (1, 1, 3072), 0.2)
+        h_a = _rand_bf16(rng, (1, 1, 3072), 0.2)
+        out_m1 = dec._draft(e_a, h_a, st_mlx)
+        out_n1, _ = eng.draft_step(e_a, h_a, st_nat, score_mode=0)
+        assert _cos(out_n1, out_m1) > 0.9998
+        # Now switch to snap_nat (different cache UID!)
+        out_m2 = dec._draft(e_a, h_a, snap_mlx)
+        out_n2, _ = eng.draft_step(e_a, h_a, snap_nat, score_mode=0)
+        assert _cos(out_n2, out_m2) > 0.9998
+
+        eng.close()
+    finally:
+        tmp.cleanup()
+
+
+def test_mistral5_native_target_resident_sparse_delta_rollback_and_snapshot_cow():
+    rng = np.random.default_rng(123)
+    dec, dh = _build_synthetic_target(rng, index_topk=12, use_arena=False)
+    eng = Mistral5NativeTargetEngine(dec, draft_head=dh)
+    assert eng.active, "Mistral5NativeTargetEngine failed to initialize"
+    assert eng.has_lm_head
+
+    st_mlx = ModelState()
+    st_nat = ModelState()
+
+    # 1. Plain T=1 parity + fused Cert5p1LM6 argmax
+    x1 = _rand_bf16(rng, (1, 1, 3072), 0.2)
+    h_mlx1 = dec._layers(x1, st_mlx)
+    lg_mlx1 = dh.full_logits(h_mlx1)[0, 0]
+    mx.eval(h_mlx1, lg_mlx1, st_mlx.cache)
+
+    h_nat1, am_nat1 = eng.step(x1, st_nat, save_delta=False, score_mode=1)
+    assert st_nat.position == st_mlx.position == 1
+    assert _cos(h_nat1, h_mlx1) > 0.9999
+    assert am_nat1[0] == int(mx.argmax(lg_mlx1).item())
+
+    # 2. Snapshot copy-on-write safety (mutating st_nat must NOT mutate snap_nat!)
+    snap_mlx = st_mlx.snapshot()
+    snap_nat = st_nat.snapshot()
+    snap_gdp_before = np.asarray(snap_nat.cache["layers.0.attention."]).copy()
+
+    # 3. Grow past index_topk=12 -> test sparse DSA + mixed-rate MoE (T=4) + O(1) GDP delta rollback!
+    for _ in range(3):
+        xk = _rand_bf16(rng, (1, 4, 3072), 0.2)
+        hm = dec._layers(xk, st_mlx)
+        mx.eval(hm, st_mlx.cache)
+        hn, _ = eng.step(xk, st_nat, save_delta=False, score_mode=0)
+        assert _cos(hn, hm) > 0.9998
+    assert st_nat.position == st_mlx.position == 13
+    # Verify snapshot GDP state is 100% untouched!
+    assert np.array_equal(np.asarray(snap_nat.cache["layers.0.attention."]), snap_gdp_before)
+
+    # Now at pos=13 (> index_topk=12, SPARSE mode!): verify T=4 with save_delta=True, then rollback to count=2!
+    x4 = _rand_bf16(rng, (1, 4, 3072), 0.2)
+    start_pos = st_nat.position
+    # Ground-truth MLX sequential 2-token reference from pos=13
+    st_ref = st_mlx.snapshot()
+    h_ref_4 = dec._layers(x4, st_mlx)
+    lg_ref_4 = dh.full_logits(h_ref_4)
+    mx.eval(h_ref_4, lg_ref_4)
+
+    h_nat4, lg_nat4 = eng.step(x4, st_nat, save_delta=True, score_mode=2)
+    assert _cos(h_nat4, h_ref_4) > 0.9998
+    assert _cos(lg_nat4, lg_ref_4) > 0.9998
+
+    # Rollback st_nat to count=2 via 1-CB commit_deltas!
+    eng.commit_deltas(st_nat, start_pos, 2)
+    assert st_nat.position == start_pos + 2
+    # Advance st_ref by ONLY x4[:, :2]
+    h_ref_2 = dec._layers(x4[:, :2], st_ref)
+    mx.eval(h_ref_2, st_ref.cache)
+
+    # Next token after rollback MUST match st_ref bit-closely!
+    x_next = _rand_bf16(rng, (1, 1, 3072), 0.2)
+    h_next_ref = dec._layers(x_next, st_ref)
+    mx.eval(h_next_ref)
+    h_next_nat, _ = eng.step(x_next, st_nat, save_delta=False, score_mode=0)
+    assert _cos(h_next_nat, h_next_ref) > 0.9998
+
+    # Verify restored snap_nat produces identical output to snap_mlx!
+    h_snap_m = dec._layers(x_next, snap_mlx)
+    mx.eval(h_snap_m)
+    h_snap_n, _ = eng.step(x_next, snap_nat, save_delta=False, score_mode=0)
+    assert _cos(h_snap_n, h_snap_m) > 0.9998
+
+    eng.close()
+
+
+def test_mistral5_native_target_streaming_fast_arena_ring_split_moe():
+    rng = np.random.default_rng(321)
+    with ExitStack() as stack, tempfile.TemporaryDirectory() as td:
+        dec, dh = _build_synthetic_target(rng, index_topk=12, use_arena=True, stack=stack, tmp_dir=Path(td))
+        eng = Mistral5NativeTargetEngine(dec, draft_head=dh)
+        assert eng.active, "Mistral5NativeTargetEngine (streaming) failed to initialize"
+
+        # Seed 1-token prefix (populating state.cache just like real prefill before decode!)
+        x0 = _rand_bf16(rng, (1, 1, 3072), 0.2)
+        st_pre = ModelState()
+        eng.step(x0, st_pre, save_delta=False, score_mode=0)
+        assert eng.last_io_waits > 0, "Expected cold Pass B NVMe pread on initial step"
+        st_mlx = st_pre.snapshot()
+        st_nat = st_pre.snapshot()
+
+        # Run 3 decode steps (T=1 cold P0 NVMe, T=4 mixed Pass A + Pass B, T=2 warm Pass A)
+        # through Native C++ FastArenaRing FIRST (so Native hits real cold NVMe misses!) and MLX _stream_layers!
+        saw_io_wait = False
+        for t_len in (1, 4, 2):
+            xt = _rand_bf16(rng, (1, t_len, 3072), 0.2)
+            hn, am = eng.step(xt, st_nat, save_delta=(t_len > 1), score_mode=1)
+            if eng.last_io_waits > 0:
+                saw_io_wait = True
+            hm = dec._stream_layers(xt, st_mlx)
+            mx.eval(hm, st_mlx.cache)
+            assert _cos(hn, hm) > 0.9998
+            lg_m = dh.full_logits(hm)[0]
+            mx.eval(lg_m)
+            assert am == mx.argmax(lg_m, axis=-1).tolist()
+        assert saw_io_wait, "Expected at least one cold Pass B I/O wait in FastArenaRing"
+
+        # Verify FastArenaRing internal invariants after native C++ calls!
+        ring = dec.bank.cache._lookahead_ring
+        assert ring is not None
+        assert ring.verify_invariants() == 0
+        dec.bank.cache.release_lookahead()
+        eng.close()
+
+
+def test_mistral5_native_dag_isolation():
+    code = (
+        "import sys; import runtime_mlx.mistral5.native; "
+        "bad = [m for m in sys.modules if '.qwen4' in m or '.legacy' in m]; "
+        "assert not bad, bad; print('OK')"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert "OK" in res.stdout

@@ -39,8 +39,11 @@ lamq6 = "runtime_mlx.cli:main"
 packages = [
     "runtime_mlx",
     "runtime_mlx.common",
+    "runtime_mlx.common.native_metal",
     "runtime_mlx.qwen4",
+    "runtime_mlx.qwen4.native",
     "runtime_mlx.mistral5",
+    "runtime_mlx.mistral5.native",
     "runtime_mlx.server",
     "runtime_mlx.legacy",
     "runtime_mlx.legacy.inkling",
@@ -48,6 +51,13 @@ packages = [
     "runtime_mlx.legacy.q35.strategies",
     "runtime_mlx.legacy.turbo4",
 ]
+
+[tool.setuptools.package-data]
+"runtime_mlx.common" = ["*.c"]
+"runtime_mlx.common.native_metal" = ["*.h", "*.mm", "*.metal"]
+"runtime_mlx.qwen4.native" = ["*.h", "*.mm", "*.metal"]
+"runtime_mlx.mistral5" = ["*.c"]
+"runtime_mlx.mistral5.native" = ["*.h", "*.mm", "*.metal"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -120,6 +120,55 @@ def _draft_one_step(
     local_d: mx.array | None = None
     conf_d: mx.array | None = None
     gate_info: mx.array | None = None
+    # Single-CB Native Metal 4 MTP fast path: fuses MTP layer + 65K draft head + top2_prob in ONE CB!
+    if (
+        wide
+        and use_draft_vocab
+        and not sampling
+        and getattr(d_kv, "live_kv_mode", "off") == "off"
+        and getattr(d_kv, "_streaming", False)
+        and hasattr(drafter, "_get_native_engine")
+    ):
+        nat_eng = drafter._get_native_engine()
+        if nat_eng is not None and model.lm_head._draft_cfg is not None:
+            d_vids = model.lm_head._draft_cfg[2]
+            lg_np, h_d, top2 = nat_eng.mtp_forward(
+                emb_d, h_d, d_kv,
+                rope_delta=int(getattr(d_kv, "rope_delta", 0)),
+                cache_only=False,
+                logits_mode=2,
+                compute_top2=True,
+            )
+            assert top2 is not None
+            l1, p1, l2, p2 = top2
+            if lookup_cand_local_idxs:
+                row = lg_np[0]
+                m_val = float(row[l1])
+                c_vals = np.array([float(row[ci]) for ci in lookup_cand_local_idxs], dtype=np.float64)
+                lse = m_val + float(np.log(np.sum(np.exp(row.astype(np.float64) - m_val))))
+                c_probs = np.exp(c_vals - lse)
+                c_ranks = np.array([float(np.sum(row > cv)) for cv in c_vals], dtype=np.float32)
+                gate_info = mx.array(np.stack([c_probs.astype(np.float32), c_ranks], axis=-1))
+            elif short_cand_local_idx is not None:
+                row = lg_np[0]
+                cv = float(row[short_cand_local_idx])
+                rk = int(np.sum(row > cv))
+                if rk == 0:
+                    ok = True
+                elif rk < 3:
+                    m_val = float(row[l1])
+                    lse = m_val + float(np.log(np.sum(np.exp(row.astype(np.float64) - m_val))))
+                    ok = float(np.exp(cv - lse)) >= short_gate_prob
+                else:
+                    ok = False
+                gate_info = mx.array(ok)
+            local_d = mx.array(l1, dtype=mx.int32)
+            tok_d = d_vids[l1]
+            if need_conf:
+                conf_d = mx.array(p1, dtype=mx.float32)
+            if top2_out is not None:
+                top2_out.append((d_vids[l2], mx.array(p2, dtype=mx.float32)))
+            return tok_d, local_d, h_d, d_vids, conf_d, gate_info
     if use_draft_vocab:
         if wide:
             mixed_d, h_d = drafter.step(emb_d, h_d, kv_cache=d_kv, logits=None)
@@ -200,6 +249,236 @@ def _draft_one_step(
     return tok_d, local_d, h_d, d_vids, conf_d, gate_info
 
 
+def _draft_block_native_mtp(
+    model,
+    drafter,
+    nat_eng,
+    d_kv,
+    next_id: int,
+    h_cur: mx.array | None,
+    h_cur_io_row: int | None,
+    k_d: int,
+    *,
+    remaining: int,
+    confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None,
+    short_cand: list[int] | None,
+    short_gate_prob: float,
+    lookup_cands: list[tuple[int, int, list[int], float]] | None,
+    lookup_obj: PromptLookup | None,
+    graft_limit: int,
+    eos_ids: set[int] | None,
+    allow_tree: bool,
+):
+    """ZERO-MLX single-CB Native Metal 4 MTP drafting (GPU embed lookup, io_wide_off stay-resident)."""
+    d_vids_np = model.lm_head.draft_vocab_ids_np
+    assert d_vids_np is not None
+    draft_cache = model.get_draft_embed_cache() if model.embed._gpu_dense is None else None
+    id_map = _draft_vocab_id_map(model, draft_cache)
+    rope_delta = int(getattr(d_kv, "rope_delta", 0))
+    want_tree = bool(allow_tree and remaining >= 2)
+    k_base = min(k_d, remaining)
+    k_max = min(confidence_policy.max_steps, remaining) if confidence_policy is not None else k_base
+    meta: dict[str, Any] = {
+        "short_accepted": False,
+        "short_rejected": False,
+        "graft_accepted": False,
+        "chosen_ep": 0,
+        "chosen_mlen": 0,
+        "extended": False,
+        "early_exit": False,
+        "steps_run": 0,
+        "spec_tree": None,
+        "tree_kind": None,
+        "hedge_lookup_branch": None,
+    }
+
+    valid_lookup: list[tuple[int, int, list[int], float, int]] = []
+    if lookup_cands:
+        for mlen, ep, span, p_th in lookup_cands:
+            if not span:
+                continue
+            lidx = id_map.get(span[0]) if id_map is not None else None
+            if lidx is not None:
+                valid_lookup.append((mlen, ep, span, p_th, lidx))
+        if not valid_lookup:
+            meta["short_rejected"] = True
+
+    short_local_idx: int | None = None
+    if not valid_lookup and short_cand:
+        short_local_idx = id_map.get(short_cand[0]) if id_map is not None else None
+        if short_local_idx is None:
+            meta["short_rejected"] = True
+            short_cand = None
+
+    draft_ids: list[int] = []
+    step0_top2: tuple[int, float] | None = None
+    hedge_cand: tuple[int, int, list[int]] | None = None
+
+    def _try_graft_nat(tok0_int: int, p0: float) -> list[int] | None:
+        if (
+            lookup_obj is None
+            or graft_limit <= 0
+            or remaining < 2
+            or p0 < 0.55
+            or (eos_ids is not None and tok0_int in eos_ids)
+        ):
+            return None
+        g_lim = min(graft_limit, remaining - 1)
+        g_len, g_ep, g_span = lookup_obj.propose_graft(tok0_int, g_lim, min_len=5)
+        if g_len < 5 or not g_span:
+            return None
+        if eos_ids is not None:
+            for idx_e, gt in enumerate(g_span):
+                if gt in eos_ids:
+                    g_span = g_span[: idx_e + 1]
+                    break
+        meta["graft_accepted"] = True
+        meta["chosen_ep"] = g_ep
+        meta["chosen_mlen"] = g_len
+        return [tok0_int, *g_span]
+
+    def _try_build_tree_nat(cur_draft_ids: list[int]) -> list[int] | None:
+        if not cur_draft_ids:
+            return None
+        if hedge_cand is not None:
+            h_mlen, h_ep, h_span = hedge_cand
+            lu_cap = min(len(h_span), max(1, 7 - 1 - len(cur_draft_ids)), remaining)
+            lu_br = h_span[:lu_cap]
+            if lu_br and lu_br[0] != cur_draft_ids[0]:
+                tree = build_dfs_tree(next_id, [cur_draft_ids, lu_br])
+                meta["spec_tree"] = tree
+                meta["tree_kind"] = "hedge"
+                meta["chosen_mlen"] = h_mlen
+                meta["chosen_ep"] = h_ep
+                meta["hedge_lookup_branch"] = lu_br
+                return list(tree.tokens[1:])
+        if want_tree and step0_top2 is not None and len(cur_draft_ids) + 2 <= 8:
+            tok2, p2 = step0_top2
+            tau_sib = (
+                float(os.environ.get("LAMQ_QWEN4_TAU_SIB", "0.24"))
+                if not model.is_split
+                else (
+                    confidence_policy.tau_sibling()
+                    if isinstance(confidence_policy, DinkelbachStoppingPolicy)
+                    else 0.28
+                )
+            )
+            if tok2 != cur_draft_ids[0] and p2 >= tau_sib:
+                tree = build_dfs_tree(next_id, [cur_draft_ids, [tok2]])
+                meta["spec_tree"] = tree
+                meta["tree_kind"] = "fork"
+                return list(tree.tokens[1:])
+        return None
+
+    t_d = next_id
+    cum_conf_val = 1.0
+    for j in range(k_max):
+        if j == 0:
+            lg_np, top2 = nat_eng.mtp_step_fast(
+                t_d,
+                None if h_cur_io_row is not None else h_cur,
+                d_kv,
+                row_off=(h_cur_io_row or 0),
+                rope_delta=rope_delta,
+                logits_mode=2,
+            )
+        else:
+            lg_np, top2 = nat_eng.mtp_step_fast(
+                t_d, None, d_kv, row_off=0, rope_delta=rope_delta, logits_mode=2,
+            )
+        meta["steps_run"] += 1
+        l1, p1, l2, p2 = top2
+        tok_int = int(d_vids_np[l1])
+        if j == 0 and want_tree:
+            step0_top2 = (int(d_vids_np[l2]), float(p2))
+
+        if j == 0 and (valid_lookup or (short_cand is not None and short_local_idx is not None)):
+            row = lg_np[0]
+            chosen_span: list[int] | None = None
+            if valid_lookup:
+                m_val = float(row[l1])
+                # Only compute full logsumexp if at least one candidate is within 8 nats of top1
+                c_vals = [float(row[item[4]]) for item in valid_lookup]
+                lse = m_val + float(np.log(np.sum(np.exp(row.astype(np.float64) - m_val))))
+                best_score = -1.0
+                best_item: tuple[int, int, list[int]] | None = None
+                best_hedge_score = -1.0
+                best_hedge_item: tuple[int, int, list[int]] | None = None
+                for b_idx, (mlen, ep, span, p_th, _) in enumerate(valid_lookup):
+                    cv = c_vals[b_idx]
+                    pr = float(np.exp(cv - lse))
+                    rk = int(np.sum(row > cv))
+                    passes_direct = (rk == 0) or (
+                        rk < 3 and pr >= p_th and (not want_tree or pr >= 0.65)
+                    )
+                    if passes_direct and pr > best_score:
+                        best_score = pr
+                        best_item = (mlen, ep, span)
+                    elif (
+                        want_tree
+                        and int(span[0]) != tok_int
+                        and ((rk < 3 and pr >= p_th) or (pr >= 0.16 and p1 < 0.82))
+                        and pr > best_hedge_score
+                    ):
+                        best_hedge_score = pr
+                        best_hedge_item = (mlen, ep, span)
+                if best_item is not None:
+                    meta["chosen_mlen"], meta["chosen_ep"], chosen_span = best_item
+                elif best_hedge_item is not None:
+                    hedge_cand = best_hedge_item
+            elif short_cand is not None and short_local_idx is not None:
+                cv = float(row[short_local_idx])
+                rk = int(np.sum(row > cv))
+                if rk == 0:
+                    ok = True
+                elif rk < 3:
+                    m_val = float(row[l1])
+                    lse = m_val + float(np.log(np.sum(np.exp(row.astype(np.float64) - m_val))))
+                    ok = float(np.exp(cv - lse)) >= short_gate_prob
+                else:
+                    ok = False
+                if ok:
+                    chosen_span = list(short_cand)
+            if chosen_span is not None:
+                meta["short_accepted"] = True
+                return list(chosen_span), None, [], [], None, meta
+            if hedge_cand is None:
+                meta["short_rejected"] = True
+            else:
+                k_max = min(k_max, 3)
+
+        if j == 0 and k_max > 1:
+            d_kv.mark_anchor()
+        t_d = tok_int
+        draft_ids.append(t_d)
+        if eos_ids is not None and t_d in eos_ids:
+            break
+        step_done = j + 1
+        cum_conf_val *= float(p1)
+        if step_done == 1 and hedge_cand is None:
+            grafted = _try_graft_nat(t_d, float(p1))
+            if grafted is not None:
+                return grafted, None, [], [], None, meta
+        if confidence_policy is not None:
+            if not confidence_policy.should_continue_step(step_done, float(p1), cum_conf_val, remaining):
+                if step_done < k_base:
+                    meta["early_exit"] = True
+                elif step_done > k_base:
+                    meta["extended"] = True
+                break
+        elif step_done >= k_base:
+            break
+    else:
+        if len(draft_ids) > k_base:
+            meta["extended"] = True
+
+    if want_tree and (hedge_cand is not None or step0_top2 is not None):
+        built = _try_build_tree_nat(draft_ids)
+        if built is not None:
+            return built, None, [], [], None, meta
+    return draft_ids, None, [], [], None, meta
+
+
 def _draft_block(
     model,
     drafter,
@@ -225,8 +504,27 @@ def _draft_block(
     graft_limit: int = 0,
     eos_ids: set[int] | None = None,
     allow_tree: bool = False,
+    h_cur_io_row: int | None = None,
 ):
     """Run learned MTP drafting with multi-branch lookup gating, Mid-Tree SA-IS grafting, Dinkelbach stopping, and compact trees."""
+    if (
+        wide
+        and not sampling
+        and model.lm_head.can_draft_vocab
+        and model.lm_head._draft_cfg is not None
+        and getattr(d_kv, "live_kv_mode", "off") == "off"
+        and getattr(d_kv, "_streaming", False)
+        and hasattr(drafter, "_get_native_engine")
+    ):
+        nat_eng = drafter._get_native_engine()
+        if nat_eng is not None:
+            return _draft_block_native_mtp(
+                model, drafter, nat_eng, d_kv, int(next_id), h_cur, h_cur_io_row, k_d,
+                remaining=remaining, confidence_policy=confidence_policy,
+                short_cand=short_cand, short_gate_prob=short_gate_prob,
+                lookup_cands=lookup_cands, lookup_obj=lookup_obj,
+                graft_limit=graft_limit, eos_ids=eos_ids, allow_tree=allow_tree,
+            )
     draft_ids: list[int] = []
     draft_probs: list[mx.array] = []
     draft_q_idxs: list[mx.array] = []
@@ -850,6 +1148,19 @@ def stream_qwen4(
     gen_checkpoints: list[tuple[list[int], dict[str, Any], dict[str, Any] | None]] = []
     last_ckpt_len = len(rollback[0]) if rollback is not None else len(cached_tokens)
 
+    h_cur_io_row: int | None = None
+
+    def _materialize_h_cur() -> mx.array | None:
+        nonlocal h_cur, h_cur_io_row
+        if h_cur is None and h_cur_io_row is not None and wide:
+            nat_e = model._get_native_engine()
+            if nat_e is not None:
+                h_cur = mx.array(nat_e._io_wide_u16[h_cur_io_row : h_cur_io_row + 1]).view(mx.bfloat16)[None]
+                h_cur_io_row = None
+                if d_kv is not None:
+                    d_kv.last_hidden = h_cur
+        return h_cur
+
     def _maybe_capture_checkpoint() -> None:
         nonlocal last_ckpt_len
         if not cache_active or prompt_cache is None or ckpt_interval <= 0:
@@ -860,6 +1171,8 @@ def stream_qwen4(
         d_expected = cur_len if is_dflash2 else cur_len - 1
         if cache.seen_tokens != cur_len or (d_kv is not None and d_kv.seen != d_expected):
             return
+        if wide and d_kv is not None and d_kv.last_hidden is None and h_cur_io_row is not None:
+            _materialize_h_cur()
         t_state = cache.clone_state()
         d_state = _capture_drafter_state(d_kv)
         to_async: list[mx.array] = []
@@ -883,6 +1196,27 @@ def stream_qwen4(
         elif len(gen_checkpoints) > keep_gen:
             del gen_checkpoints[:-keep_gen]
         last_ckpt_len = cur_len
+
+    pending_df2_sync: tuple[bool, int, int, list[int], mx.array | None] | None = None
+
+    def _flush_pending_df2_sync() -> None:
+        nonlocal pending_df2_sync, cache_sync_ok
+        if pending_df2_sync is None:
+            return
+        do_rb, n_k, s_pos, v_ids, aux_mx = pending_df2_sync
+        pending_df2_sync = None
+        assert drafter is not None and d_kv is not None
+        if do_rb:
+            cache.rollback_verify(n_k, s_pos)
+        elif aux_mx is None:
+            cache.clear_verify_history()
+        nat_e = drafter._get_native_engine(model)
+        assert nat_e is not None
+        nat_e.df2_append_kv(aux_mx, d_kv, s_pos, n_keep=n_k)
+        d_kv.last_hidden = None
+        if cache_active:
+            cached_tokens.extend(v_ids[:n_k])
+            cache_sync_ok = True
 
     def _sync_verified_state(
         n_keep: int,
@@ -997,13 +1331,29 @@ def stream_qwen4(
             k_d = min(cur_draft_steps, remaining) if drafter is not None else 0
             if k_d <= 0:
                 prev_tok = next_id
-                step_np = np.array([[prev_tok]], dtype=np.int64)
-                step_in = mx.array(step_np, dtype=mx.int32)
-                logits = model(step_in, cache=cache, ids_np=step_np)
-                if cache_active:
-                    cached_tokens.append(prev_tok)
-                    _maybe_capture_checkpoint()
-                next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
+                native_eng = (
+                    model._get_native_engine()
+                    if (
+                        not sampling
+                        and not has_vision_or_3d
+                        and getattr(cache, "live_kv_mode", "off") == "off"
+                        and hasattr(model, "_get_native_engine")
+                    )
+                    else None
+                )
+                if native_eng is not None:
+                    next_id = native_eng.forward_greedy_token(prev_tok, cache)
+                    if cache_active:
+                        cached_tokens.append(prev_tok)
+                        _maybe_capture_checkpoint()
+                else:
+                    step_np = np.array([[prev_tok]], dtype=np.int64)
+                    step_in = mx.array(step_np, dtype=mx.int32)
+                    logits = model(step_in, cache=cache, ids_np=step_np)
+                    if cache_active:
+                        cached_tokens.append(prev_tok)
+                        _maybe_capture_checkpoint()
+                    next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
                 generated += 1
                 decode_tokens += 1
                 yield [next_id]
@@ -1032,6 +1382,7 @@ def stream_qwen4(
                 spec_tree: SpecTree | None = None
                 tree_kind: str | None = None
                 hedge_lookup_branch: list[int] | None = None
+                verify_embs: mx.array | None = None
                 draft_vids: mx.array | None = None
                 dflash_q_idxs: mx.array | None = None
                 dflash_q_probs: mx.array | None = None
@@ -1067,6 +1418,7 @@ def stream_qwen4(
                     return built or None
 
                 if from_history:
+                    _flush_pending_df2_sync()
                     k_d = len(draft_ids)
                     lookup_checks += 1
                 elif is_dflash2:
@@ -1082,12 +1434,34 @@ def stream_qwen4(
                                 short_gate_prob = 0.15
                             else:
                                 short_cand = short_cand[:5]
-                    anc_np = np.array([[next_id]], dtype=np.int64)
-                    dflash_anc_emb = (
-                        model.embed.lookup_gpu(mx.array(anc_np, dtype=mx.int32))
-                        if model.embed._gpu_dense is not None
-                        else model.embed.lookup_np(anc_np)
+                    df_nat_eng = (
+                        drafter._get_native_engine(model)
+                        if (
+                            not has_vision_or_3d
+                            and getattr(cache, "live_kv_mode", "off") == "off"
+                            and hasattr(drafter, "_get_native_engine")
+                        )
+                        else None
                     )
+                    fused_arg: tuple[Any, bool, int, int, mx.array | None] | None = None
+                    fused_vids: list[int] | None = None
+                    fused_nkeep = 0
+                    if df_nat_eng is not None and not sampling:
+                        dflash_anc_emb = None
+                        if pending_df2_sync is not None:
+                            do_rb, n_k, s_pos, v_ids_p, aux_mx = pending_df2_sync
+                            pending_df2_sync = None
+                            fused_arg = (cache if aux_mx is None else None, do_rb, n_k, s_pos, aux_mx)
+                            fused_vids = v_ids_p
+                            fused_nkeep = n_k
+                    else:
+                        _flush_pending_df2_sync()
+                        anc_np = np.array([[next_id]], dtype=np.int64)
+                        dflash_anc_emb = (
+                            model.embed.lookup_gpu(mx.array(anc_np, dtype=mx.int32))
+                            if model.embed._gpu_dense is not None
+                            else model.embed.lookup_np(anc_np)
+                        )
                     df_meta: dict[str, Any] = {}
                     draft_ids, dflash_q_idxs, dflash_q_probs = drafter.propose_block(
                         next_id,
@@ -1105,7 +1479,12 @@ def stream_qwen4(
                         short_gate_prob=short_gate_prob,
                         lookup_cands=lookup_cands,
                         meta_out=df_meta,
+                        fused_sync=fused_arg,
                     )
+                    if fused_vids is not None and cache_active:
+                        cached_tokens.extend(fused_vids[:fused_nkeep])
+                        cache_sync_ok = True
+                        _maybe_capture_checkpoint()
                     if df_meta.get("short_accepted"):
                         assert lookup is not None
                         if df_meta.get("chosen_ep"):
@@ -1143,6 +1522,7 @@ def stream_qwen4(
                         graft_limit=(graft_cap if (not was_cooling and not sampling and lookup is not None) else 0),
                         eos_ids=eos,
                         allow_tree=allow_tree_verify,
+                        h_cur_io_row=h_cur_io_row,
                     )
                     draft_steps_run = int(draft_meta.get("steps_run", 0))
                     spec_tree = draft_meta.get("spec_tree")
@@ -1180,41 +1560,90 @@ def stream_qwen4(
                 start_pos = cache.seen_tokens
                 verify_ids = list(spec_tree.tokens) if spec_tree is not None else ([next_id] + draft_ids)
                 v_np = np.array([verify_ids], dtype=np.int64)
-                v_in = mx.array(v_np, dtype=mx.int32)
-                if from_history:
-                    verify_embs = (
-                        model.embed.lookup_gpu(v_in)
-                        if model.embed._gpu_dense is not None
-                        else model.embed.lookup_np(v_np)
+                native_v_eng = (
+                    model._get_native_engine()
+                    if (
+                        not sampling
+                        and not has_vision_or_3d
+                        and getattr(cache, "live_kv_mode", "off") == "off"
+                        and hasattr(model, "_get_native_engine")
+                        and 1 <= len(verify_ids) <= 8
                     )
-                elif is_dflash2:
-                    assert dflash_anc_emb is not None
-                    if draft_ids:
-                        d_embs = (
-                            model.embed.lookup_gpu(v_in[:, 1:])
+                    else None
+                )
+                native_mtp_eng = (
+                    drafter._get_native_engine()
+                    if (
+                        native_v_eng is not None
+                        and wide
+                        and not is_dflash2
+                        and model.lm_head.can_draft_vocab
+                        and model.lm_head._draft_cfg is not None
+                        and getattr(d_kv, "live_kv_mode", "off") == "off"
+                        and getattr(d_kv, "_streaming", False)
+                        and hasattr(drafter, "_get_native_engine")
+                    )
+                    else None
+                )
+                skip_verify_embs = native_v_eng is not None and (is_dflash2 or native_mtp_eng is not None)
+                prev_h_u16: np.ndarray | None = None
+                if from_history and wide:
+                    if native_mtp_eng is not None and h_cur_io_row is not None:
+                        prev_h_u16 = native_mtp_eng._io_wide_u16[h_cur_io_row].copy()
+                    elif h_cur is None and h_cur_io_row is not None:
+                        _materialize_h_cur()
+                if not skip_verify_embs:
+                    v_in = mx.array(v_np, dtype=mx.int32)
+                    if from_history or (verify_embs is None and not is_dflash2):
+                        verify_embs = (
+                            model.embed.lookup_gpu(v_in)
                             if model.embed._gpu_dense is not None
-                            else model.embed.lookup_np(v_np[:, 1:])
+                            else model.embed.lookup_np(v_np)
                         )
-                        verify_embs = mx.concatenate([dflash_anc_emb, d_embs], axis=1)
-                    else:
-                        verify_embs = dflash_anc_emb
+                    elif is_dflash2:
+                        if dflash_anc_emb is None:
+                            verify_embs = (
+                                model.embed.lookup_gpu(v_in)
+                                if model.embed._gpu_dense is not None
+                                else model.embed.lookup_np(v_np)
+                            )
+                        elif draft_ids:
+                            d_embs = (
+                                model.embed.lookup_gpu(v_in[:, 1:])
+                                if model.embed._gpu_dense is not None
+                                else model.embed.lookup_np(v_np[:, 1:])
+                            )
+                            verify_embs = mx.concatenate([dflash_anc_emb, d_embs], axis=1)
+                        else:
+                            verify_embs = dflash_anc_emb
+                else:
+                    v_in = None
+                    verify_embs = None
                 cache_sync_ok = False
                 verify_t0 = time.perf_counter()
                 if spec_tree is not None:
-                    v_logits, v_h = model(
-                        v_in,
-                        cache=cache,
-                        return_hidden=True,
-                        ids_np=v_np,
-                        record_hist=True,
-                        return_wide_hidden=wide,
-                        inputs_embeds=verify_embs,
-                        spec_tree=spec_tree,
-                    )
+                    if native_v_eng is not None:
+                        v_tok_list, v_h = native_v_eng.forward_verify_tree_greedy(
+                            v_np, cache, spec_tree,
+                            return_wide_hidden=wide,
+                            skip_wide_copy=(native_mtp_eng is not None),
+                        )
+                    else:
+                        v_logits, v_h = model(
+                            v_in,
+                            cache=cache,
+                            return_hidden=True,
+                            ids_np=v_np,
+                            record_hist=True,
+                            return_wide_hidden=wide,
+                            inputs_embeds=verify_embs,
+                            spec_tree=spec_tree,
+                        )
+                        v_toks = mx.argmax(v_logits[0], axis=-1)
+                        mx.eval(v_toks, v_h)
+                        v_tok_list = [int(x) for x in v_toks.tolist()]
                     verify_calls += 1
-                    v_toks = mx.argmax(v_logits[0], axis=-1)
-                    mx.eval(v_toks, v_h)
-                    accepted, path_nodes = _verify_tree_greedy(spec_tree, [int(x) for x in v_toks.tolist()])
+                    accepted, path_nodes = _verify_tree_greedy(spec_tree, v_tok_list)
                     verify_s = time.perf_counter() - verify_t0
                     n_match = len(path_nodes) - 1
                     tree_accepted += n_match
@@ -1247,26 +1676,42 @@ def stream_qwen4(
                     commit_path = path_nodes[: len(emit)] if hit_eos else path_nodes
                     n_keep_tree = len(commit_path)
                     if not hit_eos or cache_active:
-                        cache.commit_tree_verify(
-                            commit_path,
-                            start_pos,
-                            layers=model.layers,
-                            cos_table=model.cos_table,
-                            sin_table=model.sin_table,
-                        )
-                        path_i32 = mx.array(commit_path, dtype=mx.int32)
-                        v_h_path = v_h[:, path_i32, :]
-                        d_kv.truncate(d_base + 1)
-                        if n_keep_tree > 1:
-                            acc_embs = verify_embs[:, mx.array(commit_path[1:], dtype=mx.int32), :]
-                            drafter.update_cache(acc_embs, v_h_path[:, : n_keep_tree - 1], kv_cache=d_kv)
-                        h_cur = v_h_path[:, n_keep_tree - 1 : n_keep_tree, :]
-                        d_kv.last_hidden = h_cur
-                        pending_d = [a for a in d_kv.pending_arrays() if a is not None]
-                        if getattr(d_kv, "cap", 0) >= 32768 or getattr(d_kv, "live_kv_mode", "off") == "e8":
-                            mx.eval(*pending_d)
+                        if native_mtp_eng is not None:
+                            d_kv.truncate(d_base + 1)
+                            native_mtp_eng.mtp_sync_fast(
+                                cache,
+                                d_kv,
+                                sync_mode=2,
+                                n_keep=n_keep_tree,
+                                target_start_pos=start_pos,
+                                path_nodes=commit_path,
+                                upd_tok_ids=[verify_ids[u] for u in commit_path[1:]],
+                                upd_h_rows=commit_path[:-1],
+                            )
+                            h_cur = None
+                            h_cur_io_row = commit_path[-1]
                         else:
-                            mx.async_eval(*pending_d)
+                            cache.commit_tree_verify(
+                                commit_path,
+                                start_pos,
+                                layers=model.layers,
+                                cos_table=model.cos_table,
+                                sin_table=model.sin_table,
+                            )
+                            path_i32 = mx.array(commit_path, dtype=mx.int32)
+                            v_h_path = v_h[:, path_i32, :]
+                            d_kv.truncate(d_base + 1)
+                            if n_keep_tree > 1:
+                                acc_embs = verify_embs[:, mx.array(commit_path[1:], dtype=mx.int32), :]
+                                drafter.update_cache(acc_embs, v_h_path[:, : n_keep_tree - 1], kv_cache=d_kv)
+                            h_cur = v_h_path[:, n_keep_tree - 1 : n_keep_tree, :]
+                            h_cur_io_row = None
+                            d_kv.last_hidden = h_cur
+                            pending_d = [a for a in d_kv.pending_arrays() if a is not None]
+                            if getattr(d_kv, "cap", 0) >= 32768 or getattr(d_kv, "live_kv_mode", "off") == "e8":
+                                mx.eval(*pending_d)
+                            else:
+                                mx.async_eval(*pending_d)
                         if cache_active:
                             cached_tokens.extend(verify_ids[u] for u in commit_path)
                             cache_sync_ok = True
@@ -1291,30 +1736,49 @@ def stream_qwen4(
                     if cap_ctrl is not None and generated < max_tokens:
                         cap_ctrl.pace(
                             time.perf_counter() - step_t0,
-                            sync_fn=(lambda: mx.eval(*d_kv.pending_arrays())),
+                            sync_fn=(None if native_mtp_eng is not None else (lambda: mx.eval(*d_kv.pending_arrays()))),
                         )
                     continue
                 # Preserve 4-row greedy rounding on wide lookup tiles; sampled & DFlash2 runs skip redundant tiling.
-                with tile_quantized_projections(draft_steps + 1) if (not sampling and not is_dflash2 and k_d > draft_steps) else nullcontext():
+                native_verify_toks: list[int] | None = None
+                native_df2_io_aux = False
+                if native_v_eng is not None:
+                    # Pass ids directly (zero mx.eval on concatenated verify_embs!)
                     if is_dflash2:
-                        v_logits, v_h = model(
-                            v_in,
-                            cache=cache,
-                            ids_np=v_np,
-                            record_hist=True,
+                        native_df2_io_aux = drafter._get_native_engine(model) is not None
+                        native_verify_toks, v_h = native_v_eng.forward_verify_greedy(
+                            v_np, cache, record_hist=True,
                             aux_layer_ids=drafter.target_layer_ids,
-                            inputs_embeds=verify_embs,
+                            skip_aux_copy=native_df2_io_aux,
                         )
                     else:
-                        v_logits, v_h = model(
-                            v_in,
-                            cache=cache,
-                            return_hidden=True,
-                            ids_np=v_np,
-                            record_hist=True,
+                        native_verify_toks, v_h = native_v_eng.forward_verify_greedy(
+                            v_np, cache, record_hist=True, return_hidden=True,
                             return_wide_hidden=wide,
-                            inputs_embeds=verify_embs,
+                            skip_wide_copy=(native_mtp_eng is not None),
                         )
+                    v_logits = None
+                else:
+                    with tile_quantized_projections(draft_steps + 1) if (not sampling and not is_dflash2 and k_d > draft_steps) else nullcontext():
+                        if is_dflash2:
+                            v_logits, v_h = model(
+                                v_in,
+                                cache=cache,
+                                ids_np=v_np,
+                                record_hist=True,
+                                aux_layer_ids=drafter.target_layer_ids,
+                                inputs_embeds=verify_embs,
+                            )
+                        else:
+                            v_logits, v_h = model(
+                                v_in,
+                                cache=cache,
+                                return_hidden=True,
+                                ids_np=v_np,
+                                record_hist=True,
+                                return_wide_hidden=wide,
+                                inputs_embeds=verify_embs,
+                            )
                 verify_calls += 1
                 if is_lookup_proposal and sampling:
                     if use_sparse_samp:
@@ -1349,9 +1813,12 @@ def stream_qwen4(
                     p = _sampling_probs(v_logits[0], temp, top_p, top_k)
                     accepted, n_match = _verify_sampled(v_in[0, 1:], mx.stack(draft_probs), p, key=next_key())
                 else:
-                    v_toks = mx.argmax(v_logits[0], axis=-1)
-                    mx.eval(v_toks, v_h)
-                    v_tok_list = [int(x) for x in v_toks.tolist()]
+                    if native_verify_toks is not None:
+                        v_tok_list = native_verify_toks
+                    else:
+                        v_toks = mx.argmax(v_logits[0], axis=-1)
+                        mx.eval(v_toks, v_h)
+                        v_tok_list = [int(x) for x in v_toks.tolist()]
                     accepted = []
                     n_match = 0
                     for j in range(k_d):
@@ -1421,19 +1888,94 @@ def stream_qwen4(
                 if hit_eos:
                     if cache_active:
                         n_keep = len(emit)
-                        h_cur = _sync_verified_state(
-                            n_keep, start_pos, verify_ids, verify_embs, v_h,
-                            from_history=from_history, d_base=d_base, prev_h_cur=h_cur,
-                        )
-                        cached_tokens.extend(verify_ids[:n_keep])
-                        cache_sync_ok = True
+                        if native_df2_io_aux:
+                            pending_df2_sync = (n_keep < len(verify_ids), n_keep, start_pos, verify_ids, None)
+                            _flush_pending_df2_sync()
+                        elif native_mtp_eng is not None:
+                            if not from_history:
+                                d_kv.truncate(d_base + 1)
+                                upd_toks = verify_ids[1:n_keep]
+                                upd_rows = list(range(n_keep - 1))
+                            else:
+                                upd_toks = verify_ids[:n_keep]
+                                upd_rows = [0] + list(range(n_keep - 1))
+                            native_mtp_eng.mtp_sync_fast(
+                                cache, d_kv,
+                                sync_mode=(1 if n_keep < len(verify_ids) else 0),
+                                n_keep=n_keep, target_start_pos=start_pos,
+                                upd_tok_ids=upd_toks, upd_h_rows=upd_rows,
+                                prev_h_u16=prev_h_u16,
+                                prev_h_mx=(h_cur if from_history and prev_h_u16 is None else None),
+                            )
+                            h_cur = None
+                            h_cur_io_row = n_keep - 1
+                            cached_tokens.extend(verify_ids[:n_keep])
+                            cache_sync_ok = True
+                        else:
+                            h_cur = _sync_verified_state(
+                                n_keep, start_pos, verify_ids, verify_embs, v_h,
+                                from_history=from_history, d_base=d_base, prev_h_cur=h_cur,
+                            )
+                            h_cur_io_row = None
+                            cached_tokens.extend(verify_ids[:n_keep])
+                            cache_sync_ok = True
                     yield emit
                     break
                 n_keep = n_match + 1
-                h_cur = _sync_verified_state(
-                    n_keep, start_pos, verify_ids, verify_embs, v_h,
-                    from_history=from_history, d_base=d_base, prev_h_cur=h_cur,
+                df2_drafter_only_fuse = (
+                    is_dflash2
+                    and not native_df2_io_aux
+                    and not sampling
+                    and not has_vision_or_3d
+                    and getattr(cache, "live_kv_mode", "off") == "off"
+                    and hasattr(drafter, "_get_native_engine")
+                    and drafter._get_native_engine(model) is not None
+                    and (max_tokens - generated) > 0
                 )
+                if native_df2_io_aux and (max_tokens - generated) > 0:
+                    # Defer rollback + df2_append_kv into the next cycle's fused 1-CB df2_sync_propose!
+                    pending_df2_sync = (n_keep < len(verify_ids), n_keep, start_pos, verify_ids, None)
+                    h_cur = None
+                elif df2_drafter_only_fuse:
+                    # Launch MLX target rollback asynchronously while deferring df2_append_kv into next cycle's 1-CB df2_sync_propose!
+                    if n_keep < len(verify_ids):
+                        cache.rollback_verify(n_keep, start_pos)
+                        rb_arrs = [
+                            a
+                            for d in (cache.gdn_rec, cache.gdn_conv, cache.ple_conv, cache.qsa_k_raw)
+                            for a in d.values()
+                            if a is not None
+                        ]
+                        if rb_arrs:
+                            mx.async_eval(*rb_arrs)
+                    else:
+                        cache.clear_verify_history()
+                    pending_df2_sync = (False, n_keep, start_pos, verify_ids, v_h)
+                    h_cur = None
+                elif native_mtp_eng is not None:
+                    if not from_history:
+                        d_kv.truncate(d_base + 1)
+                        upd_toks = verify_ids[1:n_keep]
+                        upd_rows = list(range(n_keep - 1))
+                    else:
+                        upd_toks = verify_ids[:n_keep]
+                        upd_rows = [0] + list(range(n_keep - 1))
+                    native_mtp_eng.mtp_sync_fast(
+                        cache, d_kv,
+                        sync_mode=(1 if n_keep < len(verify_ids) else 0),
+                        n_keep=n_keep, target_start_pos=start_pos,
+                        upd_tok_ids=upd_toks, upd_h_rows=upd_rows,
+                        prev_h_u16=prev_h_u16,
+                        prev_h_mx=(h_cur if from_history and prev_h_u16 is None else None),
+                    )
+                    h_cur = None
+                    h_cur_io_row = n_keep - 1
+                else:
+                    h_cur = _sync_verified_state(
+                        n_keep, start_pos, verify_ids, verify_embs, v_h,
+                        from_history=from_history, d_base=d_base, prev_h_cur=h_cur,
+                    )
+                    h_cur_io_row = None
                 if isinstance(confidence_policy, DinkelbachStoppingPolicy) and not from_history:
                     confidence_policy.record_cycle(
                         verify_t=len(verify_ids),
@@ -1445,7 +1987,7 @@ def stream_qwen4(
                     )
                 if adaptive_depth is not None and not is_lookup_proposal and k_d == cur_draft_steps:
                     adaptive_depth.record(cur_draft_steps, n_match, len(emit), time.perf_counter() - step_t0)
-                if cache_active:
+                if cache_active and pending_df2_sync is None:
                     cached_tokens.extend(verify_ids[:n_keep])
                     cache_sync_ok = True
                     _maybe_capture_checkpoint()
@@ -1457,9 +1999,13 @@ def stream_qwen4(
                 if cap_ctrl is not None and generated < max_tokens:
                     cap_ctrl.pace(
                         time.perf_counter() - step_t0,
-                        sync_fn=(lambda: mx.eval(*d_kv.pending_arrays())) if (wide or is_dflash2) else None,
+                        sync_fn=(lambda: mx.eval(*d_kv.pending_arrays())) if ((wide and native_mtp_eng is None) or (is_dflash2 and pending_df2_sync is None)) else None,
                     )
     finally:
+        if pending_df2_sync is not None and cache_active:
+            _flush_pending_df2_sync()
+        if wide and d_kv is not None and d_kv.last_hidden is None and h_cur_io_row is not None and cache_active:
+            _materialize_h_cur()
         if prev_cache_limit is not None:
             mx.set_cache_limit(prev_cache_limit)
         if stats_out is not None:

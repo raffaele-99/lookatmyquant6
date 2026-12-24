@@ -1,0 +1,2457 @@
+"""Pure Objective-C++ / Metal 4 single-CB decode bridge for Qwen4-35B-A3B.
+
+Zero-copy wraps MLX weight and cache unified-memory buffers via `newBufferWithBytesNoCopy:`
+(0 bytes extra weight RAM) and executes all 40 decoder layers + final mixer + 248K `lm_head`
+in a single `MTLCommandBuffer`.
+"""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+import weakref
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import mlx.core as mx
+import numpy as np
+
+from ...common.dense_stage import _has_mpp, _is_m4, emit_dense_stage_metal_source
+from ...common.moe_stage import emit_moe_plan_metal_source, emit_unified_moe_metal_source
+from ...common.native_metal import (
+    NATIVE_METAL_DIR,
+    LamqPtrView,
+    cache_dir,
+    compile_objc_dylib,
+    mx_ptr_view,
+    native_metal_enabled,
+)
+from ...common.repack import RepackedQFusedMLX, RepackedQLinearMLX
+from ...common.weight_codecs import BF12Matrix
+
+if TYPE_CHECKING:
+    from ..cache import Qwen4CacheMLX
+    from ..model import Qwen4MLXModel
+
+QWEN4_NATIVE_DIR = Path(__file__).resolve().parent
+
+Q4_LIN_NONE = 0
+Q4_LIN_BF16 = 1
+Q4_LIN_FP16 = 2
+Q4_LIN_Q8 = 3
+Q4_LIN_Q6 = 4
+Q4_LIN_Q4 = 5
+Q4_LIN_BF12 = 6
+
+
+class Q4LinearDesc(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("M", ctypes.c_uint32),
+        ("K", ctypes.c_uint32),
+        ("aux", ctypes.c_uint32),
+        ("w0", LamqPtrView),
+        ("w1", LamqPtrView),
+        ("w2", LamqPtrView),
+        ("w3", LamqPtrView),
+    ]
+
+
+class Q4HCDesc(ctypes.Structure):
+    _fields_ = [
+        ("hc_norm", LamqPtrView),
+        ("dn", Q4LinearDesc),
+        ("up", Q4LinearDesc),
+        ("down_m", ctypes.c_uint32),
+        ("use_combine", ctypes.c_uint32),
+        ("separate_inject", ctypes.c_int32),
+        ("block_inject", LamqPtrView),
+    ]
+
+
+class Q4MoESideDesc(ctypes.Structure):
+    _fields_ = [
+        ("codes", LamqPtrView),
+        ("scales", LamqPtrView),
+        ("exp_fid", LamqPtrView),
+        ("kern_fid", LamqPtrView),
+        ("exp_code_off", LamqPtrView),
+        ("exp_scale_off", LamqPtrView),
+        ("luts", LamqPtrView * 7),
+        ("m_rows", ctypes.c_uint32),
+        ("n_cols", ctypes.c_uint32),
+        ("sg_t1", ctypes.c_uint32),
+        ("ntg_t1", ctypes.c_uint32),
+        ("sg_grp", ctypes.c_uint32),
+        ("ntg_grp", ctypes.c_uint32),
+        ("plan_cap", ctypes.c_uint32),
+        ("f456_mask", ctypes.c_uint32),
+        ("kname_t1", ctypes.c_char_p),
+        ("kname_grp", ctypes.c_char_p),
+        ("kname_plan", ctypes.c_char_p),
+    ]
+
+
+class Q4LayerDesc(ctypes.Structure):
+    _fields_ = [
+        ("layer_idx", ctypes.c_int32),
+        ("is_full_attn", ctypes.c_int32),
+        ("has_ple", ctypes.c_int32),
+        ("gdn_gate_sigmoid", ctypes.c_int32),
+        ("attn_hc", Q4HCDesc),
+        ("mlp_hc", Q4HCDesc),
+        ("ple_key_proj", Q4LinearDesc),
+        ("ple_val_proj", Q4LinearDesc),
+        ("ple_norm_key", LamqPtrView),
+        ("ple_norm_query", LamqPtrView),
+        ("ple_norm_conv", LamqPtrView),
+        ("ple_conv_w", LamqPtrView),
+        ("gdn_qkvz", Q4LinearDesc),
+        ("gdn_out_proj", Q4LinearDesc),
+        ("gdn_in_proj_ab", LamqPtrView),
+        ("gdn_conv_w", LamqPtrView),
+        ("gdn_A_exp_neg", LamqPtrView),
+        ("gdn_dt_bias", LamqPtrView),
+        ("gdn_norm_w", LamqPtrView),
+        ("qsa_q_proj", Q4LinearDesc),
+        ("qsa_o_proj", Q4LinearDesc),
+        ("qsa_kv_idx_w", LamqPtrView),
+        ("qsa_q_norm", LamqPtrView),
+        ("qsa_k_norm", LamqPtrView),
+        ("qsa_idx_q_norm", LamqPtrView),
+        ("qsa_idx_k_norm", LamqPtrView),
+        ("sh_gu", Q4LinearDesc),
+        ("sh_dn", Q4LinearDesc),
+        ("sh_gate_w", LamqPtrView),
+        ("router_w", LamqPtrView),
+        ("router_w_bf16", ctypes.c_int32),
+        ("gu_s_in", LamqPtrView),
+        ("dn_s_in_all", LamqPtrView),
+        ("gu_side", Q4MoESideDesc),
+        ("dn_side", Q4MoESideDesc),
+    ]
+
+
+class Q4LMHeadDesc(ctypes.Structure):
+    _fields_ = [
+        ("vocab_size", ctypes.c_uint32),
+        ("m0", ctypes.c_uint32),
+        ("m1", ctypes.c_uint32),
+        ("n_mats", ctypes.c_uint32),
+        ("b0_is_bf16", ctypes.c_int32),
+        ("b0_dense", LamqPtrView),
+        ("s_in", LamqPtrView),
+        ("codes", LamqPtrView),
+        ("scales", LamqPtrView),
+        ("levels", LamqPtrView),
+        ("dims", LamqPtrView),
+        ("luts", LamqPtrView * 7),
+        ("inv_perm", LamqPtrView),
+        ("stage_kname", ctypes.c_char_p * 8),
+        ("stage_sg", ctypes.c_uint32 * 8),
+        ("stage_ntg", ctypes.c_uint32 * 8),
+    ]
+
+
+class Q4ModelDesc(ctypes.Structure):
+    _fields_ = [
+        ("n_layers", ctypes.c_uint32),
+        ("indexer_budget", ctypes.c_uint32),
+        ("indexer_gs", ctypes.c_uint32),
+        ("has_gpu_embed", ctypes.c_int32),
+        ("has_gpu_rows", ctypes.c_int32),
+        ("embed_dense", LamqPtrView),
+        ("embed_rows", LamqPtrView),
+        ("final_mixer", Q4HCDesc),
+        ("lm_head", Q4LMHeadDesc),
+        ("layers", ctypes.POINTER(Q4LayerDesc)),
+    ]
+
+
+class Q4CacheDesc(ctypes.Structure):
+    _fields_ = [
+        ("kv_bits", ctypes.c_uint32),
+        ("cap", ctypes.c_uint32),
+        ("raw_ring", ctypes.c_uint32),
+        ("cos_table", LamqPtrView),
+        ("sin_table", LamqPtrView),
+        ("gdn_conv", ctypes.POINTER(LamqPtrView)),
+        ("gdn_rec", ctypes.POINTER(LamqPtrView)),
+        ("gdn_rec_alt", ctypes.POINTER(LamqPtrView)),
+        ("ple_conv", ctypes.POINTER(LamqPtrView)),
+        ("k_cache", ctypes.POINTER(LamqPtrView)),
+        ("k_scale", ctypes.POINTER(LamqPtrView)),
+        ("k_bias", ctypes.POINTER(LamqPtrView)),
+        ("v_cache", ctypes.POINTER(LamqPtrView)),
+        ("v_scale", ctypes.POINTER(LamqPtrView)),
+        ("v_bias", ctypes.POINTER(LamqPtrView)),
+        ("qsa_k_raw", ctypes.POINTER(LamqPtrView)),
+        ("qsa_k_cmp", ctypes.POINTER(LamqPtrView)),
+    ]
+
+
+class Q4ForwardArgs(ctypes.Structure):
+    _fields_ = [
+        ("T", ctypes.c_uint32),
+        ("start_pos", ctypes.c_uint32),
+        ("record_hist", ctypes.c_uint32),
+        ("logits_mode", ctypes.c_uint32),
+        ("use_x_emb", ctypes.c_uint32),
+        ("compute_argmax", ctypes.c_uint32),
+        ("token_ids", ctypes.c_int32 * 8),
+        ("x_emb_cpu", ctypes.c_void_p),
+        ("ple_emb_cpu", ctypes.c_void_p),
+        ("x_emb", LamqPtrView),
+        ("ple_emb", LamqPtrView),
+        ("logits_out", LamqPtrView),
+        ("wide_h_out", LamqPtrView),
+        ("final_h_out", LamqPtrView),
+        ("aux_capture_mask", ctypes.c_uint64),
+        ("aux_capture_final", ctypes.c_uint32),
+        ("aux_out", LamqPtrView),
+        ("tree_mode", ctypes.c_uint32),
+        ("tree_depths_packed", ctypes.c_uint32),
+        ("tree_anc_lo", ctypes.c_uint32),
+        ("tree_anc_hi", ctypes.c_uint32),
+        ("tree_parents", ctypes.c_int32 * 8),
+        ("tree_child_counts", ctypes.c_uint32 * 8),
+        ("tree_gdn_anc", ctypes.c_int32 * 24),
+        ("argmax_out", ctypes.c_uint32 * 8),
+    ]
+
+
+class Q4MTPDesc(ctypes.Structure):
+    _fields_ = [
+        ("norm_emb", LamqPtrView),
+        ("norm_hid", LamqPtrView),
+        ("fc_emb", Q4LinearDesc),
+        ("fc_hid", Q4LinearDesc),
+        ("layer", Q4LayerDesc),
+        ("final_mixer", Q4HCDesc),
+        ("draft_stage_mats", ctypes.c_uint32),
+        ("draft_stage_rows", ctypes.c_uint32),
+        ("draft_stage_kname", ctypes.c_char_p * 8),
+        ("draft_stage_sg", ctypes.c_uint32 * 8),
+        ("draft_stage_ntg", ctypes.c_uint32 * 8),
+    ]
+
+
+class Q4MTPCacheDesc(ctypes.Structure):
+    _fields_ = [
+        ("kv_bits", ctypes.c_uint32),
+        ("cap", ctypes.c_uint32),
+        ("raw_ring", ctypes.c_uint32),
+        ("raw_width", ctypes.c_uint32),
+        ("cos_table", LamqPtrView),
+        ("sin_table", LamqPtrView),
+        ("k_cache", LamqPtrView),
+        ("k_scale", LamqPtrView),
+        ("k_bias", LamqPtrView),
+        ("v_cache", LamqPtrView),
+        ("v_scale", LamqPtrView),
+        ("v_bias", LamqPtrView),
+        ("qsa_k_raw", LamqPtrView),
+        ("qsa_k_cmp", LamqPtrView),
+    ]
+
+
+class Q4MTPArgs(ctypes.Structure):
+    _fields_ = [
+        ("T", ctypes.c_uint32),
+        ("start_pos", ctypes.c_uint32),
+        ("rope_delta", ctypes.c_int32),
+        ("cache_only", ctypes.c_uint32),
+        ("logits_mode", ctypes.c_uint32),
+        ("compute_top2", ctypes.c_uint32),
+        ("use_gpu_tok", ctypes.c_uint32),
+        ("use_io_h_wide", ctypes.c_uint32),
+        ("h_wide_row_off", ctypes.c_uint32),
+        ("token_ids", ctypes.c_int32 * 8),
+        ("tok_emb_cpu", ctypes.c_void_p),
+        ("tok_emb", LamqPtrView),
+        ("h_wide", LamqPtrView),
+        ("top2_ids", ctypes.c_uint32 * 16),
+        ("top2_prob", ctypes.c_float * 16),
+    ]
+
+
+class Q4MTPSyncArgs(ctypes.Structure):
+    _fields_ = [
+        ("target_sync_mode", ctypes.c_uint32),
+        ("target_n_keep", ctypes.c_uint32),
+        ("target_start_pos", ctypes.c_uint32),
+        ("target_is_linear_prefix", ctypes.c_uint32),
+        ("target_path", ctypes.c_uint32 * 8),
+        ("upd_T", ctypes.c_uint32),
+        ("mtp_start_pos", ctypes.c_uint32),
+        ("mtp_rope_delta", ctypes.c_int32),
+        ("upd_use_gpu_tok", ctypes.c_uint32),
+        ("upd_token_ids", ctypes.c_int32 * 8),
+        ("upd_tok_emb_cpu", ctypes.c_void_p),
+        ("upd_h_from_io", ctypes.c_uint32),
+        ("upd_has_prev_h", ctypes.c_uint32),
+        ("upd_h_rows", ctypes.c_uint32 * 8),
+        ("upd_prev_h_cpu", ctypes.c_void_p),
+        ("upd_h_wide", LamqPtrView),
+    ]
+
+
+class Q4DF2LayerDesc(ctypes.Structure):
+    _fields_ = [
+        ("input_layernorm", LamqPtrView),
+        ("post_attention_layernorm", LamqPtrView),
+        ("q_norm", LamqPtrView),
+        ("k_norm", LamqPtrView),
+        ("qkv_proj", Q4LinearDesc),
+        ("kv_proj", Q4LinearDesc),
+        ("o_proj", Q4LinearDesc),
+        ("gate_up_proj", Q4LinearDesc),
+        ("down_proj", Q4LinearDesc),
+        ("att_conv_base", LamqPtrView),
+        ("att_conv_proj", Q4LinearDesc),
+        ("mlp_conv_base", LamqPtrView),
+        ("mlp_conv_proj", Q4LinearDesc),
+    ]
+
+
+class Q4DFlash2Desc(ctypes.Structure):
+    _fields_ = [
+        ("n_layers", ctypes.c_uint32),
+        ("inter_size", ctypes.c_uint32),
+        ("sliding_window", ctypes.c_uint32),
+        ("is_causal", ctypes.c_uint32),
+        ("conv_taps", ctypes.c_uint32),
+        ("cb_bits", ctypes.c_uint32),
+        ("rms_norm_eps", ctypes.c_float),
+        ("rope_theta", ctypes.c_float),
+        ("out_mult", ctypes.c_float),
+        ("softcap", ctypes.c_float),
+        ("fc", Q4LinearDesc),
+        ("hidden_norm", LamqPtrView),
+        ("norm", LamqPtrView),
+        ("mask_emb", LamqPtrView),
+        ("sel_hidden_proj", LamqPtrView),
+        ("pred_w", LamqPtrView),
+        ("pred_sc", LamqPtrView),
+        ("pred_bi", LamqPtrView),
+        ("succ_w", LamqPtrView),
+        ("succ_sc", LamqPtrView),
+        ("succ_bi", LamqPtrView),
+        ("wide_stage_mats", ctypes.c_uint32),
+        ("wide_stage_rows", ctypes.c_uint32),
+        ("wide_d_ids", LamqPtrView),
+        ("wide_stage_kname", ctypes.c_char_p * 8),
+        ("wide_stage_sg", ctypes.c_uint32 * 8),
+        ("wide_stage_ntg", ctypes.c_uint32 * 8),
+        ("layers", Q4DF2LayerDesc * 8),
+    ]
+
+
+class Q4DF2CacheDesc(ctypes.Structure):
+    _fields_ = [
+        ("n_layers", ctypes.c_uint32),
+        ("seen", ctypes.c_uint32),
+        ("cap", ctypes.c_uint32),
+        ("ring_cap", ctypes.c_uint32),
+        ("rope_delta", ctypes.c_int32),
+        ("k_ring", LamqPtrView * 8),
+        ("v_ring", LamqPtrView * 8),
+    ]
+
+
+class Q4DF2ProposeArgs(ctypes.Structure):
+    _fields_ = [
+        ("blk_len", ctypes.c_uint32),
+        ("anchor_id", ctypes.c_uint32),
+        ("use_gpu_anchor", ctypes.c_uint32),
+        ("anchor_emb_cpu", ctypes.c_void_p),
+        ("anchor_emb", LamqPtrView),
+        ("cand_ids_out", ctypes.c_int32 * (8 * 16)),
+        ("scores_out", ctypes.c_float * (8 * 16 * 16)),
+    ]
+
+
+class Q4DF2SyncProposeArgs(ctypes.Structure):
+    _fields_ = [
+        ("do_rollback", ctypes.c_uint32),
+        ("n_keep", ctypes.c_uint32),
+        ("start_pos", ctypes.c_uint32),
+        ("blk_len", ctypes.c_uint32),
+        ("anchor_id", ctypes.c_uint32),
+        ("use_io_aux", ctypes.c_uint32),
+        ("use_gpu_anchor", ctypes.c_uint32),
+        ("anchor_emb_cpu", ctypes.c_void_p),
+        ("aux_hidden", LamqPtrView),
+        ("cand_ids_out", ctypes.c_int32 * (8 * 16)),
+        ("scores_out", ctypes.c_float * (8 * 16 * 16)),
+    ]
+
+
+_Q4_LIB: ctypes.CDLL | None = None
+
+
+def _load_q4_metal_lib() -> ctypes.CDLL | None:
+    global _Q4_LIB
+    if _Q4_LIB is not None:
+        return _Q4_LIB
+    if not native_metal_enabled():
+        return None
+    path = compile_objc_dylib(
+        "qwen4_metal",
+        [NATIVE_METAL_DIR / "lamq_metal_core.mm", QWEN4_NATIVE_DIR / "qwen4_metal.mm"],
+        headers=[NATIVE_METAL_DIR / "lamq_metal_core.h", QWEN4_NATIVE_DIR / "qwen4_metal.h"],
+        include_dirs=[NATIVE_METAL_DIR, QWEN4_NATIVE_DIR],
+    )
+    if path is None:
+        return None
+    lib = ctypes.CDLL(str(path))
+    vp = ctypes.c_void_p
+    lib.q4_engine_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.q4_engine_create.restype = vp
+    lib.q4_engine_destroy.argtypes = [vp]
+    lib.q4_engine_destroy.restype = None
+    lib.q4_engine_compile_extra.argtypes = [vp, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.q4_engine_compile_extra.restype = ctypes.c_int
+    lib.q4_engine_save_archive.argtypes = [vp]
+    lib.q4_engine_save_archive.restype = ctypes.c_int
+    lib.q4_engine_bind_model.argtypes = [vp, ctypes.POINTER(Q4ModelDesc)]
+    lib.q4_engine_bind_model.restype = ctypes.c_int
+    lib.q4_engine_forward.argtypes = [vp, ctypes.POINTER(Q4CacheDesc), ctypes.POINTER(Q4ForwardArgs)]
+    lib.q4_engine_forward.restype = ctypes.c_int
+    lib.q4_engine_io_logits_ptr.argtypes = [vp]
+    lib.q4_engine_io_logits_ptr.restype = ctypes.c_void_p
+    lib.q4_engine_io_wide_ptr.argtypes = [vp]
+    lib.q4_engine_io_wide_ptr.restype = ctypes.c_void_p
+    lib.q4_engine_io_final_ptr.argtypes = [vp]
+    lib.q4_engine_io_final_ptr.restype = ctypes.c_void_p
+    lib.q4_engine_io_aux_ptr.argtypes = [vp, ctypes.c_uint32]
+    lib.q4_engine_io_aux_ptr.restype = ctypes.c_void_p
+    lib.q4_engine_rollback.argtypes = [vp, ctypes.POINTER(Q4CacheDesc), ctypes.c_uint32, ctypes.c_uint32]
+    lib.q4_engine_rollback.restype = ctypes.c_int
+    lib.q4_engine_commit_tree.argtypes = [
+        vp, ctypes.POINTER(Q4CacheDesc), ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    lib.q4_engine_commit_tree.restype = ctypes.c_int
+    lib.q4_engine_last_gpu_ms.argtypes = [vp]
+    lib.q4_engine_last_gpu_ms.restype = ctypes.c_double
+    lib.q4_engine_scratch_bytes.argtypes = [vp]
+    lib.q4_engine_scratch_bytes.restype = ctypes.c_uint64
+    lib.q4_engine_test_topk.argtypes = [vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, LamqPtrView, LamqPtrView]
+    lib.q4_engine_test_topk.restype = ctypes.c_int
+    lib.q4_engine_profile_stages.argtypes = [
+        vp, ctypes.POINTER(Q4CacheDesc), ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.q4_engine_profile_stages.restype = ctypes.c_int
+    lib.q4_engine_bind_mtp.argtypes = [vp, ctypes.POINTER(Q4MTPDesc)]
+    lib.q4_engine_bind_mtp.restype = ctypes.c_int
+    lib.q4_engine_mtp_forward.argtypes = [vp, ctypes.POINTER(Q4MTPCacheDesc), ctypes.POINTER(Q4MTPArgs)]
+    lib.q4_engine_mtp_forward.restype = ctypes.c_int
+    lib.q4_engine_mtp_sync.argtypes = [
+        vp, ctypes.POINTER(Q4CacheDesc), ctypes.POINTER(Q4MTPCacheDesc), ctypes.POINTER(Q4MTPSyncArgs),
+    ]
+    lib.q4_engine_mtp_sync.restype = ctypes.c_int
+    lib.q4_engine_mtp_mixed_ptr.argtypes = [vp]
+    lib.q4_engine_mtp_mixed_ptr.restype = vp
+    lib.q4_engine_mtp_h_ptr.argtypes = [vp]
+    lib.q4_engine_mtp_h_ptr.restype = vp
+    lib.q4_engine_mtp_logits_ptr.argtypes = [vp]
+    lib.q4_engine_mtp_logits_ptr.restype = vp
+    lib.q4_engine_bind_dflash2.argtypes = [vp, ctypes.c_char_p, ctypes.POINTER(Q4DFlash2Desc), ctypes.c_char_p, ctypes.c_size_t]
+    lib.q4_engine_bind_dflash2.restype = ctypes.c_int
+    lib.q4_engine_df2_append_kv.argtypes = [vp, ctypes.POINTER(Q4DF2CacheDesc), LamqPtrView, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+    lib.q4_engine_df2_append_kv.restype = ctypes.c_int
+    lib.q4_engine_df2_propose.argtypes = [vp, ctypes.POINTER(Q4DF2CacheDesc), ctypes.POINTER(Q4DF2ProposeArgs)]
+    lib.q4_engine_df2_propose.restype = ctypes.c_int
+    lib.q4_engine_df2_sync_propose.argtypes = [vp, ctypes.POINTER(Q4CacheDesc), ctypes.POINTER(Q4DF2CacheDesc), ctypes.POINTER(Q4DF2SyncProposeArgs)]
+    lib.q4_engine_df2_sync_propose.restype = ctypes.c_int
+    lib.q4_engine_clear_dynamic_maps.argtypes = [vp]
+    lib.q4_engine_clear_dynamic_maps.restype = None
+    _Q4_LIB = lib
+    return lib
+
+
+def _describe_linear(obj: Any, keep_alive: list[mx.array]) -> Q4LinearDesc | None:
+    """Convert a repacked Q8/Q6/Q4 linear, BF12Matrix, or dense BF16/FP16 linear into `Q4LinearDesc`."""
+    if isinstance(obj, (RepackedQLinearMLX, RepackedQFusedMLX)):
+        bits = int(obj.bits)
+        kind = {8: Q4_LIN_Q8, 6: Q4_LIN_Q6, 4: Q4_LIN_Q4}.get(bits)
+        if kind is None:
+            return None
+        wq, sc, bi = mx.contiguous(obj.wq), mx.contiguous(obj.sc), mx.contiguous(obj.bi)
+        mx.eval(wq, sc, bi)
+        keep_alive.extend([wq, sc, bi])
+        m = int(wq.shape[0])
+        k = int(sc.shape[1]) * 64
+        return Q4LinearDesc(kind, m, k, 0, mx_ptr_view(wq), mx_ptr_view(sc), mx_ptr_view(bi), LamqPtrView(0, 0))
+    if isinstance(obj, BF12Matrix):
+        mx.eval(obj.sm, obj.c4, obj.esc, obj.row_ptr)
+        return Q4LinearDesc(
+            Q4_LIN_BF12, int(obj.rows), int(obj.cols), int(obj.e_base),
+            mx_ptr_view(obj.sm), mx_ptr_view(obj.c4), mx_ptr_view(obj.esc), mx_ptr_view(obj.row_ptr),
+        )
+    if isinstance(obj, mx.array):
+        if obj.ndim != 2 or obj.dtype not in (mx.bfloat16, mx.float16):
+            return None
+        w = mx.contiguous(obj)
+        mx.eval(w)
+        keep_alive.append(w)
+        kind = Q4_LIN_BF16 if w.dtype == mx.bfloat16 else Q4_LIN_FP16
+        return Q4LinearDesc(kind, int(w.shape[0]), int(w.shape[1]), 0, mx_ptr_view(w), LamqPtrView(0, 0), LamqPtrView(0, 0), LamqPtrView(0, 0))
+    # PackedQwen4LinearMLX (dense fp16/bf16 or bf12 overlay)
+    if hasattr(obj, "fmt"):
+        if getattr(obj, "lora_A", None) is not None or getattr(obj, "row_scale", None) is not None:
+            return None
+        bf12 = getattr(obj, "_bf12", None)
+        if bf12 is not None:
+            return _describe_linear(bf12, keep_alive)
+        if obj.fmt == "fp16" and getattr(obj, "codes", None) is not None:
+            return _describe_linear(obj.codes, keep_alive)
+    return None
+
+
+def _describe_hc(hc: Any, keep_alive: list[mx.array]) -> Q4HCDesc | None:
+    if hc.hc_norm.dtype != mx.bfloat16:
+        return None
+    norm = mx.contiguous(hc.hc_norm)
+    mx.eval(norm)
+    keep_alive.append(norm)
+    if hc._fast_q8:
+        wq_d, sc_d, bi_d = (mx.contiguous(a) for a in hc._dn_q8)
+        wq_u, sc_u, bi_u = (mx.contiguous(a) for a in hc._up_q8)
+        mx.eval(wq_d, sc_d, bi_d, wq_u, sc_u, bi_u)
+        keep_alive.extend([wq_d, sc_d, bi_d, wq_u, sc_u, bi_u])
+        kind = {8: Q4_LIN_Q8, 6: Q4_LIN_Q6, 4: Q4_LIN_Q4}.get(int(hc._hc_bits))
+        if kind is None:
+            return None
+        dn = Q4LinearDesc(kind, int(wq_d.shape[0]), int(sc_d.shape[1]) * 64, 0, mx_ptr_view(wq_d), mx_ptr_view(sc_d), mx_ptr_view(bi_d), LamqPtrView(0, 0))
+        up = Q4LinearDesc(kind, int(wq_u.shape[0]), int(sc_u.shape[1]) * 64, 0, mx_ptr_view(wq_u), mx_ptr_view(sc_u), mx_ptr_view(bi_u), LamqPtrView(0, 0))
+        return Q4HCDesc(mx_ptr_view(norm), dn, up, int(hc._down_m), int(bool(hc.use_combine)), 0, LamqPtrView(0, 0))
+    # Dense BF16 HC (e.g., final_mixer or non-repacked synthetic model)
+    dn_obj = getattr(hc, "_down_w", None) if getattr(hc, "_down_w", None) is not None else hc.down
+    up_obj = getattr(hc, "_up_w", None) if getattr(hc, "_up_w", None) is not None else hc.up
+    dn = _describe_linear(dn_obj, keep_alive)
+    up = _describe_linear(up_obj, keep_alive)
+    if dn is None or up is None:
+        return None
+    sep_inj = 1 if hc.use_combine else 0
+    inj_view = LamqPtrView(0, 0)
+    if sep_inj:
+        if hc.block_inject is None or hc.block_inject.dtype != mx.bfloat16:
+            return None
+        bi_w = mx.contiguous(hc.block_inject)
+        mx.eval(bi_w)
+        keep_alive.append(bi_w)
+        inj_view = mx_ptr_view(bi_w)
+    return Q4HCDesc(mx_ptr_view(norm), dn, up, int(dn.M), int(bool(hc.use_combine)), sep_inj, inj_view)
+
+
+def can_use_native_qwen4_drafters(model: "Qwen4MLXModel") -> bool:
+    """Return True if `model` supports drafter-only Native Metal 4 (works for BOTH whole-RAM and split packs!)."""
+    if not native_metal_enabled() or mx.default_device() != mx.gpu:
+        return False
+    cfg = model.config
+    if not (
+        cfg.hidden_size == 2048
+        and cfg.hc_count == 4
+        and abs(cfg.rms_norm_eps - 1e-6) < 1e-12
+        and cfg.num_attention_heads == 16
+        and cfg.num_key_value_heads == 2
+        and cfg.head_dim == 256
+        and int(cfg.head_dim * cfg.partial_rotary_factor) == 64
+        and cfg.indexer_n_heads == 4
+        and cfg.indexer_head_dim == 128
+        and cfg.indexer_compress_ratio == 4
+        and cfg.num_experts == 256
+        and cfg.num_experts_per_tok == 8
+        and cfg.norm_topk_prob
+        and cfg.moe_intermediate_size == 512
+        and cfg.shared_expert_intermediate_size == 512
+    ):
+        return False
+    lm = model.lm_head
+    if getattr(lm, "_repacked_q", None) is not None:
+        return False
+    fg = getattr(lm, "_fast_groups", None)
+    return bool(fg and len(fg) == 2 and fg[0]["kind"] == "single" and fg[0]["bucket"]["fmt"] == "fp16" and fg[1]["kind"] == "stage")
+
+
+def can_use_native_qwen4(model: "Qwen4MLXModel") -> bool:
+    """Return True if `model` matches the supported Apple Silicon Metal 4 native target decode geometry."""
+    if model.is_split or not can_use_native_qwen4_drafters(model):
+        return False
+    cfg = model.config
+    if not (
+        cfg.linear_num_key_heads == 16
+        and cfg.linear_num_value_heads == 32
+        and cfg.linear_key_head_dim == 128
+        and cfg.linear_value_head_dim == 128
+        and cfg.linear_conv_kernel_dim == 4
+        and cfg.ngram_size == 3
+        and cfg.ple_conv_kernel_size == 4
+        and cfg.ple_embed_dim == 2048
+    ):
+        return False
+    for layer in model.layers:
+        mlp = layer.mlp
+        if not mlp._fast_moe or mlp._gu_side.has_nvfp4 or mlp._dn_side.has_nvfp4:
+            return False
+        if mlp._gu_s_out_all is not None or mlp._dn_s_out_all is not None:
+            return False
+        if mlp._gu_side.n_rg != 1 or mlp._dn_side.n_rg != 1:
+            return False
+        if layer.layer_type != "linear_attention" and layer._kv_idx_w is None:
+            return False
+    return True
+
+
+def _ensure_contig_buffers(arr_dicts: tuple[dict[int, Any], ...]) -> bool:
+    """Ensure every evaluated cache array in `arr_dicts` is C-contiguous for zero-copy Metal wrapping."""
+    fix: list[mx.array] = []
+    for d in arr_dicts:
+        for k, v in list(d.items()):
+            if v is None or v.size == 0:
+                continue
+            try:
+                mx_ptr_view(v)
+            except (TypeError, ValueError):
+                c = mx.contiguous(v)
+                d[k] = c
+                fix.append(c)
+    if fix:
+        mx.eval(*fix)
+        return True
+    return False
+
+
+def _detach_unique(arr: mx.array) -> mx.array:
+    """Allocate a freshly-owned contiguous Metal buffer copying `arr` (never aliases snapshots)."""
+    return mx.contiguous(arr) + mx.zeros((), dtype=arr.dtype)
+
+
+class Qwen4NativeEngine:
+    """Single-CB pure Objective-C++ / Metal 4 decode engine bound to a `Qwen4MLXModel`."""
+
+    def __init__(self, model: "Qwen4MLXModel", *, drafter_only: bool = False):
+        self._handle: int = 0
+        self.lib = None
+        self.model = model
+        self.drafter_only = bool(drafter_only)
+        self.lib = _load_q4_metal_lib()
+        if self.lib is None:
+            raise RuntimeError("Native Metal 4 library unavailable")
+        self._keep_alive: list[Any] = []
+        self._mtp_keep_alive: list[Any] = []
+        self._df2_keep_alive: list[Any] = []
+        self._mtp_weak: Any = None
+        self._df2_weak: Any = None
+        self._c_strs: list[bytes] = []
+        self._compiled_tags: set[str] = set()
+        self._last_cache_key: tuple[int, int] | None = None
+        self._last_mtp_key: tuple[int, int] | None = None
+        self._last_df2_key: tuple[int, int] | None = None
+        self._last_rope_key: tuple[int, int] | None = None
+        self._last_mtp_rope_key: tuple[int, int] | None = None
+        self._full_lm_bound: bool = True
+        self._mtp_bound_id: int = 0
+        self._mtp_draft_v: int = 0
+        self._mtp_rotary: Any = None
+        self._df2_bound_id: int = 0
+        self._s_alt_pool: dict[int, mx.array] | None = None  # engine-wide reusable GDN rollback double-buffer!
+        self._logits_bufs: dict[int, mx.array] = {}
+        self._wide_bufs: dict[int, mx.array] = {}
+        self._fin_bufs: dict[int, mx.array] = {}
+        self._aux_bufs: dict[tuple[int, int], mx.array] = {}
+
+        common_src = (NATIVE_METAL_DIR / "lamq_common_kernels.metal").read_bytes()
+        q4_src = (QWEN4_NATIVE_DIR / "qwen4_kernels.metal").read_bytes()
+        arch_hash = hashlib.sha256(b"q4v1:" + common_src + q4_src).hexdigest()[:12]
+        arch_path = cache_dir() / f"metal_qwen4_{arch_hash}.metallib"
+
+        err = ctypes.create_string_buffer(8192)
+        h = self.lib.q4_engine_create(str(arch_path).encode("utf-8"), common_src, q4_src, err, len(err))
+        if not h:
+            raise RuntimeError(f"Failed creating Qwen4 Metal 4 engine:\n{err.value.decode('utf-8', 'replace')}")
+        self._handle = int(h)
+        try:
+            self._bind(model)
+            self.lib.q4_engine_save_archive(self._handle)
+            # Zero-copy NumPy views into persistent unified-memory Metal IO buffer (0 ms allocation!)
+            v_sz = int(model.lm_head.V)
+            self._io_logits_np = np.ctypeslib.as_array(
+                ctypes.cast(self.lib.q4_engine_io_logits_ptr(self._handle), ctypes.POINTER(ctypes.c_float)),
+                shape=(8, v_sz),
+            )
+            self._io_wide_u16 = np.ctypeslib.as_array(
+                ctypes.cast(self.lib.q4_engine_io_wide_ptr(self._handle), ctypes.POINTER(ctypes.c_uint16)),
+                shape=(8, 8192),
+            )
+            self._io_final_u16 = np.ctypeslib.as_array(
+                ctypes.cast(self.lib.q4_engine_io_final_ptr(self._handle), ctypes.POINTER(ctypes.c_uint16)),
+                shape=(8, 2048),
+            )
+            self._cache_desc_cache: dict[tuple, tuple[Q4CacheDesc, list[Any]]] = {}
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._handle and self.lib is not None:
+            self.lib.q4_engine_destroy(self._handle)
+            self._handle = 0
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _compile_extra(self, tag: str, src: str) -> None:
+        if tag in self._compiled_tags:
+            return
+        err = ctypes.create_string_buffer(8192)
+        rc = self.lib.q4_engine_compile_extra(
+            self._handle, tag.encode("utf-8"), src.encode("utf-8"), err, len(err),
+        )
+        if rc != 0:
+            raise RuntimeError(f"Metal 4 extra shader {tag} compile failed (rc={rc}):\n{err.value.decode('utf-8', 'replace')}")
+        self._compiled_tags.add(tag)
+
+    def _keep_str(self, s: str) -> bytes:
+        b = s.encode("utf-8")
+        self._c_strs.append(b)
+        return b
+
+    def _sync_dynamic_key(self, attr: str, key: tuple[int, int]) -> None:
+        """Invalidate Metal dynamic VA cache whenever a cache object or backing allocation generation changes."""
+        if getattr(self, attr) != key:
+            self.lib.q4_engine_clear_dynamic_maps(self._handle)
+            setattr(self, attr, key)
+
+    @staticmethod
+    def _is_f456_side(side: Any) -> bool:
+        fids_set = set(int(f) for f in side.fids)
+        return (
+            side.n_rg == 1
+            and not side.has_nvfp4
+            and not side._periodic
+            and side._fiber128
+            and not side._stage_rtr
+            and side.n_experts == 256
+            and bool(fids_set)
+            and fids_set <= {4, 5, 6}
+            and ((side.m_rows == 1024 and side.n_cols == 2048) or (side.m_rows == 2048 and side.n_cols == 512))
+            and (4 not in fids_set or int(side._lut_args[4].size) == 8192 * 8)
+            and (5 not in fids_set or int(side._lut_args[5].size) == 32768 * 2)
+            and (6 not in fids_set or int(side._lut_args[6].size) == 4096)
+        )
+
+    def _build_moe_side_desc(self, side: Any, *, need_plan: bool, keep_alive: list[Any] | None = None) -> Q4MoESideDesc:
+        mpp = _has_mpp()
+        m4 = _is_m4()
+        ka_dst = self._keep_alive if keep_alive is None else keep_alive
+
+        # Fast per-format indirect-dispatch Metal 4 MoE path (rtr2/rtr3/rtr4, <= 128 KiB L1 per dispatch!)
+        fids_set = set(int(f) for f in side.fids)
+        f456_mask = 0
+        if self._is_f456_side(side):
+            if 4 in fids_set: f456_mask |= 1
+            if 5 in fids_set: f456_mask |= 2
+            if 6 in fids_set: f456_mask |= 4
+
+        luts_arr = (LamqPtrView * 7)()
+        for i, lt in enumerate(side._lut_args):
+            c = mx.contiguous(lt)
+            mx.eval(c)
+            ka_dst.append(c)
+            luts_arr[i] = mx_ptr_view(c)
+
+        mx.eval(side.codes, side.scales, side.exp_fid, side._kern_fid, side.exp_code_off, side.exp_scale_off)
+        ka_dst.extend([side.codes, side.scales, side.exp_fid, side._kern_fid, side.exp_code_off, side.exp_scale_off])
+
+        if f456_mask != 0:
+            return Q4MoESideDesc(
+                mx_ptr_view(side.codes),
+                mx_ptr_view(side.scales),
+                mx_ptr_view(side.exp_fid),
+                mx_ptr_view(side._kern_fid),
+                mx_ptr_view(side.exp_code_off),
+                mx_ptr_view(side.exp_scale_off),
+                luts_arr,
+                int(side.m_rows),
+                int(side.n_cols),
+                4, 128, 4, 128, 64,
+                int(f456_mask),
+                None, None, None,
+            )
+
+        # Fallback: exact UnifiedMoESide kernel for periodic / legacy / synthetic formats!
+        if mpp:
+            if side._periodic:
+                rps_t1 = 2 if (side._fiber128 or side.n_cols >= 1024) else 4
+                sg_t1 = 8
+                rows_per_tg_t1 = sg_t1 * rps_t1 * 2
+                ntg_t1 = max(1, min(1024, (8 * side.m_rows + rows_per_tg_t1 - 1) // rows_per_tg_t1))
+            else:
+                rps_t1 = 4
+                sg_t1 = 32
+                rows_per_tg_t1 = sg_t1 * rps_t1 * 2
+                ntg_t1 = max(1, min(1024, (8 * side.m_rows + rows_per_tg_t1 - 1) // rows_per_tg_t1))
+
+            if side._fiber128 and side._periodic:
+                sg_g = 16 if side.n_cols >= 2048 else 32
+                rps_g = 2
+                lpr_g = 8
+            else:
+                sg_g = 16 if side.n_cols >= 2048 else 32
+                rps_g = 4
+                lpr_g = 8
+            rows_per_tg_g = sg_g * rps_g * (32 // lpr_g)
+            ntg_g = max(1, min(1024, (64 * side.m_rows + rows_per_tg_g - 1) // rows_per_tg_g))
+        else:
+            rps_t1 = 4
+            sg_t1, ntg_t1 = (4, 60) if m4 else (8, 160)
+            sg_g, rps_g, ntg_g, lpr_g = (8, 2, 160, 8) if m4 else (8, 4, 160, 8)
+
+        f128_flag = bool(side._fiber128) and not side._stage_rtr
+        name_t1, src_t1 = emit_unified_moe_metal_source(
+            side.n_cols, side.fids, "t1", rps_t1, sg_t1,
+            n_rg=side.n_rg, stage_rtr=side._stage_rtr, sentinel_safe=False, fiber128=f128_flag,
+        )
+        self._compile_extra(name_t1, src_t1)
+
+        name_g, src_g = emit_unified_moe_metal_source(
+            side.n_cols, side.fids, "grouped", rps_g, sg_g,
+            n_rg=side.n_rg, lpr=lpr_g, stage_rtr=side._stage_rtr, fiber128=f128_flag,
+        )
+        self._compile_extra(name_g, src_g)
+
+        plan_cap = 256 if side._periodic else 64
+        name_p = ""
+        if need_plan:
+            name_p, src_p = emit_moe_plan_metal_source(side.fids, plan_cap=plan_cap, n_experts=side.n_experts)
+            self._compile_extra(name_p, src_p)
+
+        return Q4MoESideDesc(
+            mx_ptr_view(side.codes),
+            mx_ptr_view(side.scales),
+            mx_ptr_view(side.exp_fid),
+            mx_ptr_view(side._kern_fid),
+            mx_ptr_view(side.exp_code_off),
+            mx_ptr_view(side.exp_scale_off),
+            luts_arr,
+            int(side.m_rows),
+            int(side.n_cols),
+            int(sg_t1),
+            int(ntg_t1),
+            int(sg_g),
+            int(ntg_g),
+            int(plan_cap),
+            0,
+            self._keep_str(name_t1),
+            self._keep_str(name_g),
+            self._keep_str(name_p) if name_p else None,
+        )
+
+    def _bind(self, model: "Qwen4MLXModel") -> None:
+        cfg = model.config
+        ka = self._keep_alive
+        if self.drafter_only:
+            final_hc = Q4HCDesc()
+        else:
+            final_hc = _describe_hc(model.final_mixer, ka)
+            if final_hc is None:
+                raise RuntimeError("Unsupported Qwen4 final_mixer for native Metal 4")
+
+        # Bind LM head
+        lm = model.lm_head
+        b0 = lm._fast_groups[0]["bucket"]
+        g1 = lm._fast_groups[1]
+        st = g1["stage"]
+        b0_w = mx.contiguous(b0["dense"])
+        s_in = mx.contiguous(g1["s_in"].astype(mx.float32))
+        inv_p = mx.contiguous(lm.inv_perm.astype(mx.int32))
+        mx.eval(b0_w, s_in, inv_p, st.codes, st.scales, st.levels, st.dims)
+        ka.extend([b0_w, s_in, inv_p])
+        lm_luts = (LamqPtrView * 7)()
+        for i, lt in enumerate(st._lut_args):
+            c = mx.contiguous(lt)
+            mx.eval(c)
+            ka.append(c)
+            lm_luts[i] = mx_ptr_view(c)
+
+        mpp = _has_mpp()
+        m4 = _is_m4()
+        stage_knames = (ctypes.c_char_p * 8)()
+        stage_sgs = (ctypes.c_uint32 * 8)()
+        stage_ntgs = (ctypes.c_uint32 * 8)()
+        rows = int(st.total_out)
+        skip_full_lm = (
+            self.drafter_only
+            and (lm.can_wide_draft_vocab or lm.can_draft_vocab)
+            and os.environ.get("LAMQ_QWEN4_DFLASH2_DRAFT_VOCAB", "").strip().lower() not in ("0", "false", "no", "off")
+        )
+        self._full_lm_bound = not skip_full_lm
+        if not skip_full_lm:
+            for t_blk in range(1, 9):
+                if rows >= 131072 and mpp:
+                    rps, sg, ntg = (1, 32, 640) if (t_blk == 1 or t_blk >= 7) else (2, 32, 320)
+                elif rows >= 65536 and mpp:
+                    rps, sg, ntg = 2, 16, 640
+                elif rows >= 16384 and mpp:
+                    rps, sg, ntg = 2, 8, 640
+                elif t_blk > 1:
+                    rps, sg, ntg = (2, 4, 40) if m4 and rows <= 3072 else (1, 8, 160)
+                else:
+                    rps, sg, ntg = (2, 4, 160) if rows <= 3072 else (2, 8, 160)
+                kname, ksrc = emit_dense_stage_metal_source(
+                    st.n, st.fids, t_blk, rps, sg,
+                    stage_rtr=st._stage_rtr, matrix_luts=st._matrix_luts, n_mats_cap=max(32, int(st.n_mats)),
+                )
+                self._compile_extra(kname, ksrc)
+                stage_knames[t_blk - 1] = self._keep_str(kname)
+                stage_sgs[t_blk - 1] = sg
+                stage_ntgs[t_blk - 1] = ntg
+
+        lm_desc = Q4LMHeadDesc(
+            int(lm.V),
+            int(b0["m"]),
+            int(st.total_out),
+            int(st.n_mats),
+            1 if b0_w.dtype == mx.bfloat16 else 0,
+            mx_ptr_view(b0_w),
+            mx_ptr_view(s_in),
+            mx_ptr_view(st.codes),
+            mx_ptr_view(st.scales),
+            mx_ptr_view(st.levels),
+            mx_ptr_view(st.dims),
+            lm_luts,
+            mx_ptr_view(inv_p),
+            stage_knames,
+            stage_sgs,
+            stage_ntgs,
+        )
+
+        # Bind every decoder layer (skipped when drafter_only=True for split Qwen4 packs!)
+        n_layers = 0 if self.drafter_only else len(model.layers)
+        layer_arr = (Q4LayerDesc * n_layers)() if n_layers > 0 else None
+        for li, lyr in enumerate(model.layers if n_layers > 0 else ()):
+            ld = Q4LayerDesc()
+            ld.layer_idx = li
+            ld.is_full_attn = 0 if lyr.layer_type == "linear_attention" else 1
+            ld.has_ple = 1 if lyr.has_ple else 0
+            ld.gdn_gate_sigmoid = 1 if cfg.output_gate_type == "sigmoid" else 0
+
+            ahc = _describe_hc(lyr.attn_hc, ka)
+            mhc = _describe_hc(lyr.mlp_hc, ka)
+            if ahc is None or mhc is None:
+                raise RuntimeError(f"Unsupported HC mixer on layer {li}")
+            ld.attn_hc = ahc
+            ld.mlp_hc = mhc
+
+            if lyr.has_ple:
+                pk = _describe_linear(lyr.ple_key_proj, ka)
+                pv = _describe_linear(lyr.ple_value_proj, ka)
+                if pk is None or pv is None:
+                    raise RuntimeError(f"Unsupported PLE projections on layer {li}")
+                ld.ple_key_proj = pk
+                ld.ple_val_proj = pv
+                nk = mx.contiguous(lyr.ple_norm_key)
+                nq = mx.contiguous(lyr.ple_norm_query)
+                nc = mx.contiguous(lyr.ple_norm_conv)
+                cw = mx.contiguous(lyr.ple_conv_w.astype(mx.float32))
+                mx.eval(nk, nq, nc, cw)
+                ka.extend([nk, nq, nc, cw])
+                ld.ple_norm_key = mx_ptr_view(nk)
+                ld.ple_norm_query = mx_ptr_view(nq)
+                ld.ple_norm_conv = mx_ptr_view(nc)
+                ld.ple_conv_w = mx_ptr_view(cw)
+
+            if ld.is_full_attn == 0:
+                qkvz_src = (
+                    lyr._qkvz_bf12 if getattr(lyr, "_qkvz_bf12", None) is not None
+                    else (lyr._qkvz_w if getattr(lyr, "_qkvz_w", None) is not None else lyr.qkvz_fused)
+                )
+                qkvz = _describe_linear(qkvz_src, ka)
+                outp = _describe_linear(lyr.out_proj, ka)
+                if qkvz is None or outp is None:
+                    raise RuntimeError(f"Unsupported GDN projections on layer {li}")
+                ld.gdn_qkvz = qkvz
+                ld.gdn_out_proj = outp
+                ab = mx.contiguous(lyr.in_proj_ab.astype(mx.bfloat16))
+                cw = mx.contiguous(lyr.conv_w.astype(mx.float32))
+                ae = mx.contiguous(lyr.A_exp_neg.astype(mx.float32))
+                db = mx.contiguous(lyr.dt_bias.astype(mx.float32))
+                nw = mx.contiguous(lyr.gdn_norm_w_f32.astype(mx.float32))
+                mx.eval(ab, cw, ae, db, nw)
+                ka.extend([ab, cw, ae, db, nw])
+                ld.gdn_in_proj_ab = mx_ptr_view(ab)
+                ld.gdn_conv_w = mx_ptr_view(cw)
+                ld.gdn_A_exp_neg = mx_ptr_view(ae)
+                ld.gdn_dt_bias = mx_ptr_view(db)
+                ld.gdn_norm_w = mx_ptr_view(nw)
+            else:
+                qp = _describe_linear(lyr.q_proj, ka)
+                op = _describe_linear(lyr.o_proj, ka)
+                if qp is None or op is None:
+                    raise RuntimeError(f"Unsupported QSA projections on layer {li}")
+                ld.qsa_q_proj = qp
+                ld.qsa_o_proj = op
+                kvi = mx.contiguous(lyr._kv_idx_w.astype(mx.bfloat16))
+                qn = mx.contiguous(lyr.q_norm.astype(mx.bfloat16))
+                kn = mx.contiguous(lyr.k_norm.astype(mx.bfloat16))
+                iqn = mx.contiguous(lyr.idx_q_norm.astype(mx.bfloat16))
+                ikn = mx.contiguous(lyr.idx_k_norm.astype(mx.bfloat16))
+                mx.eval(kvi, qn, kn, iqn, ikn)
+                ka.extend([kvi, qn, kn, iqn, ikn])
+                ld.qsa_kv_idx_w = mx_ptr_view(kvi)
+                ld.qsa_q_norm = mx_ptr_view(qn)
+                ld.qsa_k_norm = mx_ptr_view(kn)
+                ld.qsa_idx_q_norm = mx_ptr_view(iqn)
+                ld.qsa_idx_k_norm = mx_ptr_view(ikn)
+
+            # MoE
+            mlp = lyr.mlp
+            sh_gu = _describe_linear(mlp.shared_gu_fused, ka)
+            sh_dn = _describe_linear(mlp.shared_down, ka)
+            if sh_gu is None or sh_dn is None:
+                raise RuntimeError(f"Unsupported shared expert projections on layer {li}")
+            ld.sh_gu = sh_gu
+            ld.sh_dn = sh_dn
+            sgw = mx.contiguous(mlp.shared_gate_w.astype(mx.bfloat16))
+            rw = mx.contiguous(mlp.router_w)
+            gsin = mx.contiguous(mlp.gu_s_in.astype(mx.float32))
+            dsin = mx.contiguous(mlp._dn_s_in_all.astype(mx.float32))
+            mx.eval(sgw, rw, gsin, dsin)
+            ka.extend([sgw, rw, gsin, dsin])
+            ld.sh_gate_w = mx_ptr_view(sgw)
+            ld.router_w = mx_ptr_view(rw)
+            ld.router_w_bf16 = 1 if rw.dtype == mx.bfloat16 else 0
+            ld.gu_s_in = mx_ptr_view(gsin)
+            ld.dn_s_in_all = mx_ptr_view(dsin)
+            gu_is_f456 = self._is_f456_side(mlp._gu_side)
+            dn_is_f456 = self._is_f456_side(mlp._dn_side)
+            ld.gu_side = self._build_moe_side_desc(mlp._gu_side, need_plan=(not gu_is_f456))
+            ld.dn_side = self._build_moe_side_desc(mlp._dn_side, need_plan=(gu_is_f456 and not dn_is_f456))
+            layer_arr[li] = ld
+
+        has_gpu_embed = 1 if model.embed._gpu_dense is not None else 0
+        has_gpu_rows = 1 if (has_gpu_embed and model.embed._gpu_rows is not None) else 0
+        emb_view = LamqPtrView(0, 0)
+        rows_view = LamqPtrView(0, 0)
+        if has_gpu_embed:
+            ed = mx.contiguous(model.embed._gpu_dense)
+            mx.eval(ed)
+            ka.append(ed)
+            emb_view = mx_ptr_view(ed)
+            if has_gpu_rows:
+                er = mx.contiguous(model.embed._gpu_rows.astype(mx.int32))
+                mx.eval(er)
+                ka.append(er)
+                rows_view = mx_ptr_view(er)
+
+        mdesc = Q4ModelDesc(
+            n_layers,
+            int(cfg.indexer_budget),
+            int(cfg.indexer_compress_ratio),
+            has_gpu_embed,
+            has_gpu_rows,
+            emb_view,
+            rows_view,
+            final_hc,
+            lm_desc,
+            layer_arr,
+        )
+        rc = self.lib.q4_engine_bind_model(self._handle, ctypes.byref(mdesc))
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_bind_model failed (rc={rc})")
+
+    def _ensure_cache_ready(self, cache: "Qwen4CacheMLX", end_pos: int, record_hist: bool) -> dict[int, mx.array] | None:
+        """Ensure all cache buffers exist, have capacity, are evaluated, and are uniquely owned for in-place Metal writes."""
+        cache.ensure_capacity(end_pos, batch_size=1)
+        self.model._ensure_rope(end_pos)
+        self._sync_dynamic_key("_last_rope_key", (id(self.model), getattr(self.model, "_rope_gen", int(self.model.cos_table.shape[0]))))
+        cfg = self.model.config
+        gs = cfg.indexer_compress_ratio
+        bits = cache.bits
+        to_eval: list[mx.array] = []
+        sync = not getattr(cache, "_native_owned", False)
+        detach = sync and getattr(cache, "_native_aliased", False)
+        reallocated = False
+
+        for li, lyr in enumerate(self.model.layers):
+            if lyr.has_ple:
+                pc = cache.ple_conv.get(li)
+                if pc is None:
+                    pc = mx.zeros((1, lyr.ple_state_len, cfg.hc_count * cfg.hidden_size), dtype=mx.bfloat16)
+                    cache.ple_conv[li] = pc
+                    to_eval.append(pc)
+                    reallocated = True
+                elif detach:
+                    pc = _detach_unique(pc)
+                    cache.ple_conv[li] = pc
+                    to_eval.append(pc)
+                    reallocated = True
+            if lyr.layer_type == "linear_attention":
+                gc = cache.gdn_conv.get(li)
+                if gc is None:
+                    gc = mx.zeros((1, 3, 8192), dtype=mx.bfloat16)
+                    cache.gdn_conv[li] = gc
+                    to_eval.append(gc)
+                    reallocated = True
+                elif detach:
+                    gc = _detach_unique(gc)
+                    cache.gdn_conv[li] = gc
+                    to_eval.append(gc)
+                    reallocated = True
+                gr = cache.gdn_rec.get(li)
+                if gr is None:
+                    gr = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
+                    cache.gdn_rec[li] = gr
+                    to_eval.append(gr)
+                    reallocated = True
+                elif detach:
+                    gr = _detach_unique(gr)
+                    cache.gdn_rec[li] = gr
+                    to_eval.append(gr)
+                    reallocated = True
+            else:
+                if li not in cache.k_cache:
+                    reallocated = True
+                    if bits == 0:
+                        cache.k_cache[li] = mx.zeros((1, 2, cache.cap, 256), dtype=mx.bfloat16)
+                        cache.v_cache[li] = mx.zeros((1, 2, cache.cap, 256), dtype=mx.bfloat16)
+                        to_eval.extend([cache.k_cache[li], cache.v_cache[li]])
+                    else:
+                        w_dim = 64 if bits == 8 else 32
+                        cache.k_cache[li] = mx.zeros((1, 2, cache.cap, w_dim), dtype=mx.uint32)
+                        cache.v_cache[li] = mx.zeros((1, 2, cache.cap, w_dim), dtype=mx.uint32)
+                        cache.k_scale[li] = mx.zeros((1, 2, cache.cap, 8), dtype=mx.bfloat16)
+                        cache.k_bias[li] = mx.zeros((1, 2, cache.cap, 8), dtype=mx.bfloat16)
+                        cache.v_scale[li] = mx.zeros((1, 2, cache.cap, 8), dtype=mx.bfloat16)
+                        cache.v_bias[li] = mx.zeros((1, 2, cache.cap, 8), dtype=mx.bfloat16)
+                        to_eval.extend([
+                            cache.k_cache[li], cache.v_cache[li],
+                            cache.k_scale[li], cache.k_bias[li], cache.v_scale[li], cache.v_bias[li],
+                        ])
+                qr = cache.qsa_k_raw.get(li)
+                if qr is None:
+                    qr = mx.zeros((1, cache.raw_ring, 128), dtype=mx.bfloat16)
+                    cache.qsa_k_raw[li] = qr
+                    to_eval.append(qr)
+                    reallocated = True
+                elif detach:
+                    qr = _detach_unique(qr)
+                    cache.qsa_k_raw[li] = qr
+                    to_eval.append(qr)
+                    reallocated = True
+                qc = cache.qsa_k_cmp.get(li)
+                if qc is None:
+                    qc = mx.zeros((1, cache.cap // gs, 128), dtype=mx.bfloat16)
+                    cache.qsa_k_cmp[li] = qc
+                    to_eval.append(qc)
+                    reallocated = True
+        if sync:
+            # Flush any pending MLX prefill/tree/restore ops before binding raw Metal pointers!
+            cache.materialize(*to_eval)
+            if _ensure_contig_buffers((
+                cache.ple_conv, cache.gdn_conv, cache.gdn_rec,
+                cache.k_cache, cache.v_cache, cache.k_scale, cache.k_bias, cache.v_scale, cache.v_bias,
+                cache.qsa_k_raw, cache.qsa_k_cmp,
+            )):
+                reallocated = True
+            cache._native_cdesc_cache = {}
+        elif to_eval:
+            mx.eval(*to_eval)
+            cache._native_cdesc_cache = {}
+        if reallocated:
+            cache._alloc_gen = getattr(cache, "_alloc_gen", 0) + 1
+        self._sync_dynamic_key("_last_cache_key", (getattr(cache, "_cache_uid", id(cache)), getattr(cache, "_alloc_gen", 0)))
+        cache._native_owned = True
+        cache._native_aliased = False
+
+        s_alt: dict[int, mx.array] | None = None
+        if record_hist:
+            if self._s_alt_pool is None:
+                self._s_alt_pool = {
+                    li: mx.zeros((1, 32, 128, 128), dtype=mx.float32)
+                    for li, lyr in enumerate(self.model.layers)
+                    if lyr.layer_type == "linear_attention"
+                }
+                mx.eval(*self._s_alt_pool.values())
+            s_alt = self._s_alt_pool
+        return s_alt
+
+    def _build_cache_desc(self, cache: "Qwen4CacheMLX", s_alt: dict[int, mx.array] | None, *, swap_rec: bool = False) -> tuple[Q4CacheDesc, list[Any]]:
+        gdn0 = next((li for li, lyr in enumerate(self.model.layers) if lyr.layer_type == "linear_attention"), -1)
+        cd_map = getattr(cache, "_native_cdesc_cache", None)
+        if cd_map is None:
+            cd_map = {}
+            cache._native_cdesc_cache = cd_map
+        ckey = (
+            self._handle,
+            getattr(cache, "_cache_uid", id(cache)),
+            getattr(cache, "_alloc_gen", 0),
+            int(cache.cap),
+            getattr(self.model, "_rope_gen", int(self.model.cos_table.shape[0])),
+            id(cache.gdn_rec[gdn0]) if gdn0 >= 0 else 0,
+            id(s_alt[gdn0]) if (s_alt is not None and gdn0 >= 0) else 0,
+            swap_rec,
+        )
+        cached = cd_map.get(ckey)
+        if cached is not None:
+            return cached
+        n = len(self.model.layers)
+        Arr = LamqPtrView * n
+        gdn_conv, gdn_rec, gdn_alt = Arr(), Arr(), Arr()
+        ple_conv = Arr()
+        kc, ks, kb, vc, vs, vb = Arr(), Arr(), Arr(), Arr(), Arr(), Arr()
+        qraw, qcmp = Arr(), Arr()
+        for li, lyr in enumerate(self.model.layers):
+            if lyr.has_ple:
+                ple_conv[li] = mx_ptr_view(cache.ple_conv[li])
+            if lyr.layer_type == "linear_attention":
+                gdn_conv[li] = mx_ptr_view(cache.gdn_conv[li])
+                if s_alt is not None and swap_rec:
+                    # For rollback: read S_prev (in s_alt), write S_kept into cache.gdn_rec!
+                    gdn_rec[li] = mx_ptr_view(s_alt[li])
+                    gdn_alt[li] = mx_ptr_view(cache.gdn_rec[li])
+                else:
+                    gdn_rec[li] = mx_ptr_view(cache.gdn_rec[li])
+                    gdn_alt[li] = mx_ptr_view(s_alt[li]) if s_alt is not None else LamqPtrView(0, 0)
+            else:
+                kc[li] = mx_ptr_view(cache.k_cache[li])
+                vc[li] = mx_ptr_view(cache.v_cache[li])
+                qraw[li] = mx_ptr_view(cache.qsa_k_raw[li])
+                qcmp[li] = mx_ptr_view(cache.qsa_k_cmp[li])
+                if cache.bits:
+                    ks[li] = mx_ptr_view(cache.k_scale[li])
+                    kb[li] = mx_ptr_view(cache.k_bias[li])
+                    vs[li] = mx_ptr_view(cache.v_scale[li])
+                    vb[li] = mx_ptr_view(cache.v_bias[li])
+        keep = [gdn_conv, gdn_rec, gdn_alt, ple_conv, kc, ks, kb, vc, vs, vb, qraw, qcmp]
+        cdesc = Q4CacheDesc(
+            int(cache.bits),
+            int(cache.cap),
+            int(cache.raw_ring),
+            mx_ptr_view(self.model.cos_table),
+            mx_ptr_view(self.model.sin_table),
+            gdn_conv, gdn_rec, gdn_alt, ple_conv,
+            kc, ks, kb, vc, vs, vb, qraw, qcmp,
+        )
+        if len(cd_map) >= 8:
+            cd_map.clear()
+        cd_map[ckey] = (cdesc, keep)
+        return cdesc, keep
+
+    def forward(
+        self,
+        ids_np: np.ndarray,
+        cache: "Qwen4CacheMLX",
+        *,
+        record_hist: bool = False,
+        return_hidden: bool = False,
+        return_wide_hidden: bool = False,
+        logits_mode: str = "all",
+        inputs_embeds: mx.array | None = None,
+        aux_layer_ids: tuple[int, ...] | None = None,
+        pending_ple=None,
+    ):
+        T = int(ids_np.shape[1])
+        start_pos = int(cache.seen_tokens)
+        end_pos = start_pos + T
+        s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=record_hist)
+
+        # Read PLE n-gram table rows on CPU -> BF16 uint16 bytes copied directly into unified-memory io_buf (0 mx.eval!)
+        ple_u16: np.ndarray | None = None
+        for lyr in self.model._ple_layers:
+            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
+            if pending is not None:
+                emb_np, prev_ctx, new_ctx = pending.result()
+            else:
+                prev = cache.ple_ctx.get(lyr.layer_idx)
+                emb_np, prev_ctx, new_ctx = lyr.read_ple(ids_np, prev)
+            cache.ple_ctx[lyr.layer_idx] = new_ctx
+            if record_hist:
+                cache.ple_ctx_hist[lyr.layer_idx] = np.concatenate([prev_ctx, ids_np], axis=1)
+            # Fast IEEE-754 float32 -> bfloat16 round-to-nearest-even (15 us on T*2048 floats, zero MLX dispatch!)
+            f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
+            ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+        # Token embeddings: GPU-resident table OR streamed BF16 uint16 direct copy OR mx.array inputs_embeds
+        x_emb_mx: mx.array | None = None
+        x_emb_u16: np.ndarray | None = None
+        use_x_emb = 0
+        if inputs_embeds is not None:
+            x_emb_mx = mx.contiguous(inputs_embeds.astype(mx.bfloat16))
+            mx.eval(x_emb_mx)
+            use_x_emb = 1
+        elif self.model.embed._gpu_dense is None:
+            stream = self.model.embed._stream
+            if stream is not None and stream.dtype == "BF16":
+                x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
+            else:
+                x_emb_mx = mx.contiguous(self.model.embed.lookup_np(ids_np).astype(mx.bfloat16))
+                mx.eval(x_emb_mx)
+            use_x_emb = 1
+
+        lm_mode_i = {"none": 0, "last": 1, "all": 2}[logits_mode]
+        t_lm = (1 if lm_mode_i == 1 else T) if lm_mode_i != 0 else 0
+
+        aux_mask = 0
+        aux_final = 0
+        aux_slots = 0
+        if aux_layer_ids is not None:
+            n_layers = len(self.model.layers)
+            for lid in aux_layer_ids:
+                cap_li = lid + 1
+                if cap_li < n_layers:
+                    aux_mask |= (1 << cap_li)
+                    aux_slots += 1
+                elif cap_li == n_layers:
+                    aux_final = 1
+                    aux_slots += 1
+
+        cdesc, keep_c = self._build_cache_desc(cache, s_alt, swap_rec=False)
+        tok_arr = (ctypes.c_int32 * 8)()
+        for t in range(T):
+            tok_arr[t] = int(ids_np[0, t])
+
+        fargs = Q4ForwardArgs(
+            T,
+            start_pos,
+            1 if record_hist else 0,
+            lm_mode_i,
+            use_x_emb,
+            0,  # compute_argmax
+            tok_arr,
+            ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
+            ctypes.c_void_p(int(ple_u16.ctypes.data)) if ple_u16 is not None else None,
+            mx_ptr_view(x_emb_mx),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),  # writes to persistent io_buf (zero mx.zeros GPU fill!)
+            LamqPtrView(0, T * 8192 * 2) if return_wide_hidden else LamqPtrView(0, 0),
+            LamqPtrView(0, T * 2048 * 2) if (return_hidden and not return_wide_hidden and aux_layer_ids is None) else LamqPtrView(0, 0),
+            aux_mask,
+            aux_final,
+            LamqPtrView(0, T * aux_slots * 2048 * 2) if aux_slots > 0 else LamqPtrView(0, 0),
+        )
+        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        del keep_c
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_forward failed (rc={rc})")
+
+        cache.seen_tokens = end_pos
+        if record_hist and s_alt is not None:
+            for li in list(s_alt.keys()):
+                cache.gdn_rec[li], s_alt[li] = s_alt[li], cache.gdn_rec[li]
+            cache._native_rollback = (self, start_pos, T)
+        else:
+            cache._native_rollback = None
+
+        logits_out = mx.array(self._io_logits_np[:t_lm])[None] if lm_mode_i != 0 else None
+        if aux_layer_ids is not None:
+            aux_ptr = self.lib.q4_engine_io_aux_ptr(self._handle, aux_slots)
+            aux_u16 = np.ctypeslib.as_array(
+                ctypes.cast(aux_ptr, ctypes.POINTER(ctypes.c_uint16)),
+                shape=(T, aux_slots * 2048),
+            )
+            aux_out = mx.array(aux_u16).view(mx.bfloat16)[None]
+            return logits_out, aux_out
+        if return_wide_hidden:
+            wide_out = mx.array(self._io_wide_u16[:T]).view(mx.bfloat16)[None]
+            return logits_out, wide_out
+        if return_hidden:
+            fin_out = mx.array(self._io_final_u16[:T]).view(mx.bfloat16)[None]
+            return logits_out, fin_out
+        return logits_out
+
+    def forward_greedy_token(
+        self,
+        tok_id: int,
+        cache: "Qwen4CacheMLX",
+        *,
+        pending_ple=None,
+    ) -> int:
+        """Ultra-fast T=1 greedy decode returning the next token ID directly from unified memory (ZERO MLX ops!)."""
+        ids_np = np.array([[int(tok_id)]], dtype=np.int64)
+        start_pos = int(cache.seen_tokens)
+        end_pos = start_pos + 1
+        self._ensure_cache_ready(cache, end_pos, record_hist=False)
+
+        ple_u16: np.ndarray | None = None
+        for lyr in self.model._ple_layers:
+            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
+            if pending is not None:
+                emb_np, _, new_ctx = pending.result()
+            else:
+                prev = cache.ple_ctx.get(lyr.layer_idx)
+                emb_np, _, new_ctx = lyr.read_ple(ids_np, prev)
+            cache.ple_ctx[lyr.layer_idx] = new_ctx
+            f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
+            ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+        x_emb_u16: np.ndarray | None = None
+        x_emb_mx: mx.array | None = None
+        use_x_emb = 0
+        if self.model.embed._gpu_dense is None:
+            stream = self.model.embed._stream
+            if stream is not None and stream.dtype == "BF16":
+                x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
+            else:
+                x_emb_mx = mx.contiguous(self.model.embed.lookup_np(ids_np).astype(mx.bfloat16))
+                mx.eval(x_emb_mx)
+            use_x_emb = 1
+
+        cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
+        tok_arr = (ctypes.c_int32 * 8)()
+        tok_arr[0] = int(tok_id)
+        fargs = Q4ForwardArgs(
+            1, start_pos, 0, 2, use_x_emb, 1, tok_arr,
+            ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
+            ctypes.c_void_p(int(ple_u16.ctypes.data)) if ple_u16 is not None else None,
+            mx_ptr_view(x_emb_mx),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            0, 0,
+            LamqPtrView(0, 0),
+        )
+        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        del keep_c
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_forward(greedy) failed (rc={rc})")
+        cache.seen_tokens = end_pos
+        cache._native_rollback = None
+        return int(fargs.argmax_out[0])
+
+    def forward_verify_greedy(
+        self,
+        ids_np: np.ndarray,
+        cache: "Qwen4CacheMLX",
+        *,
+        record_hist: bool = True,
+        return_hidden: bool = False,
+        return_wide_hidden: bool = False,
+        inputs_embeds: mx.array | None = None,
+        aux_layer_ids: tuple[int, ...] | None = None,
+        skip_aux_copy: bool = False,
+        skip_wide_copy: bool = False,
+        pending_ple=None,
+    ) -> tuple[list[int], mx.array | None]:
+        """Single-CB greedy verification (`T=1..8`): computes argmax on GPU with ZERO 4-8 MB logits copy!"""
+        T = int(ids_np.shape[1])
+        start_pos = int(cache.seen_tokens)
+        end_pos = start_pos + T
+        s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=record_hist)
+
+        ple_u16: np.ndarray | None = None
+        for lyr in self.model._ple_layers:
+            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
+            if pending is not None:
+                emb_np, prev_ctx, new_ctx = pending.result()
+            else:
+                prev = cache.ple_ctx.get(lyr.layer_idx)
+                emb_np, prev_ctx, new_ctx = lyr.read_ple(ids_np, prev)
+            cache.ple_ctx[lyr.layer_idx] = new_ctx
+            if record_hist:
+                cache.ple_ctx_hist[lyr.layer_idx] = np.concatenate([prev_ctx, ids_np], axis=1)
+            f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
+            ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+        x_emb_mx: mx.array | None = None
+        x_emb_u16: np.ndarray | None = None
+        use_x_emb = 0
+        if inputs_embeds is not None:
+            x_emb_mx = mx.contiguous(inputs_embeds.astype(mx.bfloat16))
+            mx.eval(x_emb_mx)
+            use_x_emb = 1
+        elif self.model.embed._gpu_dense is None:
+            stream = self.model.embed._stream
+            if stream is not None and stream.dtype == "BF16":
+                x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
+            else:
+                x_emb_mx = mx.contiguous(self.model.embed.lookup_np(ids_np).astype(mx.bfloat16))
+                mx.eval(x_emb_mx)
+            use_x_emb = 1
+
+        aux_mask = 0
+        aux_final = 0
+        aux_slots = 0
+        if aux_layer_ids is not None:
+            n_layers = len(self.model.layers)
+            for lid in aux_layer_ids:
+                cap_li = lid + 1
+                if cap_li < n_layers:
+                    aux_mask |= (1 << cap_li)
+                    aux_slots += 1
+                elif cap_li == n_layers:
+                    aux_final = 1
+                    aux_slots += 1
+
+        cdesc, keep_c = self._build_cache_desc(cache, s_alt, swap_rec=False)
+        tok_arr = (ctypes.c_int32 * 8)()
+        for t in range(T):
+            tok_arr[t] = int(ids_np[0, t])
+
+        fargs = Q4ForwardArgs(
+            T, start_pos, 1 if record_hist else 0, 2, use_x_emb, 1, tok_arr,
+            ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
+            ctypes.c_void_p(int(ple_u16.ctypes.data)) if ple_u16 is not None else None,
+            mx_ptr_view(x_emb_mx),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, T * 8192 * 2) if return_wide_hidden else LamqPtrView(0, 0),
+            LamqPtrView(0, T * 2048 * 2) if (return_hidden and not return_wide_hidden and aux_layer_ids is None) else LamqPtrView(0, 0),
+            aux_mask,
+            aux_final,
+            LamqPtrView(0, T * aux_slots * 2048 * 2) if aux_slots > 0 else LamqPtrView(0, 0),
+        )
+        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        del keep_c
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_forward(verify_greedy) failed (rc={rc})")
+
+        cache.seen_tokens = end_pos
+        if record_hist and s_alt is not None:
+            for li in list(s_alt.keys()):
+                cache.gdn_rec[li], s_alt[li] = s_alt[li], cache.gdn_rec[li]
+            cache._native_rollback = (self, start_pos, T)
+        else:
+            cache._native_rollback = None
+        cache._native_tree_commit = None
+
+        toks = [int(fargs.argmax_out[t]) for t in range(T)]
+        if aux_layer_ids is not None:
+            if skip_aux_copy:
+                return toks, None
+            aux_ptr = self.lib.q4_engine_io_aux_ptr(self._handle, aux_slots)
+            aux_u16 = np.ctypeslib.as_array(
+                ctypes.cast(aux_ptr, ctypes.POINTER(ctypes.c_uint16)),
+                shape=(T, aux_slots * 2048),
+            )
+            return toks, mx.array(aux_u16).view(mx.bfloat16)[None]
+        if return_wide_hidden:
+            if skip_wide_copy:
+                return toks, None
+            return toks, mx.array(self._io_wide_u16[:T]).view(mx.bfloat16)[None]
+        if return_hidden:
+            return toks, mx.array(self._io_final_u16[:T]).view(mx.bfloat16)[None]
+        return toks, None
+
+    def forward_verify_tree_greedy(
+        self,
+        ids_np: np.ndarray,
+        cache: "Qwen4CacheMLX",
+        spec_tree: Any,
+        *,
+        return_wide_hidden: bool = True,
+        skip_wide_copy: bool = False,
+    ) -> tuple[list[int], mx.array | None]:
+        """Single-CB DFS-preorder SpecTree greedy verification (`T=1..8`, 0 B extra RAM, leaves cache untouched until commit_tree!)."""
+        T = int(ids_np.shape[1])
+        start_pos = int(cache.seen_tokens)
+        end_pos = start_pos + T
+        # Tree verify leaves cache.gdn_rec untouched -> record_hist=False avoids allocating s_alt!
+        self._ensure_cache_ready(cache, end_pos, record_hist=False)
+
+        parents = list(spec_tree.parents)
+        child_counts = list(spec_tree.child_counts)
+        depths = [0] * T
+        for u in range(1, T):
+            depths[u] = depths[parents[u]] + 1
+        depths_packed = 0
+        for u in range(T):
+            depths_packed |= (depths[u] & 0xF) << (u * 4)
+        anc_lo = 0
+        anc_hi = 0
+        for u, m_bits in enumerate(spec_tree.tree_mask):
+            if u < 4:
+                anc_lo |= (int(m_bits) & 0xFF) << (u * 8)
+            else:
+                anc_hi |= (int(m_bits) & 0xFF) << ((u - 4) * 8)
+        gdn_anc = (ctypes.c_int32 * 24)()
+        for u in range(T):
+            a2 = parents[u]
+            a1 = parents[a2] if a2 >= 0 else a2 - 1
+            a0 = parents[a1] if a1 >= 0 else a1 - 1
+            gdn_anc[u * 3 + 0] = a0
+            gdn_anc[u * 3 + 1] = a1
+            gdn_anc[u * 3 + 2] = a2
+
+        ple_u16: np.ndarray | None = None
+        if self.model._ple_layers:
+            tree_plan_min = {"parents": parents}
+            for lyr in self.model._ple_layers:
+                prev = cache.ple_ctx.get(lyr.layer_idx)
+                emb_np, prev_ctx, _ = lyr.read_ple_tree(ids_np, prev, tree_plan_min)
+                cache.ple_ctx_hist[lyr.layer_idx] = (prev_ctx, ids_np)
+                f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
+                ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+        x_emb_mx: mx.array | None = None
+        x_emb_u16: np.ndarray | None = None
+        use_x_emb = 0
+        if self.model.embed._gpu_dense is None:
+            stream = self.model.embed._stream
+            if stream is not None and stream.dtype == "BF16":
+                x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
+            else:
+                x_emb_mx = mx.contiguous(self.model.embed.lookup_np(ids_np).astype(mx.bfloat16))
+                mx.eval(x_emb_mx)
+            use_x_emb = 1
+
+        cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
+        tok_arr = (ctypes.c_int32 * 8)()
+        par_arr = (ctypes.c_int32 * 8)()
+        cc_arr = (ctypes.c_uint32 * 8)()
+        for u in range(T):
+            tok_arr[u] = int(ids_np[0, u])
+            par_arr[u] = int(parents[u])
+            cc_arr[u] = int(child_counts[u])
+
+        fargs = Q4ForwardArgs(
+            T, start_pos, 1, 2, use_x_emb, 1, tok_arr,
+            ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
+            ctypes.c_void_p(int(ple_u16.ctypes.data)) if ple_u16 is not None else None,
+            mx_ptr_view(x_emb_mx),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, T * 8192 * 2) if return_wide_hidden else LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            0, 0, LamqPtrView(0, 0),
+            1, depths_packed, anc_lo, anc_hi, par_arr, cc_arr, gdn_anc,
+        )
+        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        del keep_c
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_forward(verify_tree_greedy) failed (rc={rc})")
+
+        cache.seen_tokens = end_pos
+        cache._native_rollback = None
+        cache._native_tree_commit = (self, start_pos, T)
+        toks = [int(fargs.argmax_out[t]) for t in range(T)]
+        if return_wide_hidden and not skip_wide_copy:
+            return toks, mx.array(self._io_wide_u16[:T]).view(mx.bfloat16)[None]
+        return toks, None
+
+    def commit_tree(self, cache: "Qwen4CacheMLX", path_nodes: list[int], start_pos: int) -> None:
+        """Commit accepted tree path across PLE, GDN, QSA KV, and QSA indexer in ONE Metal 4 CB."""
+        n_keep = len(path_nodes)
+        is_lin = 1 if path_nodes == list(range(n_keep)) else 0
+        p_arr = (ctypes.c_uint32 * 8)()
+        for i, u in enumerate(path_nodes):
+            p_arr[i] = int(u)
+        cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
+        rc = self.lib.q4_engine_commit_tree(
+            self._handle, ctypes.byref(cdesc), p_arr, int(n_keep), int(start_pos), is_lin,
+        )
+        del keep_c
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_commit_tree failed (rc={rc})")
+
+    def rollback(self, cache: "Qwen4CacheMLX", n_keep: int, start_pos: int) -> None:
+        """Roll back GDN states, GDN convs, PLE conv, and QSA raw rings to `n_keep` in ONE Metal 4 CB."""
+        s_alt = self._s_alt_pool
+        if s_alt is None:
+            raise RuntimeError("Missing native rollback double-buffer state")
+        cdesc, keep_c = self._build_cache_desc(cache, s_alt, swap_rec=True)
+        rc = self.lib.q4_engine_rollback(self._handle, ctypes.byref(cdesc), int(n_keep), int(start_pos))
+        del keep_c
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_rollback failed (rc={rc})")
+
+    # ------------------------------------------------------------------
+    # Native Metal 4 Qwen4 MTP Drafter (1-CB step / top2 / update_cache)
+    # ------------------------------------------------------------------
+    def bind_mtp(self, drafter: Any) -> bool:
+        """Zero-copy bind a `Qwen4NativeMTPMLX` drafter onto this Metal 4 engine."""
+        if self._mtp_bound_id == id(drafter):
+            return True
+        lyr = drafter.layer
+        if lyr._kv_idx_w is None or not lyr.mlp._fast_moe or lyr.mlp._gu_side.has_nvfp4 or lyr.mlp._dn_side.has_nvfp4:
+            return False
+        if lyr.mlp._gu_s_out_all is not None or lyr.mlp._dn_s_out_all is not None:
+            return False
+        if lyr.mlp._gu_side.n_rg != 1 or lyr.mlp._dn_side.n_rg != 1:
+            return False
+
+        ka: list[Any] = []
+        ne = mx.contiguous(drafter.norm_embedding.astype(mx.bfloat16))
+        nh = mx.contiguous(drafter.norm_hidden.reshape(-1).astype(mx.bfloat16))
+        mx.eval(ne, nh)
+        ka.extend([ne, nh])
+
+        if drafter._fc_q8 is not None:
+            wqe, sce, bie, wqh, sch, bih = (mx.contiguous(a) for a in drafter._fc_q8)
+            mx.eval(wqe, sce, bie, wqh, sch, bih)
+            ka.extend([wqe, sce, bie, wqh, sch, bih])
+            fc_emb = Q4LinearDesc(Q4_LIN_Q8, int(wqe.shape[0]), int(sce.shape[1]) * 64, 0, mx_ptr_view(wqe), mx_ptr_view(sce), mx_ptr_view(bie), LamqPtrView(0, 0))
+            fc_hid = Q4LinearDesc(Q4_LIN_Q8, int(wqh.shape[0]), int(sch.shape[1]) * 64, 0, mx_ptr_view(wqh), mx_ptr_view(sch), mx_ptr_view(bih), LamqPtrView(0, 0))
+        else:
+            fc_emb = _describe_linear(drafter.fc_embedding, ka)
+            fc_hid = _describe_linear(drafter.fc_hidden, ka)
+            if fc_emb is None or fc_hid is None:
+                return False
+
+        fhc = _describe_hc(drafter.final_mixer, ka)
+        ahc = _describe_hc(lyr.attn_hc, ka)
+        mhc = _describe_hc(lyr.mlp_hc, ka)
+        qp = _describe_linear(lyr.q_proj, ka)
+        op = _describe_linear(lyr.o_proj, ka)
+        sh_gu = _describe_linear(lyr.mlp.shared_gu_fused, ka)
+        sh_dn = _describe_linear(lyr.mlp.shared_down, ka)
+        if any(x is None for x in (fhc, ahc, mhc, qp, op, sh_gu, sh_dn)):
+            return False
+
+        ld = Q4LayerDesc()
+        ld.layer_idx = 0
+        ld.is_full_attn = 1
+        ld.has_ple = 0
+        ld.attn_hc = ahc
+        ld.mlp_hc = mhc
+        ld.qsa_q_proj = qp
+        ld.qsa_o_proj = op
+        kvi = mx.contiguous(lyr._kv_idx_w.astype(mx.bfloat16))
+        qn = mx.contiguous(lyr.q_norm.astype(mx.bfloat16))
+        kn = mx.contiguous(lyr.k_norm.astype(mx.bfloat16))
+        iqn = mx.contiguous(lyr.idx_q_norm.astype(mx.bfloat16))
+        ikn = mx.contiguous(lyr.idx_k_norm.astype(mx.bfloat16))
+        sgw = mx.contiguous(lyr.mlp.shared_gate_w.astype(mx.bfloat16))
+        rw = mx.contiguous(lyr.mlp.router_w)
+        gsin = mx.contiguous(lyr.mlp.gu_s_in.astype(mx.float32))
+        dsin = mx.contiguous(lyr.mlp._dn_s_in_all.astype(mx.float32))
+        mx.eval(kvi, qn, kn, iqn, ikn, sgw, rw, gsin, dsin)
+        ka.extend([kvi, qn, kn, iqn, ikn, sgw, rw, gsin, dsin])
+        ld.qsa_kv_idx_w = mx_ptr_view(kvi)
+        ld.qsa_q_norm = mx_ptr_view(qn)
+        ld.qsa_k_norm = mx_ptr_view(kn)
+        ld.qsa_idx_q_norm = mx_ptr_view(iqn)
+        ld.qsa_idx_k_norm = mx_ptr_view(ikn)
+        ld.sh_gu = sh_gu
+        ld.sh_dn = sh_dn
+        ld.sh_gate_w = mx_ptr_view(sgw)
+        ld.router_w = mx_ptr_view(rw)
+        ld.router_w_bf16 = 1 if rw.dtype == mx.bfloat16 else 0
+        ld.gu_s_in = mx_ptr_view(gsin)
+        ld.dn_s_in_all = mx_ptr_view(dsin)
+        gu_is_f456 = self._is_f456_side(lyr.mlp._gu_side)
+        dn_is_f456 = self._is_f456_side(lyr.mlp._dn_side)
+        ld.gu_side = self._build_moe_side_desc(lyr.mlp._gu_side, need_plan=(not gu_is_f456), keep_alive=ka)
+        ld.dn_side = self._build_moe_side_desc(lyr.mlp._dn_side, need_plan=(gu_is_f456 and not dn_is_f456), keep_alive=ka)
+
+        # Bind 65K draft vocab DenseStage prefix (0 extra weight RAM!)
+        lm = self.model.lm_head
+        d_mats = 0
+        d_rows = 0
+        d_knames = (ctypes.c_char_p * 8)()
+        d_sgs = (ctypes.c_uint32 * 8)()
+        d_ntgs = (ctypes.c_uint32 * 8)()
+        if lm.can_draft_vocab and lm._draft_cfg is not None:
+            d_mats, d_rows, _ = lm._draft_cfg
+            st = lm._fast_groups[1]["stage"]
+            mpp = _has_mpp()
+            m4 = _is_m4()
+            for t_blk in range(1, 9):
+                if d_rows >= 65536 and mpp:
+                    rps, sg, ntg = 2, 16, 640
+                elif d_rows >= 16384 and mpp:
+                    rps, sg, ntg = 2, 8, 640
+                elif t_blk > 1:
+                    rps, sg, ntg = (2, 4, 40) if m4 and d_rows <= 3072 else (1, 8, 160)
+                else:
+                    rps, sg, ntg = (2, 4, 160) if d_rows <= 3072 else (2, 8, 160)
+                kname, ksrc = emit_dense_stage_metal_source(
+                    st.n, st.fids, t_blk, rps, sg,
+                    stage_rtr=st._stage_rtr, matrix_luts=st._matrix_luts, n_mats_cap=max(32, int(st.n_mats)),
+                )
+                self._compile_extra(kname, ksrc)
+                d_knames[t_blk - 1] = self._keep_str(kname)
+                d_sgs[t_blk - 1] = sg
+                d_ntgs[t_blk - 1] = ntg
+        elif not self._full_lm_bound:
+            return False
+
+        mdesc = Q4MTPDesc(
+            mx_ptr_view(ne), mx_ptr_view(nh), fc_emb, fc_hid, ld, fhc,
+            int(d_mats), int(d_rows), d_knames, d_sgs, d_ntgs,
+        )
+        rc = self.lib.q4_engine_bind_mtp(self._handle, ctypes.byref(mdesc))
+        if rc != 0:
+            return False
+        self.lib.q4_engine_save_archive(self._handle)
+        if self._df2_weak is not None and self._df2_weak() is None:
+            self._df2_keep_alive.clear()
+            self._df2_bound_id = 0
+        self._mtp_keep_alive = ka
+        self._mtp_weak = weakref.ref(drafter)
+        self._mtp_bound_id = id(drafter)
+        self._mtp_draft_v = (int(lm._fast_groups[0]["bucket"]["m"]) + int(d_rows)) if d_mats > 0 else int(lm.V)
+        self._mtp_rotary = drafter.rotary
+        return True
+
+    def _ensure_mtp_cache_ready(self, kv_cache: Any, end_pos: int, rope_end: int) -> Q4MTPCacheDesc:
+        kv_cache.ensure_capacity(end_pos, batch_size=1)
+        self._mtp_rotary._ensure_rope(rope_end)
+        self._sync_dynamic_key(
+            "_last_mtp_rope_key",
+            (id(self._mtp_rotary), getattr(self._mtp_rotary, "_rope_gen", int(self._mtp_rotary.cos_table.shape[0]))),
+        )
+        gs = self.model.config.indexer_compress_ratio
+        bits = kv_cache.bits
+        sync = not getattr(kv_cache, "_native_owned", False)
+        detach = sync and getattr(kv_cache, "_native_aliased", False)
+        reallocated = False
+        to_eval: list[mx.array] = []
+        if 0 not in kv_cache.k_cache:
+            reallocated = True
+            if bits == 0:
+                kv_cache.k_cache[0] = mx.zeros((1, 2, kv_cache.cap, 256), dtype=mx.bfloat16)
+                kv_cache.v_cache[0] = mx.zeros((1, 2, kv_cache.cap, 256), dtype=mx.bfloat16)
+                to_eval.extend([kv_cache.k_cache[0], kv_cache.v_cache[0]])
+            else:
+                w_dim = 64 if bits == 8 else 32
+                kv_cache.k_cache[0] = mx.zeros((1, 2, kv_cache.cap, w_dim), dtype=mx.uint32)
+                kv_cache.v_cache[0] = mx.zeros((1, 2, kv_cache.cap, w_dim), dtype=mx.uint32)
+                kv_cache.k_scale[0] = mx.zeros((1, 2, kv_cache.cap, 8), dtype=mx.bfloat16)
+                kv_cache.k_bias[0] = mx.zeros((1, 2, kv_cache.cap, 8), dtype=mx.bfloat16)
+                kv_cache.v_scale[0] = mx.zeros((1, 2, kv_cache.cap, 8), dtype=mx.bfloat16)
+                kv_cache.v_bias[0] = mx.zeros((1, 2, kv_cache.cap, 8), dtype=mx.bfloat16)
+                to_eval.extend([
+                    kv_cache.k_cache[0], kv_cache.v_cache[0],
+                    kv_cache.k_scale[0], kv_cache.k_bias[0], kv_cache.v_scale[0], kv_cache.v_bias[0],
+                ])
+        qr = kv_cache.qsa_k_raw.get(0)
+        if qr is None:
+            qr = mx.zeros((1, kv_cache.raw_ring, 256), dtype=mx.bfloat16)
+            kv_cache.qsa_k_raw[0] = qr
+            to_eval.append(qr)
+            reallocated = True
+        elif detach:
+            qr = _detach_unique(qr)
+            kv_cache.qsa_k_raw[0] = qr
+            to_eval.append(qr)
+            reallocated = True
+        qc = kv_cache.qsa_k_cmp.get(0)
+        if qc is None:
+            qc = mx.zeros((1, kv_cache.cap // gs, 128), dtype=mx.bfloat16)
+            kv_cache.qsa_k_cmp[0] = qc
+            to_eval.append(qc)
+            reallocated = True
+        if sync:
+            kv_cache.materialize(*to_eval)
+            if _ensure_contig_buffers((
+                kv_cache.k_cache, kv_cache.v_cache, kv_cache.k_scale, kv_cache.k_bias,
+                kv_cache.v_scale, kv_cache.v_bias, kv_cache.qsa_k_raw, kv_cache.qsa_k_cmp,
+            )):
+                reallocated = True
+        elif to_eval:
+            mx.eval(*to_eval)
+        if reallocated:
+            kv_cache._alloc_gen = getattr(kv_cache, "_alloc_gen", 0) + 1
+        self._sync_dynamic_key(
+            "_last_mtp_key",
+            (getattr(kv_cache, "_cache_uid", id(kv_cache)), getattr(kv_cache, "_alloc_gen", 0)),
+        )
+        kv_cache._native_owned = True
+        kv_cache._native_aliased = False
+        raw_w = int(kv_cache.qsa_k_raw[0].shape[-1])
+        return Q4MTPCacheDesc(
+            int(bits),
+            int(kv_cache.cap),
+            int(kv_cache.raw_ring),
+            raw_w,
+            mx_ptr_view(self._mtp_rotary.cos_table),
+            mx_ptr_view(self._mtp_rotary.sin_table),
+            mx_ptr_view(kv_cache.k_cache[0]),
+            mx_ptr_view(kv_cache.k_scale[0]) if bits else LamqPtrView(0, 0),
+            mx_ptr_view(kv_cache.k_bias[0]) if bits else LamqPtrView(0, 0),
+            mx_ptr_view(kv_cache.v_cache[0]),
+            mx_ptr_view(kv_cache.v_scale[0]) if bits else LamqPtrView(0, 0),
+            mx_ptr_view(kv_cache.v_bias[0]) if bits else LamqPtrView(0, 0),
+            mx_ptr_view(kv_cache.qsa_k_raw[0]),
+            mx_ptr_view(kv_cache.qsa_k_cmp[0]),
+        )
+
+    def mtp_forward(
+        self,
+        tok_emb: mx.array,
+        h_wide: mx.array,
+        kv_cache: Any,
+        *,
+        rope_delta: int = 0,
+        cache_only: bool = False,
+        logits_mode: int = 0,
+        compute_top2: bool = False,
+    ) -> tuple[Any, mx.array | None, tuple[int, float, int, float] | None]:
+        """Execute 1-CB Native Metal 4 MTP step (`T=1..8`), returning `(out_or_logits, h_next, top2_tuple)`."""
+        T = int(tok_emb.shape[1])
+        start_pos = int(kv_cache.seen_tokens)
+        end_pos = start_pos + T
+        rope_end = end_pos + 1 + max(0, int(rope_delta))
+        cdesc = self._ensure_mtp_cache_ready(kv_cache, end_pos, rope_end)
+        # Avoid creating MLX graph ops when inputs are already evaluated contiguous BF16!
+        te = tok_emb
+        hw = h_wide
+        need_ev: list[mx.array] = []
+        if te.dtype != mx.bfloat16:
+            te = te.astype(mx.bfloat16)
+            need_ev.append(te)
+        if hw.dtype != mx.bfloat16:
+            hw = hw.astype(mx.bfloat16)
+            need_ev.append(hw)
+        if need_ev:
+            mx.eval(*need_ev)
+        try:
+            te_view = mx_ptr_view(te)
+        except (TypeError, ValueError):
+            te = mx.contiguous(te)
+            mx.eval(te)
+            te_view = mx_ptr_view(te)
+        try:
+            hw_view = mx_ptr_view(hw)
+        except (TypeError, ValueError):
+            hw = mx.contiguous(hw)
+            mx.eval(hw)
+            hw_view = mx_ptr_view(hw)
+        args = Q4MTPArgs(
+            T, start_pos, int(rope_delta),
+            1 if cache_only else 0,
+            int(logits_mode),
+            1 if compute_top2 else 0,
+            0, 0, 0,
+            (ctypes.c_int32 * 8)(),
+            None,
+            te_view,
+            hw_view,
+        )
+        rc = self.lib.q4_engine_mtp_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(args))
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_mtp_forward failed (rc={rc})")
+        kv_cache.seen_tokens = end_pos
+        kv_cache.rope_delta = int(rope_delta)
+        kv_cache.last_hidden = None
+        if cache_only:
+            return None, None, None
+
+        h_out = mx.array(self._io_wide_u16[:T]).view(mx.bfloat16)[None]
+        top2 = (
+            (int(args.top2_ids[0]), float(args.top2_prob[0]), int(args.top2_ids[1]), float(args.top2_prob[1]))
+            if compute_top2
+            else None
+        )
+        if logits_mode == 0:
+            mixed = mx.array(self._io_final_u16[:T]).view(mx.bfloat16)[None]
+            return mixed, h_out, None
+        out_v = self._mtp_draft_v if logits_mode == 2 else int(self.model.lm_head.V)
+        if compute_top2:
+            # Return zero-copy NumPy view for optional lookup gating without copying 260 KB to MLX!
+            return self._io_logits_np[:T, :out_v], h_out, top2
+        lg_mx = mx.array(self._io_logits_np[:T, :out_v])[None]
+        return lg_mx, h_out, None
+
+    def _mtp_tok_args(self, tok_ids: list[int]) -> tuple[int, ctypes.Array, Any, Any]:
+        """Resolve MTP token embeddings with ZERO MLX ops (GPU embed_dense OR BF16 mmap stream)."""
+        t_arr = (ctypes.c_int32 * 8)()
+        for i, tid in enumerate(tok_ids):
+            t_arr[i] = int(tid)
+        if self.model.embed._gpu_dense is not None:
+            return 1, t_arr, None, None
+        stream = self.model.embed._stream
+        ids_np = np.array([tok_ids], dtype=np.int64)
+        if stream is not None and stream.dtype == "BF16":
+            arr = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
+            return 0, t_arr, ctypes.c_void_p(int(arr.ctypes.data)), arr
+        emb_mx = mx.contiguous(self.model.embed.lookup_np(ids_np).astype(mx.bfloat16))
+        mx.eval(emb_mx)
+        return 0, t_arr, ctypes.c_void_p(int(mx_ptr_view(emb_mx).ptr)), emb_mx
+
+    def mtp_step_fast(
+        self,
+        tok_id: int,
+        h_wide_mx: mx.array | None,
+        kv_cache: Any,
+        *,
+        row_off: int = 0,
+        rope_delta: int = 0,
+        logits_mode: int = 2,
+    ) -> tuple[np.ndarray, tuple[int, float, int, float]]:
+        """ZERO-MLX 1-CB MTP draft step (`T=1`): GPU embed lookup, reads/writes `io_wide_off` directly!"""
+        start_pos = int(kv_cache.seen_tokens)
+        end_pos = start_pos + 1
+        rope_end = end_pos + 1 + max(0, int(rope_delta))
+        cdesc = self._ensure_mtp_cache_ready(kv_cache, end_pos, rope_end)
+        use_gpu, t_arr, tok_cpu_ptr, keep_tok = self._mtp_tok_args([int(tok_id)])
+        use_io_hw = 1 if h_wide_mx is None else 0
+        hw_view = LamqPtrView(0, 0)
+        keep_hw = None
+        if h_wide_mx is not None:
+            hw = h_wide_mx
+            if hw.dtype != mx.bfloat16:
+                hw = hw.astype(mx.bfloat16)
+                mx.eval(hw)
+            try:
+                hw_view = mx_ptr_view(hw)
+            except (TypeError, ValueError):
+                hw = mx.contiguous(hw)
+                mx.eval(hw)
+                hw_view = mx_ptr_view(hw)
+            keep_hw = hw
+        args = Q4MTPArgs(
+            1, start_pos, int(rope_delta), 0, int(logits_mode), 1,
+            use_gpu, use_io_hw, int(row_off), t_arr, tok_cpu_ptr,
+            LamqPtrView(0, 0), hw_view,
+        )
+        rc = self.lib.q4_engine_mtp_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(args))
+        del keep_tok, keep_hw
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_mtp_forward(fast) failed (rc={rc})")
+        kv_cache.seen_tokens = end_pos
+        kv_cache.rope_delta = int(rope_delta)
+        kv_cache.last_hidden = None
+        out_v = self._mtp_draft_v if logits_mode == 2 else int(self.model.lm_head.V)
+        top2 = (int(args.top2_ids[0]), float(args.top2_prob[0]), int(args.top2_ids[1]), float(args.top2_prob[1]))
+        return self._io_logits_np[:1, :out_v], top2
+
+    def mtp_sync_fast(
+        self,
+        target_cache: "Qwen4CacheMLX",
+        kv_cache: Any,
+        *,
+        sync_mode: int,
+        n_keep: int,
+        target_start_pos: int,
+        path_nodes: list[int] | None = None,
+        upd_tok_ids: list[int] = (),
+        upd_h_rows: list[int] = (),
+        prev_h_u16: np.ndarray | None = None,
+        prev_h_mx: mx.array | None = None,
+    ) -> None:
+        """FUSED 1-CB target rollback/commit_tree + concurrent MTP update_cache with ZERO MLX ops!"""
+        upd_t = len(upd_tok_ids)
+        t_cdesc = None
+        keep_t = None
+        p_arr = (ctypes.c_uint32 * 8)()
+        is_lin = 1
+        if sync_mode == 1:
+            s_alt = self._s_alt_pool
+            if s_alt is None:
+                raise RuntimeError("Missing native rollback double-buffer state")
+            t_cdesc, keep_t = self._build_cache_desc(target_cache, s_alt, swap_rec=True)
+        elif sync_mode == 2:
+            assert path_nodes is not None
+            is_lin = 1 if path_nodes == list(range(len(path_nodes))) else 0
+            for i, u in enumerate(path_nodes):
+                p_arr[i] = int(u)
+            t_cdesc, keep_t = self._build_cache_desc(target_cache, None, swap_rec=False)
+
+        m_cdesc = None
+        m_start = int(kv_cache.seen_tokens)
+        m_delta = int(getattr(kv_cache, "rope_delta", 0))
+        use_gpu_tok = 0
+        t_arr = (ctypes.c_int32 * 8)()
+        tok_cpu_ptr = None
+        keep_tok = None
+        r_arr = (ctypes.c_uint32 * 8)()
+        prev_ptr = None
+        keep_prev = None
+        has_prev = 0
+        if upd_t > 0:
+            m_end = m_start + upd_t
+            m_cdesc = self._ensure_mtp_cache_ready(kv_cache, m_end, m_end + 1 + max(0, m_delta))
+            use_gpu_tok, t_arr, tok_cpu_ptr, keep_tok = self._mtp_tok_args(list(upd_tok_ids))
+            for i, r in enumerate(upd_h_rows):
+                r_arr[i] = int(r)
+            if prev_h_u16 is not None:
+                has_prev = 1
+                prev_ptr = ctypes.c_void_p(int(prev_h_u16.ctypes.data))
+                keep_prev = prev_h_u16
+            elif prev_h_mx is not None:
+                has_prev = 1
+                hw = prev_h_mx
+                if hw.dtype != mx.bfloat16:
+                    hw = hw.astype(mx.bfloat16)
+                    mx.eval(hw)
+                try:
+                    pv = mx_ptr_view(hw)
+                except (TypeError, ValueError):
+                    hw = mx.contiguous(hw)
+                    mx.eval(hw)
+                    pv = mx_ptr_view(hw)
+                prev_ptr = ctypes.c_void_p(int(pv.ptr))
+                keep_prev = hw
+
+        sargs = Q4MTPSyncArgs(
+            int(sync_mode), int(n_keep), int(target_start_pos), is_lin, p_arr,
+            int(upd_t), m_start, m_delta, use_gpu_tok, t_arr, tok_cpu_ptr,
+            1, has_prev, r_arr, prev_ptr, LamqPtrView(0, 0),
+        )
+        rc = self.lib.q4_engine_mtp_sync(
+            self._handle,
+            ctypes.byref(t_cdesc) if t_cdesc is not None else None,
+            ctypes.byref(m_cdesc) if m_cdesc is not None else None,
+            ctypes.byref(sargs),
+        )
+        del keep_t, keep_tok, keep_prev
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_mtp_sync failed (rc={rc})")
+
+        # Update target cache metadata
+        if sync_mode == 1:
+            if target_cache.ple_ctx_hist:
+                for li, hist in target_cache.ple_ctx_hist.items():
+                    target_cache.ple_ctx[li] = hist[:, n_keep : n_keep + target_cache.cfg.ngram_size - 1].copy()
+            target_cache.seen_tokens = target_start_pos + n_keep
+        elif sync_mode == 2:
+            assert path_nodes is not None
+            if target_cache.ple_ctx_hist:
+                ctx_len = target_cache.cfg.ngram_size - 1
+                for li, pch in target_cache.ple_ctx_hist.items():
+                    prev_ctx, ids_np = pch
+                    kept_ids = ids_np[:, path_nodes]
+                    full = np.concatenate([prev_ctx, kept_ids], axis=1)
+                    target_cache.ple_ctx[li] = full[:, -ctx_len:].copy()
+            target_cache.seen_tokens = target_start_pos + n_keep
+        target_cache.clear_verify_history()
+        if upd_t > 0:
+            kv_cache.seen_tokens = m_start + upd_t
+            kv_cache.last_hidden = None
+
+    # ------------------------------------------------------------------
+    # Native Metal 4 Qwen4 DFlash2 Drafter (1-CB append_kv + 1-CB propose)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _describe_df2_tuple(desc: tuple[Any, ...], keep_alive: list[mx.array]) -> Q4LinearDesc | None:
+        if len(desc) == 4:
+            wq, sc, bi, bits = desc
+            kind = {8: Q4_LIN_Q8, 6: Q4_LIN_Q6, 4: Q4_LIN_Q4}.get(int(bits))
+            if kind is None:
+                return None
+            wq_c, sc_c, bi_c = mx.contiguous(wq), mx.contiguous(sc), mx.contiguous(bi)
+            mx.eval(wq_c, sc_c, bi_c)
+            keep_alive.extend([wq_c, sc_c, bi_c])
+            return Q4LinearDesc(
+                kind, int(wq_c.shape[0]), int(sc_c.shape[1]) * 64, 0,
+                mx_ptr_view(wq_c), mx_ptr_view(sc_c), mx_ptr_view(bi_c), LamqPtrView(0, 0),
+            )
+        w = desc[0]
+        if w.dtype not in (mx.bfloat16, mx.float16):
+            return None
+        wc = mx.contiguous(w)
+        mx.eval(wc)
+        keep_alive.append(wc)
+        return Q4LinearDesc(
+            Q4_LIN_BF16 if wc.dtype == mx.bfloat16 else Q4_LIN_FP16,
+            int(wc.shape[0]), int(wc.shape[1]), 0,
+            mx_ptr_view(wc), LamqPtrView(0, 0), LamqPtrView(0, 0), LamqPtrView(0, 0),
+        )
+
+    def bind_dflash2(self, drafter: Any) -> bool:
+        """Zero-copy bind a `Qwen4DFlash2MLX` drafter onto this Metal 4 engine."""
+        if self._df2_bound_id == id(drafter):
+            return True
+        if not (
+            1 <= drafter.n_layers <= 8
+            and drafter.hidden_size == 2048
+            and drafter.n_heads == 16
+            and drafter.n_kv_heads == 2
+            and drafter.head_dim == 128
+            and drafter.conv_taps in (0, 2)
+            and (drafter.conv_taps == 0 or drafter.conv_group_size == 16)
+            and drafter.selector_rank == 256
+            and drafter.selector_top_k == 16
+            and drafter.codebook_bits in (4, 8, 16)
+            and drafter._mask_emb is not None
+        ):
+            return False
+
+        ka: list[Any] = []
+        fc_d = self._describe_df2_tuple(drafter.fc, ka)
+        if fc_d is None:
+            return False
+        hn = mx.contiguous(drafter.hidden_norm.astype(mx.bfloat16))
+        nm = mx.contiguous(drafter.norm.astype(mx.bfloat16))
+        me = mx.contiguous(drafter._mask_emb.reshape(2048).astype(mx.bfloat16))
+        shp = mx.contiguous(drafter.sel_hidden_proj.astype(mx.bfloat16))
+        mx.eval(hn, nm, me, shp)
+        ka.extend([hn, nm, me, shp])
+
+        cb_bits = int(drafter.codebook_bits)
+        pred_w = pred_sc = pred_bi = succ_w = succ_sc = succ_bi = LamqPtrView(0, 0)
+        if cb_bits in (4, 8):
+            pw, psc, pbi, _ = drafter._pred_table_q
+            sw, ssc, sbi, _ = drafter._succ_table_q
+            mx.eval(pw, psc, pbi, sw, ssc, sbi)
+            ka.extend([pw, psc, pbi, sw, ssc, sbi])
+            pred_w, pred_sc, pred_bi = mx_ptr_view(pw), mx_ptr_view(psc), mx_ptr_view(pbi)
+            succ_w, succ_sc, succ_bi = mx_ptr_view(sw), mx_ptr_view(ssc), mx_ptr_view(sbi)
+        elif cb_bits == 16:
+            mx.eval(drafter._pred_table_gpu, drafter._succ_table_gpu)
+            ka.extend([drafter._pred_table_gpu, drafter._succ_table_gpu])
+            pred_w = mx_ptr_view(drafter._pred_table_gpu)
+            succ_w = mx_ptr_view(drafter._succ_table_gpu)
+
+        # Wide (131K) or std (65K) draft vocab DenseStage prefix (0 extra weight RAM!)
+        lm = self.model.lm_head
+        w_mats = 0
+        w_rows = 0
+        w_dids_view = LamqPtrView(0, 0)
+        w_knames = (ctypes.c_char_p * 8)()
+        w_sgs = (ctypes.c_uint32 * 8)()
+        w_ntgs = (ctypes.c_uint32 * 8)()
+        use_wide = drafter.use_draft_vocab_candidates == "wide" and lm.can_wide_draft_vocab
+        use_std = drafter.use_draft_vocab_candidates == "std" and (lm.can_wide_draft_vocab or lm.can_draft_vocab)
+        cfg_d = lm._wide_draft_cfg if (use_wide or (use_std and lm._wide_draft_cfg is not None)) else (lm._draft_cfg if use_std else None)
+        if cfg_d is not None:
+            w_mats, w_rows, d_ids = cfg_d
+            d_ids_c = mx.contiguous(d_ids.astype(mx.int32))
+            mx.eval(d_ids_c)
+            ka.append(d_ids_c)
+            w_dids_view = mx_ptr_view(d_ids_c)
+            st = lm._fast_groups[1]["stage"]
+            mpp = _has_mpp()
+            m4 = _is_m4()
+            for t_blk in range(1, 9):
+                if w_rows >= 131072 and mpp:
+                    rps, sg, ntg = (1, 32, 640) if t_blk >= 7 else (2, 32, 320)
+                elif w_rows >= 65536 and mpp:
+                    rps, sg, ntg = 2, 16, 640
+                elif w_rows >= 16384 and mpp:
+                    rps, sg, ntg = 2, 8, 640
+                elif t_blk > 1:
+                    rps, sg, ntg = (2, 4, 40) if m4 and w_rows <= 3072 else (1, 8, 160)
+                else:
+                    rps, sg, ntg = (2, 4, 160) if w_rows <= 3072 else (2, 8, 160)
+                kname, ksrc = emit_dense_stage_metal_source(
+                    st.n, st.fids, t_blk, rps, sg,
+                    stage_rtr=st._stage_rtr, matrix_luts=st._matrix_luts, n_mats_cap=max(32, int(st.n_mats)),
+                )
+                self._compile_extra(kname, ksrc)
+                w_knames[t_blk - 1] = self._keep_str(kname)
+                w_sgs[t_blk - 1] = sg
+                w_ntgs[t_blk - 1] = ntg
+        elif not self._full_lm_bound:
+            return False
+
+        layers_arr = (Q4DF2LayerDesc * 8)()
+        for li, blk in enumerate(drafter.layers):
+            iln = mx.contiguous(blk["input_layernorm"].astype(mx.bfloat16))
+            pln = mx.contiguous(blk["post_attention_layernorm"].astype(mx.bfloat16))
+            qn = mx.contiguous(blk["q_norm"].astype(mx.bfloat16))
+            kn = mx.contiguous(blk["k_norm"].astype(mx.bfloat16))
+            mx.eval(iln, pln, qn, kn)
+            ka.extend([iln, pln, qn, kn])
+            qkv_d = self._describe_df2_tuple(blk["qkv_proj"], ka)
+            kv_d = self._describe_df2_tuple(blk["kv_proj"], ka)
+            o_d = self._describe_df2_tuple(blk["o_proj"], ka)
+            gu_d = self._describe_df2_tuple(blk["gate_up_proj"], ka)
+            dn_d = self._describe_df2_tuple(blk["down_proj"], ka)
+            if any(x is None for x in (qkv_d, kv_d, o_d, gu_d, dn_d)):
+                return False
+            ac_b = mc_b = LamqPtrView(0, 0)
+            ac_p = Q4LinearDesc()
+            mc_p = Q4LinearDesc()
+            if drafter.conv_taps == 2:
+                acb = mx.contiguous(blk["att_conv_base"].astype(mx.bfloat16))
+                mcb = mx.contiguous(blk["mlp_conv_base"].astype(mx.bfloat16))
+                mx.eval(acb, mcb)
+                ka.extend([acb, mcb])
+                ac_b, mc_b = mx_ptr_view(acb), mx_ptr_view(mcb)
+                ac_p = self._describe_df2_tuple(blk["att_conv_proj"], ka)
+                mc_p = self._describe_df2_tuple(blk["mlp_conv_proj"], ka)
+                if ac_p is None or mc_p is None:
+                    return False
+            layers_arr[li] = Q4DF2LayerDesc(
+                mx_ptr_view(iln), mx_ptr_view(pln), mx_ptr_view(qn), mx_ptr_view(kn),
+                qkv_d, kv_d, o_d, gu_d, dn_d, ac_b, ac_p, mc_b, mc_p,
+            )
+
+        desc = Q4DFlash2Desc(
+            int(drafter.n_layers), int(drafter.inter_size), int(drafter.sliding_window),
+            1 if drafter.is_causal else 0, int(drafter.conv_taps), cb_bits,
+            float(drafter.rms_norm_eps), float(drafter.rope_theta),
+            float(drafter.output_multiplier),
+            float(drafter.final_logit_softcapping) if drafter.final_logit_softcapping is not None else 0.0,
+            fc_d, mx_ptr_view(hn), mx_ptr_view(nm), mx_ptr_view(me), mx_ptr_view(shp),
+            pred_w, pred_sc, pred_bi, succ_w, succ_sc, succ_bi,
+            int(w_mats), int(w_rows), w_dids_view, w_knames, w_sgs, w_ntgs, layers_arr,
+        )
+        df2_src = (QWEN4_NATIVE_DIR / "qwen4_dflash2.metal").read_bytes()
+        err = ctypes.create_string_buffer(8192)
+        rc = self.lib.q4_engine_bind_dflash2(self._handle, df2_src, ctypes.byref(desc), err, len(err))
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_bind_dflash2 failed (rc={rc}): {err.value.decode('utf-8', 'replace')}")
+        self.lib.q4_engine_save_archive(self._handle)
+        if self._mtp_weak is not None and self._mtp_weak() is None:
+            self._mtp_keep_alive.clear()
+            self._mtp_bound_id = 0
+        self._df2_keep_alive = ka
+        self._df2_weak = weakref.ref(drafter)
+        self._df2_bound_id = id(drafter)
+        return True
+
+    def _build_df2_cache_desc(self, kv_cache: Any, needed_end: int) -> Q4DF2CacheDesc:
+        target_cap = kv_cache.ring_cap if needed_end > kv_cache.cap else needed_end
+        kv_cache.ensure_capacity(target_cap, batch_size=1)
+        if not getattr(kv_cache, "_native_owned", False):
+            mx.eval(*kv_cache.k, *kv_cache.v)
+            kv_cache._native_owned = True
+        self._sync_dynamic_key(
+            "_last_df2_key",
+            (getattr(kv_cache, "_cache_uid", id(kv_cache)), getattr(kv_cache, "_alloc_gen", 0)),
+        )
+        kr = (LamqPtrView * 8)()
+        vr = (LamqPtrView * 8)()
+        for li in range(kv_cache.n_layers):
+            kr[li] = mx_ptr_view(kv_cache.k[li])
+            vr[li] = mx_ptr_view(kv_cache.v[li])
+        return Q4DF2CacheDesc(
+            int(kv_cache.n_layers), int(kv_cache.seen), int(kv_cache.cap),
+            int(kv_cache.ring_cap), int(kv_cache.rope_delta), kr, vr,
+        )
+
+    def df2_append_kv(self, aux_hidden: mx.array | None, kv_cache: Any, start_pos: int, *, n_keep: int | None = None) -> None:
+        """1-CB Native Metal 4 DFlash2 `append_target_hidden` (`T=1..8`, supports zero-copy `io_aux_off`)."""
+        use_io_aux = aux_hidden is None
+        T = int(n_keep) if n_keep is not None else int(aux_hidden.shape[1])
+        end_pos = start_pos + T
+        cdesc = self._build_df2_cache_desc(kv_cache, end_pos)
+        ah_view = LamqPtrView(0, 0)
+        keep_ah = None
+        if not use_io_aux:
+            assert aux_hidden is not None
+            ah = aux_hidden
+            if ah.dtype != mx.bfloat16:
+                ah = ah.astype(mx.bfloat16)
+                mx.eval(ah)
+            try:
+                ah_view = mx_ptr_view(ah)
+            except (TypeError, ValueError):
+                ah = mx.contiguous(ah)
+                mx.eval(ah)
+                ah_view = mx_ptr_view(ah)
+            keep_ah = ah
+        rc = self.lib.q4_engine_df2_append_kv(
+            self._handle, ctypes.byref(cdesc), ah_view, T, int(start_pos), 1 if use_io_aux else 0,
+        )
+        del keep_ah
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_df2_append_kv failed (rc={rc})")
+        kv_cache.seen = end_pos
+
+    def _df2_anchor_args(self, anchor_id: int, anchor_emb: mx.array | None) -> tuple[int, Any, LamqPtrView, Any]:
+        """Resolve anchor embedding with ZERO MLX ops when GPU embed or BF16 mmap stream is available."""
+        if anchor_emb is None:
+            if self.model.embed._gpu_dense is not None:
+                return 1, None, LamqPtrView(0, 0), None
+            stream = self.model.embed._stream
+            if stream is not None and stream.dtype == "BF16":
+                arr = np.ascontiguousarray(stream.lookup_bits(np.array([[anchor_id]], dtype=np.int64)), dtype=np.uint16)
+                return 0, ctypes.c_void_p(int(arr.ctypes.data)), LamqPtrView(0, 0), arr
+            anchor_emb = self.model.embed.lookup_np(np.array([[anchor_id]], dtype=np.int64))
+        ae = anchor_emb
+        if ae.dtype != mx.bfloat16:
+            ae = ae.astype(mx.bfloat16)
+            mx.eval(ae)
+        try:
+            ae_view = mx_ptr_view(ae)
+        except (TypeError, ValueError):
+            ae = mx.contiguous(ae)
+            mx.eval(ae)
+            ae_view = mx_ptr_view(ae)
+        return 0, ctypes.c_void_p(int(ae_view.ptr)), ae_view, ae
+
+    def df2_propose(
+        self, anchor_id: int, anchor_emb: mx.array | None, kv_cache: Any, blk_len: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """1-CB Native Metal 4 DFlash2 block forward + 131K top-16 + bilinear lattice -> `(cand_np, scores_np)`."""
+        gamma = blk_len - 1
+        cdesc = self._build_df2_cache_desc(kv_cache, kv_cache.seen)
+        use_gpu, cpu_ptr, ae_view, keep = self._df2_anchor_args(anchor_id, anchor_emb)
+        pargs = Q4DF2ProposeArgs(int(blk_len), int(anchor_id), use_gpu, cpu_ptr, ae_view)
+        rc = self.lib.q4_engine_df2_propose(self._handle, ctypes.byref(cdesc), ctypes.byref(pargs))
+        del keep
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_df2_propose failed (rc={rc})")
+        cand_np = np.ctypeslib.as_array(pargs.cand_ids_out)[: gamma * 16].reshape(gamma, 16).astype(np.int64, copy=True)
+        scores_np = np.ctypeslib.as_array(pargs.scores_out)[: gamma * 256].reshape(gamma, 16, 16).astype(np.float32, copy=True)
+        return cand_np, scores_np
+
+    def df2_sync_propose(
+        self,
+        target_cache: "Qwen4CacheMLX | None",
+        kv_cache: Any,
+        anchor_id: int,
+        blk_len: int,
+        *,
+        do_rollback: bool,
+        n_keep: int,
+        start_pos: int,
+        aux_hidden: mx.array | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """FUSED 1-CB target rollback (optional, concurrent!) + df2_append_kv + df2_propose."""
+        gamma = blk_len - 1
+        end_pos = start_pos + n_keep
+        df_cdesc = self._build_df2_cache_desc(kv_cache, end_pos)
+        t_cdesc = None
+        keep_t = None
+        if do_rollback:
+            assert target_cache is not None
+            s_alt = self._s_alt_pool
+            if s_alt is None:
+                raise RuntimeError("Missing native rollback double-buffer state")
+            t_cdesc, keep_t = self._build_cache_desc(target_cache, s_alt, swap_rec=True)
+        use_io_aux = 1 if aux_hidden is None else 0
+        ah_view = LamqPtrView(0, 0)
+        keep_ah = None
+        if aux_hidden is not None:
+            ah = aux_hidden
+            if ah.dtype != mx.bfloat16:
+                ah = ah.astype(mx.bfloat16)
+                mx.eval(ah)
+            try:
+                ah_view = mx_ptr_view(ah)
+            except (TypeError, ValueError):
+                ah = mx.contiguous(ah)
+                mx.eval(ah)
+                ah_view = mx_ptr_view(ah)
+            keep_ah = ah
+        use_gpu, cpu_ptr, _, keep_a = self._df2_anchor_args(anchor_id, None)
+        sargs = Q4DF2SyncProposeArgs(
+            1 if do_rollback else 0,
+            int(n_keep),
+            int(start_pos),
+            int(blk_len),
+            int(anchor_id),
+            use_io_aux,
+            use_gpu,
+            cpu_ptr,
+            ah_view,
+        )
+        rc = self.lib.q4_engine_df2_sync_propose(
+            self._handle,
+            ctypes.byref(t_cdesc) if t_cdesc is not None else None,
+            ctypes.byref(df_cdesc),
+            ctypes.byref(sargs),
+        )
+        del keep_t, keep_a, keep_ah
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_df2_sync_propose failed (rc={rc})")
+        if do_rollback and target_cache is not None:
+            if target_cache.ple_ctx_hist:
+                for li, hist in target_cache.ple_ctx_hist.items():
+                    target_cache.ple_ctx[li] = hist[:, n_keep : n_keep + target_cache.cfg.ngram_size - 1].copy()
+            target_cache.seen_tokens = end_pos
+        if target_cache is not None:
+            target_cache.clear_verify_history()
+        kv_cache.seen = end_pos
+        kv_cache.last_hidden = None
+        cand_np = np.ctypeslib.as_array(sargs.cand_ids_out)[: gamma * 16].reshape(gamma, 16).astype(np.int64, copy=True)
+        scores_np = np.ctypeslib.as_array(sargs.scores_out)[: gamma * 256].reshape(gamma, 16, 16).astype(np.float32, copy=True)
+        return cand_np, scores_np
+
+    @property
+    def last_gpu_ms(self) -> float:
+        return float(self.lib.q4_engine_last_gpu_ms(self._handle)) if self._handle else 0.0
+
+    @property
+    def scratch_bytes(self) -> int:
+        return int(self.lib.q4_engine_scratch_bytes(self._handle)) if self._handle else 0

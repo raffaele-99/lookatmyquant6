@@ -1,6 +1,7 @@
 """DFlash2 parallel block-diffusion speculative drafter for Qwen4 on Apple Silicon MLX."""
 from __future__ import annotations
 
+import itertools
 import json
 import mmap
 import os
@@ -16,6 +17,8 @@ import numpy as np
 from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from ..common.topk import block_topk_indices
 from .cache import _grown_capacity, _pad_capacity
+
+_DF2_CACHE_UID_GEN = itertools.count(1)
 
 QWEN4_DFLASH2_REPO = "incoai/Qwen4-35B-A3B-DFlash2"
 _RING_ROLLBACK_SLACK = 16
@@ -240,11 +243,15 @@ class Qwen4DFlash2CacheMLX:
         self.window = int(window)
         self.ring_cap = self.window + _RING_ROLLBACK_SLACK
         self.cap = min(self.ring_cap, max(64, int(max_seq)))
+        self._cache_uid = next(_DF2_CACHE_UID_GEN)
+        self._alloc_gen = 0
         self.clear()
 
     def clear(self) -> None:
+        self._alloc_gen = getattr(self, "_alloc_gen", 0) + 1
         self.seen = 0
         self.rope_delta = 0
+        self._native_owned = False
         self.last_hidden: mx.array | None = None
         shape = (1, self.n_kv_heads, self.cap, self.head_dim)
         self.k = [mx.zeros(shape, dtype=mx.bfloat16) for _ in range(self.n_layers)]
@@ -265,16 +272,20 @@ class Qwen4DFlash2CacheMLX:
             shape = (batch_size, self.n_kv_heads, self.cap, self.head_dim)
             self.k = [mx.zeros(shape, mx.bfloat16) for _ in range(self.n_layers)]
             self.v = [mx.zeros(shape, mx.bfloat16) for _ in range(self.n_layers)]
+            self._native_owned = False
+            self._alloc_gen += 1
         target = min(self.ring_cap, int(needed))
         if target <= self.cap:
             return
         new_cap = min(self.ring_cap, _grown_capacity(self.cap, target))
         if new_cap < target:
             new_cap = target
+        self._native_owned = False
         for buffers in (self.k, self.v):
             for li in range(self.n_layers):
                 buffers[li] = _pad_capacity(buffers[li], 2, new_cap)
         self.cap = new_cap
+        self._alloc_gen += 1
 
     def append_kv(self, k_list: list[mx.array], v_list: list[mx.array], start_pos: int) -> None:
         """Write committed target-projected K/V into the sliding-window ring."""
@@ -597,6 +608,9 @@ class Qwen4DFlash2MLX:
         del all_weights
         mx.eval(*to_eval)
         mx.clear_cache()
+        self._target = target
+        self._native_checked = False
+        self._native_engine = None
         if target is not None and hasattr(target, "embed"):
             # Pre-cache the mask token embedding once (~4 KB) to skip mmap lookups on mask slots.
             mask_np = np.array([[self.mask_token_id]], dtype=np.int64)
@@ -624,6 +638,19 @@ class Qwen4DFlash2MLX:
             max_seq=max_seq,
         )
 
+    def _get_native_engine(self, target: Any = None):
+        if not self._native_checked:
+            self._native_checked = True
+            tgt = target if target is not None else self._target
+            t_eng = (
+                tgt._get_native_drafter_engine()
+                if (tgt is not None and hasattr(tgt, "_get_native_drafter_engine"))
+                else (tgt._get_native_engine() if (tgt is not None and hasattr(tgt, "_get_native_engine")) else None)
+            )
+            if t_eng is not None and t_eng.bind_dflash2(self):
+                self._native_engine = t_eng
+        return self._native_engine
+
     def project_target_hidden(self, aux_hidden: mx.array) -> mx.array:
         """Project concatenated target-layer features `[B, T, 5*H]` -> `[B, T, H]`."""
         proj = _apply_linear(aux_hidden, self.fc)
@@ -648,6 +675,13 @@ class Qwen4DFlash2MLX:
             aux_hidden = aux_hidden[:, drop:, :]
             pos0 += drop
             t = kv_cache.ring_cap
+        if b == 1 and 1 <= t <= 8:
+            native_eng = self._get_native_engine()
+            if native_eng is not None:
+                native_eng.df2_append_kv(aux_hidden, kv_cache, pos0)
+                assert kv_cache.seen == end_pos
+                return
+        kv_cache._native_owned = False
         ctx = self.project_target_hidden(aux_hidden)
         k_list: list[mx.array] = []
         v_list: list[mx.array] = []
@@ -882,7 +916,7 @@ class Qwen4DFlash2MLX:
     def propose_block(
         self,
         anchor_id: int,
-        anchor_emb: mx.array,
+        anchor_emb: mx.array | None,
         kv_cache: Qwen4DFlash2CacheMLX,
         target: Any,
         *,
@@ -897,6 +931,7 @@ class Qwen4DFlash2MLX:
         short_gate_prob: float = 0.25,
         lookup_cands: list[tuple[int, int, list[int], float]] | None = None,
         meta_out: dict[str, Any] | None = None,
+        fused_sync: tuple[Any, bool, int, int] | tuple[Any, bool, int, int, mx.array | None] | None = None,
     ) -> tuple[list[int], mx.array | None, mx.array | None]:
         """Run one parallel DFlash2 block pass and walk the candidate path selector.
 
@@ -911,14 +946,35 @@ class Qwen4DFlash2MLX:
         if gamma <= 0:
             return [], None, None
 
-        h_draft = self.forward_block(anchor_emb, kv_cache, target=target, block_size=blk_len)
-        pred_hidden = h_draft[:, 1:, :]  # [1, gamma, H]
-        cand_ids, unary_vals = self._topk_candidates(pred_hidden, target)
-        u_mx = mx.random.uniform(shape=(gamma,), key=key) if sampling else None
-        extra_eval = (u_mx,) if u_mx is not None else ()
-        cand_np, scores_np = self._score_lattice(
-            pred_hidden, cand_ids, unary_vals, anchor_id, extra_eval=extra_eval
-        )
+        is_b1 = (anchor_emb is None) or (int(anchor_emb.shape[0]) == 1)
+        native_eng = self._get_native_engine(target) if (is_b1 and blk_len <= 8) else None
+        if native_eng is not None:
+            u_mx = mx.random.uniform(shape=(gamma,), key=key) if sampling else None
+            if fused_sync is not None:
+                if len(fused_sync) == 5:
+                    tgt_cache, do_rb, n_keep, start_pos, aux_hidden = fused_sync
+                else:
+                    tgt_cache, do_rb, n_keep, start_pos = fused_sync
+                    aux_hidden = None
+                cand_np, scores_np = native_eng.df2_sync_propose(
+                    tgt_cache, kv_cache, anchor_id, blk_len,
+                    do_rollback=do_rb, n_keep=n_keep, start_pos=start_pos,
+                    aux_hidden=aux_hidden,
+                )
+            else:
+                cand_np, scores_np = native_eng.df2_propose(anchor_id, anchor_emb, kv_cache, blk_len)
+            if u_mx is not None:
+                mx.eval(u_mx)
+        else:
+            assert anchor_emb is not None
+            h_draft = self.forward_block(anchor_emb, kv_cache, target=target, block_size=blk_len)
+            pred_hidden = h_draft[:, 1:, :]  # [1, gamma, H]
+            cand_ids, unary_vals = self._topk_candidates(pred_hidden, target)
+            u_mx = mx.random.uniform(shape=(gamma,), key=key) if sampling else None
+            extra_eval = (u_mx,) if u_mx is not None else ()
+            cand_np, scores_np = self._score_lattice(
+                pred_hidden, cand_ids, unary_vals, anchor_id, extra_eval=extra_eval
+            )
         do_adapt = bool(adaptive and self.adaptive_verify and gamma > 2)
         is_split = bool(getattr(target, "is_split", False))
 

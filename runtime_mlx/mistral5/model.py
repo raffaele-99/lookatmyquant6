@@ -1853,6 +1853,15 @@ def _resolve_live_idx_policy(prompt_len: int, use_live_kv: bool, live_kv_mode: s
     return prompt_len >= 393216
 
 
+_NEXT_STATE_UID = 0
+
+
+def _alloc_state_uid() -> int:
+    global _NEXT_STATE_UID
+    _NEXT_STATE_UID += 1
+    return _NEXT_STATE_UID
+
+
 @dataclass
 class ModelState:
     position: int = 0
@@ -1868,6 +1877,12 @@ class ModelState:
     live_kv_mode: str = "exact"
     live_idx_enabled: bool = True
     tree_meta: dict | None = None
+    _cache_uid: int = field(default_factory=_alloc_state_uid)
+    _alloc_gen: int = 0
+    _needs_cow_gdp: bool = False
+
+    def _bump_alloc_gen(self) -> None:
+        self._alloc_gen += 1
 
     def check_batch(self, batch):
         for k, v in self.cache.items():
@@ -1888,6 +1903,7 @@ class ModelState:
             if self.live_kv
             else {}
         )
+        self._needs_cow_gdp = True
         return ModelState(
             self.position,
             self.cache.copy(),
@@ -1896,6 +1912,7 @@ class ModelState:
             live_kv_enabled=self.live_kv_enabled,
             live_kv_mode=self.live_kv_mode,
             live_idx_enabled=self.live_idx_enabled,
+            _needs_cow_gdp=True,
         )
 
     def _live_offset_for_key(self, key: str) -> int | None:
@@ -2052,6 +2069,7 @@ class ModelState:
                 live.init_gpu_lru_cache(self.cache, pref)
             flushed_total += n_flush
         if flushed_total > 0:
+            self._bump_alloc_gen()
             mx.clear_cache()
         return flushed_total
 
@@ -2083,6 +2101,8 @@ class ModelState:
                 mx.eval(new_arr)
                 del arr
                 grew = True
+        if grew:
+            self._bump_alloc_gen()
         return grew
 
     def append(self, name, x, fp8=False, block=128):
@@ -2253,6 +2273,60 @@ class _Decoder(_Linears):
         self.graphs = {}
         self._la_predictor = None
         self._la_predictor_built = False
+        self._native_mtp = None
+        self._native_mtp_checked = False
+        self._native_target = None
+        self._native_target_checked = False
+        self._native_draft_head = None
+        self._native_hot_embed = None
+
+    def _get_native_mtp(self):
+        if not self.draft:
+            return None
+        if not self._native_mtp_checked:
+            self._native_mtp_checked = True
+            if mx.default_device() == mx.gpu:
+                try:
+                    from .native import Mistral5NativeMtpEngine, mistral5_native_enabled
+
+                    if mistral5_native_enabled():
+                        eng = Mistral5NativeMtpEngine(
+                            self,
+                            draft_head=self._native_draft_head,
+                            hot_embed=self._native_hot_embed,
+                        )
+                        if eng.active:
+                            self._native_mtp = eng
+                except Exception:
+                    self._native_mtp = None
+        return self._native_mtp
+
+    def _get_native_target(self):
+        if self.draft:
+            return None
+        if not self._native_target_checked:
+            self._native_target_checked = True
+            if mx.default_device() == mx.gpu:
+                try:
+                    from .native import Mistral5NativeTargetEngine, mistral5_native_enabled
+
+                    if mistral5_native_enabled():
+                        eng = Mistral5NativeTargetEngine(
+                            self, draft_head=self._native_draft_head
+                        )
+                        if eng.active:
+                            self._native_target = eng
+                except Exception:
+                    self._native_target = None
+        return self._native_target
+
+    def close_native(self):
+        if self._native_mtp is not None:
+            self._native_mtp.close()
+            self._native_mtp = None
+        if self._native_target is not None:
+            self._native_target.close()
+            self._native_target = None
 
     def norm(self, x, name):
         return _norm(x, self.weights[name + ".weight"], self.c.norm_eps)
@@ -2921,6 +2995,22 @@ class _Decoder(_Linears):
         mrsp_tau: float = 0.45,
     ):
         t = x.shape[1]
+        if not self.draft and x.shape[0] == 1 and 1 <= t <= 8:
+            t_eng = self._get_native_target()
+            if t_eng is not None and t_eng.can_run(x, state):
+                save = state.journal is not None
+                start_pos = int(state.position)
+                h, _ = t_eng.step(
+                    x,
+                    state,
+                    save_delta=save,
+                    mrsp_probs=mrsp_probs,
+                    mrsp_tau=mrsp_tau,
+                    score_mode=0,
+                )
+                if save:
+                    state.journal["__native_target__"] = (t_eng, start_pos)
+                return h
         if self.bank.cache is not None:
             try:
                 if x.shape[0] == 1 and self._can_compile(t, state):
@@ -4222,6 +4312,11 @@ class _Decoder(_Linears):
     def draft_step(self, embeddings, hidden, state):
         state.check_batch(embeddings.shape[0])
         t = embeddings.shape[1]
+        if embeddings.shape[0] == 1 and 1 <= t <= 8:
+            eng = self._get_native_mtp()
+            if eng is not None and eng.can_run(state, t):
+                h_out, _ = eng.draft_step(embeddings, hidden, state, score_mode=0)
+                return h_out
         if self.bank.cache is not None:
             try:
                 if embeddings.shape[0] == 1 and self._can_compile(t, state):
@@ -4268,6 +4363,11 @@ class _Decoder(_Linears):
             return
         state.check_batch(embeddings.shape[0])
         t = embeddings.shape[1]
+        if embeddings.shape[0] == 1 and 1 <= t <= 8:
+            eng = self._get_native_mtp()
+            if eng is not None and eng.can_run(state, t):
+                if eng.kv_only_step(embeddings, hidden, state):
+                    return
         if embeddings.shape[0] == 1 and self._can_compile(t, state):
             live_kv_ref = state.live_kv if self._has_zerosync_live(state) else {}
             live_sig = self._live_kv_sig(live_kv_ref)
@@ -4753,6 +4853,10 @@ class M5RuntimeMLX:
             self.target.bank.reserve_cache(extra_banks=extra_banks)
             self.draft_head = DraftHead.from_runtime(self)
             self.hot_embed = HotEmbedCache.from_runtime(self)
+            self.target._native_draft_head = self.draft_head
+            if self.mtp is not None:
+                self.mtp._native_draft_head = self.draft_head
+                self.mtp._native_hot_embed = self.hot_embed
             self._resources = stack.pop_all()
 
     def _read_rows(self, tokens):
@@ -4942,6 +5046,12 @@ class M5RuntimeMLX:
             if work.journal is None:
                 h = self.target.run(self.embed([candidates[:count]]), state)
                 return h, state
+            nat_entry = work.journal.get("__native_target__")
+            if nat_entry is not None:
+                t_eng, start_pos = nat_entry
+                t_eng.commit_deltas(work, start_pos, count)
+                work.journal = None
+                return h[:, :count], work
             # The DSA caches are append-only. Rewind their logical end,
             # and choose the GDP state and convolution window from that step.
             work.position = state.position + count
@@ -5252,6 +5362,10 @@ class M5RuntimeMLX:
         return info
 
     def close(self):
+        if getattr(self, "target", None) is not None:
+            self.target.close_native()
+        if getattr(self, "mtp", None) is not None:
+            self.mtp.close_native()
         if self.cache is not None:
             self.cache.release_lookahead()
         self._resources.close()
