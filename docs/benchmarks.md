@@ -93,3 +93,19 @@ Upstream commit `2de6663dd2d704337b6eecae820d210734825814` runs the same `24 GB`
 | 4K | `lamq6` (`fc61556`) | 196.8 tok/s | 14.32 tok/s | 11.33 GB | Tie on list item |
 | 16K | Upstream `2de6663` | 177.5 tok/s | 0.98 tok/s | 18.94 GB | Baseline |
 | 16K | `lamq6` (`fc61556`) | 338.5 tok/s | 23.90 tok/s | 11.58 GB | 24/24 (100%) |
+
+## Native Metal 4 Decode
+
+Commit `3a69d2c94fff3dcdab7247e02259186d5dbd5756` adds pure Objective-C++ and Metal 4 decode engines for Qwen4 and Mistral 5 Nano.
+These A/B runs compare the native path against the MLX path on a 24 GB Apple M6 Mac mini.
+
+| Model | Mode | MLX | Native Metal 4 | Speedup | Parity |
+|---|---|---:|---:|---:|---|
+| Qwen4 `11.8 GB` | Plain `T=1` | 34.42 tok/s | 41.70 tok/s | 1.21x | Deterministic |
+| Qwen4 `11.8 GB` | `DFlash2` | 60.47 tok/s | 65.13 tok/s | 1.08x | 96/96 |
+| Qwen4 `11.8 GB` | 32K Sparse `T=1` | 31.8 tok/s | 40.4 tok/s | 1.27x | Exact |
+| Qwen4 `11.8 GB` | 32K Sparse `T=8` | 69.34 ms | 59.88 ms | 1.16x | Exact |
+| Mistral 5 Nano `24 GB` | Plain (`24gb_mac`, warm) | 26.81 tok/s | 29.09 tok/s | 1.09x | 64/64 |
+| Mistral 5 Nano `24 GB` | `mtp_rtr2` (`24gb_mac`, warm) | 24.84 tok/s | 28.45 tok/s | 1.15x | 96/96 |
+| Mistral 5 Nano `24 GB` | Sparse `>2K` (`T=6`, hit) | 82.77 ms | 69.81 ms | 1.19x | Exact |
+| Mistral 5 Nano `24 GB` | Sparse `>2K` (`T=8`, hit) | 100.77 ms | 86.82 ms | 1.16x | Exact |
