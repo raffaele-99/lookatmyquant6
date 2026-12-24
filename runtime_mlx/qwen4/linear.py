@@ -449,8 +449,193 @@ class PackedQwen4EmbedMLX:
         return self.lookup_np(np.array(input_ids, dtype=np.int64))
 
 
+_Q4_CERT4P1_REPACK_K = None
+_Q4_CERT4P1_FULL_K = None
+
+
+def _get_cert4p1_repack_kernel():
+    global _Q4_CERT4P1_REPACK_K
+    if _Q4_CERT4P1_REPACK_K is None:
+        _Q4_CERT4P1_REPACK_K = mx.fast.metal_kernel(
+            name="q4_cert4p1_repack_lm5_2048",
+            input_names=["codes_u32", "scales_f16", "lut32_f16", "n_rows_u"],
+            output_names=["hi4_u32", "lo1_u32", "r2_f16"],
+            source="""
+                uint row = threadgroup_position_in_grid.x;
+                uint g   = thread_position_in_threadgroup.x; // 0..63 (each handles 32 cols = 5 uint32s)
+                if (row >= n_rows_u[0]) return;
+                threadgroup float tg_lut[32];
+                threadgroup float tg_mid[16];
+                if (g < 32u) tg_lut[g] = (float)lut32_f16[g];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (g < 16u) tg_mid[g] = 0.5f * (tg_lut[g * 2u] + tg_lut[g * 2u + 1u]);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const device uint* p = codes_u32 + (ulong)row * 320ul + (ulong)g * 5ul;
+                uint w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3], w4 = p[4];
+                uint c[32] = {
+                    w0 & 31u, (w0 >> 5u) & 31u, (w0 >> 10u) & 31u, (w0 >> 15u) & 31u,
+                    (w0 >> 20u) & 31u, (w0 >> 25u) & 31u, ((w0 >> 30u) | (w1 << 2u)) & 31u, (w1 >> 3u) & 31u,
+                    (w1 >> 8u) & 31u, (w1 >> 13u) & 31u, (w1 >> 18u) & 31u, (w1 >> 23u) & 31u,
+                    ((w1 >> 28u) | (w2 << 4u)) & 31u, (w2 >> 1u) & 31u, (w2 >> 6u) & 31u, (w2 >> 11u) & 31u,
+                    (w2 >> 16u) & 31u, (w2 >> 21u) & 31u, (w2 >> 26u) & 31u, ((w2 >> 31u) | (w3 << 1u)) & 31u,
+                    (w3 >> 4u) & 31u, (w3 >> 9u) & 31u, (w3 >> 14u) & 31u, (w3 >> 19u) & 31u,
+                    (w3 >> 24u) & 31u, ((w3 >> 29u) | (w4 << 3u)) & 31u, (w4 >> 2u) & 31u, (w4 >> 7u) & 31u,
+                    (w4 >> 12u) & 31u, (w4 >> 17u) & 31u, (w4 >> 22u) & 31u, (w4 >> 27u) & 31u
+                };
+                uint lo = 0u;
+                float sq = 0.0f;
+                device uint* dst_hi = hi4_u32 + (ulong)row * 256ul + (ulong)g * 4ul;
+                #pragma unroll
+                for (uint q = 0u; q < 4u; ++q) {
+                    uint h_word = 0u;
+                    #pragma unroll
+                    for (uint i = 0u; i < 8u; ++i) {
+                        uint idx = q * 8u + i;
+                        uint v = c[idx];
+                        uint h4 = v >> 1u;
+                        h_word |= (h4 << (i * 4u));
+                        lo |= ((v & 1u) << idx);
+                        float diff = tg_lut[v] - tg_mid[h4];
+                        sq = fma(diff, diff, sq);
+                    }
+                    dst_hi[q] = h_word;
+                }
+                lo1_u32[(ulong)row * 64ul + g] = lo;
+                float s_sg = simd_sum(sq);
+                threadgroup float red[2];
+                if ((g & 31u) == 0u) red[g >> 5u] = s_sg;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (g == 0u) {
+                    float r2 = sqrt(red[0] + red[1]) * abs((float)scales_f16[row]) * 1.002f;
+                    r2_f16[row] = (half)r2;
+                }
+            """,
+        )
+    return _Q4_CERT4P1_REPACK_K
+
+
+def _get_cert4p1_full_kernel():
+    global _Q4_CERT4P1_FULL_K
+    if _Q4_CERT4P1_FULL_K is None:
+        _Q4_CERT4P1_FULL_K = mx.fast.metal_kernel(
+            name="q4_cert4p1_full_2048_f32",
+            input_names=["x_rot_f16", "hi4_u32", "lo1_u32", "scales_f16", "lut32_f16", "mat_ends_u", "meta_u"],
+            output_names=["y_f32"],
+            source="""
+                // Grid: (total_rows / 4, T, 1), TG: (128, 1, 1) -> 4 SGs, 1 row/SG, 64 cols/lane!
+                uint tid = thread_position_in_threadgroup.x;
+                uint sg = tid >> 5u;
+                uint lane = tid & 31u;
+                uint row = threadgroup_position_in_grid.x * 4u + sg;
+                uint t = threadgroup_position_in_grid.y;
+                uint M = meta_u[0];
+                uint T = meta_u[1];
+                uint n_mats = meta_u[2];
+                threadgroup float tg_lut[32];
+                if (tid < 32u) tg_lut[tid] = (float)lut32_f16[tid];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (row >= M || t >= T) return;
+                uint mi = 0u;
+                while (mi + 1u < n_mats && row >= mat_ends_u[mi]) mi++;
+                const device half4* xp = (const device half4*)(x_rot_f16 + ((ulong)mi * T + t) * 2048ul + lane * 64u);
+                const device uint4* hp = (const device uint4*)(hi4_u32 + (ulong)row * 256ul) + lane * 2u;
+                const uint2 lo = ((const device uint2*)(lo1_u32 + (ulong)row * 64ul))[lane];
+                const uint4 ha = hp[0], hb = hp[1];
+                const uint hw[8] = {ha.x, ha.y, ha.z, ha.w, hb.x, hb.y, hb.z, hb.w};
+                float4 acc = float4(0.0f);
+                #pragma unroll
+                for (uint w = 0u; w < 8u; ++w) {
+                    uint h = hw[w];
+                    uint lb = (w < 4u) ? (lo.x >> (w * 8u)) : (lo.y >> ((w - 4u) * 8u));
+                    float4 w0 = float4(
+                        tg_lut[((h & 15u) << 1u) | (lb & 1u)],
+                        tg_lut[(((h >> 4u) & 15u) << 1u) | ((lb >> 1u) & 1u)],
+                        tg_lut[(((h >> 8u) & 15u) << 1u) | ((lb >> 2u) & 1u)],
+                        tg_lut[(((h >> 12u) & 15u) << 1u) | ((lb >> 3u) & 1u)]
+                    );
+                    float4 w1 = float4(
+                        tg_lut[(((h >> 16u) & 15u) << 1u) | ((lb >> 4u) & 1u)],
+                        tg_lut[(((h >> 20u) & 15u) << 1u) | ((lb >> 5u) & 1u)],
+                        tg_lut[(((h >> 24u) & 15u) << 1u) | ((lb >> 6u) & 1u)],
+                        tg_lut[(((h >> 28u) & 15u) << 1u) | ((lb >> 7u) & 1u)]
+                    );
+                    acc = fma(float4(xp[w * 2u + 0u]), w0, acc);
+                    acc = fma(float4(xp[w * 2u + 1u]), w1, acc);
+                }
+                float res = simd_sum((acc.x + acc.y) + (acc.z + acc.w)) * (float)scales_f16[row];
+                if (lane == 0u) y_f32[(ulong)t * M + row] = res;
+            """,
+        )
+    return _Q4_CERT4P1_FULL_K
+
+
+class Cert4p1TailMLX:
+    """In-place 4+1 bitplane split of Qwen4 `lm5` tail buckets (`b8..b11`, 231,660 rows, 0 B extra weight RAM)."""
+
+    def __init__(
+        self,
+        tail_buckets: list[dict[str, Any]],
+        lut_lm5: mx.array,
+        full_order: np.ndarray,
+        prefix_rows: int,
+    ):
+        self.n_mats = len(tail_buckets)
+        self.mat_rows = [int(b["m"]) for b in tail_buckets]
+        self.total_rows = int(sum(self.mat_rows))
+        self.prefix_rows = int(prefix_rows)
+        self.lut32 = mx.contiguous(lut_lm5.reshape(-1).astype(mx.float16))
+        self.s_in = mx.contiguous(mx.stack([b["s_in"].astype(mx.float32) for b in tail_buckets], axis=0))
+        self.scales = mx.contiguous(mx.concatenate([b["scales"].astype(mx.float16).reshape(-1) for b in tail_buckets], axis=0))
+
+        # Repack each tail bucket on GPU and immediately release its original 5-bit `codes` -> 0 B net extra weight RAM!
+        repack_k = _get_cert4p1_repack_kernel()
+        hi_parts, lo_parts, r2_parts = [], [], []
+        for b in tail_buckets:
+            m_b = int(b["m"])
+            cw = _u32_view(b["codes"], m_b).reshape(-1)
+            sc = b["scales"].astype(mx.float16).reshape(-1)
+            hi_b, lo_b, r2_b = repack_k(
+                inputs=[cw, sc, self.lut32, _u32(m_b)],
+                grid=(m_b * 64, 1, 1),
+                threadgroup=(64, 1, 1),
+                output_shapes=[(m_b, 256), (m_b, 64), (m_b,)],
+                output_dtypes=[mx.uint32, mx.uint32, mx.float16],
+            )
+            mx.eval(hi_b, lo_b, r2_b)
+            for key in ("codes", "scales", "s_in", "lut"):
+                b.pop(key, None)
+            hi_parts.append(hi_b)
+            lo_parts.append(lo_b)
+            r2_parts.append(r2_b)
+        self.hi4 = mx.contiguous(mx.concatenate(hi_parts, axis=0))
+        self.lo1 = mx.contiguous(mx.concatenate(lo_parts, axis=0))
+        self.r2_norm = mx.contiguous(mx.concatenate(r2_parts, axis=0))
+        del hi_parts, lo_parts, r2_parts
+
+        ends = np.cumsum(self.mat_rows, dtype=np.uint32)
+        self.mat_ends = mx.array(ends, dtype=mx.uint32)
+        self.top_to_vocab = mx.array(full_order[:prefix_rows].astype(np.int32), dtype=mx.int32)
+        self.tail_to_vocab = mx.array(full_order[prefix_rows:].astype(np.int32), dtype=mx.int32)
+        mx.eval(self.lut32, self.s_in, self.scales, self.hi4, self.lo1, self.r2_norm, self.mat_ends, self.top_to_vocab, self.tail_to_vocab)
+
+    def matmul_rotated_f16(self, x_rot_f16: mx.array, T: int, n_mats: int | None = None) -> mx.array:
+        """Exact 5-bit FP32 logits for the first `n_mats` tail buckets (`x_rot_f16: [n_mats, T, 2048]`)."""
+        nm = self.n_mats if n_mats is None else int(n_mats)
+        m_sub = int(sum(self.mat_rows[:nm]))
+        k = _get_cert4p1_full_kernel()
+        grid_x = ((m_sub + 3) // 4) * 128
+        return k(
+            inputs=[x_rot_f16, self.hi4, self.lo1, self.scales, self.lut32, self.mat_ends, _u32(m_sub, T, nm)],
+            grid=(grid_x, T, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(T, m_sub)],
+            output_dtypes=[mx.float32],
+        )[0]
+
+
 class PackedQwen4LMHeadMLX:
-    """Bucketed 248K `lm_head` fused into ONE Metal 4 `DenseStage` launch (+ tiny FP16 special-token slice)."""
+    """Bucketed 248K `lm_head` fused into ONE Metal 4 `DenseStage` launch (+ optional in-place `Cert4p1` tail)."""
 
     def __init__(self, packed_dir: Path, luts: dict[str, mx.array], fast_luts: dict[str, mx.array]):
         self.meta = json.loads((packed_dir / "head_meta.json").read_text())
@@ -459,6 +644,7 @@ class PackedQwen4LMHeadMLX:
         self._draft_cfg: tuple[int, int, mx.array] | None = None
         self._draft_ids_np: np.ndarray | None = None
         self._repacked_q: tuple[mx.array, mx.array, mx.array, int] | None = None
+        self._cert4p1: Cert4p1TailMLX | None = None
         st = mx.load(str(packed_dir / "head_packed.safetensors"))
         self.buckets: list[dict[str, Any]] = []
         order_parts = []
@@ -516,7 +702,23 @@ class PackedQwen4LMHeadMLX:
             self._fast_groups = []
             return
 
-        # Fuse ALL contiguous eligible quantized buckets into ONE Metal 4 DenseStage launch!
+        # Certified 4+1 in-place bitplane split on `lm5` tail buckets (`b8..b11`, 0 B extra weight RAM!):
+        # Keeps buckets `b0..b7` (top 16,660 tokens, 25.6 MB) in exact `DenseStage` and splits tail `lm5`
+        # buckets into coalesced 4-bit `hi4` + 1-bit `lo1` + FP16 `r2_norm` (+0.44 MB).
+        use_cert4p1 = (
+            os.environ.get("LAMQ_QWEN4_CERT4P1", "1").strip().lower() not in ("0", "false", "no", "off")
+            and mx.default_device() == mx.gpu
+            and self.D == 2048
+            and len(self.buckets) >= 9
+            and self.buckets[0]["fmt"] == "fp16"
+            and all(_can_use_dense_stage_mx(b["fmt"], self.D) for b in self.buckets[1:])
+            and all(b["fmt"] == "lm5" and "lut" not in b for b in self.buckets[8:])
+            and "lm5" in luts
+        )
+        prefix_buckets = self.buckets[:8] if use_cert4p1 else self.buckets
+        tail_buckets = self.buckets[8:] if use_cert4p1 else []
+
+        # Fuse ALL contiguous eligible quantized prefix buckets into ONE Metal 4 DenseStage launch!
         self._fast_groups: list[dict[str, Any]] = []
         cur_q: list[dict[str, Any]] = []
 
@@ -540,13 +742,16 @@ class PackedQwen4LMHeadMLX:
                     bucket.pop(key, None)
             cur_q.clear()
 
-        for b in self.buckets:
+        for b in prefix_buckets:
             if _can_use_dense_stage_mx(b["fmt"], self.D):
                 cur_q.append(b)
             else:
                 _flush()
                 self._fast_groups.append({"kind": "single", "bucket": b})
         _flush()
+        if tail_buckets:
+            prefix_rows = int(sum(int(b["m"]) for b in prefix_buckets))
+            self._cert4p1 = Cert4p1TailMLX(tail_buckets, luts["lm5"], full_order, prefix_rows)
         mx.eval(self.inv_perm)
 
         def _build_draft_cfg(n_bk: int) -> tuple[int, int, mx.array, np.ndarray] | None:
@@ -559,7 +764,11 @@ class PackedQwen4LMHeadMLX:
             ):
                 return None
             stage_mats = n_bk - 1
-            stage_rows = sum(self._fast_groups[1]["bucket_rows"][:stage_mats])
+            if self._cert4p1 is not None:
+                all_rows = self._fast_groups[1]["bucket_rows"] + self._cert4p1.mat_rows
+                stage_rows = sum(all_rows[:stage_mats])
+            else:
+                stage_rows = sum(self._fast_groups[1]["bucket_rows"][:stage_mats])
             total_draft = int(self._fast_groups[0]["bucket"]["m"]) + stage_rows
             draft_ids_np = full_order[:total_draft].copy()
             d_ids = mx.array(draft_ids_np, dtype=mx.int32)
@@ -595,6 +804,19 @@ class PackedQwen4LMHeadMLX:
     def draft_vocab_ids_np(self) -> np.ndarray | None:
         return self._draft_ids_np if self.can_draft_vocab else None
 
+    def _rht2048_multi(self, x2: mx.array, s_mat: mx.array, T: int) -> mx.array:
+        nm = int(s_mat.shape[0])
+        if self.D == 2048 and x2.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
+            return _q4_rht2048_multi_k(
+                inputs=[x2, s_mat, _u32(T)],
+                grid=(nm * T * 256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(nm, T, 2048)],
+                output_dtypes=[mx.float16],
+            )[0]
+        x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (T, nm, self.D))
+        return _rot_apply_vec(x_tnm, s_mat, transpose=False).transpose(1, 0, 2).astype(mx.float16)
+
     def draft_logits(self, x: mx.array, *, wide: bool = False) -> tuple[mx.array, mx.array]:
         """Fast small-T (`T=1..8`) draft-only logits over the top frequency buckets (zero inv_perm, zero extra weight RAM)."""
         cfg = self._wide_draft_cfg if (wide and self._wide_draft_cfg is not None) else self._draft_cfg
@@ -611,18 +833,24 @@ class PackedQwen4LMHeadMLX:
             bk0["m"], self.D, s_in=bk0.get("s_in"),
         )
         g1 = self._fast_groups[1]
-        s_sub = g1["s_in"][:stage_mats]
-        if self.D == 2048 and x2.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
-            xr = _q4_rht2048_multi_k(
-                inputs=[x2, s_sub, _u32(T)],
-                grid=(stage_mats * T * 256, 1, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[(stage_mats, T, 2048)],
-                output_dtypes=[mx.float16],
-            )[0]
-        else:
-            x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (T, stage_mats, self.D))
-            xr = _rot_apply_vec(x_tnm, s_sub, transpose=False).transpose(1, 0, 2).astype(mx.float16)
+        if self._cert4p1 is not None:
+            p_mats = int(g1["n_mats"])
+            n_pre = min(stage_mats, p_mats)
+            n_tail = max(0, stage_mats - p_mats)
+            xr_p = self._rht2048_multi(x2, g1["s_in"][:n_pre], T)
+            if n_pre == p_mats:
+                y1 = g1["stage"].matmul_rotated_f16(xr_p, T)
+            else:
+                r_pre = sum(g1["bucket_rows"][:n_pre])
+                y1 = g1["stage"].matmul_rotated_f16_prefix(xr_p, n_pre, r_pre, tokens=T)
+            parts = [y0.astype(mx.float32), y1]
+            if n_tail > 0:
+                xr_t = self._rht2048_multi(x2, self._cert4p1.s_in[:n_tail], T)
+                parts.append(self._cert4p1.matmul_rotated_f16(xr_t, T, n_mats=n_tail))
+            y = mx.concatenate(parts, axis=-1)
+            return y.reshape(*orig, y.shape[-1]), d_ids
+
+        xr = self._rht2048_multi(x2, g1["s_in"][:stage_mats], T)
         y1 = g1["stage"].matmul_rotated_f16_prefix(xr, stage_mats, stage_rows, tokens=T)
         y = mx.concatenate([y0.astype(mx.float32), y1], axis=-1)
         return y.reshape(*orig, y.shape[-1]), d_ids
@@ -637,22 +865,10 @@ class PackedQwen4LMHeadMLX:
         orig = x.shape[:-1]
         x2 = x.reshape(-1, self.D)
         T = x2.shape[0]
-        is_gpu = mx.default_device() == mx.gpu
         parts = []
         for g in self._fast_groups:
             if g["kind"] == "stage":
-                nm = g["n_mats"]
-                if self.D == 2048 and x2.dtype == mx.bfloat16 and is_gpu:
-                    xr = _q4_rht2048_multi_k(
-                        inputs=[x2, g["s_in"], _u32(T)],
-                        grid=(nm * T * 256, 1, 1),
-                        threadgroup=(256, 1, 1),
-                        output_shapes=[(nm, T, 2048)],
-                        output_dtypes=[mx.float16],
-                    )[0]
-                else:
-                    x_tnm = mx.broadcast_to(mx.expand_dims(x2, axis=1), (T, nm, self.D))
-                    xr = _rot_apply_vec(x_tnm, g["s_in"], transpose=False).transpose(1, 0, 2).astype(mx.float16)
+                xr = self._rht2048_multi(x2, g["s_in"], T)
                 parts.append(g["stage"].matmul_rotated_f16(xr, T))
             else:
                 b = g["bucket"]
@@ -662,11 +878,15 @@ class PackedQwen4LMHeadMLX:
                     b["m"], self.D, s_in=b.get("s_in"),
                 )
                 parts.append(yb.astype(mx.float32))
+        if self._cert4p1 is not None:
+            xr_t = self._rht2048_multi(x2, self._cert4p1.s_in, T)
+            parts.append(self._cert4p1.matmul_rotated_f16(xr_t, T))
         y = mx.concatenate(parts, axis=-1)[:, self.inv_perm]
         return y.reshape(*orig, self.V)
 
 
 __all__ = [
+    "Cert4p1TailMLX",
     "FusedDenseStageMLX",
     "PackedQwen4EmbedMLX",
     "PackedQwen4LMHeadMLX",

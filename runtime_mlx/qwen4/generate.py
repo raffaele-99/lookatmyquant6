@@ -55,12 +55,12 @@ _DRAFT_ID_MAPS: "weakref.WeakKeyDictionary[Any, dict[int, int]]" = weakref.WeakK
 
 
 def _draw_uniforms_np(n: int, key: mx.array | None) -> np.ndarray:
-    """Draw `n` uniform float32 values in [0, 1) without MLX dispatch overhead when unseeded."""
+    """Draw `n` uniform float32 values in [0, 1) without GPU dispatch overhead."""
     if n <= 0:
         return np.empty((0,), dtype=np.float32)
     if key is None:
         return np.random.random(n).astype(np.float32)
-    u = mx.random.uniform(shape=(n,), key=key)
+    u = mx.random.uniform(shape=(n,), key=key, stream=mx.cpu)
     mx.eval(u)
     return np.asarray(u, dtype=np.float32)
 
@@ -392,79 +392,99 @@ def _draft_block_native_mtp(
     cum_conf_val = 1.0
     nat_q_sel: list[float] = []
     nat_q_rows: list[tuple[int, np.ndarray, np.ndarray]] = []
+    has_j0_lookup = bool(valid_lookup or (short_cand is not None and short_local_idx is not None))
+    can_1cb_mtp_samp = bool(sampling and getattr(nat_eng, "_has_cert4p1", False) and 1 <= int(top_k) <= 64 and float(temp) > 0.0)
     for j in range(k_max):
-        if j == 0:
-            lg_np, top2 = nat_eng.mtp_step_fast(
+        if can_1cb_mtp_samp and not (j == 0 and has_j0_lookup):
+            u_j = float(_draw_uniforms_np(1, next_key() if next_key is not None else None)[0])
+            tok_int, p1, qc, q_full_ids, q_row_prs = nat_eng.mtp_step_sample(
                 t_d,
-                None if h_cur_io_row is not None else h_cur,
+                (None if h_cur_io_row is not None else h_cur) if j == 0 else None,
                 d_kv,
-                row_off=(h_cur_io_row or 0),
+                row_off=(h_cur_io_row or 0) if j == 0 else 0,
                 rope_delta=rope_delta,
                 logits_mode=2,
-                compute_top2=(not sampling),
+                temp=temp,
+                top_p=top_p,
+                top_k=top_k,
+                u_val=u_j,
             )
+            meta["steps_run"] += 1
+            l1, l2, p2 = 0, 0, 0.0
+            lg_np = None
         else:
-            lg_np, top2 = nat_eng.mtp_step_fast(
-                t_d, None, d_kv, row_off=0, rope_delta=rope_delta, logits_mode=2,
-                compute_top2=(not sampling),
-            )
-        meta["steps_run"] += 1
-        out_v = int(lg_np.shape[1])
-        if sampling:
-            u_j = _draw_uniforms_np(1, next_key() if next_key is not None else None)
-            tok_loc, prob_sel, q_cnt, q_ids_loc, q_prs = nat_eng.sample_io_logits(
-                1, out_v, temp=temp, top_p=top_p, top_k=top_k, u_arr=u_j,
-                inclusive_top_p=True, write_sparse_q=True,
-            )
-            l1 = int(tok_loc[0])
-            p1 = float(prob_sel[0])
-            l2, p2 = l1, 0.0
-            tok_int = int(d_vids_np[l1])
-            assert q_cnt is not None and q_ids_loc is not None and q_prs is not None
-            qc = int(q_cnt[0])
-            if qc <= 1024:
-                q_full_ids = d_vids_u32[q_ids_loc[0, :qc]]
-                q_row_prs = q_prs[0, :qc].copy()
+            if j == 0:
+                lg_np, top2 = nat_eng.mtp_step_fast(
+                    t_d,
+                    None if h_cur_io_row is not None else h_cur,
+                    d_kv,
+                    row_off=(h_cur_io_row or 0),
+                    rope_delta=rope_delta,
+                    logits_mode=2,
+                    compute_top2=(not sampling),
+                )
             else:
-                # Rare >1024 flat distribution in draft vocab: build exact subset row on CPU
-                row_f = lg_np[0].astype(np.float64)
-                mx_r = float(row_f.max())
-                z_r = (row_f - mx_r) / float(temp)
-                if 0 < top_k < out_v:
-                    ord_r = np.argsort(-z_r, kind="stable")[:top_k]
-                    e_r = np.exp(z_r[ord_r])
-                    pr_r = e_r / e_r.sum()
-                    if 0.0 < top_p < 1.0:
-                        prior = np.concatenate([[0.0], np.cumsum(pr_r[:-1])])
-                        keep = prior <= top_p
-                        keep[0] = True
-                        pr_r = np.where(keep, pr_r, 0.0)
-                        pr_r /= pr_r.sum()
-                    q_full_ids = d_vids_u32[ord_r]
-                    q_row_prs = pr_r.astype(np.float32)
-                    qc = int(ord_r.size)
+                lg_np, top2 = nat_eng.mtp_step_fast(
+                    t_d, None, d_kv, row_off=0, rope_delta=rope_delta, logits_mode=2,
+                    compute_top2=(not sampling),
+                )
+            meta["steps_run"] += 1
+            out_v = int(lg_np.shape[1])
+            if sampling:
+                u_j = _draw_uniforms_np(1, next_key() if next_key is not None else None)
+                tok_loc, prob_sel, q_cnt, q_ids_loc, q_prs = nat_eng.sample_io_logits(
+                    1, out_v, temp=temp, top_p=top_p, top_k=top_k, u_arr=u_j,
+                    inclusive_top_p=True, write_sparse_q=True,
+                )
+                l1 = int(tok_loc[0])
+                p1 = float(prob_sel[0])
+                l2, p2 = l1, 0.0
+                tok_int = int(d_vids_np[l1])
+                assert q_cnt is not None and q_ids_loc is not None and q_prs is not None
+                qc = int(q_cnt[0])
+                if qc <= 1024:
+                    q_full_ids = d_vids_u32[q_ids_loc[0, :qc]]
+                    q_row_prs = q_prs[0, :qc].copy()
                 else:
-                    e_r = np.exp(z_r)
-                    pr_r = e_r / e_r.sum()
-                    if 0.0 < top_p < 1.0:
-                        ord_r = np.argsort(-z_r, kind="stable")
-                        pr_ord = pr_r[ord_r]
-                        prior = np.concatenate([[0.0], np.cumsum(pr_ord[:-1])])
-                        keep = prior <= top_p
-                        keep[0] = True
-                        n_k = int(keep.sum())
-                        pr_k = pr_ord[:n_k]
-                        pr_k = pr_k / pr_k.sum()
-                        q_full_ids = d_vids_u32[ord_r[:n_k]]
-                        q_row_prs = pr_k.astype(np.float32)
-                        qc = n_k
-                    else:
-                        q_full_ids = d_vids_u32
+                    # Rare >1024 flat distribution in draft vocab: build exact subset row on CPU
+                    row_f = lg_np[0].astype(np.float64)
+                    mx_r = float(row_f.max())
+                    z_r = (row_f - mx_r) / float(temp)
+                    if 0 < top_k < out_v:
+                        ord_r = np.argsort(-z_r, kind="stable")[:top_k]
+                        e_r = np.exp(z_r[ord_r])
+                        pr_r = e_r / e_r.sum()
+                        if 0.0 < top_p < 1.0:
+                            prior = np.concatenate([[0.0], np.cumsum(pr_r[:-1])])
+                            keep = prior <= top_p
+                            keep[0] = True
+                            pr_r = np.where(keep, pr_r, 0.0)
+                            pr_r /= pr_r.sum()
+                        q_full_ids = d_vids_u32[ord_r]
                         q_row_prs = pr_r.astype(np.float32)
-                        qc = out_v
-        else:
-            l1, p1, l2, p2 = top2
-            tok_int = int(d_vids_np[l1])
+                        qc = int(ord_r.size)
+                    else:
+                        e_r = np.exp(z_r)
+                        pr_r = e_r / e_r.sum()
+                        if 0.0 < top_p < 1.0:
+                            ord_r = np.argsort(-z_r, kind="stable")
+                            pr_ord = pr_r[ord_r]
+                            prior = np.concatenate([[0.0], np.cumsum(pr_ord[:-1])])
+                            keep = prior <= top_p
+                            keep[0] = True
+                            n_k = int(keep.sum())
+                            pr_k = pr_ord[:n_k]
+                            pr_k = pr_k / pr_k.sum()
+                            q_full_ids = d_vids_u32[ord_r[:n_k]]
+                            q_row_prs = pr_k.astype(np.float32)
+                            qc = n_k
+                        else:
+                            q_full_ids = d_vids_u32
+                            q_row_prs = pr_r.astype(np.float32)
+                            qc = out_v
+            else:
+                l1, p1, l2, p2 = top2
+                tok_int = int(d_vids_np[l1])
         if j == 0 and want_tree:
             step0_top2 = (int(d_vids_np[l2]), float(p2))
 

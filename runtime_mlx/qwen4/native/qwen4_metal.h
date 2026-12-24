@@ -110,8 +110,8 @@ typedef struct {
 typedef struct {
     uint32_t vocab_size;
     uint32_t m0;               /* bucket 0 rows (e.g., 276) */
-    uint32_t m1;               /* DenseStage total rows (e.g., 248044) */
-    uint32_t n_mats;           /* DenseStage n_mats (e.g., 11) */
+    uint32_t m1;               /* DenseStage total rows (prefix 16384 when Cert4p1 enabled, else 248044) */
+    uint32_t n_mats;           /* DenseStage n_mats (prefix 7 when Cert4p1 enabled, else 11) */
     int32_t b0_is_bf16;        /* 1 = bf16, 0 = fp16 */
     LamqPtrView b0_dense;
     LamqPtrView s_in;          /* [n_mats, 2048] f32 */
@@ -125,6 +125,19 @@ typedef struct {
     const char *stage_kname[8];
     uint32_t stage_sg[8];
     uint32_t stage_ntg[8];
+    /* Optional Certified 4+1 tail buckets (`b8..b11`, 231,660 rows, 0 B extra weight RAM!) */
+    uint32_t tail_n_mats;      /* 0 = disabled, else e.g. 4 */
+    uint32_t tail_m;           /* total tail rows (e.g. 231660) */
+    uint32_t tail_mat_rows[8]; /* per-tail-mat row counts */
+    LamqPtrView tail_hi4;      /* [tail_m, 256] u32 */
+    LamqPtrView tail_lo1;      /* [tail_m, 64] u32 */
+    LamqPtrView tail_scales;   /* [tail_m] f16 */
+    LamqPtrView tail_r2;       /* [tail_m] f16 */
+    LamqPtrView tail_lut32;    /* [32] f16 */
+    LamqPtrView tail_s_in;     /* [tail_n_mats, 2048] f32 */
+    LamqPtrView tail_mat_ends; /* [tail_n_mats] u32 */
+    LamqPtrView top_to_vocab;  /* [m0 + m1] i32 */
+    LamqPtrView tail_to_vocab; /* [tail_m] i32 */
 } Q4LMHeadDesc;
 
 typedef struct {
@@ -187,6 +200,17 @@ typedef struct {
     uint32_t tree_child_counts[8];
     int32_t  tree_gdn_anc[24];  /* [8, 3] signed ancestor indices for 4-tap GDN conv */
     uint32_t argmax_out[8];     /* output: top-1 token ID per row when compute_argmax != 0 */
+    /* 1-CB Fused Cert4p1 Sampling (`sample_mode == 1` for 1 <= top_k <= 64, ZERO 248K scatter & ZERO 2nd CB!) */
+    uint32_t sample_mode;       /* 0 = off, 1 = 1-CB fused Cert4p1 top_k<=64 sample (+ optional sparse q in io_topk) */
+    uint32_t sample_top_k;      /* 1..64 */
+    uint32_t sample_write_q;    /* 1 = populate io_topk_ids[T, 64] & io_topk_probs[T, 64] */
+    float    sample_temp;
+    float    sample_top_p;
+    float    sample_min_p;
+    float    sample_u[8];
+    uint32_t sample_tok_out[8];
+    float    sample_prob_out[8];
+    uint32_t sample_q_cnt_out[8];
 } Q4ForwardArgs;
 
 Q4NativeEngine *q4_engine_create(
@@ -220,6 +244,8 @@ void *q4_engine_io_logits_ptr(Q4NativeEngine *eng);
 void *q4_engine_io_wide_ptr(Q4NativeEngine *eng);
 void *q4_engine_io_final_ptr(Q4NativeEngine *eng);
 void *q4_engine_io_aux_ptr(Q4NativeEngine *eng, uint32_t n_slots);
+void *q4_engine_io_topk_ids_ptr(Q4NativeEngine *eng);
+void *q4_engine_io_topk_probs_ptr(Q4NativeEngine *eng);
 typedef struct {
     LamqPtrView norm_emb;      /* [2048] bf16 */
     LamqPtrView norm_hid;      /* [8192] bf16 */
@@ -227,8 +253,10 @@ typedef struct {
     Q4LinearDesc fc_hid;       /* [2048, 2048] Q8 or BF16 */
     Q4LayerDesc layer;         /* 1 full-attention QSA + 256-expert MoE layer */
     Q4HCDesc final_mixer;      /* hyper_connection_mixer */
-    uint32_t draft_stage_mats; /* 0 = disabled, else e.g. 9 (65K draft vocab) */
-    uint32_t draft_stage_rows; /* e.g. 65536 */
+    uint32_t draft_stage_mats; /* 0 = disabled, else e.g. 9 (or 7 prefix when Cert4p1 enabled) */
+    uint32_t draft_stage_rows; /* e.g. 65536 (or 16384 prefix when Cert4p1 enabled) */
+    uint32_t draft_tail_mats;  /* 0 = none, else e.g. 2 (b8..b9 = 49,152 rows for 65K draft) */
+    uint32_t draft_tail_rows;  /* e.g. 49152 */
     const char *draft_stage_kname[8];
     uint32_t draft_stage_sg[8];
     uint32_t draft_stage_ntg[8];
@@ -267,6 +295,17 @@ typedef struct {
     LamqPtrView h_wide;        /* [T, 8192] bf16 device ptr when use_io_h_wide == 0 */
     uint32_t top2_ids[16];     /* output: [T, 2] local indices (or full vocab if logits_mode==1) */
     float top2_prob[16];       /* output: [T, 2] softmax probs */
+    /* 1-CB Fused Cert4p1 Sampling for MTP (`sample_mode == 1` for 1 <= top_k <= 64, ZERO 2nd CB!) */
+    uint32_t sample_mode;      /* 0 = off, 1 = 1-CB fused Cert4p1 top_k<=64 sample + sparse q */
+    uint32_t sample_top_k;
+    uint32_t sample_write_q;
+    float    sample_temp;
+    float    sample_top_p;
+    float    sample_min_p;
+    float    sample_u[8];
+    uint32_t sample_tok_out[8];
+    float    sample_prob_out[8];
+    uint32_t sample_q_cnt_out[8];
 } Q4MTPArgs;
 
 typedef struct {
@@ -339,9 +378,11 @@ typedef struct {
     LamqPtrView succ_w;
     LamqPtrView succ_sc;
     LamqPtrView succ_bi;
-    uint32_t wide_stage_mats;             /* 0 = full vocab, else e.g. 11 (131K) */
+    uint32_t wide_stage_mats;             /* 0 = full vocab, else e.g. 11 (or 7 prefix when Cert4p1 enabled) */
     uint32_t wide_stage_rows;
-    LamqPtrView wide_d_ids;               /* [m0 + wide_stage_rows] i32 */
+    uint32_t wide_tail_mats;              /* 0 = none, else e.g. 3 (b8..b10 = 114,688 rows for 131K draft) */
+    uint32_t wide_tail_rows;
+    LamqPtrView wide_d_ids;               /* [m0 + wide_stage_rows + wide_tail_rows] i32 */
     const char *wide_stage_kname[8];
     uint32_t wide_stage_sg[8];
     uint32_t wide_stage_ntg[8];

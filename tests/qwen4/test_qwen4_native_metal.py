@@ -948,3 +948,256 @@ def test_qwen4_native_temp_sampling_plain_and_verify(synth_model: Qwen4MLXModel)
     assert 0 <= accepted[-1] < m.config.vocab_size
     c_nat.rollback_verify(n_match + 1, 5)
     assert c_nat.seen_tokens == 5 + n_match + 1
+
+
+def _build_cert4p1_qwen4(root: Path, *, seed: int = 4041, force_overflow: bool = False) -> Path:
+    """Build a 12-bucket Qwen4 (`b0..b7` prefix + `b8..b11` `lm5` tail, V=4608) exercising Cert4p1 + overflow fallback."""
+    import shutil
+
+    base_dir = _build_full_geom_qwen4(root / f"base_{seed}_{int(force_overflow)}", seed=seed)
+    target_dir = root / f"qwen4_cert4p1_{seed}_{int(force_overflow)}"
+    shutil.copytree(base_dir, target_dir)
+
+    rng = np.random.default_rng(seed + 100)
+    H = 2048
+    # 12 buckets: b0=fp16(64), b1=lm8(64), b2=lm6(64), b3..b7=lm5(64*5=320) -> prefix=512;
+    # b8..b11=lm5(512, 512, 1024, 2048 = 4096 tail rows -> V = 4608 > 2048!).
+    bucket_specs = [
+        (0, "fp16", 64, 16),
+        (1, "lm8", 64, 8),
+        (2, "lm6", 64, 6),
+        (3, "lm5", 64, 5),
+        (4, "lm5", 64, 5),
+        (5, "lm5", 64, 5),
+        (6, "lm5", 64, 5),
+        (7, "lm5", 64, 5),
+        (8, "lm5", 512, 5),
+        (9, "lm5", 512, 5),
+        (10, "lm5", 1024, 5),
+        (11, "lm5", 2048, 5),
+    ]
+    V = sum(spec[2] for spec in bucket_specs)
+    cfg_dict = json.loads((target_dir / "config.json").read_text())
+    cfg_dict["vocab_size"] = V
+    (target_dir / "config.json").write_text(json.dumps(cfg_dict))
+
+    mx.save_safetensors(
+        str(target_dir / "embed_packed.safetensors"),
+        {
+            "b0.rows": mx.array(np.arange(V, dtype=np.int32)),
+            "b0.dense": mx.array((rng.standard_normal((V, H)) * 0.04).astype(np.float32), dtype=mx.bfloat16),
+        },
+    )
+    (target_dir / "embed_meta.json").write_text(
+        json.dumps({"shape": [V, H], "buckets": [{"bucket": 0, "fmt": "fp16", "rows": V}]})
+    )
+
+    perm = rng.permutation(V).astype(np.int32)
+    head_t: dict[str, mx.array] = {}
+    head_buckets: list[dict[str, Any]] = []
+    cur = 0
+    for bk, fmt, m, bits in bucket_specs:
+        rows_b = perm[cur : cur + m]
+        cur += m
+        head_t[f"b{bk}.rows"] = mx.array(rows_b)
+        if fmt == "fp16":
+            arr = np.zeros((m, H), dtype=np.float32) if force_overflow else (rng.standard_normal((m, H)) * 0.04).astype(np.float32)
+            head_t[f"b{bk}.dense"] = mx.array(arr, dtype=mx.bfloat16)
+        else:
+            head_t[f"b{bk}.codes"] = mx.array(rng.integers(0, 256, size=(m, (H * bits) // 8), dtype=np.uint8))
+            sc_val = np.zeros((m,), dtype=np.float32) if force_overflow else rng.uniform(0.01, 0.04, size=(m,)).astype(np.float32)
+            # Make a couple of tail rows win in non-overflow mode so survivor path is ALSO exercised!
+            if not force_overflow and bk == 10:
+                sc_val[:4] = 0.25
+            head_t[f"b{bk}.scales"] = mx.array(sc_val, dtype=mx.float16)
+            head_t[f"b{bk}.s_in"] = mx.array(rng.choice([-1.0, 1.0], size=(H,)).astype(np.float32))
+        head_buckets.append({"bucket": bk, "fmt": fmt, "rows": m})
+    mx.save_safetensors(str(target_dir / "head_packed.safetensors"), head_t)
+    (target_dir / "head_meta.json").write_text(json.dumps({"shape": [V, H], "buckets": head_buckets}))
+    return target_dir
+
+
+def test_qwen4_native_cert4p1_exact_and_overflow_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify Cert4p1 LM head pruning + 1-CB fused sampling + MTP + DFlash2 + overflow fallback match DenseStage."""
+    from runtime_mlx.qwen4.mtp import load_qwen4_drafter_mlx
+
+    # --- Part A: Normal 12-bucket pack (tail rows boosted so survivor path actively merges tail winners!) ---
+    pack_dir = _build_cert4p1_qwen4(tmp_path, seed=4041, force_overflow=False)
+    monkeypatch.setenv("LAMQ_QWEN4_CERT4P1", "0")
+    m_ref = Qwen4MLXModel(pack_dir)
+    monkeypatch.setenv("LAMQ_QWEN4_CERT4P1", "1")
+    m_c4 = Qwen4MLXModel(pack_dir)
+    assert m_ref.lm_head._cert4p1 is None
+    assert m_c4.lm_head._cert4p1 is not None
+
+    eng_ref = m_ref._get_native_engine()
+    eng_c4 = m_c4._get_native_engine()
+    assert eng_ref is not None and eng_c4 is not None
+    assert not eng_ref._has_cert4p1 and eng_c4._has_cert4p1
+
+    try:
+        prompt = np.array([[5, 11, 42, 7, 19, 100]], dtype=np.int64)
+        c_ref = m_ref.make_cache(max_seq=64)
+        c_c4 = m_c4.make_cache(max_seq=64)
+        m_ref.prefill(prompt, c_ref)
+        m_c4.prefill(prompt, c_c4)
+        snap_base = c_ref.snapshot_cpu()
+
+        # 1. Full logits exact parity (T=1 and T=4)
+        ids_t4 = np.array([[17, 29, 88, 103]], dtype=np.int64)
+        lg_ref = eng_ref.forward(ids_t4, c_ref, logits_mode="all")
+        lg_c4 = eng_c4.forward(ids_t4, c_c4, logits_mode="all")
+        mx.eval(lg_ref, lg_c4)
+        max_diff = float(np.abs(np.array(lg_ref) - np.array(lg_c4)).max())
+        r_f = np.array(lg_ref, dtype=np.float64).reshape(-1)
+        c_f = np.array(lg_c4, dtype=np.float64).reshape(-1)
+        cos = float(np.dot(r_f, c_f) / (np.linalg.norm(r_f) * np.linalg.norm(c_f) + 1e-12))
+        assert max_diff < 0.015 and cos > 0.99999, f"Cert4p1 full logits max_diff={max_diff} cos={cos}"
+
+        # 2. Greedy T=1 & verify_greedy T=4 exact token parity
+        c_ref.restore_from_snapshot(snap_base)
+        c_c4.restore_from_snapshot(snap_base)
+        t1_ref = eng_ref.forward_greedy_token(33, c_ref)
+        t1_c4 = eng_c4.forward_greedy_token(33, c_c4)
+        assert t1_c4 == t1_ref, f"Greedy T=1 mismatch: {t1_c4} vs {t1_ref}"
+        vg_ref, _ = eng_ref.forward_verify_greedy(ids_t4, c_ref, record_hist=False)
+        vg_c4, _ = eng_c4.forward_verify_greedy(ids_t4, c_c4, record_hist=False)
+        assert vg_c4 == vg_ref, f"Verify greedy T=4 mismatch: {vg_c4} vs {vg_ref}"
+
+        # 3. 1-CB Fused Sampled T=1 (top_k=16, 20, 64; top_p=0.95; min_p=0.05) exact parity!
+        for tk, tp, mp, uval in [(20, 0.95, 0.0, 0.37), (16, 0.9, 0.05, 0.61), (64, 1.0, 0.0, 0.12)]:
+            c_ref.restore_from_snapshot(snap_base)
+            c_c4.restore_from_snapshot(snap_base)
+            s_ref = eng_ref.forward_sample_token(33, c_ref, temp=0.7, top_p=tp, top_k=tk, min_p=mp, u_val=uval)
+            s_c4 = eng_c4.forward_sample_token(33, c_c4, temp=0.7, top_p=tp, top_k=tk, min_p=mp, u_val=uval)
+            assert s_c4 == s_ref, f"1-CB sample mismatch (k={tk}, p={tp}, mp={mp}): {s_c4} vs {s_ref}"
+
+        # 4. 1-CB Fused Sampled Verification (draft_mode=0 AND draft_mode=1) exact parity!
+        props = [int(vg_ref[0]), int(vg_ref[1]), int(vg_ref[2])]
+        v_ids = np.array([[33, *props]], dtype=np.int64)
+        u_acc = np.array([0.05, 0.99, 0.5], dtype=np.float32)
+        c_ref.restore_from_snapshot(snap_base)
+        c_c4.restore_from_snapshot(snap_base)
+        acc_r0, nm_r0, _ = eng_ref.forward_verify_sampled(
+            v_ids, c_ref, temp=0.7, top_p=0.95, top_k=20, proposals=props,
+            draft_q_sel=None, draft_mode=0, draft_q_cnt=None, draft_q_stride=0,
+            draft_q_ids_np=None, draft_q_probs_np=None, u_accept=u_acc, u_final=0.43, record_hist=False,
+        )
+        acc_c0, nm_c0, _ = eng_c4.forward_verify_sampled(
+            v_ids, c_c4, temp=0.7, top_p=0.95, top_k=20, proposals=props,
+            draft_q_sel=None, draft_mode=0, draft_q_cnt=None, draft_q_stride=0,
+            draft_q_ids_np=None, draft_q_probs_np=None, u_accept=u_acc, u_final=0.43, record_hist=False,
+        )
+        assert nm_c0 == nm_r0 and acc_c0 == acc_r0, f"1-CB verify(mode=0) mismatch: {(acc_c0, nm_c0)} vs {(acc_r0, nm_r0)}"
+
+        # Stochastic draft_mode=1 with sparse q
+        q_sel = np.array([0.8, 0.9, 0.7], dtype=np.float32)
+        q_cnt = np.array([2, 2, 2], dtype=np.uint32)
+        q_ids = np.array([[props[0], 10], [props[1], 11], [props[2], 12]], dtype=np.uint32)
+        q_prs = np.array([[0.8, 0.2], [0.9, 0.1], [0.7, 0.3]], dtype=np.float32)
+        c_ref.restore_from_snapshot(snap_base)
+        c_c4.restore_from_snapshot(snap_base)
+        acc_r1, nm_r1, _ = eng_ref.forward_verify_sampled(
+            v_ids, c_ref, temp=0.7, top_p=0.95, top_k=20, proposals=props,
+            draft_q_sel=q_sel, draft_mode=1, draft_q_cnt=q_cnt, draft_q_stride=2,
+            draft_q_ids_np=q_ids, draft_q_probs_np=q_prs, u_accept=u_acc, u_final=0.43, record_hist=False,
+        )
+        acc_c1, nm_c1, _ = eng_c4.forward_verify_sampled(
+            v_ids, c_c4, temp=0.7, top_p=0.95, top_k=20, proposals=props,
+            draft_q_sel=q_sel, draft_mode=1, draft_q_cnt=q_cnt, draft_q_stride=2,
+            draft_q_ids_np=q_ids, draft_q_probs_np=q_prs, u_accept=u_acc, u_final=0.43, record_hist=False,
+        )
+        assert nm_c1 == nm_r1 and acc_c1 == acc_r1, f"1-CB verify(mode=1) mismatch: {(acc_c1, nm_c1)} vs {(acc_r1, nm_r1)}"
+
+        # 5. MTP 1-CB mtp_step_sample + greedy mtp_step_fast parity!
+        mtp_dir = _build_synth_mtp_dir(tmp_path / "c4_mtp", seed=4141)
+        mtp_ref = load_qwen4_drafter_mlx(mtp_dir, m_ref)
+        mtp_c4 = load_qwen4_drafter_mlx(mtp_dir, m_c4)
+        assert eng_ref.bind_mtp(mtp_ref) and eng_c4.bind_mtp(mtp_c4)
+        dk_r = mtp_ref.make_cache(max_seq=32)
+        dk_c = mtp_c4.make_cache(max_seq=32)
+        hw = mx.array((np.random.default_rng(99).standard_normal((1, 1, 8192)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(hw)
+        lg_mr, top2_r = eng_ref.mtp_step_fast(33, hw, dk_r, logits_mode=2, compute_top2=True)
+        lg_mc, top2_c = eng_c4.mtp_step_fast(33, hw, dk_c, logits_mode=2, compute_top2=True)
+        assert top2_c[0] == top2_r[0] and abs(top2_c[1] - top2_r[1]) < 1e-3
+        assert float(np.abs(lg_mr - lg_mc).max()) < 5e-3
+
+        # 1-CB MTP sampled step parity vs exact sampling_probs on reference draft logits!
+        from runtime_mlx.common.speculative import sampling_probs
+
+        dk_r2 = mtp_ref.make_cache(max_seq=32)
+        dk_c2 = mtp_c4.make_cache(max_seq=32)
+        lg_mr2, _ = eng_ref.mtp_step_fast(33, hw, dk_r2, logits_mode=2, compute_top2=False)
+        d_vids_r = np.asarray(m_ref.lm_head.draft_vocab_ids_np, dtype=np.uint32)
+        p_ref_sub = np.array(sampling_probs(mx.array(lg_mr2[0]), 0.7, 0.95, 20), dtype=np.float64)
+        nz_loc = np.flatnonzero(p_ref_sub > 0.0)
+        nz_ord = nz_loc[np.argsort(-p_ref_sub[nz_loc], kind="stable")]
+        exp_ids = d_vids_r[nz_ord]
+        exp_prs = p_ref_sub[nz_ord]
+        tok_c, prob_c, qc_c, qids_c, qprs_c = eng_c4.mtp_step_sample(
+            33, hw, dk_c2, logits_mode=2, temp=0.7, top_p=0.95, top_k=20, u_val=0.29,
+        )
+        assert qc_c == int(exp_ids.size), f"MTP 1-CB support count {qc_c} != {exp_ids.size}"
+        assert set(qids_c.tolist()) == set(exp_ids.tolist()), "MTP 1-CB top-K support mismatch"
+        ref_map = {int(tid): float(pr) for tid, pr in zip(exp_ids.tolist(), exp_prs.tolist())}
+        for tid_c, pr_c in zip(qids_c.tolist(), qprs_c.tolist()):
+            assert abs(pr_c - ref_map[int(tid_c)]) < 5e-4, f"MTP 1-CB prob mismatch for {tid_c}: {pr_c} vs {ref_map[int(tid_c)]}"
+        assert tok_c in ref_map and abs(prob_c - ref_map[tok_c]) < 5e-4
+
+        # 6. DFlash2 Cert4p1 pruned top-16 + lattice parity!
+        df2_dir = _build_synth_df2_dir(tmp_path / "c4_df2", seed=4242)
+        # Update DFlash2 vocab_size to match 12-bucket pack (V = 4608)
+        df2_cfg = json.loads((df2_dir / "config.json").read_text())
+        df2_cfg["vocab_size"] = m_ref.config.vocab_size
+        (df2_dir / "config.json").write_text(json.dumps(df2_cfg))
+        rng_cb = np.random.default_rng(4243)
+        df2_st = mx.load(str(df2_dir / "model.safetensors"))
+        df2_st["candidate_selector.predecessor_codebook"] = mx.array((rng_cb.standard_normal((m_ref.config.vocab_size, 256)) * 0.04).astype(np.float32), dtype=mx.bfloat16)
+        df2_st["candidate_selector.successor_codebook"] = mx.array((rng_cb.standard_normal((m_ref.config.vocab_size, 256)) * 0.04).astype(np.float32), dtype=mx.bfloat16)
+        mx.save_safetensors(str(df2_dir / "model.safetensors"), df2_st)
+
+        df2_r = load_qwen4_drafter_mlx(df2_dir, m_ref)
+        df2_c = load_qwen4_drafter_mlx(df2_dir, m_c4)
+        assert eng_ref.bind_dflash2(df2_r) and eng_c4.bind_dflash2(df2_c)
+        fk_r = df2_r.make_cache(max_seq=16)
+        fk_c = df2_c.make_cache(max_seq=16)
+        aux = mx.array((np.random.default_rng(77).standard_normal((1, 4, 3 * 2048)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(aux)
+        eng_ref.df2_append_kv(aux, fk_r, start_pos=0)
+        eng_c4.df2_append_kv(aux, fk_c, start_pos=0)
+        cand_r, sc_r = eng_ref.df2_propose(33, None, fk_r, 4)
+        cand_c, sc_c = eng_c4.df2_propose(33, None, fk_c, 4)
+        assert np.array_equal(cand_c, cand_r), f"DFlash2 Cert4p1 top-16 mismatch:\n{cand_c}\nvs\n{cand_r}"
+        assert float(np.abs(sc_c - sc_r).max()) < 0.015
+    finally:
+        eng_ref.close()
+        eng_c4.close()
+
+    # --- Part B: Forced Overflow Fallback (4096 all-zero tail rows -> >2048 survivors triggers overflow[t]=1!) ---
+    ovf_dir = _build_cert4p1_qwen4(tmp_path, seed=4099, force_overflow=True)
+    monkeypatch.setenv("LAMQ_QWEN4_CERT4P1", "0")
+    m_ovf_ref = Qwen4MLXModel(ovf_dir)
+    monkeypatch.setenv("LAMQ_QWEN4_CERT4P1", "1")
+    m_ovf_c4 = Qwen4MLXModel(ovf_dir)
+    e_or = m_ovf_ref._get_native_engine()
+    e_oc = m_ovf_c4._get_native_engine()
+    assert e_or is not None and e_oc is not None
+    try:
+        co_r = m_ovf_ref.make_cache(max_seq=32)
+        co_c = m_ovf_c4.make_cache(max_seq=32)
+        p_ovf = np.array([[5, 11]], dtype=np.int64)
+        m_ovf_ref.prefill(p_ovf, co_r)
+        m_ovf_c4.prefill(p_ovf, co_c)
+        snap_o = co_r.snapshot_cpu()
+
+        assert e_oc.forward_greedy_token(7, co_c) == e_or.forward_greedy_token(7, co_r) == 0
+
+        co_r.restore_from_snapshot(snap_o)
+        co_c.restore_from_snapshot(snap_o)
+        sr_o = e_or.forward_sample_token(7, co_r, temp=0.7, top_p=0.95, top_k=20, u_val=0.45)
+        sc_o = e_oc.forward_sample_token(7, co_c, temp=0.7, top_p=0.95, top_k=20, u_val=0.45)
+        assert sc_o == sr_o
+    finally:
+        e_or.close()
+        e_oc.close()

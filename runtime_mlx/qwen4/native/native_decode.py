@@ -151,6 +151,18 @@ class Q4LMHeadDesc(ctypes.Structure):
         ("stage_kname", ctypes.c_char_p * 8),
         ("stage_sg", ctypes.c_uint32 * 8),
         ("stage_ntg", ctypes.c_uint32 * 8),
+        ("tail_n_mats", ctypes.c_uint32),
+        ("tail_m", ctypes.c_uint32),
+        ("tail_mat_rows", ctypes.c_uint32 * 8),
+        ("tail_hi4", LamqPtrView),
+        ("tail_lo1", LamqPtrView),
+        ("tail_scales", LamqPtrView),
+        ("tail_r2", LamqPtrView),
+        ("tail_lut32", LamqPtrView),
+        ("tail_s_in", LamqPtrView),
+        ("tail_mat_ends", LamqPtrView),
+        ("top_to_vocab", LamqPtrView),
+        ("tail_to_vocab", LamqPtrView),
     ]
 
 
@@ -218,6 +230,16 @@ class Q4ForwardArgs(ctypes.Structure):
         ("tree_child_counts", ctypes.c_uint32 * 8),
         ("tree_gdn_anc", ctypes.c_int32 * 24),
         ("argmax_out", ctypes.c_uint32 * 8),
+        ("sample_mode", ctypes.c_uint32),
+        ("sample_top_k", ctypes.c_uint32),
+        ("sample_write_q", ctypes.c_uint32),
+        ("sample_temp", ctypes.c_float),
+        ("sample_top_p", ctypes.c_float),
+        ("sample_min_p", ctypes.c_float),
+        ("sample_u", ctypes.c_float * 8),
+        ("sample_tok_out", ctypes.c_uint32 * 8),
+        ("sample_prob_out", ctypes.c_float * 8),
+        ("sample_q_cnt_out", ctypes.c_uint32 * 8),
     ]
 
 
@@ -231,6 +253,8 @@ class Q4MTPDesc(ctypes.Structure):
         ("final_mixer", Q4HCDesc),
         ("draft_stage_mats", ctypes.c_uint32),
         ("draft_stage_rows", ctypes.c_uint32),
+        ("draft_tail_mats", ctypes.c_uint32),
+        ("draft_tail_rows", ctypes.c_uint32),
         ("draft_stage_kname", ctypes.c_char_p * 8),
         ("draft_stage_sg", ctypes.c_uint32 * 8),
         ("draft_stage_ntg", ctypes.c_uint32 * 8),
@@ -273,6 +297,16 @@ class Q4MTPArgs(ctypes.Structure):
         ("h_wide", LamqPtrView),
         ("top2_ids", ctypes.c_uint32 * 16),
         ("top2_prob", ctypes.c_float * 16),
+        ("sample_mode", ctypes.c_uint32),
+        ("sample_top_k", ctypes.c_uint32),
+        ("sample_write_q", ctypes.c_uint32),
+        ("sample_temp", ctypes.c_float),
+        ("sample_top_p", ctypes.c_float),
+        ("sample_min_p", ctypes.c_float),
+        ("sample_u", ctypes.c_float * 8),
+        ("sample_tok_out", ctypes.c_uint32 * 8),
+        ("sample_prob_out", ctypes.c_float * 8),
+        ("sample_q_cnt_out", ctypes.c_uint32 * 8),
     ]
 
 
@@ -340,6 +374,8 @@ class Q4DFlash2Desc(ctypes.Structure):
         ("succ_bi", LamqPtrView),
         ("wide_stage_mats", ctypes.c_uint32),
         ("wide_stage_rows", ctypes.c_uint32),
+        ("wide_tail_mats", ctypes.c_uint32),
+        ("wide_tail_rows", ctypes.c_uint32),
         ("wide_d_ids", LamqPtrView),
         ("wide_stage_kname", ctypes.c_char_p * 8),
         ("wide_stage_sg", ctypes.c_uint32 * 8),
@@ -427,6 +463,10 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_io_final_ptr.restype = ctypes.c_void_p
     lib.q4_engine_io_aux_ptr.argtypes = [vp, ctypes.c_uint32]
     lib.q4_engine_io_aux_ptr.restype = ctypes.c_void_p
+    lib.q4_engine_io_topk_ids_ptr.argtypes = [vp]
+    lib.q4_engine_io_topk_ids_ptr.restype = ctypes.c_void_p
+    lib.q4_engine_io_topk_probs_ptr.argtypes = [vp]
+    lib.q4_engine_io_topk_probs_ptr.restype = ctypes.c_void_p
     lib.q4_engine_rollback.argtypes = [vp, ctypes.POINTER(Q4CacheDesc), ctypes.c_uint32, ctypes.c_uint32]
     lib.q4_engine_rollback.restype = ctypes.c_int
     lib.q4_engine_commit_tree.argtypes = [
@@ -721,6 +761,15 @@ class Qwen4NativeEngine:
                 ctypes.cast(self.lib.q4_engine_io_final_ptr(self._handle), ctypes.POINTER(ctypes.c_uint16)),
                 shape=(8, 2048),
             )
+            self._io_topk_ids_u32 = np.ctypeslib.as_array(
+                ctypes.cast(self.lib.q4_engine_io_topk_ids_ptr(self._handle), ctypes.POINTER(ctypes.c_uint32)),
+                shape=(8, 64),
+            )
+            self._io_topk_probs_f32 = np.ctypeslib.as_array(
+                ctypes.cast(self.lib.q4_engine_io_topk_probs_ptr(self._handle), ctypes.POINTER(ctypes.c_float)),
+                shape=(8, 64),
+            )
+            self._has_cert4p1 = getattr(model.lm_head, "_cert4p1", None) is not None
             self._cache_desc_cache: dict[tuple, tuple[Q4CacheDesc, list[Any]]] = {}
         except Exception:
             self.close()
@@ -914,8 +963,10 @@ class Qwen4NativeEngine:
         stage_sgs = (ctypes.c_uint32 * 8)()
         stage_ntgs = (ctypes.c_uint32 * 8)()
         rows = int(st.total_out)
+        c4 = getattr(lm, "_cert4p1", None)
         skip_full_lm = (
-            self.drafter_only
+            c4 is None
+            and self.drafter_only
             and (lm.can_wide_draft_vocab or lm.can_draft_vocab)
             and os.environ.get("LAMQ_QWEN4_DFLASH2_DRAFT_VOCAB", "").strip().lower() not in ("0", "false", "no", "off")
         )
@@ -941,6 +992,19 @@ class Qwen4NativeEngine:
                 stage_sgs[t_blk - 1] = sg
                 stage_ntgs[t_blk - 1] = ntg
 
+        tail_mat_rows_arr = (ctypes.c_uint32 * 8)()
+        if c4 is not None:
+            for i, mr in enumerate(c4.mat_rows[:8]):
+                tail_mat_rows_arr[i] = int(mr)
+            mx.eval(
+                c4.hi4, c4.lo1, c4.scales, c4.r2_norm, c4.lut32,
+                c4.s_in, c4.mat_ends, c4.top_to_vocab, c4.tail_to_vocab,
+            )
+            ka.extend([
+                c4.hi4, c4.lo1, c4.scales, c4.r2_norm, c4.lut32,
+                c4.s_in, c4.mat_ends, c4.top_to_vocab, c4.tail_to_vocab,
+            ])
+
         lm_desc = Q4LMHeadDesc(
             int(lm.V),
             int(b0["m"]),
@@ -958,6 +1022,18 @@ class Qwen4NativeEngine:
             stage_knames,
             stage_sgs,
             stage_ntgs,
+            int(c4.n_mats) if c4 is not None else 0,
+            int(c4.total_rows) if c4 is not None else 0,
+            tail_mat_rows_arr,
+            mx_ptr_view(c4.hi4) if c4 is not None else LamqPtrView(0, 0),
+            mx_ptr_view(c4.lo1) if c4 is not None else LamqPtrView(0, 0),
+            mx_ptr_view(c4.scales) if c4 is not None else LamqPtrView(0, 0),
+            mx_ptr_view(c4.r2_norm) if c4 is not None else LamqPtrView(0, 0),
+            mx_ptr_view(c4.lut32) if c4 is not None else LamqPtrView(0, 0),
+            mx_ptr_view(c4.s_in) if c4 is not None else LamqPtrView(0, 0),
+            mx_ptr_view(c4.mat_ends) if c4 is not None else LamqPtrView(0, 0),
+            mx_ptr_view(c4.top_to_vocab) if c4 is not None else LamqPtrView(0, 0),
+            mx_ptr_view(c4.tail_to_vocab) if c4 is not None else LamqPtrView(0, 0),
         )
 
         # Bind every decoder layer (skipped when drafter_only=True for split Qwen4 packs!)
@@ -1546,6 +1622,7 @@ class Qwen4NativeEngine:
         cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
         tok_arr = (ctypes.c_int32 * 8)()
         tok_arr[0] = int(tok_id)
+        use_1cb = bool(self._has_cert4p1 and 1 <= int(top_k) <= 64 and float(temp) > 0.0)
         fargs = Q4ForwardArgs(
             1, start_pos, 0, 2, use_x_emb, 0, tok_arr,
             ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
@@ -1558,12 +1635,22 @@ class Qwen4NativeEngine:
             0, 0,
             LamqPtrView(0, 0),
         )
+        if use_1cb:
+            fargs.sample_mode = 1
+            fargs.sample_top_k = int(top_k)
+            fargs.sample_write_q = 0
+            fargs.sample_temp = float(temp)
+            fargs.sample_top_p = float(top_p)
+            fargs.sample_min_p = float(min_p)
+            fargs.sample_u[0] = float(u_val)
         rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
         del keep_c
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(sample) failed (rc={rc})")
         cache.seen_tokens = end_pos
         cache._native_rollback = None
+        if use_1cb:
+            return int(fargs.sample_tok_out[0])
         toks, _, _, _, _ = self.sample_io_logits(
             1, int(self.model.lm_head.V),
             temp=temp, min_p=min_p, top_p=top_p, top_k=top_k,
@@ -1657,6 +1744,7 @@ class Qwen4NativeEngine:
         for t in range(T):
             tok_arr[t] = int(ids_np[0, t])
 
+        use_1cb_verify = bool(self._has_cert4p1 and 1 <= int(top_k) <= 64 and float(temp) > 0.0)
         fargs = Q4ForwardArgs(
             T, start_pos, 1 if record_hist else 0, 2, use_x_emb, 0, tok_arr,
             ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
@@ -1670,6 +1758,15 @@ class Qwen4NativeEngine:
             aux_final,
             LamqPtrView(0, T * aux_slots * 2048 * 2) if aux_slots > 0 else LamqPtrView(0, 0),
         )
+        if use_1cb_verify:
+            fargs.sample_mode = 1
+            fargs.sample_top_k = int(top_k)
+            fargs.sample_write_q = 1
+            fargs.sample_temp = float(temp)
+            fargs.sample_top_p = float(top_p)
+            fargs.sample_min_p = float(min_p)
+            for t in range(T):
+                fargs.sample_u[t] = float(u_final)
         rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
         del keep_c
         if rc != 0:
@@ -1684,47 +1781,107 @@ class Qwen4NativeEngine:
             cache._native_rollback = None
         cache._native_tree_commit = None
 
-        prop_u32 = np.ascontiguousarray(proposals, dtype=np.uint32)
-        qsel_f32 = np.ascontiguousarray(draft_q_sel, dtype=np.float32) if draft_q_sel is not None else None
-        qcnt_u32 = np.ascontiguousarray(draft_q_cnt, dtype=np.uint32) if draft_q_cnt is not None else None
-        qids_mx = mx.array(np.ascontiguousarray(draft_q_ids_np, dtype=np.uint32)) if (draft_mode == 1 and draft_q_ids_np is not None) else None
-        qprs_mx = mx.array(np.ascontiguousarray(draft_q_probs_np, dtype=np.float32)) if (draft_mode == 1 and draft_q_probs_np is not None) else None
-        if qids_mx is not None and qprs_mx is not None:
-            mx.eval(qids_mx, qprs_mx)
-        uacc_f32 = np.ascontiguousarray(u_accept, dtype=np.float32)
+        if use_1cb_verify:
+            # Exact sparse Leviathan verification on CPU over <= 64 target support tokens (< 3 us, ZERO 2nd GPU CB!)
+            p_ids_all = self._io_topk_ids_u32
+            p_prs_all = self._io_topk_probs_f32
+            n_match = K
+            for j in range(K):
+                ptok = int(proposals[j])
+                pc = int(fargs.sample_q_cnt_out[j])
+                pv = 0.0
+                row_ids = p_ids_all[j]
+                row_prs = p_prs_all[j]
+                for idx_p in range(pc):
+                    if int(row_ids[idx_p]) == ptok:
+                        pv = float(row_prs[idx_p])
+                        break
+                qv = 1.0 if draft_mode == 0 else (float(draft_q_sel[j]) if draft_q_sel is not None else 0.0)
+                uv = float(u_accept[j]) if K > 0 else 0.5
+                if not (qv > 0.0 and ((pv >= qv) or (uv * qv < pv))):
+                    n_match = j
+                    break
+            if n_match == K:
+                final_tok = int(fargs.sample_tok_out[K])
+            else:
+                m = n_match
+                pc = int(fargs.sample_q_cnt_out[m])
+                row_ids = p_ids_all[m]
+                row_prs = p_prs_all[m]
+                if draft_mode == 0:
+                    q_map = {int(proposals[m]): 1.0}
+                else:
+                    qc_m = int(draft_q_cnt[m]) if draft_q_cnt is not None else 0
+                    q_map = {}
+                    if qc_m > 0 and draft_q_ids_np is not None and draft_q_probs_np is not None:
+                        qids_m = draft_q_ids_np[m]
+                        qprs_m = draft_q_probs_np[m]
+                        for iq in range(qc_m):
+                            tid_q = int(qids_m[iq])
+                            q_map[tid_q] = q_map.get(tid_q, 0.0) + float(qprs_m[iq])
+                res_items: list[tuple[int, float]] = []
+                tot_r = 0.0
+                for idx_p in range(pc):
+                    tid_p = int(row_ids[idx_p])
+                    rv = float(row_prs[idx_p]) - q_map.get(tid_p, 0.0)
+                    if rv > 0.0:
+                        res_items.append((tid_p, rv))
+                        tot_r += rv
+                if tot_r <= 0.0 or not res_items:
+                    final_tok = int(fargs.sample_tok_out[m])
+                else:
+                    res_items.sort(key=lambda x: x[0])
+                    u_tgt = min(max(float(u_final), 0.0), 0.99999994) * tot_r
+                    acc_r = 0.0
+                    final_tok = res_items[-1][0]
+                    for tid_p, rv in res_items:
+                        acc_r += rv
+                        if acc_r > u_tgt:
+                            final_tok = tid_p
+                            break
+            accepted = proposals[:n_match] + [final_tok]
+        else:
+            prop_u32 = np.ascontiguousarray(proposals, dtype=np.uint32)
+            qsel_f32 = np.ascontiguousarray(draft_q_sel, dtype=np.float32) if draft_q_sel is not None else None
+            qcnt_u32 = np.ascontiguousarray(draft_q_cnt, dtype=np.uint32) if draft_q_cnt is not None else None
+            qids_mx = mx.array(np.ascontiguousarray(draft_q_ids_np, dtype=np.uint32)) if (draft_mode == 1 and draft_q_ids_np is not None) else None
+            qprs_mx = mx.array(np.ascontiguousarray(draft_q_probs_np, dtype=np.float32)) if (draft_mode == 1 and draft_q_probs_np is not None) else None
+            if qids_mx is not None and qprs_mx is not None:
+                mx.eval(qids_mx, qprs_mx)
+            uacc_f32 = np.ascontiguousarray(u_accept, dtype=np.float32)
 
-        cfg = LamqSampleCfg(
-            T=T,
-            V=int(self.model.lm_head.V),
-            temp=float(temp),
-            min_p=float(min_p),
-            top_p=float(top_p),
-            top_k=int(top_k),
-            flags=1,
-            n_parts=64,
-        )
-        out_m = ctypes.c_uint32(0)
-        out_f = ctypes.c_uint32(0)
-        rc_v = self.lib.q4_engine_verify_io_logits(
-            self._handle,
-            ctypes.byref(cfg),
-            int(K),
-            prop_u32.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if K > 0 else None,
-            qsel_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if qsel_f32 is not None else None,
-            int(draft_mode),
-            qcnt_u32.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if qcnt_u32 is not None else None,
-            int(draft_q_stride),
-            mx_ptr_view(qids_mx),
-            mx_ptr_view(qprs_mx),
-            uacc_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if K > 0 else None,
-            ctypes.c_float(float(u_final)),
-            ctypes.byref(out_m),
-            ctypes.byref(out_f),
-        )
-        if rc_v != 0:
-            raise RuntimeError(f"q4_engine_verify_io_logits failed (rc={rc_v})")
-        n_match = int(out_m.value)
-        accepted = proposals[:n_match] + [int(out_f.value)]
+            cfg = LamqSampleCfg(
+                T=T,
+                V=int(self.model.lm_head.V),
+                temp=float(temp),
+                min_p=float(min_p),
+                top_p=float(top_p),
+                top_k=int(top_k),
+                flags=1,
+                n_parts=64,
+            )
+            out_m = ctypes.c_uint32(0)
+            out_f = ctypes.c_uint32(0)
+            rc_v = self.lib.q4_engine_verify_io_logits(
+                self._handle,
+                ctypes.byref(cfg),
+                int(K),
+                prop_u32.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if K > 0 else None,
+                qsel_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if qsel_f32 is not None else None,
+                int(draft_mode),
+                qcnt_u32.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if qcnt_u32 is not None else None,
+                int(draft_q_stride),
+                mx_ptr_view(qids_mx),
+                mx_ptr_view(qprs_mx),
+                uacc_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if K > 0 else None,
+                ctypes.c_float(float(u_final)),
+                ctypes.byref(out_m),
+                ctypes.byref(out_f),
+            )
+            if rc_v != 0:
+                raise RuntimeError(f"q4_engine_verify_io_logits failed (rc={rc_v})")
+            n_match = int(out_m.value)
+            accepted = proposals[:n_match] + [int(out_f.value)]
 
         if aux_layer_ids is not None:
             if skip_aux_copy:
@@ -2057,41 +2214,54 @@ class Qwen4NativeEngine:
         ld.gu_side = self._build_moe_side_desc(lyr.mlp._gu_side, need_plan=(not gu_is_f456), keep_alive=ka)
         ld.dn_side = self._build_moe_side_desc(lyr.mlp._dn_side, need_plan=(gu_is_f456 and not dn_is_f456), keep_alive=ka)
 
-        # Bind 65K draft vocab DenseStage prefix (0 extra weight RAM!)
+        # Bind 65K draft vocab DenseStage prefix (+ optional Cert4p1 tail, 0 extra weight RAM!)
         lm = self.model.lm_head
+        c4 = getattr(lm, "_cert4p1", None)
         d_mats = 0
         d_rows = 0
+        d_tail_mats = 0
+        d_tail_rows = 0
         d_knames = (ctypes.c_char_p * 8)()
         d_sgs = (ctypes.c_uint32 * 8)()
         d_ntgs = (ctypes.c_uint32 * 8)()
         if lm.can_draft_vocab and lm._draft_cfg is not None:
-            d_mats, d_rows, _ = lm._draft_cfg
-            st = lm._fast_groups[1]["stage"]
-            mpp = _has_mpp()
-            m4 = _is_m4()
-            for t_blk in range(1, 9):
-                if d_rows >= 65536 and mpp:
-                    rps, sg, ntg = 2, 16, 640
-                elif d_rows >= 16384 and mpp:
-                    rps, sg, ntg = 2, 8, 640
-                elif t_blk > 1:
-                    rps, sg, ntg = (2, 4, 40) if m4 and d_rows <= 3072 else (1, 8, 160)
-                else:
-                    rps, sg, ntg = (2, 4, 160) if d_rows <= 3072 else (2, 8, 160)
-                kname, ksrc = emit_dense_stage_metal_source(
-                    st.n, st.fids, t_blk, rps, sg,
-                    stage_rtr=st._stage_rtr, matrix_luts=st._matrix_luts, n_mats_cap=max(32, int(st.n_mats)),
-                )
-                self._compile_extra(kname, ksrc)
-                d_knames[t_blk - 1] = self._keep_str(kname)
-                d_sgs[t_blk - 1] = sg
-                d_ntgs[t_blk - 1] = ntg
+            tot_mats, tot_rows, _ = lm._draft_cfg
+            g1 = lm._fast_groups[1]
+            st = g1["stage"]
+            if c4 is not None:
+                p_mats = int(g1["n_mats"])
+                d_mats = min(int(tot_mats), p_mats)
+                d_rows = int(sum(g1["bucket_rows"][:d_mats]))
+                d_tail_mats = max(0, int(tot_mats) - p_mats)
+                d_tail_rows = int(sum(c4.mat_rows[:d_tail_mats]))
+            else:
+                d_mats, d_rows = int(tot_mats), int(tot_rows)
+            if not (c4 is not None and d_mats == int(g1["n_mats"]) and self._full_lm_bound):
+                mpp = _has_mpp()
+                m4 = _is_m4()
+                for t_blk in range(1, 9):
+                    if d_rows >= 65536 and mpp:
+                        rps, sg, ntg = 2, 16, 640
+                    elif d_rows >= 16384 and mpp:
+                        rps, sg, ntg = 2, 8, 640
+                    elif t_blk > 1:
+                        rps, sg, ntg = (2, 4, 40) if m4 and d_rows <= 3072 else (1, 8, 160)
+                    else:
+                        rps, sg, ntg = (2, 4, 160) if d_rows <= 3072 else (2, 8, 160)
+                    kname, ksrc = emit_dense_stage_metal_source(
+                        st.n, st.fids, t_blk, rps, sg,
+                        stage_rtr=st._stage_rtr, matrix_luts=st._matrix_luts, n_mats_cap=max(32, int(st.n_mats)),
+                    )
+                    self._compile_extra(kname, ksrc)
+                    d_knames[t_blk - 1] = self._keep_str(kname)
+                    d_sgs[t_blk - 1] = sg
+                    d_ntgs[t_blk - 1] = ntg
         elif not self._full_lm_bound:
             return False
 
         mdesc = Q4MTPDesc(
             mx_ptr_view(ne), mx_ptr_view(nh), fc_emb, fc_hid, ld, fhc,
-            int(d_mats), int(d_rows), d_knames, d_sgs, d_ntgs,
+            int(d_mats), int(d_rows), int(d_tail_mats), int(d_tail_rows), d_knames, d_sgs, d_ntgs,
         )
         rc = self.lib.q4_engine_bind_mtp(self._handle, ctypes.byref(mdesc))
         if rc != 0:
@@ -2103,7 +2273,7 @@ class Qwen4NativeEngine:
         self._mtp_keep_alive = ka
         self._mtp_weak = weakref.ref(drafter)
         self._mtp_bound_id = id(drafter)
-        self._mtp_draft_v = (int(lm._fast_groups[0]["bucket"]["m"]) + int(d_rows)) if d_mats > 0 else int(lm.V)
+        self._mtp_draft_v = (int(lm._fast_groups[0]["bucket"]["m"]) + int(d_rows) + int(d_tail_rows)) if (d_mats > 0 or d_tail_mats > 0) else int(lm.V)
         self._mtp_rotary = drafter.rotary
         return True
 
@@ -2331,6 +2501,70 @@ class Qwen4NativeEngine:
         top2 = (int(args.top2_ids[0]), float(args.top2_prob[0]), int(args.top2_ids[1]), float(args.top2_prob[1]))
         return self._io_logits_np[:1, :out_v], top2
 
+    def mtp_step_sample(
+        self,
+        tok_id: int,
+        h_wide_mx: mx.array | None,
+        kv_cache: Any,
+        *,
+        row_off: int = 0,
+        rope_delta: int = 0,
+        logits_mode: int = 2,
+        temp: float,
+        top_p: float = 1.0,
+        top_k: int = 20,
+        min_p: float = 0.0,
+        u_val: float = 0.5,
+    ) -> tuple[int, float, int, np.ndarray, np.ndarray]:
+        """1-CB Fused Metal 4 MTP draft step + Cert4p1 pruned head + top-K sampler + sparse q (ZERO 2nd CB!)."""
+        start_pos = int(kv_cache.seen_tokens)
+        end_pos = start_pos + 1
+        rope_end = end_pos + 1 + max(0, int(rope_delta))
+        cdesc = self._ensure_mtp_cache_ready(kv_cache, end_pos, rope_end)
+        use_gpu, t_arr, tok_cpu_ptr, keep_tok = self._mtp_tok_args([int(tok_id)])
+        use_io_hw = 1 if h_wide_mx is None else 0
+        hw_view = LamqPtrView(0, 0)
+        keep_hw = None
+        if h_wide_mx is not None:
+            hw = h_wide_mx
+            if hw.dtype != mx.bfloat16:
+                hw = hw.astype(mx.bfloat16)
+                mx.eval(hw)
+            try:
+                hw_view = mx_ptr_view(hw)
+            except (TypeError, ValueError):
+                hw = mx.contiguous(hw)
+                mx.eval(hw)
+                hw_view = mx_ptr_view(hw)
+            keep_hw = hw
+        args = Q4MTPArgs(
+            1, start_pos, int(rope_delta), 0, int(logits_mode), 0,
+            use_gpu, use_io_hw, int(row_off), t_arr, tok_cpu_ptr,
+            LamqPtrView(0, 0), hw_view,
+        )
+        args.sample_mode = 1
+        args.sample_top_k = int(top_k)
+        args.sample_write_q = 1
+        args.sample_temp = float(temp)
+        args.sample_top_p = float(top_p)
+        args.sample_min_p = float(min_p)
+        args.sample_u[0] = float(u_val)
+        rc = self.lib.q4_engine_mtp_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(args))
+        del keep_tok, keep_hw
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_mtp_forward(sample) failed (rc={rc})")
+        kv_cache.seen_tokens = end_pos
+        kv_cache.rope_delta = int(rope_delta)
+        kv_cache.last_hidden = None
+        qc = int(args.sample_q_cnt_out[0])
+        return (
+            int(args.sample_tok_out[0]),
+            float(args.sample_prob_out[0]),
+            qc,
+            self._io_topk_ids_u32[0, :qc].copy(),
+            self._io_topk_probs_f32[0, :qc].copy(),
+        )
+
     def mtp_sync_fast(
         self,
         target_cache: "Qwen4CacheMLX",
@@ -2509,10 +2743,13 @@ class Qwen4NativeEngine:
             pred_w = mx_ptr_view(drafter._pred_table_gpu)
             succ_w = mx_ptr_view(drafter._succ_table_gpu)
 
-        # Wide (131K) or std (65K) draft vocab DenseStage prefix (0 extra weight RAM!)
+        # Wide (131K) or std (65K) draft vocab DenseStage prefix (+ optional Cert4p1 tail, 0 extra weight RAM!)
         lm = self.model.lm_head
+        c4 = getattr(lm, "_cert4p1", None)
         w_mats = 0
         w_rows = 0
+        w_tail_mats = 0
+        w_tail_rows = 0
         w_dids_view = LamqPtrView(0, 0)
         w_knames = (ctypes.c_char_p * 8)()
         w_sgs = (ctypes.c_uint32 * 8)()
@@ -2521,33 +2758,43 @@ class Qwen4NativeEngine:
         use_std = drafter.use_draft_vocab_candidates == "std" and (lm.can_wide_draft_vocab or lm.can_draft_vocab)
         cfg_d = lm._wide_draft_cfg if (use_wide or (use_std and lm._wide_draft_cfg is not None)) else (lm._draft_cfg if use_std else None)
         if cfg_d is not None:
-            w_mats, w_rows, d_ids = cfg_d
+            tot_mats, tot_rows, d_ids = cfg_d
             d_ids_c = mx.contiguous(d_ids.astype(mx.int32))
             mx.eval(d_ids_c)
             ka.append(d_ids_c)
             w_dids_view = mx_ptr_view(d_ids_c)
-            st = lm._fast_groups[1]["stage"]
-            mpp = _has_mpp()
-            m4 = _is_m4()
-            for t_blk in range(1, 9):
-                if w_rows >= 131072 and mpp:
-                    rps, sg, ntg = (1, 32, 640) if t_blk >= 7 else (2, 32, 320)
-                elif w_rows >= 65536 and mpp:
-                    rps, sg, ntg = 2, 16, 640
-                elif w_rows >= 16384 and mpp:
-                    rps, sg, ntg = 2, 8, 640
-                elif t_blk > 1:
-                    rps, sg, ntg = (2, 4, 40) if m4 and w_rows <= 3072 else (1, 8, 160)
-                else:
-                    rps, sg, ntg = (2, 4, 160) if w_rows <= 3072 else (2, 8, 160)
-                kname, ksrc = emit_dense_stage_metal_source(
-                    st.n, st.fids, t_blk, rps, sg,
-                    stage_rtr=st._stage_rtr, matrix_luts=st._matrix_luts, n_mats_cap=max(32, int(st.n_mats)),
-                )
-                self._compile_extra(kname, ksrc)
-                w_knames[t_blk - 1] = self._keep_str(kname)
-                w_sgs[t_blk - 1] = sg
-                w_ntgs[t_blk - 1] = ntg
+            g1 = lm._fast_groups[1]
+            st = g1["stage"]
+            if c4 is not None:
+                p_mats = int(g1["n_mats"])
+                w_mats = min(int(tot_mats), p_mats)
+                w_rows = int(sum(g1["bucket_rows"][:w_mats]))
+                w_tail_mats = max(0, int(tot_mats) - p_mats)
+                w_tail_rows = int(sum(c4.mat_rows[:w_tail_mats]))
+            else:
+                w_mats, w_rows = int(tot_mats), int(tot_rows)
+            if not (c4 is not None and w_mats == int(g1["n_mats"]) and self._full_lm_bound):
+                mpp = _has_mpp()
+                m4 = _is_m4()
+                for t_blk in range(1, 9):
+                    if w_rows >= 131072 and mpp:
+                        rps, sg, ntg = (1, 32, 640) if t_blk >= 7 else (2, 32, 320)
+                    elif w_rows >= 65536 and mpp:
+                        rps, sg, ntg = 2, 16, 640
+                    elif w_rows >= 16384 and mpp:
+                        rps, sg, ntg = 2, 8, 640
+                    elif t_blk > 1:
+                        rps, sg, ntg = (2, 4, 40) if m4 and w_rows <= 3072 else (1, 8, 160)
+                    else:
+                        rps, sg, ntg = (2, 4, 160) if w_rows <= 3072 else (2, 8, 160)
+                    kname, ksrc = emit_dense_stage_metal_source(
+                        st.n, st.fids, t_blk, rps, sg,
+                        stage_rtr=st._stage_rtr, matrix_luts=st._matrix_luts, n_mats_cap=max(32, int(st.n_mats)),
+                    )
+                    self._compile_extra(kname, ksrc)
+                    w_knames[t_blk - 1] = self._keep_str(kname)
+                    w_sgs[t_blk - 1] = sg
+                    w_ntgs[t_blk - 1] = ntg
         elif not self._full_lm_bound:
             return False
 
@@ -2592,7 +2839,7 @@ class Qwen4NativeEngine:
             float(drafter.final_logit_softcapping) if drafter.final_logit_softcapping is not None else 0.0,
             fc_d, mx_ptr_view(hn), mx_ptr_view(nm), mx_ptr_view(me), mx_ptr_view(shp),
             pred_w, pred_sc, pred_bi, succ_w, succ_sc, succ_bi,
-            int(w_mats), int(w_rows), w_dids_view, w_knames, w_sgs, w_ntgs, layers_arr,
+            int(w_mats), int(w_rows), int(w_tail_mats), int(w_tail_rows), w_dids_view, w_knames, w_sgs, w_ntgs, layers_arr,
         )
         df2_src = (QWEN4_NATIVE_DIR / "qwen4_dflash2.metal").read_bytes()
         err = ctypes.create_string_buffer(8192)

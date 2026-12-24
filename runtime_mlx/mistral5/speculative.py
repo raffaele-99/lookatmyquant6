@@ -562,12 +562,12 @@ def _draft_one_step(
 
 
 def _m5_draw_uniforms_np(n: int, key: mx.array | None) -> np.ndarray:
-    """Draw `n` uniform float32 values in [0, 1) without MLX dispatch overhead when unseeded."""
+    """Draw `n` uniform float32 values in [0, 1) without GPU dispatch overhead."""
     if n <= 0:
         return np.empty((0,), dtype=np.float32)
     if key is None:
         return np.random.random(n).astype(np.float32)
-    u = mx.random.uniform(shape=(n,), key=key)
+    u = mx.random.uniform(shape=(n,), key=key, stream=mx.cpu)
     mx.eval(u)
     return np.asarray(u, dtype=np.float32)
 
