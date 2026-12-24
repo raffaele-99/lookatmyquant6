@@ -61,6 +61,87 @@ typedef struct {
 } Q4MoESideDesc;
 
 typedef struct {
+    int32_t is_split;
+    int32_t has_dyn_pool;
+    uint32_t gu_f456_mask;     /* bit0=rtr2(4), bit1=rtr3(5), bit2=rtr4(6) */
+    uint32_t dn_f456_mask;
+    LamqPtrView gu_luts[7];
+    LamqPtrView dn_luts[7];
+    uint8_t gu_fid[256];       /* 4, 5, or 6 per global expert */
+    uint8_t dn_fid[256];
+    int32_t hot_id_map[256];   /* >=0: permanent hot local index (!has_dyn_pool), -1: cold */
+    /* Permanent hot slab (when has_dyn_pool == 0) */
+    LamqPtrView hot_gu_codes;
+    LamqPtrView hot_gu_scales;
+    LamqPtrView hot_gu_coff;
+    LamqPtrView hot_gu_soff;
+    LamqPtrView hot_dn_codes;
+    LamqPtrView hot_dn_scales;
+    LamqPtrView hot_dn_coff;
+    LamqPtrView hot_dn_soff;
+    LamqPtrView hot_sign_bits;
+    LamqPtrView hot_sign_offs;
+    /* Unified dynamic GPU pool (when has_dyn_pool != 0) */
+    LamqPtrView pool_words;
+    LamqPtrView pool_gu_coff;
+    LamqPtrView pool_gu_soff;
+    LamqPtrView pool_dn_coff;
+    LamqPtrView pool_dn_soff;
+    LamqPtrView pool_sign_off;
+    uint32_t pool_n_slots;
+    uint32_t pool_n_buckets;
+    const uint32_t *pool_bucket_starts; /* [pool_n_buckets] */
+    const uint64_t *pool_slot_byte_off; /* [pool_n_slots] */
+    const int32_t *pool_min_bucket;     /* [256] */
+    const int32_t *pool_resident_slot;  /* [256]: -2=hot, -1=cold, >=0=slot */
+    const int32_t *pool_slot_experts;   /* [pool_n_slots] */
+    const int64_t *pool_slot_ticks;     /* [pool_n_slots] */
+    int64_t pool_tick;
+    /* Cold blob backing */
+    int32_t cold_fd;
+    int32_t cold_dir_fd;
+    int32_t cold_ubc_fd;
+    const uint8_t *cold_mm_base;
+    uint64_t cold_mm_len;
+    uint64_t cold_file_off[256];
+    uint32_t cold_nbytes[256];
+    uint32_t cold_layout[256 * 5]; /* [eid*5 + 0..4]: gc, gs, dc, ds, sign byte offsets */
+} Q4SplitLayerDesc;
+
+typedef struct {
+    uint32_t layer_idx;
+    LamqPtrView pool_words;
+    LamqPtrView pool_gu_coff;
+    LamqPtrView pool_gu_soff;
+    LamqPtrView pool_dn_coff;
+    LamqPtrView pool_dn_soff;
+    LamqPtrView pool_sign_off;
+    uint32_t pool_n_slots;
+    uint32_t pool_n_buckets;
+    const uint32_t *pool_bucket_starts;
+    const uint64_t *pool_slot_byte_off;
+    const int32_t *pool_min_bucket;
+    const int32_t *pool_resident_slot;
+    const int32_t *pool_slot_experts;
+    const int64_t *pool_slot_ticks;
+    int64_t pool_tick;
+    int32_t cold_dir_fd;
+    int32_t cold_ubc_fd;
+    uint64_t ubc_mask[4];
+} Q4SplitPoolSyncDesc;
+
+typedef struct {
+    int32_t resident_slot[256];
+    int32_t *slot_experts;     /* caller-allocated [n_slots] */
+    int64_t *slot_ticks;       /* caller-allocated [n_slots] */
+    int64_t tick;
+    int64_t hits;
+    int64_t misses;
+    int64_t evictions;
+    int32_t resident_count;
+} Q4SplitPoolExportDesc;
+
+typedef struct {
     int32_t layer_idx;
     int32_t is_full_attn;      /* 0 = GDN, 1 = QSA */
     int32_t has_ple;
@@ -105,6 +186,7 @@ typedef struct {
     LamqPtrView dn_s_in_all;    /* [256, 512] f32 */
     Q4MoESideDesc gu_side;
     Q4MoESideDesc dn_side;
+    Q4SplitLayerDesc split;
 } Q4LayerDesc;
 
 typedef struct {
@@ -146,6 +228,7 @@ typedef struct {
     uint32_t indexer_gs;       /* 4 */
     int32_t has_gpu_embed;
     int32_t has_gpu_rows;
+    int32_t is_split;
     LamqPtrView embed_dense;
     LamqPtrView embed_rows;
     Q4HCDesc final_mixer;
@@ -211,6 +294,10 @@ typedef struct {
     uint32_t sample_tok_out[8];
     float    sample_prob_out[8];
     uint32_t sample_q_cnt_out[8];
+    /* Split-pack runtime I/O control & stats (ignored when is_split == 0) */
+    uint32_t split_io_mode;          /* 0 = mmap memcpy (fallback pread), 1 = pread (+ dual-FD UBC) */
+    uint32_t split_cold_misses_out;  /* output: total unique cold experts fetched across all layers */
+    uint64_t split_cold_bytes_out;   /* output: total cold expert bytes read across all layers */
 } Q4ForwardArgs;
 
 Q4NativeEngine *q4_engine_create(
@@ -230,6 +317,10 @@ int q4_engine_compile_extra(
 );
 int q4_engine_save_archive(Q4NativeEngine *eng);
 int q4_engine_bind_model(Q4NativeEngine *eng, const Q4ModelDesc *desc);
+int q4_engine_sync_split_pool(Q4NativeEngine *eng, const Q4SplitPoolSyncDesc *desc);
+int q4_engine_export_split_pool(Q4NativeEngine *eng, uint32_t layer_idx, Q4SplitPoolExportDesc *out);
+int q4_engine_update_routers(Q4NativeEngine *eng, const LamqPtrView *router_w, const int32_t *router_bf16, uint32_t n_layers);
+int q4_engine_set_split_ubc(Q4NativeEngine *eng, uint32_t layer_idx, int32_t dir_fd, int32_t ubc_fd, const uint64_t ubc_mask[4]);
 int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardArgs *args);
 int q4_engine_rollback(Q4NativeEngine *eng, const Q4CacheDesc *cache, uint32_t n_keep, uint32_t start_pos);
 int q4_engine_commit_tree(

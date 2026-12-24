@@ -1,5 +1,9 @@
 #import "qwen4_metal.h"
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <unistd.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -8,6 +12,232 @@
 #include <vector>
 
 namespace {
+
+static bool q4_pread_exact(int fd, uint8_t *dst, size_t nbytes, uint64_t offset) {
+    size_t done = 0;
+    while (done < nbytes) {
+        ssize_t got = ::pread(fd, dst + done, nbytes - done, (off_t)(offset + done));
+        if (got > 0) {
+            done += (size_t)got;
+        } else if (got < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Q4SplitPlanCounts {
+    uint32_t cnt[12] = {0};
+    uint32_t n_sub = 0;
+};
+
+struct Q4SplitSlotItem {
+    uint8_t slot;
+    uint8_t gfid;
+    uint8_t dfid;
+    uint16_t weid;
+};
+
+static Q4SplitPlanCounts q4_build_f456_plan_cpu(
+    const Q4SplitSlotItem *items,
+    uint32_t n_items,
+    uint8_t *meta_base,
+    size_t plan_off,
+    size_t sub_slots_off,
+    size_t sub_eids_off
+) {
+    Q4SplitPlanCounts res{};
+    res.n_sub = n_items;
+    if (n_items == 0u) return res;
+    uint32_t *sub_slots = (uint32_t *)(meta_base + sub_slots_off);
+    uint32_t *sub_eids = (uint32_t *)(meta_base + sub_eids_off);
+
+    struct Group {
+        uint16_t weid;
+        uint8_t gfid;
+        uint8_t dfid;
+        uint8_t cnt;
+        uint8_t slots[8];
+    };
+    Group groups[64];
+    uint32_t n_groups = 0u;
+    int16_t weid_to_grp[256];
+    std::memset(weid_to_grp, -1, sizeof(weid_to_grp));
+
+    for (uint32_t i = 0u; i < n_items; ++i) {
+        const auto &it = items[i];
+        sub_slots[i] = it.slot;
+        sub_eids[i] = it.weid;
+        int16_t gi = weid_to_grp[it.weid];
+        if (gi < 0) {
+            gi = (int16_t)(n_groups++);
+            weid_to_grp[it.weid] = gi;
+            groups[gi].weid = it.weid;
+            groups[gi].gfid = it.gfid;
+            groups[gi].dfid = it.dfid;
+            groups[gi].cnt = 0u;
+        }
+        groups[gi].slots[groups[gi].cnt++] = it.slot;
+    }
+
+    for (uint32_t gi = 0u; gi < n_groups; ++gi) {
+        const auto &g = groups[gi];
+        uint32_t pos = 0u;
+        uint32_t rem = g.cnt;
+        while (rem > 0u) {
+            const uint32_t c = (rem >= 4u) ? 4u : rem;
+            uint32_t pk = 0u;
+            for (uint32_t j = 0u; j < c; ++j) {
+                pk |= ((uint32_t)g.slots[pos + j] << (j * 8u));
+            }
+            if (g.gfid >= 4u && g.gfid <= 6u) {
+                const uint32_t fb = (uint32_t)(g.gfid - 4u);
+                const uint32_t kb = (c == 1u) ? fb : (6u + fb);
+                uint32_t *dst = (uint32_t *)(meta_base + plan_off + (size_t)kb * 1024u + (size_t)res.cnt[kb] * 16u);
+                dst[0] = g.weid;
+                dst[1] = c;
+                dst[2] = pk;
+                dst[3] = 0u;
+                res.cnt[kb]++;
+            }
+            if (g.dfid >= 4u && g.dfid <= 6u) {
+                const uint32_t fb = 3u + (uint32_t)(g.dfid - 4u);
+                const uint32_t kb = (c == 1u) ? fb : (6u + fb);
+                uint32_t *dst = (uint32_t *)(meta_base + plan_off + (size_t)kb * 1024u + (size_t)res.cnt[kb] * 16u);
+                dst[0] = g.weid;
+                dst[1] = c;
+                dst[2] = pk;
+                dst[3] = 0u;
+                res.cnt[kb]++;
+            }
+            pos += c;
+            rem -= c;
+        }
+    }
+    return res;
+}
+
+struct Q4ColdReadReq {
+    int32_t fd;
+    const uint8_t *mm_ptr; /* non-null -> memcpy, null -> pread(fd, off) */
+    uint64_t file_off;
+    uint8_t *dst;
+    uint32_t nbytes;
+};
+
+static bool q4_read_cold_parallel(Q4ColdReadReq *reqs, uint32_t n_reqs) {
+    if (n_reqs == 0u) return true;
+    if (n_reqs == 1u) {
+        const auto &r = reqs[0];
+        if (r.mm_ptr != nullptr) {
+            std::memcpy(r.dst, r.mm_ptr, r.nbytes);
+            return true;
+        }
+        return q4_pread_exact(r.fd, r.dst, r.nbytes, r.file_off);
+    }
+    std::sort(reqs, reqs + n_reqs, [](const Q4ColdReadReq &a, const Q4ColdReadReq &b) {
+        return a.file_off < b.file_off;
+    });
+    __block bool all_ok = true;
+    dispatch_apply((size_t)n_reqs, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t idx) {
+        const auto &r = reqs[idx];
+        if (r.mm_ptr != nullptr) {
+            std::memcpy(r.dst, r.mm_ptr, r.nbytes);
+        } else {
+            if (!q4_pread_exact(r.fd, r.dst, r.nbytes, r.file_off)) {
+                all_ok = false;
+            }
+        }
+    });
+    return all_ok;
+}
+
+struct Q4BoundSplitLayer {
+    bool is_split = false;
+    bool has_dyn_pool = false;
+    uint32_t gu_f456_mask = 0;
+    uint32_t dn_f456_mask = 0;
+    LamqBufRef gu_luts[7];
+    LamqBufRef dn_luts[7];
+    uint8_t gu_fid[256] = {0};
+    uint8_t dn_fid[256] = {0};
+    int32_t hot_id_map[256];
+    /* Permanent hot slab (!has_dyn_pool) */
+    LamqBufRef hot_gu_codes{nil, 0, 0}, hot_gu_scales{nil, 0, 0}, hot_gu_coff{nil, 0, 0}, hot_gu_soff{nil, 0, 0};
+    LamqBufRef hot_dn_codes{nil, 0, 0}, hot_dn_scales{nil, 0, 0}, hot_dn_coff{nil, 0, 0}, hot_dn_soff{nil, 0, 0};
+    LamqBufRef hot_sign_bits{nil, 0, 0}, hot_sign_offs{nil, 0, 0};
+    /* Unified dynamic GPU pool (has_dyn_pool) */
+    LamqBufRef pool_words{nil, 0, 0};
+    LamqBufRef pool_gu_coff{nil, 0, 0}, pool_gu_soff{nil, 0, 0};
+    LamqBufRef pool_dn_coff{nil, 0, 0}, pool_dn_soff{nil, 0, 0};
+    LamqBufRef pool_sign_off{nil, 0, 0};
+    uint8_t *pool_u8 = nullptr;
+    uint32_t *pool_gu_coff_p = nullptr;
+    uint32_t *pool_gu_soff_p = nullptr;
+    uint32_t *pool_dn_coff_p = nullptr;
+    uint32_t *pool_dn_soff_p = nullptr;
+    uint32_t *pool_sign_off_p = nullptr;
+    uint32_t n_slots = 0;
+    uint32_t n_buckets = 0;
+    std::vector<uint32_t> bucket_starts;
+    std::vector<uint64_t> slot_byte_off;
+    int32_t min_bucket[256];
+    int32_t resident_slot[256];
+    std::vector<int32_t> slot_experts;
+    std::vector<int64_t> slot_ticks;
+    int64_t tick = 0;
+    int64_t hits = 0;
+    int64_t misses = 0;
+    int64_t evictions = 0;
+    int32_t resident_count = 0;
+    /* Cold blob backing */
+    int32_t cold_fd = -1;
+    int32_t cold_dir_fd = -1;
+    int32_t cold_ubc_fd = -1;
+    uint64_t ubc_mask[4] = {0, 0, 0, 0};
+    const uint8_t *cold_mm_base = nullptr;
+    uint64_t cold_mm_len = 0;
+    uint64_t cold_file_off[256] = {0};
+    uint32_t cold_nbytes[256] = {0};
+    uint32_t cold_layout[256 * 5] = {0};
+
+    int32_t select_fd(uint32_t eid, bool use_dual) const {
+        if (use_dual && cold_dir_fd >= 0 && cold_ubc_fd >= 0) {
+            const bool in_ubc = ((ubc_mask[eid >> 6u] >> (eid & 63u)) & 1ULL) != 0ULL;
+            return in_ubc ? cold_ubc_fd : cold_dir_fd;
+        }
+        return cold_fd;
+    }
+
+    int32_t acquire_slot(int32_t b0, const uint8_t *pinned) const {
+        const uint32_t start = bucket_starts[(size_t)b0];
+        for (uint32_t s = start; s < n_slots; ++s) {
+            if (!pinned[s] && slot_experts[s] < 0) return (int32_t)s;
+        }
+        int32_t best_s = -1;
+        int64_t best_t = (1LL << 62);
+        for (uint32_t s = start; s < n_slots; ++s) {
+            if (pinned[s]) continue;
+            if (slot_ticks[s] < best_t) {
+                best_t = slot_ticks[s];
+                best_s = (int32_t)s;
+            }
+        }
+        return best_s;
+    }
+
+    void patch_slot_offset(uint32_t eid, int32_t slot) {
+        const uint64_t base = slot_byte_off[(size_t)slot];
+        const uint32_t *lay = cold_layout + (size_t)eid * 5u;
+        pool_gu_coff_p[eid] = (uint32_t)((base + lay[0]) >> 2u);
+        pool_gu_soff_p[eid] = (uint32_t)((base + lay[1]) >> 1u);
+        pool_dn_coff_p[eid] = (uint32_t)((base + lay[2]) >> 2u);
+        pool_dn_soff_p[eid] = (uint32_t)((base + lay[3]) >> 1u);
+        pool_sign_off_p[eid] = (uint32_t)((base + lay[4]) >> 2u);
+    }
+};
 
 struct Q4Dims {
     uint32_t a, b, c, d;
@@ -94,6 +324,7 @@ struct Q4BoundLayer {
     LamqBufRef dn_s_in_all{nil, 0, 0};
     Q4BoundMoESide gu_side;
     Q4BoundMoESide dn_side;
+    Q4BoundSplitLayer split;
 };
 
 struct Q4BoundLMHead {
@@ -363,6 +594,7 @@ struct Q4NativeEngine {
     uint32_t indexer_gs = 4;
     int32_t has_gpu_embed = 0;
     int32_t has_gpu_rows = 0;
+    int32_t is_split = 0;
     LamqBufRef embed_dense{nil, 0, 0};
     LamqBufRef embed_rows{nil, 0, 0};
     Q4BoundHC final_mixer;
@@ -375,6 +607,28 @@ struct Q4NativeEngine {
     size_t rb_cap = 0;
     bool use_serial = false;
 
+    // Split-pack staging buffers (allocated lazily ONLY when is_split != 0!)
+    static constexpr size_t kSplitPlanAOff      = 0u;
+    static constexpr size_t kSplitSubSlotsAOff  = 12288u;
+    static constexpr size_t kSplitSubEidsAOff   = 12544u;
+    static constexpr size_t kSplitPlanBOff      = 16384u;
+    static constexpr size_t kSplitSubSlotsBOff  = 28672u;
+    static constexpr size_t kSplitSubEidsBOff   = 28928u;
+    static constexpr size_t kSplitColdGuCoffOff = 29184u;
+    static constexpr size_t kSplitColdGuSoffOff = 30208u;
+    static constexpr size_t kSplitColdDnCoffOff = 31232u;
+    static constexpr size_t kSplitColdDnSoffOff = 32256u;
+    static constexpr size_t kSplitColdSignOff   = 33280u;
+    static constexpr size_t kSplitPlanCOff      = 40960u;
+    static constexpr size_t kSplitSubSlotsCOff  = 53248u;
+    static constexpr size_t kSplitSubEidsCOff   = 53504u;
+    id<MTLBuffer> split_meta_buf = nil;
+    id<MTLBuffer> cold_stage_buf = nil;
+    size_t cold_stage_cap = 0;
+    std::vector<uint8_t> cold_cpu_stage;
+    double split_read_ema_ms = 0.0;
+    int split_overlap_mode = -1; // -1=auto, 0=never, 1=always
+
     // Reusable per-forward wrapped cache-ref vectors (zero heap alloc/free per token!)
     std::vector<LamqBufRef> c_gdn_conv, c_gdn_rec, c_gdn_alt, c_ple_conv;
     std::vector<LamqBufRef> c_kc, c_ks, c_kb, c_vc, c_vs, c_vb, c_qraw, c_qcmp;
@@ -384,6 +638,7 @@ struct Q4NativeEngine {
     size_t io_x_off = 0, io_ple_off = 0, io_logits_off = 0, io_wide_off = 0, io_final_off = 0, io_aux_off = 0;
     size_t io_amx_ids_off = 0, io_amx_vals_off = 0, io_amx_pids_off = 0, io_amx_pvals_off = 0;
     size_t io_topk_ids_off = 0, io_topk_probs_off = 0, io_cert_qcnt_off = 0, io_cert_ovf_off = 0;
+    size_t io_split_eids_off = 0;
     size_t io_cap = 0;
 
     // Track static residency allocations for replaceable drafters (removed cleanly on rebind/destroy)
@@ -423,6 +678,7 @@ struct Q4NativeEngine {
     id<MTLComputePipelineState> p_qsa_merge_gate = nil;
     id<MTLComputePipelineState> p_router_top8 = nil, p_router_top8_plan_f456 = nil, p_sh_swiglu = nil, p_moe_reduce = nil;
     id<MTLComputePipelineState> p_moe_reduce_hc_combine_norm = nil;
+    id<MTLComputePipelineState> p_swiglu_rht512_bits_sub = nil;
     id<MTLComputePipelineState> p_moe_plan_f456 = nil;
     id<MTLComputePipelineState> p_moe_gu_t1[3] = {nil}, p_moe_gu_g[3] = {nil};
     id<MTLComputePipelineState> p_moe_dn_t1[3] = {nil}, p_moe_dn_g[3] = {nil};
@@ -510,6 +766,7 @@ struct Q4NativeEngine {
         p_sh_swiglu = get("q4_shared_swiglu_bf16");
         p_moe_reduce = get("q4_moe_reduce_bf16");
         p_moe_reduce_hc_combine_norm = get("q4_moe_reduce_hc_combine_norm_bf16");
+        p_swiglu_rht512_bits_sub = get("q4_swiglu_rht512_bits_sub_f16");
         p_moe_plan_f456 = get("q4_moe_plan_f456");
         p_moe_gu_t1[0] = get("q4_moe_gu_r2_t1"); p_moe_gu_t1[1] = get("q4_moe_gu_r3_t1"); p_moe_gu_t1[2] = get("q4_moe_gu_r4_t1");
         p_moe_gu_g[0]  = get("q4_moe_gu_r2_g");  p_moe_gu_g[1]  = get("q4_moe_gu_r3_g");  p_moe_gu_g[2]  = get("q4_moe_gu_r4_g");
@@ -536,7 +793,7 @@ struct Q4NativeEngine {
                p_qsa_kv_store[0] && p_qsa_kv_store[1] && p_qsa_kv_store[2] &&
                p_qsa_score && p_qsa_topk && p_qsa_dense_sdpa[0] && p_qsa_sparse_sdpa[0] &&
                p_qsa_merge_gate && p_router_top8 && p_router_top8_plan_f456 && p_sh_swiglu && p_moe_reduce &&
-               p_moe_reduce_hc_combine_norm &&
+               p_moe_reduce_hc_combine_norm && p_swiglu_rht512_bits_sub &&
                p_moe_plan_f456 && p_moe_gu_t1[0] && p_moe_gu_t1[1] && p_moe_gu_t1[2] &&
                p_moe_gu_g[0] && p_moe_gu_g[1] && p_moe_gu_g[2] &&
                p_moe_dn_t1[0] && p_moe_dn_t1[1] && p_moe_dn_t1[2] &&
@@ -576,6 +833,7 @@ struct Q4NativeEngine {
         io_topk_probs_off = alloc(8u * 64u * 4u);
         io_cert_qcnt_off = alloc(64u);
         io_cert_ovf_off = alloc(64u);
+        io_split_eids_off = alloc(256u);
         io_logits_off = alloc((size_t)8u * std::max<uint32_t>(vocab_size, 1u) * 4u);
         const size_t aligned = lamq_align_up(off, 16384u);
         if (io_buf != nil && io_cap >= aligned) return io_buf;
@@ -584,6 +842,191 @@ struct Q4NativeEngine {
         io_cap = io_buf ? aligned : 0;
         if (io_buf != nil) ctx->ensure_resident_static(io_buf);
         return io_buf;
+    }
+
+    id<MTLBuffer> ensure_split_meta() {
+        if (split_meta_buf != nil) return split_meta_buf;
+        split_meta_buf = [ctx->device newBufferWithLength:65536u options:MTLResourceStorageModeShared];
+        if (split_meta_buf != nil) ctx->ensure_resident_static(split_meta_buf);
+        return split_meta_buf;
+    }
+
+    id<MTLBuffer> ensure_cold_stage(size_t needed_bytes) {
+        const size_t aligned = lamq_align_up(std::max<size_t>(needed_bytes + 64u, 65536u), 16384u);
+        if (cold_stage_buf != nil && cold_stage_cap >= aligned) return cold_stage_buf;
+        if (cold_stage_buf != nil) ctx->remove_resident_static(cold_stage_buf);
+        cold_stage_buf = [ctx->device newBufferWithLength:aligned options:MTLResourceStorageModeShared];
+        cold_stage_cap = cold_stage_buf ? aligned : 0;
+        if (cold_stage_buf != nil) ctx->ensure_resident_static(cold_stage_buf);
+        return cold_stage_buf;
+    }
+
+    bool bind_split_layer(const Q4SplitLayerDesc &d, Q4BoundSplitLayer &s) {
+        s.is_split = (d.is_split != 0);
+        if (!s.is_split) return true;
+        s.has_dyn_pool = (d.has_dyn_pool != 0);
+        s.gu_f456_mask = d.gu_f456_mask;
+        s.dn_f456_mask = d.dn_f456_mask;
+        if (s.gu_f456_mask == 0u || s.dn_f456_mask == 0u) return false;
+        for (int i = 0; i < 7; ++i) {
+            s.gu_luts[i] = ctx->wrap(d.gu_luts[i], false);
+            s.dn_luts[i] = ctx->wrap(d.dn_luts[i], false);
+        }
+        std::memcpy(s.gu_fid, d.gu_fid, sizeof(s.gu_fid));
+        std::memcpy(s.dn_fid, d.dn_fid, sizeof(s.dn_fid));
+        std::memcpy(s.hot_id_map, d.hot_id_map, sizeof(s.hot_id_map));
+        s.cold_fd = d.cold_fd;
+        s.cold_dir_fd = d.cold_dir_fd;
+        s.cold_ubc_fd = d.cold_ubc_fd;
+        s.cold_mm_base = d.cold_mm_base;
+        s.cold_mm_len = d.cold_mm_len;
+        std::memcpy(s.cold_file_off, d.cold_file_off, sizeof(s.cold_file_off));
+        std::memcpy(s.cold_nbytes, d.cold_nbytes, sizeof(s.cold_nbytes));
+        std::memcpy(s.cold_layout, d.cold_layout, sizeof(s.cold_layout));
+
+        if (!s.has_dyn_pool) {
+            s.hot_gu_codes = ctx->wrap(d.hot_gu_codes, false);
+            s.hot_gu_scales = ctx->wrap(d.hot_gu_scales, false);
+            s.hot_gu_coff = ctx->wrap(d.hot_gu_coff, false);
+            s.hot_gu_soff = ctx->wrap(d.hot_gu_soff, false);
+            s.hot_dn_codes = ctx->wrap(d.hot_dn_codes, false);
+            s.hot_dn_scales = ctx->wrap(d.hot_dn_scales, false);
+            s.hot_dn_coff = ctx->wrap(d.hot_dn_coff, false);
+            s.hot_dn_soff = ctx->wrap(d.hot_dn_soff, false);
+            s.hot_sign_bits = ctx->wrap(d.hot_sign_bits, false);
+            s.hot_sign_offs = ctx->wrap(d.hot_sign_offs, false);
+        } else {
+            s.pool_words = ctx->wrap_fresh(d.pool_words);
+            if (s.pool_words.buf) ctx->ensure_resident_static(s.pool_words.buf);
+            s.pool_gu_coff = ctx->wrap(d.pool_gu_coff, false);
+            s.pool_gu_soff = ctx->wrap(d.pool_gu_soff, false);
+            s.pool_dn_coff = ctx->wrap(d.pool_dn_coff, false);
+            s.pool_dn_soff = ctx->wrap(d.pool_dn_soff, false);
+            s.pool_sign_off = ctx->wrap(d.pool_sign_off, false);
+            if (!s.pool_words.buf || !s.pool_gu_coff.buf || !s.pool_sign_off.buf) return false;
+            s.pool_u8 = (uint8_t *)(uintptr_t)d.pool_words.ptr;
+            s.pool_gu_coff_p = (uint32_t *)(uintptr_t)d.pool_gu_coff.ptr;
+            s.pool_gu_soff_p = (uint32_t *)(uintptr_t)d.pool_gu_soff.ptr;
+            s.pool_dn_coff_p = (uint32_t *)(uintptr_t)d.pool_dn_coff.ptr;
+            s.pool_dn_soff_p = (uint32_t *)(uintptr_t)d.pool_dn_soff.ptr;
+            s.pool_sign_off_p = (uint32_t *)(uintptr_t)d.pool_sign_off.ptr;
+            s.n_slots = d.pool_n_slots;
+            s.n_buckets = d.pool_n_buckets;
+            s.bucket_starts.assign(d.pool_bucket_starts, d.pool_bucket_starts + s.n_buckets);
+            s.slot_byte_off.assign(d.pool_slot_byte_off, d.pool_slot_byte_off + s.n_slots);
+            std::memcpy(s.min_bucket, d.pool_min_bucket, sizeof(s.min_bucket));
+            std::memcpy(s.resident_slot, d.pool_resident_slot, sizeof(s.resident_slot));
+            s.slot_experts.assign(d.pool_slot_experts, d.pool_slot_experts + s.n_slots);
+            s.slot_ticks.assign(d.pool_slot_ticks, d.pool_slot_ticks + s.n_slots);
+            s.tick = d.pool_tick;
+            s.resident_count = 0;
+            for (uint32_t i = 0u; i < s.n_slots; ++i) {
+                if (s.slot_experts[i] >= 0) s.resident_count++;
+            }
+            s.hits = s.misses = s.evictions = 0;
+        }
+        return true;
+    }
+
+    void encode_split_moe_pass(
+        LamqMtl4Pass &pass,
+        id<MTLBuffer> sb,
+        id<MTLBuffer> meta_buf,
+        size_t plan_off,
+        size_t sub_slots_off,
+        size_t sub_eids_off,
+        const Q4SplitPlanCounts &counts,
+        const LamqBufRef &gu_codes,
+        const LamqBufRef &gu_scales,
+        const LamqBufRef &gu_coff,
+        const LamqBufRef &gu_soff,
+        const LamqBufRef *gu_luts,
+        const LamqBufRef &dn_codes,
+        const LamqBufRef &dn_scales,
+        const LamqBufRef &dn_coff,
+        const LamqBufRef &dn_soff,
+        const LamqBufRef *dn_luts,
+        const LamqBufRef &sign_bits,
+        const LamqBufRef &sign_offs
+    ) const {
+        if (counts.n_sub == 0u) return;
+        static constexpr uint32_t kGuT1Mult[3] = {16u, 16u, 32u};
+        bool gu_any = false;
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            const uint32_t c1 = counts.cnt[k];
+            const uint32_t cm = counts.cnt[6u + k];
+            if (c1 == 0u && cm == 0u) continue;
+            if (gu_any) pass.barrier();
+            if (c1 > 0u) {
+                pass.set_pso(p_moe_gu_t1[k]);
+                pass.set_buf(0, sb, scr.xr_gu);
+                pass.set_buf(1, gu_codes);
+                pass.set_buf(2, gu_scales);
+                pass.set_buf(3, gu_coff);
+                pass.set_buf(4, gu_soff);
+                pass.set_buf(5, gu_luts[4u + k]);
+                pass.set_buf(6, meta_buf, plan_off + (NSUInteger)k * 1024u);
+                pass.set_buf(7, sb, scr.gu_out);
+                pass.dispatch_tgs(MTLSizeMake((NSUInteger)c1 * kGuT1Mult[k], 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            if (cm > 0u) {
+                pass.set_pso(p_moe_gu_g[k]);
+                pass.set_buf(0, sb, scr.xr_gu);
+                pass.set_buf(1, gu_codes);
+                pass.set_buf(2, gu_scales);
+                pass.set_buf(3, gu_coff);
+                pass.set_buf(4, gu_soff);
+                pass.set_buf(5, gu_luts[4u + k]);
+                pass.set_buf(6, meta_buf, plan_off + (NSUInteger)(6u + k) * 1024u);
+                pass.set_buf(7, sb, scr.gu_out);
+                pass.dispatch_tgs(MTLSizeMake((NSUInteger)cm * 64u, 1, 1), MTLSizeMake(128, 1, 1));
+            }
+            gu_any = true;
+        }
+        pass.barrier();
+
+        pass.set_pso(p_swiglu_rht512_bits_sub);
+        pass.set_buf(0, sb, scr.gu_out);
+        pass.set_buf(1, sign_bits);
+        pass.set_buf(2, sign_offs);
+        pass.set_buf(3, meta_buf, sub_slots_off);
+        pass.set_buf(4, meta_buf, sub_eids_off);
+        pass.set_buf(5, sb, scr.xr_dn);
+        pass.dispatch_tgs(MTLSizeMake(counts.n_sub, 1, 1), MTLSizeMake(256, 1, 1));
+        pass.barrier();
+
+        bool dn_any = false;
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            const uint32_t c1 = counts.cnt[3u + k];
+            const uint32_t cm = counts.cnt[9u + k];
+            if (c1 == 0u && cm == 0u) continue;
+            if (dn_any) pass.barrier();
+            if (c1 > 0u) {
+                pass.set_pso(p_moe_dn_t1[k]);
+                pass.set_buf(0, sb, scr.xr_dn);
+                pass.set_buf(1, dn_codes);
+                pass.set_buf(2, dn_scales);
+                pass.set_buf(3, dn_coff);
+                pass.set_buf(4, dn_soff);
+                pass.set_buf(5, dn_luts[4u + k]);
+                pass.set_buf(6, meta_buf, plan_off + (NSUInteger)(3u + k) * 1024u);
+                pass.set_buf(7, sb, scr.dn_out);
+                pass.dispatch_tgs(MTLSizeMake((NSUInteger)c1 * 8u, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            if (cm > 0u) {
+                pass.set_pso(p_moe_dn_g[k]);
+                pass.set_buf(0, sb, scr.xr_dn);
+                pass.set_buf(1, dn_codes);
+                pass.set_buf(2, dn_scales);
+                pass.set_buf(3, dn_coff);
+                pass.set_buf(4, dn_soff);
+                pass.set_buf(5, dn_luts[4u + k]);
+                pass.set_buf(6, meta_buf, plan_off + (NSUInteger)(9u + k) * 1024u);
+                pass.set_buf(7, sb, scr.dn_out);
+                pass.dispatch_tgs(MTLSizeMake((NSUInteger)cm * 32u, 1, 1), MTLSizeMake(128, 1, 1));
+            }
+            dn_any = true;
+        }
     }
 
     LamqBufRef wrap_opt(LamqPtrView v, bool fresh, std::vector<id<MTLBuffer>> *reg) {
@@ -1164,6 +1607,10 @@ Q4NativeEngine *q4_engine_create(
         eng->ctx = ctx;
         const char *ser_env = std::getenv("LAMQ_Q4_SERIAL");
         eng->use_serial = (ser_env && ser_env[0] == '1');
+        const char *ov_env = std::getenv("LAMQ_QWEN4_SPLIT_OVERLAP");
+        if (ov_env && ov_env[0] == '0') eng->split_overlap_mode = 0;
+        else if (ov_env && ov_env[0] == '1') eng->split_overlap_mode = 1;
+        else eng->split_overlap_mode = -1;
         if (!eng->cache_psos()) {
             if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "missing required Qwen4 Metal 4 PSO");
             lamq_metal_destroy(ctx);
@@ -1178,13 +1625,20 @@ void q4_engine_destroy(Q4NativeEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
         if (eng->ctx) {
+            for (auto &bl : eng->layers) {
+                if (bl.split.pool_words.buf) eng->ctx->remove_resident_static(bl.split.pool_words.buf);
+            }
             eng->release_drafter_bufs(eng->mtp_res_bufs);
             eng->release_drafter_bufs(eng->df2_res_bufs);
             if (eng->rb_buf) eng->ctx->remove_resident_static(eng->rb_buf);
             if (eng->io_buf) eng->ctx->remove_resident_static(eng->io_buf);
+            if (eng->split_meta_buf) eng->ctx->remove_resident_static(eng->split_meta_buf);
+            if (eng->cold_stage_buf) eng->ctx->remove_resident_static(eng->cold_stage_buf);
         }
         eng->rb_buf = nil;
         eng->io_buf = nil;
+        eng->split_meta_buf = nil;
+        eng->cold_stage_buf = nil;
         if (eng->ctx) lamq_metal_destroy(eng->ctx);
         delete eng;
     }
@@ -1214,6 +1668,7 @@ int q4_engine_bind_model(Q4NativeEngine *eng, const Q4ModelDesc *desc) {
         eng->indexer_gs = desc->indexer_gs;
         eng->has_gpu_embed = desc->has_gpu_embed;
         eng->has_gpu_rows = desc->has_gpu_rows;
+        eng->is_split = desc->is_split;
         if (desc->has_gpu_embed) {
             eng->embed_dense = eng->ctx->wrap(desc->embed_dense, false);
             if (!eng->embed_dense.buf) return -2;
@@ -1315,9 +1770,16 @@ int q4_engine_bind_model(Q4NativeEngine *eng, const Q4ModelDesc *desc) {
             bl.router_w = eng->ctx->wrap(ld.router_w, false);
             bl.router_w_bf16 = ld.router_w_bf16;
             bl.gu_s_in = eng->ctx->wrap(ld.gu_s_in, false);
-            bl.dn_s_in_all = eng->ctx->wrap(ld.dn_s_in_all, false);
-            if (!eng->bind_moe_side(ld.gu_side, bl.gu_side)) return -5;
-            if (!eng->bind_moe_side(ld.dn_side, bl.dn_side)) return -6;
+            if (ld.split.is_split) {
+                if (!eng->bind_split_layer(ld.split, bl.split)) return -5;
+            } else {
+                bl.dn_s_in_all = eng->ctx->wrap(ld.dn_s_in_all, false);
+                if (!eng->bind_moe_side(ld.gu_side, bl.gu_side)) return -5;
+                if (!eng->bind_moe_side(ld.dn_side, bl.dn_side)) return -6;
+            }
+        }
+        if (eng->is_split) {
+            if (!eng->ensure_split_meta()) return -7;
         }
         eng->scr.build(2048u, bh.m0, bh.m1, bh.n_mats, bh.tail_n_mats);
         if (!eng->ctx->ensure_scratch(eng->scr.total_bytes)) return -7;
@@ -1337,6 +1799,92 @@ int q4_engine_bind_model(Q4NativeEngine *eng, const Q4ModelDesc *desc) {
         eng->model_bound = true;
         return 0;
     }
+}
+
+int q4_engine_sync_split_pool(Q4NativeEngine *eng, const Q4SplitPoolSyncDesc *desc) {
+    if (!eng || !eng->model_bound || !desc || desc->layer_idx >= eng->n_layers) return -1;
+    @autoreleasepool {
+        auto &s = eng->layers[desc->layer_idx].split;
+        if (!s.is_split || !s.has_dyn_pool) return -2;
+        if (desc->pool_words.ptr != (uint64_t)(uintptr_t)s.pool_u8 ||
+            desc->pool_words.nbytes != (uint64_t)s.pool_words.length) {
+            if (s.pool_words.buf) eng->ctx->remove_resident_static(s.pool_words.buf);
+            s.pool_words = eng->ctx->wrap_fresh(desc->pool_words);
+            if (!s.pool_words.buf) return -3;
+            eng->ctx->ensure_resident_static(s.pool_words.buf);
+            s.pool_u8 = (uint8_t *)(uintptr_t)desc->pool_words.ptr;
+        }
+        s.pool_gu_coff = eng->ctx->wrap(desc->pool_gu_coff, false);
+        s.pool_gu_soff = eng->ctx->wrap(desc->pool_gu_soff, false);
+        s.pool_dn_coff = eng->ctx->wrap(desc->pool_dn_coff, false);
+        s.pool_dn_soff = eng->ctx->wrap(desc->pool_dn_soff, false);
+        s.pool_sign_off = eng->ctx->wrap(desc->pool_sign_off, false);
+        s.pool_gu_coff_p = (uint32_t *)(uintptr_t)desc->pool_gu_coff.ptr;
+        s.pool_gu_soff_p = (uint32_t *)(uintptr_t)desc->pool_gu_soff.ptr;
+        s.pool_dn_coff_p = (uint32_t *)(uintptr_t)desc->pool_dn_coff.ptr;
+        s.pool_dn_soff_p = (uint32_t *)(uintptr_t)desc->pool_dn_soff.ptr;
+        s.pool_sign_off_p = (uint32_t *)(uintptr_t)desc->pool_sign_off.ptr;
+        s.n_slots = desc->pool_n_slots;
+        s.n_buckets = desc->pool_n_buckets;
+        s.bucket_starts.assign(desc->pool_bucket_starts, desc->pool_bucket_starts + s.n_buckets);
+        s.slot_byte_off.assign(desc->pool_slot_byte_off, desc->pool_slot_byte_off + s.n_slots);
+        std::memcpy(s.min_bucket, desc->pool_min_bucket, sizeof(s.min_bucket));
+        std::memcpy(s.resident_slot, desc->pool_resident_slot, sizeof(s.resident_slot));
+        s.slot_experts.assign(desc->pool_slot_experts, desc->pool_slot_experts + s.n_slots);
+        s.slot_ticks.assign(desc->pool_slot_ticks, desc->pool_slot_ticks + s.n_slots);
+        s.tick = desc->pool_tick;
+        s.resident_count = 0;
+        for (uint32_t i = 0u; i < s.n_slots; ++i) {
+            if (s.slot_experts[i] >= 0) s.resident_count++;
+        }
+        s.cold_dir_fd = desc->cold_dir_fd;
+        s.cold_ubc_fd = desc->cold_ubc_fd;
+        std::memcpy(s.ubc_mask, desc->ubc_mask, sizeof(s.ubc_mask));
+        return 0;
+    }
+}
+
+int q4_engine_export_split_pool(Q4NativeEngine *eng, uint32_t layer_idx, Q4SplitPoolExportDesc *out) {
+    if (!eng || !eng->model_bound || layer_idx >= eng->n_layers || !out) return -1;
+    auto &s = eng->layers[layer_idx].split;
+    if (!s.is_split || !s.has_dyn_pool) return -2;
+    std::memcpy(out->resident_slot, s.resident_slot, sizeof(s.resident_slot));
+    if (out->slot_experts && s.n_slots > 0u) {
+        std::memcpy(out->slot_experts, s.slot_experts.data(), (size_t)s.n_slots * sizeof(int32_t));
+    }
+    if (out->slot_ticks && s.n_slots > 0u) {
+        std::memcpy(out->slot_ticks, s.slot_ticks.data(), (size_t)s.n_slots * sizeof(int64_t));
+    }
+    out->tick = s.tick;
+    out->hits = s.hits;
+    out->misses = s.misses;
+    out->evictions = s.evictions;
+    out->resident_count = s.resident_count;
+    s.hits = s.misses = s.evictions = 0;
+    return 0;
+}
+
+int q4_engine_update_routers(Q4NativeEngine *eng, const LamqPtrView *router_w, const int32_t *router_bf16, uint32_t n_layers) {
+    if (!eng || !eng->model_bound || !router_w || !router_bf16 || n_layers != eng->n_layers) return -1;
+    @autoreleasepool {
+        for (uint32_t li = 0u; li < n_layers; ++li) {
+            auto &bl = eng->layers[li];
+            bl.router_w = eng->ctx->wrap(router_w[li], false);
+            if (!bl.router_w.buf) return -2;
+            bl.router_w_bf16 = router_bf16[li];
+        }
+        return 0;
+    }
+}
+
+int q4_engine_set_split_ubc(Q4NativeEngine *eng, uint32_t layer_idx, int32_t dir_fd, int32_t ubc_fd, const uint64_t ubc_mask[4]) {
+    if (!eng || !eng->model_bound || layer_idx >= eng->n_layers || !ubc_mask) return -1;
+    auto &s = eng->layers[layer_idx].split;
+    if (!s.is_split) return -2;
+    s.cold_dir_fd = dir_fd;
+    s.cold_ubc_fd = ubc_fd;
+    std::memcpy(s.ubc_mask, ubc_mask, sizeof(s.ubc_mask));
+    return 0;
 }
 
 void *q4_engine_io_logits_ptr(Q4NativeEngine *eng) {
@@ -1501,9 +2049,14 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
         }
         uint32_t aux_cur_slot = 0u;
 
+        double total_gpu_ms = 0.0;
+        uint32_t total_cold_misses = 0u;
+        uint64_t total_cold_bytes = 0u;
+        args->split_cold_misses_out = 0u;
+        args->split_cold_bytes_out = 0u;
+
         // ====================================================================
-        // SINGLE-CB METAL 4 DISPATCH (MTL4CommandQueue + MTL4ArgumentTable +
-        // MTLSharedEvent; falls back cleanly to MTL3 concurrent if needed)
+        // SINGLE-CB METAL 4 DISPATCH (or 41-CB Pipelined Split Metal 4 Dispatch)
         // ====================================================================
         LamqMtl4Pass pass;
         if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
@@ -1539,7 +2092,7 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
 
         // 1..40: Decoder Layers
         for (uint32_t li = 0; li < eng->n_layers; ++li) {
-            const auto &bl = eng->layers[li];
+            auto &bl = eng->layers[li];
 
             // --- Optional PLE (Layer 1) ---
             if (bl.has_ple) {
@@ -1931,90 +2484,571 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                 pass.set_bytes(2, &cfg, sizeof(cfg));
                 pass.dispatch_tgs(MTLSizeMake(T * 2u, 1, 1), MTLSizeMake(256, 1, 1));
             }
-            const bool both_f456 = (bl.gu_side.f456_mask != 0u && bl.dn_side.f456_mask != 0u);
-            if (both_f456) {
-                Q4Dims pcfg{T, bl.gu_side.f456_mask, bl.dn_side.f456_mask, 0u};
-                pass.set_pso(eng->p_router_top8_plan_f456);
-                pass.set_buf(0, sb, eng->scr.r_logits);
-                pass.set_buf(1, bl.gu_side.exp_fid);
-                pass.set_buf(2, bl.dn_side.exp_fid);
-                pass.set_buf(3, sb, eng->scr.r_eids);
-                pass.set_buf(4, sb, eng->scr.r_topw);
-                pass.set_buf(5, sb, eng->scr.moe_f456_plan);
-                pass.set_bytes(6, &pcfg, sizeof(pcfg));
-                pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
-                barrier();
-
-                eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
-                eng->encode_moe_f456(pass, bl.gu_side, T, true, sb, eng->scr.xr_gu, eng->scr.gu_out);
-                barrier();
-            } else {
+            if (bl.split.is_split) {
+                auto &spl = bl.split;
+                // Write routed expert IDs directly into unified-memory io_buf for zero-copy CPU readback!
                 {
                     pass.set_pso(eng->p_router_top8);
                     pass.set_buf(0, sb, eng->scr.r_logits);
-                    pass.set_buf(1, sb, eng->scr.r_eids);
+                    pass.set_buf(1, iob, eng->io_split_eids_off);
                     pass.set_buf(2, sb, eng->scr.r_topw);
                     pass.dispatch_tgs(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
                 }
-                barrier();
+                if (pass.commit_and_wait() != 0) return -20;
+                total_gpu_ms += eng->ctx->last_gpu_ms;
 
-                eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
-                const bool any_f456 = (bl.gu_side.f456_mask != 0u || bl.dn_side.f456_mask != 0u);
-                const bool need_legacy_plan = (T > 1u);
-                if (any_f456) {
-                    Q4Dims pcfg{T * 8u, bl.gu_side.f456_mask, bl.dn_side.f456_mask, 0u};
-                    pass.set_pso(eng->p_moe_plan_f456);
-                    pass.set_buf(0, sb, eng->scr.r_eids);
+                const uint32_t n_slots = T * 8u;
+                const uint32_t *eids_ptr = (const uint32_t *)(io_base + eng->io_split_eids_off);
+                id<MTLBuffer> meta_buf = eng->split_meta_buf;
+                uint8_t *meta_base = (uint8_t *)[meta_buf contents];
+                const bool use_pread = (args->split_io_mode != 0u);
+
+                if (!spl.has_dyn_pool) {
+                    Q4SplitSlotItem res_items[64];
+                    Q4SplitSlotItem cold_items[64];
+                    uint32_t n_res = 0u, n_cold_slots = 0u;
+                    int16_t cold_local[256];
+                    std::memset(cold_local, -1, sizeof(cold_local));
+                    uint32_t cold_eids[64];
+                    uint32_t n_uniq_cold = 0u;
+                    for (uint32_t s = 0u; s < n_slots; ++s) {
+                        const uint32_t e = eids_ptr[s] & 255u;
+                        const int32_t hid = spl.hot_id_map[e];
+                        if (hid >= 0) {
+                            res_items[n_res++] = {(uint8_t)s, spl.gu_fid[e], spl.dn_fid[e], (uint16_t)hid};
+                        } else {
+                            int16_t loc = cold_local[e];
+                            if (loc < 0) {
+                                loc = (int16_t)(n_uniq_cold++);
+                                cold_local[e] = loc;
+                                cold_eids[loc] = e;
+                            }
+                            cold_items[n_cold_slots++] = {(uint8_t)s, spl.gu_fid[e], spl.dn_fid[e], (uint16_t)loc};
+                        }
+                    }
+
+                    Q4ColdReadReq reqs[64];
+                    id<MTLBuffer> cbuf = nil;
+                    if (n_uniq_cold > 0u) {
+                        size_t tot_b = 0u;
+                        for (uint32_t i = 0u; i < n_uniq_cold; ++i) tot_b += spl.cold_nbytes[cold_eids[i]];
+                        cbuf = eng->ensure_cold_stage(tot_b);
+                        if (!cbuf) return -24;
+                        uint8_t *c_base = (uint8_t *)[cbuf contents];
+                        uint32_t *c_gc = (uint32_t *)(meta_base + Q4NativeEngine::kSplitColdGuCoffOff);
+                        uint32_t *c_gs = (uint32_t *)(meta_base + Q4NativeEngine::kSplitColdGuSoffOff);
+                        uint32_t *c_dc = (uint32_t *)(meta_base + Q4NativeEngine::kSplitColdDnCoffOff);
+                        uint32_t *c_ds = (uint32_t *)(meta_base + Q4NativeEngine::kSplitColdDnSoffOff);
+                        uint32_t *c_sg = (uint32_t *)(meta_base + Q4NativeEngine::kSplitColdSignOff);
+                        size_t pos = 0u;
+                        for (uint32_t i = 0u; i < n_uniq_cold; ++i) {
+                            const uint32_t e = cold_eids[i];
+                            const uint32_t nb = spl.cold_nbytes[e];
+                            const uint32_t *lay = spl.cold_layout + (size_t)e * 5u;
+                            c_gc[i] = (uint32_t)((pos + lay[0]) >> 2u);
+                            c_gs[i] = (uint32_t)((pos + lay[1]) >> 1u);
+                            c_dc[i] = (uint32_t)((pos + lay[2]) >> 2u);
+                            c_ds[i] = (uint32_t)((pos + lay[3]) >> 1u);
+                            c_sg[i] = (uint32_t)((pos + lay[4]) >> 2u);
+                            const bool use_mm = (!use_pread && spl.cold_mm_base != nullptr &&
+                                                 spl.cold_file_off[e] + nb <= spl.cold_mm_len);
+                            reqs[i] = {
+                                spl.select_fd(e, use_pread),
+                                use_mm ? (spl.cold_mm_base + spl.cold_file_off[e]) : nullptr,
+                                spl.cold_file_off[e],
+                                c_base + pos,
+                                nb
+                            };
+                            pos += nb;
+                        }
+                        total_cold_misses += n_uniq_cold;
+                        total_cold_bytes += tot_b;
+                    }
+
+                    LamqBufRef c_ref{cbuf, 0, (NSUInteger)eng->cold_stage_cap};
+                    LamqBufRef c_gc_ref{meta_buf, Q4NativeEngine::kSplitColdGuCoffOff, 1024u};
+                    LamqBufRef c_gs_ref{meta_buf, Q4NativeEngine::kSplitColdGuSoffOff, 1024u};
+                    LamqBufRef c_dc_ref{meta_buf, Q4NativeEngine::kSplitColdDnCoffOff, 1024u};
+                    LamqBufRef c_ds_ref{meta_buf, Q4NativeEngine::kSplitColdDnSoffOff, 1024u};
+                    LamqBufRef c_sg_ref{meta_buf, Q4NativeEngine::kSplitColdSignOff, 1024u};
+
+                    const bool do_overlap_hot = (n_res > 0u && n_uniq_cold > 0u) && (
+                        eng->split_overlap_mode == 1 ||
+                        (eng->split_overlap_mode < 0 && (use_pread || eng->split_read_ema_ms > 0.25))
+                    );
+                    if (do_overlap_hot) {
+                        // Overlap CB_hot (sh_dn + resident experts) with parallel CPU cold reads!
+                        Q4SplitPlanCounts cnt_a = q4_build_f456_plan_cpu(
+                            res_items, n_res, meta_base,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff
+                        );
+                        if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+                        eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
+                        eng->encode_split_moe_pass(
+                            pass, sb, meta_buf,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff,
+                            cnt_a,
+                            spl.hot_gu_codes, spl.hot_gu_scales, spl.hot_gu_coff, spl.hot_gu_soff, spl.gu_luts,
+                            spl.hot_dn_codes, spl.hot_dn_scales, spl.hot_dn_coff, spl.hot_dn_soff, spl.dn_luts,
+                            spl.hot_sign_bits, spl.hot_sign_offs
+                        );
+                        if (pass.commit_async() != 0) return -20;
+
+                        const auto rd_t0 = std::chrono::steady_clock::now();
+                        const bool read_ok = q4_read_cold_parallel(reqs, n_uniq_cold);
+                        const double rd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rd_t0).count();
+                        eng->split_read_ema_ms = (eng->split_read_ema_ms <= 0.0) ? rd_ms : (0.7 * eng->split_read_ema_ms + 0.3 * rd_ms);
+                        Q4SplitPlanCounts cnt_b = q4_build_f456_plan_cpu(
+                            cold_items, n_cold_slots, meta_base,
+                            Q4NativeEngine::kSplitPlanBOff, Q4NativeEngine::kSplitSubSlotsBOff, Q4NativeEngine::kSplitSubEidsBOff
+                        );
+                        if (pass.wait() != 0) return -20;
+                        total_gpu_ms += eng->ctx->last_gpu_ms;
+                        if (!read_ok) return -25;
+
+                        if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+                        eng->encode_split_moe_pass(
+                            pass, sb, meta_buf,
+                            Q4NativeEngine::kSplitPlanBOff, Q4NativeEngine::kSplitSubSlotsBOff, Q4NativeEngine::kSplitSubEidsBOff,
+                            cnt_b,
+                            c_ref, c_ref, c_gc_ref, c_gs_ref, spl.gu_luts,
+                            c_ref, c_ref, c_dc_ref, c_ds_ref, spl.dn_luts,
+                            c_ref, c_sg_ref
+                        );
+                        barrier();
+                    } else if (n_res > 0u && n_uniq_cold > 0u) {
+                        // Warm fast-path: read cold in ~40 us and merge BOTH hot + cold + next layer into ONE CB!
+                        const auto rd_t0 = std::chrono::steady_clock::now();
+                        if (!q4_read_cold_parallel(reqs, n_uniq_cold)) return -25;
+                        const double rd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rd_t0).count();
+                        eng->split_read_ema_ms = (eng->split_read_ema_ms <= 0.0) ? rd_ms : (0.7 * eng->split_read_ema_ms + 0.3 * rd_ms);
+                        Q4SplitPlanCounts cnt_a = q4_build_f456_plan_cpu(
+                            res_items, n_res, meta_base,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff
+                        );
+                        Q4SplitPlanCounts cnt_b = q4_build_f456_plan_cpu(
+                            cold_items, n_cold_slots, meta_base,
+                            Q4NativeEngine::kSplitPlanBOff, Q4NativeEngine::kSplitSubSlotsBOff, Q4NativeEngine::kSplitSubEidsBOff
+                        );
+                        if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+                        eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
+                        eng->encode_split_moe_pass(
+                            pass, sb, meta_buf,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff,
+                            cnt_a,
+                            spl.hot_gu_codes, spl.hot_gu_scales, spl.hot_gu_coff, spl.hot_gu_soff, spl.gu_luts,
+                            spl.hot_dn_codes, spl.hot_dn_scales, spl.hot_dn_coff, spl.hot_dn_soff, spl.dn_luts,
+                            spl.hot_sign_bits, spl.hot_sign_offs
+                        );
+                        barrier();
+                        eng->encode_split_moe_pass(
+                            pass, sb, meta_buf,
+                            Q4NativeEngine::kSplitPlanBOff, Q4NativeEngine::kSplitSubSlotsBOff, Q4NativeEngine::kSplitSubEidsBOff,
+                            cnt_b,
+                            c_ref, c_ref, c_gc_ref, c_gs_ref, spl.gu_luts,
+                            c_ref, c_ref, c_dc_ref, c_ds_ref, spl.dn_luts,
+                            c_ref, c_sg_ref
+                        );
+                        barrier();
+                    } else if (n_uniq_cold > 0u) {
+                        const auto rd_t0 = std::chrono::steady_clock::now();
+                        if (!q4_read_cold_parallel(reqs, n_uniq_cold)) return -25;
+                        const double rd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rd_t0).count();
+                        eng->split_read_ema_ms = (eng->split_read_ema_ms <= 0.0) ? rd_ms : (0.7 * eng->split_read_ema_ms + 0.3 * rd_ms);
+                        Q4SplitPlanCounts cnt_b = q4_build_f456_plan_cpu(
+                            cold_items, n_cold_slots, meta_base,
+                            Q4NativeEngine::kSplitPlanBOff, Q4NativeEngine::kSplitSubSlotsBOff, Q4NativeEngine::kSplitSubEidsBOff
+                        );
+                        if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+                        eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
+                        eng->encode_split_moe_pass(
+                            pass, sb, meta_buf,
+                            Q4NativeEngine::kSplitPlanBOff, Q4NativeEngine::kSplitSubSlotsBOff, Q4NativeEngine::kSplitSubEidsBOff,
+                            cnt_b,
+                            c_ref, c_ref, c_gc_ref, c_gs_ref, spl.gu_luts,
+                            c_ref, c_ref, c_dc_ref, c_ds_ref, spl.dn_luts,
+                            c_ref, c_sg_ref
+                        );
+                        barrier();
+                    } else {
+                        Q4SplitPlanCounts cnt_a = q4_build_f456_plan_cpu(
+                            res_items, n_res, meta_base,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff
+                        );
+                        if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+                        eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
+                        eng->encode_split_moe_pass(
+                            pass, sb, meta_buf,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff,
+                            cnt_a,
+                            spl.hot_gu_codes, spl.hot_gu_scales, spl.hot_gu_coff, spl.hot_gu_soff, spl.gu_luts,
+                            spl.hot_dn_codes, spl.hot_dn_scales, spl.hot_dn_coff, spl.hot_dn_soff, spl.dn_luts,
+                            spl.hot_sign_bits, spl.hot_sign_offs
+                        );
+                        barrier();
+                    }
+                } else {
+                    // Unified dynamic GPU pool (`_DynamicExpertPool` LRU in C++!)
+                    uint8_t pinned[256] = {0};
+                    uint8_t miss_seen[256] = {0};
+                    uint32_t miss_eids[64];
+                    uint32_t n_miss_u = 0u;
+                    for (uint32_t s = 0u; s < n_slots; ++s) {
+                        const uint32_t e = eids_ptr[s] & 255u;
+                        const int32_t rs = spl.resident_slot[e];
+                        if (rs >= 0) {
+                            if (!pinned[rs]) {
+                                spl.tick++;
+                                spl.slot_ticks[(size_t)rs] = spl.tick;
+                                pinned[rs] = 1u;
+                                spl.hits++;
+                            }
+                        } else if (rs == -1 && !miss_seen[e]) {
+                            miss_seen[e] = 1u;
+                            miss_eids[n_miss_u++] = e;
+                        }
+                    }
+                    if (n_miss_u > 1u) {
+                        std::sort(miss_eids, miss_eids + n_miss_u, [&](uint32_t a, uint32_t b) {
+                            return spl.cold_nbytes[a] > spl.cold_nbytes[b];
+                        });
+                    }
+                    struct LoadPair { uint32_t eid; int32_t slot; size_t stage_off; uint32_t nbytes; };
+                    LoadPair to_load[64];
+                    uint32_t n_to_load = 0u;
+                    uint8_t is_prom[256] = {0};
+                    int16_t ovf_local[256];
+                    std::memset(ovf_local, -1, sizeof(ovf_local));
+                    uint32_t ovf_eids[64];
+                    uint32_t n_ovf_u = 0u;
+                    size_t prom_tot_bytes = 0u;
+                    for (uint32_t i = 0u; i < n_miss_u; ++i) {
+                        const uint32_t e = miss_eids[i];
+                        spl.misses++;
+                        const int32_t b0 = spl.min_bucket[e];
+                        const int32_t sl = (b0 >= 0) ? spl.acquire_slot(b0, pinned) : -1;
+                        if (sl >= 0) {
+                            const int32_t old_e = spl.slot_experts[(size_t)sl];
+                            if (old_e >= 0) {
+                                spl.resident_slot[old_e] = -1;
+                                spl.evictions++;
+                            } else {
+                                spl.resident_count++;
+                            }
+                            spl.slot_experts[(size_t)sl] = (int32_t)e;
+                            spl.resident_slot[e] = sl;
+                            spl.tick++;
+                            spl.slot_ticks[(size_t)sl] = spl.tick;
+                            pinned[sl] = 1u;
+                            is_prom[e] = 1u;
+                            const uint32_t nb = spl.cold_nbytes[e];
+                            to_load[n_to_load++] = {e, sl, prom_tot_bytes, nb};
+                            prom_tot_bytes += nb;
+                        } else {
+                            ovf_local[e] = (int16_t)(n_ovf_u);
+                            ovf_eids[n_ovf_u++] = e;
+                        }
+                    }
+
+                    Q4SplitSlotItem hit_items[64], prom_items[64], ovf_items[64];
+                    uint32_t n_hit = 0u, n_prom = 0u, n_ovf = 0u;
+                    for (uint32_t s = 0u; s < n_slots; ++s) {
+                        const uint32_t e = eids_ptr[s] & 255u;
+                        if (is_prom[e]) {
+                            prom_items[n_prom++] = {(uint8_t)s, spl.gu_fid[e], spl.dn_fid[e], (uint16_t)e};
+                        } else if (ovf_local[e] >= 0) {
+                            ovf_items[n_ovf++] = {(uint8_t)s, spl.gu_fid[e], spl.dn_fid[e], (uint16_t)ovf_local[e]};
+                        } else {
+                            hit_items[n_hit++] = {(uint8_t)s, spl.gu_fid[e], spl.dn_fid[e], (uint16_t)e};
+                        }
+                    }
+
+                    const bool overlap_hit = (n_hit > 0u && (n_to_load > 0u || n_ovf_u > 0u)) && (
+                        eng->split_overlap_mode == 1 ||
+                        (eng->split_overlap_mode < 0 && (use_pread || eng->split_read_ema_ms > 0.25))
+                    );
+                    Q4ColdReadReq reqs[64];
+                    uint32_t n_reqs = 0u;
+                    id<MTLBuffer> cbuf = nil;
+                    if (n_to_load > 0u) {
+                        if (overlap_hit) {
+                            if (eng->cold_cpu_stage.size() < prom_tot_bytes) eng->cold_cpu_stage.resize(prom_tot_bytes);
+                        }
+                        for (uint32_t i = 0u; i < n_to_load; ++i) {
+                            const uint32_t e = to_load[i].eid;
+                            const uint32_t nb = to_load[i].nbytes;
+                            uint8_t *dst_p = overlap_hit
+                                ? (eng->cold_cpu_stage.data() + to_load[i].stage_off)
+                                : (spl.pool_u8 + spl.slot_byte_off[(size_t)to_load[i].slot]);
+                            const bool use_mm = (!use_pread && spl.cold_mm_base != nullptr &&
+                                                 spl.cold_file_off[e] + nb <= spl.cold_mm_len);
+                            reqs[n_reqs++] = {
+                                spl.select_fd(e, use_pread),
+                                use_mm ? (spl.cold_mm_base + spl.cold_file_off[e]) : nullptr,
+                                spl.cold_file_off[e],
+                                dst_p,
+                                nb
+                            };
+                        }
+                        total_cold_misses += n_to_load;
+                        total_cold_bytes += prom_tot_bytes;
+                    }
+                    if (n_ovf_u > 0u) {
+                        size_t ovf_tot = 0u;
+                        for (uint32_t i = 0u; i < n_ovf_u; ++i) ovf_tot += spl.cold_nbytes[ovf_eids[i]];
+                        cbuf = eng->ensure_cold_stage(ovf_tot);
+                        if (!cbuf) return -24;
+                        uint8_t *c_base = (uint8_t *)[cbuf contents];
+                        uint32_t *c_gc = (uint32_t *)(meta_base + Q4NativeEngine::kSplitColdGuCoffOff);
+                        uint32_t *c_gs = (uint32_t *)(meta_base + Q4NativeEngine::kSplitColdGuSoffOff);
+                        uint32_t *c_dc = (uint32_t *)(meta_base + Q4NativeEngine::kSplitColdDnCoffOff);
+                        uint32_t *c_ds = (uint32_t *)(meta_base + Q4NativeEngine::kSplitColdDnSoffOff);
+                        uint32_t *c_sg = (uint32_t *)(meta_base + Q4NativeEngine::kSplitColdSignOff);
+                        size_t pos = 0u;
+                        for (uint32_t i = 0u; i < n_ovf_u; ++i) {
+                            const uint32_t e = ovf_eids[i];
+                            const uint32_t nb = spl.cold_nbytes[e];
+                            const uint32_t *lay = spl.cold_layout + (size_t)e * 5u;
+                            c_gc[i] = (uint32_t)((pos + lay[0]) >> 2u);
+                            c_gs[i] = (uint32_t)((pos + lay[1]) >> 1u);
+                            c_dc[i] = (uint32_t)((pos + lay[2]) >> 2u);
+                            c_ds[i] = (uint32_t)((pos + lay[3]) >> 1u);
+                            c_sg[i] = (uint32_t)((pos + lay[4]) >> 2u);
+                            const bool use_mm = (!use_pread && spl.cold_mm_base != nullptr &&
+                                                 spl.cold_file_off[e] + nb <= spl.cold_mm_len);
+                            reqs[n_reqs++] = {
+                                spl.select_fd(e, use_pread),
+                                use_mm ? (spl.cold_mm_base + spl.cold_file_off[e]) : nullptr,
+                                spl.cold_file_off[e],
+                                c_base + pos,
+                                nb
+                            };
+                            pos += nb;
+                        }
+                        total_cold_misses += n_ovf_u;
+                        total_cold_bytes += ovf_tot;
+                    }
+
+                    LamqBufRef c_ref{cbuf, 0, (NSUInteger)eng->cold_stage_cap};
+                    LamqBufRef c_gc_ref{meta_buf, Q4NativeEngine::kSplitColdGuCoffOff, 1024u};
+                    LamqBufRef c_gs_ref{meta_buf, Q4NativeEngine::kSplitColdGuSoffOff, 1024u};
+                    LamqBufRef c_dc_ref{meta_buf, Q4NativeEngine::kSplitColdDnCoffOff, 1024u};
+                    LamqBufRef c_ds_ref{meta_buf, Q4NativeEngine::kSplitColdDnSoffOff, 1024u};
+                    LamqBufRef c_sg_ref{meta_buf, Q4NativeEngine::kSplitColdSignOff, 1024u};
+
+                    if (overlap_hit) {
+                        Q4SplitPlanCounts cnt_a = q4_build_f456_plan_cpu(
+                            hit_items, n_hit, meta_base,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff
+                        );
+                        if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+                        eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
+                        eng->encode_split_moe_pass(
+                            pass, sb, meta_buf,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff,
+                            cnt_a,
+                            spl.pool_words, spl.pool_words, spl.pool_gu_coff, spl.pool_gu_soff, spl.gu_luts,
+                            spl.pool_words, spl.pool_words, spl.pool_dn_coff, spl.pool_dn_soff, spl.dn_luts,
+                            spl.pool_words, spl.pool_sign_off
+                        );
+                        if (pass.commit_async() != 0) return -20;
+
+                        const auto rd_t0 = std::chrono::steady_clock::now();
+                        const bool read_ok = q4_read_cold_parallel(reqs, n_reqs);
+                        const double rd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rd_t0).count();
+                        eng->split_read_ema_ms = (eng->split_read_ema_ms <= 0.0) ? rd_ms : (0.7 * eng->split_read_ema_ms + 0.3 * rd_ms);
+                        Q4SplitPlanCounts cnt_b = q4_build_f456_plan_cpu(
+                            prom_items, n_prom, meta_base,
+                            Q4NativeEngine::kSplitPlanBOff, Q4NativeEngine::kSplitSubSlotsBOff, Q4NativeEngine::kSplitSubEidsBOff
+                        );
+                        Q4SplitPlanCounts cnt_c = q4_build_f456_plan_cpu(
+                            ovf_items, n_ovf, meta_base,
+                            Q4NativeEngine::kSplitPlanCOff, Q4NativeEngine::kSplitSubSlotsCOff, Q4NativeEngine::kSplitSubEidsCOff
+                        );
+                        if (pass.wait() != 0) return -20;
+                        total_gpu_ms += eng->ctx->last_gpu_ms;
+                        if (!read_ok) return -25;
+
+                        for (uint32_t i = 0u; i < n_to_load; ++i) {
+                            std::memcpy(
+                                spl.pool_u8 + spl.slot_byte_off[(size_t)to_load[i].slot],
+                                eng->cold_cpu_stage.data() + to_load[i].stage_off,
+                                to_load[i].nbytes
+                            );
+                            spl.patch_slot_offset(to_load[i].eid, to_load[i].slot);
+                        }
+
+                        if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+                        if (n_prom > 0u) {
+                            eng->encode_split_moe_pass(
+                                pass, sb, meta_buf,
+                                Q4NativeEngine::kSplitPlanBOff, Q4NativeEngine::kSplitSubSlotsBOff, Q4NativeEngine::kSplitSubEidsBOff,
+                                cnt_b,
+                                spl.pool_words, spl.pool_words, spl.pool_gu_coff, spl.pool_gu_soff, spl.gu_luts,
+                                spl.pool_words, spl.pool_words, spl.pool_dn_coff, spl.pool_dn_soff, spl.dn_luts,
+                                spl.pool_words, spl.pool_sign_off
+                            );
+                            if (n_ovf > 0u) barrier();
+                        }
+                        if (n_ovf > 0u) {
+                            eng->encode_split_moe_pass(
+                                pass, sb, meta_buf,
+                                Q4NativeEngine::kSplitPlanCOff, Q4NativeEngine::kSplitSubSlotsCOff, Q4NativeEngine::kSplitSubEidsCOff,
+                                cnt_c,
+                                c_ref, c_ref, c_gc_ref, c_gs_ref, spl.gu_luts,
+                                c_ref, c_ref, c_dc_ref, c_ds_ref, spl.dn_luts,
+                                c_ref, c_sg_ref
+                            );
+                        }
+                        barrier();
+                    } else if (n_reqs > 0u) {
+                        // Direct load into pool_words (zero cold_cpu_stage copy!) + merge ALL hit & prom into ONE Pass A!!
+                        const auto rd_t0 = std::chrono::steady_clock::now();
+                        if (!q4_read_cold_parallel(reqs, n_reqs)) return -25;
+                        const double rd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rd_t0).count();
+                        eng->split_read_ema_ms = (eng->split_read_ema_ms <= 0.0) ? rd_ms : (0.7 * eng->split_read_ema_ms + 0.3 * rd_ms);
+                        for (uint32_t i = 0u; i < n_to_load; ++i) {
+                            spl.patch_slot_offset(to_load[i].eid, to_load[i].slot);
+                        }
+                        // Merge hit_items + prom_items into ONE unified pool pass (shared formats run together!)
+                        for (uint32_t i = 0u; i < n_prom; ++i) hit_items[n_hit++] = prom_items[i];
+                        Q4SplitPlanCounts cnt_a = q4_build_f456_plan_cpu(
+                            hit_items, n_hit, meta_base,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff
+                        );
+                        Q4SplitPlanCounts cnt_c = q4_build_f456_plan_cpu(
+                            ovf_items, n_ovf, meta_base,
+                            Q4NativeEngine::kSplitPlanCOff, Q4NativeEngine::kSplitSubSlotsCOff, Q4NativeEngine::kSplitSubEidsCOff
+                        );
+                        if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+                        eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
+                        if (n_hit > 0u) {
+                            eng->encode_split_moe_pass(
+                                pass, sb, meta_buf,
+                                Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff,
+                                cnt_a,
+                                spl.pool_words, spl.pool_words, spl.pool_gu_coff, spl.pool_gu_soff, spl.gu_luts,
+                                spl.pool_words, spl.pool_words, spl.pool_dn_coff, spl.pool_dn_soff, spl.dn_luts,
+                                spl.pool_words, spl.pool_sign_off
+                            );
+                            if (n_ovf > 0u) barrier();
+                        }
+                        if (n_ovf > 0u) {
+                            eng->encode_split_moe_pass(
+                                pass, sb, meta_buf,
+                                Q4NativeEngine::kSplitPlanCOff, Q4NativeEngine::kSplitSubSlotsCOff, Q4NativeEngine::kSplitSubEidsCOff,
+                                cnt_c,
+                                c_ref, c_ref, c_gc_ref, c_gs_ref, spl.gu_luts,
+                                c_ref, c_ref, c_dc_ref, c_ds_ref, spl.dn_luts,
+                                c_ref, c_sg_ref
+                            );
+                        }
+                        barrier();
+                    } else {
+                        // 100% resident pool hit -> ZERO I/O, ONE CB!
+                        Q4SplitPlanCounts cnt_a = q4_build_f456_plan_cpu(
+                            hit_items, n_hit, meta_base,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff
+                        );
+                        if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+                        eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
+                        eng->encode_split_moe_pass(
+                            pass, sb, meta_buf,
+                            Q4NativeEngine::kSplitPlanAOff, Q4NativeEngine::kSplitSubSlotsAOff, Q4NativeEngine::kSplitSubEidsAOff,
+                            cnt_a,
+                            spl.pool_words, spl.pool_words, spl.pool_gu_coff, spl.pool_gu_soff, spl.gu_luts,
+                            spl.pool_words, spl.pool_words, spl.pool_dn_coff, spl.pool_dn_soff, spl.dn_luts,
+                            spl.pool_words, spl.pool_sign_off
+                        );
+                        barrier();
+                    }
+                }
+            } else {
+                const bool both_f456 = (bl.gu_side.f456_mask != 0u && bl.dn_side.f456_mask != 0u);
+                if (both_f456) {
+                    Q4Dims pcfg{T, bl.gu_side.f456_mask, bl.dn_side.f456_mask, 0u};
+                    pass.set_pso(eng->p_router_top8_plan_f456);
+                    pass.set_buf(0, sb, eng->scr.r_logits);
                     pass.set_buf(1, bl.gu_side.exp_fid);
                     pass.set_buf(2, bl.dn_side.exp_fid);
-                    pass.set_buf(3, sb, eng->scr.moe_f456_plan);
-                    pass.set_bytes(4, &pcfg, sizeof(pcfg));
+                    pass.set_buf(3, sb, eng->scr.r_eids);
+                    pass.set_buf(4, sb, eng->scr.r_topw);
+                    pass.set_buf(5, sb, eng->scr.moe_f456_plan);
+                    pass.set_bytes(6, &pcfg, sizeof(pcfg));
                     pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
-                }
-                if (need_legacy_plan) {
-                    const auto &leg_side = (bl.gu_side.pso_plan != nil) ? bl.gu_side : bl.dn_side;
-                    uint32_t pmeta[1] = {T * 8u};
-                    pass.set_pso(leg_side.pso_plan);
-                    pass.set_buf(0, sb, eng->scr.r_eids);
-                    pass.set_buf(1, leg_side.exp_fid);
-                    pass.set_bytes(2, pmeta, sizeof(pmeta));
-                    pass.set_buf(3, sb, eng->scr.moe_plan);
-                    pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
-                }
-                if (any_f456 || need_legacy_plan) barrier();
+                    barrier();
 
-                if (bl.gu_side.f456_mask != 0u) {
+                    eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
                     eng->encode_moe_f456(pass, bl.gu_side, T, true, sb, eng->scr.xr_gu, eng->scr.gu_out);
+                    barrier();
+                } else {
+                    {
+                        pass.set_pso(eng->p_router_top8);
+                        pass.set_buf(0, sb, eng->scr.r_logits);
+                        pass.set_buf(1, sb, eng->scr.r_eids);
+                        pass.set_buf(2, sb, eng->scr.r_topw);
+                        pass.dispatch_tgs(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                    }
+                    barrier();
+
+                    eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
+                    const bool any_f456 = (bl.gu_side.f456_mask != 0u || bl.dn_side.f456_mask != 0u);
+                    const bool need_legacy_plan = (T > 1u);
+                    if (any_f456) {
+                        Q4Dims pcfg{T * 8u, bl.gu_side.f456_mask, bl.dn_side.f456_mask, 0u};
+                        pass.set_pso(eng->p_moe_plan_f456);
+                        pass.set_buf(0, sb, eng->scr.r_eids);
+                        pass.set_buf(1, bl.gu_side.exp_fid);
+                        pass.set_buf(2, bl.dn_side.exp_fid);
+                        pass.set_buf(3, sb, eng->scr.moe_f456_plan);
+                        pass.set_bytes(4, &pcfg, sizeof(pcfg));
+                        pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+                    }
+                    if (need_legacy_plan) {
+                        const auto &leg_side = (bl.gu_side.pso_plan != nil) ? bl.gu_side : bl.dn_side;
+                        uint32_t pmeta[1] = {T * 8u};
+                        pass.set_pso(leg_side.pso_plan);
+                        pass.set_buf(0, sb, eng->scr.r_eids);
+                        pass.set_buf(1, leg_side.exp_fid);
+                        pass.set_bytes(2, pmeta, sizeof(pmeta));
+                        pass.set_buf(3, sb, eng->scr.moe_plan);
+                        pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+                    }
+                    if (any_f456 || need_legacy_plan) barrier();
+
+                    if (bl.gu_side.f456_mask != 0u) {
+                        eng->encode_moe_f456(pass, bl.gu_side, T, true, sb, eng->scr.xr_gu, eng->scr.gu_out);
+                    } else {
+                        eng->encode_moe_side(
+                            pass, bl.gu_side, T, 8u, sb, eng->scr.xr_gu,
+                            (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.gu_out
+                        );
+                    }
+                    barrier();
+                }
+
+                // SwiGLU + RHT-512
+                {
+                    pass.set_pso(eng->p_swiglu_rht512);
+                    pass.set_buf(0, sb, eng->scr.gu_out);
+                    pass.set_buf(1, bl.dn_s_in_all);
+                    pass.set_buf(2, sb, eng->scr.r_eids);
+                    pass.set_buf(3, sb, eng->scr.xr_dn);
+                    pass.dispatch_tgs(MTLSizeMake(T * 8u, 1, 1), MTLSizeMake(256, 1, 1));
+                    barrier();
+                }
+
+                // Routed MoE DN
+                if (bl.dn_side.f456_mask != 0u) {
+                    eng->encode_moe_f456(pass, bl.dn_side, T, false, sb, eng->scr.xr_dn, eng->scr.dn_out);
                 } else {
                     eng->encode_moe_side(
-                        pass, bl.gu_side, T, 8u, sb, eng->scr.xr_gu,
-                        (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.gu_out
+                        pass, bl.dn_side, T, 1u, sb, eng->scr.xr_dn,
+                        (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.dn_out
                     );
                 }
                 barrier();
             }
-
-            // SwiGLU + RHT-512
-            {
-                pass.set_pso(eng->p_swiglu_rht512);
-                pass.set_buf(0, sb, eng->scr.gu_out);
-                pass.set_buf(1, bl.dn_s_in_all);
-                pass.set_buf(2, sb, eng->scr.r_eids);
-                pass.set_buf(3, sb, eng->scr.xr_dn);
-                pass.dispatch_tgs(MTLSizeMake(T * 8u, 1, 1), MTLSizeMake(256, 1, 1));
-                barrier();
-            }
-
-            // Routed MoE DN
-            if (bl.dn_side.f456_mask != 0u) {
-                eng->encode_moe_f456(pass, bl.dn_side, T, false, sb, eng->scr.xr_dn, eng->scr.dn_out);
-            } else {
-                eng->encode_moe_side(
-                    pass, bl.dn_side, T, 1u, sb, eng->scr.xr_dn,
-                    (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.dn_out
-                );
-            }
-            barrier();
 
             // FUSED MoE Reduce + Gated Shared Add + Post-MLP HC Combine + Next Layer hc_norm!
             // (Eliminates 40 launches + 40 full-GPU barriers + m_out DRAM traffic!)
@@ -2204,6 +3238,12 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
 
             int rc = pass.commit_and_wait();
             if (rc != 0) return -20;
+            if (eng->is_split) {
+                total_gpu_ms += eng->ctx->last_gpu_ms;
+                eng->ctx->last_gpu_ms = total_gpu_ms;
+                args->split_cold_misses_out = total_cold_misses;
+                args->split_cold_bytes_out = total_cold_bytes;
+            }
 
             if (used_cert_pruned) {
                 const uint32_t T_lm = (args->logits_mode == 1u) ? 1u : T;
@@ -2320,6 +3360,12 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
         }
 
         int rc = pass.commit_and_wait();
+        if (rc == 0 && eng->is_split) {
+            total_gpu_ms += eng->ctx->last_gpu_ms;
+            eng->ctx->last_gpu_ms = total_gpu_ms;
+            args->split_cold_misses_out = total_cold_misses;
+            args->split_cold_bytes_out = total_cold_bytes;
+        }
         return (rc == 0) ? 0 : -20;
     }
 }

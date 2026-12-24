@@ -3251,6 +3251,71 @@ kernel void q4_moe_dn_r4_g(
 }
 
 
+// 1-bit sign SwiGLU + RHT-512 over an arbitrary subset of MoE slots (for Split hot/cold passes).
+// Matches `swiglu_rht512_bits_kernel` bit-for-bit: casts GU through BF16, applies 1-bit signs, runs 512-pt FWHT.
+// Grid: (n_sub, 1, 1), TG: (256, 1, 1).
+kernel void q4_swiglu_rht512_bits_sub_f16(
+    const device float* gu        [[buffer(0)]], // [T * 8, 1024]
+    const device uint*  s_bits    [[buffer(1)]], // bit-packed uint32 signs (word-addressed)
+    const device uint*  sign_offs [[buffer(2)]], // [n_exp] uint32 word offset into s_bits
+    const device uint*  sub_slots [[buffer(3)]], // [n_sub] global slot index in [0..T*8-1]
+    const device uint*  sub_eids  [[buffer(4)]], // [n_sub] expert index for sign_offs[]
+    device half*        y         [[buffer(5)]], // [T * 8, 512]
+    uint idx  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint slot = sub_slots[idx];
+    const uint eid = sub_eids[idx];
+    const uint base = tid * 2u;
+    const uint sw = s_bits[sign_offs[eid] + (base >> 5u)];
+    const float s0 = ((sw >> (base & 31u)) & 1u) ? 1.0f : -1.0f;
+    const float s1 = ((sw >> ((base + 1u) & 31u)) & 1u) ? 1.0f : -1.0f;
+
+    const device float* gp = gu + (ulong)slot * 1024u;
+    const device float* up = gp + 512u;
+    const float g0 = (float)(bfloat)gp[base];
+    const float u0 = (float)(bfloat)up[base];
+    float v0 = (float)(bfloat)((g0 / (1.0f + metal::precise::exp(-g0))) * u0) * s0;
+    const float g1 = (float)(bfloat)gp[base + 1u];
+    const float u1 = (float)(bfloat)up[base + 1u];
+    float v1 = (float)(bfloat)((g1 / (1.0f + metal::precise::exp(-g1))) * u1) * s1;
+
+    { float a = v0; v0 = a + v1; v1 = a - v1; }
+    #pragma unroll
+    for (uint s = 0u; s < 5u; ++s) {
+        const uint d = 1u << s;
+        const bool hi = (lane & d) != 0u;
+        const float o0 = simd_shuffle_xor(v0, (ushort)d);
+        const float o1 = simd_shuffle_xor(v1, (ushort)d);
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+    }
+    threadgroup float tg[512];
+    tg[base] = v0;
+    tg[base + 1u] = v1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64u) {
+        float w[8];
+        #pragma unroll
+        for (uint b = 0u; b < 8u; ++b) w[b] = tg[b * 64u + tid];
+        float a, b;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; k += 2u) { a = w[k]; b = w[k + 1u]; w[k] = a + b; w[k + 1u] = a - b; }
+        #pragma unroll
+        for (uint k = 0u; k < 8u; k += 4u) {
+            a = w[k]; b = w[k + 2u]; w[k] = a + b; w[k + 2u] = a - b;
+            a = w[k + 1u]; b = w[k + 3u]; w[k + 1u] = a + b; w[k + 3u] = a - b;
+        }
+        #pragma unroll
+        for (uint k = 0u; k < 4u; ++k) { a = w[k]; b = w[k + 4u]; w[k] = a + b; w[k + 4u] = a - b; }
+        constexpr float INV_S = 1.0f / 22.627416997969522f;
+        device half* yp = y + (ulong)slot * 512u;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) yp[s * 64u + tid] = (half)(w[s] * INV_S);
+    }
+}
+
 // ============================================================================
 // 13. Certified 4+1 (`Cert4p1`) LM Head Pruning + 1-CB Fused Top-K Sampling
 // ============================================================================

@@ -288,6 +288,8 @@ struct LamqMtl4Pass {
     id<MTLComputeCommandEncoder> enc3 = nil;
     id<NSObject> enc4_obj = nil;        /* id<MTL4ComputeCommandEncoder> */
     id<MTLComputePipelineState> cur_pso = nil;
+    uint64_t async_sig = 0;
+    double async_t0 = 0.0;
 
     bool begin(LamqMetalContext *c, bool prefer_mtl4 = true);
     void set_pso(id<MTLComputePipelineState> p);
@@ -301,6 +303,8 @@ struct LamqMtl4Pass {
     void barrier();
     void barrier_blit_to_dispatch();
     void barrier_dispatch_to_blit();
+    int commit_async();
+    int wait();
     int commit_and_wait();
 };
 

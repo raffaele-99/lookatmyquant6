@@ -355,7 +355,7 @@ void LamqMtl4Pass::barrier_dispatch_to_blit() {
     }
 }
 
-int LamqMtl4Pass::commit_and_wait() {
+int LamqMtl4Pass::commit_async() {
     if (use_mtl4) {
         if (@available(macOS 26.0, *)) {
             ctx->commit_residency_sets();
@@ -364,24 +364,40 @@ int LamqMtl4Pass::commit_and_wait() {
             [cb endCommandBuffer];
             id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)ctx->queue4_obj;
             id<MTL4CommandBuffer> cbs[1] = {cb};
-            const double t0 = lamq_now_ms();
+            async_t0 = lamq_now_ms();
             [q commit:cbs count:1];
-            const uint64_t sig = ++ctx->sync_val;
-            [q signalEvent:ctx->sync_event value:sig];
-            BOOL ok = [ctx->sync_event waitUntilSignaledValue:sig timeoutMS:60000];
-            ctx->last_gpu_ms = lamq_now_ms() - t0;
+            async_sig = ++ctx->sync_val;
+            [q signalEvent:ctx->sync_event value:async_sig];
             enc4_obj = nil;
-            return ok ? 0 : -5;
+            return 0;
         }
     }
     [enc3 endEncoding];
     [cb3 commit];
+    enc3 = nil;
+    return 0;
+}
+
+int LamqMtl4Pass::wait() {
+    if (use_mtl4) {
+        if (@available(macOS 26.0, *)) {
+            BOOL ok = [ctx->sync_event waitUntilSignaledValue:async_sig timeoutMS:60000];
+            ctx->last_gpu_ms = lamq_now_ms() - async_t0;
+            async_sig = 0;
+            return ok ? 0 : -5;
+        }
+    }
     [cb3 waitUntilCompleted];
     ctx->last_gpu_ms = ([cb3 GPUEndTime] - [cb3 GPUStartTime]) * 1000.0;
     const BOOL ok = ([cb3 status] == MTLCommandBufferStatusCompleted);
-    enc3 = nil;
     cb3 = nil;
     return ok ? 0 : -5;
+}
+
+int LamqMtl4Pass::commit_and_wait() {
+    int rc = commit_async();
+    if (rc != 0) return rc;
+    return wait();
 }
 
 int LamqMetalContext::compile_source(const char *lib_tag, const char *source_utf8, std::string &err_out) {

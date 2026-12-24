@@ -417,6 +417,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     counts, sizes_arr, pool.resident_mask, sp.cold, ubc_per_layer,
                 )
                 self.cold_store.set_ubc_experts(sp.index, ubc_set)
+        if getattr(self, "_native_engine", None) is not None:
+            self._native_engine.sync_split_pools_from_python()
 
     def set_router_mode(self, mode: str) -> None:
         if not self.is_split:
@@ -427,6 +429,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             layer.mlp.router_w = weight if weight.dtype in (mx.bfloat16, mx.float32) else weight.astype(mx.float32)
         self.active_router_mode = mode
         self._init_split_lookahead()
+        if getattr(self, "_native_engine", None) is not None:
+            self._native_engine.update_routers(self)
 
     def close(self) -> None:
         if getattr(self, "_native_drafter_engine", None) is not None and self._native_drafter_engine is not self._native_engine:
@@ -473,6 +477,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
 
     def gpu_expert_cache_stats(self) -> dict[str, int | float]:
         """Return aggregated dynamic GPU expert cache stats across all split MoE layers."""
+        if getattr(self, "_native_engine", None) is not None:
+            self._native_engine.sync_split_pool_to_python()
         allocated = slots = resident = hits = misses = evictions = 0
         for layer in self.layers:
             split = getattr(layer.mlp, "_split_experts", None)
@@ -509,6 +515,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         if not splits:
             yield
             return
+        if getattr(self, "_native_engine", None) is not None:
+            self._native_engine.sync_split_pool_to_python()
         for sp in splits:
             sp.begin_prefill()
         completed = False

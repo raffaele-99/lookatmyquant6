@@ -1984,6 +1984,28 @@ def stream_qwen4(
                         accepted, n_match = _verify_sampled_sparse_q(
                             v_in[0, 1:], dflash_q_idxs, dflash_q_probs, p, key=next_key(),
                         )
+                elif native_q_pack is not None and sampling:
+                    _, q_cnt_np, _, q_ids_2d, q_prs_2d = native_q_pack
+                    max_c = max(1, int(np.max(q_cnt_np[:k_d])) if k_d > 0 else 1)
+                    q_ids_pad = np.zeros((k_d, max_c), dtype=np.int32)
+                    q_prs_pad = np.zeros((k_d, max_c), dtype=np.float32)
+                    for j_s in range(k_d):
+                        c_s = min(int(q_cnt_np[j_s]), max_c)
+                        if c_s > 0:
+                            q_ids_pad[j_s, :c_s] = q_ids_2d[j_s, :c_s].astype(np.int32)
+                            q_prs_pad[j_s, :c_s] = q_prs_2d[j_s, :c_s]
+                    nq_ids_mx = mx.array(q_ids_pad)
+                    nq_prs_mx = mx.array(q_prs_pad)
+                    if use_sparse_samp:
+                        pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)
+                        accepted, n_match = _verify_sampled_sparse(
+                            v_in[0, 1:], nq_ids_mx, nq_prs_mx, pi, pp, key=next_key(),
+                        )
+                    else:
+                        p = _sampling_probs(v_logits[0], temp, top_p, top_k)
+                        accepted, n_match = _verify_sampled_sparse_q(
+                            v_in[0, 1:], nq_ids_mx, nq_prs_mx, p, key=next_key(),
+                        )
                 elif use_sparse_samp:
                     pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)
                     accepted, n_match = _verify_sampled_sparse(

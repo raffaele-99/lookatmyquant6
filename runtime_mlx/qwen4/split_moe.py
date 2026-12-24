@@ -503,6 +503,7 @@ class _DynamicExpertPool:
         self.hits = 0
         self.misses = 0
         self.evictions = 0
+        self._pool_gen = 0
 
     def _acquire_slot(self, b0: int, pinned: set[int]) -> int:
         # Prefer best-fit empty slot first so smaller formats do not consume large empty slots.
@@ -812,6 +813,7 @@ class _DynamicExpertPool:
             self._patch_slot_offsets(copied_slots)
         if to_load:
             self.load_slots(layer_idx, store, to_load, direct_dma=True)
+        self._pool_gen += 1
         return True
 
     def commit_staged_slots(self, staged: list[tuple[int, int, np.ndarray]]) -> None:
@@ -878,6 +880,7 @@ class _DynamicExpertPool:
 
         if to_load:
             self.load_slots(layer_idx, store, to_load, direct_dma=True)
+            self._pool_gen += 1
         return len(to_load)
 
 

@@ -1201,3 +1201,237 @@ def test_qwen4_native_cert4p1_exact_and_overflow_fallback(tmp_path: Path, monkey
     finally:
         e_or.close()
         e_oc.close()
+
+
+def _build_split_qwen4(root: Path, seed: int = 7771) -> Path:
+    """Convert a 3-layer full-geometry Qwen4 pack into a real split pack (32 hot + 224 cold experts/layer)."""
+    target_dir = _build_full_geom_qwen4(root, seed=seed)
+    rng = np.random.default_rng(seed + 1)
+    H, I, E = 2048, 512, 256
+    fid_to_fmt = {v: k for k, v in FMT_TO_ID.items()}
+
+    # Add a second split router mode ("balanced") to steering.safetensors
+    steering = dict(mx.load(str(target_dir / "steering.safetensors")))
+    for li in range(3):
+        steering[f"split.routers.stock.layer_{li:02d}"] = steering[f"model.language_model.layers.{li}.mlp.gate.weight"]
+        steering[f"split.routers.balanced.layer_{li:02d}"] = mx.array(
+            (rng.standard_normal((E, H)) * 0.08).astype(np.float32), dtype=mx.bfloat16,
+        )
+    mx.save_safetensors(str(target_dir / "steering.safetensors"), steering)
+
+    # Keep 32 hot experts (16 rtr2, 10 rtr3, 6 rtr4) and move the remaining 224 to layer_XX_cold.bin!
+    hot_set = set(list(range(0, 16)) + list(range(160, 170)) + list(range(224, 230)))
+    for li in range(3):
+        lt = dict(mx.load(str(target_dir / f"layer_{li:02d}_packed.safetensors")))
+        meta = json.loads((target_dir / f"layer_{li:02d}_meta.json").read_text())
+        gu_fmt = np.array(lt["exp.gu.fmt"], dtype=np.uint8)
+        dn_fmt = np.array(lt["exp.dn.fmt"], dtype=np.uint8)
+        old_slot = np.array(lt["exp.gu.slot"], dtype=np.int32)
+
+        new_gu_slot = np.full((E,), -1, dtype=np.int32)
+        new_dn_slot = np.full((E,), -1, dtype=np.int32)
+        hot_by_fmt: dict[str, list[int]] = {"rtr2": [], "rtr3": [], "rtr4": []}
+        cold_index: dict[str, Any] = {}
+        cold_chunks: list[bytes] = []
+        cursor = 0
+
+        raw_gu = {
+            f: (np.array(lt[f"exp.gu.{f}.codes"]).view(np.uint32), np.array(lt[f"exp.gu.{f}.scales"], dtype=np.float16))
+            for f in ("rtr2", "rtr3", "rtr4")
+        }
+        raw_dn = {
+            f: (
+                np.array(lt[f"exp.dn.{f}.codes"]).view(np.uint32),
+                np.array(lt[f"exp.dn.{f}.scales"], dtype=np.float16),
+                np.array(lt[f"exp.dn.{f}.s_in_bits"], dtype=np.uint8),
+            )
+            for f in ("rtr2", "rtr3", "rtr4")
+        }
+
+        for e in range(E):
+            gf = fid_to_fmt[int(gu_fmt[e])]
+            df = fid_to_fmt[int(dn_fmt[e])]
+            os_i = int(old_slot[e])
+            if e in hot_set:
+                new_gu_slot[e] = len(hot_by_fmt[gf])
+                new_dn_slot[e] = len(hot_by_fmt[df])
+                hot_by_fmt[gf].append(os_i)
+            else:
+                gc = np.ascontiguousarray(raw_gu[gf][0][os_i])
+                gs = np.ascontiguousarray(raw_gu[gf][1][os_i])
+                dc = np.ascontiguousarray(raw_dn[df][0][os_i])
+                ds = np.ascontiguousarray(raw_dn[df][1][os_i])
+                sb = np.ascontiguousarray(raw_dn[df][2][os_i])
+                parts = [
+                    {"side": "gu", "name": "codes", "dtype": "uint32", "shape": list(gc.shape), "nbytes": int(gc.nbytes)},
+                    {"side": "gu", "name": "scales", "dtype": "float16", "shape": list(gs.shape), "nbytes": int(gs.nbytes)},
+                    {"side": "dn", "name": "codes", "dtype": "uint32", "shape": list(dc.shape), "nbytes": int(dc.nbytes)},
+                    {"side": "dn", "name": "scales", "dtype": "float16", "shape": list(ds.shape), "nbytes": int(ds.nbytes)},
+                    {"side": "dn", "name": "s_in_bits", "dtype": "uint8", "shape": list(sb.shape), "nbytes": int(sb.nbytes)},
+                ]
+                blob = gc.tobytes() + gs.tobytes() + dc.tobytes() + ds.tobytes() + sb.tobytes()
+                cold_index[str(e)] = {
+                    "offset": cursor,
+                    "nbytes": len(blob),
+                    "gu_fmt": gf,
+                    "dn_fmt": df,
+                    "parts": parts,
+                }
+                cold_chunks.append(blob)
+                cursor += len(blob)
+
+        (target_dir / f"layer_{li:02d}_cold.bin").write_bytes(b"".join(cold_chunks))
+        lt.pop("exp.gu.slot", None)
+        lt.pop("exp.dn.slot", None)
+        lt["exp.gu.hot_slot"] = mx.array(new_gu_slot)
+        lt["exp.dn.hot_slot"] = mx.array(new_dn_slot)
+        for f in ("rtr2", "rtr3", "rtr4"):
+            idx = np.array(hot_by_fmt[f], dtype=np.int32)
+            lt[f"exp.gu.{f}.codes"] = mx.array(raw_gu[f][0][idx].view(np.uint8))
+            lt[f"exp.gu.{f}.scales"] = mx.array(raw_gu[f][1][idx], dtype=mx.float16)
+            lt[f"exp.dn.{f}.codes"] = mx.array(raw_dn[f][0][idx].view(np.uint8))
+            lt[f"exp.dn.{f}.scales"] = mx.array(raw_dn[f][1][idx], dtype=mx.float16)
+            lt[f"exp.dn.{f}.s_in_bits"] = mx.array(raw_dn[f][2][idx], dtype=mx.uint8)
+        mx.save_safetensors(str(target_dir / f"layer_{li:02d}_packed.safetensors"), lt)
+        meta["is_split"] = True
+        meta["experts"]["cold_file"] = f"layer_{li:02d}_cold.bin"
+        meta["experts"]["cold_index"] = cold_index
+        (target_dir / f"layer_{li:02d}_meta.json").write_text(json.dumps(meta))
+
+    manifest = json.loads((target_dir / "manifest.json").read_text())
+    manifest["format"] = "qwen4-packed-1-split"
+    manifest["router_modes"] = ["stock", "balanced"]
+    (target_dir / "manifest.json").write_text(json.dumps(manifest))
+    return target_dir
+
+
+@pytest.mark.parametrize("gpu_cache_mb", [0, 32, 4])
+def test_qwen4_native_split_parity_and_modes(tmp_path: Path, monkeypatch, gpu_cache_mb: int) -> None:
+    """Verify Native Metal 4 Qwen4 split engine across gpu_cache_mb=0, normal LRU pool, and overflow pool."""
+    from runtime_mlx.common.speculative import build_dfs_tree
+
+    split_dir = _build_split_qwen4(tmp_path / f"sp_{gpu_cache_mb}", seed=7771 + gpu_cache_mb)
+
+    monkeypatch.setenv("LAMQ_QWEN4_NATIVE_SPLIT", "0")
+    m_ref = Qwen4MLXModel(split_dir, gpu_expert_cache_mb=gpu_cache_mb)
+    assert m_ref.is_split and m_ref._get_native_engine() is None
+
+    monkeypatch.setenv("LAMQ_QWEN4_NATIVE_SPLIT", "1")
+    m_nat = Qwen4MLXModel(split_dir, gpu_expert_cache_mb=gpu_cache_mb)
+    assert m_nat.is_split and can_use_native_qwen4(m_nat)
+    eng = m_nat._get_native_engine()
+    assert eng is not None and eng._is_split
+
+    try:
+        prompt = np.array([[5, 19, 44, 77, 102, 13, 88, 211]], dtype=np.int64)
+        c_ref = m_ref.make_cache(max_seq=64)
+        c_nat = m_nat.make_cache(max_seq=64)
+        m_ref.prefill(prompt, c_ref)
+        m_nat.prefill(prompt, c_nat)
+        snap = c_ref.snapshot_cpu()
+
+        # 1. T=1, T=4, and T=6 full logits parity (testing both mmap & pread paths!)
+        for io_mode, seq in [("mmap", [[33]]), ("pread", [[33, 41, 52, 63]]), ("mmap", [[12, 24, 36, 48, 60, 72]])]:
+            monkeypatch.setenv("LAMQ_QWEN4_SPLIT_IO_MODE", io_mode)
+            c_ref.restore_from_snapshot(snap)
+            c_nat.restore_from_snapshot(snap)
+            ids_np = np.array(seq, dtype=np.int64)
+            lg_ref = m_ref(mx.array(ids_np, dtype=mx.int32), cache=c_ref, ids_np=ids_np, logits_mode="all")
+            lg_nat = eng.forward(ids_np, c_nat, logits_mode="all")
+            mx.eval(lg_ref, lg_nat)
+            r_np = np.array(lg_ref, dtype=np.float32)
+            n_np = np.array(lg_nat, dtype=np.float32)
+            max_diff = float(np.abs(r_np - n_np).max())
+            cos = float(np.dot(r_np.ravel(), n_np.ravel()) / (np.linalg.norm(r_np) * np.linalg.norm(n_np) + 1e-12))
+            assert cos > 0.9995 and max_diff < 0.10, f"Split T={len(seq[0])} io={io_mode} cache={gpu_cache_mb}: max_diff={max_diff} cos={cos}"
+            assert np.array_equal(r_np.argmax(-1), n_np.argmax(-1))
+
+        monkeypatch.delenv("LAMQ_QWEN4_SPLIT_IO_MODE", raising=False)
+
+        # 2. Sequential multi-step decode (exercises LRU hits, misses, evictions, and stats!)
+        c_ref.restore_from_snapshot(snap)
+        c_nat.restore_from_snapshot(snap)
+        tok_r = tok_n = 33
+        for _ in range(5):
+            ids_r = np.array([[tok_r]], dtype=np.int64)
+            lg_r = m_ref(mx.array(ids_r, dtype=mx.int32), cache=c_ref, ids_np=ids_r, logits_mode="last")
+            mx.eval(lg_r)
+            tok_r = int(mx.argmax(lg_r[0, -1]).item())
+            tok_n = eng.forward_greedy_token(tok_n, c_nat)
+            assert tok_n == tok_r
+        assert m_nat.cold_store is not None and m_nat.cold_store.misses > 0 and m_nat.cold_store.bytes_read > 0
+        if gpu_cache_mb > 0:
+            st = m_nat.gpu_expert_cache_stats()
+            assert st["slots"] > 0 and st["resident"] > 0 and (st["hits"] + st["misses"]) > 0
+
+        # 3. Rollback & SpecTree verification parity
+        c_ref.restore_from_snapshot(snap)
+        c_nat.restore_from_snapshot(snap)
+        v_np = np.array([[33, 17, 29, 88]], dtype=np.int64)
+        lg_r_rb = m_ref(mx.array(v_np, dtype=mx.int32), cache=c_ref, ids_np=v_np, record_hist=True)
+        toks_n_rb, _ = eng.forward_verify_greedy(v_np, c_nat, record_hist=True)
+        mx.eval(lg_r_rb)
+        assert toks_n_rb == [int(x) for x in mx.argmax(lg_r_rb[0], axis=-1).tolist()]
+        c_ref.rollback_verify(2, len(prompt[0]))
+        c_nat.rollback_verify(2, len(prompt[0]))
+        nxt_r = m_ref(mx.array([[55]], dtype=mx.int32), cache=c_ref, ids_np=np.array([[55]], dtype=np.int64), logits_mode="last")
+        mx.eval(nxt_r)
+        assert eng.forward_greedy_token(55, c_nat) == int(mx.argmax(nxt_r[0, -1]).item())
+
+        # SpecTree verify + commit
+        tree = build_dfs_tree(33, [[17, 29], [88]])
+        c_ref.restore_from_snapshot(snap)
+        c_nat.restore_from_snapshot(snap)
+        t_np = np.array([tree.tokens], dtype=np.int64)
+        lg_tr = m_ref(mx.array(t_np, dtype=mx.int32), cache=c_ref, ids_np=t_np, record_hist=True, spec_tree=tree)
+        toks_tn, _ = eng.forward_verify_tree_greedy(t_np, c_nat, tree, return_wide_hidden=False)
+        mx.eval(lg_tr)
+        assert toks_tn == [int(x) for x in mx.argmax(lg_tr[0], axis=-1).tolist()]
+        c_ref.commit_tree_verify([0, 3], len(prompt[0]), layers=m_ref.layers, cos_table=m_ref.cos_table, sin_table=m_ref.sin_table)
+        c_nat.commit_tree_verify([0, 3], len(prompt[0]), layers=m_nat.layers, cos_table=m_nat.cos_table, sin_table=m_nat.sin_table)
+        aft_r = m_ref(mx.array([[71]], dtype=mx.int32), cache=c_ref, ids_np=np.array([[71]], dtype=np.int64), logits_mode="last")
+        mx.eval(aft_r)
+        assert eng.forward_greedy_token(71, c_nat) == int(mx.argmax(aft_r[0, -1]).item())
+
+        # 4. Router mode switch (`set_router_mode`) updates native engine cleanly
+        m_ref.set_router_mode("balanced")
+        m_nat.set_router_mode("balanced")
+        c_ref.restore_from_snapshot(snap)
+        c_nat.restore_from_snapshot(snap)
+        rb_r = m_ref(mx.array([[33]], dtype=mx.int32), cache=c_ref, ids_np=np.array([[33]], dtype=np.int64), logits_mode="last")
+        mx.eval(rb_r)
+        assert eng.forward_greedy_token(33, c_nat) == int(mx.argmax(rb_r[0, -1]).item())
+    finally:
+        m_ref.close()
+        m_nat.close()
+
+
+def test_qwen4_split_stream_mtp_sampled_native_and_fallback(tmp_path: Path, monkeypatch) -> None:
+    """Verify stream_qwen4 MTP sampled works both with Native Split=1 AND Native Split=0 (drafter_only fallback!)."""
+    from runtime_mlx.qwen4 import load_qwen4_drafter_mlx, stream_qwen4
+
+    split_dir = _build_split_qwen4(tmp_path / "sp_mtp", seed=7788)
+    mtp_dir = _build_synth_mtp_dir(tmp_path / "sp_mtp_drafter", seed=7789)
+    prompt = [5, 19, 44, 77]
+
+    for nat_split in ("0", "1"):
+        monkeypatch.setenv("LAMQ_QWEN4_NATIVE_SPLIT", nat_split)
+        model = Qwen4MLXModel(split_dir, gpu_expert_cache_mb=0)
+        drafter = load_qwen4_drafter_mlx(mtp_dir, model)
+        try:
+            toks: list[int] = []
+            for chunk in stream_qwen4(
+                model,
+                prompt,
+                max_tokens=12,
+                temp=0.7,
+                top_p=0.95,
+                top_k=20,
+                seed=42,
+                drafter=drafter,
+                draft_steps=3,
+            ):
+                toks.extend(int(t) for t in chunk)
+            assert len(toks) > 0 and all(0 <= t < model.config.vocab_size for t in toks)
+        finally:
+            model.close()

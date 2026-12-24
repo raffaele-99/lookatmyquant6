@@ -93,6 +93,90 @@ class Q4MoESideDesc(ctypes.Structure):
     ]
 
 
+class Q4SplitLayerDesc(ctypes.Structure):
+    _fields_ = [
+        ("is_split", ctypes.c_int32),
+        ("has_dyn_pool", ctypes.c_int32),
+        ("gu_f456_mask", ctypes.c_uint32),
+        ("dn_f456_mask", ctypes.c_uint32),
+        ("gu_luts", LamqPtrView * 7),
+        ("dn_luts", LamqPtrView * 7),
+        ("gu_fid", ctypes.c_uint8 * 256),
+        ("dn_fid", ctypes.c_uint8 * 256),
+        ("hot_id_map", ctypes.c_int32 * 256),
+        ("hot_gu_codes", LamqPtrView),
+        ("hot_gu_scales", LamqPtrView),
+        ("hot_gu_coff", LamqPtrView),
+        ("hot_gu_soff", LamqPtrView),
+        ("hot_dn_codes", LamqPtrView),
+        ("hot_dn_scales", LamqPtrView),
+        ("hot_dn_coff", LamqPtrView),
+        ("hot_dn_soff", LamqPtrView),
+        ("hot_sign_bits", LamqPtrView),
+        ("hot_sign_offs", LamqPtrView),
+        ("pool_words", LamqPtrView),
+        ("pool_gu_coff", LamqPtrView),
+        ("pool_gu_soff", LamqPtrView),
+        ("pool_dn_coff", LamqPtrView),
+        ("pool_dn_soff", LamqPtrView),
+        ("pool_sign_off", LamqPtrView),
+        ("pool_n_slots", ctypes.c_uint32),
+        ("pool_n_buckets", ctypes.c_uint32),
+        ("pool_bucket_starts", ctypes.POINTER(ctypes.c_uint32)),
+        ("pool_slot_byte_off", ctypes.POINTER(ctypes.c_uint64)),
+        ("pool_min_bucket", ctypes.POINTER(ctypes.c_int32)),
+        ("pool_resident_slot", ctypes.POINTER(ctypes.c_int32)),
+        ("pool_slot_experts", ctypes.POINTER(ctypes.c_int32)),
+        ("pool_slot_ticks", ctypes.POINTER(ctypes.c_int64)),
+        ("pool_tick", ctypes.c_int64),
+        ("cold_fd", ctypes.c_int32),
+        ("cold_dir_fd", ctypes.c_int32),
+        ("cold_ubc_fd", ctypes.c_int32),
+        ("cold_mm_base", ctypes.POINTER(ctypes.c_uint8)),
+        ("cold_mm_len", ctypes.c_uint64),
+        ("cold_file_off", ctypes.c_uint64 * 256),
+        ("cold_nbytes", ctypes.c_uint32 * 256),
+        ("cold_layout", ctypes.c_uint32 * (256 * 5)),
+    ]
+
+
+class Q4SplitPoolSyncDesc(ctypes.Structure):
+    _fields_ = [
+        ("layer_idx", ctypes.c_uint32),
+        ("pool_words", LamqPtrView),
+        ("pool_gu_coff", LamqPtrView),
+        ("pool_gu_soff", LamqPtrView),
+        ("pool_dn_coff", LamqPtrView),
+        ("pool_dn_soff", LamqPtrView),
+        ("pool_sign_off", LamqPtrView),
+        ("pool_n_slots", ctypes.c_uint32),
+        ("pool_n_buckets", ctypes.c_uint32),
+        ("pool_bucket_starts", ctypes.POINTER(ctypes.c_uint32)),
+        ("pool_slot_byte_off", ctypes.POINTER(ctypes.c_uint64)),
+        ("pool_min_bucket", ctypes.POINTER(ctypes.c_int32)),
+        ("pool_resident_slot", ctypes.POINTER(ctypes.c_int32)),
+        ("pool_slot_experts", ctypes.POINTER(ctypes.c_int32)),
+        ("pool_slot_ticks", ctypes.POINTER(ctypes.c_int64)),
+        ("pool_tick", ctypes.c_int64),
+        ("cold_dir_fd", ctypes.c_int32),
+        ("cold_ubc_fd", ctypes.c_int32),
+        ("ubc_mask", ctypes.c_uint64 * 4),
+    ]
+
+
+class Q4SplitPoolExportDesc(ctypes.Structure):
+    _fields_ = [
+        ("resident_slot", ctypes.c_int32 * 256),
+        ("slot_experts", ctypes.POINTER(ctypes.c_int32)),
+        ("slot_ticks", ctypes.POINTER(ctypes.c_int64)),
+        ("tick", ctypes.c_int64),
+        ("hits", ctypes.c_int64),
+        ("misses", ctypes.c_int64),
+        ("evictions", ctypes.c_int64),
+        ("resident_count", ctypes.c_int32),
+    ]
+
+
 class Q4LayerDesc(ctypes.Structure):
     _fields_ = [
         ("layer_idx", ctypes.c_int32),
@@ -130,6 +214,7 @@ class Q4LayerDesc(ctypes.Structure):
         ("dn_s_in_all", LamqPtrView),
         ("gu_side", Q4MoESideDesc),
         ("dn_side", Q4MoESideDesc),
+        ("split", Q4SplitLayerDesc),
     ]
 
 
@@ -173,6 +258,7 @@ class Q4ModelDesc(ctypes.Structure):
         ("indexer_gs", ctypes.c_uint32),
         ("has_gpu_embed", ctypes.c_int32),
         ("has_gpu_rows", ctypes.c_int32),
+        ("is_split", ctypes.c_int32),
         ("embed_dense", LamqPtrView),
         ("embed_rows", LamqPtrView),
         ("final_mixer", Q4HCDesc),
@@ -240,6 +326,9 @@ class Q4ForwardArgs(ctypes.Structure):
         ("sample_tok_out", ctypes.c_uint32 * 8),
         ("sample_prob_out", ctypes.c_float * 8),
         ("sample_q_cnt_out", ctypes.c_uint32 * 8),
+        ("split_io_mode", ctypes.c_uint32),
+        ("split_cold_misses_out", ctypes.c_uint32),
+        ("split_cold_bytes_out", ctypes.c_uint64),
     ]
 
 
@@ -307,6 +396,9 @@ class Q4MTPArgs(ctypes.Structure):
         ("sample_tok_out", ctypes.c_uint32 * 8),
         ("sample_prob_out", ctypes.c_float * 8),
         ("sample_q_cnt_out", ctypes.c_uint32 * 8),
+        ("split_io_mode", ctypes.c_uint32),
+        ("split_cold_misses_out", ctypes.c_uint32),
+        ("split_cold_bytes_out", ctypes.c_uint64),
     ]
 
 
@@ -453,6 +545,14 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_save_archive.restype = ctypes.c_int
     lib.q4_engine_bind_model.argtypes = [vp, ctypes.POINTER(Q4ModelDesc)]
     lib.q4_engine_bind_model.restype = ctypes.c_int
+    lib.q4_engine_sync_split_pool.argtypes = [vp, ctypes.POINTER(Q4SplitPoolSyncDesc)]
+    lib.q4_engine_sync_split_pool.restype = ctypes.c_int
+    lib.q4_engine_export_split_pool.argtypes = [vp, ctypes.c_uint32, ctypes.POINTER(Q4SplitPoolExportDesc)]
+    lib.q4_engine_export_split_pool.restype = ctypes.c_int
+    lib.q4_engine_update_routers.argtypes = [vp, ctypes.POINTER(LamqPtrView), ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32]
+    lib.q4_engine_update_routers.restype = ctypes.c_int
+    lib.q4_engine_set_split_ubc.argtypes = [vp, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64)]
+    lib.q4_engine_set_split_ubc.restype = ctypes.c_int
     lib.q4_engine_forward.argtypes = [vp, ctypes.POINTER(Q4CacheDesc), ctypes.POINTER(Q4ForwardArgs)]
     lib.q4_engine_forward.restype = ctypes.c_int
     lib.q4_engine_io_logits_ptr.argtypes = [vp]
@@ -649,7 +749,7 @@ def can_use_native_qwen4_drafters(model: "Qwen4MLXModel") -> bool:
 
 def can_use_native_qwen4(model: "Qwen4MLXModel") -> bool:
     """Return True if `model` matches the supported Apple Silicon Metal 4 native target decode geometry."""
-    if model.is_split or not can_use_native_qwen4_drafters(model):
+    if not can_use_native_qwen4_drafters(model):
         return False
     cfg = model.config
     if not (
@@ -663,6 +763,29 @@ def can_use_native_qwen4(model: "Qwen4MLXModel") -> bool:
         and cfg.ple_embed_dim == 2048
     ):
         return False
+    if model.is_split:
+        if os.environ.get("LAMQ_QWEN4_NATIVE_SPLIT", "1").strip().lower() in ("0", "false", "no", "off"):
+            return False
+        if model.cold_store is None:
+            return False
+        for layer in model.layers:
+            if layer.layer_type != "linear_attention" and layer._kv_idx_w is None:
+                return False
+            sp = getattr(layer.mlp, "_split_experts", None)
+            if sp is None or sp.layout is None:
+                return False
+            for st in (sp.gu, sp.dn):
+                fids_set = set(int(f) for f in st.fids)
+                if not fids_set or not (fids_set <= {4, 5, 6}):
+                    return False
+                if getattr(st, "periodic", False) or not getattr(st, "fiber128", True):
+                    return False
+                tabs = getattr(st, "decode_tables", st.tables)
+                if (4 in fids_set and int(tabs[4].size) != 8192 * 8) or (
+                    5 in fids_set and int(tabs[5].size) != 32768 * 2
+                ) or (6 in fids_set and int(tabs[6].size) != 4096):
+                    return False
+        return True
     for layer in model.layers:
         mlp = layer.mlp
         if not mlp._fast_moe or mlp._gu_side.has_nvfp4 or mlp._dn_side.has_nvfp4:
@@ -723,6 +846,11 @@ class Qwen4NativeEngine:
         self._last_df2_key: tuple[int, int] | None = None
         self._last_rope_key: tuple[int, int] | None = None
         self._last_mtp_rope_key: tuple[int, int] | None = None
+        self._is_split: bool = False
+        self._has_dyn_pool: bool = False
+        self._split_pool_dirty: bool = False
+        self._bound_pool_gens: list[int] = []
+        self._split_router_keep: list[Any] = []
         self._full_lm_bound: bool = True
         self._mtp_bound_id: int = 0
         self._mtp_draft_v: int = 0
@@ -930,6 +1058,273 @@ class Qwen4NativeEngine:
             self._keep_str(name_p) if name_p else None,
         )
 
+    def _build_split_layer_desc(
+        self, li: int, sp: Any, store: Any, keep_alive: list[Any], tmp_keep: list[Any],
+    ) -> Q4SplitLayerDesc:
+        sd = Q4SplitLayerDesc()
+        sd.is_split = 1
+        pool = sp._dyn_pool
+        sd.has_dyn_pool = 1 if pool is not None else 0
+
+        def _f456_mask(fids) -> int:
+            s = set(int(f) for f in fids)
+            return (1 if 4 in s else 0) | (2 if 5 in s else 0) | (4 if 6 in s else 0)
+
+        sd.gu_f456_mask = _f456_mask(sp.gu.fids)
+        sd.dn_f456_mask = _f456_mask(sp.dn.fids)
+        for idx_l, lt in enumerate(getattr(sp.gu, "decode_tables", sp.gu.tables)):
+            c = mx.contiguous(lt)
+            mx.eval(c)
+            keep_alive.append(c)
+            sd.gu_luts[idx_l] = mx_ptr_view(c)
+        for idx_l, lt in enumerate(getattr(sp.dn, "decode_tables", sp.dn.tables)):
+            c = mx.contiguous(lt)
+            mx.eval(c)
+            keep_alive.append(c)
+            sd.dn_luts[idx_l] = mx_ptr_view(c)
+
+        for e in range(256):
+            sd.gu_fid[e] = int(sp.gu_formats[e])
+            sd.dn_fid[e] = int(sp.dn_formats[e])
+            sd.hot_id_map[e] = -1 if bool(sp.cold[e]) else int(sp.hot_ids[e])
+
+        if pool is None:
+            if sp.hot_gu is not None and sp.hot_dn is not None:
+                mx.eval(
+                    sp.hot_gu.codes, sp.hot_gu.scales, sp.hot_gu.code_offsets, sp.hot_gu.scale_offsets,
+                    sp.hot_dn.codes, sp.hot_dn.scales, sp.hot_dn.code_offsets, sp.hot_dn.scale_offsets,
+                    sp.hot_signs,
+                )
+                signs_np = np.asarray(sp.hot_signs, dtype=np.float32)
+                n_hot = int(signs_np.shape[0])
+                packed_u32 = np.ascontiguousarray(
+                    np.packbits((signs_np > 0.0).astype(np.uint8), axis=-1, bitorder="little").view(np.uint32)
+                )
+                hs_bits = mx.array(packed_u32.reshape(-1))
+                hs_offs = mx.array(np.arange(n_hot, dtype=np.uint32) * np.uint32(16))
+                mx.eval(hs_bits, hs_offs)
+                keep_alive.extend([
+                    sp.hot_gu.codes, sp.hot_gu.scales, sp.hot_gu.code_offsets, sp.hot_gu.scale_offsets,
+                    sp.hot_dn.codes, sp.hot_dn.scales, sp.hot_dn.code_offsets, sp.hot_dn.scale_offsets,
+                    hs_bits, hs_offs,
+                ])
+                sd.hot_gu_codes = mx_ptr_view(sp.hot_gu.codes)
+                sd.hot_gu_scales = mx_ptr_view(sp.hot_gu.scales)
+                sd.hot_gu_coff = mx_ptr_view(sp.hot_gu.code_offsets)
+                sd.hot_gu_soff = mx_ptr_view(sp.hot_gu.scale_offsets)
+                sd.hot_dn_codes = mx_ptr_view(sp.hot_dn.codes)
+                sd.hot_dn_scales = mx_ptr_view(sp.hot_dn.scales)
+                sd.hot_dn_coff = mx_ptr_view(sp.hot_dn.code_offsets)
+                sd.hot_dn_soff = mx_ptr_view(sp.hot_dn.scale_offsets)
+                sd.hot_sign_bits = mx_ptr_view(hs_bits)
+                sd.hot_sign_offs = mx_ptr_view(hs_offs)
+        else:
+            mx.eval(
+                pool.words, pool._gu_coff, pool._gu_soff,
+                pool._dn_coff, pool._dn_soff, pool._sign_off,
+            )
+            sd.pool_words = mx_ptr_view(pool.words)
+            sd.pool_gu_coff = mx_ptr_view(pool._gu_coff)
+            sd.pool_gu_soff = mx_ptr_view(pool._gu_soff)
+            sd.pool_dn_coff = mx_ptr_view(pool._dn_coff)
+            sd.pool_dn_soff = mx_ptr_view(pool._dn_soff)
+            sd.pool_sign_off = mx_ptr_view(pool._sign_off)
+            sd.pool_n_slots = int(pool.n_slots)
+            sd.pool_n_buckets = int(len(pool._bucket_starts))
+            b_starts = np.ascontiguousarray(pool._bucket_starts, dtype=np.uint32)
+            s_boff = np.ascontiguousarray(pool._slot_byte_off, dtype=np.uint64)
+            m_buck = np.ascontiguousarray(pool._min_bucket, dtype=np.int32)
+            r_slot = np.ascontiguousarray(pool._resident_slot, dtype=np.int32)
+            s_exp = np.ascontiguousarray(pool._slot_experts, dtype=np.int32)
+            s_tks = np.ascontiguousarray(pool._slot_ticks, dtype=np.int64)
+            tmp_keep.extend([b_starts, s_boff, m_buck, r_slot, s_exp, s_tks])
+            sd.pool_bucket_starts = b_starts.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+            sd.pool_slot_byte_off = s_boff.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
+            sd.pool_min_bucket = m_buck.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            sd.pool_resident_slot = r_slot.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            sd.pool_slot_experts = s_exp.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            sd.pool_slot_ticks = s_tks.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+            sd.pool_tick = int(pool._tick)
+
+        sd.cold_fd = int(store._fds.get(li, -1))
+        sd.cold_dir_fd = int(store._dir_fds.get(li, -1))
+        sd.cold_ubc_fd = int(store._ubc_fds.get(li, -1))
+        mm_view = store._mm_views.get(li)
+        if mm_view is not None and mm_view.size > 0:
+            sd.cold_mm_base = ctypes.cast(int(mm_view.ctypes.data), ctypes.POINTER(ctypes.c_uint8))
+            sd.cold_mm_len = int(store._mm_sizes.get(li, mm_view.size))
+        else:
+            sd.cold_mm_base = None
+            sd.cold_mm_len = 0
+        offs_map = store._mm_offsets.get(li) or {
+            int(e): (int(v["offset"]), int(v["nbytes"])) for e, v in store._index.get(li, {}).items()
+        }
+        for e, (off, nb) in offs_map.items():
+            if 0 <= e < 256:
+                sd.cold_file_off[e] = int(off)
+                sd.cold_nbytes[e] = int(nb)
+        lay_u32 = np.ascontiguousarray(sp.layout, dtype=np.uint32).reshape(-1)
+        for idx_v in range(min(256 * 5, int(lay_u32.size))):
+            sd.cold_layout[idx_v] = int(lay_u32[idx_v])
+        return sd
+
+    def sync_split_pools_from_python(self) -> None:
+        """Push updated Python `_DynamicExpertPool` slabs/LRU/UBC state to C++ after prefill or KKT resize."""
+        if not self._handle or not self._is_split:
+            return
+        store = self.model.cold_store
+        if store is None:
+            return
+        for li, lyr in enumerate(self.model.layers):
+            sp = getattr(lyr.mlp, "_split_experts", None)
+            if sp is None:
+                continue
+            ubc_set = store._ubc_sets.get(li)
+            ubc_mask = (ctypes.c_uint64 * 4)()
+            if ubc_set:
+                for e in ubc_set:
+                    if 0 <= int(e) < 256:
+                        ubc_mask[int(e) >> 6] |= (1 << (int(e) & 63))
+            dir_fd = int(store._dir_fds.get(li, -1))
+            ubc_fd = int(store._ubc_fds.get(li, -1))
+            pool = sp._dyn_pool
+            if pool is None:
+                self.lib.q4_engine_set_split_ubc(self._handle, li, dir_fd, ubc_fd, ubc_mask)
+                continue
+            mx.eval(
+                pool.words, pool._gu_coff, pool._gu_soff,
+                pool._dn_coff, pool._dn_soff, pool._sign_off,
+            )
+            b_starts = np.ascontiguousarray(pool._bucket_starts, dtype=np.uint32)
+            s_boff = np.ascontiguousarray(pool._slot_byte_off, dtype=np.uint64)
+            m_buck = np.ascontiguousarray(pool._min_bucket, dtype=np.int32)
+            r_slot = np.ascontiguousarray(pool._resident_slot, dtype=np.int32)
+            s_exp = np.ascontiguousarray(pool._slot_experts, dtype=np.int32)
+            s_tks = np.ascontiguousarray(pool._slot_ticks, dtype=np.int64)
+            sdesc = Q4SplitPoolSyncDesc(
+                li,
+                mx_ptr_view(pool.words),
+                mx_ptr_view(pool._gu_coff),
+                mx_ptr_view(pool._gu_soff),
+                mx_ptr_view(pool._dn_coff),
+                mx_ptr_view(pool._dn_soff),
+                mx_ptr_view(pool._sign_off),
+                int(pool.n_slots),
+                int(len(pool._bucket_starts)),
+                b_starts.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                s_boff.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                m_buck.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                r_slot.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                s_exp.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                s_tks.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                int(pool._tick),
+                dir_fd,
+                ubc_fd,
+                ubc_mask,
+            )
+            rc = self.lib.q4_engine_sync_split_pool(self._handle, ctypes.byref(sdesc))
+            if rc != 0:
+                raise RuntimeError(f"q4_engine_sync_split_pool failed on layer {li} (rc={rc})")
+            if li < len(self._bound_pool_gens):
+                self._bound_pool_gens[li] = int(pool._pool_gen)
+        self._split_pool_dirty = False
+
+    def sync_split_pool_to_python(self) -> None:
+        """Mirror C++ dynamic pool LRU state & hit/miss/eviction counters back to Python."""
+        if not self._handle or not self._is_split or not self._has_dyn_pool or not self._split_pool_dirty:
+            return
+        for li, lyr in enumerate(self.model.layers):
+            sp = getattr(lyr.mlp, "_split_experts", None)
+            if sp is None or sp._dyn_pool is None:
+                continue
+            pool = sp._dyn_pool
+            n_s = int(pool.n_slots)
+            s_exp = np.empty(n_s, dtype=np.int32)
+            s_tks = np.empty(n_s, dtype=np.int64)
+            edesc = Q4SplitPoolExportDesc()
+            edesc.slot_experts = s_exp.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            edesc.slot_ticks = s_tks.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+            rc = self.lib.q4_engine_export_split_pool(self._handle, li, ctypes.byref(edesc))
+            if rc != 0:
+                continue
+            r_list = [int(edesc.resident_slot[e]) for e in range(256)]
+            pool._resident_slot = r_list
+            pool._slot_experts = s_exp.tolist()
+            pool._slot_ticks = s_tks.tolist()
+            pool._tick = int(edesc.tick)
+            pool.hits += int(edesc.hits)
+            pool.misses += int(edesc.misses)
+            pool.evictions += int(edesc.evictions)
+            pool.resident_count = int(edesc.resident_count)
+            pool.resident_mask[:] = (np.asarray(r_list, dtype=np.int32) >= 0)
+            starts = pool._bucket_starts
+            n_b = len(starts)
+            free_by_b: list[list[int]] = []
+            for bi in range(n_b):
+                lo = starts[bi]
+                hi = starts[bi + 1] if (bi + 1 < n_b) else n_s
+                free_by_b.append([s for s in range(hi - 1, lo - 1, -1) if pool._slot_experts[s] < 0])
+            pool._free_by_bucket = free_by_b
+        self._split_pool_dirty = False
+
+    def update_routers(self, model: "Qwen4MLXModel") -> None:
+        """Rebind per-layer router weights after `set_router_mode()` without rebuilding the engine."""
+        if not self._handle or self.drafter_only:
+            return
+        n = len(model.layers)
+        r_views = (LamqPtrView * n)()
+        r_bf16 = (ctypes.c_int32 * n)()
+        keep: list[mx.array] = []
+        for li, lyr in enumerate(model.layers):
+            rw = mx.contiguous(lyr.mlp.router_w)
+            mx.eval(rw)
+            keep.append(rw)
+            r_views[li] = mx_ptr_view(rw)
+            r_bf16[li] = 1 if rw.dtype == mx.bfloat16 else 0
+        rc = self.lib.q4_engine_update_routers(self._handle, r_views, r_bf16, n)
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_update_routers failed (rc={rc})")
+        self._split_router_keep = keep
+
+    def _prepare_split_forward(self, fargs: Q4ForwardArgs) -> None:
+        if not self._is_split:
+            return
+        if self._has_dyn_pool:
+            need_sync = False
+            for li, lyr in enumerate(self.model.layers):
+                sp = getattr(lyr.mlp, "_split_experts", None)
+                if sp is not None and sp._dyn_pool is not None and int(sp._dyn_pool._pool_gen) != self._bound_pool_gens[li]:
+                    need_sync = True
+                    break
+            if need_sync:
+                self.sync_split_pools_from_python()
+        env_io = os.environ.get("LAMQ_QWEN4_SPLIT_IO_MODE", "").strip().lower()
+        if env_io == "mmap":
+            fargs.split_io_mode = 0
+        elif env_io == "pread":
+            fargs.split_io_mode = 1
+        else:
+            store = self.model.cold_store
+            tier = store._update_io_pressure() if (store is not None and store.gpu_expert_cache_per_layer_bytes > 0) else 0
+            fargs.split_io_mode = 1 if tier >= 1 else 0
+
+    def _finish_split_forward(self, fargs: Q4ForwardArgs) -> None:
+        if not self._is_split:
+            return
+        store = self.model.cold_store
+        if store is not None:
+            store.misses += int(fargs.split_cold_misses_out)
+            store.bytes_read += int(fargs.split_cold_bytes_out)
+        if self._has_dyn_pool:
+            self._split_pool_dirty = True
+
+    def _run_forward(self, cdesc: Q4CacheDesc, fargs: Q4ForwardArgs) -> int:
+        self._prepare_split_forward(fargs)
+        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        if rc == 0:
+            self._finish_split_forward(fargs)
+        return rc
+
     def _bind(self, model: "Qwen4MLXModel") -> None:
         cfg = model.config
         ka = self._keep_alive
@@ -1036,8 +1431,13 @@ class Qwen4NativeEngine:
             mx_ptr_view(c4.tail_to_vocab) if c4 is not None else LamqPtrView(0, 0),
         )
 
-        # Bind every decoder layer (skipped when drafter_only=True for split Qwen4 packs!)
+        # Bind every decoder layer (skipped when drafter_only=True!)
         n_layers = 0 if self.drafter_only else len(model.layers)
+        is_split = bool(model.is_split and n_layers > 0)
+        self._is_split = is_split
+        self._has_dyn_pool = False
+        self._bound_pool_gens = []
+        tmp_split_keep: list[Any] = []
         layer_arr = (Q4LayerDesc * n_layers)() if n_layers > 0 else None
         for li, lyr in enumerate(model.layers if n_layers > 0 else ()):
             ld = Q4LayerDesc()
@@ -1125,18 +1525,33 @@ class Qwen4NativeEngine:
             sgw = mx.contiguous(mlp.shared_gate_w.astype(mx.bfloat16))
             rw = mx.contiguous(mlp.router_w)
             gsin = mx.contiguous(mlp.gu_s_in.astype(mx.float32))
-            dsin = mx.contiguous(mlp._dn_s_in_all.astype(mx.float32))
-            mx.eval(sgw, rw, gsin, dsin)
-            ka.extend([sgw, rw, gsin, dsin])
-            ld.sh_gate_w = mx_ptr_view(sgw)
-            ld.router_w = mx_ptr_view(rw)
-            ld.router_w_bf16 = 1 if rw.dtype == mx.bfloat16 else 0
-            ld.gu_s_in = mx_ptr_view(gsin)
-            ld.dn_s_in_all = mx_ptr_view(dsin)
-            gu_is_f456 = self._is_f456_side(mlp._gu_side)
-            dn_is_f456 = self._is_f456_side(mlp._dn_side)
-            ld.gu_side = self._build_moe_side_desc(mlp._gu_side, need_plan=(not gu_is_f456))
-            ld.dn_side = self._build_moe_side_desc(mlp._dn_side, need_plan=(gu_is_f456 and not dn_is_f456))
+            if is_split:
+                mx.eval(sgw, rw, gsin)
+                ka.extend([sgw, rw, gsin])
+                ld.sh_gate_w = mx_ptr_view(sgw)
+                ld.router_w = mx_ptr_view(rw)
+                ld.router_w_bf16 = 1 if rw.dtype == mx.bfloat16 else 0
+                ld.gu_s_in = mx_ptr_view(gsin)
+                sp = mlp._split_experts
+                ld.split = self._build_split_layer_desc(li, sp, model.cold_store, ka, tmp_split_keep)
+                if sp._dyn_pool is not None:
+                    self._has_dyn_pool = True
+                    self._bound_pool_gens.append(int(sp._dyn_pool._pool_gen))
+                else:
+                    self._bound_pool_gens.append(-1)
+            else:
+                dsin = mx.contiguous(mlp._dn_s_in_all.astype(mx.float32))
+                mx.eval(sgw, rw, gsin, dsin)
+                ka.extend([sgw, rw, gsin, dsin])
+                ld.sh_gate_w = mx_ptr_view(sgw)
+                ld.router_w = mx_ptr_view(rw)
+                ld.router_w_bf16 = 1 if rw.dtype == mx.bfloat16 else 0
+                ld.gu_s_in = mx_ptr_view(gsin)
+                ld.dn_s_in_all = mx_ptr_view(dsin)
+                gu_is_f456 = self._is_f456_side(mlp._gu_side)
+                dn_is_f456 = self._is_f456_side(mlp._dn_side)
+                ld.gu_side = self._build_moe_side_desc(mlp._gu_side, need_plan=(not gu_is_f456))
+                ld.dn_side = self._build_moe_side_desc(mlp._dn_side, need_plan=(gu_is_f456 and not dn_is_f456))
             layer_arr[li] = ld
 
         has_gpu_embed = 1 if model.embed._gpu_dense is not None else 0
@@ -1160,6 +1575,7 @@ class Qwen4NativeEngine:
             int(cfg.indexer_compress_ratio),
             has_gpu_embed,
             has_gpu_rows,
+            1 if is_split else 0,
             emb_view,
             rows_view,
             final_hc,
@@ -1167,6 +1583,7 @@ class Qwen4NativeEngine:
             layer_arr,
         )
         rc = self.lib.q4_engine_bind_model(self._handle, ctypes.byref(mdesc))
+        del tmp_split_keep
         if rc != 0:
             raise RuntimeError(f"q4_engine_bind_model failed (rc={rc})")
 
@@ -1440,7 +1857,7 @@ class Qwen4NativeEngine:
             aux_final,
             LamqPtrView(0, T * aux_slots * 2048 * 2) if aux_slots > 0 else LamqPtrView(0, 0),
         )
-        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        rc = self._run_forward(cdesc, fargs)
         del keep_c
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward failed (rc={rc})")
@@ -1522,7 +1939,7 @@ class Qwen4NativeEngine:
             0, 0,
             LamqPtrView(0, 0),
         )
-        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        rc = self._run_forward(cdesc, fargs)
         del keep_c
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(greedy) failed (rc={rc})")
@@ -1643,7 +2060,7 @@ class Qwen4NativeEngine:
             fargs.sample_top_p = float(top_p)
             fargs.sample_min_p = float(min_p)
             fargs.sample_u[0] = float(u_val)
-        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        rc = self._run_forward(cdesc, fargs)
         del keep_c
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(sample) failed (rc={rc})")
@@ -1767,7 +2184,7 @@ class Qwen4NativeEngine:
             fargs.sample_min_p = float(min_p)
             for t in range(T):
                 fargs.sample_u[t] = float(u_final)
-        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        rc = self._run_forward(cdesc, fargs)
         del keep_c
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(verify_sampled) failed (rc={rc})")
@@ -1981,7 +2398,7 @@ class Qwen4NativeEngine:
             aux_final,
             LamqPtrView(0, T * aux_slots * 2048 * 2) if aux_slots > 0 else LamqPtrView(0, 0),
         )
-        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        rc = self._run_forward(cdesc, fargs)
         del keep_c
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(verify_greedy) failed (rc={rc})")
@@ -2096,7 +2513,7 @@ class Qwen4NativeEngine:
             0, 0, LamqPtrView(0, 0),
             1, depths_packed, anc_lo, anc_hi, par_arr, cc_arr, gdn_anc,
         )
-        rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
+        rc = self._run_forward(cdesc, fargs)
         del keep_c
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(verify_tree_greedy) failed (rc={rc})")
