@@ -370,9 +370,12 @@ class Engine:
             self.prompt_cache = None
 
         try:
+            from ..common.native_metal import native_metal_enabled
+
             ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
             self._working_set_bytes = ws
-            if ws > 0 and hasattr(mx, "set_wired_limit"):
+            m5_native = native_metal_enabled() and os.environ.get("LAMQ_M5_NATIVE_METAL", "1") != "0"
+            if ws > 0 and hasattr(mx, "set_wired_limit") and not m5_native:
                 self._prev_wired_limit = mx.set_wired_limit(ws)
         except Exception:
             pass
@@ -444,9 +447,11 @@ class Engine:
         except Exception:
             pass
         try:
+            from ..common.native_metal import native_metal_enabled
+
             ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
             self._working_set_bytes = ws
-            if ws > 0 and hasattr(mx, "set_wired_limit"):
+            if ws > 0 and hasattr(mx, "set_wired_limit") and not native_metal_enabled():
                 self._prev_wired_limit = mx.set_wired_limit(ws)
         except Exception:
             pass

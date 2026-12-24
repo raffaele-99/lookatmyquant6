@@ -623,6 +623,13 @@ class Qwen4DFlash2MLX:
             self._mask_emb = None
 
     def close(self) -> None:
+        if self._native_engine is not None and hasattr(self._native_engine, "unbind_dflash2"):
+            try:
+                self._native_engine.unbind_dflash2()
+            except Exception:
+                pass
+        self._native_engine = None
+        self._native_checked = False
         for tbl in self._mmap_tables:
             tbl.close()
         self._mmap_tables.clear()

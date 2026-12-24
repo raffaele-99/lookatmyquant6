@@ -927,6 +927,22 @@ class Qwen4NativeEngine:
         self._c_strs.append(b)
         return b
 
+    def clear_dynamic_maps(self) -> None:
+        """Release cached dynamic Metal buffer wrappers (KV/cache arenas) immediately."""
+        if self._handle and self.lib is not None:
+            self.lib.q4_engine_clear_dynamic_maps(self._handle)
+        self._last_cache_key = None
+        self._last_mtp_key = None
+        self._last_df2_key = None
+        self._last_rope_key = None
+
+    def unbind_dflash2(self) -> None:
+        """Release retained Python references to DFlash2 weights and dynamic buffers."""
+        self._df2_keep_alive.clear()
+        self._df2_bound_id = 0
+        self._df2_weak = None
+        self.clear_dynamic_maps()
+
     def _sync_dynamic_key(self, attr: str, key: tuple[int, int]) -> None:
         """Invalidate Metal dynamic VA cache whenever a cache object or backing allocation generation changes."""
         if getattr(self, attr) != key:

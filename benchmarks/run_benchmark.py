@@ -102,8 +102,10 @@ def _configure_metal_limits() -> None:
     except Exception:
         pass
     try:
+        from runtime_mlx.common.native_metal import native_metal_enabled
+
         ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
-        if ws > 0 and hasattr(mx, "set_wired_limit"):
+        if ws > 0 and hasattr(mx, "set_wired_limit") and not native_metal_enabled():
             mx.set_wired_limit(ws)
     except Exception:
         pass
@@ -515,6 +517,9 @@ def _run_prefill_and_decode_pass(
     pc._hot = None
     pc._entries.clear()
     del cache, d_kv, pc
+    eng = getattr(model, "_native_engine", None)
+    if eng is not None and hasattr(eng, "clear_dynamic_maps"):
+        eng.clear_dynamic_maps()
     gc.collect()
     mx.clear_cache()
     return results

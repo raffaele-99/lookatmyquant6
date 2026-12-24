@@ -1618,6 +1618,7 @@ _GDN_CHUNK_S2_C32_SRC = """
         #pragma unroll
         for (uint16_t i = 0; i < cU.get_capacity(); ++i) if (cU.is_valid_element(i)) cU[i] = 0.0f;
         op_mm.run(tT_dev, tB, cU);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint16_t i = 0; i < cU.get_capacity(); ++i) if (cU.is_valid_element(i)) {
             auto idx = cU.get_multidimensional_index(i);
@@ -1657,6 +1658,7 @@ _GDN_CHUNK_S2_C32_SRC = """
         auto ks = tK_all.slice<32, 32>(int(sg_id * 32u), int(t_base));
         op_su.run(ks, tB, cT_S);
         if (c + 1u < n_chunks) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint16_t i = 0; i < cT_S.get_capacity(); ++i) if (cT_S.is_valid_element(i)) {
                 auto idx = cT_S.get_multidimensional_index(i);
