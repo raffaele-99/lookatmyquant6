@@ -144,12 +144,19 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_REPACK_HEAD` (default: `0`): Keep `0` to leave `lm_head` in unpadded `DenseStage`.
 - Set `LAMQ_QWEN4_FAST_T4=0` to restore padding for [small batches](architecture.md#unpadded-small-batch-matmuls).
 - `LAMQ_QWEN4_BF12` (default: `1`): Set `0` to disable lossless `BF12-Exact` packing on `--swift` BF16 projections.
+- `LAMQ_QWEN4_CERT4P1` (default: `1`): Set `0` to disable `Cert4p1` `lm_head` pruning on Qwen4.
 - `LAMQ_DISABLE_NATIVE_METAL` (default: `0`): Set `1` to disable the [native Metal 4 Qwen4 decode engine](architecture.md#native-metal-4-decode-engine).
+- `LAMQ_QWEN4_NATIVE_SPLIT` (default: `1`): Set `0` to disable the native Metal 4 split decode engine on Qwen4.
+- `LAMQ_QWEN4_SPLIT_OVERLAP` (default: auto): Set `0` for 41-command-buffer split decode or `1` for 81-command-buffer overlap.
+- `LAMQ_QWEN4_SPLIT_IO_MODE` (default: auto): Set `mmap` or `pread` to override Qwen4 native split cold expert reads.
+- `LAMQ_QWEN4_NAX_GDN` (default: `1`): Set `0` to disable chunkwise NAX GDN prefill on Qwen4.
+- `LAMQ_QWEN4_NAX_HC` (default: `1`): Set `0` to disable fused NAX Q8 hyper-connection prefill on Qwen4.
 - `LAMQ_M5_NATIVE_METAL` (default: `1`): Set `0` to disable the [native Metal 4 Mistral 5 Nano decode engine](architecture.md#compiled-decode-and-prefill).
 - `LAMQ_FORCE_MPP` (default: enabled): Set `0` to disable Metal 4 Neural Accelerator (MPP) MoE prefill.
 - `LAMQ_M4_TUNE` (default: enabled): Set `0` to disable M4+ Metal kernel tuning.
 - Set `LAMQ_M5_REPACK=0` to disable default Q8 repacking for `lm8` and BF16 MoE projections.
 - `LAMQ_M5_FUSED_LM6` (default: `1`): Set `0` to revert `lm6` spine and MTP matrices to MLX Q6 repacking.
+- `LAMQ_M5_NAX_LM6` (default: `1`): Set `0` to disable direct NAX `LM6` prefill on Mistral 5 Nano.
 - `LAMQ_M5_CERT5P1` (default: `1`): Set `0` to disable certified `5+1` `lm_head` pruning on Mistral 5 Nano.
 - `LAMQ_M5_BF12` (default: `1`): Set `0` to disable exact `BF12` packing on BF16 routers and small spine matrices.
 - `LAMQ_M5_ZP16` (default: `0`): Set `1` to enable `ZP16` palette compression on `Q4` scales and biases.

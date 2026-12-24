@@ -96,16 +96,70 @@ Upstream commit `2de6663dd2d704337b6eecae820d210734825814` runs the same `24 GB`
 
 ## Native Metal 4 Decode
 
-Commit `3a69d2c94fff3dcdab7247e02259186d5dbd5756` adds pure Objective-C++ and Metal 4 decode engines for Qwen4 and Mistral 5 Nano.
-These A/B runs compare the native path against the MLX path on a 24 GB Apple M6 Mac mini.
+These A/B runs compare native Metal 4 decode against MLX on a 24 GB Apple M6 Mac mini.
+Sampled Qwen4 runs use `temp=0.7`, `top_p=0.95`, and `top_k=20` across 64 generated tokens with zero swap delta.
+
+### Qwen4 `11.8 GB`
+
+Commit `2cd190c209ca52227179f5974670ab751aaae158` adds `Cert4p1` `lm_head` pruning and fused single-command-buffer GPU sampling.
+
+| Mode | MLX | Native Metal 4 | Speedup | Parity |
+|---|---:|---:|---:|---|
+| Plain greedy | 35.09 tok/s | 44.59 tok/s | 1.27x | 64/64 |
+| Plain sampled | 35.10 tok/s | 43.73 tok/s | 1.25x | Exact |
+| MTP greedy | 48.17 tok/s | 57.33 tok/s | 1.19x | Exact |
+| MTP sampled | 39.04 tok/s | 53.47 tok/s | 1.37x | Exact |
+| `DFlash2` greedy | 61.21 tok/s | 71.58 tok/s | 1.17x | 64/64 |
+| `DFlash2` sampled | 51.59 tok/s | 62.40 tok/s | 1.21x | 64/64 |
+
+### Qwen4 `3.5-17.1 GB` Split
+
+Commit `c9ba5a4e5f6f063f50899e4f06e379bb829f4a22` adds the native Metal 4 split decode engine.
+
+| Mode | MLX | Native Metal 4 | Speedup | Peak MLX RAM |
+|---|---:|---:|---:|---:|
+| Plain greedy | 20.87 tok/s | 30.00 tok/s | 1.44x | 2.76 GB |
+| Plain sampled | 21.12 tok/s | 30.39 tok/s | 1.44x | 2.76 GB |
+| Plain greedy (`4096 MiB` GPU LRU) | — | 34.52 tok/s | — | 7.01 GB |
+| MTP greedy | 33.34 tok/s | 35.82 tok/s | 1.07x | 3.16 GB |
+| MTP sampled | 25.33 tok/s | 37.82 tok/s | 1.49x | 3.16 GB |
+| `DFlash2` greedy | 30.38 tok/s | 47.66 tok/s | 1.57x | 3.09 GB |
+| `DFlash2` sampled | 31.97 tok/s | 45.64 tok/s | 1.43x | 3.09 GB |
+
+### Mistral 5 Nano `24 GB` (`12gb` Preset)
+
+Commit `d3a1589743372ce345fdc4172ad5fe8d3b6f21f6` enables concurrent Metal 4 encoding, GPU sampling, and offset-sorted expert reads.
+Warm arena runs measure `mtp_rtr2` at `33.37 tok/s` greedy and `30.21 tok/s` sampled.
+
+| Target Batch | MLX | Native Metal 4 | Speedup |
+|---|---:|---:|---:|
+| `T=1` | 33.84 ms | 32.39 ms | 1.05x |
+| `T=4` | 53.88 ms | 49.43 ms | 1.09x |
+| `T=5` | 64.10 ms | 59.33 ms | 1.08x |
+| `T=6` | 76.37 ms | 66.49 ms | 1.15x |
+
+### Sparse Long-Context Decode
+
+Commit `3a69d2c94fff3dcdab7247e02259186d5dbd5756` measures native Metal 4 sparse attention decode above 2K tokens.
 
 | Model | Mode | MLX | Native Metal 4 | Speedup | Parity |
 |---|---|---:|---:|---:|---|
-| Qwen4 `11.8 GB` | Plain `T=1` | 34.42 tok/s | 41.70 tok/s | 1.21x | Deterministic |
-| Qwen4 `11.8 GB` | `DFlash2` | 60.47 tok/s | 65.13 tok/s | 1.08x | 96/96 |
 | Qwen4 `11.8 GB` | 32K Sparse `T=1` | 31.8 tok/s | 40.4 tok/s | 1.27x | Exact |
 | Qwen4 `11.8 GB` | 32K Sparse `T=8` | 69.34 ms | 59.88 ms | 1.16x | Exact |
-| Mistral 5 Nano `24 GB` | Plain (`24gb_mac`, warm) | 26.81 tok/s | 29.09 tok/s | 1.09x | 64/64 |
-| Mistral 5 Nano `24 GB` | `mtp_rtr2` (`24gb_mac`, warm) | 24.84 tok/s | 28.45 tok/s | 1.15x | 96/96 |
 | Mistral 5 Nano `24 GB` | Sparse `>2K` (`T=6`, hit) | 82.77 ms | 69.81 ms | 1.19x | Exact |
 | Mistral 5 Nano `24 GB` | Sparse `>2K` (`T=8`, hit) | 100.77 ms | 86.82 ms | 1.16x | Exact |
+
+## Native Metal 4 Prefill
+
+Commit `836c2f012fbd769e814c1baa65038e133a535e46` adds Metal 4 Neural Accelerator prefill kernels for Qwen4 and Mistral 5 Nano.
+These A/B runs compare the updated prefill path against commit `c9ba5a4e5f6f063f50899e4f06e379bb829f4a22` with zero swap delta.
+
+| Model | Prompt | Mode | Baseline | NAX Prefill | Speedup | Parity |
+|---|---:|---|---:|---:|---:|---|
+| Qwen4 `11.8 GB` | 512 | Resident | 859.1 tok/s | 951.9 tok/s | 1.11x | 16/16 |
+| Qwen4 `11.8 GB` | 2048 | Resident | 1021.3 tok/s | 1087.6 tok/s | 1.06x | Exact |
+| Qwen4 `3.5-17.1 GB` | 512 | Warm split | 511.6 tok/s | 637.2 tok/s | 1.25x | Exact |
+| Qwen4 `3.5-17.1 GB` | 2048 | Warm split | 735.4 tok/s | 808.8 tok/s | 1.10x | Exact |
+| Mistral 5 Nano `24 GB` | 512 | `12gb` warm | 330.0 tok/s | 562.2 tok/s | 1.70x | Exact |
+| Mistral 5 Nano `24 GB` | 512 | `12gb` stream | 197.6 tok/s | 246.3 tok/s | 1.25x | Exact |
+| Mistral 5 Nano `24 GB` | 2048 | `12gb` stream | 358.3 tok/s | 441.0 tok/s | 1.23x | Exact |

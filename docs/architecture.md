@@ -112,8 +112,10 @@ Dedicated Metal kernels implement the following decode operations.
 
 The `qwen4/native/` package compiles a cached Objective-C++ library and Metal 4 binary archive on first run.
 It wraps MLX weight and KV buffers zero-copy with zero extra weight memory.
-Whole checkpoints encode all 40 layers, `lm_head`, and argmax into one command buffer for `T=1..8`.
-Split checkpoints dispatch cold expert reads directly through the C11 `pread` pool during decode.
+`LamqMtl4Pass` uses concurrent Metal 4 encoding with explicit barriers across all 40 layers.
+Whole checkpoints encode all layers, `Cert4p1`-pruned `lm_head`, and GPU top-K or Leviathan sampling into one command buffer.
+Split checkpoints use an adaptive 41-command-buffer or 81-command-buffer schedule across both uncached and GPU-LRU modes.
+Cold expert reads dispatch through `mmap` or the C11 `pread` pool directly from C++.
 Sparse QSA attention, native MTP, and `DFlash2` drafting execute natively inside the same engine.
 Disable this path with `LAMQ_DISABLE_NATIVE_METAL=1`.
 
@@ -164,17 +166,19 @@ Decode uses a 4,160-slot GPU LRU probe and a fused transform-space 8:1 GQA split
 
 #### Dynamic-T Metal GDN Prefill
 
-GDN prefill uses time-tiled pre-convolution and 8-row tiled recurrence Metal kernels.
+GDN prefill uses time-tiled pre-convolution and chunkwise WY-representation Metal 4 Neural Accelerator kernels on M5 and M6.
+The `C=32` chunk kernels run FP16 `matmul2d` passes with persistent FP32 state.
+Other Apple Silicon GPUs use 8-row tiled Metal recurrence kernels.
 
 #### Neural Accelerator (MPP) MoE Prefill
 
-MoE prefill uses the following optimisations on Apple M5 and M6 GPUs.
+Prefill uses the following optimisations on Apple M5 and M6 GPUs.
 
 - Prefill chunking up to `1024` tokens based on available Metal working set
-- Untiled hyper-connection down projections to avoid 4x weight rereads
+- Fused two-launch NAX Q8 hyper-connection projections with zero intermediate `[T, 8192]` buffer
 - Shared sorted expert offsets between `GU` and `DN`
-- `rtr2` and `rtr3` pair lookup tables inside `dec_mpp`
-- Streamed 96-expert MPP GEMM waves for split checkpoints using a transient 2-slot staging ring freed after prefill
+- `rtr2` and `rtr3` pair lookup tables inside `dec_mpp` with `tile_t=32` below `8192` slots
+- Streamed 128-expert MPP GEMM waves for split checkpoints across a transient 2-slot staging ring
 
 #### Fused Sparse-Gather QSA SDPA and Indexer Scoring
 
@@ -203,12 +207,15 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 - `common/weight_codecs.py` and `repack.py` use fused FP32 `LM6` for spine and MTP matrices.
   Router GEMV uses 16-weight `BF12-Exact` blocks.
   Single-pass `Cert5p1` bounds prune `lm_head` for `B=1..8`.
+- On M5 and M6, `mpp_kernels.py` runs direct NAX `LM6` prefill with BF16 multi-rotation and fused GDP gate-norm.
+  Mixed MoE prefill sorts expert buckets by trellis rate and caches shift tables in registers.
 - `_arena_ring.c` and `arena_ring.py` manage zero-copy slot admission, eight priority `pread` workers, and stall-weighted layer quotas.
+  Priority-1 cold reads sort by file offset and issue `F_RDADVISE` hints before dispatch.
   `lookahead.py` uses disk-cached router SVDs for rank-32 lookahead across all 28 MoE layers.
 - `metal_kernels.py` separates resident and pending routes for `T=1..12` to overlap GPU work with SSD reads.
   Dedicated `rtr1p75` and three-weight 128 KiB lookup kernels cover all seven trellis rates.
 - `mistral5/native/` compiles a cached Objective-C++ library and Metal 4 binary archive for target and MTP decode.
-  The target engine drives C11 `FastArenaRing` directly across all 40 blocks with Certified `5+1` pruned argmax.
+  The target engine uses concurrent Metal 4 encoding, C11 `FastArenaRing`, `Cert5p1` pruning, and GPU top-K or Leviathan sampling.
   The pinned `mtp_rtr2` engine runs attention, MoE, `DraftHead`, and lookup gating in one command buffer.
   Disable this path with `LAMQ_M5_NATIVE_METAL=0`.
 
