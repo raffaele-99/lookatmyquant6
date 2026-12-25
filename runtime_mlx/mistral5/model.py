@@ -4983,28 +4983,31 @@ class M5RuntimeMLX:
         state.min_capacity = max(state.min_capacity, target_cap)
         chunks = []
         use_pebble = os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
-        for start, end in spans:
-            span_len = end - start
-            if len(ids) == 1 and span_len > 8 and use_pebble:
-                h = self.target.run_pebble(
-                    span_len,
-                    state,
-                    embed_slab=lambda s0, s1, st=start: self.embed(
-                        ids[:, st + s0 : st + s1]
-                    ),
-                    last_only=last_only,
-                )
-            else:
-                h = self.target.run(self.embed(ids[:, start:end]), state)
+        from ..common.native_metal import mlx_prefill_wired_scope
+
+        with mlx_prefill_wired_scope(int(ids.shape[1])):
+            for start, end in spans:
+                span_len = end - start
+                if len(ids) == 1 and span_len > 8 and use_pebble:
+                    h = self.target.run_pebble(
+                        span_len,
+                        state,
+                        embed_slab=lambda s0, s1, st=start: self.embed(
+                            ids[:, st + s0 : st + s1]
+                        ),
+                        last_only=last_only,
+                    )
+                else:
+                    h = self.target.run(self.embed(ids[:, start:end]), state)
+                    if last_only and end < ids.shape[1]:
+                        continue
+                    if last_only:
+                        h = h[:, -1:]
                 if last_only and end < ids.shape[1]:
                     continue
-                if last_only:
-                    h = h[:, -1:]
-            if last_only and end < ids.shape[1]:
-                continue
-            out = h if hidden_only else self.logits(h)
-            mx.eval(out, state.cache)
-            chunks.append(out)
+                out = h if hidden_only else self.logits(h)
+                mx.eval(out, state.cache)
+                chunks.append(out)
         if self.cache is not None and ids.shape[1] >= 64:
             self.cache.rebalance_hot()
         return (

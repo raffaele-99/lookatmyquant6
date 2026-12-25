@@ -12,6 +12,7 @@ import os
 import platform
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable
 
@@ -42,6 +43,35 @@ def native_metal_enabled() -> bool:
     if os.environ.get("LAMQ_DISABLE_NATIVE_METAL", "0").strip().lower() in ("1", "true", "yes", "on"):
         return False
     return platform.system() == "Darwin" and platform.machine().lower() == "arm64"
+
+
+@contextmanager
+def mlx_prefill_wired_scope(length: int):
+    """Temporarily wire MLX's working set during long MLX prefills, then restore before Metal 4 decode.
+
+    Keeping MLX's wired limit active during native Metal 4 decode double-counts wrapped weight pages
+    across MLX's residency set and `LamqMetalContext`'s `MTLResidencySet`. Scoping `set_wired_limit`
+    to MLX prefill keeps long-context prefills (128K-256K) free of swap while keeping Metal 4 decode
+    free of residency thrashing.
+    """
+    if length < 256:
+        yield
+        return
+    prev_wired = None
+    try:
+        ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
+        if ws > 0 and hasattr(mx, "set_wired_limit"):
+            prev_wired = mx.set_wired_limit(ws)
+    except Exception:
+        prev_wired = None
+    try:
+        yield
+    finally:
+        if prev_wired is not None:
+            try:
+                mx.set_wired_limit(prev_wired)
+            except Exception:
+                pass
 
 
 def cache_dir() -> Path:

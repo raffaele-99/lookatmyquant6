@@ -9,6 +9,7 @@ from .loader import (
     compile_objc_dylib,
     get_common_metal_ctx,
     load_common_metal_lib,
+    mlx_prefill_wired_scope,
     mx_ptr_view,
     native_metal_enabled,
 )
@@ -21,6 +22,7 @@ __all__ = [
     "compile_objc_dylib",
     "get_common_metal_ctx",
     "load_common_metal_lib",
+    "mlx_prefill_wired_scope",
     "mx_ptr_view",
     "native_metal_enabled",
 ]

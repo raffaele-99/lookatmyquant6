@@ -83,12 +83,15 @@ def _prefill_buffers(length: int):
     if length < 256 or not 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES:
         yield
         return
+    from ..common.native_metal import mlx_prefill_wired_scope
+
     limit = 512 << 20
     previous = mx.set_cache_limit(limit)
     if previous < limit:
         mx.set_cache_limit(previous)
     try:
-        yield
+        with mlx_prefill_wired_scope(length):
+            yield
     finally:
         if previous > limit:
             mx.set_cache_limit(previous)
