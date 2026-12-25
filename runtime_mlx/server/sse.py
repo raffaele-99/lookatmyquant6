@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import threading
 import time
@@ -20,6 +21,11 @@ class SSEWriter:
     def __init__(self, handler: Any, *, keepalive_interval: float | None = None) -> None:
         self._handler = handler
         self._wlock = threading.Lock()
+        self._q_cond = threading.Condition()
+        self._q: deque[bytes] = deque()
+        self._q_active = False
+        self._q_stop = False
+        self._writer: threading.Thread | None = None
         self.started = threading.Event()
         self._done = threading.Event()
         self.broken = threading.Event()
@@ -38,8 +44,7 @@ class SSEWriter:
             handler.send_header(key, val)
         handler.end_headers()
 
-    def write(self, raw: bytes) -> None:
-        """Write one HTTP/1.1 chunked frame."""
+    def _write_direct(self, raw: bytes) -> None:
         with self._wlock:
             try:
                 self._handler.wfile.write(b"%x\r\n%s\r\n" % (len(raw), raw))
@@ -48,6 +53,54 @@ class SSEWriter:
             except OSError:
                 self.broken.set()
                 raise ClientGone()
+
+    def _writer_loop(self) -> None:
+        while True:
+            with self._q_cond:
+                while not self._q and not self._q_stop:
+                    self._q_cond.wait(timeout=0.5)
+                if not self._q and self._q_stop:
+                    return
+                chunks = list(self._q)
+                self._q.clear()
+            if self.broken.is_set():
+                return
+            merged = b"".join(chunks) if len(chunks) > 1 else chunks[0]
+            try:
+                self._write_direct(merged)
+            except ClientGone:
+                return
+
+    def _start_writer(self) -> None:
+        with self._q_cond:
+            self._q_stop = False
+            self._q_active = True
+        self._writer = threading.Thread(target=self._writer_loop, daemon=True)
+        self._writer.start()
+
+    def _stop_writer(self, *, drain: bool = True) -> None:
+        with self._q_cond:
+            if not drain:
+                self._q.clear()
+            self._q_active = False
+            self._q_stop = True
+            self._q_cond.notify_all()
+        w = self._writer
+        if w is not None and w.ident is not None:
+            w.join(timeout=5.0)
+        self._writer = None
+
+    def write(self, raw: bytes) -> None:
+        """Write one HTTP/1.1 chunked frame (non-blocking coalesced queue while streaming)."""
+        if self.broken.is_set():
+            raise ClientGone()
+        if self._q_active:
+            with self._q_cond:
+                if self._q_active:
+                    self._q.append(raw)
+                    self._q_cond.notify()
+                    return
+        self._write_direct(raw)
 
     def write_event(self, event_name: str, payload: dict[str, Any]) -> None:
         """Write a named SSE event frame."""
@@ -98,10 +151,12 @@ class SSEWriter:
         """Drive `eng.run` with keepalive, disconnect handling, and clean teardown."""
         try:
             on_start()
+            self._start_writer()
             if self._keepalive is not None:
                 self._keepalive.start()
             usage, finish = eng.run(job, emit, lambda: self.broken.is_set() or self._handler._gone())
             self.started.set()
+            self._stop_writer(drain=True)
             self._stop_keepalive()
             on_finish(usage, finish)
         except ClientGone:
@@ -109,6 +164,7 @@ class SSEWriter:
             self._handler.close_connection = True
         except Exception:
             traceback.print_exc()
+            self._stop_writer(drain=False)
             self._stop_keepalive()
             try:
                 on_error()
@@ -116,6 +172,7 @@ class SSEWriter:
                 pass
         finally:
             self.started.set()
+            self._stop_writer(drain=False)
             self._stop_keepalive()
             flush_fn = getattr(eng, "schedule_cache_flush", None)
             if callable(flush_fn):

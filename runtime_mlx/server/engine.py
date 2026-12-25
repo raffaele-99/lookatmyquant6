@@ -1146,10 +1146,14 @@ class Engine:
                     gen = self.m.generate(ids, **gen_kw)
 
                 step_t0 = time.perf_counter()
+                last_gone_check = step_t0
                 for raw_tok in gen:
-                    step_dt = time.perf_counter() - step_t0
-                    if gone():
-                        raise ClientGone()
+                    now = time.perf_counter()
+                    step_dt = now - step_t0
+                    if now - last_gone_check >= 0.25:
+                        last_gone_check = now
+                        if gone():
+                            raise ClientGone()
                     tok_id = int(raw_tok)
                     n_gen += 1
                     for kind, payload in parser.feed(tok_id):
@@ -1161,7 +1165,7 @@ class Engine:
                     if n_gen >= job["max_tokens"]:
                         finish = "length"
                         break
-                    if cap_ctrl is not None and cap_ctrl.capacity < 100:
+                    if cap_ctrl is not None and cap_ctrl.capacity < 100 and step_dt >= 1e-3:
                         slept_s += cap_ctrl.pace(step_dt, sync_fn=mx.synchronize, cancel_check=gone)
                         if gone():
                             raise ClientGone()

@@ -1909,6 +1909,17 @@ int q4_engine_export_split_pool(Q4NativeEngine *eng, uint32_t layer_idx, Q4Split
     return 0;
 }
 
+int q4_engine_split_pool_counters(Q4NativeEngine *eng, uint32_t layer_idx, Q4SplitPoolCounters *out) {
+    if (!eng || !eng->model_bound || layer_idx >= eng->n_layers || !out) return -1;
+    const auto &s = eng->layers[layer_idx].split;
+    if (!s.is_split || !s.has_dyn_pool) return -2;
+    out->hits = s.hits;
+    out->misses = s.misses;
+    out->evictions = s.evictions;
+    out->resident_count = s.resident_count;
+    return 0;
+}
+
 int q4_engine_update_routers(Q4NativeEngine *eng, const LamqPtrView *router_w, const int32_t *router_bf16, uint32_t n_layers) {
     if (!eng || !eng->model_bound || !router_w || !router_bf16 || n_layers != eng->n_layers) return -1;
     @autoreleasepool {

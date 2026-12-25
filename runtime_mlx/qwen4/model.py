@@ -491,19 +491,30 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
 
     def gpu_expert_cache_stats(self) -> dict[str, int | float]:
         """Return aggregated dynamic GPU expert cache stats across all split MoE layers."""
-        if getattr(self, "_native_engine", None) is not None:
-            self._native_engine.sync_split_pool_to_python()
+        nat_eng = getattr(self, "_native_engine", None)
+        nat_counters = (
+            nat_eng.read_split_pool_counters()
+            if (nat_eng is not None and hasattr(nat_eng, "read_split_pool_counters"))
+            else {}
+        )
         allocated = slots = resident = hits = misses = evictions = 0
-        for layer in self.layers:
+        for li, layer in enumerate(self.layers):
             split = getattr(layer.mlp, "_split_experts", None)
             if split is not None:
                 st = split.gpu_cache_stats()
                 allocated += int(st["allocated_bytes"])
                 slots += int(st["slots"])
-                resident += int(st["resident"])
-                hits += int(st["hits"])
-                misses += int(st["misses"])
-                evictions += int(st["evictions"])
+                if li in nat_counters:
+                    nh, nm, ne, nr = nat_counters[li]
+                    resident += nr
+                    hits += int(st["hits"]) + nh
+                    misses += int(st["misses"]) + nm
+                    evictions += int(st["evictions"]) + ne
+                else:
+                    resident += int(st["resident"])
+                    hits += int(st["hits"])
+                    misses += int(st["misses"])
+                    evictions += int(st["evictions"])
         total = hits + misses
         return {
             "budget_mb": self.gpu_expert_cache_mb,

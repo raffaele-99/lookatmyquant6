@@ -288,7 +288,10 @@ def _draft_block_native_mtp(
     """ZERO-MLX single-CB Native Metal 4 MTP drafting (greedy AND temp > 0 GPU sampling)."""
     d_vids_np = model.lm_head.draft_vocab_ids_np
     assert d_vids_np is not None
-    d_vids_u32 = np.ascontiguousarray(d_vids_np, dtype=np.uint32)
+    d_vids_u32 = getattr(model.lm_head, "_draft_vocab_ids_u32", None)
+    if d_vids_u32 is None or len(d_vids_u32) != len(d_vids_np):
+        d_vids_u32 = np.ascontiguousarray(d_vids_np, dtype=np.uint32)
+        model.lm_head._draft_vocab_ids_u32 = d_vids_u32
     draft_cache = model.get_draft_embed_cache() if model.embed._gpu_dense is None else None
     id_map = _draft_vocab_id_map(model, draft_cache)
     rope_delta = int(getattr(d_kv, "rope_delta", 0))

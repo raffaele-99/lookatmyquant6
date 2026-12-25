@@ -178,6 +178,15 @@ class Q4SplitPoolExportDesc(ctypes.Structure):
     ]
 
 
+class Q4SplitPoolCounters(ctypes.Structure):
+    _fields_ = [
+        ("hits", ctypes.c_int64),
+        ("misses", ctypes.c_int64),
+        ("evictions", ctypes.c_int64),
+        ("resident_count", ctypes.c_int32),
+    ]
+
+
 class Q4LayerDesc(ctypes.Structure):
     _fields_ = [
         ("layer_idx", ctypes.c_int32),
@@ -549,6 +558,8 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_release_split_pools.restype = ctypes.c_int
     lib.q4_engine_export_split_pool.argtypes = [vp, ctypes.c_uint32, ctypes.POINTER(Q4SplitPoolExportDesc)]
     lib.q4_engine_export_split_pool.restype = ctypes.c_int
+    lib.q4_engine_split_pool_counters.argtypes = [vp, ctypes.c_uint32, ctypes.POINTER(Q4SplitPoolCounters)]
+    lib.q4_engine_split_pool_counters.restype = ctypes.c_int
     lib.q4_engine_update_routers.argtypes = [vp, ctypes.POINTER(LamqPtrView), ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32]
     lib.q4_engine_update_routers.restype = ctypes.c_int
     lib.q4_engine_set_split_ubc.argtypes = [vp, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64)]
@@ -1267,6 +1278,20 @@ class Qwen4NativeEngine:
                 self._bound_pool_gens[li] = int(pool._pool_gen)
         self._split_pool_dirty = False
 
+    def read_split_pool_counters(self) -> dict[int, tuple[int, int, int, int]]:
+        """Lock-free read-only snapshot of C++ split pool (hits, misses, evictions, resident) per layer."""
+        out: dict[int, tuple[int, int, int, int]] = {}
+        if not self._handle or not self._is_split or not self._has_dyn_pool:
+            return out
+        c = Q4SplitPoolCounters()
+        for li, lyr in enumerate(self.model.layers):
+            sp = getattr(lyr.mlp, "_split_experts", None)
+            if sp is None or sp._dyn_pool is None:
+                continue
+            if self.lib.q4_engine_split_pool_counters(self._handle, li, ctypes.byref(c)) == 0:
+                out[li] = (int(c.hits), int(c.misses), int(c.evictions), int(c.resident_count))
+        return out
+
     def sync_split_pool_to_python(self) -> None:
         """Mirror C++ dynamic pool LRU state & hit/miss/eviction counters back to Python."""
         if not self._handle or not self._is_split or not self._has_dyn_pool or not self._split_pool_dirty:
@@ -1343,7 +1368,14 @@ class Qwen4NativeEngine:
             fargs.split_io_mode = 1
         else:
             store = self.model.cold_store
-            tier = store._update_io_pressure() if (store is not None and store.gpu_expert_cache_per_layer_bytes > 0) else 0
+            if store is not None and store.gpu_expert_cache_per_layer_bytes > 0:
+                cnt = getattr(self, "_split_io_poll_cnt", 0)
+                if (cnt & 15) == 0:
+                    self._split_io_tier = store._update_io_pressure()
+                self._split_io_poll_cnt = cnt + 1
+                tier = getattr(self, "_split_io_tier", 0)
+            else:
+                tier = 0
             fargs.split_io_mode = 1 if tier >= 1 else 0
 
     def _finish_split_forward(self, fargs: Q4ForwardArgs) -> None:
@@ -1627,6 +1659,18 @@ class Qwen4NativeEngine:
 
     def _ensure_cache_ready(self, cache: "Qwen4CacheMLX", end_pos: int, record_hist: bool) -> dict[int, mx.array] | None:
         """Ensure all cache buffers exist, have capacity, are evaluated, and are uniquely owned for in-place Metal writes."""
+        # O(1) steady-state fast path: skips 40-layer loop, ensure_capacity, and _ensure_rope every decode step!
+        if (
+            getattr(cache, "_native_owned", False)
+            and not getattr(cache, "_native_aliased", False)
+            and end_pos <= int(cache.cap)
+            and end_pos <= int(self.model.cos_table.shape[0])
+            and self._last_cache_key == (getattr(cache, "_cache_uid", id(cache)), getattr(cache, "_alloc_gen", 0))
+            and self._last_rope_key == (id(self.model), getattr(self.model, "_rope_gen", int(self.model.cos_table.shape[0])))
+            and (not record_hist or self._s_alt_pool is not None)
+        ):
+            return self._s_alt_pool if record_hist else None
+
         cache.ensure_capacity(end_pos, batch_size=1)
         self.model._ensure_rope(end_pos)
         self._sync_dynamic_key("_last_rope_key", (id(self.model), getattr(self.model, "_rope_gen", int(self.model.cos_table.shape[0]))))
@@ -2299,10 +2343,10 @@ class Qwen4NativeEngine:
             prop_u32 = np.ascontiguousarray(proposals, dtype=np.uint32)
             qsel_f32 = np.ascontiguousarray(draft_q_sel, dtype=np.float32) if draft_q_sel is not None else None
             qcnt_u32 = np.ascontiguousarray(draft_q_cnt, dtype=np.uint32) if draft_q_cnt is not None else None
-            qids_mx = mx.array(np.ascontiguousarray(draft_q_ids_np, dtype=np.uint32)) if (draft_mode == 1 and draft_q_ids_np is not None) else None
-            qprs_mx = mx.array(np.ascontiguousarray(draft_q_probs_np, dtype=np.float32)) if (draft_mode == 1 and draft_q_probs_np is not None) else None
-            if qids_mx is not None and qprs_mx is not None:
-                mx.eval(qids_mx, qprs_mx)
+            qids_c = np.ascontiguousarray(draft_q_ids_np, dtype=np.uint32) if (draft_mode == 1 and draft_q_ids_np is not None) else None
+            qprs_c = np.ascontiguousarray(draft_q_probs_np, dtype=np.float32) if (draft_mode == 1 and draft_q_probs_np is not None) else None
+            qids_view = LamqPtrView(int(qids_c.ctypes.data), int(qids_c.nbytes)) if qids_c is not None else LamqPtrView(0, 0)
+            qprs_view = LamqPtrView(int(qprs_c.ctypes.data), int(qprs_c.nbytes)) if qprs_c is not None else LamqPtrView(0, 0)
             uacc_f32 = np.ascontiguousarray(u_accept, dtype=np.float32)
 
             cfg = LamqSampleCfg(
@@ -2326,8 +2370,8 @@ class Qwen4NativeEngine:
                 int(draft_mode),
                 qcnt_u32.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if qcnt_u32 is not None else None,
                 int(draft_q_stride),
-                mx_ptr_view(qids_mx),
-                mx_ptr_view(qprs_mx),
+                qids_view,
+                qprs_view,
                 uacc_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if K > 0 else None,
                 ctypes.c_float(float(u_final)),
                 ctypes.byref(out_m),
