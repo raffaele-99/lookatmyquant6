@@ -519,6 +519,7 @@ int q4_engine_df2_append_kv(Q4NativeEngine *eng, const Q4DF2CacheDesc *cache, La
 int q4_engine_df2_propose(Q4NativeEngine *eng, const Q4DF2CacheDesc *cache, Q4DF2ProposeArgs *args);
 int q4_engine_df2_sync_propose(Q4NativeEngine *eng, const Q4CacheDesc *target_cache, const Q4DF2CacheDesc *df2_cache, Q4DF2SyncProposeArgs *args);
 void q4_engine_clear_dynamic_maps(Q4NativeEngine *eng);
+void q4_engine_suspend_residency(Q4NativeEngine *eng);
 
 /* Exact GPU sampling & Leviathan verification directly on eng->io_buf (zero MLX logits transfer!) */
 int q4_engine_sample_io_logits(

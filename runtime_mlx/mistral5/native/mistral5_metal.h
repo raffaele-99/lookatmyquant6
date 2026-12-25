@@ -263,6 +263,7 @@ M5MtpEngine *m5_mtp_create(
 );
 void m5_mtp_destroy(M5MtpEngine *eng);
 void m5_mtp_invalidate_cache(M5MtpEngine *eng);
+void m5_mtp_suspend_residency(M5MtpEngine *eng);
 
 /* 1-CB full MTP step (T=1..8):
  *   - If `use_hot_embed != 0` and `T == 1`, gathers `emb` from `hot_embed_table[token_id]`.
@@ -327,6 +328,7 @@ M5TargetEngine *m5_target_create(
 );
 void m5_target_destroy(M5TargetEngine *eng);
 void m5_target_invalidate_cache(M5TargetEngine *eng);
+void m5_target_suspend_residency(M5TargetEngine *eng);
 
 /* Execute all 40 target blocks in pure Objective-C++ / Metal 4 with direct C11 FastArenaRing I/O overlap.
  *   - Writes final readout hidden states `[t_actual, dim]` BF16 into `out_h_bf16`.

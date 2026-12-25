@@ -4985,7 +4985,13 @@ class M5RuntimeMLX:
         use_pebble = os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
         from ..common.native_metal import mlx_prefill_wired_scope
 
-        with mlx_prefill_wired_scope(int(ids.shape[1])):
+        with mlx_prefill_wired_scope(
+            int(ids.shape[1]),
+            native_engines=(
+                getattr(self.target, "_native_target", None),
+                getattr(self.target, "_native_mtp", None),
+            ),
+        ):
             for start, end in spans:
                 span_len = end - start
                 if len(ids) == 1 and span_len > 8 and use_pebble:

@@ -608,6 +608,8 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_df2_sync_propose.restype = ctypes.c_int
     lib.q4_engine_clear_dynamic_maps.argtypes = [vp]
     lib.q4_engine_clear_dynamic_maps.restype = None
+    lib.q4_engine_suspend_residency.argtypes = [vp]
+    lib.q4_engine_suspend_residency.restype = None
     lib.q4_engine_sample_io_logits.argtypes = [
         vp,
         ctypes.POINTER(LamqSampleCfg),
@@ -931,6 +933,14 @@ class Qwen4NativeEngine:
         """Release cached dynamic Metal buffer wrappers (KV/cache arenas) immediately."""
         if self._handle and self.lib is not None:
             self.lib.q4_engine_clear_dynamic_maps(self._handle)
+        self._last_cache_key = None
+        self._last_mtp_key = None
+        self._last_df2_key = None
+
+    def suspend_residency(self) -> None:
+        """Detach Metal 4 residency sets and release dynamic wrappers before MLX prefill."""
+        if self._handle and self.lib is not None:
+            self.lib.q4_engine_suspend_residency(self._handle)
         self._last_cache_key = None
         self._last_mtp_key = None
         self._last_df2_key = None

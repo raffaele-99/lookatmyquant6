@@ -1220,6 +1220,11 @@ extern "C" void m5_mtp_invalidate_cache(M5MtpEngine *eng) {
     @autoreleasepool { eng->ctx->clear_dynamic_maps(); }
 }
 
+extern "C" void m5_mtp_suspend_residency(M5MtpEngine *eng) {
+    if (!eng || !eng->ctx) return;
+    @autoreleasepool { eng->ctx->suspend_residency(); }
+}
+
 extern "C" double m5_mtp_last_gpu_ms(const M5MtpEngine *eng) {
     return eng ? eng->last_gpu_ms : 0.0;
 }
@@ -2368,6 +2373,11 @@ extern "C" void m5_target_destroy(M5TargetEngine *eng) {
 extern "C" void m5_target_invalidate_cache(M5TargetEngine *eng) {
     if (!eng || !eng->ctx) return;
     @autoreleasepool { eng->ctx->clear_dynamic_maps(); }
+}
+
+extern "C" void m5_target_suspend_residency(M5TargetEngine *eng) {
+    if (!eng || !eng->ctx) return;
+    @autoreleasepool { eng->ctx->suspend_residency(); }
 }
 
 extern "C" double m5_target_last_gpu_ms(const M5TargetEngine *eng) {

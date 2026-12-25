@@ -61,6 +61,23 @@ void LamqMetalContext::commit_residency_sets() {
             [(id<MTLResidencySet>)res_dynamic_obj commit];
             res_dynamic_dirty = false;
         }
+        if (!residency_attached && queue4_obj) {
+            id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)queue4_obj;
+            if (res_static_obj) [q4 addResidencySet:(id<MTLResidencySet>)res_static_obj];
+            if (res_dynamic_obj) [q4 addResidencySet:(id<MTLResidencySet>)res_dynamic_obj];
+            residency_attached = true;
+        }
+    }
+}
+
+void LamqMetalContext::suspend_residency() {
+    clear_dynamic_maps();
+    if (!supports_metal4 || !queue4_obj || !residency_attached) return;
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)queue4_obj;
+        if (res_static_obj) [q4 removeResidencySet:(id<MTLResidencySet>)res_static_obj];
+        if (res_dynamic_obj) [q4 removeResidencySet:(id<MTLResidencySet>)res_dynamic_obj];
+        residency_attached = false;
     }
 }
 
@@ -120,9 +137,11 @@ void LamqMetalContext::clear_dynamic_maps() {
     mapped_dynamic_cache.clear();
     if (supports_metal4 && res_dynamic_obj && !res_dynamic_seen.empty()) {
         if (@available(macOS 26.0, *)) {
-            [(id<MTLResidencySet>)res_dynamic_obj removeAllAllocations];
+            id<MTLResidencySet> rdyn = (id<MTLResidencySet>)res_dynamic_obj;
+            [rdyn removeAllAllocations];
+            [rdyn commit];
             res_dynamic_seen.clear();
-            res_dynamic_dirty = true;
+            res_dynamic_dirty = false;
         }
     }
 }
@@ -1123,6 +1142,7 @@ LamqMetalContext *lamq_metal_create(const char *archive_path) {
                     ctx->res_static_seen.insert((__bridge const void *)ubuf);
                     [q4 addResidencySet:rstat];
                     [q4 addResidencySet:rdyn];
+                    ctx->residency_attached = true;
                 } else {
                     ctx->supports_metal4 = false;
                 }

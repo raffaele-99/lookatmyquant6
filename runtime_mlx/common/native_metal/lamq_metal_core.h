@@ -228,6 +228,7 @@ struct LamqMetalContext {
     std::unordered_set<const void *> res_dynamic_seen;
     bool res_static_dirty = false;
     bool res_dynamic_dirty = false;
+    bool residency_attached = false;
 
     /* Dedicated static scratch buffer for GPU sampling / verification (~2.5 MB, allocated lazily once) */
     id<MTLBuffer> sample_scratch_buf = nil;
@@ -258,6 +259,7 @@ struct LamqMetalContext {
     void remove_resident_static(id<MTLBuffer> buf);
     void ensure_resident_dynamic(id<MTLBuffer> buf);
     void commit_residency_sets();
+    void suspend_residency();
 
     /* Static scratch arena (bump allocated per command buffer, zero per-step malloc). */
     id<MTLBuffer> ensure_scratch(size_t needed_bytes);

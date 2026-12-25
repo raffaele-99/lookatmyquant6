@@ -4424,6 +4424,10 @@ void q4_engine_clear_dynamic_maps(Q4NativeEngine *eng) {
     if (eng && eng->ctx) eng->ctx->clear_dynamic_maps();
 }
 
+void q4_engine_suspend_residency(Q4NativeEngine *eng) {
+    if (eng && eng->ctx) eng->ctx->suspend_residency();
+}
+
 int q4_engine_sample_io_logits(
     Q4NativeEngine *eng,
     const LamqSampleCfg *cfg,

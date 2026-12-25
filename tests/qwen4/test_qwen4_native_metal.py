@@ -467,18 +467,29 @@ def test_q4_qsa_topk_radix_exact(synth_model: Qwen4MLXModel, n_groups: int):
     scores_np = np.stack([r0, r1], axis=0)
     scores_mx = mx.array(scores_np)
     out_mx = mx.zeros((2, keep), dtype=mx.uint32)
-    mx.eval(scores_mx, out_mx)
+    out_mx2 = mx.zeros((2, keep), dtype=mx.uint32)
+    mx.eval(scores_mx, out_mx, out_mx2)
 
     rc = eng.lib.q4_engine_test_topk(eng._handle, 2, n_groups, keep, mx_ptr_view(scores_mx), mx_ptr_view(out_mx))
     assert rc == 0
+    rc2 = eng.lib.q4_engine_test_topk(eng._handle, 2, n_groups, keep, mx_ptr_view(scores_mx), mx_ptr_view(out_mx2))
+    assert rc2 == 0
     out_np = np.array(out_mx)
+    out_np2 = np.array(out_mx2)
+    assert np.array_equal(out_np, out_np2), f"Non-deterministic top-K at n_groups={n_groups}"
     for row_i in range(2):
-        got = set(int(x) for x in out_np[row_i].tolist())
-        assert len(got) == keep
-        # Deterministic lowest-index tie-breaking: sort by (-score, idx)
+        assert np.all(out_np[row_i, :-1] < out_np[row_i, 1:]), f"Not strictly ascending at n_groups={n_groups} row={row_i}"
+        # Deterministic lowest-index tie-breaking: sort by (-score, idx), then ascending group order
         order = np.lexsort((np.arange(n_groups), -scores_np[row_i]))
-        expected = set(int(x) for x in order[:keep].tolist())
-        assert got == expected, f"Mismatch at n_groups={n_groups} row={row_i}"
+        expected = np.sort(order[:keep]).astype(np.uint32)
+        assert np.array_equal(out_np[row_i], expected), f"Mismatch at n_groups={n_groups} row={row_i}"
+
+    # Verify suspend_residency -> re-attach on next Metal 4 pass preserves exactness
+    eng.suspend_residency()
+    out_mx3 = mx.zeros((2, keep), dtype=mx.uint32)
+    mx.eval(out_mx3)
+    assert eng.lib.q4_engine_test_topk(eng._handle, 2, n_groups, keep, mx_ptr_view(scores_mx), mx_ptr_view(out_mx3)) == 0
+    assert np.array_equal(np.array(out_mx3), out_np)
 
 
 @pytest.mark.parametrize("kv_mode", ["bf16", "q8_0"])

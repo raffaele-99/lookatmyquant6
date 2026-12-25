@@ -296,6 +296,8 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     lib.m5_mtp_destroy.restype = None
     lib.m5_mtp_invalidate_cache.argtypes = [vp]
     lib.m5_mtp_invalidate_cache.restype = None
+    lib.m5_mtp_suspend_residency.argtypes = [vp]
+    lib.m5_mtp_suspend_residency.restype = None
     lib.m5_mtp_last_gpu_ms.argtypes = [vp]
     lib.m5_mtp_last_gpu_ms.restype = ctypes.c_double
     lib.m5_mtp_sample_scratch.argtypes = [
@@ -319,6 +321,8 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     lib.m5_target_destroy.restype = None
     lib.m5_target_invalidate_cache.argtypes = [vp]
     lib.m5_target_invalidate_cache.restype = None
+    lib.m5_target_suspend_residency.argtypes = [vp]
+    lib.m5_target_suspend_residency.restype = None
     lib.m5_target_last_gpu_ms.argtypes = [vp]
     lib.m5_target_last_gpu_ms.restype = ctypes.c_double
     lib.m5_target_last_io_waits.argtypes = [vp]
@@ -853,6 +857,12 @@ class Mistral5NativeMtpEngine:
                 state._bump_alloc_gen()
                 sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
             self._cache_sig = sig
+
+    def suspend_residency(self) -> None:
+        """Detach Metal 4 residency sets and release dynamic wrappers before MLX prefill."""
+        if self._ptr is not None:
+            self._lib.m5_mtp_suspend_residency(self._ptr)
+        self._cache_sig = None
 
     def can_run(self, state: Any, t: int) -> bool:
         return (
@@ -1420,6 +1430,12 @@ class Mistral5NativeTargetEngine:
                 sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
             self._cache_sig = sig
         return grew
+
+    def suspend_residency(self) -> None:
+        """Detach Metal 4 residency sets and release dynamic wrappers before MLX prefill."""
+        if self._ptr is not None:
+            self._lib.m5_target_suspend_residency(self._ptr)
+        self._cache_sig = None
 
     def step(
         self,

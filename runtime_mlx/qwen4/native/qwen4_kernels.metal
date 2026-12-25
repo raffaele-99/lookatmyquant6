@@ -1311,7 +1311,7 @@ inline uint float_to_ord_u32(float f) {
 }
 
 // Single-launch exact top-`keep` (e.g., 512) selector via 3-stage 11+11+10-bit radix threshold!
-// 100% exact top-K with deterministic lowest-index tie-breaking. Works for ANY n_groups >= keep.
+// 100% exact & deterministic (ascending group-id order, lowest-index tie-break). Works for ANY n_groups >= keep.
 // Grid: (T, 1, 1), TG: (256, 1, 1). Uses 8 KB TG SRAM, ZERO extra global scratch!
 kernel void q4_qsa_topk_groups_u32(
     const device float* scores    [[buffer(0)]], // [T, n_groups]
@@ -1332,16 +1332,15 @@ kernel void q4_qsa_topk_groups_u32(
     }
 
     threadgroup atomic_uint hist[2048];
-    threadgroup atomic_uint out_pos;
     threadgroup uint tg_thresh_hi;
     threadgroup uint tg_thresh_mid;
     threadgroup uint tg_thresh_lo;
     threadgroup uint tg_need_mid;
     threadgroup uint tg_need_lo;
+    threadgroup uint tg_ties_needed;
 
     // --- Stage 1: top 11 bits (bits 31..21) ---
     for (uint b = tid; b < 2048u; b += 256u) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
-    if (tid == 0u) atomic_store_explicit(&out_pos, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = tid; i < N; i += 256u) {
@@ -1367,17 +1366,13 @@ kernel void q4_qsa_topk_groups_u32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint b_hi = tg_thresh_hi;
 
-    // Clear hist for Stage 2 while emitting strictly-greater elements from Stage 1
+    // --- Stage 2: mid 11 bits (bits 20..10) ---
     for (uint b = tid; b < 2048u; b += 256u) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = tid; i < N; i += 256u) {
         const uint k = float_to_ord_u32(row[i]);
-        const uint hi = k >> 21u;
-        if (hi > b_hi) {
-            const uint dst = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
-            if (dst < K) out[dst] = i;
-        } else if (hi == b_hi) {
+        if ((k >> 21u) == b_hi) {
             atomic_fetch_add_explicit(&hist[(k >> 10u) & 2047u], 1u, memory_order_relaxed);
         }
     }
@@ -1407,14 +1402,8 @@ kernel void q4_qsa_topk_groups_u32(
 
     for (uint i = tid; i < N; i += 256u) {
         const uint k = float_to_ord_u32(row[i]);
-        if ((k >> 21u) == b_hi) {
-            const uint mid = (k >> 10u) & 2047u;
-            if (mid > b_mid) {
-                const uint dst = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
-                if (dst < K) out[dst] = i;
-            } else if (mid == b_mid) {
-                atomic_fetch_add_explicit(&hist[k & 1023u], 1u, memory_order_relaxed);
-            }
+        if ((k >> 10u) == ((b_hi << 11u) | b_mid)) {
+            atomic_fetch_add_explicit(&hist[k & 1023u], 1u, memory_order_relaxed);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1428,6 +1417,7 @@ kernel void q4_qsa_topk_groups_u32(
             const uint cnt = atomic_load_explicit(&hist[b], memory_order_relaxed);
             if (acc + cnt >= need) {
                 tg_thresh_lo = b;
+                tg_ties_needed = need - acc;
                 break;
             }
             acc += cnt;
@@ -1437,42 +1427,50 @@ kernel void q4_qsa_topk_groups_u32(
     const uint b_lo = tg_thresh_lo;
     const uint exact_key = (b_hi << 21u) | (b_mid << 10u) | b_lo;
 
-    // Emit strictly > exact_key within (b_hi, b_mid)
-    for (uint i = tid; i < N; i += 256u) {
-        const uint k = float_to_ord_u32(row[i]);
-        if ((k >> 10u) == ((b_hi << 11u) | b_mid) && (k & 1023u) > b_lo) {
-            const uint dst = atomic_fetch_add_explicit(&out_pos, 1u, memory_order_relaxed);
-            if (dst < K) out[dst] = i;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // --- Stage 4: Single deterministic ascending-order compaction (zero atomic scatter!) ---
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    threadgroup uint tg_eq_w[8];
+    threadgroup uint tg_tk_w[8];
+    uint out_pos = 0u;
+    uint ties_left = tg_ties_needed;
+    for (uint base = 0u; base < N && out_pos < K; base += 256u) {
+        const uint idx = base + tid;
+        const uint k = (idx < N) ? float_to_ord_u32(row[idx]) : 0u;
+        const uint is_gt = (idx < N && k > exact_key) ? 1u : 0u;
+        const uint is_eq = (idx < N && k == exact_key) ? 1u : 0u;
 
-    // Parallel deterministic lowest-index tie-break for exact ties (256 threads in ascending chunks!).
-    uint pos = atomic_load_explicit(&out_pos, memory_order_relaxed);
-    if (pos < K) {
-        const uint sg = tid >> 5u;
-        const uint lane = tid & 31u;
-        threadgroup uint tg_tie_w[8];
-        for (uint base = 0u; base < N && pos < K; base += 256u) {
-            const uint idx = base + tid;
-            const uint m = (idx < N && float_to_ord_u32(row[idx]) == exact_key) ? 1u : 0u;
-            const uint lpfx = simd_prefix_exclusive_sum(m);
-            const uint wsum = simd_sum(m);
-            if (lane == 0u) tg_tie_w[sg] = wsum;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint gpfx = lpfx;
-            uint blk_tot = 0u;
-            #pragma unroll
-            for (uint w = 0u; w < 8u; ++w) {
-                if (w < sg) gpfx += tg_tie_w[w];
-                blk_tot += tg_tie_w[w];
-            }
-            if (m != 0u && (pos + gpfx) < K) {
-                out[pos + gpfx] = idx;
-            }
-            pos += blk_tot;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint eq_lpfx = simd_prefix_exclusive_sum(is_eq);
+        const uint eq_wsum = simd_sum(is_eq);
+        if (lane == 0u) tg_eq_w[sg] = eq_wsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint eq_gpfx = eq_lpfx;
+        uint eq_tot = 0u;
+        #pragma unroll
+        for (uint w = 0u; w < 8u; ++w) {
+            if (w < sg) eq_gpfx += tg_eq_w[w];
+            eq_tot += tg_eq_w[w];
         }
+
+        const uint take = (is_gt != 0u || (is_eq != 0u && eq_gpfx < ties_left)) ? 1u : 0u;
+        const uint tk_lpfx = simd_prefix_exclusive_sum(take);
+        const uint tk_wsum = simd_sum(take);
+        if (lane == 0u) tg_tk_w[sg] = tk_wsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tk_gpfx = tk_lpfx;
+        uint tk_tot = 0u;
+        #pragma unroll
+        for (uint w = 0u; w < 8u; ++w) {
+            if (w < sg) tk_gpfx += tg_tk_w[w];
+            tk_tot += tg_tk_w[w];
+        }
+
+        if (take != 0u && (out_pos + tk_gpfx) < K) {
+            out[out_pos + tk_gpfx] = idx;
+        }
+        out_pos += tk_tot;
+        ties_left = (ties_left > eq_tot) ? (ties_left - eq_tot) : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

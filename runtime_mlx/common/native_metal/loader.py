@@ -46,21 +46,29 @@ def native_metal_enabled() -> bool:
 
 
 @contextmanager
-def mlx_prefill_wired_scope(length: int):
-    """Temporarily wire MLX's working set during long MLX prefills, then restore before Metal 4 decode.
+def mlx_prefill_wired_scope(length: int, *, native_engines: Iterable[Any] = ()):
+    """Hand off residency from Metal 4 queues to MLX during long prefills, then release before decode.
 
-    Keeping MLX's wired limit active during native Metal 4 decode double-counts wrapped weight pages
-    across MLX's residency set and `LamqMetalContext`'s `MTLResidencySet`. Scoping `set_wired_limit`
-    to MLX prefill keeps long-context prefills (128K-256K) free of swap while keeping Metal 4 decode
-    free of residency thrashing.
+    Keeping MLX's wired limit active alongside `LamqMetalContext`'s `MTLResidencySet` double-counts
+    shared `newBufferWithBytesNoCopy` weight pages on unified-memory Macs, causing OOMs or residency
+    thrashing. Detaching Metal 4 residency sets on entry, scoping `set_wired_limit` to the MLX
+    prefill, and flushing MLX's cache on exit keeps 128K-256K prefills swap-free and Metal 4 decode
+    at peak speed.
     """
     if length < 256:
         yield
         return
+    for eng in native_engines:
+        if eng is not None and hasattr(eng, "suspend_residency"):
+            try:
+                eng.suspend_residency()
+            except Exception:
+                pass
     prev_wired = None
     try:
         ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
         if ws > 0 and hasattr(mx, "set_wired_limit"):
+            mx.clear_cache()
             prev_wired = mx.set_wired_limit(ws)
     except Exception:
         prev_wired = None
@@ -70,6 +78,9 @@ def mlx_prefill_wired_scope(length: int):
         if prev_wired is not None:
             try:
                 mx.set_wired_limit(prev_wired)
+                if prev_wired == 0:
+                    mx.clear_cache()
+                    mx.eval(mx.zeros((1,), dtype=mx.float32))
             except Exception:
                 pass
 
