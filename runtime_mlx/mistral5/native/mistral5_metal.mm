@@ -2479,8 +2479,12 @@ extern "C" int m5_target_step(
             if (eng->cached_arena_slab.buf == nil
                 || eng->cached_arena_ptr != run->arena_slab.ptr
                 || eng->cached_arena_bytes != run->arena_slab.nbytes) {
-                if (eng->cached_arena_slab.buf) ctx->remove_resident_static(eng->cached_arena_slab.buf);
-                eng->cached_arena_slab = ctx->wrap_fresh(run->arena_slab);
+                if (eng->cached_arena_slab.buf) {
+                    ctx->remove_resident_static(eng->cached_arena_slab.buf);
+                    eng->cached_arena_slab = {nil, 0, 0};
+                    ctx->flush_static_residency();
+                }
+                eng->cached_arena_slab = ctx->wrap_fresh(run->arena_slab, false);
                 eng->cached_arena_ptr = run->arena_slab.ptr;
                 eng->cached_arena_bytes = run->arena_slab.nbytes;
                 if (eng->cached_arena_slab.buf) ctx->ensure_resident_static(eng->cached_arena_slab.buf);

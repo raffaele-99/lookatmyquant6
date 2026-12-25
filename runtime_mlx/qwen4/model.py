@@ -399,14 +399,25 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     max_ratio=2.10,
                 )
                 resized_any = False
-                for sp, tgt in zip(splits, targets):
-                    cur_b = sp._dyn_pool.allocated_bytes
-                    if cur_b > 0 and abs(tgt - cur_b) / float(cur_b) >= 0.12:
+                need_resize = [
+                    (sp, tgt)
+                    for sp, tgt in zip(splits, targets)
+                    if sp._dyn_pool.allocated_bytes > 0
+                    and abs(tgt - sp._dyn_pool.allocated_bytes) / float(sp._dyn_pool.allocated_bytes) >= 0.12
+                ]
+                eng = getattr(self, "_native_engine", None)
+                if need_resize and eng is not None and hasattr(eng, "release_split_pools"):
+                    eng.release_split_pools()
+                try:
+                    for sp, tgt in need_resize:
                         sp._sync_pool_fences()
                         if sp._dyn_pool.resize_budget(tgt, sp.index, self.cold_store, sp._last_prefill_counts):
                             resized_any = True
-                if resized_any:
-                    mx.clear_cache()
+                    if resized_any:
+                        mx.clear_cache()
+                finally:
+                    if need_resize and eng is not None:
+                        eng.sync_split_pools_from_python()
 
         ubc_per_layer = self.cold_store.ubc_budget_bytes_per_layer()
         if ubc_per_layer > 0:
@@ -506,7 +517,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         }
 
     @contextmanager
-    def _gpu_cache_prefill_scope(self):
+    def _gpu_cache_prefill_scope(self, *, prefill_tokens: int = 0):
         splits = [
             layer.mlp._split_experts
             for layer in self.layers
@@ -530,7 +541,10 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             for sp in splits:
                 sp.end_prefill(commit=completed)
             if completed:
-                self._rebalance_split_kkt_and_ubc(splits)
+                if prefill_tokens >= 256:
+                    self._rebalance_split_kkt_and_ubc(splits)
+                elif getattr(self, "_native_engine", None) is not None:
+                    self._native_engine.sync_split_pools_from_python()
 
     def get_draft_embed_cache(self) -> tuple[mx.array, dict[int, int]] | None:
         """Lazily cache draft-vocab BF16 embeddings on GPU for whole-RAM packs (zero per-step host syncs)."""
@@ -1080,7 +1094,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         eng = getattr(self, "_native_engine", None)
         if eng is not None and end > cache.cap and hasattr(eng, "clear_dynamic_maps"):
             eng.clear_dynamic_maps()
-        with _prefill_buffers(ids.shape[1], total_seq=end, native_engines=(eng,)), self._gpu_cache_prefill_scope(), ExitStack() as stack:
+        with _prefill_buffers(ids.shape[1], total_seq=end, native_engines=(eng,)), self._gpu_cache_prefill_scope(prefill_tokens=int(ids.shape[1])), ExitStack() as stack:
             if self.cold_store is not None and ids.shape[1] >= 128:
                 stack.enter_context(self.cold_store.prefill_staging(max_bytes=160 << 20, wait_fn=mx.eval))
             # Grow a resumed cache once for the whole suffix, before processing its first chunk.

@@ -132,6 +132,7 @@ class Q4SplitLayerDesc(ctypes.Structure):
         ("cold_fd", ctypes.c_int32),
         ("cold_dir_fd", ctypes.c_int32),
         ("cold_ubc_fd", ctypes.c_int32),
+        ("ubc_mask", ctypes.c_uint64 * 4),
         ("cold_mm_base", ctypes.POINTER(ctypes.c_uint8)),
         ("cold_mm_len", ctypes.c_uint64),
         ("cold_file_off", ctypes.c_uint64 * 256),
@@ -544,6 +545,8 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_bind_model.restype = ctypes.c_int
     lib.q4_engine_sync_split_pool.argtypes = [vp, ctypes.POINTER(Q4SplitPoolSyncDesc)]
     lib.q4_engine_sync_split_pool.restype = ctypes.c_int
+    lib.q4_engine_release_split_pools.argtypes = [vp]
+    lib.q4_engine_release_split_pools.restype = ctypes.c_int
     lib.q4_engine_export_split_pool.argtypes = [vp, ctypes.c_uint32, ctypes.POINTER(Q4SplitPoolExportDesc)]
     lib.q4_engine_export_split_pool.restype = ctypes.c_int
     lib.q4_engine_update_routers.argtypes = [vp, ctypes.POINTER(LamqPtrView), ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32]
@@ -1172,6 +1175,11 @@ class Qwen4NativeEngine:
         sd.cold_fd = int(store._fds.get(li, -1))
         sd.cold_dir_fd = int(store._dir_fds.get(li, -1))
         sd.cold_ubc_fd = int(store._ubc_fds.get(li, -1))
+        ubc_set = store._ubc_sets.get(li)
+        if ubc_set:
+            for e in ubc_set:
+                if 0 <= int(e) < 256:
+                    sd.ubc_mask[int(e) >> 6] |= (1 << (int(e) & 63))
         mm_view = store._mm_views.get(li)
         if mm_view is not None and mm_view.size > 0:
             sd.cold_mm_base = ctypes.cast(int(mm_view.ctypes.data), ctypes.POINTER(ctypes.c_uint8))
@@ -1190,6 +1198,13 @@ class Qwen4NativeEngine:
         for idx_v in range(min(256 * 5, int(lay_u32.size))):
             sd.cold_layout[idx_v] = int(lay_u32[idx_v])
         return sd
+
+    def release_split_pools(self) -> None:
+        """Detach and release C++ Metal 4 `pool_words` buffers before Python KKT `resize_budget()`."""
+        if not self._handle or not self._is_split or not self._has_dyn_pool:
+            return
+        self.lib.q4_engine_release_split_pools(self._handle)
+        self._bound_pool_gens = [-1] * len(self._bound_pool_gens)
 
     def sync_split_pools_from_python(self) -> None:
         """Push updated Python `_DynamicExpertPool` slabs/LRU/UBC state to C++ after prefill or KKT resize."""

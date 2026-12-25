@@ -250,14 +250,15 @@ struct LamqMetalContext {
     /* Zero-copy wrap (0 bytes extra phys_footprint, 16 KiB Apple Silicon page alignment). */
     LamqBufRef wrap(uint64_t ptr_u64, uint64_t nbytes, bool is_dynamic = false);
     LamqBufRef wrap(LamqPtrView v, bool is_dynamic = false) { return wrap(v.ptr, v.nbytes, is_dynamic); }
-    /* Fresh zero-copy wrap bypassing static VA cache (for replaceable drafter weights -> ARC-owned only while bound). */
-    LamqBufRef wrap_fresh(uint64_t ptr_u64, uint64_t nbytes);
-    LamqBufRef wrap_fresh(LamqPtrView v) { return wrap_fresh(v.ptr, v.nbytes); }
+    /* Fresh zero-copy wrap bypassing static VA cache (for replaceable buffers -> ARC-owned only while bound). */
+    LamqBufRef wrap_fresh(uint64_t ptr_u64, uint64_t nbytes, bool add_dynamic = true);
+    LamqBufRef wrap_fresh(LamqPtrView v, bool add_dynamic = true) { return wrap_fresh(v.ptr, v.nbytes, add_dynamic); }
     void clear_dynamic_maps();
 
     /* Metal 4 Residency helpers (O(1) pointer-set dedup, lazy commit before MTL4 queue submit). */
     void ensure_resident_static(id<MTLBuffer> buf);
     void remove_resident_static(id<MTLBuffer> buf);
+    void flush_static_residency();
     void ensure_resident_dynamic(id<MTLBuffer> buf);
     void commit_residency_sets();
     void suspend_residency();

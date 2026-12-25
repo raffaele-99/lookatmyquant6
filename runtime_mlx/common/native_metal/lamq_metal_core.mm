@@ -37,6 +37,14 @@ void LamqMetalContext::remove_resident_static(id<MTLBuffer> buf) {
     }
 }
 
+void LamqMetalContext::flush_static_residency() {
+    if (!supports_metal4 || !res_static_dirty || !res_static_obj) return;
+    if (@available(macOS 26.0, *)) {
+        [(id<MTLResidencySet>)res_static_obj commit];
+        res_static_dirty = false;
+    }
+}
+
 void LamqMetalContext::ensure_resident_dynamic(id<MTLBuffer> buf) {
     if (!buf || !supports_metal4 || !res_dynamic_obj) return;
     const void *key = (__bridge const void *)buf;
@@ -148,7 +156,7 @@ void LamqMetalContext::clear_dynamic_maps() {
     }
 }
 
-LamqBufRef LamqMetalContext::wrap_fresh(uint64_t ptr_u64, uint64_t nbytes) {
+LamqBufRef LamqMetalContext::wrap_fresh(uint64_t ptr_u64, uint64_t nbytes, bool add_dynamic) {
     if (ptr_u64 == 0 || nbytes == 0) {
         return {nil, 0, 0};
     }
@@ -161,7 +169,7 @@ LamqBufRef LamqMetalContext::wrap_fresh(uint64_t ptr_u64, uint64_t nbytes) {
                                                  options:MTLResourceStorageModeShared
                                              deallocator:nil];
     if (!buf) return {nil, 0, 0};
-    ensure_resident_dynamic(buf);
+    if (add_dynamic) ensure_resident_dynamic(buf);
     return {buf, (NSUInteger)off, (NSUInteger)nbytes};
 }
 

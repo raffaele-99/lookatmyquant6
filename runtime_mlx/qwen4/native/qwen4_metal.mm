@@ -138,6 +138,7 @@ static bool q4_read_cold_parallel(Q4ColdReadReq *reqs, uint32_t n_reqs) {
         return q4_pread_exact(r.fd, r.dst, r.nbytes, r.file_off);
     }
     std::sort(reqs, reqs + n_reqs, [](const Q4ColdReadReq &a, const Q4ColdReadReq &b) {
+        if (a.fd != b.fd) return a.fd < b.fd;
         return a.file_off < b.file_off;
     });
     __block bool all_ok = true;
@@ -890,6 +891,7 @@ struct Q4NativeEngine {
         s.cold_fd = d.cold_fd;
         s.cold_dir_fd = d.cold_dir_fd;
         s.cold_ubc_fd = d.cold_ubc_fd;
+        std::memcpy(s.ubc_mask, d.ubc_mask, sizeof(s.ubc_mask));
         s.cold_mm_base = d.cold_mm_base;
         s.cold_mm_len = d.cold_mm_len;
         std::memcpy(s.cold_file_off, d.cold_file_off, sizeof(s.cold_file_off));
@@ -908,7 +910,7 @@ struct Q4NativeEngine {
             s.hot_sign_bits = ctx->wrap(d.hot_sign_bits, false);
             s.hot_sign_offs = ctx->wrap(d.hot_sign_offs, false);
         } else {
-            s.pool_words = ctx->wrap_fresh(d.pool_words);
+            s.pool_words = ctx->wrap_fresh(d.pool_words, false);
             if (s.pool_words.buf) ctx->ensure_resident_static(s.pool_words.buf);
             s.pool_gu_coff = ctx->wrap(d.pool_gu_coff, false);
             s.pool_gu_soff = ctx->wrap(d.pool_gu_soff, false);
@@ -968,7 +970,7 @@ struct Q4NativeEngine {
             const uint32_t c1 = counts.cnt[k];
             const uint32_t cm = counts.cnt[6u + k];
             if (c1 == 0u && cm == 0u) continue;
-            if (gu_any) pass.barrier();
+            if (gu_any && k < 2u) pass.barrier();
             if (c1 > 0u) {
                 pass.set_pso(p_moe_gu_t1[k]);
                 pass.set_buf(0, sb, scr.xr_gu);
@@ -1012,7 +1014,7 @@ struct Q4NativeEngine {
             const uint32_t c1 = counts.cnt[3u + k];
             const uint32_t cm = counts.cnt[9u + k];
             if (c1 == 0u && cm == 0u) continue;
-            if (dn_any) pass.barrier();
+            if (dn_any && k < 2u) pass.barrier();
             if (c1 > 0u) {
                 pass.set_pso(p_moe_dn_t1[k]);
                 pass.set_buf(0, sb, scr.xr_dn);
@@ -1042,7 +1044,7 @@ struct Q4NativeEngine {
     }
 
     LamqBufRef wrap_opt(LamqPtrView v, bool fresh, std::vector<id<MTLBuffer>> *reg) {
-        LamqBufRef r = fresh ? ctx->wrap_fresh(v) : ctx->wrap(v, false);
+        LamqBufRef r = fresh ? ctx->wrap_fresh(v, reg == nullptr) : ctx->wrap(v, false);
         if (reg && r.buf) track_drafter_buf(reg, r.buf);
         return r;
     }
@@ -1829,8 +1831,13 @@ int q4_engine_sync_split_pool(Q4NativeEngine *eng, const Q4SplitPoolSyncDesc *de
         if (!s.is_split || !s.has_dyn_pool) return -2;
         if (desc->pool_words.ptr != (uint64_t)(uintptr_t)s.pool_u8 ||
             desc->pool_words.nbytes != (uint64_t)s.pool_words.length) {
-            if (s.pool_words.buf) eng->ctx->remove_resident_static(s.pool_words.buf);
-            s.pool_words = eng->ctx->wrap_fresh(desc->pool_words);
+            if (s.pool_words.buf) {
+                eng->ctx->remove_resident_static(s.pool_words.buf);
+                s.pool_words = {nil, 0, 0};
+                s.pool_u8 = nullptr;
+                eng->ctx->flush_static_residency();
+            }
+            s.pool_words = eng->ctx->wrap_fresh(desc->pool_words, false);
             if (!s.pool_words.buf) return -3;
             eng->ctx->ensure_resident_static(s.pool_words.buf);
             s.pool_u8 = (uint8_t *)(uintptr_t)desc->pool_words.ptr;
@@ -1861,6 +1868,23 @@ int q4_engine_sync_split_pool(Q4NativeEngine *eng, const Q4SplitPoolSyncDesc *de
         s.cold_dir_fd = desc->cold_dir_fd;
         s.cold_ubc_fd = desc->cold_ubc_fd;
         std::memcpy(s.ubc_mask, desc->ubc_mask, sizeof(s.ubc_mask));
+        return 0;
+    }
+}
+
+int q4_engine_release_split_pools(Q4NativeEngine *eng) {
+    if (!eng || !eng->model_bound) return -1;
+    @autoreleasepool {
+        for (uint32_t li = 0u; li < eng->n_layers; ++li) {
+            auto &s = eng->layers[li].split;
+            if (!s.is_split || !s.has_dyn_pool) continue;
+            if (s.pool_words.buf) {
+                eng->ctx->remove_resident_static(s.pool_words.buf);
+                s.pool_words = {nil, 0, 0};
+                s.pool_u8 = nullptr;
+            }
+        }
+        eng->ctx->flush_static_residency();
         return 0;
     }
 }
@@ -2593,9 +2617,9 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                     LamqBufRef c_ds_ref{meta_buf, Q4NativeEngine::kSplitColdDnSoffOff, 1024u};
                     LamqBufRef c_sg_ref{meta_buf, Q4NativeEngine::kSplitColdSignOff, 1024u};
 
-                    const bool do_overlap_hot = (n_res > 0u && n_uniq_cold > 0u) && (
+                    const bool do_overlap_hot = (T > 1u && n_res >= 8u && n_uniq_cold > 0u) && (
                         eng->split_overlap_mode == 1 ||
-                        (eng->split_overlap_mode < 0 && (use_pread || eng->split_read_ema_ms > 0.25))
+                        (eng->split_overlap_mode < 0 && eng->split_read_ema_ms > 0.50)
                     );
                     if (do_overlap_hot) {
                         // Overlap CB_hot (sh_dn + resident experts) with parallel CPU cold reads!
@@ -2784,9 +2808,9 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                         }
                     }
 
-                    const bool overlap_hit = (n_hit > 0u && (n_to_load > 0u || n_ovf_u > 0u)) && (
+                    const bool overlap_hit = (T > 1u && n_hit >= 8u && (n_to_load > 0u || n_ovf_u > 0u)) && (
                         eng->split_overlap_mode == 1 ||
-                        (eng->split_overlap_mode < 0 && (use_pread || eng->split_read_ema_ms > 0.25))
+                        (eng->split_overlap_mode < 0 && eng->split_read_ema_ms > 0.50)
                     );
                     Q4ColdReadReq reqs[64];
                     uint32_t n_reqs = 0u;

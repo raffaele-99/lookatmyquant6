@@ -101,6 +101,7 @@ typedef struct {
     int32_t cold_fd;
     int32_t cold_dir_fd;
     int32_t cold_ubc_fd;
+    uint64_t ubc_mask[4];
     const uint8_t *cold_mm_base;
     uint64_t cold_mm_len;
     uint64_t cold_file_off[256];
@@ -318,6 +319,7 @@ int q4_engine_compile_extra(
 int q4_engine_save_archive(Q4NativeEngine *eng);
 int q4_engine_bind_model(Q4NativeEngine *eng, const Q4ModelDesc *desc);
 int q4_engine_sync_split_pool(Q4NativeEngine *eng, const Q4SplitPoolSyncDesc *desc);
+int q4_engine_release_split_pools(Q4NativeEngine *eng);
 int q4_engine_export_split_pool(Q4NativeEngine *eng, uint32_t layer_idx, Q4SplitPoolExportDesc *out);
 int q4_engine_update_routers(Q4NativeEngine *eng, const LamqPtrView *router_w, const int32_t *router_bf16, uint32_t n_layers);
 int q4_engine_set_split_ubc(Q4NativeEngine *eng, uint32_t layer_idx, int32_t dir_fd, int32_t ubc_fd, const uint64_t ubc_mask[4]);
