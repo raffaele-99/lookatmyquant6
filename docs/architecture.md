@@ -216,9 +216,10 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 - `metal_kernels.py` separates resident and pending routes for `T=1..12` to overlap GPU work with SSD reads.
   Dedicated `rtr1p75` and three-weight 128 KiB lookup kernels cover all seven trellis rates.
 - `mistral5/native/` compiles a cached Objective-C++ library and Metal 4 binary archive for target and MTP decode.
-  The target engine uses a 32-slot pipelined Metal 4 ring, C11 `FastArenaRing`, zero-transpose GDP, and coalesced `Fiber128` MoE decode.
+  The target engine uses a 32-slot Metal 4 ring, command-buffer coalescing, C11 `FastArenaRing`, zero-transpose GDP, and coalesced `Fiber128` MoE decode.
   Metal 4 NAX accelerates DSA indexer scoring, `Cert5p1` LM head filtering, and GPU sampling through 256K raw FP8 KV.
-  The pinned `mtp_rtr2` engine runs attention, MoE, `DraftHead`, and lookup gating in one command buffer.
+  16-bit `BF12-Exact` kernels accelerate router gates and small spine projections.
+  The pinned `mtp_rtr2` engine runs attention, MoE, `Cert5p1`-pruned `DraftHead`, and lookup gating in one command buffer.
   Disable this path with `LAMQ_M5_NATIVE_METAL=0`.
 
 #### Verification and KV State
