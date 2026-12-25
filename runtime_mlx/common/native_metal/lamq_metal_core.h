@@ -260,6 +260,7 @@ struct LamqMetalContext {
     void remove_resident_static(id<MTLBuffer> buf);
     void flush_static_residency();
     void ensure_resident_dynamic(id<MTLBuffer> buf);
+    void remove_resident_dynamic(id<MTLBuffer> buf);
     void commit_residency_sets();
     void suspend_residency();
 

@@ -646,9 +646,168 @@ def _draft_mtp_block(
             meta["short_rejected"] = True
             short_cand = None
 
-    # Pure Metal 4 sampled MTP drafting fast path: runs 65K draft head + GPU sampling on private scratch (ZERO 65K copy!)
+    # Pure Metal 4 MTP drafting fast paths (ZERO per-step mx.eval, ZERO h_out host copy, GPU HotEmbed gather!)
     mtp_dec_n = getattr(runtime, "mtp", None)
     nat_mtp_n = mtp_dec_n._get_native_mtp() if (mtp_dec_n is not None and hasattr(mtp_dec_n, "_get_native_mtp")) else None
+    if (
+        (not sampling)
+        and nat_mtp_n is not None
+        and nat_mtp_n.has_draft_head
+        and nat_mtp_n.can_run(draft_state, 1)
+        and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
+    ):
+        cur_tok = int(token)
+        cum_conf_n = 1.0
+        mrsp_n: list[float] = [1.0]
+        k_lim_n = k_max
+        step0_top2_n: tuple[int, float] | None = None
+        hedge_n: tuple[int, int, list[int]] | None = None
+        for j_n in range(k_lim_n):
+            use_hot_j = 0 <= cur_tok < nat_mtp_n.hot_embed_rows
+            emb_j = None if use_hot_j else _embed_ids(runtime, hot_embed, [[cur_tok]])
+            lu_cands_j = (
+                [int(sp[0]) for _, _, sp, _ in valid_lookup]
+                if (j_n == 0 and valid_lookup)
+                else ([int(short_cand_idx)] if (j_n == 0 and short_cand_idx is not None) else None)
+            )
+            _, (ids_np_j, pr_np_j, lu_np_j) = nat_mtp_n.draft_step(
+                emb_j,
+                h_cur if j_n == 0 else None,
+                draft_state,
+                token_id=cur_tok,
+                score_mode=1,
+                lookup_cand_ids=lu_cands_j,
+                lookup_inv_temp=1.0,
+                return_hidden=False,
+            )
+            meta["steps_run"] += 1
+            tok_j = int(ids_np_j[0, 0])
+            p_j = float(pr_np_j[0, 0])
+            if j_n == 0 and want_tree:
+                step0_top2_n = (int(ids_np_j[0, 1]), float(pr_np_j[0, 1]))
+
+            if j_n == 0 and lu_np_j is not None:
+                chosen_span_n: list[int] | None = None
+                if valid_lookup:
+                    best_sc = -1.0
+                    best_it: tuple[int, int, list[int]] | None = None
+                    best_hsc = -1.0
+                    best_hit: tuple[int, int, list[int]] | None = None
+                    for b_idx, (mlen, ep, span, p_th) in enumerate(valid_lookup):
+                        pr = float(lu_np_j[b_idx, 0])
+                        rk = int(lu_np_j[b_idx, 1])
+                        passes_direct = (rk == 0) or (
+                            rk < 3 and pr >= p_th and (not want_tree or pr >= 0.65)
+                        )
+                        if passes_direct and pr > best_sc:
+                            best_sc = pr
+                            best_it = (mlen, ep, span)
+                        elif (
+                            want_tree
+                            and int(span[0]) != tok_j
+                            and ((rk < 3 and pr >= p_th) or (pr >= 0.16 and p_j < 0.82))
+                            and pr > best_hsc
+                        ):
+                            best_hsc = pr
+                            best_hit = (mlen, ep, span)
+                    if best_it is not None:
+                        meta["chosen_mlen"], meta["chosen_ep"], chosen_span_n = best_it
+                    elif best_hit is not None:
+                        hedge_n = best_hit
+                elif short_cand is not None:
+                    pr0, rk0 = float(lu_np_j[0, 0]), int(lu_np_j[0, 1])
+                    if (rk0 == 0) or (rk0 < 3 and pr0 >= short_gate_prob):
+                        chosen_span_n = list(short_cand)
+                if chosen_span_n is not None:
+                    meta["short_accepted"] = True
+                    v_embs_n = _embed_ids(runtime, hot_embed, [[int(token), *chosen_span_n]])
+                    return list(chosen_span_n), v_embs_n, [], [], meta
+                if hedge_n is None:
+                    meta["short_rejected"] = True
+
+            draft_ids.append(tok_j)
+            cur_tok = tok_j
+            if eos_id is not None and tok_j == eos_id:
+                break
+            step_done_n = j_n + 1
+            cum_conf_n *= p_j
+            mrsp_n.append(cum_conf_n)
+
+            if (
+                step_done_n == 1
+                and hedge_n is None
+                and lookup_obj is not None
+                and graft_limit > 0
+                and max_draft >= 2
+                and p_j >= 0.55
+            ):
+                g_lim = min(graft_limit, max_draft - 1)
+                g_len, g_ep, g_span = lookup_obj.propose_graft(tok_j, g_lim, min_len=5)
+                if g_len >= 5 and g_span:
+                    if eos_id is not None and eos_id in g_span:
+                        g_span = g_span[: g_span.index(eos_id) + 1]
+                    draft_ids.extend(g_span)
+                    for _ in g_span:
+                        cum_conf_n *= 0.90
+                        mrsp_n.append(cum_conf_n)
+                    meta["graft_accepted"] = True
+                    meta["chosen_ep"] = g_ep
+                    meta["chosen_mlen"] = g_len
+                    meta["mrsp_probs"] = mrsp_n
+                    v_embs_n = _embed_ids(runtime, hot_embed, [[int(token), *draft_ids]])
+                    return draft_ids, v_embs_n, [], [], meta
+
+            if j_n == 0 and hedge_n is not None:
+                k_lim_n = min(k_lim_n, 3)
+
+            if confidence_policy is not None:
+                if not confidence_policy.should_continue_step(step_done_n, p_j, cum_conf_n, max_draft):
+                    if step_done_n < k_base:
+                        meta["early_exit"] = True
+                    elif step_done_n > k_base:
+                        meta["extended"] = True
+                    break
+                if step_done_n >= k_lim_n:
+                    break
+            elif step_done_n >= min(k_base, k_lim_n):
+                break
+        else:
+            if len(draft_ids) > k_base:
+                meta["extended"] = True
+
+        if hedge_n is not None and draft_ids:
+            h_mlen, h_ep, h_span = hedge_n
+            lu_cap = min(len(h_span), max(1, 7 - 1 - len(draft_ids)), max_draft)
+            lu_br = h_span[:lu_cap]
+            if lu_br and lu_br[0] != draft_ids[0]:
+                tree = build_dfs_tree(token, [draft_ids, lu_br])
+                meta["spec_tree"] = tree
+                meta["tree_kind"] = "hedge"
+                meta["chosen_mlen"] = h_mlen
+                meta["chosen_ep"] = h_ep
+                meta["hedge_lookup_branch"] = lu_br
+                v_embs_n = _embed_ids(runtime, hot_embed, [list(tree.tokens)])
+                return list(tree.tokens[1:]), v_embs_n, [], [], meta
+
+        if want_tree and step0_top2_n is not None and draft_ids and len(draft_ids) + 2 <= 8:
+            tok2, p2 = step0_top2_n
+            tau_sib = (
+                confidence_policy.tau_sibling()
+                if isinstance(confidence_policy, DinkelbachStoppingPolicy)
+                else (0.24 if len(draft_ids) == 1 else 0.30)
+            )
+            if tok2 != draft_ids[0] and p2 >= tau_sib:
+                tree = build_dfs_tree(token, [draft_ids, [tok2]])
+                meta["spec_tree"] = tree
+                meta["tree_kind"] = "fork"
+                v_embs_n = _embed_ids(runtime, hot_embed, [list(tree.tokens)])
+                return list(tree.tokens[1:]), v_embs_n, [], [], meta
+
+        if len(mrsp_n) == len(draft_ids) + 1:
+            meta["mrsp_probs"] = mrsp_n
+        v_embs_n = _embed_ids(runtime, hot_embed, [[int(token), *draft_ids]])
+        return draft_ids, v_embs_n, [], [], meta
+
     if (
         sampling
         and (2.0**-126 <= temp <= 2.0**126)
@@ -658,7 +817,6 @@ def _draft_mtp_block(
         and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
     ):
         saved_pos = int(draft_state.position)
-        z_cur = h_cur
         cur_tok = int(token)
         inv_t_lu = 1.0 / float(temp)
         nat_q_sel: list[float] = []
@@ -674,9 +832,9 @@ def _draft_mtp_block(
                 else ([int(short_cand_idx)] if (j_n == 0 and short_cand_idx is not None) else None)
             )
             u_j = float(_m5_draw_uniforms_np(1, next_key())[0])
-            z_cur, tok_j, p_j, qc_j, qids_j, qprs_j, lu_np_j = nat_mtp_n.draft_step_sample(
+            _, tok_j, p_j, qc_j, qids_j, qprs_j, lu_np_j = nat_mtp_n.draft_step_sample(
                 emb_j,
-                z_cur,
+                h_cur if j_n == 0 else None,
                 draft_state,
                 token_id=cur_tok,
                 temp=temp,
@@ -686,6 +844,7 @@ def _draft_mtp_block(
                 u_val=u_j,
                 lookup_cand_ids=lu_cands_j,
                 lookup_inv_temp=inv_t_lu,
+                return_hidden=False,
             )
             meta["steps_run"] += 1
             if j_n == 0 and lu_np_j is not None:

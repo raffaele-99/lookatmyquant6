@@ -85,7 +85,7 @@ These KV and FP8 indexer estimates cover all eight target layers and one MTP lay
 | 262,144 (256K) | 1.58 GB | ~1.12 GB | 0.89 GB |
 | 524,288 (512K) | 3.04 GB | ~2.16 GB | ~1.68 GB |
 
-With `24gb_mac`, peak unified memory stays near 12.7 GB at 128K and 13.6 GB during 256K decode.
+With `24gb_mac`, peak unified memory stays near 12.6 GB at 128K and 13.9 GB during 256K decode.
 Cold 256K prefill peaks near 14.3 GB.
 
 See [Hardware-Aware Defaults](cli.md#hardware-aware-defaults) for automatic KV compression thresholds.

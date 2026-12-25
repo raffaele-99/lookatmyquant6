@@ -58,6 +58,18 @@ void LamqMetalContext::ensure_resident_dynamic(id<MTLBuffer> buf) {
     }
 }
 
+void LamqMetalContext::remove_resident_dynamic(id<MTLBuffer> buf) {
+    if (!buf || !supports_metal4 || !res_dynamic_obj) return;
+    const void *key = (__bridge const void *)buf;
+    if (res_dynamic_seen.find(key) == res_dynamic_seen.end()) return;
+    if (@available(macOS 26.0, *)) {
+        id<MTLResidencySet> rset = (id<MTLResidencySet>)res_dynamic_obj;
+        [rset removeAllocation:buf];
+        res_dynamic_seen.erase(key);
+        res_dynamic_dirty = true;
+    }
+}
+
 void LamqMetalContext::commit_residency_sets() {
     if (!supports_metal4) return;
     if (@available(macOS 26.0, *)) {
@@ -1047,29 +1059,45 @@ int lamq_metal_verify_buf_f32(
         }
 
         const uint32_t q_cnt = draft_q_cnt ? draft_q_cnt[m] : 0u;
-        auto b_qids = (q_cnt > 0u) ? ctx->wrap_fresh(draft_q_ids_u32) : LamqBufRef{nil, 0, 0};
-        auto b_qprs = (q_cnt > 0u) ? ctx->wrap_fresh(draft_q_probs_f32) : LamqBufRef{nil, 0, 0};
+        const size_t q_row_off = (size_t)m * (size_t)draft_q_stride * sizeof(uint32_t);
+        uint8_t *sc_ptr = (uint8_t *)sc.contents;
+        bool cpu_scattered = false;
         if (q_cnt > 0u) {
-            if (!b_qids.buf || !b_qprs.buf) return -4;
-            ctx->ensure_resident_dynamic(b_qids.buf);
-            ctx->ensure_resident_dynamic(b_qprs.buf);
+            if (!draft_q_ids_u32.ptr || !draft_q_probs_f32.ptr) return -4;
+            const uint8_t *ids_src = (const uint8_t *)(uintptr_t)draft_q_ids_u32.ptr + q_row_off;
+            const uint8_t *prs_src = (const uint8_t *)(uintptr_t)draft_q_probs_f32.ptr + q_row_off;
+            if (q_cnt <= 8192u) {
+                std::memcpy(sc_ptr + L.out_q_ids_off, ids_src, (size_t)q_cnt * sizeof(uint32_t));
+                std::memcpy(sc_ptr + L.out_q_probs_off, prs_src, (size_t)q_cnt * sizeof(float));
+            } else {
+                float *qd = (float *)(sc_ptr + L.q_dense_off);
+                std::memset(qd, 0, (size_t)cfg.V * sizeof(float));
+                const uint32_t *qids = (const uint32_t *)ids_src;
+                const float *qprs = (const float *)prs_src;
+                for (uint32_t qi = 0; qi < q_cnt; ++qi) {
+                    uint32_t id = qids[qi];
+                    if (id < cfg.V) qd[id] = qprs[qi];
+                }
+                cpu_scattered = true;
+            }
         }
 
         LamqMtl4Pass pass;
         if (!pass.begin(ctx)) return -5;
-        pass.fill_zero(sc, L.q_dense_off, (size_t)cfg.V * sizeof(float));
-        pass.barrier_blit_to_dispatch();
+        if (!cpu_scattered) {
+            pass.fill_zero(sc, L.q_dense_off, (size_t)cfg.V * sizeof(float));
+            pass.barrier_blit_to_dispatch();
 
-        if (q_cnt > 0u) {
-            const size_t q_row_off = (size_t)m * (size_t)draft_q_stride * sizeof(uint32_t);
-            uint32_t scfg[4] = {q_cnt, cfg.V, 0u, 0u};
-            pass.set_pso(p_sc);
-            pass.set_buf(0, b_qids.buf, b_qids.offset + q_row_off);
-            pass.set_buf(1, b_qprs.buf, b_qprs.offset + q_row_off);
-            pass.set_buf(2, sc, L.q_dense_off);
-            pass.set_bytes(3, scfg, sizeof(scfg));
-            pass.dispatch_tgs(MTLSizeMake((q_cnt + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
-            pass.barrier();
+            if (q_cnt > 0u) {
+                uint32_t scfg[4] = {q_cnt, cfg.V, 0u, 0u};
+                pass.set_pso(p_sc);
+                pass.set_buf(0, sc, L.out_q_ids_off);
+                pass.set_buf(1, sc, L.out_q_probs_off);
+                pass.set_buf(2, sc, L.q_dense_off);
+                pass.set_bytes(3, scfg, sizeof(scfg));
+                pass.dispatch_tgs(MTLSizeMake((q_cnt + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+                pass.barrier();
+            }
         }
 
         float fcfg[4] = {row_max[m], 1.0f / cfg.temp, row_tau[m], 1.0f / std::max(row_zkept[m], 1e-30f)};

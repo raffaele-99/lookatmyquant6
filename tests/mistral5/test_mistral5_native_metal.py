@@ -419,8 +419,8 @@ def _build_synthetic_target(
             p = name.removesuffix("q_conv1d.weight")
             dec.conv[p] = mx.concatenate([dec.weights.pop(p + a + "_conv1d.weight") for a in "qkv"])
 
-    # Mix rates across experts 0..23: majority r=3 (rtr1p75) + r=1, r=4, r=5 to test BOTH r3 fast-path & mixed path!
-    rate_pattern = [3, 3, 3, 4, 3, 1, 3, 5, 3, 4, 3, 3, 3, 4, 3, 3, 5, 3, 1, 3, 4, 3, 3, 3]
+    # Mix rates across experts 0..23: majority r=3 (rtr1p75) + r=1, r=4, r=5, r=6 to test ALL Fiber128 & generic paths!
+    rate_pattern = [3, 3, 6, 4, 3, 1, 3, 5, 3, 4, 3, 6, 3, 4, 3, 3, 5, 3, 1, 3, 4, 6, 3, 3]
     moe_layers = [3, 5]
 
     if not use_arena:
@@ -466,7 +466,7 @@ def _build_synthetic_target(
         sizes_map = {}
         offs_map = {}
         # Capacity >= 128 * max_rec (after eff_cap multi-rate page rounding) activates C11 FastArenaRing.
-        max_rec = metal.expert_bytes(768, 4096, "rtr2p25")
+        max_rec = metal.expert_bytes(768, 4096, "rtr2p5")
         arena = _Arena(stack, capacity=180 * max_rec, slots=None)
         for lyr in moe_layers:
             fpath = tmp_dir / f"experts_layer_{lyr:02d}.bin"
@@ -876,6 +876,61 @@ def test_mistral5_nax_lm6_and_gdp_post_prefill_parity(monkeypatch):
     ).astype(mx.bfloat16)
     mx.eval(got_p, ref_p)
     assert _cos(got_p, ref_p) > 0.99999
+
+
+def test_mistral5_native_target_t5_t6_stage2_kernels():
+    """Verify T=5..6 native target paths: indirect Cert5p1 greedy, single-pass Cert5p1 sampled, NAX8, r3 cnt>=3."""
+    from runtime_mlx.mistral5.speculative import nano_probabilities
+
+    rng = np.random.default_rng(2026)
+    dec, dh = _build_synthetic_target(rng, index_topk=16, use_arena=False)
+    eng = Mistral5NativeTargetEngine(dec, draft_head=dh)
+    assert eng.active and eng.has_lm_head
+
+    st_mlx = ModelState()
+    st_nat = ModelState()
+
+    # 1. T=5 greedy (exercises indirect Cert5p1 filter/refine/argmax, NAX8 T>=5, and r3_w1/w2 with cnt>=3!)
+    x5 = _rand_bf16(rng, (1, 5, 3072), 0.2)
+    h_m5 = dec._layers(x5, st_mlx)
+    lg_m5 = dh.full_logits(h_m5)[0]
+    mx.eval(h_m5, lg_m5, st_mlx.cache)
+    h_n5, am_n5 = eng.step(x5, st_nat, save_delta=True, score_mode=1)
+    assert st_nat.position == st_mlx.position == 5
+    assert _cos(h_n5, h_m5) > 0.9998
+    lg_n5 = dh.full_logits(h_n5)[0]
+    mx.eval(lg_n5)
+    exp_am5 = [int(mx.argmax(lg_n5[t]).item()) for t in range(5)]
+    assert [int(v) for v in am_n5] == exp_am5
+
+    # 2. T=6 sampled verification (exercises single-pass Cert5p1 T=6 score_mode=3 + raw pointer verify!)
+    x6 = _rand_bf16(rng, (1, 6, 3072), 0.2)
+    h_m6 = dec._layers(x6, st_mlx)
+    lg_m6 = dh.full_logits(h_m6)[0]
+    mx.eval(h_m6, lg_m6)
+    p6_ref = np.asarray(nano_probabilities(lg_m6, temp=0.8, min_p=0.01, top_p=1.0, top_k=0), dtype=np.float64)
+    props = [int(np.argmax(p6_ref[j])) for j in range(5)]
+    h_n6, prod, acc = eng.step_verify_sampled(
+        x6, st_nat,
+        temp=0.8, min_p=0.01, top_p=1.0, top_k=0,
+        proposals=props,
+        draft_q_sel=None,
+        draft_mode=0,
+        draft_q_cnt=None,
+        draft_q_stride=0,
+        draft_q_ids_np=None,
+        draft_q_probs_np=None,
+        u_accept=np.full((5,), 0.001, dtype=np.float32),
+        u_final=0.31,
+        save_delta=True,
+        cert_allow_prune=True,
+        cert_log_margin=float(0.8 * np.log(0.01)),
+    )
+    assert _cos(h_n6, h_m6) > 0.9998
+    assert len(prod) == acc + 1
+    assert prod[:acc] == props[:acc]
+    assert p6_ref[acc, prod[-1]] > 0.0
+    eng.close()
 
 
 def test_mistral5_native_dag_isolation():

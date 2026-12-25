@@ -628,9 +628,13 @@ class _Arena:
             from ..common.metal_ops import apple_silicon_memory_bytes
 
             ram = apple_silicon_memory_bytes()
-            # Keep Exclusive UBC L2 <= 3.5 GB (~14% of 24 GiB) so late-layer prefill
-            # never evicts early-layer L05..L16 Rank-2 warm experts under desktop load.
-            total_ubc = min(3_500_000_000, max(0, int(ram * 0.14)))
+            # Keep Exclusive UBC L2 balanced with the MLX expert arena so total RAM + UBC
+            # stays inside working set without inducing macOS memory compressor pressure.
+            if ram <= (28 << 30):
+                cap = int(getattr(self, "capacity", 0) or 0)
+                total_ubc = min(3_500_000_000, max(1_500_000_000, int(ram * 0.45) - cap))
+            else:
+                total_ubc = min(3_500_000_000, max(0, int(ram * 0.14)))
         if total_ubc <= 0:
             return 0
         if all(l in _KNAPSACK_LAYER_WEIGHTS for l in self._target_layers):
@@ -1829,9 +1833,9 @@ def _resolve_live_kv_policy(prompt_len: int, prompt_cache) -> tuple[bool, str]:
     if ram <= (28 << 30):
         if prompt_len >= 393216:
             return True, "e8_tight"
-        if prompt_len >= 131072:
+        if prompt_len >= 327680:
             return True, "exact"
-    if ram <= HIGH_RAM_BYTES and prompt_len >= 262144:
+    if ram <= HIGH_RAM_BYTES and prompt_len >= 327680:
         return True, "exact"
     return False, "off"
 

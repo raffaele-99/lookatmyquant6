@@ -7,8 +7,8 @@ FORMAT = "mistral5-nano-lamq-v1"
 MIXED_FORMAT = "mistral5-nano-lamq-mixed-v1"
 FORMATS = (FORMAT, MIXED_FORMAT)
 MAC_PRESET = "24gb_mac"
-# 7.0 GB expert arena paired with zero-sync Neyman-Pearson k=+1 lookahead matches
-# ~96-100% of 11 GB decode throughput while saving 4.0 GB of unified RAM on 24 GiB Macs.
+# 7.0 GB expert arena paired with Exclusive UBC L2 and zero-sync Neyman-Pearson k=+1
+# lookahead keeps peak unified RAM lean through 256K raw FP8 KV on 24 GiB Macs.
 MAC_CACHE_BYTES = 7_000_000_000
 PRESETS = ("all", "32gb_5090", "24gb", MAC_PRESET, "16gb", "12gb")
 VARIANTS = ("mtp_rtr2", "mtp_stock")

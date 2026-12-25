@@ -471,11 +471,18 @@ def _pack_fused_lm6(flm6: Any, owned: list[Any]) -> M5LinearDesc | None:
         signs = mx.concatenate(
             [metal._signs(int(flm6.cols), int(s)) for s in flm6.seeds], axis=0
         )
+    splits = tuple(int(s) for s in getattr(flm6, "splits", (flm6.rows,)))
+    aligned64 = (
+        int(flm6.rows) % 64 == 0
+        and int(flm6.cols) % 64 == 0
+        and all((s % 64) == 0 for s in splits)
+    )
     return M5LinearDesc(
         kind=M5_LIN_LM6,
         M=int(flm6.rows),
         K=int(flm6.cols),
         aux=len(flm6.seeds),
+        aux2=1 if aligned64 else 0,
         w0=_view(flm6.codes, owned),
         w1=_view(flm6.scales, owned, dtype=mx.float16),
         w2=_view(flm6.book16, owned, dtype=mx.float16),
@@ -840,6 +847,9 @@ class Mistral5NativeMtpEngine:
         self.draft_vocab_size = dh_vocab
         self.has_draft_head = dh_desc is not None
         self.hot_embed_rows = hot_rows
+        self._dsa_view: M5DsaCacheViews | None = None
+        self._dsa_cap: int = 0
+        self._last_dsa_k_id: int = 0
 
     @property
     def active(self) -> bool:
@@ -858,11 +868,35 @@ class Mistral5NativeMtpEngine:
                 sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
             self._cache_sig = sig
 
+    def _prepare_dsa_cache(self, state: Any, end: int) -> M5DsaCacheViews:
+        sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
+        k_arr = state.cache.get("mtp_layers.0.attention.k")
+        if (
+            self._dsa_view is not None
+            and self._cache_sig == sig
+            and end <= self._dsa_cap
+            and k_arr is not None
+            and id(k_arr) == self._last_dsa_k_id
+        ):
+            return self._dsa_view
+        c = self._c
+        cview, grew = _ensure_dsa_cache_buffers(
+            state, "mtp_layers.0.attention.", end, int(c.head_dim), int(c.index_dim), bool(c.mtp_fp8_kv)
+        )
+        self._sync_cache_generation(state, grew)
+        self._dsa_view = cview
+        self._dsa_cap = int(cview.cap)
+        self._last_dsa_k_id = id(state.cache.get("mtp_layers.0.attention.k"))
+        return cview
+
     def suspend_residency(self) -> None:
         """Detach Metal 4 residency sets and release dynamic wrappers before MLX prefill."""
         if self._ptr is not None:
             self._lib.m5_mtp_suspend_residency(self._ptr)
         self._cache_sig = None
+        self._dsa_view = None
+        self._dsa_cap = 0
+        self._last_dsa_k_id = 0
 
     def can_run(self, state: Any, t: int) -> bool:
         return (
@@ -875,7 +909,7 @@ class Mistral5NativeMtpEngine:
     def draft_step_sample(
         self,
         embeddings: mx.array | None,
-        hidden: mx.array,
+        hidden: mx.array | None,
         state: Any,
         *,
         token_id: int | None = None,
@@ -886,7 +920,8 @@ class Mistral5NativeMtpEngine:
         u_val: float = 0.5,
         lookup_cand_ids: list[int] | None = None,
         lookup_inv_temp: float = 1.0,
-    ) -> tuple[mx.array, int, float, int, np.ndarray, np.ndarray, np.ndarray | None]:
+        return_hidden: bool = True,
+    ) -> tuple[mx.array | None, int, float, int, np.ndarray, np.ndarray, np.ndarray | None]:
         """Pure Metal 4 1-CB MTP draft step + GPU sampling on private `logits_scratch` (ZERO 65K copy!)."""
         t = 1 if (embeddings is None) else int(embeddings.shape[1])
         assert t == 1
@@ -904,16 +939,26 @@ class Mistral5NativeMtpEngine:
             mx.eval(emb_ref)
             emb_view = mx_ptr_view(emb_ref)
 
-        hid = mx.contiguous(hidden.astype(mx.bfloat16))
-        h_out = mx.empty((1, 1, int(self._c.dim)), mx.bfloat16)
-        mx.eval(hid, h_out)
+        hid = None
+        hid_view = LamqPtrView(0, 0)
+        h_out = None
+        hout_view = LamqPtrView(0, 0)
+        to_ev: list[mx.array] = []
+        if hidden is not None:
+            hid = mx.contiguous(hidden.astype(mx.bfloat16))
+            to_ev.append(hid)
+        if return_hidden:
+            h_out = mx.empty((1, 1, int(self._c.dim)), mx.bfloat16)
+            to_ev.append(h_out)
+        if to_ev:
+            mx.eval(*to_ev)
+        if hid is not None:
+            hid_view = mx_ptr_view(hid)
+        if h_out is not None:
+            hout_view = mx_ptr_view(h_out)
 
-        c = self._c
         pos = int(state.position)
-        cview, grew = _ensure_dsa_cache_buffers(
-            state, "mtp_layers.0.attention.", pos + 1, int(c.head_dim), int(c.index_dim), bool(c.mtp_fp8_kv)
-        )
-        self._sync_cache_generation(state, grew)
+        cview = self._prepare_dsa_cache(state, pos + 1)
 
         n_lu = len(lookup_cand_ids) if lookup_cand_ids else 0
         lu_cands_arr = (ctypes.c_uint32 * max(1, n_lu))()
@@ -929,9 +974,9 @@ class Mistral5NativeMtpEngine:
                 1 if use_hot else 0,
                 int(token_id or 0),
                 emb_view,
-                mx_ptr_view(hid),
+                hid_view,
                 ctypes.byref(cview),
-                mx_ptr_view(h_out),
+                hout_view,
                 3,
                 LamqPtrView(0, 0),
                 None,
@@ -988,12 +1033,8 @@ class Mistral5NativeMtpEngine:
         emb = mx.contiguous(embeddings.astype(mx.bfloat16))
         hid = mx.contiguous(hidden.astype(mx.bfloat16))
         mx.eval(emb, hid)
-        c = self._c
         pos = int(state.position)
-        cview, grew = _ensure_dsa_cache_buffers(
-            state, "mtp_layers.0.attention.", pos + t, int(c.head_dim), int(c.index_dim), bool(c.mtp_fp8_kv)
-        )
-        self._sync_cache_generation(state, grew)
+        cview = self._prepare_dsa_cache(state, pos + t)
         rc = int(
             self._lib.m5_mtp_kv_only_step(
                 self._ptr, t, pos, mx_ptr_view(emb), mx_ptr_view(hid), ctypes.byref(cview)
@@ -1007,14 +1048,15 @@ class Mistral5NativeMtpEngine:
     def draft_step(
         self,
         embeddings: mx.array | None,
-        hidden: mx.array,
+        hidden: mx.array | None,
         state: Any,
         *,
         token_id: int | None = None,
         score_mode: int = 0,
         lookup_cand_ids: list[int] | None = None,
         lookup_inv_temp: float = 1.0,
-    ) -> tuple[mx.array, Any]:
+        return_hidden: bool = True,
+    ) -> tuple[mx.array | None, Any]:
         """Run 1-CB MTP draft step.
 
         `score_mode`:
@@ -1037,16 +1079,26 @@ class Mistral5NativeMtpEngine:
             mx.eval(emb_ref)
             emb_view = mx_ptr_view(emb_ref)
 
-        hid = mx.contiguous(hidden.astype(mx.bfloat16))
-        h_out = mx.empty((1, t, int(self._c.dim)), mx.bfloat16)
-        mx.eval(hid, h_out)
+        hid = None
+        hid_view = LamqPtrView(0, 0)
+        h_out = None
+        hout_view = LamqPtrView(0, 0)
+        to_ev: list[mx.array] = []
+        if hidden is not None:
+            hid = mx.contiguous(hidden.astype(mx.bfloat16))
+            to_ev.append(hid)
+        if return_hidden:
+            h_out = mx.empty((1, t, int(self._c.dim)), mx.bfloat16)
+            to_ev.append(h_out)
+        if to_ev:
+            mx.eval(*to_ev)
+        if hid is not None:
+            hid_view = mx_ptr_view(hid)
+        if h_out is not None:
+            hout_view = mx_ptr_view(h_out)
 
-        c = self._c
         pos = int(state.position)
-        cview, grew = _ensure_dsa_cache_buffers(
-            state, "mtp_layers.0.attention.", pos + t, int(c.head_dim), int(c.index_dim), bool(c.mtp_fp8_kv)
-        )
-        self._sync_cache_generation(state, grew)
+        cview = self._prepare_dsa_cache(state, pos + t)
 
         logits_mx = None
         logits_view = LamqPtrView(0, 0)
@@ -1071,9 +1123,9 @@ class Mistral5NativeMtpEngine:
                 1 if use_hot else 0,
                 int(token_id or 0),
                 emb_view,
-                mx_ptr_view(hid),
+                hid_view,
                 ctypes.byref(cview),
-                mx_ptr_view(h_out),
+                hout_view,
                 int(score_mode),
                 logits_view,
                 top2_ids,
@@ -1334,9 +1386,15 @@ class Mistral5NativeTargetEngine:
         self._ptr = ptr
         self._c = c
         self._blocks = blocks
+        self._block_prefixes = [f"layers.{i}.attention." for i, _, _ in blocks]
+        self._first_gdp_key = next((f"layers.{i}.attention." for i, k, _ in blocks if k == "M"), None)
+        self._first_dsa_key = next((f"layers.{i}.attention.k" for i, k, _ in blocks if k != "M"), None)
         self.has_lm_head = lm_desc is not None
         self._gdp_views = (M5GdpCacheViews * n_blocks)()
         self._dsa_views = (M5DsaCacheViews * n_blocks)()
+        self._min_dsa_cap: int = 0
+        self._last_gdp0_id: int = 0
+        self._last_dsa0_id: int = 0
 
     @property
     def active(self) -> bool:
@@ -1364,15 +1422,27 @@ class Mistral5NativeTargetEngine:
         return all(i in bank.slabs for i, _, f in self._blocks if f == "E")
 
     def _prepare_caches(self, state: Any, end: int) -> bool:
+        cow_gdp = bool(getattr(state, "_needs_cow_gdp", False))
+        sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
+        # O(1) steady-state fast path: skips 10x mx.eval + 112x mx_ptr_view every decode step!
+        if not cow_gdp and self._cache_sig == sig and end <= self._min_dsa_cap:
+            g0 = state.cache.get(self._first_gdp_key) if self._first_gdp_key else None
+            d0 = state.cache.get(self._first_dsa_key) if self._first_dsa_key else None
+            if (
+                (self._first_gdp_key is None or (g0 is not None and id(g0) == self._last_gdp0_id))
+                and (self._first_dsa_key is None or (d0 is not None and id(d0) == self._last_dsa0_id))
+            ):
+                return False
+
         c = self._c
         h_lin = int(c.linear_heads)
         w_dim = h_lin * 704
         grew = False
-        cow_gdp = bool(getattr(state, "_needs_cow_gdp", False))
+        min_dsa_cap = 1 << 30
         to_eval: list[mx.array] = []
 
         for bi, (i, kind, _) in enumerate(self._blocks):
-            p = f"layers.{i}.attention."
+            p = self._block_prefixes[bi]
             if kind == "M":
                 w_key = p + "window"
                 s_key = p
@@ -1408,6 +1478,8 @@ class Mistral5NativeTargetEngine:
                     state, p, end, int(c.head_dim), int(c.index_dim), bool(c.fp8_kv)
                 )
                 self._dsa_views[bi] = dv
+                if int(dv.cap) < min_dsa_cap:
+                    min_dsa_cap = int(dv.cap)
                 if dg:
                     grew = True
         if cow_gdp:
@@ -1417,18 +1489,20 @@ class Mistral5NativeTargetEngine:
             mx.eval(*to_eval)
         for bi, (i, kind, _) in enumerate(self._blocks):
             if kind == "M":
-                p = f"layers.{i}.attention."
+                p = self._block_prefixes[bi]
                 self._gdp_views[bi] = M5GdpCacheViews(
                     window=mx_ptr_view(state.cache[p + "window"]),
                     state=mx_ptr_view(state.cache[p]),
                 )
-        sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
         if grew or self._cache_sig != sig:
             self._lib.m5_target_invalidate_cache(self._ptr)
             if grew and hasattr(state, "_bump_alloc_gen"):
                 state._bump_alloc_gen()
                 sig = (int(getattr(state, "_cache_uid", id(state))), int(getattr(state, "_alloc_gen", 0)))
             self._cache_sig = sig
+        self._min_dsa_cap = min_dsa_cap
+        self._last_gdp0_id = id(state.cache.get(self._first_gdp_key)) if self._first_gdp_key else 0
+        self._last_dsa0_id = id(state.cache.get(self._first_dsa_key)) if self._first_dsa_key else 0
         return grew
 
     def suspend_residency(self) -> None:
@@ -1436,6 +1510,9 @@ class Mistral5NativeTargetEngine:
         if self._ptr is not None:
             self._lib.m5_target_suspend_residency(self._ptr)
         self._cache_sig = None
+        self._min_dsa_cap = 0
+        self._last_gdp0_id = 0
+        self._last_dsa0_id = 0
 
     def step(
         self,
@@ -1651,10 +1728,10 @@ class Mistral5NativeTargetEngine:
         prop_u32 = np.ascontiguousarray(props, dtype=np.uint32)
         qsel_f32 = np.ascontiguousarray(draft_q_sel[:K], dtype=np.float32) if draft_q_sel is not None else None
         qcnt_u32 = np.ascontiguousarray(draft_q_cnt[:K], dtype=np.uint32) if draft_q_cnt is not None else None
-        qids_mx = mx.array(np.ascontiguousarray(draft_q_ids_np[:K], dtype=np.uint32)) if (draft_mode == 1 and draft_q_ids_np is not None) else None
-        qprs_mx = mx.array(np.ascontiguousarray(draft_q_probs_np[:K], dtype=np.float32)) if (draft_mode == 1 and draft_q_probs_np is not None) else None
-        if qids_mx is not None and qprs_mx is not None:
-            mx.eval(qids_mx, qprs_mx)
+        qids_c = np.ascontiguousarray(draft_q_ids_np[:K], dtype=np.uint32) if (draft_mode == 1 and draft_q_ids_np is not None) else None
+        qprs_c = np.ascontiguousarray(draft_q_probs_np[:K], dtype=np.float32) if (draft_mode == 1 and draft_q_probs_np is not None) else None
+        qids_view = LamqPtrView(int(qids_c.ctypes.data), int(qids_c.nbytes)) if qids_c is not None else LamqPtrView(0, 0)
+        qprs_view = LamqPtrView(int(qprs_c.ctypes.data), int(qprs_c.nbytes)) if qprs_c is not None else LamqPtrView(0, 0)
         uacc_f32 = np.ascontiguousarray(u_accept[:K], dtype=np.float32)
 
         cfg = LamqSampleCfg(
@@ -1679,8 +1756,8 @@ class Mistral5NativeTargetEngine:
                 int(draft_mode),
                 qcnt_u32.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if qcnt_u32 is not None else None,
                 int(draft_q_stride),
-                mx_ptr_view(qids_mx),
-                mx_ptr_view(qprs_mx),
+                qids_view,
+                qprs_view,
                 uacc_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if K > 0 else None,
                 ctypes.c_float(float(u_final)),
                 ctypes.byref(out_m),

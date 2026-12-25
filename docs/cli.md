@@ -39,7 +39,7 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 | Expert residency preset | `24gb_mac` (7.0 GB cap) / `16gb` (16 GB Mac) | `all` (36 GB+) / `24gb_mac` | `--preset`, `--cache-gb` |
 | GPU hot-embed cache | `16,384` rows (`96 MiB`) | `65,536` rows (`384 MiB`) | `LAMQ_M5_GPU_EMBED_ROWS` |
 | Prefill expert window | `16,384` tokens (pebbled) | `16,384` tokens (pebbled) | `--prefill-chunk N` |
-| KV cache format | Native `fp8` (`exact` >= 128K, `e8_tight` >= 384K) | Native `fp8` (`exact` >= 256K <= 40 GiB) | `LAMQ_M5_LIVE_KV_COMPRESS` |
+| KV cache format | Native `fp8` (`exact` >= 320K, `e8_tight` >= 384K) | Native `fp8` (`exact` >= 320K <= 40 GiB) | `LAMQ_M5_LIVE_KV_COMPRESS` |
 | Native MTP (`mtp_rtr2`) | Auto-loaded and GPU-pinned (`0.88 GB`) | Auto-loaded and GPU-pinned (`0.88 GB`) | `--no-mtp`, `--mtp-variant`, `LAMQ_M5_STREAM_MTP` |
 | Draft vocabulary shortlist | `65,536` Tekken rows | `65,536` Tekken rows | `LAMQ_M5_DRAFT_VOCAB` |
 | Sampling defaults | `temp=1.0`, `top_p=1.0`, `min_p=0.005` | `temp=1.0`, `top_p=1.0`, `min_p=0.005` | `--temp`, `--top-p`, `--min-p` |
@@ -152,6 +152,9 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_NAX_GDN` (default: `1`): Set `0` to disable chunkwise NAX GDN prefill on Qwen4.
 - `LAMQ_QWEN4_NAX_HC` (default: `1`): Set `0` to disable fused NAX Q8 hyper-connection prefill on Qwen4.
 - `LAMQ_M5_NATIVE_METAL` (default: `1`): Set `0` to disable the [native Metal 4 Mistral 5 Nano decode engine](architecture.md#compiled-decode-and-prefill).
+- `LAMQ_M5_TARGET_MTL4` (default: `1`): Set `0` to fall back to the Metal 3 target command path.
+- `LAMQ_M5_NAX_INDEX` (default: `1`): Set `0` to disable Metal 4 NAX DSA indexer scoring.
+- `LAMQ_M5_NAX8_CERT5P1` (default: `1`): Set `0` to disable Metal 4 NAX `Cert5p1` LM head filtering.
 - `LAMQ_FORCE_MPP` (default: enabled): Set `0` to disable Metal 4 Neural Accelerator (MPP) MoE prefill.
 - `LAMQ_M4_TUNE` (default: enabled): Set `0` to disable M4+ Metal kernel tuning.
 - Set `LAMQ_M5_REPACK=0` to disable default Q8 repacking for `lm8` and BF16 MoE projections.
