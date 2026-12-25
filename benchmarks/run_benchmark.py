@@ -636,6 +636,7 @@ def run_unified_speed_and_accuracy(
     want_accuracy: bool,
     drafters: list[str],
     cache_path: Path,
+    use_frozen_prompts: bool = False,
     api_tokens: int,
     router_mode: str | None,
     kv_mode: str,
@@ -655,6 +656,8 @@ def run_unified_speed_and_accuracy(
         tok_only = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
         ref_map = fetch_or_load_alibaba_cache(tok_only, depths, cache_path, api_tokens=api_tokens)
         del tok_only
+    elif use_frozen_prompts and cache_path.is_file():
+        ref_map = json.loads(cache_path.read_text(encoding="utf-8"))
 
     extra = {"gpu_expert_cache_mb": gpu_expert_cache_mb} if gpu_expert_cache_mb > 0 else {}
     t_load = time.perf_counter()
@@ -908,6 +911,11 @@ def main() -> None:
     parser.add_argument("--goal-port", type=int, default=5297)
     parser.add_argument("--server-url", default=None, help="Existing lamq6 serve URL for --parts goal (skips auto-launch)")
     parser.add_argument("--alibaba-cache", type=Path, default=REPO_ROOT / "benchmarks" / "cache" / "alibaba_ref.json")
+    parser.add_argument(
+        "--frozen-prompts",
+        action="store_true",
+        help="Use frozen prompt slices from --alibaba-cache for speed runs without running accuracy scoring",
+    )
     parser.add_argument("--out", type=Path, default=None, help="Output JSON results path")
     args = parser.parse_args()
 
@@ -941,6 +949,7 @@ def main() -> None:
             want_accuracy=want_acc,
             drafters=drafters,
             cache_path=args.alibaba_cache,
+            use_frozen_prompts=args.frozen_prompts,
             api_tokens=args.api_tokens,
             router_mode=args.router_mode,
             kv_mode=args.global_kv,

@@ -229,6 +229,7 @@ struct LamqMetalContext {
     bool res_static_dirty = false;
     bool res_dynamic_dirty = false;
     bool residency_attached = false;
+    bool residency_requested = false;
 
     /* Dedicated static scratch buffer for GPU sampling / verification (~2.5 MB, allocated lazily once) */
     id<MTLBuffer> sample_scratch_buf = nil;

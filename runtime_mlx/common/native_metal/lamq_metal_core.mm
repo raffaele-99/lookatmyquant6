@@ -67,17 +67,29 @@ void LamqMetalContext::commit_residency_sets() {
             if (res_dynamic_obj) [q4 addResidencySet:(id<MTLResidencySet>)res_dynamic_obj];
             residency_attached = true;
         }
+        if (!residency_requested) {
+            if (res_static_obj) [(id<MTLResidencySet>)res_static_obj requestResidency];
+            if (res_dynamic_obj) [(id<MTLResidencySet>)res_dynamic_obj requestResidency];
+            residency_requested = true;
+        }
     }
 }
 
 void LamqMetalContext::suspend_residency() {
     clear_dynamic_maps();
-    if (!supports_metal4 || !queue4_obj || !residency_attached) return;
+    if (!supports_metal4) return;
     if (@available(macOS 26.0, *)) {
-        id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)queue4_obj;
-        if (res_static_obj) [q4 removeResidencySet:(id<MTLResidencySet>)res_static_obj];
-        if (res_dynamic_obj) [q4 removeResidencySet:(id<MTLResidencySet>)res_dynamic_obj];
-        residency_attached = false;
+        if (residency_requested) {
+            if (res_static_obj) [(id<MTLResidencySet>)res_static_obj endResidency];
+            if (res_dynamic_obj) [(id<MTLResidencySet>)res_dynamic_obj endResidency];
+            residency_requested = false;
+        }
+        if (queue4_obj && residency_attached) {
+            id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)queue4_obj;
+            if (res_static_obj) [q4 removeResidencySet:(id<MTLResidencySet>)res_static_obj];
+            if (res_dynamic_obj) [q4 removeResidencySet:(id<MTLResidencySet>)res_dynamic_obj];
+            residency_attached = false;
+        }
     }
 }
 
@@ -1171,6 +1183,7 @@ LamqMetalContext *lamq_metal_create(const char *archive_path) {
 void lamq_metal_destroy(LamqMetalContext *ctx) {
     if (!ctx) return;
     @autoreleasepool {
+        ctx->suspend_residency();
         ctx->save_archive();
         delete ctx;
     }
