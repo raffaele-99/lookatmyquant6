@@ -104,6 +104,19 @@ def _make_rtr2_expert_record(rng: np.random.Generator) -> np.ndarray:
     return rec
 
 
+def _make_mxfp4_expert_record(rng: np.random.Generator) -> np.ndarray:
+    """Create one random MXFP4 (`mtp_stock`) expert record (3,342,336 B = 835,584 uint32 words)."""
+    eb_words = metal.expert_bytes(768, 4096, "mxfp4") // 4
+    rec = rng.integers(0, 1 << 32, size=(eb_words,), dtype=np.uint32)
+    # W1 E8M0 scales: 4096 * 24 bytes = 24576 words at offset 4096 * 96 = 393216
+    w1_e = rng.integers(118, 123, size=(4096 * 24,), dtype=np.uint8)
+    rec[393216 : 393216 + 24576] = w1_e.view(np.uint32)
+    # W2 E8M0 scales: 768 * 128 bytes = 24576 words at offset 417792 + 768 * 512 = 811008
+    w2_e = rng.integers(118, 123, size=(768 * 128,), dtype=np.uint8)
+    rec[811008 : 811008 + 24576] = w2_e.view(np.uint32)
+    return rec
+
+
 def _make_mixed_expert_record(rng: np.random.Generator, rate_idx: int) -> np.ndarray:
     rate = MIXED_RATES[rate_idx]
     width = 8 + 2 * rate_idx
@@ -126,6 +139,7 @@ def _build_synthetic_mtp(
     fp8_kv: bool = True,
     vocab_size: int = 2048,
     shortlist_size: int = 1024,
+    rate: str = "rtr2",
 ) -> tuple[_Decoder, DraftHead, HotEmbedCache, tempfile.TemporaryDirectory]:
     c = SimpleNamespace(
         dim=3072,
@@ -211,33 +225,31 @@ def _build_synthetic_mtp(
     dec._native_draft_head = None
     dec._native_hot_embed = None
 
-    # Build a compact 16-unique-record tiled 512-expert pinned rtr2 bank (~25 MB instead of 810 MB, same layout!)
-    rec0 = _make_rtr2_expert_record(rng)
-    rec1 = _make_rtr2_expert_record(rng)
-    # Use small unique set repeated to 512 experts? Wait: 512 * 1.58 MB = 810 MB is huge for unit test!
-    # Instead bias router_biases so ONLY experts 0..15 win top-10, and allocate a 16-expert slab (25 MB)!
-    # Note: m5_rtr2_f128_w1 indexes `bank + ids[route] * 395648`, so experts 0..15 reside in [0..15]!
     bias_np = np.full((512,), -20.0, dtype=np.float32)
     bias_np[:16] = rng.uniform(0.0, 0.5, size=(16,)).astype(np.float32)
     dec.weights["mtp_layers.0.router_biases"] = mx.array(bias_np)
-    slab_np = np.stack([_make_rtr2_expert_record(rng) for _ in range(16)], axis=0)
+    mk_rec = _make_mxfp4_expert_record if rate == "mxfp4" else _make_rtr2_expert_record
+    slab_np = np.stack([mk_rec(rng) for _ in range(16)], axis=0)
     slab_mx = mx.array(slab_np)
     mx.eval(slab_mx)
 
     dec.bank = SimpleNamespace(
         cache=None,
         mixed=False,
-        rates={0: "rtr2"},
+        rates={0: rate},
         slabs={0: slab_mx},
-        sizes={0: metal.expert_bytes(768, 4096, "rtr2")},
+        sizes={0: metal.expert_bytes(768, 4096, rate)},
         layer_base=-1,
         prefetch=lambda i, ids, offsets=False: (slab_mx, []),
     )
-    dec.pairs = {"rtr2": metal.paired_table("rtr2", dec.tables["rtr2"])}
+    dec.pairs = {} if rate == "mxfp4" else {"rtr2": metal.paired_table("rtr2", dec.tables["rtr2"])}
     dec.mixed_pairs = None
     dec.mixed_fiber128 = None
-    dec.fiber128_rtr2 = metal.build_fiber128_table(dec.tables["rtr2"])
-    mx.eval(dec.weights, dec.fiber128_rtr2, dec.pairs["rtr2"])
+    dec.fiber128_rtr2 = None if rate == "mxfp4" else metal.build_fiber128_table(dec.tables["rtr2"])
+    if dec.fiber128_rtr2 is not None:
+        mx.eval(dec.weights, dec.fiber128_rtr2, dec.pairs["rtr2"])
+    else:
+        mx.eval(dec.weights)
 
     repack_decoder_linears(dec, is_draft=True)
 
@@ -930,6 +942,136 @@ def test_mistral5_native_target_t5_t6_stage2_kernels():
     assert len(prod) == acc + 1
     assert prod[:acc] == props[:acc]
     assert p6_ref[acc, prod[-1]] > 0.0
+    eng.close()
+
+
+def test_mistral5_native_mtp_mxfp4_stock_parity():
+    """Verify native Metal 4 M5MtpEngine with pinned MXFP4 (`mtp_stock`) experts in dense & sparse regimes."""
+    rng = np.random.default_rng(4242)
+    dec, dh, hot, tmp_d = _build_synthetic_mtp(rng, index_topk=12, fp8_kv=True, rate="mxfp4")
+    try:
+        eng = Mistral5NativeMtpEngine(dec, draft_head=dh, hot_embed=hot)
+        assert eng.active and eng.has_draft_head
+        st_mlx = ModelState()
+        st_nat = ModelState()
+
+        # Dense T=1 (hot embed), dense T=4, and sparse T=1 / T=3 after crossing index_topk=12!
+        for step_idx, t_len in enumerate((1, 4, 8, 1, 3)):
+            hid = _rand_bf16(rng, (1, t_len, 3072), 0.25)
+            if t_len == 1 and step_idx in (0, 3):
+                tok_id = 7 if step_idx == 0 else 19
+                emb = hot.lookup_gpu(mx.array([[tok_id]], mx.int32))
+                mx.eval(emb, hid)
+                h_m = dec._draft(emb, hid, st_mlx)
+                mx.eval(h_m, st_mlx.cache)
+                h_n, s_n = eng.draft_step(None, hid, st_nat, token_id=tok_id, score_mode=1)
+                assert _cos(h_n, h_m) > 0.9999, f"MXFP4 step {step_idx} cos={_cos(h_n, h_m)}"
+                lg_m = dh.draft_logits(h_m)[0, 0]
+                mx.eval(lg_m)
+                top2_ids, _, _ = s_n
+                assert int(top2_ids[0, 0]) == int(mx.argmax(lg_m).item())
+            else:
+                emb = _rand_bf16(rng, (1, t_len, 3072), 0.25)
+                mx.eval(emb, hid)
+                h_m = dec._draft(emb, hid, st_mlx)
+                mx.eval(h_m, st_mlx.cache)
+                h_n, _ = eng.draft_step(emb, hid, st_nat, score_mode=0)
+                assert _cos(h_n, h_m) > 0.9999, f"MXFP4 step {step_idx} T={t_len} cos={_cos(h_n, h_m)}"
+            assert st_nat.position == st_mlx.position
+        eng.close()
+    finally:
+        tmp_d.cleanup()
+
+
+def test_mistral5_native_target_tree_verify_and_commit():
+    """Verify pure Metal 4 DFS tree verification (GDP stack + DSA tree_mask + 1-CB commit_tree_path)."""
+    from types import SimpleNamespace
+    from runtime_mlx.mistral5.speculative import (
+        _commit_verified_tree_state,
+        _verify_tree,
+        build_dfs_tree,
+    )
+
+    rng = np.random.default_rng(31415)
+    dec, dh = _build_synthetic_target(rng, index_topk=12, use_arena=False)
+    eng = Mistral5NativeTargetEngine(dec, draft_head=dh)
+    assert eng.active and eng.has_lm_head
+
+    rt_stub = SimpleNamespace(config=dec.c, target=dec)
+    st_mlx = ModelState()
+    st_nat = ModelState()
+
+    # Prefill 16 tokens so DSA crosses index_topk=12 (tests sparse indexer + MQA tree_mask!).
+    # Also run a dense tree first at pos=4 (< index_topk=12) to test dense MQA tree_mask!
+    x_pre1 = _rand_bf16(rng, (1, 4, 3072), 0.2)
+    h_m0 = dec._layers(x_pre1, st_mlx)
+    mx.eval(h_m0, st_mlx.cache)
+    eng.step(x_pre1, st_nat, save_delta=False, score_mode=0)
+    assert st_nat.position == st_mlx.position == 4
+
+    # 1. Dense tree (T=6: root 0 -> branch A [1,2,3] and branch B [4,5], max_stack=1)
+    # Commit NON-PRIMARY alt branch [0, 4, 5] to exercise GDP delta path replay + DSA tail compaction!
+    tree1 = build_dfs_tree(10, [[11, 12, 13], [21, 22]])
+    assert tree1.size == 6 and tree1.max_stack == 1
+    x_t1 = _rand_bf16(rng, (1, tree1.size, 3072), 0.2)
+
+    check_m1, work_m1, has_gdp1, bak1 = _verify_tree(rt_stub, st_mlx, tree1, x_t1)
+    lg_m1 = dh.full_logits(check_m1)[0]
+    mx.eval(check_m1, lg_m1, work_m1.cache)
+    exp_am1 = [int(mx.argmax(lg_m1[t]).item()) for t in range(tree1.size)]
+
+    start1 = int(st_nat.position)
+    check_n1, am_n1 = eng.step_tree_greedy(x_t1, st_nat, tree1)
+    assert _cos(check_n1, check_m1) > 0.9998
+    assert am_n1 == exp_am1
+
+    alt_path1 = [0, 4, 5]
+    cp_m1, st_mlx = _commit_verified_tree_state(
+        rt_stub, st_mlx, work_m1, x_t1, alt_path1, check_m1, has_gdp=has_gdp1, gdp_backup=bak1
+    )
+    mx.eval(cp_m1, st_mlx.cache)
+    eng.commit_tree_path(st_nat, start1, alt_path1)
+    assert st_nat.position == st_mlx.position == 7
+
+    # Advance past index_topk=12 (add 8 tokens -> pos=15) and verify follow-up linear decode matches!
+    for _ in range(2):
+        xf = _rand_bf16(rng, (1, 4, 3072), 0.2)
+        hm = dec._layers(xf, st_mlx)
+        mx.eval(hm, st_mlx.cache)
+        hn, _ = eng.step(xf, st_nat, save_delta=False, score_mode=0)
+        assert _cos(hn, hm) > 0.998
+    assert st_nat.position == st_mlx.position == 15
+
+    # 2. Sparse tree (pos=15 > index_topk=12, T=6: nested fork on first branch -> true max_stack=2!)
+    # Commit alt branch [0, 1, 3] (exercises max_stack=2 GDP DFS + sparse indexer/MQA tree_mask + DSA compaction!)
+    tree2 = build_dfs_tree(30, [[31, 32], [31, 33], [41, 42]])
+    assert tree2.size == 6 and tree2.max_stack == 2
+    x_t2 = _rand_bf16(rng, (1, tree2.size, 3072), 0.2)
+
+    check_m2, work_m2, has_gdp2, bak2 = _verify_tree(rt_stub, st_mlx, tree2, x_t2)
+    lg_m2 = dh.full_logits(check_m2)[0]
+    mx.eval(check_m2, lg_m2, work_m2.cache)
+    exp_am2 = [int(mx.argmax(lg_m2[t]).item()) for t in range(tree2.size)]
+
+    start2 = int(st_nat.position)
+    check_n2, am_n2 = eng.step_tree_greedy(x_t2, st_nat, tree2)
+    assert _cos(check_n2, check_m2) > 0.998
+    assert am_n2 == exp_am2
+
+    alt_path2 = [0, 1, 3]
+    cp_m2, st_mlx = _commit_verified_tree_state(
+        rt_stub, st_mlx, work_m2, x_t2, alt_path2, check_m2, has_gdp=has_gdp2, gdp_backup=bak2
+    )
+    mx.eval(cp_m2, st_mlx.cache)
+    eng.commit_tree_path(st_nat, start2, alt_path2)
+    assert st_nat.position == st_mlx.position == 18
+
+    # Final linear step after sparse alt-branch commit must still match MLX!
+    x_fin = _rand_bf16(rng, (1, 1, 3072), 0.2)
+    h_mf = dec._layers(x_fin, st_mlx)
+    mx.eval(h_mf, st_mlx.cache)
+    h_nf, _ = eng.step(x_fin, st_nat, save_delta=False, score_mode=0)
+    assert _cos(h_nf, h_mf) > 0.998
     eng.close()
 
 

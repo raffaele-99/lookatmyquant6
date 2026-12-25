@@ -281,70 +281,80 @@ def _prefill_prompt_optimized(
         hasattr(runtime.target, "run_pebble")
         and os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
     )
-    for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
-        chunk_t0 = time.perf_counter()
-        span_len = end - start
-        if span_len > 8 and use_pebble:
-            last_box = [last]
-            kv_step = (
-                getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
-                if use_mtp
-                else None
-            )
+    from ..common.native_metal import mlx_prefill_wired_scope
 
-            def _emb_slab(s0, s1, st=start):
-                if features is not None:
-                    return features[:, st + s0 : st + s1]
-                return _embed_ids(runtime, hot_embed, [prompt[st + s0 : st + s1]])
+    with mlx_prefill_wired_scope(
+        len(prompt) - cached,
+        total_seq=len(prompt),
+        native_engines=(
+            getattr(runtime.target, "_native_target", None),
+            getattr(runtime.mtp, "_native_mtp", None) if runtime.mtp is not None else None,
+        ),
+    ):
+        for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
+            chunk_t0 = time.perf_counter()
+            span_len = end - start
+            if span_len > 8 and use_pebble:
+                last_box = [last]
+                kv_step = (
+                    getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
+                    if use_mtp
+                    else None
+                )
 
-            def _on_readout(s0, s1, hj):
+                def _emb_slab(s0, s1, st=start):
+                    if features is not None:
+                        return features[:, st + s0 : st + s1]
+                    return _embed_ids(runtime, hot_embed, [prompt[st + s0 : st + s1]])
+
+                def _on_readout(s0, s1, hj):
+                    if use_mtp:
+                        prev_h = last_box[0]
+                        if prev_h is not None:
+                            ej = _emb_slab(s0, s1)
+                            h_in = mx.concatenate([prev_h, hj[:, :-1]], axis=1)
+                            kv_step(ej, h_in, draft)
+                            del ej, h_in
+                        elif (s1 - s0) > 1:
+                            ej = _emb_slab(s0 + 1, s1)
+                            kv_step(ej, hj[:, :-1], draft)
+                            del ej
+                    last_box[0] = mx.array(hj[:, -1:])
+                    mx.eval(last_box[0], draft.cache)
+
+                runtime.target.run_pebble(
+                    span_len,
+                    state,
+                    embed_slab=_emb_slab,
+                    on_readout_slab=_on_readout,
+                    last_only=True,
+                )
+                last = last_box[0]
+                mx.eval(last, state.cache, draft.cache)
+            else:
+                x = (
+                    _embed_ids(runtime, hot_embed, [prompt[start:end]])
+                    if features is None
+                    else features[:, start:end]
+                )
+                h = runtime.target.run(x, state)
                 if use_mtp:
-                    prev_h = last_box[0]
-                    if prev_h is not None:
-                        ej = _emb_slab(s0, s1)
-                        h_in = mx.concatenate([prev_h, hj[:, :-1]], axis=1)
-                        kv_step(ej, h_in, draft)
-                        del ej, h_in
-                    elif (s1 - s0) > 1:
-                        ej = _emb_slab(s0 + 1, s1)
-                        kv_step(ej, hj[:, :-1], draft)
-                        del ej
-                last_box[0] = mx.array(hj[:, -1:])
-                mx.eval(last_box[0], draft.cache)
-
-            runtime.target.run_pebble(
-                span_len,
-                state,
-                embed_slab=_emb_slab,
-                on_readout_slab=_on_readout,
-                last_only=True,
-            )
-            last = last_box[0]
-            mx.eval(last, state.cache, draft.cache)
-        else:
-            x = (
-                _embed_ids(runtime, hot_embed, [prompt[start:end]])
-                if features is None
-                else features[:, start:end]
-            )
-            h = runtime.target.run(x, state)
-            if use_mtp:
-                kv_step = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
-                if last is not None:
-                    kv_step(x, mx.concatenate([last, h[:, :-1]], axis=1), draft)
-                elif end > 1:
-                    kv_step(x[:, 1:], h[:, :-1], draft)
-            last = mx.array(h[:, -1:])
-            mx.eval(last, state.cache, draft.cache)
-        if use_live_kv:
-            state.compress_cold_kv()
-            if use_mtp:
-                draft.compress_cold_kv()
-        if prompt_cache is not None and end in (checkpoint, len(prompt)):
-            prompt_cache.store(
-                prompt[:end], Prefix(state.snapshot(), last, draft.snapshot())
-            )
-        _check_capacity_step(time.perf_counter() - chunk_t0)
+                    kv_step = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
+                    if last is not None:
+                        kv_step(x, mx.concatenate([last, h[:, :-1]], axis=1), draft)
+                    elif end > 1:
+                        kv_step(x[:, 1:], h[:, :-1], draft)
+                last = mx.array(h[:, -1:])
+                mx.eval(last, state.cache, draft.cache)
+            if use_live_kv:
+                state.compress_cold_kv()
+                if use_mtp:
+                    draft.compress_cold_kv()
+            if prompt_cache is not None and end in (checkpoint, len(prompt)):
+                prompt_cache.store(
+                    prompt[:end], Prefix(state.snapshot(), last, draft.snapshot())
+                )
+            _check_capacity_step(time.perf_counter() - chunk_t0)
 
     assert last is not None
     if arena is not None and len(prompt) >= 64 and hasattr(arena, "rebalance_hot"):
@@ -1982,21 +1992,41 @@ def generate_optimized(
 
                 if spec_tree is not None:
                     verify_t0 = time.perf_counter()
-                    check, work, has_gdp, gdp_backup = _verify_tree(
-                        runtime, state, spec_tree, candidate_embs
+                    t_eng_tree = (
+                        runtime.target._get_native_target()
+                        if hasattr(runtime.target, "_get_native_target")
+                        else None
                     )
-                    v_logits = _score_full_logits(
-                        runtime,
-                        active_draft_head,
-                        check,
-                        pruned=can_prune_full,
-                        extra_seeds=list(spec_tree.tokens[1:]),
-                        log_margin=full_margin,
-                    )[0]
-                    winners = mx.argmax(v_logits, axis=-1)
-                    mx.eval(winners, work.cache)
-                    produced, path_nodes = verify_tree_greedy(spec_tree, winners.tolist())
-                    verify_s = time.perf_counter() - verify_t0
+                    use_native_tree = (
+                        t_eng_tree is not None
+                        and t_eng_tree.has_lm_head
+                        and spec_tree.size <= 8
+                        and spec_tree.max_stack <= 2
+                        and t_eng_tree.can_run(candidate_embs, state)
+                    )
+                    if use_native_tree:
+                        start_pos_t = int(state.position)
+                        check, winners_list = t_eng_tree.step_tree_greedy(
+                            candidate_embs, state, spec_tree
+                        )
+                        produced, path_nodes = verify_tree_greedy(spec_tree, winners_list)
+                        verify_s = time.perf_counter() - verify_t0
+                    else:
+                        check, work, has_gdp, gdp_backup = _verify_tree(
+                            runtime, state, spec_tree, candidate_embs
+                        )
+                        v_logits = _score_full_logits(
+                            runtime,
+                            active_draft_head,
+                            check,
+                            pruned=can_prune_full,
+                            extra_seeds=list(spec_tree.tokens[1:]),
+                            log_margin=full_margin,
+                        )[0]
+                        winners = mx.argmax(v_logits, axis=-1)
+                        mx.eval(winners, work.cache)
+                        produced, path_nodes = verify_tree_greedy(spec_tree, winners.tolist())
+                        verify_s = time.perf_counter() - verify_t0
 
                     accepted = len(path_nodes) - 1
                     stats.blocks += 1
@@ -2022,16 +2052,24 @@ def generate_optimized(
 
                     prev_h = h
                     count = len(path_nodes)
-                    check_path, state = _commit_verified_tree_state(
-                        runtime,
-                        state,
-                        work,
-                        candidate_embs,
-                        path_nodes,
-                        check,
-                        has_gdp=has_gdp,
-                        gdp_backup=gdp_backup,
-                    )
+                    if use_native_tree:
+                        t_eng_tree.commit_tree_path(state, start_pos_t, path_nodes)
+                        check_path = (
+                            check[:, :count, :]
+                            if path_nodes == list(range(count))
+                            else check[:, mx.array(path_nodes, dtype=mx.int32), :]
+                        )
+                    else:
+                        check_path, state = _commit_verified_tree_state(
+                            runtime,
+                            state,
+                            work,
+                            candidate_embs,
+                            path_nodes,
+                            check,
+                            has_gdp=has_gdp,
+                            gdp_backup=gdp_backup,
+                        )
                     if use_mtp:
                         kv_step = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
                         draft_state.position = mark + 1

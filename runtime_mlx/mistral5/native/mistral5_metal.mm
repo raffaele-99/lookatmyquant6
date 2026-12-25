@@ -56,6 +56,29 @@ struct M5GdpParams {
     uint32_t qkv_stride;
 };
 
+struct M5GdpTreeParams {
+    uint32_t L;
+    uint32_t H;
+    uint32_t qkv_stride;
+    uint32_t _pad;
+    int8_t   parents[8];
+    uint8_t  child_counts[8];
+};
+
+struct M5GdpPathParams {
+    uint32_t count;
+    uint32_t M;
+    uint32_t path[8];
+};
+
+struct M5DsaCompactParams {
+    uint32_t start_pos;
+    uint32_t count;
+    uint32_t stride;
+    uint32_t _pad;
+    uint32_t path[8];
+};
+
 struct M5AppendParams {
     uint32_t T;
     uint32_t D;
@@ -69,6 +92,8 @@ struct M5IndexParams {
     uint32_t n_keys;
     uint32_t stride;
     uint32_t H;
+    uint32_t is_tree;
+    uint16_t tree_mask[8];
 };
 
 struct M5NaxIndexParams {
@@ -77,6 +102,8 @@ struct M5NaxIndexParams {
     uint32_t stride;
     uint32_t T;
     uint32_t keys_per_tg;
+    uint32_t is_tree;
+    uint16_t tree_mask[8];
 };
 
 static bool m5_nax_index_enabled() {
@@ -102,6 +129,8 @@ struct M5MqaParams {
     uint32_t topk;
     uint32_t sparse;
     uint32_t splits;
+    uint32_t is_tree;
+    uint16_t tree_mask[8];
 };
 
 struct M5MoeDedupParams {
@@ -243,7 +272,11 @@ struct M5PsoTable {
     id<MTLComputePipelineState> p_rot12_h128 = nil;
     id<MTLComputePipelineState> p_rot12_h256 = nil;
     id<MTLComputePipelineState> p_rot12_h512 = nil;
+    id<MTLComputePipelineState> p_rot12_h128_f16 = nil;
+    id<MTLComputePipelineState> p_rot12_h256_f16 = nil;
+    id<MTLComputePipelineState> p_rot12_h512_f16 = nil;
     id<MTLComputePipelineState> p_fwht4096_f32 = nil;
+    id<MTLComputePipelineState> p_fwht4096_f16 = nil;
     id<MTLComputePipelineState> p_fwht_small_f32 = nil;
 
     // Norms, residuals, activations, packing
@@ -265,8 +298,13 @@ struct M5PsoTable {
 
     // GDP
     id<MTLComputePipelineState> p_gdp_step = nil;
+    id<MTLComputePipelineState> p_gdp_tree_step = nil;
     id<MTLComputePipelineState> p_gdp_replay_deltas = nil;
     id<MTLComputePipelineState> p_gdp_replay_window = nil;
+    id<MTLComputePipelineState> p_gdp_replay_deltas_path = nil;
+    id<MTLComputePipelineState> p_gdp_replay_window_path = nil;
+    id<MTLComputePipelineState> p_dsa_compact_u8 = nil;
+    id<MTLComputePipelineState> p_dsa_compact_u16 = nil;
 
     // DSA
     id<MTLComputePipelineState> p_pack_fp8_append = nil;
@@ -294,6 +332,9 @@ struct M5PsoTable {
     id<MTLComputePipelineState> p_qhad4096 = nil;
     id<MTLComputePipelineState> p_rtr2_w1 = nil;
     id<MTLComputePipelineState> p_rtr2_w2 = nil;
+    id<MTLComputePipelineState> p_fp8_round_32 = nil;
+    id<MTLComputePipelineState> p_mxfp4_w1 = nil;
+    id<MTLComputePipelineState> p_mxfp4_w2 = nil;
     id<MTLComputePipelineState> p_r3_w1 = nil;
     id<MTLComputePipelineState> p_r3_w2 = nil;
     id<MTLComputePipelineState> p_mixed_w1 = nil;
@@ -343,7 +384,11 @@ struct M5PsoTable {
         p_rot12_h128 = ctx->pso("m5_multi_rotate12_h128_bf16");
         p_rot12_h256 = ctx->pso("m5_multi_rotate12_h256_bf16");
         p_rot12_h512 = ctx->pso("m5_multi_rotate12_h512_bf16");
+        p_rot12_h128_f16 = ctx->pso("m5_multi_rotate12_h128_f16");
+        p_rot12_h256_f16 = ctx->pso("m5_multi_rotate12_h256_f16");
+        p_rot12_h512_f16 = ctx->pso("m5_multi_rotate12_h512_f16");
         p_fwht4096_f32 = ctx->pso("m5_fwht4096_bf16_to_f32");
+        p_fwht4096_f16 = ctx->pso("m5_fwht4096_bf16_to_f16");
         p_fwht_small_f32 = ctx->pso("m5_fwht_small_bf16_to_f32");
 
         p_rmsnorm = ctx->pso("m5_rmsnorm_bf16");
@@ -396,7 +441,10 @@ struct M5PsoTable {
         if (!is_target) {
             p_rtr2_w1 = ctx->pso("m5_rtr2_f128_w1");
             p_rtr2_w2 = ctx->pso("m5_rtr2_f128_w2");
-            return p_rmsnorm && p_mtp_concat_norm && p_rtr2_w1 && p_rtr2_w2 && p_mqa_fp8_s1;
+            p_fp8_round_32 = ctx->pso("m5_fp8_round_32_bf16");
+            p_mxfp4_w1 = ctx->pso("m5_mxfp4_w1");
+            p_mxfp4_w2 = ctx->pso("m5_mxfp4_w2");
+            return p_rmsnorm && p_mtp_concat_norm && p_rtr2_w1 && p_rtr2_w2 && p_fp8_round_32 && p_mxfp4_w1 && p_mxfp4_w2 && p_mqa_fp8_s1;
         }
         p_wide_init = ctx->pso("m5_wide_init_bf16");
         p_read_norm = ctx->pso("m5_read_norm_bf16");
@@ -405,8 +453,13 @@ struct M5PsoTable {
         p_fused_cw = ctx->pso("m5_fused_combine_write_inplace_bf16");
         p_fused_cwrn = ctx->pso("m5_fused_combine_write_read_norm_inplace_bf16");
         p_gdp_step = ctx->pso("m5_gdp_step_fused");
+        p_gdp_tree_step = ctx->pso("m5_gdp_tree_step_fused");
         p_gdp_replay_deltas = ctx->pso("m5_gdp_replay_deltas");
         p_gdp_replay_window = ctx->pso("m5_gdp_replay_window");
+        p_gdp_replay_deltas_path = ctx->pso("m5_gdp_replay_deltas_path");
+        p_gdp_replay_window_path = ctx->pso("m5_gdp_replay_window_path");
+        p_dsa_compact_u8 = ctx->pso("m5_dsa_compact_tail_u8");
+        p_dsa_compact_u16 = ctx->pso("m5_dsa_compact_tail_u16");
         p_la_scores_512 = ctx->pso("m5_la_scores_512");
         p_r3_w1 = ctx->pso("m5_f128_r3_w1_dedup_tok");
         p_r3_w2 = ctx->pso("m5_f128_r3_w2_dedup");
@@ -557,6 +610,67 @@ static inline void enc_rotate_bf16_to_f32(
     }
 }
 
+static inline uint32_t m5_nax8_min_t() {
+    static const uint32_t v = []() -> uint32_t {
+        const char *e = getenv("LAMQ_M5_NAX8_MIN_T");
+        if (!e || !e[0]) return 7u;
+        int x = atoi(e);
+        return (x <= 0) ? 99u : (uint32_t)x;
+    }();
+    return v;
+}
+
+static inline uint32_t m5_nax8_lm6_min_t() {
+    static const uint32_t v = []() -> uint32_t {
+        const char *e = getenv("LAMQ_M5_NAX8_LM6_MIN_T");
+        if (!e || !e[0]) return 5u;
+        int x = atoi(e);
+        return (x <= 0) ? 99u : (uint32_t)x;
+    }();
+    return v;
+}
+
+static inline bool will_use_nax8_lm6(const M5PsoTable &ps, uint32_t T, const WrappedLin &w) {
+    if (w.kind != M5_LIN_LM6) return false;
+    if (T < m5_nax8_lm6_min_t() || T > 8u || w.aux2 == 0u || ps.p_nax8_lm6_bf16 == nil) return false;
+    if (w.M < 3072u || w.K < 1536u || (w.M & 31u) != 0u || (w.K & 127u) != 0u) return false;
+    return (w.K == 1536u && ps.p_rot12_h128_f16 != nil)
+        || (w.K == 3072u && ps.p_rot12_h256_f16 != nil)
+        || (w.K == 6144u && ps.p_rot12_h512_f16 != nil)
+        || (w.K == 4096u && ps.p_fwht4096_f16 != nil);
+}
+
+static inline void enc_rotate_bf16_to_f16(
+    const M5Enc &enc,
+    const M5PsoTable &ps,
+    uint32_t T,
+    uint32_t K,
+    uint32_t n_seeds,
+    id<MTLBuffer> x_buf, NSUInteger x_off,
+    const LamqBufRef &signs,
+    id<MTLBuffer> z_buf, NSUInteger z_off
+) {
+    if (K == 1536u || K == 3072u || K == 6144u) {
+        id<MTLComputePipelineState> pso = (K == 1536u) ? ps.p_rot12_h128_f16
+                                        : ((K == 3072u) ? ps.p_rot12_h256_f16 : ps.p_rot12_h512_f16);
+        uint32_t H = K / 12u;
+        enc.set_pso(pso);
+        enc.set_buf(0, x_buf, x_off);
+        enc.set_buf(1, signs);
+        enc.set_buf(2, z_buf, z_off);
+        enc.set_bytes(3, &T, sizeof(uint32_t));
+        enc.dispatch(MTLSizeMake(T * n_seeds, 1, 1), MTLSizeMake(H, 1, 1));
+    } else if (K == 4096u) {
+        enc.set_pso(ps.p_fwht4096_f16);
+        for (uint32_t s = 0; s < n_seeds; ++s) {
+            enc.set_buf(0, x_buf, x_off);
+            enc.set_buf(1, signs.buf, signs.offset + (NSUInteger)s * 4096u * 4u);
+            enc.set_buf(2, z_buf, z_off + (NSUInteger)s * T * 4096u * 2u);
+            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+        }
+    }
+}
+
 static inline void enc_linear_rot_only(
     const M5Enc &enc,
     const M5PsoTable &ps,
@@ -567,7 +681,11 @@ static inline void enc_linear_rot_only(
 ) {
     if (w.kind == M5_LIN_LM6) {
         uint32_t n_seeds = w.aux ? w.aux : 1u;
-        enc_rotate_bf16_to_f32(enc, ps, T, w.K, n_seeds, x_buf, x_off, w.b3, rot_buf, rot_off);
+        if (will_use_nax8_lm6(ps, T, w)) {
+            enc_rotate_bf16_to_f16(enc, ps, T, w.K, n_seeds, x_buf, x_off, w.b3, rot_buf, rot_off);
+        } else {
+            enc_rotate_bf16_to_f32(enc, ps, T, w.K, n_seeds, x_buf, x_off, w.b3, rot_buf, rot_off);
+        }
     } else if (w.kind == M5_LIN_LM6_RAW || w.kind == M5_LIN_CERT5P1) {
         enc_rotate_bf16_to_f32(enc, ps, T, w.K, 1u, x_buf, x_off, w.b4, rot_buf, rot_off);
     }
@@ -582,22 +700,10 @@ static void enc_linear_body_bf16(
     id<MTLBuffer> y_buf, NSUInteger y_off,
     id<MTLBuffer> rot_buf, NSUInteger rot_off
 ) {
-    static const uint32_t nax8_min_t = []() -> uint32_t {
-        const char *e = getenv("LAMQ_M5_NAX8_MIN_T");
-        if (!e || !e[0]) return 6u;
-        int v = atoi(e);
-        return (v <= 0) ? 99u : (uint32_t)v;
-    }();
-    static const uint32_t nax8_lm6_min_t = []() -> uint32_t {
-        const char *e = getenv("LAMQ_M5_NAX8_LM6_MIN_T");
-        if (!e || !e[0]) return 6u;
-        int v = atoi(e);
-        return (v <= 0) ? 99u : (uint32_t)v;
-    }();
+    const uint32_t nax8_min_t = m5_nax8_min_t();
     M5Dims4 d{T, w.M, w.K, w.aux};
     if (w.kind == M5_LIN_LM6) {
-        if (T >= nax8_lm6_min_t && T <= 8u && w.aux2 != 0u && w.M >= 3072u && w.K >= 1536u
-            && (w.M & 63u) == 0u && (w.K & 63u) == 0u && ps.p_nax8_lm6_bf16 != nil) {
+        if (will_use_nax8_lm6(ps, T, w)) {
             enc.set_pso(ps.p_nax8_lm6_bf16);
             enc.set_buf(0, rot_buf, rot_off);
             enc.set_buf(1, w.b0);
@@ -606,7 +712,7 @@ static void enc_linear_body_bf16(
             enc.set_buf(4, w.b4);
             enc.set_buf(5, y_buf, y_off);
             enc.set_bytes(6, &d, sizeof(d));
-            enc.dispatch(MTLSizeMake(w.M / 64u, 1, 1), MTLSizeMake(128, 1, 1));
+            enc.dispatch(MTLSizeMake(w.M / 32u, 1, 1), MTLSizeMake(128, 1, 1));
             return;
         }
         // T=1..8: SG=4, RPS=2 -> 8 rows/TG (128 threads/TG, 150+ GB/s!), weights unpacked ONCE outside `t` loop!
@@ -791,6 +897,26 @@ static inline void enc_linear_bf16(
     enc_linear_body_bf16(enc, ps, T, w, x_buf, x_off, y_buf, y_off, rot_buf, rot_off);
 }
 
+static inline void enc_relu2_and_w2(
+    const M5Enc &enc,
+    const M5PsoTable &ps,
+    uint32_t T,
+    uint32_t hidden,
+    const WrappedLin &w2,
+    id<MTLBuffer> mid_buf, NSUInteger mid_off,
+    id<MTLBuffer> out_buf, NSUInteger out_off,
+    id<MTLBuffer> rot_buf, NSUInteger rot_off
+) {
+    uint32_t n_el = T * hidden;
+    enc.set_pso(ps.p_clamped_relu2);
+    enc.set_buf(0, mid_buf, mid_off);
+    enc.set_buf(1, mid_buf, mid_off);
+    enc.set_bytes(2, &n_el, sizeof(n_el));
+    enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+    enc.barrier();
+    enc_linear_bf16(enc, ps, T, w2, mid_buf, mid_off, out_buf, out_off, rot_buf, rot_off);
+}
+
 static void enc_linear_body_f32(
     const M5Enc &enc,
     const M5PsoTable &ps,
@@ -957,7 +1083,8 @@ static void enc_dsa_block(
     const DsaScratchLayout &sl,
     id<MTLBuffer> sparse_buf,
     id<MTLBuffer> out_buf, NSUInteger out_off,
-    bool kv_only = false
+    bool kv_only = false,
+    const uint16_t *tree_mask = nullptr
 ) {
     const uint32_t n_keys = pos + T;
     const bool is_sparse = (!kv_only && n_keys > index_topk && sparse_buf != nil);
@@ -1089,7 +1216,12 @@ static void enc_dsa_block(
         }
         if (nax_idx_pso) {
             uint32_t kpt = (n_keys >= 32768u) ? 256u : 64u;
-            M5NaxIndexParams np{pos, n_keys, stride, T, kpt};
+            M5NaxIndexParams np{};
+            np.pos0 = pos; np.n_keys = n_keys; np.stride = stride; np.T = T; np.keys_per_tg = kpt;
+            if (tree_mask) {
+                np.is_tree = 1u;
+                memcpy(np.tree_mask, tree_mask, 8u * sizeof(uint16_t));
+            }
             enc.set_pso(nax_idx_pso);
             enc.set_buf(0, scratch, sl.iq_off);
             enc.set_buf(1, cik);
@@ -1099,7 +1231,12 @@ static void enc_dsa_block(
             enc.set_bytes(5, &np, sizeof(np));
             enc.dispatch(MTLSizeMake((n_keys + kpt - 1u) / kpt, 1, 1), MTLSizeMake(128, 1, 1));
         } else {
-            M5IndexParams ip{pos, n_keys, stride, index_heads};
+            M5IndexParams ip{};
+            ip.pos0 = pos; ip.n_keys = n_keys; ip.stride = stride; ip.H = index_heads;
+            if (tree_mask) {
+                ip.is_tree = 1u;
+                memcpy(ip.tree_mask, tree_mask, 8u * sizeof(uint16_t));
+            }
             enc.set_pso(ps.p_index_u32[T]);
             enc.set_buf(0, scratch, sl.iq_off);
             enc.set_buf(1, cik);
@@ -1171,7 +1308,12 @@ static void enc_dsa_block(
     // Wave 5: 16-head shared-KV MQA (splits=8 for T<=2 -> 2x GPU occupancy on M6!)
     uint32_t est = is_sparse ? index_topk : n_keys;
     uint32_t splits = (est >= 512u) ? ((T <= 2u) ? 8u : 4u) : 1u;
-    M5MqaParams mp{pos, T, index_topk, is_sparse ? 1u : 0u, splits};
+    M5MqaParams mp{};
+    mp.pos0 = pos; mp.T = T; mp.topk = index_topk; mp.sparse = is_sparse ? 1u : 0u; mp.splits = splits;
+    if (tree_mask) {
+        mp.is_tree = 1u;
+        memcpy(mp.tree_mask, tree_mask, 8u * sizeof(uint16_t));
+    }
     if (splits == 1u) {
         enc.set_pso(fp8_kv ? ps.p_mqa_fp8_s1 : ps.p_mqa_bf16_s1);
         enc.set_buf(0, scratch, sl.q_off);
@@ -1237,7 +1379,7 @@ struct M5MtpEngine {
     uint32_t dim = 3072, heads = 16, head_dim = 256;
     uint32_t index_heads = 4, index_dim = 128, index_topk = 2048;
     uint32_t experts = 512, top_k = 10, latent = 768, expert_hidden = 4096;
-    bool fp8_kv = true, fp8_index = true;
+    bool fp8_kv = true, fp8_index = true, expert_is_mxfp4 = false;
     float norm_eps = 1e-5f, index_eps = 1e-6f;
 
     LamqBufRef mtp_norm_e, mtp_norm_h, mtp_norm;
@@ -1331,6 +1473,7 @@ extern "C" M5MtpEngine *m5_mtp_create(
         eng->expert_hidden = desc->expert_hidden;
         eng->fp8_kv = desc->fp8_kv != 0;
         eng->fp8_index = desc->fp8_index != 0;
+        eng->expert_is_mxfp4 = desc->expert_is_mxfp4 != 0;
         eng->norm_eps = desc->norm_eps;
         eng->index_eps = desc->index_eps;
 
@@ -1735,11 +1878,20 @@ extern "C" int m5_mtp_step(
             enc.set_buf(3, scratch, wts_off);
             enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(32, 1, 1));
 
-            enc.set_pso(eng->ps.p_qrot768);
-            enc.set_buf(0, scratch, lat_off);
-            enc.set_buf(1, eng->signs_768);
-            enc.set_buf(2, scratch, z1_off);
-            enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(64, 1, 1));
+            if (eng->expert_is_mxfp4) {
+                uint32_t nb1 = T * (eng->latent / 32u);
+                enc.set_pso(eng->ps.p_fp8_round_32);
+                enc.set_buf(0, scratch, lat_off);
+                enc.set_buf(1, scratch, z1_off);
+                enc.set_bytes(2, &nb1, sizeof(nb1));
+                enc.dispatch(MTLSizeMake((nb1 + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1));
+            } else {
+                enc.set_pso(eng->ps.p_qrot768);
+                enc.set_buf(0, scratch, lat_off);
+                enc.set_buf(1, eng->signs_768);
+                enc.set_buf(2, scratch, z1_off);
+                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(64, 1, 1));
+            }
 
             if (fused_kv) {
                 M5AppendParams pk{T, eng->head_dim, pos, 2u * eng->head_dim, 0u};
@@ -1792,15 +1944,25 @@ extern "C" int m5_mtp_step(
         M5AppendParams pik{T, eng->index_dim, pos, eng->index_dim, 0u};
 
         if (!is_sparse) {
-            // Wave C: rtr2_w1 || pack cik || MQA
-            enc.set_pso(eng->ps.p_rtr2_w1);
-            enc.set_buf(0, scratch, z1_off);
-            enc.set_buf(1, eng->expert_bank);
-            enc.set_buf(2, scratch, ids_off);
-            enc.set_buf(3, eng->fiber128_rtr2);
-            enc.set_buf(4, scratch, moe_h_off);
-            enc.set_bytes(5, &eng->top_k, sizeof(uint32_t));
-            enc.dispatch(MTLSizeMake(64u, routes, 1), MTLSizeMake(256, 1, 1));
+            // Wave C: expert_w1 (rtr2 or mxfp4) || pack cik || MQA
+            if (eng->expert_is_mxfp4) {
+                enc.set_pso(eng->ps.p_mxfp4_w1);
+                enc.set_buf(0, scratch, z1_off);
+                enc.set_buf(1, eng->expert_bank);
+                enc.set_buf(2, scratch, ids_off);
+                enc.set_buf(3, scratch, moe_h_off);
+                enc.set_bytes(4, &eng->top_k, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(64u, routes, 1), MTLSizeMake(256, 1, 1));
+            } else {
+                enc.set_pso(eng->ps.p_rtr2_w1);
+                enc.set_buf(0, scratch, z1_off);
+                enc.set_buf(1, eng->expert_bank);
+                enc.set_buf(2, scratch, ids_off);
+                enc.set_buf(3, eng->fiber128_rtr2);
+                enc.set_buf(4, scratch, moe_h_off);
+                enc.set_bytes(5, &eng->top_k, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(64u, routes, 1), MTLSizeMake(256, 1, 1));
+            }
 
             enc.set_pso(eng->ps.p_pack_fp8_append);
             enc.set_buf(0, scratch, sl.ik_nrm_off); enc.set_buf(1, cik); enc.set_buf(2, ciks);
@@ -1830,12 +1992,21 @@ extern "C" int m5_mtp_step(
             }
             enc.barrier();
 
-            // Wave D: qhad4096 || (mqa_reduce if splits > 1)
-            enc.set_pso(eng->ps.p_qhad4096);
-            enc.set_buf(0, scratch, moe_h_off);
-            enc.set_buf(1, eng->signs_4096);
-            enc.set_buf(2, scratch, z2_off);
-            enc.dispatch(MTLSizeMake(routes, 1, 1), MTLSizeMake(256, 1, 1));
+            // Wave D: qhad4096 / fp8_round_32 || (mqa_reduce if splits > 1)
+            if (eng->expert_is_mxfp4) {
+                uint32_t nb2 = routes * (eng->expert_hidden / 32u);
+                enc.set_pso(eng->ps.p_fp8_round_32);
+                enc.set_buf(0, scratch, moe_h_off);
+                enc.set_buf(1, scratch, z2_off);
+                enc.set_bytes(2, &nb2, sizeof(nb2));
+                enc.dispatch(MTLSizeMake((nb2 + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1));
+            } else {
+                enc.set_pso(eng->ps.p_qhad4096);
+                enc.set_buf(0, scratch, moe_h_off);
+                enc.set_buf(1, eng->signs_4096);
+                enc.set_buf(2, scratch, z2_off);
+                enc.dispatch(MTLSizeMake(routes, 1, 1), MTLSizeMake(256, 1, 1));
+            }
             if (splits > 1u) {
                 enc.set_pso(eng->ps.p_mqa_reduce);
                 enc.set_buf(0, scratch, sl.mqa_part_off);
@@ -1846,14 +2017,23 @@ extern "C" int m5_mtp_step(
             }
             enc.barrier();
 
-            // Wave E: rtr2_w2 || dsa.wo
-            enc.set_pso(eng->ps.p_rtr2_w2);
-            enc.set_buf(0, scratch, z2_off);
-            enc.set_buf(1, eng->expert_bank);
-            enc.set_buf(2, scratch, ids_off);
-            enc.set_buf(3, eng->fiber128_rtr2);
-            enc.set_buf(4, scratch, moe_y_off);
-            enc.dispatch(MTLSizeMake(24u, routes, 1), MTLSizeMake(256, 1, 1));
+            // Wave E: expert_w2 (rtr2 or mxfp4) || dsa.wo
+            if (eng->expert_is_mxfp4) {
+                enc.set_pso(eng->ps.p_mxfp4_w2);
+                enc.set_buf(0, scratch, z2_off);
+                enc.set_buf(1, eng->expert_bank);
+                enc.set_buf(2, scratch, ids_off);
+                enc.set_buf(3, scratch, moe_y_off);
+                enc.dispatch(MTLSizeMake(24u, routes, 1), MTLSizeMake(256, 1, 1));
+            } else {
+                enc.set_pso(eng->ps.p_rtr2_w2);
+                enc.set_buf(0, scratch, z2_off);
+                enc.set_buf(1, eng->expert_bank);
+                enc.set_buf(2, scratch, ids_off);
+                enc.set_buf(3, eng->fiber128_rtr2);
+                enc.set_buf(4, scratch, moe_y_off);
+                enc.dispatch(MTLSizeMake(24u, routes, 1), MTLSizeMake(256, 1, 1));
+            }
             enc_linear_bf16(enc, eng->ps, T, dw.wo, scratch, sl.mqa_out_off, scratch, attn_out_off, scratch, sl.rot_off);
             enc.barrier();
 
@@ -1880,16 +2060,26 @@ extern "C" int m5_mtp_step(
             enc_rmsnorm(enc, eng->ps, T, D, eng->norm_eps, scratch, x_off, eng->ffn_norm, scratch, fx_off);
             enc.barrier();
         } else {
-            // Sparse path (>2048 keys): overlap rtr2_w1/qhad/rtr2_w2/wsum_norm/up_proj with indexer + topk + MQA!
-            // Wave C: rtr2_w1 || pack cik || iq FP8 round
-            enc.set_pso(eng->ps.p_rtr2_w1);
-            enc.set_buf(0, scratch, z1_off);
-            enc.set_buf(1, eng->expert_bank);
-            enc.set_buf(2, scratch, ids_off);
-            enc.set_buf(3, eng->fiber128_rtr2);
-            enc.set_buf(4, scratch, moe_h_off);
-            enc.set_bytes(5, &eng->top_k, sizeof(uint32_t));
-            enc.dispatch(MTLSizeMake(64u, routes, 1), MTLSizeMake(256, 1, 1));
+            // Sparse path (>2048 keys): overlap expert_w1/prep/expert_w2/wsum_norm/up_proj with indexer + topk + MQA!
+            // Wave C: expert_w1 || pack cik || iq FP8 round
+            if (eng->expert_is_mxfp4) {
+                enc.set_pso(eng->ps.p_mxfp4_w1);
+                enc.set_buf(0, scratch, z1_off);
+                enc.set_buf(1, eng->expert_bank);
+                enc.set_buf(2, scratch, ids_off);
+                enc.set_buf(3, scratch, moe_h_off);
+                enc.set_bytes(4, &eng->top_k, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(64u, routes, 1), MTLSizeMake(256, 1, 1));
+            } else {
+                enc.set_pso(eng->ps.p_rtr2_w1);
+                enc.set_buf(0, scratch, z1_off);
+                enc.set_buf(1, eng->expert_bank);
+                enc.set_buf(2, scratch, ids_off);
+                enc.set_buf(3, eng->fiber128_rtr2);
+                enc.set_buf(4, scratch, moe_h_off);
+                enc.set_bytes(5, &eng->top_k, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(64u, routes, 1), MTLSizeMake(256, 1, 1));
+            }
 
             enc.set_pso(eng->ps.p_pack_fp8_append);
             enc.set_buf(0, scratch, sl.ik_nrm_off); enc.set_buf(1, cik); enc.set_buf(2, ciks);
@@ -1901,12 +2091,21 @@ extern "C" int m5_mtp_step(
             enc.dispatch(MTLSizeMake(T * eng->index_heads, 1, 1), MTLSizeMake(32, 1, 1));
             enc.barrier();
 
-            // Wave D: qhad4096 || index_u32
-            enc.set_pso(eng->ps.p_qhad4096);
-            enc.set_buf(0, scratch, moe_h_off);
-            enc.set_buf(1, eng->signs_4096);
-            enc.set_buf(2, scratch, z2_off);
-            enc.dispatch(MTLSizeMake(routes, 1, 1), MTLSizeMake(256, 1, 1));
+            // Wave D: qhad4096 / fp8_round_32 || index_u32
+            if (eng->expert_is_mxfp4) {
+                uint32_t nb2 = routes * (eng->expert_hidden / 32u);
+                enc.set_pso(eng->ps.p_fp8_round_32);
+                enc.set_buf(0, scratch, moe_h_off);
+                enc.set_buf(1, scratch, z2_off);
+                enc.set_bytes(2, &nb2, sizeof(nb2));
+                enc.dispatch(MTLSizeMake((nb2 + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1));
+            } else {
+                enc.set_pso(eng->ps.p_qhad4096);
+                enc.set_buf(0, scratch, moe_h_off);
+                enc.set_buf(1, eng->signs_4096);
+                enc.set_buf(2, scratch, z2_off);
+                enc.dispatch(MTLSizeMake(routes, 1, 1), MTLSizeMake(256, 1, 1));
+            }
 
             uint32_t stride = n_keys;
             id<MTLComputePipelineState> nax_idx_pso = nil;
@@ -1935,14 +2134,23 @@ extern "C" int m5_mtp_step(
             }
             enc.barrier();
 
-            // Wave E: rtr2_w2 || top-K
-            enc.set_pso(eng->ps.p_rtr2_w2);
-            enc.set_buf(0, scratch, z2_off);
-            enc.set_buf(1, eng->expert_bank);
-            enc.set_buf(2, scratch, ids_off);
-            enc.set_buf(3, eng->fiber128_rtr2);
-            enc.set_buf(4, scratch, moe_y_off);
-            enc.dispatch(MTLSizeMake(24u, routes, 1), MTLSizeMake(256, 1, 1));
+            // Wave E: expert_w2 || top-K
+            if (eng->expert_is_mxfp4) {
+                enc.set_pso(eng->ps.p_mxfp4_w2);
+                enc.set_buf(0, scratch, z2_off);
+                enc.set_buf(1, eng->expert_bank);
+                enc.set_buf(2, scratch, ids_off);
+                enc.set_buf(3, scratch, moe_y_off);
+                enc.dispatch(MTLSizeMake(24u, routes, 1), MTLSizeMake(256, 1, 1));
+            } else {
+                enc.set_pso(eng->ps.p_rtr2_w2);
+                enc.set_buf(0, scratch, z2_off);
+                enc.set_buf(1, eng->expert_bank);
+                enc.set_buf(2, scratch, ids_off);
+                enc.set_buf(3, eng->fiber128_rtr2);
+                enc.set_buf(4, scratch, moe_y_off);
+                enc.dispatch(MTLSizeMake(24u, routes, 1), MTLSizeMake(256, 1, 1));
+            }
 
             if (n_keys >= 16384u) {
                 constexpr uint32_t P = 32u, EQ_CAP = 8192u;
@@ -2032,16 +2240,10 @@ extern "C" int m5_mtp_step(
         // Shared FFN: sh_w1 -> clamped_relu2 -> sh_w2
         enc_linear_bf16(enc, eng->ps, T, eng->sh_w1, scratch, fx_off, scratch, sh_mid_off, scratch, sl.rot_off);
         enc.barrier();
-        {
-            uint32_t n_el = T * eng->expert_hidden;
-            enc.set_pso(eng->ps.p_clamped_relu2);
-            enc.set_buf(0, scratch, sh_mid_off);
-            enc.set_buf(1, scratch, sh_mid_off);
-            enc.set_bytes(2, &n_el, sizeof(n_el));
-            enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
-            enc.barrier();
-        }
-        enc_linear_bf16(enc, eng->ps, T, eng->sh_w2, scratch, sh_mid_off, scratch, sh_out_off, scratch, sl.rot_off);
+        enc_relu2_and_w2(
+            enc, eng->ps, T, eng->expert_hidden, eng->sh_w2,
+            scratch, sh_mid_off, scratch, sh_out_off, scratch, sl.rot_off
+        );
         enc.barrier();
 
         // 6. x += routed + shared; h_out = mtp_norm(x)
@@ -2898,6 +3100,93 @@ extern "C" int m5_target_commit_deltas(
     }
 }
 
+extern "C" int m5_target_commit_tree_path(
+    M5TargetEngine *eng,
+    uint32_t start_pos,
+    uint32_t count,
+    const uint32_t *path_nodes,
+    const M5GdpCacheViews *gdp_caches,
+    const M5DsaCacheViews *dsa_caches,
+    uint32_t n_blocks
+) {
+    if (!eng || !eng->delta_buf || !path_nodes || !gdp_caches || !dsa_caches || n_blocks != eng->blocks.size()) return -1;
+    if (count == 0u || count > 8u) return -1;
+    @autoreleasepool {
+        LamqMetalContext *ctx = eng->ctx;
+        LamqMtl4Pass pass;
+        if (!pass.begin(ctx, true)) return -5;
+        M5Enc enc{&pass, nil, true};
+        const uint32_t H = eng->linear_heads;
+        const uint32_t WD = H * 704u;
+
+        bool needs_dsa_compact = false;
+        if (count > 1u) {
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (path_nodes[i] != i) { needs_dsa_compact = true; break; }
+            }
+        }
+
+        // ALL 32 GDP layers + 8 DSA layers touch disjoint buffers -> 100% concurrent in 1 CB!
+        for (uint32_t bi = 0; bi < n_blocks; ++bi) {
+            const TargetBlock &tb = eng->blocks[bi];
+            if (!tb.is_dsa) {
+                if (tb.gdp_ordinal < 0 || tb.gdp_ordinal >= 64) continue;
+                LamqBufRef cw = wrap_view(ctx, gdp_caches[bi].window, true);
+                LamqBufRef cs = wrap_view(ctx, gdp_caches[bi].state, true);
+                if (!cw.buf || !cs.buf) continue;
+                NSUInteger lbase = (NSUInteger)tb.gdp_ordinal * eng->delta_layer_stride;
+
+                M5GdpPathParams ps{};
+                ps.count = count; ps.M = H;
+                memcpy(ps.path, path_nodes, count * sizeof(uint32_t));
+                enc.set_pso(eng->ps.p_gdp_replay_deltas_path);
+                enc.set_buf(0, cs);
+                enc.set_buf(1, eng->delta_buf, lbase + eng->off_d_flog);
+                enc.set_buf(2, eng->delta_buf, lbase + eng->off_d_klog);
+                enc.set_buf(3, eng->delta_buf, lbase + eng->off_d_elog);
+                enc.set_bytes(4, &ps, sizeof(ps));
+                enc.dispatch(MTLSizeMake(H, 1, 1), MTLSizeMake(256, 1, 1));
+
+                M5GdpPathParams pw{};
+                pw.count = count; pw.M = WD;
+                memcpy(pw.path, path_nodes, count * sizeof(uint32_t));
+                enc.set_pso(eng->ps.p_gdp_replay_window_path);
+                enc.set_buf(0, cw);
+                enc.set_buf(1, eng->delta_buf, lbase + eng->off_d_wlog);
+                enc.set_bytes(2, &pw, sizeof(pw));
+                enc.dispatch(MTLSizeMake((WD + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+            } else if (needs_dsa_compact) {
+                auto enc_compact = [&](const LamqBufRef &ref, uint32_t stride, bool is_u16) {
+                    if (!ref.buf || stride == 0u) return;
+                    M5DsaCompactParams cp{};
+                    cp.start_pos = start_pos; cp.count = count; cp.stride = stride;
+                    memcpy(cp.path, path_nodes, count * sizeof(uint32_t));
+                    enc.set_pso(is_u16 ? eng->ps.p_dsa_compact_u16 : eng->ps.p_dsa_compact_u8);
+                    enc.set_buf(0, ref);
+                    enc.set_bytes(1, &cp, sizeof(cp));
+                    enc.dispatch(MTLSizeMake((stride + 63u) / 64u, 1, 1), MTLSizeMake(64, 1, 1));
+                };
+                LamqBufRef ck  = wrap_view(ctx, dsa_caches[bi].k, true);
+                LamqBufRef cks = wrap_view(ctx, dsa_caches[bi].k_scale, true);
+                LamqBufRef cv  = wrap_view(ctx, dsa_caches[bi].v, true);
+                LamqBufRef cvs = wrap_view(ctx, dsa_caches[bi].v_scale, true);
+                LamqBufRef cik = wrap_view(ctx, dsa_caches[bi].ik, true);
+                LamqBufRef ciks = wrap_view(ctx, dsa_caches[bi].ik_scale, true);
+                enc_compact(ck, eng->head_dim, !eng->fp8_kv);
+                enc_compact(cv, eng->head_dim, !eng->fp8_kv);
+                if (eng->fp8_kv) {
+                    uint32_t kv_s = eng->head_dim / 128u;
+                    enc_compact(cks, kv_s, false);
+                    enc_compact(cvs, kv_s, false);
+                }
+                enc_compact(cik, eng->index_dim, false);
+                enc_compact(ciks, eng->index_dim / 128u, false);
+            }
+        }
+        return (pass.commit_and_wait() == 0) ? 0 : -10;
+    }
+}
+
 extern "C" int m5_target_step(
     M5TargetEngine *eng,
     uint32_t T_init,
@@ -2952,7 +3241,8 @@ extern "C" int m5_target_step(
             if (!arena_slab.buf) return -2;
         }
 
-        const bool save_delta = (run->save_delta != 0 && T_init >= 2u);
+        const bool is_tree = (run->is_tree != 0);
+        const bool save_delta = is_tree || (run->save_delta != 0 && T_init >= 2u);
         memset(eng->saved_delta_L_per_gdp, 0, sizeof(eng->saved_delta_L_per_gdp));
         if (save_delta) {
             if (!eng->ensure_delta_buf()) return -3;
@@ -3027,6 +3317,8 @@ extern "C" int m5_target_step(
         NSUInteger c5_cand_off    = alloc((size_t)kC5CandCap * 8u);
         NSUInteger c5_sval_off    = alloc((size_t)T_init * kC5PerTCap * 4u);
         NSUInteger c5_sid_off     = alloc((size_t)T_init * kC5PerTCap * 4u);
+        NSUInteger gdp_stk_win_off = is_tree ? alloc((size_t)2u * 3u * H * 704u * 2u) : 0u;
+        NSUInteger gdp_stk_st_off  = is_tree ? alloc((size_t)2u * H * 128u * 64u * 4u) : 0u;
 
         size_t rot_sz = (size_t)4u * T_init * std::max(D, 4096u) * 4u;
         DsaScratchLayout sl{};
@@ -3073,7 +3365,7 @@ extern "C" int m5_target_step(
         uint32_t T = T_init;
         bool use_la = use_arena && (run->use_lookahead != 0);
         bool use_c_pred = use_la && (run->use_c_pred != 0) && eng->arena_fns.prepare_la && eng->arena_fns.commit_la;
-        bool cur_mrsp = use_arena && (run->has_mrsp != 0) && save_delta && eng->arena_fns.check_absent && (T >= 2u);
+        bool cur_mrsp = !is_tree && use_arena && (run->has_mrsp != 0) && save_delta && eng->arena_fns.check_absent && (T >= 2u);
         float mrsp_probs[16];
         if (cur_mrsp) memcpy(mrsp_probs, run->mrsp_probs, T * sizeof(float));
         uint32_t mrsp_excl_misses[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -3244,31 +3536,61 @@ extern "C" int m5_target_step(
                 enc.barrier();
             }
 
-            M5GdpParams gp{T, H, save_delta ? 1u : 0u, qkv_stride};
-            if (save_delta && tb.gdp_ordinal >= 0 && tb.gdp_ordinal < 64) {
-                eng->saved_delta_L_per_gdp[tb.gdp_ordinal] = T;
+            if (is_tree) {
+                M5GdpTreeParams tp{};
+                tp.L = T; tp.H = H; tp.qkv_stride = qkv_stride;
+                memcpy(tp.parents, run->tree_parents, 8u);
+                memcpy(tp.child_counts, run->tree_child_counts, 8u);
+                if (tb.gdp_ordinal >= 0 && tb.gdp_ordinal < 64) {
+                    eng->saved_delta_L_per_gdp[tb.gdp_ordinal] = T;
+                }
+                NSUInteger lbase = (NSUInteger)tb.gdp_ordinal * eng->delta_layer_stride;
+                enc.set_pso(eng->ps.p_gdp_tree_step);
+                enc.set_buf(0, scratch, qkvg_off);
+                enc.set_buf(1, scratch, db_off);
+                enc.set_buf(2, tb.gdp_conv);
+                enc.set_buf(3, tb.gdp_a_log);
+                enc.set_buf(4, tb.gdp_dt_bias);
+                enc.set_buf(5, tb.gdp_o_norm);
+                enc.set_buf(6, gdp_win[bi]);
+                enc.set_buf(7, gdp_st[bi]);
+                enc.set_buf(8, scratch, gdp_z_off);
+                enc.set_buf(9, eng->delta_buf, lbase + eng->off_d_wlog);
+                enc.set_buf(10, eng->delta_buf, lbase + eng->off_d_flog);
+                enc.set_buf(11, eng->delta_buf, lbase + eng->off_d_klog);
+                enc.set_buf(12, eng->delta_buf, lbase + eng->off_d_elog);
+                enc.set_buf(13, scratch, gdp_stk_win_off);
+                enc.set_buf(14, scratch, gdp_stk_st_off);
+                enc.set_bytes(15, &tp, sizeof(tp));
+                enc.dispatch(MTLSizeMake(H, 1, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
+            } else {
+                M5GdpParams gp{T, H, save_delta ? 1u : 0u, qkv_stride};
+                if (save_delta && tb.gdp_ordinal >= 0 && tb.gdp_ordinal < 64) {
+                    eng->saved_delta_L_per_gdp[tb.gdp_ordinal] = T;
+                }
+                id<MTLBuffer> d_buf = save_delta ? eng->delta_buf : gdp_st[bi].buf;
+                NSUInteger lbase = save_delta ? (NSUInteger)tb.gdp_ordinal * eng->delta_layer_stride : 0u;
+                enc.set_pso(eng->ps.p_gdp_step);
+                enc.set_buf(0, scratch, qkvg_off);
+                enc.set_buf(1, scratch, db_off);
+                enc.set_buf(2, tb.gdp_conv);
+                enc.set_buf(3, tb.gdp_a_log);
+                enc.set_buf(4, tb.gdp_dt_bias);
+                enc.set_buf(5, tb.gdp_o_norm);
+                enc.set_buf(6, gdp_win[bi]);
+                enc.set_buf(7, gdp_st[bi]);
+                enc.set_buf(8, scratch, gdp_z_off);
+                enc.set_buf(9, d_buf, save_delta ? lbase + eng->off_d_wlog : 0u);
+                enc.set_buf(10, d_buf, save_delta ? lbase + eng->off_d_flog : 0u);
+                enc.set_buf(11, d_buf, save_delta ? lbase + eng->off_d_klog : 0u);
+                enc.set_buf(12, d_buf, save_delta ? lbase + eng->off_d_elog : 0u);
+                enc.set_buf(13, d_buf, save_delta ? lbase + eng->off_d_old_win : 0u);
+                enc.set_buf(14, d_buf, save_delta ? lbase + eng->off_d_old_state : 0u);
+                enc.set_bytes(15, &gp, sizeof(gp));
+                enc.dispatch(MTLSizeMake(H, 1, 1), MTLSizeMake(256, 1, 1));
+                enc.barrier();
             }
-            id<MTLBuffer> d_buf = save_delta ? eng->delta_buf : gdp_st[bi].buf;
-            NSUInteger lbase = save_delta ? (NSUInteger)tb.gdp_ordinal * eng->delta_layer_stride : 0u;
-            enc.set_pso(eng->ps.p_gdp_step);
-            enc.set_buf(0, scratch, qkvg_off);
-            enc.set_buf(1, scratch, db_off);
-            enc.set_buf(2, tb.gdp_conv);
-            enc.set_buf(3, tb.gdp_a_log);
-            enc.set_buf(4, tb.gdp_dt_bias);
-            enc.set_buf(5, tb.gdp_o_norm);
-            enc.set_buf(6, gdp_win[bi]);
-            enc.set_buf(7, gdp_st[bi]);
-            enc.set_buf(8, scratch, gdp_z_off);
-            enc.set_buf(9, d_buf, save_delta ? lbase + eng->off_d_wlog : 0u);
-            enc.set_buf(10, d_buf, save_delta ? lbase + eng->off_d_flog : 0u);
-            enc.set_buf(11, d_buf, save_delta ? lbase + eng->off_d_klog : 0u);
-            enc.set_buf(12, d_buf, save_delta ? lbase + eng->off_d_elog : 0u);
-            enc.set_buf(13, d_buf, save_delta ? lbase + eng->off_d_old_win : 0u);
-            enc.set_buf(14, d_buf, save_delta ? lbase + eng->off_d_old_state : 0u);
-            enc.set_bytes(15, &gp, sizeof(gp));
-            enc.dispatch(MTLSizeMake(H, 1, 1), MTLSizeMake(256, 1, 1));
-            enc.barrier();
 
             enc_linear_bf16(enc, eng->ps, T, tb.gdp_wo, scratch, gdp_z_off, scratch, mix_out_off, scratch, sl.rot_off);
         };
@@ -3400,7 +3722,8 @@ extern "C" int m5_target_step(
                         enc, eng->ps, T, run->pos, D, eng->head_dim, eng->index_dim, eng->index_heads, eng->index_topk,
                         eng->fp8_kv, eng->index_eps, tb.dsa, scratch, x_mix_off,
                         dsa_k[bi], dsa_ks[bi], dsa_v[bi], dsa_vs[bi], dsa_ik[bi], dsa_iks[bi],
-                        scratch, sl, sparse_buf, scratch, mix_out_off, false
+                        scratch, sl, sparse_buf, scratch, mix_out_off, false,
+                        is_tree ? run->tree_mask : nullptr
                     );
                 }
                 enc.barrier();
@@ -3420,16 +3743,10 @@ extern "C" int m5_target_step(
 
                     enc_linear_bf16(enc, eng->ps, T, tb.dense_w1, scratch, ffn_x_off, scratch, ffn_mid_off, scratch, sl.rot_off);
                     enc.barrier();
-                    {
-                        uint32_t n_el = T * tb.dense_w1.M;
-                        enc.set_pso(eng->ps.p_clamped_relu2);
-                        enc.set_buf(0, scratch, ffn_mid_off);
-                        enc.set_buf(1, scratch, ffn_mid_off);
-                        enc.set_bytes(2, &n_el, sizeof(n_el));
-                        enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
-                        enc.barrier();
-                    }
-                    enc_linear_bf16(enc, eng->ps, T, tb.dense_w2, scratch, ffn_mid_off, scratch, sh_out_off, scratch, sl.rot_off);
+                    enc_relu2_and_w2(
+                        enc, eng->ps, T, tb.dense_w1.M, tb.dense_w2,
+                        scratch, ffn_mid_off, scratch, sh_out_off, scratch, sl.rot_off
+                    );
                     enc.barrier();
 
                     enc.set_pso(eng->ps.p_res_write);
@@ -3534,7 +3851,8 @@ extern "C" int m5_target_step(
                     enc, eng->ps, T, run->pos, D, eng->head_dim, eng->index_dim, eng->index_heads, eng->index_topk,
                     eng->fp8_kv, eng->index_eps, tb.dsa, scratch, x_mix_off,
                     dsa_k[bi], dsa_ks[bi], dsa_v[bi], dsa_vs[bi], dsa_ik[bi], dsa_iks[bi],
-                    scratch, sl, sparse_buf, scratch, mix_out_off, false
+                    scratch, sl, sparse_buf, scratch, mix_out_off, false,
+                    is_tree ? run->tree_mask : nullptr
                 );
             }
             enc.barrier();
@@ -3560,16 +3878,10 @@ extern "C" int m5_target_step(
 
             enc_linear_bf16(enc, eng->ps, T, tb.sh_w1, scratch, ffn_x_off, scratch, ffn_mid_off, scratch, sl.rot_off);
             enc.barrier();
-            {
-                uint32_t n_el = T * eng->expert_hidden;
-                enc.set_pso(eng->ps.p_clamped_relu2);
-                enc.set_buf(0, scratch, ffn_mid_off);
-                enc.set_buf(1, scratch, ffn_mid_off);
-                enc.set_bytes(2, &n_el, sizeof(n_el));
-                enc.dispatch(MTLSizeMake((n_el + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
-                enc.barrier();
-            }
-            enc_linear_bf16(enc, eng->ps, T, tb.sh_w2, scratch, ffn_mid_off, scratch, sh_out_off, scratch, sl.rot_off);
+            enc_relu2_and_w2(
+                enc, eng->ps, T, eng->expert_hidden, tb.sh_w2,
+                scratch, ffn_mid_off, scratch, sh_out_off, scratch, sl.rot_off
+            );
 
             const bool gate_already_done = !pending_gate_cb.valid()
                 || (use_m4 && (pending_gate_cb.sig4 <= m4_completed_sig

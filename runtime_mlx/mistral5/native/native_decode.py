@@ -102,6 +102,7 @@ class M5MtpDesc(ctypes.Structure):
         ("ffn_norm", LamqPtrView),
         ("sh_w1", M5LinearDesc),
         ("sh_w2", M5LinearDesc),
+        ("expert_is_mxfp4", ctypes.c_int32),
         ("expert_bank", LamqPtrView),
         ("fiber128_rtr2", LamqPtrView),
         ("signs_768", LamqPtrView),
@@ -245,6 +246,10 @@ class M5TargetRunState(ctypes.Structure):
         ("cert_allow_prune", ctypes.c_int32),
         ("cert_log_margin", ctypes.c_float),
         ("extra_seeds", ctypes.c_int32 * 8),
+        ("is_tree", ctypes.c_int32),
+        ("tree_parents", ctypes.c_int8 * 8),
+        ("tree_child_counts", ctypes.c_uint8 * 8),
+        ("tree_mask", ctypes.c_uint16 * 8),
     ]
 
 
@@ -334,6 +339,11 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     lib.m5_target_step.restype = i32
     lib.m5_target_commit_deltas.argtypes = [vp, u32, ctypes.POINTER(M5GdpCacheViews), u32]
     lib.m5_target_commit_deltas.restype = i32
+    lib.m5_target_commit_tree_path.argtypes = [
+        vp, u32, u32, u32p,
+        ctypes.POINTER(M5GdpCacheViews), ctypes.POINTER(M5DsaCacheViews), u32,
+    ]
+    lib.m5_target_commit_tree_path.restype = i32
     lib.m5_target_sample_scratch.argtypes = [vp, ctypes.POINTER(LamqSampleCfg), f32p, u32p, f32p]
     lib.m5_target_sample_scratch.restype = i32
     lib.m5_target_verify_scratch.argtypes = [
@@ -712,7 +722,7 @@ def _ensure_dsa_cache_buffers(
 
 
 class Mistral5NativeMtpEngine:
-    """1-CB Pure Objective-C++ / Metal 4 pinned 1-layer `mtp_rtr2` drafter."""
+    """1-CB Pure Objective-C++ / Metal 4 pinned 1-layer `mtp_rtr2` / `mtp_stock` (MXFP4) drafter."""
 
     def __init__(
         self,
@@ -732,6 +742,8 @@ class Mistral5NativeMtpEngine:
         if self._lib is None or mtp_decoder is None:
             return
         c = mtp_decoder.c
+        expert_rate = mtp_decoder.bank.rates.get(0) if getattr(mtp_decoder, "bank", None) is not None else None
+        is_mxfp4 = expert_rate == "mxfp4"
         if (
             int(c.mtp_layers) != 1
             or int(c.heads) != 16
@@ -745,8 +757,8 @@ class Mistral5NativeMtpEngine:
             or not c.fp8_index
             or mtp_decoder.bank.cache is not None
             or mtp_decoder.bank.mixed
-            or mtp_decoder.bank.rates.get(0) != "rtr2"
-            or mtp_decoder.fiber128_rtr2 is None
+            or expert_rate not in ("rtr2", "mxfp4")
+            or (not is_mxfp4 and mtp_decoder.fiber128_rtr2 is None)
             or 0 not in mtp_decoder.bank.slabs
         ):
             return
@@ -827,10 +839,23 @@ class Mistral5NativeMtpEngine:
             ffn_norm=_view(w[p + "ffn_norm.weight"], owned, dtype=mx.bfloat16),
             sh_w1=sh_w1,
             sh_w2=sh_w2,
+            expert_is_mxfp4=1 if is_mxfp4 else 0,
             expert_bank=_view(mtp_decoder.bank.slabs[0], owned),
-            fiber128_rtr2=_view(mtp_decoder.fiber128_rtr2, owned, dtype=mx.float16),
-            signs_768=_view(metal._signs(768, 0), owned, dtype=mx.float32),
-            signs_4096=_view(metal._signs(4096, 0), owned, dtype=mx.float32),
+            fiber128_rtr2=(
+                LamqPtrView(0, 0)
+                if is_mxfp4
+                else _view(mtp_decoder.fiber128_rtr2, owned, dtype=mx.float16)
+            ),
+            signs_768=(
+                LamqPtrView(0, 0)
+                if is_mxfp4
+                else _view(metal._signs(768, 0), owned, dtype=mx.float32)
+            ),
+            signs_4096=(
+                LamqPtrView(0, 0)
+                if is_mxfp4
+                else _view(metal._signs(4096, 0), owned, dtype=mx.float32)
+            ),
             hot_embed_rows=hot_rows,
             hot_embed_table=hot_view,
             draft_vocab_size=dh_vocab,
@@ -1535,6 +1560,7 @@ class Mistral5NativeTargetEngine:
         extra_seeds: list[int] | None = None,
         cert_allow_prune: bool = True,
         cert_log_margin: float = 0.0,
+        spec_tree: Any | None = None,
     ) -> tuple[mx.array, Any]:
         """Run all 40 target blocks in pure ObjC++/Metal 4.
 
@@ -1602,8 +1628,16 @@ class Mistral5NativeTargetEngine:
         if extra_seeds:
             for k, sid in enumerate(extra_seeds[:8]):
                 run.extra_seeds[k] = int(sid)
+        if spec_tree is not None:
+            run.is_tree = 1
+            run.save_delta = 1
+            for k in range(min(t_init, 8)):
+                run.tree_parents[k] = int(spec_tree.parents[k])
+                run.tree_child_counts[k] = int(spec_tree.child_counts[k])
+                run.tree_mask[k] = int(spec_tree.tree_mask[k])
         if (
-            mrsp_probs is not None
+            spec_tree is None
+            and mrsp_probs is not None
             and save_delta
             and t_init >= 2
             and len(mrsp_probs) == t_init
@@ -1788,6 +1822,45 @@ class Mistral5NativeTargetEngine:
         )
         if rc != 0:
             raise RuntimeError(f"m5_target_commit_deltas failed (rc={rc})")
+
+    def step_tree_greedy(
+        self,
+        x: mx.array,
+        state: Any,
+        spec_tree: Any,
+    ) -> tuple[mx.array, list[int]]:
+        """Pure Metal 4 speculative tree verification + indirect Cert5p1 greedy argmax."""
+        return self.step(
+            x,
+            state,
+            save_delta=True,
+            score_mode=1,
+            extra_seeds=[int(t) for t in spec_tree.tokens[1:]],
+            cert_allow_prune=True,
+            cert_log_margin=0.0,
+            spec_tree=spec_tree,
+        )
+
+    def commit_tree_path(
+        self, state: Any, start_pos: int, path_nodes: list[int]
+    ) -> None:
+        """1-CB O(1) commit of accepted tree path across all 32 GDP layers + in-place DSA tails."""
+        cnt = len(path_nodes)
+        path_u32 = (ctypes.c_uint32 * cnt)(*(int(v) for v in path_nodes))
+        state.position = int(start_pos) + cnt
+        rc = int(
+            self._lib.m5_target_commit_tree_path(
+                self._ptr,
+                int(start_pos),
+                cnt,
+                path_u32,
+                self._gdp_views,
+                self._dsa_views,
+                len(self._blocks),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"m5_target_commit_tree_path failed (rc={rc})")
 
     def close(self) -> None:
         if self._ptr is not None and self._lib is not None:

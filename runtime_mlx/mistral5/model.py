@@ -793,17 +793,18 @@ class _Arena:
         self.owners[pos] = key
         return self.host[pos : pos + words]
 
-    def borrow_prefill_bufs(self, prefill_limit):
-        """Borrow two contiguous staging views from unused pages in `self.slab`.
+    def borrow_prefill_bufs(self, prefill_limit, n_bufs: int = 2):
+        """Borrow `n_bufs` contiguous staging views from unused pages in `self.slab` (or allocate).
 
         While borrowed during prefill, `_borrowed_bytes` trims `try_admit`'s ceiling
         so admission never exhausts pages. Releasing restores the pages for decode.
         """
+        n_bufs = max(2, int(n_bufs))
         self.release_lookahead()
         if self.slab is not None and self.slots is None and self.width > 0:
             page_bytes = self.width * 4
             pages_per_buf = (prefill_limit + page_bytes - 1) // page_bytes
-            need = 2 * pages_per_buf
+            need = n_bufs * pages_per_buf
             total_pages = int(self.slab.shape[0])
             borrowed_bytes = need * page_bytes
             min_used_headroom = self.used + max(0, len(self.free) - 1) * page_bytes
@@ -815,13 +816,13 @@ class _Arena:
                 free_set = set(self.pages)
                 runs = []
                 p = 0
-                while p + pages_per_buf <= total_pages and len(runs) < 2:
+                while p + pages_per_buf <= total_pages and len(runs) < n_bufs:
                     if all((p + k) in free_set for k in range(pages_per_buf)):
                         runs.append((p, p + pages_per_buf))
                         p += pages_per_buf
                     else:
                         p += 1
-                if len(runs) == 2:
+                if len(runs) == n_bufs:
                     borrowed = []
                     bufs = []
                     for a, b in runs:
@@ -845,10 +846,7 @@ class _Arena:
                             self.pages.append(pg)
 
                     return bufs, release
-        bufs = [
-            mx.empty(prefill_limit // 4, mx.uint32),
-            mx.empty(prefill_limit // 4, mx.uint32),
-        ]
+        bufs = [mx.empty(prefill_limit // 4, mx.uint32) for _ in range(n_bufs)]
         mx.eval(bufs)
         return bufs, (lambda: None)
 
@@ -1633,9 +1631,10 @@ class _Bank:
             batches.append((batch, used))
 
         layer_quota = cache.layer_quota(akey)
-        ubc_quota = cache.ubc_layer_quota(akey)
+        use_ubc = os.environ.get("LAMQ_M5_PREFILL_UBC", "0") == "1"
+        ubc_quota = cache.ubc_layer_quota(akey) if use_ubc else 0
         fd_dir = self.fds[layer]
-        fd_ubc = self.ubc_fds.get(layer, fd_dir)
+        fd_ubc = self.ubc_fds.get(layer, fd_dir) if use_ubc else fd_dir
         cache.layer_routes[akey] += float(counts.sum())
         admit_set = None
         ubc_set: set[int] = set()
@@ -1688,11 +1687,10 @@ class _Bank:
                     start = k + 1
             return jobs
 
+        nb = len(buffers)
         pending = []
-        if batches:
-            pending.append(submit(batches[0][0], buffers[0]))
-            if len(batches) > 1:
-                pending.append(submit(batches[1][0], buffers[1]))
+        for bi in range(min(nb, len(batches))):
+            pending.append(submit(batches[bi][0], buffers[bi]))
 
         def cleanup():
             if pending:
@@ -1719,7 +1717,7 @@ class _Bank:
                     for job in pending[0]:
                         job.result()
                     pending.pop(0)
-                    buf = buffers[k % 2]
+                    buf = buffers[k % nb]
                     cache.transferred += n
                     cache.reads += len(batch)
                     if cache.used < cache.capacity and (
@@ -1738,12 +1736,150 @@ class _Bank:
                             )
                     subset = np.asarray([row[0] for row in batch])
                     yield describe(subset, buf, [row[2] // 4 for row in batch])
-                    if k + 2 < len(batches):
-                        pending.append(submit(batches[k + 2][0], buf))
+                    if k + nb < len(batches):
+                        pending.append(submit(batches[k + nb][0], buf))
             finally:
                 cleanup()
 
         return load_stream, cleanup
+
+    def start_prefill_eager(self, layer, buffers, limit):
+        """Pre-kick sequential F_NOCACHE reads for all non-hot experts of `layer` before routing.
+
+        Overlaps External NVMe streaming across the prior layer's `combine + shared_experts + up_proj`
+        and the current layer's `mixer` + `hits`, then binds exact routed `(experts, counts)` cleanly.
+        """
+        cache = self.cache
+        akey = self.layer_base + layer
+        sizes = self.sizes[layer]
+        starts = self.file_offsets.get(layer)
+        rates = self.rates[layer]
+        fd_dir = self.fds[layer]
+
+        misses = [e for e in range(self.experts) if (akey, e) not in cache.hot]
+        batches = []
+        if misses:
+            batch, used = [], 0
+            for e in misses:
+                n = sizes[e] if self.mixed else sizes
+                pos = starts[e] if self.mixed else e * n
+                if used and used + n > limit:
+                    batches.append((batch, used))
+                    batch, used = [], 0
+                batch.append((e, pos, used, n))
+                used += n
+            batches.append((batch, used))
+
+        def submit(batch, buf):
+            host = np.asarray(buf)
+            start = 0
+            jobs = []
+            for k, (_, pos, dst, n) in enumerate(batch):
+                nxt_same = (k + 1 < len(batch)) and (batch[k + 1][1] == pos + n)
+                if not nxt_same:
+                    _, origin, first, _ = batch[start]
+                    view = host[first // 4 : (dst + n) // 4]
+                    jobs.append(cache.pool.submit(_read_into, fd_dir, origin, view))
+                    start = k + 1
+            return jobs
+
+        nb = len(buffers)
+        pending = []
+        for bi in range(min(nb, len(batches))):
+            pending.append(submit(batches[bi][0], buffers[bi]))
+
+        def cleanup():
+            if pending:
+                wait([job for group in pending for job in group])
+                pending.clear()
+
+        def bind(ids):
+            flat = np.asarray(ids).reshape(-1)
+            experts, counts = np.unique(flat, return_counts=True)
+            exp_list = experts.tolist()
+            exp_to_j = {int(e): j for j, e in enumerate(exp_list)}
+            hits = [j for j, e in enumerate(exp_list) if (akey, int(e)) in cache.hot]
+            n_misses_routed = len(exp_list) - len(hits)
+
+            layer_quota = cache.layer_quota(akey)
+            cache.layer_routes[akey] += float(counts.sum())
+            admit_set = None
+            if layer_quota is not None and cache.layer_used[akey] < layer_quota:
+                order_idx = sorted(
+                    range(len(experts)),
+                    key=lambda j: -(
+                        (float(counts[j]) + 0.5)
+                        * (1.0 + _KNAPSACK_LATENCY_BYTES / (sizes[int(experts[j])] if self.mixed else sizes))
+                    ),
+                )
+                admit_set = set()
+                q_used = cache.layer_used[akey]
+                for j in order_idx:
+                    e = int(experts[j])
+                    cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+                    if (akey, e) in cache.hot:
+                        continue
+                    sz = sizes[e] if self.mixed else sizes
+                    if q_used + sz <= layer_quota:
+                        admit_set.add(e)
+                        q_used += sz
+            else:
+                for j in range(len(experts)):
+                    e = int(experts[j])
+                    cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+
+            def load_stream(_experts, _counts):
+                def describe(subset, slab, words):
+                    if not self.mixed:
+                        return subset, slab, np.asarray(words)
+                    blocks = mx.array([_blocks(pos) for pos in words], mx.uint32)
+                    rate_ids = mx.array([rates[experts[j]] for j in subset], mx.uint8)
+                    return subset, (slab, blocks, rate_ids), np.arange(len(subset))
+
+                cache.hits += int(counts.sum()) - n_misses_routed
+                cache.misses += n_misses_routed
+                if hits:
+                    words = [cache.offsets[akey, int(experts[j])] for j in hits]
+                    yield describe(np.asarray(hits), cache.slab, words)
+                if not batches:
+                    return
+                try:
+                    for k, (batch, n) in enumerate(batches):
+                        for job in pending[0]:
+                            job.result()
+                        pending.pop(0)
+                        buf = buffers[k % nb]
+                        cache.transferred += n
+                        cache.reads += len(batch)
+                        routed_rows = [
+                            (exp_to_j[e], e, dst, size)
+                            for (e, _, dst, size) in batch
+                            if e in exp_to_j
+                        ]
+                        if routed_rows and cache.used < cache.capacity and (
+                            cache.slots is None or len(cache.hot) < cache.slots
+                        ):
+                            host = np.asarray(buf)
+                            for _, e, dst, size in routed_rows:
+                                if admit_set is not None and e not in admit_set:
+                                    continue
+                                cache.try_admit(
+                                    (akey, e),
+                                    size,
+                                    host[dst // 4 : (dst + size) // 4],
+                                    quota=layer_quota,
+                                )
+                        if routed_rows:
+                            subset = np.asarray([r[0] for r in routed_rows])
+                            yield describe(subset, buf, [r[2] // 4 for r in routed_rows])
+                        if k + nb < len(batches):
+                            pending.append(submit(batches[k + nb][0], buf))
+                finally:
+                    cleanup()
+
+            return load_stream
+
+        return bind, cleanup
 
     def prefetch(self, i, ids, *, offsets=False):
         if self.cache is None:
@@ -3914,11 +4050,12 @@ class _Decoder(_Linears):
         n_slabs = len(slab_ranges)
         slabs: list[mx.array | None] = [None] * n_slabs
 
-        pipe_depth = 2 if os.environ.get("LAMQ_M5_PEBBLE_DEPTH", "1") == "2" else 1
+        pipe_depth = 2 if os.environ.get("LAMQ_M5_PEBBLE_DEPTH", "2") == "2" else 1
         stream_prefill = t > 8 and self.bank.cache is not None
         from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 
-        low_ram = apple_silicon_memory_bytes() <= HIGH_RAM_BYTES
+        total_ram = apple_silicon_memory_bytes()
+        low_ram = total_ram <= HIGH_RAM_BYTES
         prev_cache_limit = (
             mx.set_cache_limit(64 << 20)
             if (low_ram and mx.default_device() == mx.gpu)
@@ -3935,15 +4072,41 @@ class _Decoder(_Linears):
             if low_ram and page_bytes >= (24 << 20) and prefill_limit > page_bytes:
                 prefill_limit = page_bytes
             prefill_limit = max(prefill_limit, max_rec)
+            nb_env = os.environ.get("LAMQ_M5_PREFILL_BUFS", "").strip()
+            if nb_env.isdigit() and int(nb_env) >= 2:
+                n_bufs = int(nb_env)
+            elif total_ram <= (18 << 30):
+                n_bufs = 2
+            elif t <= 4096:
+                n_bufs = 8
+            elif (base + t) <= 65536:
+                n_bufs = 12
+            elif (base + t) <= 131072:
+                n_bufs = 10
+            else:
+                n_bufs = 6
             prefill_bufs, release_bufs = self.bank.cache.borrow_prefill_bufs(
-                prefill_limit
+                prefill_limit, n_bufs=n_bufs
             )
 
         has_shared_idx = any(s == "share" for s in c.sharing)
         indices = [None] * n_slabs
         active_cleanup = None
+        eager_next = None
+        use_eager = (
+            stream_prefill
+            and t >= 2048
+            and os.environ.get("LAMQ_M5_EAGER_PREFILL", "1") != "0"
+        )
         blocks = c.blocks
         n_blocks = len(blocks)
+        next_moe_layer = [None] * n_blocks
+        _nxt_m = None
+        for _bi in range(n_blocks - 1, -1, -1):
+            next_moe_layer[_bi] = _nxt_m
+            if blocks[_bi][2] == "E":
+                _nxt_m = blocks[_bi][0]
+        first_moe_layer = _nxt_m
         next_route = None
 
         def get_slab(j: int) -> mx.array:
@@ -3958,6 +4121,11 @@ class _Decoder(_Linears):
             return arr
 
         try:
+            if use_eager and first_moe_layer is not None and self.bank.slabs.get(first_moe_layer) is None:
+                ebind, eclean = self.bank.start_prefill_eager(
+                    first_moe_layer, prefill_bufs, prefill_limit
+                )
+                eager_next = (first_moe_layer, ebind, eclean)
             for b_idx, (i, kind, ffn) in enumerate(blocks):
                 p = f"layers.{i}."
                 p_attn = f"layers.{i}.attention"
@@ -3992,9 +4160,17 @@ class _Decoder(_Linears):
                         route = next_route
                         next_route = None
                     if stream_prefill and route[3] is None:
-                        load_gen, active_cleanup = self.bank.start_prefill(
-                            i, route[1], prefill_bufs, prefill_limit
-                        )
+                        if eager_next is not None and eager_next[0] == i:
+                            _, ebind, active_cleanup = eager_next
+                            eager_next = None
+                            load_gen = ebind(route[1])
+                        else:
+                            if eager_next is not None:
+                                eager_next[2]()
+                                eager_next = None
+                            load_gen, active_cleanup = self.bank.start_prefill(
+                                i, route[1], prefill_bufs, prefill_limit
+                            )
 
                 fuse_next_in_mixer = (ffn != "E") and nxt_is_moe
                 if fuse_next_in_mixer:
@@ -4106,6 +4282,18 @@ class _Decoder(_Linears):
                             active_cleanup()
                             active_cleanup = None
 
+                    nm_i = next_moe_layer[b_idx]
+                    if (
+                        use_eager
+                        and nm_i is not None
+                        and eager_next is None
+                        and self.bank.slabs.get(nm_i) is None
+                    ):
+                        ebind, eclean = self.bank.start_prefill_eager(
+                            nm_i, prefill_bufs, prefill_limit
+                        )
+                        eager_next = (nm_i, ebind, eclean)
+
                     if nxt_is_moe:
                         nxt_lat_p, nxt_id_p, nxt_wt_p = [], [], []
 
@@ -4191,6 +4379,9 @@ class _Decoder(_Linears):
         finally:
             if active_cleanup is not None:
                 active_cleanup()
+            if eager_next is not None:
+                eager_next[2]()
+                eager_next = None
             del prefill_bufs
             release_bufs()
             if prev_cache_limit is not None:
@@ -5162,65 +5353,75 @@ class M5RuntimeMLX:
             draft.min_capacity = max(draft.min_capacity, target_cap)
         checkpoint = checkpoint_prefix if prompt_cache is not None else None
         use_pebble = os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
-        for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
-            span_len = end - start
-            if span_len > 8 and use_pebble:
-                last_box = [last]
+        from ..common.native_metal import mlx_prefill_wired_scope
 
-                def _emb_slab(s0, s1, st=start):
-                    if features is not None:
-                        return features[:, st + s0 : st + s1]
-                    return self.embed([prompt[st + s0 : st + s1]])
+        with mlx_prefill_wired_scope(
+            len(prompt) - cached,
+            total_seq=len(prompt),
+            native_engines=(
+                getattr(self.target, "_native_target", None),
+                getattr(self.mtp, "_native_mtp", None) if self.mtp is not None else None,
+            ),
+        ):
+            for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
+                span_len = end - start
+                if span_len > 8 and use_pebble:
+                    last_box = [last]
 
-                def _on_readout(s0, s1, hj):
+                    def _emb_slab(s0, s1, st=start):
+                        if features is not None:
+                            return features[:, st + s0 : st + s1]
+                        return self.embed([prompt[st + s0 : st + s1]])
+
+                    def _on_readout(s0, s1, hj):
+                        if use_mtp:
+                            prev_h = last_box[0]
+                            if prev_h is not None:
+                                ej = _emb_slab(s0, s1)
+                                h_in = mx.concatenate([prev_h, hj[:, :-1]], axis=1)
+                                self.mtp.kv_only_step(ej, h_in, draft)
+                                del ej, h_in
+                            elif (s1 - s0) > 1:
+                                ej = _emb_slab(s0 + 1, s1)
+                                self.mtp.kv_only_step(ej, hj[:, :-1], draft)
+                                del ej
+                        last_box[0] = mx.array(hj[:, -1:])
+                        mx.eval(last_box[0], draft.cache)
+
+                    self.target.run_pebble(
+                        span_len,
+                        state,
+                        embed_slab=_emb_slab,
+                        on_readout_slab=_on_readout,
+                        last_only=True,
+                    )
+                    last = last_box[0]
+                    mx.eval(last, state.cache, draft.cache)
+                else:
+                    x = (
+                        self.embed([prompt[start:end]])
+                        if features is None
+                        else features[:, start:end]
+                    )
+                    h = self.target.run(x, state)
                     if use_mtp:
-                        prev_h = last_box[0]
-                        if prev_h is not None:
-                            ej = _emb_slab(s0, s1)
-                            h_in = mx.concatenate([prev_h, hj[:, :-1]], axis=1)
-                            self.mtp.kv_only_step(ej, h_in, draft)
-                            del ej, h_in
-                        elif (s1 - s0) > 1:
-                            ej = _emb_slab(s0 + 1, s1)
-                            self.mtp.kv_only_step(ej, hj[:, :-1], draft)
-                            del ej
-                    last_box[0] = mx.array(hj[:, -1:])
-                    mx.eval(last_box[0], draft.cache)
-
-                self.target.run_pebble(
-                    span_len,
-                    state,
-                    embed_slab=_emb_slab,
-                    on_readout_slab=_on_readout,
-                    last_only=True,
-                )
-                last = last_box[0]
-                mx.eval(last, state.cache, draft.cache)
-            else:
-                x = (
-                    self.embed([prompt[start:end]])
-                    if features is None
-                    else features[:, start:end]
-                )
-                h = self.target.run(x, state)
-                if use_mtp:
-                    # The first unseen token follows the final *cached* target row.
-                    if last is not None:
-                        self.mtp.kv_only_step(
-                            x, mx.concatenate([last, h[:, :-1]], axis=1), draft
-                        )
-                    elif end > 1:
-                        self.mtp.kv_only_step(x[:, 1:], h[:, :-1], draft)
-                last = mx.array(h[:, -1:])
-                mx.eval(last, state.cache, draft.cache)
-            if use_live_kv:
-                state.compress_cold_kv()
-                if use_mtp:
-                    draft.compress_cold_kv()
-            if prompt_cache is not None and end in (checkpoint, len(prompt)):
-                prompt_cache.store(
-                    prompt[:end], Prefix(state.snapshot(), last, draft.snapshot())
-                )
+                        # The first unseen token follows the final *cached* target row.
+                        if last is not None:
+                            self.mtp.kv_only_step(
+                                x, mx.concatenate([last, h[:, :-1]], axis=1), draft
+                            )
+                        elif end > 1:
+                            self.mtp.kv_only_step(x[:, 1:], h[:, :-1], draft)
+                    last = mx.array(h[:, -1:])
+                    mx.eval(last, state.cache, draft.cache)
+                if use_live_kv:
+                    state.compress_cold_kv()
+                    if use_mtp:
+                        draft.compress_cold_kv()
+                if prompt_cache is not None and end in (checkpoint, len(prompt)):
+                    prompt_cache.store(
+                        prompt[:end], Prefix(state.snapshot(), last, draft.snapshot())
+                    )
         if self.cache is not None and len(prompt) >= 64:
             self.cache.rebalance_hot()
         return last, state, draft, cached

@@ -7668,8 +7668,9 @@ def index_topk(q, keys, weights, position, topk, *, cursor=None, tree_mask=None)
         and os.environ.get("LAMQ_M5_TILED_INDEXER", "1") != "0"
     )
     if use_tiled_mpp:
-        # Zero-score-buffer key-tiled MPP FlashIndexer: constant ~10 MB scratch even at 512K-1M!
-        chunk = max(1, min(64, 64 // max(1, b)))
+        # Zero-score-buffer key-tiled MPP FlashIndexer: chunk=256/512 cuts key DRAM & host syncs 4-8x.
+        chunk_cap = int(os.environ.get("LAMQ_M5_INDEX_CHUNK", "256"))
+        chunk = max(1, min(chunk_cap, chunk_cap // max(1, b)))
         parts = []
         for start in range(0, t, chunk):
             end = min(start + chunk, t)

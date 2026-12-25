@@ -1210,11 +1210,24 @@ def _mpp_index_hist_prefill_kernel():
                 uint bits = as_type<uint>(my_score);
                 if (bits == 0x80000000u) bits = 0u;
                 uint key = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-                uint b11 = (j < n_keys) ? (key >> 21u) : 0u;
+                bool valid = (j < n_keys);
+                uint b11 = valid ? (key >> 21u) : 0u;
                 uint bmax = simd_max(b11);
                 if (lane == 0u) blk_max[ulong(row) * n_blks + blk_id] = ushort(bmax);
-                if (j < n_keys) {
-                    atomic_fetch_add_explicit(a_hist + ulong(row) * 2048ul + b11, 1u, memory_order_relaxed);
+                uint v_mask = uint(simd_vote::vote_t(simd_ballot(valid)));
+                if (v_mask == 0u) continue;
+                uint bmin = simd_min(valid ? b11 : 0xFFFFu);
+                device atomic_uint* h_row = a_hist + ulong(row) * 2048ul;
+                if (bmin == bmax) {
+                    if (lane == 0u) atomic_fetch_add_explicit(h_row + bmax, popcount(v_mask), memory_order_relaxed);
+                } else {
+                    uint z_mask = uint(simd_vote::vote_t(simd_ballot(valid && b11 == 1024u)));
+                    if (z_mask && lane == 0u) atomic_fetch_add_explicit(h_row + 1024u, popcount(z_mask), memory_order_relaxed);
+                    uint n_mask = uint(simd_vote::vote_t(simd_ballot(valid && b11 == 0u)));
+                    if (n_mask && lane == 0u) atomic_fetch_add_explicit(h_row + 0u, popcount(n_mask), memory_order_relaxed);
+                    if (valid && b11 != 1024u && b11 != 0u) {
+                        atomic_fetch_add_explicit(h_row + b11, 1u, memory_order_relaxed);
+                    }
                 }
             }
             if (t_base + T_PACK < t_len) threadgroup_barrier(mem_flags::mem_threadgroup);

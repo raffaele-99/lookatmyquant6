@@ -88,9 +88,10 @@ typedef struct {
     M5LinearDesc sh_w1;
     M5LinearDesc sh_w2;
 
-    /* Pinned 512-expert rtr2 bank + Fiber128 LUT + RHT signs */
-    LamqPtrView expert_bank;      /* uint32 [512, 395648] */
-    LamqPtrView fiber128_rtr2;    /* half [8192, 8] */
+    /* Pinned 512-expert rtr2 or mxfp4 bank + Fiber128 LUT + RHT signs */
+    int32_t     expert_is_mxfp4;  /* 0 = rtr2 (Fiber128), 1 = mxfp4 (mtp_stock) */
+    LamqPtrView expert_bank;      /* uint32 [512, 395648] (rtr2) or [512, 835584] (mxfp4) */
+    LamqPtrView fiber128_rtr2;    /* half [8192, 8] (unused when expert_is_mxfp4=1) */
     LamqPtrView signs_768;        /* float [768] */
     LamqPtrView signs_4096;       /* float [4096] */
 
@@ -246,6 +247,11 @@ typedef struct {
     int32_t cert_allow_prune;  /* 1 = allow Cert5p1 pruning (greedy or min_p>0 with top_p==1) */
     float   cert_log_margin;   /* <= 0.0f: temp*log(min_p) for min_p pruning, 0.0f for greedy */
     int32_t extra_seeds[8];    /* per-token extra seed token IDs (<0 = none; guesses[t] during verify) */
+    /* Optional DFS speculative tree verification (T <= 8, max_stack <= 2) */
+    int32_t  is_tree;
+    int8_t   tree_parents[8];
+    uint8_t  tree_child_counts[8];
+    uint16_t tree_mask[8];
 } M5TargetRunState;
 
 /* =========================================================================
@@ -355,6 +361,17 @@ int m5_target_commit_deltas(
     M5TargetEngine *eng,
     uint32_t count,
     const M5GdpCacheViews *gdp_caches,
+    uint32_t n_blocks
+);
+
+/* 1-CB O(1) commit of accepted tree path `path_nodes[0..count-1]` across all 32 GDP layers + 8 DSA tails. */
+int m5_target_commit_tree_path(
+    M5TargetEngine *eng,
+    uint32_t start_pos,
+    uint32_t count,
+    const uint32_t *path_nodes,
+    const M5GdpCacheViews *gdp_caches,
+    const M5DsaCacheViews *dsa_caches,
     uint32_t n_blocks
 );
 
