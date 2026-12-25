@@ -530,7 +530,7 @@ def _draft_block_native_mtp(
                 scaled_row = row.astype(np.float64) * inv_t_g if inv_t_g != 1.0 else row.astype(np.float64)
                 cv = float(scaled_row[short_local_idx])
                 rk = int(np.sum(scaled_row > cv))
-                if rk == 0:
+                if rk == 0 and not sampling:
                     ok = True
                 elif rk < 3:
                     m_val = float(scaled_row.max()) if sampling else float(scaled_row[l1])

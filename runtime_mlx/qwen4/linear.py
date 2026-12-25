@@ -705,8 +705,16 @@ class PackedQwen4LMHeadMLX:
         # Certified 4+1 in-place bitplane split on `lm5` tail buckets (`b8..b11`, 0 B extra weight RAM!):
         # Keeps buckets `b0..b7` (top 16,660 tokens, 25.6 MB) in exact `DenseStage` and splits tail `lm5`
         # buckets into coalesced 4-bit `hi4` + 1-bit `lo1` + FP16 `r2_norm` (+0.44 MB).
+        # Pure MLX runs unpruned `T=1`-per-TG tail passes, so default ON only when native Metal 4 is enabled.
+        _cert_env = os.environ.get("LAMQ_QWEN4_CERT4P1")
+        if _cert_env is None:
+            from ..common.native_metal import native_metal_enabled
+
+            _cert_want = native_metal_enabled()
+        else:
+            _cert_want = _cert_env.strip().lower() not in ("0", "false", "no", "off")
         use_cert4p1 = (
-            os.environ.get("LAMQ_QWEN4_CERT4P1", "1").strip().lower() not in ("0", "false", "no", "off")
+            _cert_want
             and mx.default_device() == mx.gpu
             and self.D == 2048
             and len(self.buckets) >= 9

@@ -60,7 +60,7 @@ def mlx_prefill_wired_scope(
     contexts (`>= 48K` tokens) keeps 64K-256K prefills swap-free while preserving OS page cache
     residency (e.g. `ple_ngram.bin`) at 4K-32K and keeping Metal 4 decode at peak speed.
     """
-    if length < 256:
+    if length < 256 or max(int(length), int(total_seq)) < 49152:
         yield
         return
     for eng in native_engines:
@@ -69,9 +69,6 @@ def mlx_prefill_wired_scope(
                 eng.suspend_residency()
             except Exception:
                 pass
-    if max(int(length), int(total_seq)) < 49152:
-        yield
-        return
     prev_wired = None
     try:
         ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)

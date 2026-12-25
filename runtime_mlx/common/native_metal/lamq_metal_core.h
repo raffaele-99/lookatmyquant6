@@ -224,12 +224,12 @@ struct LamqMetalContext {
     uint64_t uniform_gpu = 0;
     size_t uniform_cap = 0;
     size_t uniform_off = 0;
+    std::vector<id<MTLBuffer>> retired_uniform_bufs;
     std::unordered_set<const void *> res_static_seen;
     std::unordered_set<const void *> res_dynamic_seen;
     bool res_static_dirty = false;
     bool res_dynamic_dirty = false;
     bool residency_attached = false;
-    bool residency_requested = false;
 
     /* Dedicated static scratch buffer for GPU sampling / verification (~2.5 MB, allocated lazily once) */
     id<MTLBuffer> sample_scratch_buf = nil;
@@ -268,7 +268,15 @@ struct LamqMetalContext {
 
     /* Bump-allocate small uniform constants inside uniform_buf (16B aligned). */
     uint64_t alloc_uniform(const void *data, size_t nbytes);
-    void reset_uniforms() { uniform_off = 0; }
+    void reset_uniforms() {
+        uniform_off = 0;
+        if (!retired_uniform_bufs.empty()) {
+            for (id<MTLBuffer> old_buf : retired_uniform_bufs) {
+                remove_resident_static(old_buf);
+            }
+            retired_uniform_bufs.clear();
+        }
+    }
 
     /* Lookup cached pipeline state. */
     id<MTLComputePipelineState> pso(const char *name);

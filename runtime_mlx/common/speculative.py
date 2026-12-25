@@ -610,18 +610,21 @@ def short_match_gate(
     top_r: int = 3,
     prob_threshold: float = 0.25,
 ) -> mx.array:
-    """Deterministic MTP-1 gate: accept `cand_idx` if it is top-1 or top-`top_r` with prob >= `prob_threshold`."""
+    """Deterministic MTP-1 gate: accept `cand_idx` if top-1 (greedy) or top-`top_r` with prob >= `prob_threshold`."""
     lg = logits_1d.astype(mx.float32)
     top1 = mx.argmax(lg)
     c_idx = mx.array(cand_idx, dtype=top1.dtype)
     is_top1 = top1 == c_idx
-    if top_r <= 1:
+    sampling = temp > 0.0 and 2.0**-126 <= temp <= 2.0**126
+    if top_r <= 1 and not sampling:
         return is_top1
-    inv_t = (1.0 / float(temp)) if (temp > 0.0 and 2.0**-126 <= temp <= 2.0**126) else 1.0
+    inv_t = (1.0 / float(temp)) if sampling else 1.0
     scaled = lg * inv_t if inv_t != 1.0 else lg
     cand_val = scaled[cand_idx]
     rank_gt = mx.sum((scaled > cand_val).astype(mx.int32))
     cand_prob = mx.exp(cand_val - mx.logsumexp(scaled))
+    if sampling:
+        return (rank_gt < top_r) & (cand_prob >= prob_threshold)
     return is_top1 | ((rank_gt < top_r) & (cand_prob >= prob_threshold))
 
 

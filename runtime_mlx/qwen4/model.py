@@ -1078,7 +1078,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             block = min(step, _projection_rows(apple_silicon_memory_bytes()))
         cache.prefill_chunk = step
         eng = getattr(self, "_native_engine", None)
-        if eng is not None and hasattr(eng, "clear_dynamic_maps"):
+        if eng is not None and end > cache.cap and hasattr(eng, "clear_dynamic_maps"):
             eng.clear_dynamic_maps()
         with _prefill_buffers(ids.shape[1], total_seq=end, native_engines=(eng,)), self._gpu_cache_prefill_scope(), ExitStack() as stack:
             if self.cold_store is not None and ids.shape[1] >= 128:

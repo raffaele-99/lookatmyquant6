@@ -799,9 +799,37 @@ class PLETableReader:
 
         if mmap_tasks:
             total_mm = sum(len(locs) for _, _, locs in mmap_tasks)
-            if pool is not None and total_mm >= 512 and len(mmap_tasks) > 1:
-                for kb, mat in pool.map(lambda t: (t[0], np.ascontiguousarray(t[1][t[2]])), mmap_tasks):
-                    bucket_mats[kb] = mat
+            if pool is not None and total_mm >= 8:
+                if total_mm >= 512 and len(mmap_tasks) > 1:
+                    for kb, mat in pool.map(lambda t: (t[0], np.ascontiguousarray(t[1][t[2]])), mmap_tasks):
+                        bucket_mats[kb] = mat
+                else:
+                    # Small decode/verify batches: split across worker threads so cold NVMe mmap pages
+                    # fault concurrently at QD=8..16 instead of serially at QD=1.
+                    chunks: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+                    for kb, bview, locs in mmap_tasks:
+                        n_loc = len(locs)
+                        if n_loc <= 4:
+                            chunks.append((kb, 0, bview, locs))
+                        else:
+                            step = max(4, (n_loc + self.io_workers - 1) // self.io_workers)
+                            for ci, s0 in enumerate(range(0, n_loc, step)):
+                                chunks.append((kb, ci, bview, locs[s0 : s0 + step]))
+                    if len(chunks) > 1:
+                        grouped: dict[int, list[tuple[int, np.ndarray]]] = {}
+                        for kb, ci, mat in pool.map(
+                            lambda t: (t[0], t[1], np.ascontiguousarray(t[2][t[3]])), chunks
+                        ):
+                            grouped.setdefault(kb, []).append((ci, mat))
+                        for kb, parts in grouped.items():
+                            if len(parts) == 1:
+                                bucket_mats[kb] = parts[0][1]
+                            else:
+                                parts.sort(key=lambda p: p[0])
+                                bucket_mats[kb] = np.concatenate([p[1] for p in parts], axis=0)
+                    else:
+                        for kb, bview, locs in mmap_tasks:
+                            bucket_mats[kb] = np.ascontiguousarray(bview[locs])
             else:
                 for kb, bview, locs in mmap_tasks:
                     bucket_mats[kb] = np.ascontiguousarray(bview[locs])

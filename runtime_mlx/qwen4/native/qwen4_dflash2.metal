@@ -530,7 +530,7 @@ kernel void df2_topk16_merge_f32(
 
 // 9. Bilinear Path-Selector Lattice Scoring: scores[e, p, c] = unary[e, c] + dot(pred[e,p]*h_sel[e], succ[e,c])!
 // Supports GPU codebooks in BF16 (bits=16), Q8_G64 (bits=8), or Q4_G64 (bits=4), selector_rank R=256, K=16!
-// Grid: (gamma, 1, 1), TG: (256, 1, 1) -> 8 simdgroups x 32 lanes (each thread = 1 rank dim r=0..255!).
+// Grid: (gamma, 16, 1), TG: (256, 1, 1) -> 1 TG per (e, p), filling all GPU cores with 16x fewer barriers!
 kernel void df2_lattice_scores_f32(
     const device bfloat* h_sel      [[buffer(0)]], // [gamma, 256]
     const device int*    cand_ids   [[buffer(1)]], // [gamma, 16]
@@ -543,12 +543,15 @@ kernel void df2_lattice_scores_f32(
     const device bfloat* succ_bi    [[buffer(8)]],
     device float*        scores_out [[buffer(9)]], // [gamma, 16, 16]
     constant uint*       meta       [[buffer(10)]], // [gamma, anchor_id, cb_bits(4/8/16)]
-    uint e    [[threadgroup_position_in_grid]],
-    uint tid  [[thread_position_in_threadgroup]],
-    uint sg   [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint2 tid2  [[thread_position_in_threadgroup]],
+    uint  sg    [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]]
 ) {
-    if (e >= meta[0]) return;
+    const uint tid = tid2.x;
+    const uint e = tg_id.x;
+    const uint p = tg_id.y;
+    if (e >= meta[0] || (e == 0u && p > 0u)) return;
     const uint anchor_id = meta[1];
     const uint bits = meta[2];
     const uint g = tid >> 6u; // group of 64 out of 256 -> 0..3
@@ -570,37 +573,28 @@ kernel void df2_lattice_scores_f32(
     };
 
     const float hs = (float)h_sel[(ulong)e * 256u + tid];
-    // Load all 16 successor keys for slot e into registers (16 floats/thread)!
-    float sk[16];
+    const uint pid = (e == 0u) ? anchor_id : (uint)cand_ids[(ulong)(e - 1u) * 16u + p];
+    const float pv = (float)(bfloat)(deq_elem(pred_w, pred_sc, pred_bi, pid) * hs);
+
+    threadgroup float red[16][8];
     #pragma unroll
     for (uint c = 0u; c < 16u; ++c) {
         const uint cid = (uint)cand_ids[(ulong)e * 16u + c];
-        sk[c] = deq_elem(succ_w, succ_sc, succ_bi, cid);
+        const float ss = simd_sum(pv * deq_elem(succ_w, succ_sc, succ_bi, cid));
+        if (lane == 0u) red[c][sg] = ss;
     }
-
-    threadgroup float red[8];
-    const uint n_preds = (e == 0u) ? 1u : 16u;
-    for (uint p = 0u; p < n_preds; ++p) {
-        const uint pid = (e == 0u) ? anchor_id : (uint)cand_ids[(ulong)(e - 1u) * 16u + p];
-        const float pv = (float)(bfloat)(deq_elem(pred_w, pred_sc, pred_bi, pid) * hs);
-        #pragma unroll
-        for (uint c = 0u; c < 16u; ++c) {
-            float ss = simd_sum(pv * sk[c]);
-            if (lane == 0u) red[sg] = ss;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float dot_v = (red[0] + red[1]) + (red[2] + red[3]) + (red[4] + red[5]) + (red[6] + red[7]);
-                const float val = unary_vals[(ulong)e * 16u + c] + dot_v;
-                if (e == 0u) {
-                    // Broadcast slot 0 across all 16 rows for exact API parity!
-                    for (uint pr = 0u; pr < 16u; ++pr) {
-                        scores_out[(ulong)pr * 16u + c] = val;
-                    }
-                } else {
-                    scores_out[((ulong)e * 16u + p) * 16u + c] = val;
-                }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16u) {
+        const uint c = tid;
+        const float dot_v = (red[c][0] + red[c][1]) + (red[c][2] + red[c][3]) +
+                            (red[c][4] + red[c][5]) + (red[c][6] + red[c][7]);
+        const float val = unary_vals[(ulong)e * 16u + c] + dot_v;
+        if (e == 0u) {
+            for (uint pr = 0u; pr < 16u; ++pr) {
+                scores_out[(ulong)pr * 16u + c] = val;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            scores_out[((ulong)e * 16u + p) * 16u + c] = val;
         }
     }
 }

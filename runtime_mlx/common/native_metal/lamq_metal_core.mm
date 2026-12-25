@@ -67,11 +67,6 @@ void LamqMetalContext::commit_residency_sets() {
             if (res_dynamic_obj) [q4 addResidencySet:(id<MTLResidencySet>)res_dynamic_obj];
             residency_attached = true;
         }
-        if (!residency_requested) {
-            if (res_static_obj) [(id<MTLResidencySet>)res_static_obj requestResidency];
-            if (res_dynamic_obj) [(id<MTLResidencySet>)res_dynamic_obj requestResidency];
-            residency_requested = true;
-        }
     }
 }
 
@@ -79,11 +74,6 @@ void LamqMetalContext::suspend_residency() {
     clear_dynamic_maps();
     if (!supports_metal4) return;
     if (@available(macOS 26.0, *)) {
-        if (residency_requested) {
-            if (res_static_obj) [(id<MTLResidencySet>)res_static_obj endResidency];
-            if (res_dynamic_obj) [(id<MTLResidencySet>)res_dynamic_obj endResidency];
-            residency_requested = false;
-        }
         if (queue4_obj && residency_attached) {
             id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)queue4_obj;
             if (res_static_obj) [q4 removeResidencySet:(id<MTLResidencySet>)res_static_obj];
@@ -205,6 +195,7 @@ uint64_t LamqMetalContext::alloc_uniform(const void *data, size_t nbytes) {
         id<MTLBuffer> nb = [device newBufferWithLength:new_cap options:MTLResourceStorageModeShared];
         if (nb) {
             if (uniform_ptr && uniform_off > 0) std::memcpy(nb.contents, uniform_ptr, uniform_off);
+            if (uniform_buf != nil) retired_uniform_bufs.push_back(uniform_buf);
             uniform_buf = nb;
             uniform_ptr = (uint8_t *)nb.contents;
             uniform_gpu = nb.gpuAddress;

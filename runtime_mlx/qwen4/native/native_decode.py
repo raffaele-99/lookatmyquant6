@@ -396,9 +396,6 @@ class Q4MTPArgs(ctypes.Structure):
         ("sample_tok_out", ctypes.c_uint32 * 8),
         ("sample_prob_out", ctypes.c_float * 8),
         ("sample_q_cnt_out", ctypes.c_uint32 * 8),
-        ("split_io_mode", ctypes.c_uint32),
-        ("split_cold_misses_out", ctypes.c_uint32),
-        ("split_cold_bytes_out", ctypes.c_uint64),
     ]
 
 

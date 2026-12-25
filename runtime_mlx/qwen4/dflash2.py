@@ -956,7 +956,7 @@ class Qwen4DFlash2MLX:
         is_b1 = (anchor_emb is None) or (int(anchor_emb.shape[0]) == 1)
         native_eng = self._get_native_engine(target) if (is_b1 and blk_len <= 8) else None
         if native_eng is not None:
-            u_mx = mx.random.uniform(shape=(gamma,), key=key) if sampling else None
+            u_mx = mx.random.uniform(shape=(gamma,), key=key, stream=mx.cpu) if sampling else None
             if fused_sync is not None:
                 if len(fused_sync) == 5:
                     tgt_cache, do_rb, n_keep, start_pos, aux_hidden = fused_sync

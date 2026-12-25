@@ -450,7 +450,7 @@ struct Q4ScratchLayout {
         cert_surv_vals = alloc(TMAX * 2048u * 4u);
         cert_surv_ids = alloc(TMAX * 2048u * 4u);
         cert_surv_cnt = alloc(64u);
-        cert_cand_list = alloc(65536u * 8u);
+        cert_cand_list = alloc(262144u * 8u);
         mtp_en = alloc(TMAX * 2048u * 2u);
         mtp_hn = alloc(4u * TMAX * 2048u * 2u);
         mtp_pe = alloc(TMAX * 2048u * 2u);
@@ -659,6 +659,8 @@ struct Q4NativeEngine {
     id<MTLComputePipelineState> p_q8[8] = {nil}, p_q8_sk[8] = {nil}, p_q6[8] = {nil}, p_q4[8] = {nil};
     id<MTLComputePipelineState> p_bf16[8] = {nil}, p_fp16[8] = {nil}, p_bf12[8] = {nil};
     id<MTLComputePipelineState> p_nax_bf16 = nil, p_nax_q8 = nil, p_nax_q6 = nil, p_nax_q4 = nil;
+    id<MTLComputePipelineState> p_nax8_bf16 = nil, p_nax8_q8 = nil, p_nax8_q6 = nil, p_nax8_q4 = nil;
+    uint32_t nax8_min_T = 8u;
     id<MTLComputePipelineState> p_lm_bf16[8] = {nil}, p_lm_fp16[8] = {nil};
     id<MTLComputePipelineState> p_router_f32[8] = {nil}, p_router_bf16[8] = {nil};
     id<MTLComputePipelineState> p_hc_upmix_q8[8] = {nil};
@@ -678,6 +680,7 @@ struct Q4NativeEngine {
     id<MTLComputePipelineState> p_qsa_merge_gate = nil;
     id<MTLComputePipelineState> p_router_top8 = nil, p_router_top8_plan_f456 = nil, p_sh_swiglu = nil, p_moe_reduce = nil;
     id<MTLComputePipelineState> p_moe_reduce_hc_combine_norm = nil;
+    id<MTLComputePipelineState> p_moe_reduce_hc_combine_norm_shared = nil;
     id<MTLComputePipelineState> p_swiglu_rht512_bits_sub = nil;
     id<MTLComputePipelineState> p_moe_plan_f456 = nil;
     id<MTLComputePipelineState> p_moe_gu_t1[3] = {nil}, p_moe_gu_g[3] = {nil};
@@ -717,6 +720,14 @@ struct Q4NativeEngine {
         p_nax_q8 = get("lamq_nax_q8_g64_gemm");
         p_nax_q6 = get("lamq_nax_q6_g64_gemm");
         p_nax_q4 = get("lamq_nax_q4_g64_gemm");
+        p_nax8_bf16 = get("lamq_nax8_bf16_gemm");
+        p_nax8_q8 = get("lamq_nax8_q8_g64_gemm");
+        p_nax8_q6 = get("lamq_nax8_q6_g64_gemm");
+        p_nax8_q4 = get("lamq_nax8_q4_g64_gemm");
+        if (const char *env_nax = std::getenv("LAMQ_Q4_NAX8_MIN_T")) {
+            int v = std::atoi(env_nax);
+            if (v > 0) nax8_min_T = (uint32_t)v;
+        }
         p_argmax = get("lamq_argmax_f32");
         p_argmax_part = get("lamq_argmax_part_f32");
         p_argmax_reduce = get("lamq_argmax_reduce_f32");
@@ -766,6 +777,7 @@ struct Q4NativeEngine {
         p_sh_swiglu = get("q4_shared_swiglu_bf16");
         p_moe_reduce = get("q4_moe_reduce_bf16");
         p_moe_reduce_hc_combine_norm = get("q4_moe_reduce_hc_combine_norm_bf16");
+        p_moe_reduce_hc_combine_norm_shared = get("q4_moe_reduce_hc_combine_norm_shared_bf16");
         p_swiglu_rht512_bits_sub = get("q4_swiglu_rht512_bits_sub_f16");
         p_moe_plan_f456 = get("q4_moe_plan_f456");
         p_moe_gu_t1[0] = get("q4_moe_gu_r2_t1"); p_moe_gu_t1[1] = get("q4_moe_gu_r3_t1"); p_moe_gu_t1[2] = get("q4_moe_gu_r4_t1");
@@ -1087,48 +1099,55 @@ struct Q4NativeEngine {
         const uint32_t ti = T - 1u;
         const NSUInteger ntg = (lin.M + 7u) / 8u;
         Q4Dims dims{T, lin.M, lin.K, lin.aux};
-        // Metal 4 NAX (mpp::tensor_ops::matmul2d) acceleration for T >= 5..8 large projections!
-        if (ctx->supports_metal4 && lin.M >= 1024u && lin.K >= 512u && (lin.K & 63u) == 0u) {
-            if (lin.kind == Q4_LIN_Q8 && T >= 5u && p_nax_q8 != nil) {
-                pass.set_pso(p_nax_q8);
+        // Metal 4 NAX (mpp::tensor_ops::matmul2d): use BM=8 tile for T=nax8_min_T..8 (zero wasted
+        // rows at T=8!), BM=16 tile for T>=16, and register-streaming SIMD GEMV for T < nax8_min_T.
+        if (ctx->supports_metal4 && T >= nax8_min_T && lin.M >= 1024u && lin.K >= 512u && (lin.K & 63u) == 0u) {
+            const bool use8 = (T <= 8u);
+            const NSUInteger ty = use8 ? ((T + 7u) / 8u) : ((T + 15u) / 16u);
+            id<MTLComputePipelineState> st_q8 = use8 ? p_nax8_q8 : p_nax_q8;
+            id<MTLComputePipelineState> st_q6 = use8 ? p_nax8_q6 : p_nax_q6;
+            id<MTLComputePipelineState> st_q4 = use8 ? p_nax8_q4 : p_nax_q4;
+            id<MTLComputePipelineState> st_bf = use8 ? p_nax8_bf16 : p_nax_bf16;
+            if (lin.kind == Q4_LIN_Q8 && st_q8 != nil) {
+                pass.set_pso(st_q8);
                 pass.set_buf(0, x_buf, x_off);
                 pass.set_buf(1, lin.w0);
                 pass.set_buf(2, lin.w1);
                 pass.set_buf(3, lin.w2);
                 pass.set_buf(4, y_buf, y_off);
                 pass.set_bytes(5, &dims, sizeof(dims));
-                pass.dispatch_tgs(MTLSizeMake((lin.M + 63u) / 64u, (T + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+                pass.dispatch_tgs(MTLSizeMake((lin.M + 63u) / 64u, ty, 1), MTLSizeMake(128, 1, 1));
                 return;
             }
-            if (lin.kind == Q4_LIN_Q6 && T >= 6u && p_nax_q6 != nil) {
-                pass.set_pso(p_nax_q6);
+            if (lin.kind == Q4_LIN_Q6 && st_q6 != nil) {
+                pass.set_pso(st_q6);
                 pass.set_buf(0, x_buf, x_off);
                 pass.set_buf(1, lin.w0);
                 pass.set_buf(2, lin.w1);
                 pass.set_buf(3, lin.w2);
                 pass.set_buf(4, y_buf, y_off);
                 pass.set_bytes(5, &dims, sizeof(dims));
-                pass.dispatch_tgs(MTLSizeMake((lin.M + 63u) / 64u, (T + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+                pass.dispatch_tgs(MTLSizeMake((lin.M + 63u) / 64u, ty, 1), MTLSizeMake(128, 1, 1));
                 return;
             }
-            if (lin.kind == Q4_LIN_Q4 && T >= 5u && p_nax_q4 != nil) {
-                pass.set_pso(p_nax_q4);
+            if (lin.kind == Q4_LIN_Q4 && st_q4 != nil) {
+                pass.set_pso(st_q4);
                 pass.set_buf(0, x_buf, x_off);
                 pass.set_buf(1, lin.w0);
                 pass.set_buf(2, lin.w1);
                 pass.set_buf(3, lin.w2);
                 pass.set_buf(4, y_buf, y_off);
                 pass.set_bytes(5, &dims, sizeof(dims));
-                pass.dispatch_tgs(MTLSizeMake((lin.M + 63u) / 64u, (T + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+                pass.dispatch_tgs(MTLSizeMake((lin.M + 63u) / 64u, ty, 1), MTLSizeMake(128, 1, 1));
                 return;
             }
-            if (lin.kind == Q4_LIN_BF16 && T >= 8u && lin.K >= 1024u && p_nax_bf16 != nil) {
-                pass.set_pso(p_nax_bf16);
+            if (lin.kind == Q4_LIN_BF16 && lin.K >= 1024u && st_bf != nil) {
+                pass.set_pso(st_bf);
                 pass.set_buf(0, x_buf, x_off);
                 pass.set_buf(1, lin.w0);
                 pass.set_buf(2, y_buf, y_off);
                 pass.set_bytes(3, &dims, sizeof(dims));
-                pass.dispatch_tgs(MTLSizeMake((lin.M + 255u) / 256u, (T + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+                pass.dispatch_tgs(MTLSizeMake((lin.M + 255u) / 256u, ty, 1), MTLSizeMake(128, 1, 1));
                 return;
             }
         }
@@ -1249,7 +1268,8 @@ struct Q4NativeEngine {
         bool dispatched_any = false;
         for (uint32_t k = 0u; k < 3u; ++k) {
             if ((side.f456_mask & (1u << k)) == 0u) continue;
-            if (dispatched_any) pass.barrier();
+            // rtr4 (k == 2) uses an 8 KiB LUT that fits inside L1 alongside rtr3 -> skip 80 barriers/fwd!
+            if (dispatched_any && k < 2u) pass.barrier();
             const uint32_t s1 = slot_base + k;
             pass.set_pso(is_gu ? p_moe_gu_t1[k] : p_moe_dn_t1[k]);
             pass.set_buf(0, sb, x_off);
@@ -1279,7 +1299,8 @@ struct Q4NativeEngine {
         id<MTLBuffer> sb,
         NSUInteger x_off,
         NSUInteger eids_or_plan_off,
-        NSUInteger y_off
+        NSUInteger y_off,
+        uint32_t plan_cap_override = 0u
     ) const {
         const uint32_t n_slots = T * 8u;
         const bool is_t1 = (T == 1u);
@@ -1296,7 +1317,7 @@ struct Q4NativeEngine {
             meta[0] = side.m_rows;
             meta[1] = x_div;
             meta[2] = ntg;
-            meta[3] = 1u + side.plan_cap;
+            meta[3] = 1u + (plan_cap_override != 0u ? plan_cap_override : side.plan_cap);
         }
         pass.set_pso(st);
         pass.set_buf(0, sb, x_off);
@@ -1419,7 +1440,7 @@ struct Q4NativeEngine {
         pass.barrier();
 
         if (tail_mats > 0u && tail_rows > 0u) {
-            constexpr uint32_t CAND_CAP = 65536u;
+            constexpr uint32_t CAND_CAP = 262144u;
             {
                 uint32_t flm[4] = {tail_rows, tail_mats, CAND_CAP, 0u};
                 pass.set_pso(p_cert_filter[T_lm - 1u]);
@@ -1903,8 +1924,7 @@ void *q4_engine_io_final_ptr(Q4NativeEngine *eng) {
 }
 
 void *q4_engine_io_aux_ptr(Q4NativeEngine *eng, uint32_t n_slots) {
-    if (!eng || !eng->io_buf) return nullptr;
-    if (n_slots > 16u) eng->ensure_io(eng->lm_head.vocab_size, n_slots);
+    if (!eng || !eng->io_buf || n_slots > 16u) return nullptr;
     return (uint8_t *)[eng->io_buf contents] + eng->io_aux_off;
 }
 
@@ -2046,6 +2066,7 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
             uint64_t m = args->aux_capture_mask;
             while (m) { aux_total_slots += (uint32_t)(m & 1ULL); m >>= 1u; }
             if (args->aux_capture_final) aux_total_slots += 1u;
+            if (args->aux_out.ptr == 0u && aux_total_slots > 16u) return -13;
         }
         uint32_t aux_cur_slot = 0u;
 
@@ -3004,6 +3025,7 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                         pass.set_bytes(4, &pcfg, sizeof(pcfg));
                         pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
                     }
+                    const uint32_t leg_plan_cap = (bl.gu_side.pso_plan != nil) ? bl.gu_side.plan_cap : bl.dn_side.plan_cap;
                     if (need_legacy_plan) {
                         const auto &leg_side = (bl.gu_side.pso_plan != nil) ? bl.gu_side : bl.dn_side;
                         uint32_t pmeta[1] = {T * 8u};
@@ -3021,7 +3043,8 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                     } else {
                         eng->encode_moe_side(
                             pass, bl.gu_side, T, 8u, sb, eng->scr.xr_gu,
-                            (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.gu_out
+                            (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.gu_out,
+                            leg_plan_cap
                         );
                     }
                     barrier();
@@ -3042,9 +3065,11 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                 if (bl.dn_side.f456_mask != 0u) {
                     eng->encode_moe_f456(pass, bl.dn_side, T, false, sb, eng->scr.xr_dn, eng->scr.dn_out);
                 } else {
+                    const uint32_t leg_plan_cap_dn = (bl.gu_side.pso_plan != nil) ? bl.gu_side.plan_cap : bl.dn_side.plan_cap;
                     eng->encode_moe_side(
                         pass, bl.dn_side, T, 1u, sb, eng->scr.xr_dn,
-                        (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.dn_out
+                        (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.dn_out,
+                        leg_plan_cap_dn
                     );
                 }
                 barrier();
@@ -3065,7 +3090,8 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
             }
             {
                 Q4Dims cfg{T, do_nxt_norm ? 1u : 0u, 0u, 0u};
-                pass.set_pso(eng->p_moe_reduce_hc_combine_norm);
+                const bool use_sh = (T >= 4u && eng->p_moe_reduce_hc_combine_norm_shared != nil);
+                pass.set_pso(use_sh ? eng->p_moe_reduce_hc_combine_norm_shared : eng->p_moe_reduce_hc_combine_norm);
                 pass.set_buf(0, sb, eng->scr.dn_out);
                 pass.set_buf(1, sb, eng->scr.r_topw);
                 pass.set_buf(2, sb, eng->scr.sh_dn);
@@ -3076,7 +3102,7 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                 pass.set_buf(7, sb, h_nxt_off);
                 pass.set_buf(8, sb, eng->scr.h_norm);
                 pass.set_bytes(9, &cfg, sizeof(cfg));
-                pass.dispatch_tgs(MTLSizeMake(T * 4u, 1, 1), MTLSizeMake(256, 1, 1));
+                pass.dispatch_tgs(MTLSizeMake(use_sh ? T : (T * 4u), 1, 1), MTLSizeMake(256, 1, 1));
                 barrier();
                 std::swap(h_cur_off, h_nxt_off);
                 h_norm_valid = do_nxt_norm;
@@ -4023,6 +4049,7 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
                     pass.set_bytes(4, &pcfg, sizeof(pcfg));
                     pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
                 }
+                const uint32_t leg_plan_cap_mtp = (bl.gu_side.pso_plan != nil) ? bl.gu_side.plan_cap : bl.dn_side.plan_cap;
                 if (need_legacy_plan) {
                     const auto &leg_side = (bl.gu_side.pso_plan != nil) ? bl.gu_side : bl.dn_side;
                     uint32_t pmeta[1] = {T * 8u};
@@ -4039,7 +4066,8 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
                 } else {
                     eng->encode_moe_side(
                         pass, bl.gu_side, T, 8u, sb, eng->scr.xr_gu,
-                        (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.gu_out
+                        (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.gu_out,
+                        leg_plan_cap_mtp
                     );
                 }
                 barrier();
@@ -4057,9 +4085,11 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
             if (bl.dn_side.f456_mask != 0u) {
                 eng->encode_moe_f456(pass, bl.dn_side, T, false, sb, eng->scr.xr_dn, eng->scr.dn_out);
             } else {
+                const uint32_t leg_plan_cap_mtp_dn = (bl.gu_side.pso_plan != nil) ? bl.gu_side.plan_cap : bl.dn_side.plan_cap;
                 eng->encode_moe_side(
                     pass, bl.dn_side, T, 1u, sb, eng->scr.xr_dn,
-                    (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.dn_out
+                    (T == 1u) ? eng->scr.r_eids : eng->scr.moe_plan, eng->scr.dn_out,
+                    leg_plan_cap_mtp_dn
                 );
             }
             barrier();
@@ -4980,7 +5010,7 @@ static void q4_encode_df2_propose(
         pass.set_buf(8, sbi, df.succ_bi.buf ? df.succ_bi.offset : 0);
         pass.set_buf(9, sb, eng->scr.df2_scores);
         pass.set_bytes(10, lmeta, sizeof(lmeta));
-        pass.dispatch_tgs(MTLSizeMake(gamma, 1, 1), MTLSizeMake(256, 1, 1));
+        pass.dispatch_tgs(MTLSizeMake(gamma, 16, 1), MTLSizeMake(256, 1, 1));
     }
 }
 
@@ -5075,7 +5105,7 @@ static int q4_df2_check_cert_overflow(
         fb.set_buf(8, sbi, df.succ_bi.buf ? df.succ_bi.offset : 0);
         fb.set_buf(9, sb, eng->scr.df2_scores);
         fb.set_bytes(10, lmeta, sizeof(lmeta));
-        fb.dispatch_tgs(MTLSizeMake(gamma, 1, 1), MTLSizeMake(256, 1, 1));
+        fb.dispatch_tgs(MTLSizeMake(gamma, 16, 1), MTLSizeMake(256, 1, 1));
     }
     return (fb.commit_and_wait() == 0) ? 0 : -22;
 }

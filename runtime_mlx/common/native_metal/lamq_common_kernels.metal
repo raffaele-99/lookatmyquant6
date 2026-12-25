@@ -276,10 +276,20 @@ inline void impl_q6_g64(
                         a1[t] += fma(dot(q0, x0[t]) + dot(q1, x1[t]) + dot(q2, x2[t]) + dot(q3, x3[t]), s1, xsum[t] * b1);
                     }
                 }
-            } else if (TT <= 6u) {
-                // T=3..6: unpack q0..q3 once per row, single-pass stream over x[t] from L1!
-                float4 q0, q1, q2, q3;
-                unpack_q6_16_raw(w0[wi], w0[wi + 1u], w0[wi + 2u], q0, q1, q2, q3);
+            } else {
+                // T=3..8: unpack 16 raw 6-bit ints [0..63] ONCE into compact half4 (100% bit-exact, 8 regs!),
+                // eliminating 7x-8x redundant bit-unpacking at T=7..8 with zero register spills!
+                auto unpack_h = [](uint u0, uint u1, uint u2, thread half4& h0, thread half4& h1, thread half4& h2, thread half4& h3) {
+                    h0 = half4((half)(u0 & 63u), (half)((u0 >> 6u) & 63u), (half)((u0 >> 12u) & 63u), (half)((u0 >> 18u) & 63u));
+                    const uint c4 = (u0 >> 24u) | ((u1 & 0xFFFFu) << 8u);
+                    h1 = half4((half)(c4 & 63u), (half)((c4 >> 6u) & 63u), (half)((c4 >> 12u) & 63u), (half)((c4 >> 18u) & 63u));
+                    const uint c8 = (u1 >> 16u) | ((u2 & 0xFFu) << 16u);
+                    h2 = half4((half)(c8 & 63u), (half)((c8 >> 6u) & 63u), (half)((c8 >> 12u) & 63u), (half)((c8 >> 18u) & 63u));
+                    const uint c12 = u2 >> 8u;
+                    h3 = half4((half)(c12 & 63u), (half)((c12 >> 6u) & 63u), (half)((c12 >> 12u) & 63u), (half)((c12 >> 18u) & 63u));
+                };
+                half4 h0, h1, h2, h3;
+                unpack_h(w0[wi], w0[wi + 1u], w0[wi + 2u], h0, h1, h2, h3);
                 const float s0 = (float)sc0[g], b0 = (float)bi0[g];
                 #pragma unroll
                 for (uint t = 0u; t < TT; ++t) {
@@ -287,10 +297,10 @@ inline void impl_q6_g64(
                     const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
                     const float4 xs = (x0 + x1) + (x2 + x3);
                     const float xsum = (xs.x + xs.y) + (xs.z + xs.w);
-                    a0[t] += fma(dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3), s0, xsum * b0);
+                    a0[t] += fma(dot(float4(h0), x0) + dot(float4(h1), x1) + dot(float4(h2), x2) + dot(float4(h3), x3), s0, xsum * b0);
                 }
                 if (has1) {
-                    unpack_q6_16_raw(w1[wi], w1[wi + 1u], w1[wi + 2u], q0, q1, q2, q3);
+                    unpack_h(w1[wi], w1[wi + 1u], w1[wi + 2u], h0, h1, h2, h3);
                     const float s1 = (float)sc1[g], b1 = (float)bi1[g];
                     #pragma unroll
                     for (uint t = 0u; t < TT; ++t) {
@@ -298,26 +308,8 @@ inline void impl_q6_g64(
                         const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
                         const float4 xs = (x0 + x1) + (x2 + x3);
                         const float xsum = (xs.x + xs.y) + (xs.z + xs.w);
-                        a1[t] += fma(dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3), s1, xsum * b1);
+                        a1[t] += fma(dot(float4(h0), x0) + dot(float4(h1), x1) + dot(float4(h2), x2) + dot(float4(h3), x3), s1, xsum * b1);
                     }
-                }
-            } else {
-                // T=7..8: keep only 3 packed uints live per row (zero register spills!) AND single-pass x load!
-                const uint u0 = w0[wi], u1 = w0[wi + 1u], u2 = w0[wi + 2u];
-                const float s0 = (float)sc0[g], b0 = (float)bi0[g];
-                const uint p0 = has1 ? w1[wi] : 0u;
-                const uint p1 = has1 ? w1[wi + 1u] : 0u;
-                const uint p2 = has1 ? w1[wi + 2u] : 0u;
-                const float s1 = has1 ? (float)sc1[g] : 0.0f;
-                const float b1 = has1 ? (float)bi1[g] : 0.0f;
-                #pragma unroll
-                for (uint t = 0u; t < TT; ++t) {
-                    const device bfloat4* xp = (const device bfloat4*)(x + (ulong)t * K + c);
-                    const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
-                    const float4 xs = (x0 + x1) + (x2 + x3);
-                    const float xsum = (xs.x + xs.y) + (xs.z + xs.w);
-                    a0[t] += fma(q6_dot16_raw(u0, u1, u2, x0, x1, x2, x3), s0, xsum * b0);
-                    if (has1) a1[t] += fma(q6_dot16_raw(p0, p1, p2, x0, x1, x2, x3), s1, xsum * b1);
                 }
             }
         }
@@ -2530,19 +2522,20 @@ kernel void lamq_residual_draw_f32(
 // ============================================================================
 
 // Dense BF16 GEMM: Y[T, M] = X[T, K] @ W[M, K]^T (exact FP32 accumulation -> BF16)
-kernel void lamq_nax_bf16_gemm(
-    const device bfloat* X    [[buffer(0)]], // [T, K]
-    const device bfloat* W    [[buffer(1)]], // [M, K]
-    device bfloat*       Y    [[buffer(2)]], // [T, M]
-    constant Dims4&      d    [[buffer(3)]], // T, M, K, 0
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint sg  [[simdgroup_index_in_threadgroup]]
+template <int BM>
+inline void impl_nax_bf16_gemm(
+    const device bfloat* X,
+    const device bfloat* W,
+    device bfloat*       Y,
+    Dims4                d,
+    uint2                tg,
+    uint                 sg
 ) {
     const int T = (int)d.T, M = (int)d.M, K = (int)d.K;
-    const int t0 = (int)tg.y * 16;
+    const int t0 = (int)tg.y * BM;
     const int m0 = (int)(tg.x * 4u + sg) * 64;
     if (t0 >= T || m0 >= M) return;
-    const int rows = min(16, T - t0);
+    const int rows = min(BM, T - t0);
     const int cols = min(64, M - m0);
 
     using ext_t = extents<int, dynamic_extent, dynamic_extent>;
@@ -2553,29 +2546,29 @@ kernel void lamq_nax_bf16_gemm(
     tens_t tW((device bfloat*)(W + (int64_t)m0 * K), ext_t(K, cols), str_t{1, K});
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 64, 32, false, true, true,
+        BM, 64, 32, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
 
-    auto x0 = tX.slice<32, 16>(0, 0);
-    auto w0 = tW.slice<32, 64>(0, 0);
+    auto x0 = tX.template slice<32, BM>(0, 0);
+    auto w0 = tW.template slice<32, 64>(0, 0);
     using x_t = decltype(x0);
     using w_t = decltype(w0);
-    auto D = op.get_destination_cooperative_tensor<x_t, w_t, float>();
+    auto D = op.template get_destination_cooperative_tensor<x_t, w_t, float>();
     #pragma unroll
     for (uint16_t i = 0; i < D.get_capacity(); ++i) D[i] = 0.0f;
 
-    if (rows == 16 && cols == 64 && (K & 31) == 0) {
+    if (rows == BM && cols == 64 && (K & 31) == 0) {
         for (int k = 0; k < K; k += 32) {
-            auto xk = tX.slice<32, 16>(k, 0);
-            auto wk = tW.slice<32, 64>(k, 0);
+            auto xk = tX.template slice<32, BM>(k, 0);
+            auto wk = tW.template slice<32, 64>(k, 0);
             op.run(xk, wk, D);
         }
-        auto Dout = op.get_destination_cooperative_tensor<x_t, w_t, bfloat>();
+        auto Dout = op.template get_destination_cooperative_tensor<x_t, w_t, bfloat>();
         #pragma unroll
         for (uint16_t i = 0; i < D.get_capacity(); ++i) Dout[i] = (bfloat)D[i];
-        using out_t = tensor<device bfloat, extents<int, 64, 16>, tensor_inline>;
-        out_t tY(Y + (int64_t)t0 * M + m0, extents<int, 64, 16>(), str_t{1, M});
+        using out_t = tensor<device bfloat, extents<int, 64, BM>, tensor_inline>;
+        out_t tY(Y + (int64_t)t0 * M + m0, extents<int, 64, BM>(), str_t{1, M});
         Dout.store(tY);
     } else {
         for (int k = 0; k < K; k += 32) {
@@ -2584,7 +2577,7 @@ kernel void lamq_nax_bf16_gemm(
             tens_t vW((device bfloat*)(W + (int64_t)m0 * K + k), ext_t(klen, cols), str_t{1, K});
             op.run(vX, vW, D);
         }
-        auto Dout = op.get_destination_cooperative_tensor<x_t, w_t, bfloat>();
+        auto Dout = op.template get_destination_cooperative_tensor<x_t, w_t, bfloat>();
         #pragma unroll
         for (uint16_t i = 0; i < D.get_capacity(); ++i) Dout[i] = (bfloat)D[i];
         tens_t tY(Y + (int64_t)t0 * M + m0, ext_t(cols, rows), str_t{1, M});
@@ -2592,10 +2585,22 @@ kernel void lamq_nax_bf16_gemm(
     }
 }
 
+kernel void lamq_nax_bf16_gemm(
+    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]], constant Dims4& d [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]
+) { impl_nax_bf16_gemm<16>(X, W, Y, d, tg, sg); }
+
+kernel void lamq_nax8_bf16_gemm(
+    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    device bfloat* Y [[buffer(2)]], constant Dims4& d [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]
+) { impl_nax_bf16_gemm<8>(X, W, Y, d, tg, sg); }
+
 // Quantized Q8/Q6/Q4 (group_size=64) NAX GEMM: dequantizes 1 quant group (64 cols x 64 rows = 8 KiB)
 // cooperatively across 4 simdgroups (128 threads -> 2 threads/row, 32 weights/thread), then runs
-// two 16x64x32 `mpp::tensor_ops::matmul2d` NAX steps directly from threadgroup SRAM!
-template <uint BITS>
+// two BMx64x32 `mpp::tensor_ops::matmul2d` NAX steps directly from threadgroup SRAM!
+template <uint BITS, int BM>
 inline void impl_nax_quant_g64_gemm(
     const device bfloat* X,
     const device uint*   wq,
@@ -2608,10 +2613,10 @@ inline void impl_nax_quant_g64_gemm(
     threadgroup bfloat*  tg_w // [64 * 64]
 ) {
     const int T = (int)d.T, M = (int)d.M, K = (int)d.K;
-    const int t0 = (int)tg.y * 16;
+    const int t0 = (int)tg.y * BM;
     const int m0 = (int)tg.x * 64;
     if (t0 >= T || m0 >= M) return;
-    const int rows = min(16, T - t0);
+    const int rows = min(BM, T - t0);
     const int cols = min(64, M - m0);
     const uint gpr = d.K >> 6u;
 
@@ -2631,13 +2636,13 @@ inline void impl_nax_quant_g64_gemm(
     tg_t tW1(tg_w + 32, tg_ext_t(), str_t{1, 64});
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 64, 32, false, true, true,
+        BM, 64, 32, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
 
-    auto x_ref = tX.slice<32, 16>(0, 0);
+    auto x_ref = tX.template slice<32, BM>(0, 0);
     using x_t = decltype(x_ref);
-    auto D = op.get_destination_cooperative_tensor<x_t, tg_t, float>();
+    auto D = op.template get_destination_cooperative_tensor<x_t, tg_t, float>();
     #pragma unroll
     for (uint16_t i = 0; i < D.get_capacity(); ++i) D[i] = 0.0f;
 
@@ -2701,9 +2706,9 @@ inline void impl_nax_quant_g64_gemm(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int k0 = (int)(g * 64u);
-        if (rows == 16) {
-            auto xk0 = tX.slice<32, 16>(k0, 0);
-            auto xk1 = tX.slice<32, 16>(k0 + 32, 0);
+        if (rows == BM) {
+            auto xk0 = tX.template slice<32, BM>(k0, 0);
+            auto xk1 = tX.template slice<32, BM>(k0 + 32, 0);
             op.run(xk0, tW0, D);
             op.run(xk1, tW1, D);
         } else {
@@ -2715,12 +2720,12 @@ inline void impl_nax_quant_g64_gemm(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    auto Dout = op.get_destination_cooperative_tensor<x_t, tg_t, bfloat>();
+    auto Dout = op.template get_destination_cooperative_tensor<x_t, tg_t, bfloat>();
     #pragma unroll
     for (uint16_t i = 0; i < D.get_capacity(); ++i) Dout[i] = (bfloat)D[i];
-    if (rows == 16 && cols == 64) {
-        using out_t = tensor<device bfloat, extents<int, 64, 16>, tensor_inline>;
-        out_t tY(Y + (int64_t)t0 * M + m0, extents<int, 64, 16>(), str_t{1, M});
+    if (rows == BM && cols == 64) {
+        using out_t = tensor<device bfloat, extents<int, 64, BM>, tensor_inline>;
+        out_t tY(Y + (int64_t)t0 * M + m0, extents<int, 64, BM>(), str_t{1, M});
         Dout.store(tY);
     } else {
         dev_t tY(Y + (int64_t)t0 * M + m0, dev_ext_t(cols, rows), str_t{1, M});
@@ -2733,19 +2738,40 @@ kernel void lamq_nax_q8_g64_gemm(
     const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
     device bfloat* Y [[buffer(4)]], constant Dims4& d [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]]
-) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<8u>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
+) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<8u, 16>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
 
 kernel void lamq_nax_q6_g64_gemm(
     const device bfloat* X [[buffer(0)]], const device uint* wq [[buffer(1)]],
     const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
     device bfloat* Y [[buffer(4)]], constant Dims4& d [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]]
-) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<6u>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
+) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<6u, 16>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
 
 kernel void lamq_nax_q4_g64_gemm(
     const device bfloat* X [[buffer(0)]], const device uint* wq [[buffer(1)]],
     const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
     device bfloat* Y [[buffer(4)]], constant Dims4& d [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]]
-) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<4u>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
+) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<4u, 16>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
+
+kernel void lamq_nax8_q8_g64_gemm(
+    const device bfloat* X [[buffer(0)]], const device uint* wq [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]], constant Dims4& d [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]]
+) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<8u, 8>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
+
+kernel void lamq_nax8_q6_g64_gemm(
+    const device bfloat* X [[buffer(0)]], const device uint* wq [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]], constant Dims4& d [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]]
+) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<6u, 8>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
+
+kernel void lamq_nax8_q4_g64_gemm(
+    const device bfloat* X [[buffer(0)]], const device uint* wq [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]], constant Dims4& d [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]]
+) { threadgroup bfloat tg_w[64u * 64u]; impl_nax_quant_g64_gemm<4u, 8>(X, wq, scales, biases, Y, d, tg, tid2.x, tg_w); }
 #endif
