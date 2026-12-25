@@ -1799,12 +1799,177 @@ kernel void m5_cert5p1_argmax_surv(
     }
 }
 
-// BF12-Exact -> FP32 output (router gate.weight [512, 3072], TG=128 = 4 SGs x 2 rows)
-inline float m5_bf12_dec(uint sm_b, uint code, uint e_base) {
-    const uint u = (code < 15u)
-        ? ((((sm_b & 0x80u) << 8u) | ((e_base + code) << 7u) | (sm_b & 0x7Fu)) << 16u)
-        : 0u;
-    return as_type<float>(u);
+// Stage 1Z (M5MtpEngine DraftHead T=1 greedy): Cert5p1 hi5-only filter + per-TG coarse-tail Z sum!
+// Grid: (ceil(M/32), 1, 1), TG: (256, 1, 1) = 8 SGs x 4 rows.
+kernel void m5_cert5p1_filter_t1_z_f32(
+    const device half*  x_f16      [[buffer(0)]],
+    const device uint*  hi5_u32    [[buffer(1)]],
+    const device half*  scales     [[buffer(2)]],
+    const device half*  book       [[buffer(3)]],
+    const device float* thresh_arr [[buffer(4)]], // [0] = seed_max - 6.5f
+    const device half*  row_r2     [[buffer(5)]],
+    const device float* x_norm     [[buffer(6)]],
+    device uint2*       cand_list  [[buffer(7)]],
+    device atomic_uint* surv_meta  [[buffer(8)]],
+    device float*       z_partials [[buffer(9)]], // [n_tgs]
+    constant M5Dims4&   d          [[buffer(10)]], // T=1, M=V, K=N, aux=cand_cap
+    uint tg_idx [[threadgroup_position_in_grid]],
+    uint tid    [[thread_position_in_threadgroup]],
+    uint sg_id  [[simdgroup_index_in_threadgroup]],
+    uint lane   [[thread_index_in_simdgroup]]
+) {
+    threadgroup half tg_mid[32];
+    threadgroup float tg_z[8];
+    if (tid < 32u) tg_mid[tid] = (half)(0.5f * ((float)book[tid * 2u] + (float)book[tid * 2u + 1u]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint M = d.M, N = d.K, cand_cap = d.aux;
+    const float th = thresh_arr[0];
+    const float ref_m = th + 6.5f;
+    const float xn = x_norm[0];
+    const uint base_row = (tg_idx * 8u + sg_id) * 4u;
+    const uint ru32 = (N >> 5u) * 5u;
+
+    float z_sg = 0.0f;
+    if (base_row < M) {
+        float acc_c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint blk = 0u; blk < N; blk += 1024u) {
+            const uint col = blk + lane * 32u;
+            const uint w_off = (blk >> 5u) * 5u + lane * 5u;
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint row = base_row + r;
+                if (row >= M) break;
+                const device uint* p = hi5_u32 + (ulong)row * ru32 + w_off;
+                const uint w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3], w4 = p[4];
+                half4 hc = half4(0.0h);
+                #pragma unroll
+                for (uint g = 0u; g < 8u; ++g) {
+                    const uint4 h4 = m5_hi5_group4(w0, w1, w2, w3, w4, g);
+                    const half4 mv = half4(tg_mid[h4.x], tg_mid[h4.y], tg_mid[h4.z], tg_mid[h4.w]);
+                    const device half4* vx = (const device half4*)(x_f16 + col + g * 4u);
+                    hc = fma(vx[0], mv, hc);
+                }
+                acc_c[r] += ((float)hc.x + (float)hc.y) + ((float)hc.z + (float)hc.w);
+            }
+        }
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint row = base_row + r;
+            if (row >= M) break;
+            const float coarse = simd_sum(acc_c[r]) * (float)scales[row];
+            if (lane == 0u) {
+                const float ub = coarse + (float)row_r2[row] * xn + 5e-2f;
+                if (ub >= th) {
+                    const uint slot = atomic_fetch_add_explicit(&surv_meta[0], 1u, memory_order_relaxed);
+                    if (slot < cand_cap) {
+                        cand_list[slot] = uint2(row, 1u);
+                    } else {
+                        atomic_store_explicit(&surv_meta[1], 1u, memory_order_relaxed);
+                    }
+                } else {
+                    z_sg += exp(min(coarse - ref_m, 0.0f));
+                }
+            }
+        }
+    }
+    if (lane == 0u) tg_z[sg_id] = z_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) tot += tg_z[s];
+        z_partials[tg_idx] = tot;
+    }
+}
+
+// Stage 2Z: 1-TG exact top-2 + coarse-tail-corrected softmax probability over refined survivors (~5 us!).
+// Grid: (1, 1, 1), TG: (256, 1, 1).
+kernel void m5_cert5p1_top2_z_surv(
+    const device float* surv_vals  [[buffer(0)]],
+    const device uint*  surv_ids   [[buffer(1)]],
+    const device uint*  surv_meta  [[buffer(2)]], // [8] = refined count
+    const device float* z_partials [[buffer(3)]], // [n_tgs]
+    const device float* thresh_arr [[buffer(4)]], // [0] = seed_max - 6.5f
+    device uint*        out_ids    [[buffer(5)]], // [2]
+    device float*       out_probs  [[buffer(6)]], // [2]
+    constant M5Dims4&   d          [[buffer(7)]], // M=n_tgs, aux=per_t_cap
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint n_tgs = d.M;
+    const uint cnt = min(surv_meta[8], d.aux);
+    float b1 = -INFINITY, b2 = -INFINITY;
+    uint i1 = 0xFFFFFFFFu, i2 = 0xFFFFFFFFu;
+    for (uint i = tid; i < cnt; i += 256u) {
+        const float v = surv_vals[i];
+        const uint id = surv_ids[i];
+        if (v > b1 || (v == b1 && id < i1)) { b2 = b1; i2 = i1; b1 = v; i1 = id; }
+        else if (v > b2 || (v == b2 && id < i2)) { b2 = v; i2 = id; }
+    }
+    threadgroup float tg_b1[8], tg_b2[8], tg_zs[8], tg_zt[8];
+    threadgroup uint  tg_i1[8], tg_i2[8];
+    const float sm1 = simd_max(b1);
+    const uint si1 = simd_min((b1 == sm1) ? i1 : 0xFFFFFFFFu);
+    const float c2 = (i1 == si1) ? b2 : b1;
+    const uint ci2 = (i1 == si1) ? i2 : i1;
+    const float sm2 = simd_max(c2);
+    const uint si2 = simd_min((c2 == sm2) ? ci2 : 0xFFFFFFFFu);
+    if (lane == 0u) { tg_b1[sg] = sm1; tg_i1[sg] = si1; tg_b2[sg] = sm2; tg_i2[sg] = si2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float g_v1, g_v2;
+    threadgroup uint  g_id1, g_id2;
+    if (tid == 0u) {
+        float v1 = -INFINITY, v2 = -INFINITY;
+        uint id1 = 0u, id2 = 0u;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            const float a = tg_b1[s]; const uint ia = tg_i1[s];
+            const float b = tg_b2[s]; const uint ib = tg_i2[s];
+            if (a > v1 || (a == v1 && ia < id1)) { v2 = v1; id2 = id1; v1 = a; id1 = ia; }
+            else if (a > v2 || (a == v2 && ia < id2)) { v2 = a; id2 = ia; }
+            if (b > v2 || (b == v2 && ib < id2)) { v2 = b; id2 = ib; }
+        }
+        g_v1 = v1; g_id1 = id1; g_v2 = v2; g_id2 = id2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float v1 = g_v1;
+    float zs = 0.0f;
+    for (uint i = tid; i < cnt; i += 256u) zs += metal::precise::exp(surv_vals[i] - v1);
+    float zt = 0.0f;
+    for (uint g = tid; g < n_tgs; g += 256u) zt += z_partials[g];
+    zs = simd_sum(zs);
+    zt = simd_sum(zt);
+    if (lane == 0u) { tg_zs[sg] = zs; tg_zt[sg] = zt; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot_s = 0.0f, tot_t = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) { tot_s += tg_zs[s]; tot_t += tg_zt[s]; }
+        const float ref_m = thresh_arr[0] + 6.5f;
+        const float tot = tot_s + tot_t * metal::precise::exp(ref_m - v1);
+        const float inv = 1.0f / max(tot, 1e-30f);
+        out_ids[0] = g_id1;
+        out_ids[1] = g_id2;
+        out_probs[0] = inv;
+        out_probs[1] = metal::precise::exp(g_v2 - v1) * inv;
+    }
+}
+
+// BF12-Exact -> FP32 output (router gate.weight [512, 3072], 1 SG/TG = 1 row/TG, dual-issue 16-bit unpack!)
+inline float4 m5_bf12_unpack4_u16(uint s, uint c16, ushort eb7) {
+    const ushort4 sv = ushort4(as_type<uchar4>(s));
+    const ushort4 cv = ushort4(
+        ushort(c16 & 15u),
+        ushort((c16 >> 4u) & 15u),
+        ushort((c16 >> 8u) & 15u),
+        ushort((c16 >> 12u) & 15u)
+    );
+    const ushort4 h = ((sv & ushort(0x80u)) << 8u) | (sv & ushort(0x7Fu)) | (eb7 + (cv << 7u));
+    return float4(as_type<bfloat4>(select(h, ushort4(0u), cv == ushort(15u))));
 }
 
 template <uint TT>
@@ -1819,80 +1984,53 @@ inline void impl_m5_bf12_f32(
     uint K,
     uint e_base,
     uint tg_id,
-    uint sg,
     uint lane
 ) {
-    const uint r0 = tg_id * 8u + sg * 2u;
-    if (r0 >= M) return;
-    const bool has1 = (r0 + 1u) < M;
-    const uint k4 = K >> 2u;
-    const uint k8 = K >> 3u;
-    float a0[TT], a1[TT];
+    const uint r = tg_id;
+    if (r >= M) return;
+    const ushort eb7 = ushort(e_base << 7u);
+    const device uint* sm_r = sm + (ulong)r * (K >> 2u);
+    const device uint* c4_r = c4 + (ulong)r * (K >> 3u);
+    float acc[TT];
     #pragma unroll
-    for (uint t = 0u; t < TT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    for (uint t = 0u; t < TT; ++t) acc[t] = 0.0f;
 
-    for (uint col = lane * 8u; col < K; col += 256u) {
-        const uint col4 = col >> 2u, col8 = col >> 3u;
-        const uint2 sm0 = *(const device uint2*)(sm + (ulong)r0 * k4 + col4);
-        const uint cc0 = c4[(ulong)r0 * k8 + col8];
-        const float4 w0a = float4(
-            m5_bf12_dec(sm0.x & 0xFFu, cc0 & 15u, e_base),
-            m5_bf12_dec((sm0.x >> 8u) & 0xFFu, (cc0 >> 4u) & 15u, e_base),
-            m5_bf12_dec((sm0.x >> 16u) & 0xFFu, (cc0 >> 8u) & 15u, e_base),
-            m5_bf12_dec(sm0.x >> 24u, (cc0 >> 12u) & 15u, e_base)
-        );
-        const float4 w0b = float4(
-            m5_bf12_dec(sm0.y & 0xFFu, (cc0 >> 16u) & 15u, e_base),
-            m5_bf12_dec((sm0.y >> 8u) & 0xFFu, (cc0 >> 20u) & 15u, e_base),
-            m5_bf12_dec((sm0.y >> 16u) & 0xFFu, (cc0 >> 24u) & 15u, e_base),
-            m5_bf12_dec(sm0.y >> 24u, cc0 >> 28u, e_base)
-        );
-        float4 w1a = float4(0.0f), w1b = float4(0.0f);
-        if (has1) {
-            const uint2 sm1 = *(const device uint2*)(sm + (ulong)(r0 + 1u) * k4 + col4);
-            const uint cc1 = c4[(ulong)(r0 + 1u) * k8 + col8];
-            w1a = float4(
-                m5_bf12_dec(sm1.x & 0xFFu, cc1 & 15u, e_base),
-                m5_bf12_dec((sm1.x >> 8u) & 0xFFu, (cc1 >> 4u) & 15u, e_base),
-                m5_bf12_dec((sm1.x >> 16u) & 0xFFu, (cc1 >> 8u) & 15u, e_base),
-                m5_bf12_dec(sm1.x >> 24u, (cc1 >> 12u) & 15u, e_base)
-            );
-            w1b = float4(
-                m5_bf12_dec(sm1.y & 0xFFu, (cc1 >> 16u) & 15u, e_base),
-                m5_bf12_dec((sm1.y >> 8u) & 0xFFu, (cc1 >> 20u) & 15u, e_base),
-                m5_bf12_dec((sm1.y >> 16u) & 0xFFu, (cc1 >> 24u) & 15u, e_base),
-                m5_bf12_dec(sm1.y >> 24u, cc1 >> 28u, e_base)
-            );
-        }
+    const uint k_vec = K & ~511u;
+    for (uint col = lane * 16u; col < k_vec; col += 512u) {
+        const uint4 smv = *(const device uint4*)(sm_r + (col >> 2u));
+        const uint2 ccv = *(const device uint2*)(c4_r + (col >> 3u));
+        const float4 w0 = m5_bf12_unpack4_u16(smv.x, ccv.x & 0xFFFFu, eb7);
+        const float4 w1 = m5_bf12_unpack4_u16(smv.y, ccv.x >> 16u, eb7);
+        const float4 w2 = m5_bf12_unpack4_u16(smv.z, ccv.y & 0xFFFFu, eb7);
+        const float4 w3 = m5_bf12_unpack4_u16(smv.w, ccv.y >> 16u, eb7);
         #pragma unroll
         for (uint t = 0u; t < TT; ++t) {
             const device bfloat4* xp = (const device bfloat4*)(x + (ulong)t * K + col);
-            const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
-            a0[t] += dot(x0, w0a) + dot(x1, w0b);
-            if (has1) a1[t] += dot(x0, w1a) + dot(x1, w1b);
+            acc[t] += dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1)
+                    + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
         }
     }
-    const uint p0_a = row_ptr[r0], p1_a = row_ptr[r0 + 1u];
-    const uint p0_b = has1 ? p1_a : 0u;
-    const uint p1_b = has1 ? row_ptr[r0 + 2u] : 0u;
+    for (uint col = k_vec + lane * 8u; col < K; col += 256u) {
+        const uint2 smv = *(const device uint2*)(sm_r + (col >> 2u));
+        const uint cc = c4_r[col >> 3u];
+        const float4 w0 = m5_bf12_unpack4_u16(smv.x, cc & 0xFFFFu, eb7);
+        const float4 w1 = m5_bf12_unpack4_u16(smv.y, cc >> 16u, eb7);
+        #pragma unroll
+        for (uint t = 0u; t < TT; ++t) {
+            const device bfloat4* xp = (const device bfloat4*)(x + (ulong)t * K + col);
+            acc[t] += dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1);
+        }
+    }
+    const uint p0 = row_ptr[r], p1 = row_ptr[r + 1u];
     #pragma unroll
     for (uint t = 0u; t < TT; ++t) {
-        float s0 = simd_sum(a0[t]);
-        float s1 = simd_sum(a1[t]);
-        if (lane == 0u) {
-            for (uint p = p0_a; p < p1_a; ++p) {
-                uint ep = esc[p];
-                s0 += as_type<float>(ep & 0xFFFF0000u) * (float)x[(ulong)t * K + (ep & 0xFFFFu)];
-            }
-            y[(ulong)t * M + r0] = s0;
-            if (has1) {
-                for (uint p = p0_b; p < p1_b; ++p) {
-                    uint ep = esc[p];
-                    s1 += as_type<float>(ep & 0xFFFF0000u) * (float)x[(ulong)t * K + (ep & 0xFFFFu)];
-                }
-                y[(ulong)t * M + r0 + 1u] = s1;
-            }
+        float s = acc[t];
+        for (uint p = p0 + lane; p < p1; p += 32u) {
+            const uint ep = esc[p];
+            s += as_type<float>(ep & 0xFFFF0000u) * (float)x[(ulong)t * K + (ep & 0xFFFFu)];
         }
+        s = simd_sum(s);
+        if (lane == 0u) y[(ulong)t * M + r] = s;
     }
 }
 
@@ -1902,8 +2040,8 @@ kernel void m5_bf12_t##TT##_f32( \
     const device uint* c4 [[buffer(2)]], const device uint* esc [[buffer(3)]], \
     const device uint* row_ptr [[buffer(4)]], device float* y [[buffer(5)]], \
     constant M5Dims4& d [[buffer(6)]], \
-    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]] \
-) { impl_m5_bf12_f32<TT>(x, sm, c4, esc, row_ptr, y, d.M, d.K, d.aux, tg, sg, lane); }
+    uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]] \
+) { impl_m5_bf12_f32<TT>(x, sm, c4, esc, row_ptr, y, d.M, d.K, d.aux, tg, lane); }
 
 DEF_M5_BF12_F32(1)
 DEF_M5_BF12_F32(2)

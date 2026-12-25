@@ -725,13 +725,29 @@ def _draft_mtp_block(
                 if hedge_n is None:
                     meta["short_rejected"] = True
 
+            if (
+                j_n == 0
+                and not want_tree
+                and hedge_n is None
+                and isinstance(confidence_policy, DinkelbachStoppingPolicy)
+                and confidence_policy.should_drop_step0(p_j)
+            ):
+                meta["early_exit"] = True
+                v_embs_n = _embed_ids(runtime, hot_embed, [[int(token)]])
+                return [], v_embs_n, [], [], meta
+
             draft_ids.append(tok_j)
             cur_tok = tok_j
             if eos_id is not None and tok_j == eos_id:
                 break
             step_done_n = j_n + 1
             cum_conf_n *= p_j
-            mrsp_n.append(cum_conf_n)
+            cal_n = (
+                confidence_policy.acceptance_cal
+                if isinstance(confidence_policy, DinkelbachStoppingPolicy)
+                else 1.0
+            )
+            mrsp_n.append(min(0.995, cum_conf_n * cal_n))
 
             if (
                 step_done_n == 1
@@ -1670,10 +1686,14 @@ def generate_optimized(
     confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None
     if auto_depth and use_mtp and base_steps >= 2:
         if use_dinkelbach:
+            is_streaming = (
+                getattr(getattr(runtime.target, "bank", None), "cache", None) is not None
+            )
             confidence_policy = DinkelbachStoppingPolicy(
                 base_steps=base_steps,
                 max_steps=min(7, max(base_steps, 7)) if ctx_len <= 8192 else min(6, max(base_steps, 6)),
                 ctx_len=ctx_len,
+                tau_ceil=0.82 if is_streaming else 0.62,
             )
         else:
             confidence_policy = DraftConfidencePolicy(
@@ -2040,6 +2060,9 @@ def generate_optimized(
                         if isinstance(confidence_policy, DinkelbachStoppingPolicy)
                         else 0.45
                     )
+                    _bank_cache = getattr(getattr(runtime.target, "bank", None), "cache", None)
+                    _la_ring = getattr(_bank_cache, "_lookahead_ring", None) if _bank_cache is not None else None
+                    _misses_before = int(getattr(_la_ring, "misses", 0)) if _la_ring is not None else -1
                     verify_t0 = time.perf_counter()
                     native_q_m5 = dmeta.get("native_q") if (not from_history and use_mtp) else None
                     can_nat_v_samp = (not sampling) or (
@@ -2117,16 +2140,17 @@ def generate_optimized(
                                 candidate_embs = candidate_embs[:, :t_actual]
                             depth = len(guesses)
                         else:
+                            save_d = has_gdp and orig_cand_len >= 2
                             check, predictions = t_eng_v.step(
                                 candidate_embs,
                                 work,
-                                save_delta=has_gdp,
-                                mrsp_probs=mrsp_probs_cur,
+                                save_delta=save_d,
+                                mrsp_probs=mrsp_probs_cur if orig_cand_len >= 2 else None,
                                 mrsp_tau=tau_cur,
                                 score_mode=1,
-                                extra_seeds=guesses,
+                                extra_seeds=guesses if guesses else None,
                             )
-                            if has_gdp and work.journal is not None:
+                            if save_d and work.journal is not None:
                                 work.journal["__native_target__"] = (t_eng_v, start_pos_v)
                             t_actual = int(check.shape[1])
                             if t_actual < orig_cand_len:
@@ -2297,6 +2321,21 @@ def generate_optimized(
                                 )
                     h = check[:, -1:]
                     if isinstance(confidence_policy, DinkelbachStoppingPolicy) and not from_history:
+                        _delta_misses = (
+                            max(0, int(getattr(_la_ring, "misses", 0)) - _misses_before)
+                            if (_la_ring is not None and _misses_before >= 0)
+                            else None
+                        )
+                        _svc_ms = (
+                            float(getattr(_la_ring, "service_ms_ewma", 0.0))
+                            if _la_ring is not None
+                            else None
+                        )
+                        _pred_acc = (
+                            float(sum(mrsp_probs_cur[1 : 1 + depth]))
+                            if (not is_lookup_proposal and mrsp_probs_cur and depth > 0)
+                            else None
+                        )
                         confidence_policy.record_cycle(
                             verify_t=len(candidates),
                             emitted=len(produced),
@@ -2304,6 +2343,11 @@ def generate_optimized(
                             verify_ms=verify_s * 1e3,
                             draft_steps=draft_steps_run,
                             draft_ms=draft_s * 1e3,
+                            accepted=accepted if (not is_lookup_proposal and depth > 0) else None,
+                            pred_acc=_pred_acc,
+                            cold_misses=_delta_misses,
+                            service_ms=_svc_ms,
+                            update_verify_bucket=(not is_lookup_proposal and t_actual == orig_cand_len),
                         )
 
             cycle_s = time.perf_counter() - cycle_t0

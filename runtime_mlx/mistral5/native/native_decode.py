@@ -311,7 +311,7 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     lib.m5_mtp_step.argtypes = [
         vp, u32, u32, i32, u32, LamqPtrView, LamqPtrView,
         ctypes.POINTER(M5DsaCacheViews), LamqPtrView,
-        i32, LamqPtrView, u32p, f32p, u32, u32p, f32, f32p,
+        i32, LamqPtrView, u32p, f32p, u32, u32p, f32, f32p, f32,
     ]
     lib.m5_mtp_step.restype = i32
 
@@ -966,6 +966,13 @@ class Mistral5NativeMtpEngine:
             lu_cands_arr[idx_l] = int(lookup_cand_ids[idx_l])
         lu_stats_np = np.empty((n_lu, 2), dtype=np.float32) if n_lu > 0 else None
 
+        import math as _math
+
+        c_margin = (
+            float(temp) * _math.log(float(min_p))
+            if (float(min_p) > 0.0 and float(top_p) >= 1.0 and float(temp) > 0.0)
+            else 0.0
+        )
         rc = int(
             self._lib.m5_mtp_step(
                 self._ptr,
@@ -985,6 +992,7 @@ class Mistral5NativeMtpEngine:
                 lu_cands_arr if n_lu > 0 else None,
                 ctypes.c_float(float(lookup_inv_temp)),
                 lu_stats_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if lu_stats_np is not None else None,
+                ctypes.c_float(c_margin),
             )
         )
         if rc != 0:
@@ -1134,6 +1142,7 @@ class Mistral5NativeMtpEngine:
                 lu_cands,
                 float(lookup_inv_temp),
                 lu_stats,
+                ctypes.c_float(0.0),
             )
         )
         if rc != 0:
@@ -1596,7 +1605,7 @@ class Mistral5NativeTargetEngine:
         if (
             mrsp_probs is not None
             and save_delta
-            and t_init >= 3
+            and t_init >= 2
             and len(mrsp_probs) == t_init
             and os.environ.get("LAMQ_M5_MRSP", "1") != "0"
         ):

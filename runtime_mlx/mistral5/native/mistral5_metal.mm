@@ -230,6 +230,8 @@ struct M5PsoTable {
     id<MTLComputePipelineState> p_cert5p1_refine_to_lg = nil;
     id<MTLComputePipelineState> p_fill_neg_inf = nil;
     id<MTLComputePipelineState> p_cert5p1_argmax_surv = nil;
+    id<MTLComputePipelineState> p_cert5p1_filter_t1_z = nil;
+    id<MTLComputePipelineState> p_cert5p1_top2_z_surv = nil;
     id<MTLComputePipelineState> p_cert5p1_f16_norm = nil;
     id<MTLComputePipelineState> p_cert5p1_seed_thresh = nil;
     id<MTLComputePipelineState> p_bf12_f32[9]{};
@@ -336,6 +338,8 @@ struct M5PsoTable {
         p_cert5p1_refine_to_lg = ctx->pso("m5_cert5p1_refine_to_lg_f32");
         p_fill_neg_inf = ctx->pso("m5_fill_neg_inf_f32");
         p_cert5p1_argmax_surv = ctx->pso("m5_cert5p1_argmax_surv");
+        p_cert5p1_filter_t1_z = ctx->pso("m5_cert5p1_filter_t1_z_f32");
+        p_cert5p1_top2_z_surv = ctx->pso("m5_cert5p1_top2_z_surv");
         p_rot12_h128 = ctx->pso("m5_multi_rotate12_h128_bf16");
         p_rot12_h256 = ctx->pso("m5_multi_rotate12_h256_bf16");
         p_rot12_h512 = ctx->pso("m5_multi_rotate12_h512_bf16");
@@ -628,7 +632,7 @@ static void enc_linear_body_bf16(
         enc.set_buf(4, w.b3);
         enc.set_buf(5, y_buf, y_off);
         enc.set_bytes(6, &d, sizeof(d));
-        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
+        enc.dispatch(MTLSizeMake(w.M, 1, 1), MTLSizeMake(32, 1, 1));
         return;
     }
     // Apple Silicon Metal 4 NAX `BM=8` `matmul2d` fast paths for T=5..8 verify (Q4 shared/dense w1/w2 = 566 MB, Q8 down/up = 140 MB!)
@@ -831,7 +835,7 @@ static void enc_linear_body_f32(
         enc.set_buf(4, w.b3);
         enc.set_buf(5, y_buf, y_off);
         enc.set_bytes(6, &d, sizeof(d));
-        enc.dispatch(MTLSizeMake(tgs, 1, 1), MTLSizeMake(128, 1, 1));
+        enc.dispatch(MTLSizeMake(w.M, 1, 1), MTLSizeMake(32, 1, 1));
         return;
     }
     if (w.kind == M5_LIN_Q8 || w.kind == M5_LIN_Q6) {
@@ -1510,7 +1514,8 @@ extern "C" int m5_mtp_step(
     uint32_t n_lookup_cands,
     const uint32_t *lookup_cand_ids,
     float    lookup_inv_temp,
-    float    *out_lookup_stats
+    float    *out_lookup_stats,
+    float    cert_log_margin
 ) {
     if (!eng || T < 1u || T > 8u || !cache || !eng->host_io_buf) return -1;
     @autoreleasepool {
@@ -1592,6 +1597,15 @@ extern "C" int m5_mtp_step(
         sl.rot_off_c    = alloc(rot_sz);
         NSUInteger rot_off_d = alloc(rot_sz);
         sl.idx_ids_off  = alloc((size_t)T * eng->index_topk * 4u);
+        constexpr uint32_t kMtpC5CandCap = 8192u;
+        const uint32_t c5_n_tgs = (eng->draft_vocab_size + 31u) / 32u;
+        NSUInteger c5_f16_off    = alloc((size_t)T * D * 2u);
+        NSUInteger c5_norm_off   = alloc((size_t)T * 4u);
+        NSUInteger c5_thresh_off = alloc((size_t)T * 4u);
+        NSUInteger c5_cand_off   = alloc((size_t)kMtpC5CandCap * 8u);
+        NSUInteger c5_sval_off   = alloc((size_t)kMtpC5CandCap * 4u);
+        NSUInteger c5_sid_off    = alloc((size_t)kMtpC5CandCap * 4u);
+        NSUInteger c5_zpart_off  = alloc((size_t)std::max(1u, c5_n_tgs) * 4u);
 
         id<MTLBuffer> scratch = ctx->ensure_scratch(off);
         if (!scratch) return -3;
@@ -2043,32 +2057,213 @@ extern "C" int m5_mtp_step(
         }
         enc_rmsnorm(enc, eng->ps, T, D, eng->norm_eps, scratch, x_off, eng->mtp_norm, b_hout.buf, b_hout.offset);
 
-        // 7. Optional DraftHead + CONCURRENT (top2_prob || lookup_gate) inside the SAME 1-CB!
-        if (score_mode >= 1 && eng->draft_head.kind != M5_LIN_NONE && lg_buf != nil) {
+        // 7. Optional DraftHead + Cert5p1 2-stage pruning (0 extra RAM!) + CONCURRENT (top2_prob || lookup_gate)
+        bool used_mtp_c5_greedy = false;
+        bool used_mtp_c5_sampled = false;
+        const NSUInteger mtp_c5_ex_off = 512u;
+        const NSUInteger mtp_c5_meta_off = 512u + 8u * 4u;
+        if (score_mode >= 1 && eng->draft_head.kind != M5_LIN_NONE && (lg_buf != nil || score_mode == 1)) {
             enc.barrier();
-            enc_linear_f32(enc, eng->ps, T, eng->draft_head, b_hout.buf, b_hout.offset, lg_buf, lg_off, scratch, sl.rot_off);
-            if (score_mode == 1 || n_lu > 0u) enc.barrier();
-            if (score_mode == 1) {
-                M5Dims4 td{T, eng->draft_vocab_size, 0u, 0u};
-                enc.set_pso(eng->ps.p_top2_prob);
-                enc.set_buf(0, lg_buf, lg_off);
-                enc.set_buf(1, eng->host_io_buf, 64);
-                enc.set_buf(2, eng->host_io_buf, 128);
-                enc.set_bytes(3, &td, sizeof(td));
-                enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
-            }
-            if (n_lu > 0u) {
-                M5LookupGateParams lp{eng->draft_vocab_size, n_lu, lookup_inv_temp};
-                enc.set_pso(eng->ps.p_lookup_gate);
-                enc.set_buf(0, lg_buf, lg_off);
-                enc.set_buf(1, eng->host_io_buf, 16);
-                enc.set_buf(2, eng->host_io_buf, 256);
-                enc.set_bytes(3, &lp, sizeof(lp));
+            const WrappedLin &dh = eng->draft_head;
+            const bool c5_base = (
+                T == 1u
+                && n_lu == 0u
+                && dh.kind == M5_LIN_CERT5P1
+                && dh.b5.buf != nil
+                && dh.b6.buf != nil
+                && dh.aux2 > 0u
+                && (dh.K & 1023u) == 0u
+                && eng->ps.p_cert5p1_f16_norm != nil
+                && eng->ps.p_cert5p1_seed_thresh != nil
+                && eng->ps.p_cert5p1_prep_refine != nil
+            );
+            const bool do_c5_greedy = (
+                c5_base
+                && score_mode == 1
+                && eng->ps.p_cert5p1_filter_t1_z != nil
+                && eng->ps.p_cert5p1_refine_f32 != nil
+                && eng->ps.p_cert5p1_top2_z_surv != nil
+            );
+            const bool do_c5_sampled = (
+                c5_base
+                && score_mode == 3
+                && cert_log_margin < 0.0f
+                && lg_buf != nil
+                && (dh.M & 3u) == 0u
+                && eng->ps.p_cert5p1_filter_f32[1] != nil
+                && eng->ps.p_cert5p1_refine_to_lg != nil
+                && eng->ps.p_fill_neg_inf != nil
+            );
+            if (do_c5_greedy || do_c5_sampled) {
+                int32_t *ex_dst = (int32_t *)(io_base + mtp_c5_ex_off);
+                ex_dst[0] = -1;
+                const float margin_f = do_c5_greedy ? -6.5f : cert_log_margin;
+                uint32_t margin_bits = 0u;
+                memcpy(&margin_bits, &margin_f, sizeof(uint32_t));
+
+                enc_rotate_bf16_to_f32(enc, eng->ps, 1u, dh.K, 1u, b_hout.buf, b_hout.offset, dh.b4, scratch, sl.rot_off);
+                enc.barrier();
+
+                enc.set_pso(eng->ps.p_cert5p1_f16_norm);
+                enc.set_buf(0, scratch, sl.rot_off);
+                enc.set_buf(1, scratch, c5_f16_off);
+                enc.set_buf(2, scratch, c5_norm_off);
+                enc.set_bytes(3, &dh.K, sizeof(uint32_t));
                 enc.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+
+                M5Dims4 sd{1u, dh.aux2, dh.K, margin_bits};
+                enc.set_pso(eng->ps.p_cert5p1_seed_thresh);
+                enc.set_buf(0, scratch, sl.rot_off);
+                enc.set_buf(1, dh.b0);
+                enc.set_buf(2, dh.b1);
+                enc.set_buf(3, dh.b2);
+                enc.set_buf(4, dh.b3);
+                enc.set_buf(5, dh.b6);
+                enc.set_buf(6, scratch, c5_thresh_off);
+                enc.set_bytes(7, &sd, sizeof(sd));
+                enc.set_buf(8, eng->host_io_buf, mtp_c5_ex_off);
+                enc.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+
+                if (do_c5_sampled) {
+                    const uint32_t n4 = dh.M >> 2u;
+                    enc.set_pso(eng->ps.p_fill_neg_inf);
+                    enc.set_buf(0, lg_buf, lg_off);
+                    enc.set_bytes(1, &n4, sizeof(uint32_t));
+                    enc.dispatch(MTLSizeMake((n4 + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+                enc.barrier();
+
+                const uint32_t f_tgs = (dh.M + 31u) / 32u;
+                M5Dims4 fd{1u, dh.M, dh.K, kMtpC5CandCap};
+                if (do_c5_greedy) {
+                    used_mtp_c5_greedy = true;
+                    enc.set_pso(eng->ps.p_cert5p1_filter_t1_z);
+                    enc.set_buf(0, scratch, c5_f16_off);
+                    enc.set_buf(1, dh.b0);
+                    enc.set_buf(2, dh.b2);
+                    enc.set_buf(3, dh.b3);
+                    enc.set_buf(4, scratch, c5_thresh_off);
+                    enc.set_buf(5, dh.b5);
+                    enc.set_buf(6, scratch, c5_norm_off);
+                    enc.set_buf(7, scratch, c5_cand_off);
+                    enc.set_buf(8, eng->host_io_buf, mtp_c5_meta_off);
+                    enc.set_buf(9, scratch, c5_zpart_off);
+                    enc.set_bytes(10, &fd, sizeof(fd));
+                    enc.dispatch(MTLSizeMake(f_tgs, 1, 1), MTLSizeMake(256, 1, 1));
+                } else {
+                    used_mtp_c5_sampled = true;
+                    enc.set_pso(eng->ps.p_cert5p1_filter_f32[1]);
+                    enc.set_buf(0, scratch, c5_f16_off);
+                    enc.set_buf(1, dh.b0);
+                    enc.set_buf(2, dh.b2);
+                    enc.set_buf(3, dh.b3);
+                    enc.set_buf(4, scratch, c5_thresh_off);
+                    enc.set_buf(5, dh.b5);
+                    enc.set_buf(6, scratch, c5_norm_off);
+                    enc.set_buf(7, scratch, c5_cand_off);
+                    enc.set_buf(8, eng->host_io_buf, mtp_c5_meta_off);
+                    enc.set_bytes(9, &fd, sizeof(fd));
+                    enc.dispatch(MTLSizeMake(f_tgs, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+                enc.barrier();
+
+                enc.set_pso(eng->ps.p_cert5p1_prep_refine);
+                enc.set_buf(0, eng->host_io_buf, mtp_c5_meta_off);
+                enc.set_bytes(1, &kMtpC5CandCap, sizeof(uint32_t));
+                enc.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+                enc.barrier();
+
+                if (do_c5_greedy) {
+                    M5Dims4 rd{1u, kMtpC5CandCap, dh.K, kMtpC5CandCap};
+                    enc.set_pso(eng->ps.p_cert5p1_refine_f32);
+                    enc.set_buf(0, scratch, sl.rot_off);
+                    enc.set_buf(1, dh.b0);
+                    enc.set_buf(2, dh.b1);
+                    enc.set_buf(3, dh.b2);
+                    enc.set_buf(4, dh.b3);
+                    enc.set_buf(5, scratch, c5_cand_off);
+                    enc.set_buf(6, eng->host_io_buf, mtp_c5_meta_off);
+                    enc.set_buf(7, scratch, c5_sval_off);
+                    enc.set_buf(8, scratch, c5_sid_off);
+                    enc.set_bytes(9, &rd, sizeof(rd));
+                    enc.dispatch_indirect(eng->host_io_buf, mtp_c5_meta_off + 4u * 4u, MTLSizeMake(128, 1, 1));
+                    enc.barrier();
+
+                    M5Dims4 zd{1u, f_tgs, 0u, kMtpC5CandCap};
+                    enc.set_pso(eng->ps.p_cert5p1_top2_z_surv);
+                    enc.set_buf(0, scratch, c5_sval_off);
+                    enc.set_buf(1, scratch, c5_sid_off);
+                    enc.set_buf(2, eng->host_io_buf, mtp_c5_meta_off);
+                    enc.set_buf(3, scratch, c5_zpart_off);
+                    enc.set_buf(4, scratch, c5_thresh_off);
+                    enc.set_buf(5, eng->host_io_buf, 64);
+                    enc.set_buf(6, eng->host_io_buf, 128);
+                    enc.set_bytes(7, &zd, sizeof(zd));
+                    enc.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+                } else {
+                    M5Dims4 rd{1u, dh.M, dh.K, kMtpC5CandCap};
+                    enc.set_pso(eng->ps.p_cert5p1_refine_to_lg);
+                    enc.set_buf(0, scratch, sl.rot_off);
+                    enc.set_buf(1, dh.b0);
+                    enc.set_buf(2, dh.b1);
+                    enc.set_buf(3, dh.b2);
+                    enc.set_buf(4, dh.b3);
+                    enc.set_buf(5, scratch, c5_cand_off);
+                    enc.set_buf(6, eng->host_io_buf, mtp_c5_meta_off);
+                    enc.set_buf(7, lg_buf, lg_off);
+                    enc.set_bytes(8, &rd, sizeof(rd));
+                    enc.dispatch_indirect(eng->host_io_buf, mtp_c5_meta_off + 4u * 4u, MTLSizeMake(128, 1, 1));
+                }
+            } else if (lg_buf != nil) {
+                enc_linear_f32(enc, eng->ps, T, eng->draft_head, b_hout.buf, b_hout.offset, lg_buf, lg_off, scratch, sl.rot_off);
+                if (score_mode == 1 || n_lu > 0u) enc.barrier();
+                if (score_mode == 1) {
+                    M5Dims4 td{T, eng->draft_vocab_size, 0u, 0u};
+                    enc.set_pso(eng->ps.p_top2_prob);
+                    enc.set_buf(0, lg_buf, lg_off);
+                    enc.set_buf(1, eng->host_io_buf, 64);
+                    enc.set_buf(2, eng->host_io_buf, 128);
+                    enc.set_bytes(3, &td, sizeof(td));
+                    enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+                if (n_lu > 0u) {
+                    M5LookupGateParams lp{eng->draft_vocab_size, n_lu, lookup_inv_temp};
+                    enc.set_pso(eng->ps.p_lookup_gate);
+                    enc.set_buf(0, lg_buf, lg_off);
+                    enc.set_buf(1, eng->host_io_buf, 16);
+                    enc.set_buf(2, eng->host_io_buf, 256);
+                    enc.set_bytes(3, &lp, sizeof(lp));
+                    enc.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+                }
             }
         }
 
         int rc = pass.commit_and_wait();
+        if (rc == 0 && (used_mtp_c5_greedy || used_mtp_c5_sampled)) {
+            const uint32_t *smeta = (const uint32_t *)(io_base + mtp_c5_meta_off);
+            const bool need_fb = (smeta[1] != 0u) || (used_mtp_c5_greedy && smeta[8] < 2u);
+            if (need_fb) {
+                if (!lg_buf) lg_buf = eng->ensure_logits_scratch((size_t)T * eng->draft_vocab_size * 4u);
+                if (lg_buf) {
+                    LamqMtl4Pass fb_pass;
+                    if (fb_pass.begin(ctx, true)) {
+                        M5Enc fb_enc{&fb_pass, nil, true};
+                        enc_linear_body_f32(fb_enc, eng->ps, T, eng->draft_head, b_hout.buf, b_hout.offset, lg_buf, lg_off, scratch, sl.rot_off);
+                        if (used_mtp_c5_greedy) {
+                            fb_enc.barrier();
+                            M5Dims4 td{T, eng->draft_vocab_size, 0u, 0u};
+                            fb_enc.set_pso(eng->ps.p_top2_prob);
+                            fb_enc.set_buf(0, lg_buf, lg_off);
+                            fb_enc.set_buf(1, eng->host_io_buf, 64);
+                            fb_enc.set_buf(2, eng->host_io_buf, 128);
+                            fb_enc.set_bytes(3, &td, sizeof(td));
+                            fb_enc.dispatch(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+                        }
+                        rc = fb_pass.commit_and_wait();
+                    }
+                }
+            }
+        }
         if (score_mode == 2 && b_logits_out.buf) {
             ctx->remove_resident_dynamic(b_logits_out.buf);
         }
@@ -2878,10 +3073,11 @@ extern "C" int m5_target_step(
         uint32_t T = T_init;
         bool use_la = use_arena && (run->use_lookahead != 0);
         bool use_c_pred = use_la && (run->use_c_pred != 0) && eng->arena_fns.prepare_la && eng->arena_fns.commit_la;
-        bool cur_mrsp = use_arena && (run->has_mrsp != 0) && save_delta && eng->arena_fns.check_absent && (T >= 3u);
+        bool cur_mrsp = use_arena && (run->has_mrsp != 0) && save_delta && eng->arena_fns.check_absent && (T >= 2u);
         float mrsp_probs[16];
         if (cur_mrsp) memcpy(mrsp_probs, run->mrsp_probs, T * sizeof(float));
-        uint32_t mrsp_tail_misses = 0u;
+        uint32_t mrsp_excl_misses[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        uint32_t mrsp_layers_seen = 0u;
 
         // Track submitted CBs for pipelined synchronization (Metal 4 ring OR Metal 3 unretained fallback).
         static const bool do_prof = (getenv("LAMQ_M5_PROFILE") != nullptr && getenv("LAMQ_M5_PROFILE")[0] == '1');
@@ -2959,7 +3155,7 @@ extern "C" int m5_target_step(
             return [h.cb3 status] == MTLCommandBufferStatusCompleted;
         };
 
-        auto commit_current_cb = [&](int tag = 0) -> CbHandle {
+        auto commit_current_cb = [&](int tag = 0, bool need_signal = true) -> CbHandle {
             if (use_m4) {
                 if (@available(macOS 26.0, *)) {
                     ctx->commit_residency_sets();
@@ -2969,9 +3165,15 @@ extern "C" int m5_target_step(
                     id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)ctx->queue4_obj;
                     id<MTL4CommandBuffer> arr[1] = {cb4};
                     [q4 commit:arr count:1];
-                    uint64_t sig = ++ctx->sync_val;
-                    [q4 signalEvent:ctx->sync_event value:sig];
-                    eng->m4_slot_sig[m4_slot] = sig;
+                    uint64_t sig = 0u;
+                    if (need_signal) {
+                        sig = ++ctx->sync_val;
+                        [q4 signalEvent:ctx->sync_event value:sig];
+                        eng->m4_slot_sig[m4_slot] = sig;
+                    } else {
+                        // Next signaled CB (at most 1-2 CBs later, and always the final CB) signals sync_val + 1
+                        eng->m4_slot_sig[m4_slot] = ctx->sync_val + 1u;
+                    }
                     m4_cb_count++;
                     m4_slot = (m4_slot + 1u) % M5TargetEngine::kM4RingN;
                     open_m4_slot(m4_slot, true);
@@ -3369,9 +3571,16 @@ extern "C" int m5_target_step(
             }
             enc_linear_bf16(enc, eng->ps, T, tb.sh_w2, scratch, ffn_mid_off, scratch, sh_out_off, scratch, sl.rot_off);
 
-            commit_current_cb(1);
-
-            if (pending_gate_cb.valid()) {
+            const bool gate_already_done = !pending_gate_cb.valid()
+                || (use_m4 && (pending_gate_cb.sig4 <= m4_completed_sig
+                    || [ctx->sync_event signaledValue] >= pending_gate_cb.sig4));
+            if (gate_already_done) {
+                if (use_m4 && pending_gate_cb.valid()) {
+                    m4_completed_sig = std::max(m4_completed_sig, pending_gate_cb.sig4);
+                }
+                enc.barrier();
+            } else {
+                commit_current_cb(1, false);
                 CFAbsoluteTime tw0 = do_prof ? CFAbsoluteTimeGetCurrent() : 0.0;
                 bool ok = wait_cb(pending_gate_cb);
                 if (do_prof) prof_wait_gate_ms += (CFAbsoluteTimeGetCurrent() - tw0) * 1e3;
@@ -3383,30 +3592,51 @@ extern "C" int m5_target_step(
             MoeMetaSlot *ms = &meta_slots[tb.moe_ordinal];
             NSUInteger m_base = slot_byte_off(tb.moe_ordinal);
 
-            if (cur_mrsp && (tb.layer_idx == 5 || tb.layer_idx == 7 || tb.layer_idx == 9) && T >= 3u) {
-                bool prev_seen[512] = {false};
-                for (uint32_t j = 0; j < (T - 1u) * eng->top_k; ++j) {
-                    uint32_t e = ms->ids[j];
-                    if (e < 512u) prev_seen[e] = true;
-                }
-                int32_t tail_ids[16];
-                int32_t n_tail = 0;
+            if (cur_mrsp
+                && (tb.layer_idx == 5 || tb.layer_idx == 7 || tb.layer_idx == 9 || tb.layer_idx == 12 || tb.layer_idx == 14)
+                && T >= 2u) {
+                mrsp_layers_seen++;
+                bool seen_e[512] = {false};
                 for (uint32_t k = 0; k < eng->top_k; ++k) {
-                    uint32_t e = ms->ids[(T - 1u) * eng->top_k + k];
-                    if (e < 512u && !prev_seen[e]) tail_ids[n_tail++] = (int32_t)e;
+                    uint32_t e = ms->ids[k];
+                    if (e < 512u) seen_e[e] = true;
                 }
-                if (n_tail > 0) {
-                    uint8_t abs_mask[16];
-                    eng->arena_fns.check_absent(run->arena_ring_ptr, tb.arena_layer_idx, tail_ids, n_tail, abs_mask);
-                    for (int32_t j = 0; j < n_tail; ++j) mrsp_tail_misses += abs_mask[j];
+                int32_t excl_ids[80];
+                uint8_t excl_tok[80];
+                int32_t n_excl = 0;
+                for (uint32_t tok = 1u; tok < T; ++tok) {
+                    for (uint32_t k = 0; k < eng->top_k; ++k) {
+                        uint32_t e = ms->ids[tok * eng->top_k + k];
+                        if (e < 512u && !seen_e[e]) {
+                            seen_e[e] = true;
+                            excl_ids[n_excl] = (int32_t)e;
+                            excl_tok[n_excl] = (uint8_t)tok;
+                            n_excl++;
+                        }
+                    }
                 }
-                float p_tail = mrsp_probs[T - 1u];
-                if ((tb.layer_idx == 5 && mrsp_tail_misses >= 7u && p_tail < 0.65f)
-                    || (tb.layer_idx == 9 && mrsp_tail_misses >= 16u && p_tail < std::min(0.85f, run->mrsp_tau * 1.45f))) {
-                    T -= 1u;
-                    mrsp_tail_misses = 0u;
-                    if (T < 3u) cur_mrsp = false;
+                if (n_excl > 0) {
+                    uint8_t abs_mask[80];
+                    eng->arena_fns.check_absent(run->arena_ring_ptr, tb.arena_layer_idx, excl_ids, n_excl, abs_mask);
+                    for (int32_t j = 0; j < n_excl; ++j) {
+                        if (abs_mask[j]) mrsp_excl_misses[excl_tok[j]]++;
+                    }
                 }
+                static const uint32_t kMinMiss[5] = {6u, 9u, 12u, 15u, 18u};
+                static const float kMaxP[5] = {0.68f, 0.78f, 0.84f, 0.84f, 0.84f};
+                static const float kTauMult[5] = {1.15f, 1.25f, 1.35f, 1.30f, 1.25f};
+                const uint32_t li_idx = std::min(mrsp_layers_seen - 1u, 4u);
+                const float p_lim = std::min(kMaxP[li_idx], run->mrsp_tau * kTauMult[li_idx]);
+                while (T >= 2u) {
+                    const uint32_t m_tail = mrsp_excl_misses[T - 1u];
+                    const float p_tail = mrsp_probs[T - 1u];
+                    if (m_tail >= kMinMiss[li_idx] && p_tail < p_lim) {
+                        T -= 1u;
+                    } else {
+                        break;
+                    }
+                }
+                if (T < 2u) cur_mrsp = false;
             }
 
             uint32_t n_routes = T * eng->top_k;
@@ -3453,7 +3683,7 @@ extern "C" int m5_target_step(
             }
 
             if (n_crit > 0 || n_pu > 0u) {
-                if (n_ru > 0u) commit_current_cb(2);
+                if (n_ru > 0u) commit_current_cb(2, false);
 
                 bool prepared_la = false;
                 int32_t la_target_arena_idx = -1;

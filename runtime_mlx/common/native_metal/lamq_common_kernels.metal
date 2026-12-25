@@ -769,11 +769,16 @@ DEF_FP16BF16_KERNEL(8)
 // ----------------------------------------------------------------------------
 // 5. BF12-Exact (--swift): bit-exact 2-adic 12-bit + CSR escape GEMV/GEMM (T=1..8)
 // ----------------------------------------------------------------------------
-inline float bf12_dec(uint sm_b, uint code, uint e_base) {
-    const uint u = (code < 15u)
-        ? ((((sm_b & 0x80u) << 8u) | ((e_base + code) << 7u) | (sm_b & 0x7Fu)) << 16u)
-        : 0u;
-    return as_type<float>(u);
+inline float4 bf12_unpack4_u16(uint s, uint c16, ushort eb7) {
+    const ushort4 sv = ushort4(as_type<uchar4>(s));
+    const ushort4 cv = ushort4(
+        ushort(c16 & 15u),
+        ushort((c16 >> 4u) & 15u),
+        ushort((c16 >> 8u) & 15u),
+        ushort((c16 >> 12u) & 15u)
+    );
+    const ushort4 h = ((sv & ushort(0x80u)) << 8u) | (sv & ushort(0x7Fu)) | (eb7 + (cv << 7u));
+    return float4(as_type<bfloat4>(select(h, ushort4(0u), cv == ushort(15u))));
 }
 
 template <uint TT>
@@ -788,87 +793,55 @@ inline void impl_bf12_exact(
     uint K,
     uint e_base,
     uint tg_id,
-    uint sg,
     uint lane
 ) {
-    const uint r0 = tg_id * 8u + sg * 2u;
-    if (r0 >= M) return;
-    const bool has1 = (r0 + 1u) < M;
-    const uint k4 = K >> 2u;
-    const uint k8 = K >> 3u;
+    const uint r = tg_id;
+    if (r >= M) return;
+    const ushort eb7 = ushort(e_base << 7u);
+    const device uint* sm_r = sm + (ulong)r * (K >> 2u);
+    const device uint* c4_r = c4 + (ulong)r * (K >> 3u);
 
-    float a0[TT];
-    float a1[TT];
+    float acc[TT];
     #pragma unroll
-    for (uint t = 0u; t < TT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    for (uint t = 0u; t < TT; ++t) acc[t] = 0.0f;
 
-    for (uint col = lane * 8u; col < K; col += 256u) {
-        const uint col4 = col >> 2u;
-        const uint col8 = col >> 3u;
-
-        const uint2 sm0 = *(const device uint2*)(sm + (ulong)r0 * k4 + col4);
-        const uint cc0 = c4[(ulong)r0 * k8 + col8];
-        const float4 w0a = float4(
-            bf12_dec(sm0.x & 0xFFu, cc0 & 15u, e_base),
-            bf12_dec((sm0.x >> 8u) & 0xFFu, (cc0 >> 4u) & 15u, e_base),
-            bf12_dec((sm0.x >> 16u) & 0xFFu, (cc0 >> 8u) & 15u, e_base),
-            bf12_dec(sm0.x >> 24u, (cc0 >> 12u) & 15u, e_base)
-        );
-        const float4 w0b = float4(
-            bf12_dec(sm0.y & 0xFFu, (cc0 >> 16u) & 15u, e_base),
-            bf12_dec((sm0.y >> 8u) & 0xFFu, (cc0 >> 20u) & 15u, e_base),
-            bf12_dec((sm0.y >> 16u) & 0xFFu, (cc0 >> 24u) & 15u, e_base),
-            bf12_dec(sm0.y >> 24u, cc0 >> 28u, e_base)
-        );
-
-        float4 w1a = float4(0.0f), w1b = float4(0.0f);
-        if (has1) {
-            const uint2 sm1 = *(const device uint2*)(sm + (ulong)(r0 + 1u) * k4 + col4);
-            const uint cc1 = c4[(ulong)(r0 + 1u) * k8 + col8];
-            w1a = float4(
-                bf12_dec(sm1.x & 0xFFu, cc1 & 15u, e_base),
-                bf12_dec((sm1.x >> 8u) & 0xFFu, (cc1 >> 4u) & 15u, e_base),
-                bf12_dec((sm1.x >> 16u) & 0xFFu, (cc1 >> 8u) & 15u, e_base),
-                bf12_dec(sm1.x >> 24u, (cc1 >> 12u) & 15u, e_base)
-            );
-            w1b = float4(
-                bf12_dec(sm1.y & 0xFFu, (cc1 >> 16u) & 15u, e_base),
-                bf12_dec((sm1.y >> 8u) & 0xFFu, (cc1 >> 20u) & 15u, e_base),
-                bf12_dec((sm1.y >> 16u) & 0xFFu, (cc1 >> 24u) & 15u, e_base),
-                bf12_dec(sm1.y >> 24u, cc1 >> 28u, e_base)
-            );
-        }
-
+    const uint k_vec = K & ~511u;
+    for (uint col = lane * 16u; col < k_vec; col += 512u) {
+        const uint4 smv = *(const device uint4*)(sm_r + (col >> 2u));
+        const uint2 ccv = *(const device uint2*)(c4_r + (col >> 3u));
+        const float4 w0 = bf12_unpack4_u16(smv.x, ccv.x & 0xFFFFu, eb7);
+        const float4 w1 = bf12_unpack4_u16(smv.y, ccv.x >> 16u, eb7);
+        const float4 w2 = bf12_unpack4_u16(smv.z, ccv.y & 0xFFFFu, eb7);
+        const float4 w3 = bf12_unpack4_u16(smv.w, ccv.y >> 16u, eb7);
         #pragma unroll
         for (uint t = 0u; t < TT; ++t) {
             const device bfloat4* xp = (const device bfloat4*)(x + (ulong)t * K + col);
-            const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
-            a0[t] += dot(x0, w0a) + dot(x1, w0b);
-            if (has1) a1[t] += dot(x0, w1a) + dot(x1, w1b);
+            acc[t] += dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1)
+                    + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+        }
+    }
+    for (uint col = k_vec + lane * 8u; col < K; col += 256u) {
+        const uint2 smv = *(const device uint2*)(sm_r + (col >> 2u));
+        const uint cc = c4_r[col >> 3u];
+        const float4 w0 = bf12_unpack4_u16(smv.x, cc & 0xFFFFu, eb7);
+        const float4 w1 = bf12_unpack4_u16(smv.y, cc >> 16u, eb7);
+        #pragma unroll
+        for (uint t = 0u; t < TT; ++t) {
+            const device bfloat4* xp = (const device bfloat4*)(x + (ulong)t * K + col);
+            acc[t] += dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1);
         }
     }
 
-    const uint p0_a = row_ptr[r0], p1_a = row_ptr[r0 + 1u];
-    const uint p0_b = has1 ? p1_a : 0u;
-    const uint p1_b = has1 ? row_ptr[r0 + 2u] : 0u;
+    const uint p0 = row_ptr[r], p1 = row_ptr[r + 1u];
     #pragma unroll
     for (uint t = 0u; t < TT; ++t) {
-        float s0 = simd_sum(a0[t]);
-        float s1 = simd_sum(a1[t]);
-        if (lane == 0u) {
-            for (uint p = p0_a; p < p1_a; ++p) {
-                const uint ep = esc[p];
-                s0 += as_type<float>(ep & 0xFFFF0000u) * (float)x[(ulong)t * K + (ep & 0xFFFFu)];
-            }
-            y[(ulong)t * M + r0] = (bfloat)s0;
-            if (has1) {
-                for (uint p = p0_b; p < p1_b; ++p) {
-                    const uint ep = esc[p];
-                    s1 += as_type<float>(ep & 0xFFFF0000u) * (float)x[(ulong)t * K + (ep & 0xFFFFu)];
-                }
-                y[(ulong)t * M + r0 + 1u] = (bfloat)s1;
-            }
+        float s = acc[t];
+        for (uint p = p0 + lane; p < p1; p += 32u) {
+            const uint ep = esc[p];
+            s += as_type<float>(ep & 0xFFFF0000u) * (float)x[(ulong)t * K + (ep & 0xFFFFu)];
         }
+        s = simd_sum(s);
+        if (lane == 0u) y[(ulong)t * M + r] = (bfloat)s;
     }
 }
 
@@ -878,8 +851,8 @@ kernel void lamq_bf12_t##TT##_bf16( \
     const device uint* c4 [[buffer(2)]], const device uint* esc [[buffer(3)]], \
     const device uint* row_ptr [[buffer(4)]], device bfloat* y [[buffer(5)]], \
     constant Dims4& d [[buffer(6)]], \
-    uint tg_id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]] \
-) { impl_bf12_exact<TT>(x, sm, c4, esc, row_ptr, y, d.M, d.K, d.aux, tg_id, sg, lane); }
+    uint tg_id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]] \
+) { impl_bf12_exact<TT>(x, sm, c4, esc, row_ptr, y, d.M, d.K, d.aux, tg_id, lane); }
 
 DEF_BF12_KERNEL(1)
 DEF_BF12_KERNEL(2)

@@ -235,6 +235,11 @@ class DinkelbachStoppingPolicy:
         # Per-T verify latency EMAs to estimate empirical marginal dC_verify(T)
         self._verify_ms_by_t: dict[int, float] = {}
         self._verify_n_by_t: dict[int, int] = {}
+        # Online acceptance calibration + cold-miss NVMe marginal cost telemetry
+        self._ema_acc_obs: float = 1.6
+        self._ema_conf_pred: float = 1.6
+        self._ema_miss_scale: float = 0.0
+        self._ema_service_ms: float = 0.45
 
     @property
     def lambda_tok_per_ms(self) -> float:
@@ -242,21 +247,41 @@ class DinkelbachStoppingPolicy:
             return 0.0
         return self._ema_emit / self._ema_cycle_ms
 
+    @property
+    def acceptance_cal(self) -> float:
+        """Online ratio of observed accepted tokens to raw predicted cumulative confidence."""
+        return max(0.38, min(1.05, self._ema_acc_obs / max(self._ema_conf_pred, 0.15)))
+
+    @property
+    def _in_cold_low_al_storm(self) -> bool:
+        """True only when both heavy NVMe cold-miss storms and low MTP acceptance coincide."""
+        return (
+            self._samples >= 4
+            and self._ema_miss_scale >= 30.0
+            and self.acceptance_cal < 0.72
+        )
+
     def marginal_verify_ms(self, next_t: int) -> float | None:
         """Estimate marginal verify cost (ms) of growing verify batch from `next_t - 1` to `next_t`."""
-        if len(self._verify_ms_by_t) < 2:
-            return None
-        ts = sorted(self._verify_ms_by_t.keys())
-        # Fit slope over the two closest observed batch sizes straddling or nearest `next_t`
-        t_lo = ts[0]
-        t_hi = ts[-1]
-        if t_hi <= t_lo:
-            return None
-        # Sublinear expert-union scaling: C(T) ~ c0 + c1 * T^0.72
-        span = float(t_hi**0.72 - t_lo**0.72)
-        c1 = max(0.0, (self._verify_ms_by_t[t_hi] - self._verify_ms_by_t[t_lo]) / max(span, 1e-6))
         dt_pow = float(max(2, next_t) ** 0.72 - max(1, next_t - 1) ** 0.72)
-        return c1 * dt_pow
+        dc_emp: float | None = None
+        if len(self._verify_ms_by_t) >= 2:
+            ts = sorted(self._verify_ms_by_t.keys())
+            t_lo = ts[0]
+            t_hi = ts[-1]
+            if t_hi > t_lo:
+                span = float(t_hi**0.72 - t_lo**0.72)
+                c1 = max(
+                    0.0,
+                    (self._verify_ms_by_t[t_hi] - self._verify_ms_by_t[t_lo]) / max(span, 1e-6),
+                )
+                dc_emp = c1 * dt_pow
+        dc_phys: float | None = None
+        if self._in_cold_low_al_storm:
+            dc_phys = (3.5 + self._ema_miss_scale * self._ema_service_ms) * dt_pow
+        if dc_emp is not None and dc_phys is not None:
+            return max(dc_emp, dc_phys)
+        return dc_phys if dc_phys is not None else dc_emp
 
     def tau_chain(self, step_done: int) -> float:
         """Return Dinkelbach stopping threshold `tau*` for adding draft step `step_done + 1`."""
@@ -287,6 +312,17 @@ class DinkelbachStoppingPolicy:
         rho = self._OOD_RHO[min(max(0, step_idx_1based - 1), len(self._OOD_RHO) - 1)]
         return min(0.995, 0.98 * (p**0.96) * rho)
 
+    def should_drop_step0(self, step0_conf: float) -> bool:
+        """Drop a very low-confidence draft_0 under heavy cold-storm low-AL bursts to verify T=1."""
+        if self._samples < 5 or self._ema_miss_scale < 40.0 or self.acceptance_cal >= 0.65:
+            return False
+        lam = self.lambda_tok_per_ms
+        dc2 = self.marginal_verify_ms(2)
+        if lam <= 0.0 or dc2 is None:
+            return False
+        exp_acc = self.acceptance_cal * self.calibrated_step_prob(1, step0_conf)
+        return exp_acc < lam * dc2 * 0.90
+
     def should_continue_step(
         self, step_done: int, step_conf: float, cum_conf: float, remaining: int
     ) -> bool:
@@ -296,7 +332,8 @@ class DinkelbachStoppingPolicy:
         q_cur = max(0.0, min(1.0, float(step_conf)))
         rho_next = self._OOD_RHO[min(max(0, step_done), len(self._OOD_RHO) - 1)]
         exp_next_p = min(0.95, (0.50 + 0.45 * q_cur) * rho_next)
-        expected_marginal_acc = float(cum_conf) * exp_next_p
+        cal = self.acceptance_cal if self._in_cold_low_al_storm else 1.0
+        expected_marginal_acc = cal * float(cum_conf) * exp_next_p
         tau = self.tau_chain(step_done)
         if step_done < self.base_steps and self.early_exit_scale != 1.0:
             tau *= self.early_exit_scale
@@ -320,6 +357,12 @@ class DinkelbachStoppingPolicy:
         verify_ms: float,
         draft_steps: int,
         draft_ms: float,
+        *,
+        accepted: int | None = None,
+        pred_acc: float | None = None,
+        cold_misses: int | None = None,
+        service_ms: float | None = None,
+        update_verify_bucket: bool = True,
     ) -> None:
         """Update online Dinkelbach throughput and marginal-cost EMAs after a cycle."""
         a = 0.22
@@ -333,7 +376,17 @@ class DinkelbachStoppingPolicy:
         if draft_steps > 0 and draft_ms > 0.0:
             step_ms = draft_ms / float(draft_steps)
             self._ema_draft_ms = 0.8 * self._ema_draft_ms + 0.2 * step_ms
-        if verify_t >= 2 and verify_ms > 0.0:
+        if accepted is not None and pred_acc is not None and pred_acc > 0.0:
+            a_cal = 0.18
+            self._ema_acc_obs = (1.0 - a_cal) * self._ema_acc_obs + a_cal * float(accepted)
+            self._ema_conf_pred = (1.0 - a_cal) * self._ema_conf_pred + a_cal * float(pred_acc)
+        if cold_misses is not None and verify_t >= 1:
+            scale_obs = float(max(0, cold_misses)) / float(max(1, verify_t) ** 0.72)
+            self._ema_miss_scale = 0.75 * self._ema_miss_scale + 0.25 * scale_obs
+        if service_ms is not None and service_ms > 0.0:
+            svc_eff = max(0.25, min(1.10, float(service_ms) * 0.50))
+            self._ema_service_ms = 0.80 * self._ema_service_ms + 0.20 * svc_eff
+        if update_verify_bucket and verify_t >= 2 and verify_ms > 0.0:
             prev_n = self._verify_n_by_t.get(verify_t, 0)
             if prev_n == 0:
                 self._verify_ms_by_t[verify_t] = float(verify_ms)

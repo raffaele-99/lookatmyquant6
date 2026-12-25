@@ -1584,5 +1584,63 @@ def test_sprint15_end_to_end_tree_generation_bit_exact(monkeypatch):
     assert st_tree["tree_checks"] >= 1, f"Expected tree verification to trigger, stats={st_tree}"
 
 
+def test_dinkelbach_cold_low_al_storm_guard():
+    """Verify cold-storm throttling triggers only under combined heavy cold misses and low acceptance."""
+    from runtime_mlx.common.speculative import DinkelbachStoppingPolicy
+
+    # 1. High-AL cold regime (e.g. 256K repetitive/structured output): must NOT choke!
+    pol_hi = DinkelbachStoppingPolicy(base_steps=3, max_steps=6, ctx_len=262144, tau_ceil=0.82)
+    for _ in range(10):
+        pol_hi.record_cycle(
+            verify_t=4,
+            emitted=3.6,
+            cycle_ms=140.0,
+            verify_ms=128.0,
+            draft_steps=3,
+            draft_ms=8.0,
+            accepted=3,
+            pred_acc=3.1,
+            cold_misses=120,
+            service_ms=0.80,
+        )
+    assert not pol_hi._in_cold_low_al_storm
+    assert not pol_hi.should_drop_step0(0.40)
+
+    # 2. Heavy cold misses + low acceptance (e.g. 128K cold storm): activates physics cost + drop_step0
+    pol_lo = DinkelbachStoppingPolicy(base_steps=3, max_steps=6, ctx_len=131072, tau_ceil=0.82)
+    for _ in range(10):
+        pol_lo.record_cycle(
+            verify_t=3,
+            emitted=1.5,
+            cycle_ms=120.0,
+            verify_ms=110.0,
+            draft_steps=2,
+            draft_ms=6.0,
+            accepted=0,
+            pred_acc=1.8,
+            cold_misses=110,
+            service_ms=0.90,
+        )
+    assert pol_lo._in_cold_low_al_storm
+    assert pol_lo.acceptance_cal < 0.65
+    assert pol_lo.marginal_verify_ms(2) is not None and pol_lo.marginal_verify_ms(2) > 10.0
+    assert pol_lo.should_drop_step0(0.15)
+    assert not pol_lo.should_drop_step0(0.95)
+
+    # 3. Bucket hygiene: update_verify_bucket=False must not pollute _verify_ms_by_t
+    n_buckets_before = dict(pol_lo._verify_n_by_t)
+    pol_lo.record_cycle(
+        verify_t=6,
+        emitted=6.0,
+        cycle_ms=60.0,
+        verify_ms=55.0,
+        draft_steps=0,
+        draft_ms=0.0,
+        update_verify_bucket=False,
+    )
+    assert pol_lo._verify_n_by_t == n_buckets_before
+
+
+
 
 

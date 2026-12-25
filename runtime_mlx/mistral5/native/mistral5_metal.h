@@ -290,7 +290,8 @@ int m5_mtp_step(
     uint32_t n_lookup_cands,
     const uint32_t *lookup_cand_ids,
     float    lookup_inv_temp,
-    float    *out_lookup_stats
+    float    *out_lookup_stats,
+    float    cert_log_margin
 );
 
 /* 1-CB KV-only MTP catchup (T=1..8): skips attention + MoE + DraftHead completely! */
