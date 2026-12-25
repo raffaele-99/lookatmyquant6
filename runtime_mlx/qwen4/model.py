@@ -78,7 +78,7 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def _prefill_buffers(length: int, *, native_engines=()):
+def _prefill_buffers(length: int, *, total_seq: int = 0, native_engines=()):
     """Bound free MLX buffers on smaller Macs and restore the caller's allocator policy."""
     if length < 256 or not 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES:
         yield
@@ -90,7 +90,7 @@ def _prefill_buffers(length: int, *, native_engines=()):
     if previous < limit:
         mx.set_cache_limit(previous)
     try:
-        with mlx_prefill_wired_scope(length, native_engines=native_engines):
+        with mlx_prefill_wired_scope(length, total_seq=total_seq, native_engines=native_engines):
             yield
     finally:
         if previous > limit:
@@ -1080,7 +1080,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         eng = getattr(self, "_native_engine", None)
         if eng is not None and hasattr(eng, "clear_dynamic_maps"):
             eng.clear_dynamic_maps()
-        with _prefill_buffers(ids.shape[1], native_engines=(eng,)), self._gpu_cache_prefill_scope(), ExitStack() as stack:
+        with _prefill_buffers(ids.shape[1], total_seq=end, native_engines=(eng,)), self._gpu_cache_prefill_scope(), ExitStack() as stack:
             if self.cold_store is not None and ids.shape[1] >= 128:
                 stack.enter_context(self.cold_store.prefill_staging(max_bytes=160 << 20, wait_fn=mx.eval))
             # Grow a resumed cache once for the whole suffix, before processing its first chunk.

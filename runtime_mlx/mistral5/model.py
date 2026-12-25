@@ -4987,6 +4987,7 @@ class M5RuntimeMLX:
 
         with mlx_prefill_wired_scope(
             int(ids.shape[1]),
+            total_seq=int(state.position) + int(ids.shape[1]),
             native_engines=(
                 getattr(self.target, "_native_target", None),
                 getattr(self.target, "_native_mtp", None),

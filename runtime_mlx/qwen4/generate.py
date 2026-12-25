@@ -505,9 +505,12 @@ def _draft_block_native_mtp(
                     cv = c_vals[b_idx]
                     pr = float(np.exp(cv - lse))
                     rk = int(np.sum(scaled_row > cv))
-                    passes_direct = (rk == 0) or (
-                        rk < 3 and pr >= p_th and (not want_tree or pr >= 0.65)
-                    )
+                    if sampling:
+                        passes_direct = pr >= p_th
+                    else:
+                        passes_direct = (rk == 0) or (
+                            rk < 3 and pr >= p_th and (not want_tree or pr >= 0.65)
+                        )
                     if passes_direct and pr > best_score:
                         best_score = pr
                         best_item = (mlen, ep, span)
