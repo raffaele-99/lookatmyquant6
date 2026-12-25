@@ -47,6 +47,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var autoStartServer: Bool
     public var keepRunningInBackground: Bool
     public var lamq6Bin: String?
+    public var activeProfile: String?
+    public var profiles: [ServerProfile]
 
     public init(
         schemaVersion: Int = AppConfig.currentSchemaVersion,
@@ -76,7 +78,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         startOnLogin: Bool = false,
         autoStartServer: Bool = false,
         keepRunningInBackground: Bool = false,
-        lamq6Bin: String? = nil
+        lamq6Bin: String? = nil,
+        activeProfile: String? = nil,
+        profiles: [ServerProfile]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.onboardingCompleted = onboardingCompleted
@@ -106,6 +110,14 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.autoStartServer = autoStartServer
         self.keepRunningInBackground = keepRunningInBackground
         self.lamq6Bin = lamq6Bin
+        let resolvedProfiles = profiles ?? ServerProfile.defaultProfiles(model: model, routerMode: routerMode)
+        self.profiles = resolvedProfiles
+        if let rawActive = Self.normalizedOptionalPath(activeProfile) {
+            let norm = ServerProfile.normalizeId(rawActive)
+            self.activeProfile = resolvedProfiles.contains(where: { $0.id == norm }) ? norm : nil
+        } else {
+            self.activeProfile = nil
+        }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -137,6 +149,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case autoStartServer = "auto_start_server"
         case keepRunningInBackground = "keep_running_in_background"
         case lamq6Bin = "lamq6_bin"
+        case activeProfile = "active_profile"
+        case profiles
     }
 
     /// Defensive decoding: any missing or null field falls back to its sensible default.
@@ -171,6 +185,21 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.autoStartServer = try c.decodeIfPresent(Bool.self, forKey: .autoStartServer) ?? defaults.autoStartServer
         self.keepRunningInBackground = try c.decodeIfPresent(Bool.self, forKey: .keepRunningInBackground) ?? defaults.keepRunningInBackground
         self.lamq6Bin = Self.normalizedOptionalPath(try c.decodeIfPresent(String.self, forKey: .lamq6Bin))
+        let decodedProfiles = try c.decodeIfPresent([ServerProfile].self, forKey: .profiles)
+            ?? ServerProfile.defaultProfiles(model: self.model, routerMode: self.routerMode)
+        var deduped: [ServerProfile] = []
+        var seenIds = Set<String>()
+        for prof in decodedProfiles where !seenIds.contains(prof.id) {
+            seenIds.insert(prof.id)
+            deduped.append(prof)
+        }
+        self.profiles = deduped
+        if let rawActive = Self.normalizedOptionalPath(try c.decodeIfPresent(String.self, forKey: .activeProfile)) {
+            let norm = ServerProfile.normalizeId(rawActive)
+            self.activeProfile = seenIds.contains(norm) ? norm : nil
+        } else {
+            self.activeProfile = nil
+        }
     }
 
     /// Encodes all keys explicitly (including `null` optionals) to match Python `service.py` JSON layout.
@@ -204,6 +233,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         try c.encode(autoStartServer, forKey: .autoStartServer)
         try c.encode(keepRunningInBackground, forKey: .keepRunningInBackground)
         try c.encode(Self.normalizedOptionalPath(lamq6Bin), forKey: .lamq6Bin)
+        try c.encode(activeProfile, forKey: .activeProfile)
+        try c.encode(profiles, forKey: .profiles)
     }
 
     private static func normalizedOptionalPath(_ value: String?) -> String? {
@@ -265,6 +296,85 @@ public struct AppConfig: Codable, Equatable, Sendable {
 
     public var capacityURL: URL {
         localBaseURL.appendingPathComponent("v1/capacity")
+    }
+
+    public var profilesURL: URL {
+        localBaseURL.appendingPathComponent("v1/profiles")
+    }
+
+    public func applyProfileURL(id: String) -> URL {
+        localBaseURL
+            .appendingPathComponent("v1/profiles")
+            .appendingPathComponent(id)
+            .appendingPathComponent("apply")
+    }
+
+    public func findProfile(_ idOrName: String) -> ServerProfile? {
+        let slug = ServerProfile.normalizeId(idOrName)
+        let lowered = idOrName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return profiles.first { $0.id == slug || $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lowered }
+    }
+
+    public mutating func upsertProfile(_ profile: ServerProfile) {
+        if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
+            profiles[idx] = profile
+        } else {
+            profiles.append(profile)
+        }
+    }
+
+    public mutating func deleteProfile(id: String) {
+        let slug = ServerProfile.normalizeId(id)
+        profiles.removeAll { $0.id == slug }
+        if activeProfile == slug {
+            activeProfile = nil
+        }
+    }
+
+    public mutating func applyProfile(_ profile: ServerProfile) {
+        model = profile.model
+        modelId = profile.modelId
+        if let ctx = profile.context {
+            context = ctx
+        }
+        globalKv = profile.globalKv
+        reasoningEffort = profile.reasoningEffort
+        routerMode = profile.routerMode
+        gpuExpertCacheMb = max(0, profile.gpuExpertCacheMb)
+        drafter = profile.drafter
+        fullTable = profile.fullTable
+        swiftOverlay = profile.swiftOverlay
+        preset = profile.preset
+        cacheGb = profile.cacheGb
+        temp = profile.temp
+        topP = profile.topP
+        topK = profile.topK
+        activeProfile = profile.id
+    }
+
+    public func captureProfile(name: String, id: String? = nil) -> ServerProfile? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slug = ServerProfile.normalizeId(id ?? trimmed)
+        guard !slug.isEmpty else { return nil }
+        return ServerProfile(
+            id: slug,
+            name: trimmed.isEmpty ? slug.capitalized : trimmed,
+            model: model,
+            modelId: modelId,
+            context: context,
+            globalKv: globalKv,
+            reasoningEffort: reasoningEffort,
+            routerMode: routerMode,
+            gpuExpertCacheMb: gpuExpertCacheMb,
+            drafter: drafter,
+            fullTable: fullTable,
+            swiftOverlay: swiftOverlay,
+            preset: preset,
+            cacheGb: cacheGb,
+            temp: temp,
+            topP: topP,
+            topK: topK
+        )
     }
 
     /// Effective display model ID served over `/v1/models` when `modelId` is not overridden.

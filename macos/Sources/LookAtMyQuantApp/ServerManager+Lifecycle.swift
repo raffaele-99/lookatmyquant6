@@ -243,11 +243,92 @@ extension ServerManager {
         config.swiftOverlay = resolvedSwift
         config.preset = resolvedPreset
         config.drafter = resolvedDrafter
+        if changed {
+            config.activeProfile = nil
+        }
         saveConfig()
 
         if changed && uiState.isRunningOrTransitioning {
             await restartServer()
         }
+    }
+
+    /// Applies a saved server profile (model, drafter, residency, reasoning effort, sampling) and hot-reloads when running.
+    public func applyProfile(_ profile: ServerProfile) async {
+        guard !isActionInFlight else { return }
+        config.upsertProfile(profile)
+        config.applyProfile(profile)
+        saveConfig()
+        await syncLaunchAgentConfig()
+
+        guard serverStatus != nil || uiState.isRunningOrTransitioning else {
+            showNotice("Profile '\(profile.name)' selected.")
+            return
+        }
+
+        isActionInFlight = true
+        defer { isActionInFlight = false }
+
+        var request = URLRequest(url: config.applyProfileURL(id: profile.id))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(#"{"allow_download":false}"#.utf8)
+
+        do {
+            let (data, response) = try await urlSession.data(for: request)
+            let httpCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(httpCode) {
+                launchGraceDeadline = Date().addingTimeInterval(20.0)
+                updateUIState(.loading)
+                showNotice("Switching to profile '\(profile.name)'…")
+                await pollStatusOnce()
+                return
+            }
+            if httpCode == 409 {
+                showNotice("Server is busy — finish the active generation before switching profiles.")
+                return
+            }
+            if httpCode == 400,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let err = obj["error"] as? [String: Any],
+               let msg = err["message"] as? String
+            {
+                showNotice(msg)
+                return
+            }
+        } catch {
+            // Fall through to full restart if the live management endpoint is unavailable.
+        }
+
+        isActionInFlight = false
+        await restartServer()
+    }
+
+    public func saveCurrentAsProfile(name: String) {
+        guard let profile = config.captureProfile(name: name) else {
+            showNotice("Profile name must contain a letter or digit.")
+            return
+        }
+        config.upsertProfile(profile)
+        config.activeProfile = profile.id
+        saveConfig()
+        showNotice("Saved profile '\(profile.name)'.")
+    }
+
+    public func updateProfileFromCurrent(_ existing: ServerProfile) {
+        guard let updated = config.captureProfile(name: existing.name, id: existing.id) else {
+            return
+        }
+        config.upsertProfile(updated)
+        config.activeProfile = updated.id
+        saveConfig()
+        showNotice("Updated profile '\(updated.name)'.")
+    }
+
+    public func deleteProfile(id: String) {
+        config.deleteProfile(id: id)
+        saveConfig()
     }
 
     public func setPreset(_ preset: String?) async {

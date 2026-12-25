@@ -83,10 +83,12 @@ extension ServerManager {
                 totalBytes: dl?.totalBytes ?? 0,
                 currentFile: dl?.currentFile
             )
-        case .loading:
+        case .loading, .unloading:
             return .loading
         case .warmingUp:
             return .warmingUp
+        case .unloaded:
+            return .stopped
         case .ready:
             if status.busy || status.activeRequests > 0 {
                 return .busy(activeRequests: max(1, status.activeRequests))

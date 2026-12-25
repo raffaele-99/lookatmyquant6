@@ -70,6 +70,8 @@ _LOAD_REQUEST_KEYS: frozenset[str] = frozenset({
     "context",
     "global_kv",
     "drafter",
+    "gpu_expert_cache_mb",
+    "cache_gb",
     "allow_download",
 })
 _MISTRAL5_CATALOG_PRESETS: tuple[str, ...] = ("auto", "all", "24gb_mac", "16gb", "12gb")
@@ -258,6 +260,22 @@ class RuntimeSettings:
             seed=getattr(args, "seed", None),
             context_override=getattr(args, "context", None),
         )
+
+    def apply_profile_overrides(self, updates: dict[str, Any]) -> None:
+        """Atomically replace profile-managed reasoning, sampling, and context overrides before reload."""
+        with self._lock:
+            if "reasoning_effort" in updates and updates["reasoning_effort"] is not None:
+                self.reasoning_effort = str(updates["reasoning_effort"])
+            if "temp" in updates:
+                self.temp_override = updates["temp"]
+            if "top_p" in updates:
+                self.top_p_override = updates["top_p"]
+            if "top_k" in updates:
+                self.top_k_override = updates["top_k"]
+            if "min_p" in updates:
+                self.min_p_override = updates["min_p"]
+            if "context_override" in updates:
+                self.context_override = updates["context_override"]
 
     def apply_to_load_args(self, args: argparse.Namespace, *, context_override: int | None = None) -> None:
         """Write raw user overrides onto fresh load `args` so `Engine._load()` resolves model defaults."""
@@ -1169,6 +1187,17 @@ class ModelLifecycleManager:
                 raise RequestError(400, "drafter must be a non-empty string or null")
             drafter = drafter.strip()
 
+        gpu_expert_cache_mb = payload.get("gpu_expert_cache_mb")
+        if gpu_expert_cache_mb is not None:
+            if isinstance(gpu_expert_cache_mb, bool) or not isinstance(gpu_expert_cache_mb, int) or gpu_expert_cache_mb < 0:
+                raise RequestError(400, "gpu_expert_cache_mb must be an integer >= 0 or null")
+
+        cache_gb = payload.get("cache_gb")
+        if cache_gb is not None:
+            if isinstance(cache_gb, bool) or not isinstance(cache_gb, (int, float)) or not math.isfinite(cache_gb) or float(cache_gb) < 0.0:
+                raise RequestError(400, "cache_gb must be a finite number >= 0 or null")
+            cache_gb = float(cache_gb)
+
         variant: Qwen4Variant | Mistral5Variant | MlxLmVariant | None = resolve_variant_shorthand(cleaned)
         if variant is not None:
             if isinstance(variant, Qwen4Variant) and cleaned == variant.full_table_repo_id:
@@ -1265,6 +1294,8 @@ class ModelLifecycleManager:
             "context": context,
             "global_kv": global_kv,
             "drafter": drafter,
+            "gpu_expert_cache_mb": gpu_expert_cache_mb,
+            "cache_gb": cache_gb,
             "allow_download": allow_download,
         }
 
@@ -1284,7 +1315,7 @@ class ModelLifecycleManager:
             args.ple_table = None
             args.ple_ram_mb = 0.0
             args.preset = plan["preset"] or "auto"
-            args.cache_gb = None
+            args.cache_gb = plan.get("cache_gb")
             raw_drafter = plan["drafter"]
             if raw_drafter == "none":
                 args.drafter = False
@@ -1317,6 +1348,9 @@ class ModelLifecycleManager:
                     elif isinstance(local_meta.get("default_router_mode"), str):
                         default_router = local_meta["default_router_mode"]
             args.router_mode = plan["router_mode"] or default_router
+            if plan.get("gpu_expert_cache_mb") is not None:
+                gec = int(plan["gpu_expert_cache_mb"])
+                args.gpu_expert_cache_mb = gec if gec > 0 else None
             raw_drafter = plan["drafter"]
             if raw_drafter == "none":
                 args.drafter = False
@@ -1405,6 +1439,8 @@ class ModelLifecycleManager:
         *,
         acquire_sem: Callable[[], bool],
         release_sem: Callable[[], None],
+        active_profile: str | None = None,
+        settings_updates: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Validate target model, reserve transition state, and launch background unload+load worker."""
         from .app import _default_model_id, resolve_model_with_progress
@@ -1428,12 +1464,15 @@ class ModelLifecycleManager:
                 if old_eng is None:
                     old_eng = self._active_engine
                 self._active_engine = None
+                if settings_updates:
+                    self.state.settings.apply_profile_overrides(settings_updates)
                 initial_phase = "unloading" if old_eng is not None else "loading"
                 self.state.begin_transition(
                     initial_phase,
                     target_model=target_spec,
                     target_model_id=target_model_id,
                     swift_overlay=swift,
+                    active_profile=active_profile,
                 )
             finally:
                 release_sem()

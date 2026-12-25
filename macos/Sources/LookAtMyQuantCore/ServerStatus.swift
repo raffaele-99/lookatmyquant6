@@ -7,6 +7,8 @@ public enum ServerPhase: String, Codable, Equatable, Sendable, CaseIterable {
     case loading
     case warmingUp = "warming_up"
     case ready
+    case unloading
+    case unloaded
     case error
     case unknown
 
@@ -165,6 +167,7 @@ public struct ServerStatus: Codable, Equatable, Sendable {
     public let model: String?
     public let modelId: String?
     public let modelPath: String?
+    public let activeProfile: String?
     public let format: String?
     public let swiftOverlay: Bool
     public let preset: String?
@@ -195,6 +198,7 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         model: String? = nil,
         modelId: String? = nil,
         modelPath: String? = nil,
+        activeProfile: String? = nil,
         format: String? = nil,
         swiftOverlay: Bool = false,
         preset: String? = nil,
@@ -224,6 +228,7 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         self.model = model
         self.modelId = modelId
         self.modelPath = modelPath
+        self.activeProfile = activeProfile
         self.format = format
         self.swiftOverlay = swiftOverlay
         self.preset = preset
@@ -255,6 +260,7 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         case model
         case modelId = "model_id"
         case modelPath = "model_path"
+        case activeProfile = "active_profile"
         case format
         case swiftOverlay = "swift_overlay"
         case preset
@@ -292,6 +298,7 @@ public struct ServerStatus: Codable, Equatable, Sendable {
         self.model = try c.decodeIfPresent(String.self, forKey: .model)
         self.modelId = try c.decodeIfPresent(String.self, forKey: .modelId)
         self.modelPath = try c.decodeIfPresent(String.self, forKey: .modelPath)
+        self.activeProfile = try c.decodeIfPresent(String.self, forKey: .activeProfile)
         self.format = try c.decodeIfPresent(String.self, forKey: .format)
         self.swiftOverlay = try c.decodeIfPresent(Bool.self, forKey: .swiftOverlay) ?? false
         self.preset = try c.decodeIfPresent(String.self, forKey: .preset)

@@ -90,6 +90,7 @@ Click the menu bar icon to open the popover.
 Right-click the icon for a quick action menu.
 
 - Select a checkpoint and choose **Load Model**, **Unload Model**, or **Reload**.
+- Switch between [saved profiles](server.md#saved-profiles) directly from the popover.
 - Check the status badge, model settings, and recent generation speed.
 - Compare active MLX memory with total unified memory.
 - Check disk prompt cache usage or click **Clear** to remove snapshots.
@@ -103,7 +104,7 @@ Open **Settings** from the popover footer.
 
 - Use **General** to configure login, automatic model loading, and background operation.
   Set the server host, port, and `lamq6` executable path here.
-- Use **Models** to select a model, check memory requirements, and adjust generation settings.
+- Use **Models** to select a model, manage [saved profiles](server.md#saved-profiles), check memory requirements, and adjust generation settings.
 - Use **Storage** to select download and disk prompt cache directories.
   Adjust the cache budget or enable disconnect protection.
 - Use **Clients** to copy setup commands for Claude Code, Codex CLI, the OpenAI Python SDK, and `curl`.
@@ -145,6 +146,7 @@ lamq6 service install \
 - Use `lamq6 service restart` or `reload` to restart the server.
 - Use `lamq6 service config` or `set` to inspect or update shared settings.
   Add `--reload` to restart the server.
+- Use `lamq6 service profile [list|save|apply|delete]` to manage [saved profiles](server.md#saved-profiles).
 - Use `lamq6 service capacity [N]` to inspect or adjust capacity during operation.
 - Use `lamq6 service tailscale [status|on|off]` to inspect or control Tailscale Serve.
 - Use `lamq6 service install` to save the configuration and install the LaunchAgent.

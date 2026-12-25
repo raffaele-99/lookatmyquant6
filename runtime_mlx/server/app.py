@@ -223,6 +223,7 @@ class ServerState:
         settings: RuntimeSettings | None = None,
         prompt_cache_dir: str | None = None,
         prompt_cache_gb: float = 20.0,
+        active_profile: str | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.started_at = time.monotonic()
@@ -230,6 +231,7 @@ class ServerState:
         self.model_id: str | None = model_id
         self.last_model: str | None = model or None
         self.target_model: str | None = None
+        self.active_profile: str | None = active_profile
         self.host = host
         self.port = port
         self.management_enabled = _is_loopback(host) if management_enabled is None else bool(management_enabled)
@@ -292,6 +294,10 @@ class ServerState:
             if phase in ("ready", "unloaded"):
                 self.target_model = None
 
+    def set_active_profile(self, profile_id: str | None) -> None:
+        with self._lock:
+            self.active_profile = profile_id
+
     def begin_transition(
         self,
         phase: str,
@@ -299,11 +305,13 @@ class ServerState:
         target_model: str | None = None,
         target_model_id: str | None = None,
         swift_overlay: bool = False,
+        active_profile: str | None = None,
     ) -> None:
         with self._lock:
             self.phase = phase
             self.error = None
             self.target_model = target_model
+            self.active_profile = active_profile
             if target_model is not None:
                 self.model = target_model
                 self.last_model = target_model
@@ -327,6 +335,7 @@ class ServerState:
             self.phase = "unloaded"
             self.error = None
             self.target_model = None
+            self.active_profile = None
             self.model = None
             self.model_id = None
             self.swift_overlay = False
@@ -443,6 +452,7 @@ class ServerState:
                 "current_file": self.download_current_file,
             }
             model_spec, model_id, target_model = self.model, self.model_id, self.target_model
+            active_profile = self.active_profile
             host, port = self.host, self.port
             management_enabled = self.management_enabled
             swift_overlay = self.swift_overlay
@@ -522,6 +532,7 @@ class ServerState:
             "model_id": model_id,
             "model_path": str(packed_dir) if packed_dir is not None else None,
             "target_model": target_model,
+            "active_profile": active_profile,
             "format": fmt,
             "swift_overlay": swift_overlay,
             "preset": preset_name,
@@ -899,6 +910,17 @@ def serve(args: argparse.Namespace) -> int:
     base_args = argparse.Namespace(**vars(args))
     runtime_settings = RuntimeSettings.from_args(base_args)
     req_ext_vol = os.environ.get("LAMQ_REQUIRE_EXTERNAL_VOLUME", "").strip().lower() in ("1", "true", "yes")
+    initial_profile: str | None = None
+    try:
+        from ..service import load_config as _load_svc_cfg
+
+        svc_cfg = _load_svc_cfg()
+        if svc_cfg.active_profile:
+            ap = svc_cfg.find_profile(svc_cfg.active_profile)
+            if ap is not None and ap.model == original_model:
+                initial_profile = ap.id
+    except Exception:
+        initial_profile = None
     stop_event = threading.Event()
     state = ServerState(
         model=original_model,
@@ -912,6 +934,7 @@ def serve(args: argparse.Namespace) -> int:
         settings=runtime_settings,
         prompt_cache_dir=getattr(args, "prompt_cache_dir", None),
         prompt_cache_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
+        active_profile=initial_profile,
     )
     lifecycle = ModelLifecycleManager(
         state=state,

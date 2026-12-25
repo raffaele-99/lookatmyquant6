@@ -15,12 +15,18 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from ..common.capacity import normalize_capacity
 from ..common.sysmem import read_system_memory
 from ..mistral5 import FORMATS as NANO_FORMATS
 from .management import TRANSITION_PHASES, _release_engine_memory, build_catalog_payload, engine_vision_supported
+from .profiles import (
+    apply_profile_payload,
+    delete_profile_payload,
+    list_profiles_payload,
+    upsert_profile_payload,
+)
 from .protocols import (
     EFFORTS,
     ClientGone,
@@ -118,6 +124,7 @@ class ServerContext:
     clear_cache_fn: Callable[[Any], dict[str, int]]
     lifecycle: Any = None
     hf_home: str | None = None
+    config_path: Path | None = None
     _sem_lock: threading.Lock = field(default_factory=threading.Lock)
     _sem_holder: list[tuple[int, threading.BoundedSemaphore]] = field(default_factory=list)
 
@@ -296,6 +303,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._json(200, {"capacity": state.capacity})
         elif path in ("/v1/settings", "/settings"):
             self._json(200, state.settings.snapshot(state))
+        elif path in ("/v1/profiles", "/profiles"):
+            self._json(200, list_profiles_payload(state, config_path=self.ctx.config_path))
         elif path in ("/v1/catalog", "/catalog"):
             qs = parse_qs(query, keep_blank_values=False)
             dl_only_vals = qs.get("downloaded_only", [])
@@ -524,6 +533,103 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         self._json(202, res)
 
+    def _handle_profiles_upsert(self) -> None:
+        if not self.ctx.loopback:
+            self._error(403, "profile management is available on loopback only")
+            return
+        req = self._read_json_body(16384)
+        if req is None:
+            return
+        self._disarm_deadline()
+        try:
+            res = upsert_profile_payload(self.ctx.state, req, config_path=self.ctx.config_path)
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        self._json(200, res)
+
+    def _handle_profiles_apply(self, profile_id: str | None = None) -> None:
+        if not self.ctx.loopback:
+            self._error(403, "profile management is available on loopback only")
+            return
+        allow_download = False
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding"):
+            self._error(400, "Transfer-Encoding is not supported")
+            return
+        if lengths:
+            if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+                self._error(400, "invalid Content-Length")
+                return
+            if int(lengths[0]) > 0:
+                req = self._read_json_body(4096)
+                if req is None:
+                    return
+                if profile_id is None:
+                    raw_id = req.get("id") or req.get("profile")
+                    if not isinstance(raw_id, str) or not raw_id.strip():
+                        self._error(400, "missing required field: id")
+                        return
+                    profile_id = raw_id.strip()
+                raw_dl = req.get("allow_download", False)
+                if type(raw_dl) is not bool:
+                    self._error(400, "allow_download must be a boolean")
+                    return
+                allow_download = raw_dl
+        if not profile_id:
+            self._error(400, "missing required field: id")
+            return
+        self._disarm_deadline()
+        sem = self.ctx.get_semaphore()
+        try:
+            res = apply_profile_payload(
+                self.ctx.state,
+                self.ctx.lifecycle,
+                profile_id,
+                acquire_sem=lambda: sem.acquire(blocking=False),
+                release_sem=sem.release,
+                allow_download=allow_download,
+                config_path=self.ctx.config_path,
+            )
+        except RequestError as exc:
+            self._error(exc.status, exc.message, exc.etype)
+            return
+        self._json(202, res)
+
+    def _parse_profile_route(self, path: str) -> tuple[str | None, bool]:
+        """Parse `/v1/profiles/<id>` or `/v1/profiles/<id>/apply` returning `(id, is_apply)`."""
+        for prefix in ("/v1/profiles/", "/profiles/"):
+            if path.startswith(prefix):
+                rest = path[len(prefix) :]
+                if rest == "apply":
+                    return None, True
+                if rest.endswith("/apply"):
+                    pid = unquote(rest[: -len("/apply")]).strip("/")
+                    return (pid or None), True
+                if "/" not in rest:
+                    pid = unquote(rest).strip("/")
+                    return (pid or None), False
+        return None, False
+
+    def do_DELETE(self) -> None:
+        if not self._authorized():
+            return
+        path = self.path.partition("?")[0].rstrip("/")
+        pid, is_apply = self._parse_profile_route(path)
+        if pid is not None and not is_apply:
+            if not self.ctx.loopback:
+                self._error(403, "profile management is available on loopback only")
+                return
+            self._disarm_deadline()
+            try:
+                res = delete_profile_payload(self.ctx.state, pid, config_path=self.ctx.config_path)
+            except RequestError as exc:
+                self._error(exc.status, exc.message, exc.etype)
+                return
+            self._json(200, res)
+            return
+        self._error(404, "endpoint not found")
+
     def do_PATCH(self) -> None:
         if not self._authorized():
             return
@@ -584,6 +690,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if path in ("/v1/model/load", "/model/load"):
             self._handle_model_load()
+            return
+        if path in ("/v1/profiles", "/profiles"):
+            self._handle_profiles_upsert()
+            return
+        prof_id, prof_apply = self._parse_profile_route(path)
+        if prof_apply:
+            self._handle_profiles_apply(prof_id)
             return
 
         utility = _UTILITY_ROUTES.get(path)
@@ -706,6 +819,7 @@ def make_handler(
     state: Any = None,
     lifecycle: Any = None,
     hf_home: str | None = None,
+    config_path: Path | None = None,
 ):
     """Bind HTTP transport to an engine (or early-bind `ServerState` whose engine attaches after load)."""
     if not loopback and not api_key:
@@ -733,6 +847,7 @@ def make_handler(
         clear_cache_fn=clear_engine_prompt_cache,
         lifecycle=lifecycle,
         hf_home=hf_home,
+        config_path=config_path,
     )
     if state.engine is not None:
         context.get_semaphore()

@@ -103,10 +103,54 @@ final class AppConfigTests: XCTestCase {
             "auto_start_server",
             "keep_running_in_background",
             "lamq6_bin",
+            "active_profile",
+            "profiles",
         ]
         XCTAssertEqual(Set(rawObject.keys), expectedKeys)
         XCTAssertTrue(rawObject["model_id"] is NSNull)
         XCTAssertTrue(rawObject["lamq6_bin"] is NSNull)
+        XCTAssertTrue(rawObject["active_profile"] is NSNull)
+        let emittedProfiles = try XCTUnwrap(rawObject["profiles"] as? [[String: Any]])
+        XCTAssertEqual(emittedProfiles.count, 2)
+    }
+
+    func testServerProfilesRoundTripApplyAndCapture() throws {
+        var config = AppConfig()
+        XCTAssertEqual(config.profiles.map(\.id), ["chat", "coding"])
+        XCTAssertEqual(config.profiles[0].drafter, "mtp")
+        XCTAssertEqual(config.profiles[0].temp, 0.7)
+        XCTAssertEqual(config.profiles[1].drafter, "dflash2")
+        XCTAssertEqual(config.profiles[1].temp, 0.0)
+        XCTAssertEqual(config.profiles[1].reasoningEffort, "off")
+        XCTAssertNil(config.activeProfile)
+
+        let coding = try XCTUnwrap(config.findProfile("Coding"))
+        config.applyProfile(coding)
+        XCTAssertEqual(config.activeProfile, "coding")
+        XCTAssertEqual(config.drafter, "dflash2")
+        XCTAssertEqual(config.temp, 0.0)
+        XCTAssertEqual(config.reasoningEffort, "off")
+
+        config.model = ModelCatalog.nano24.repoId
+        config.preset = "12gb"
+        config.drafter = "mtp_rtr2"
+        config.temp = 0.7
+        let fox = try XCTUnwrap(config.captureProfile(name: "Mr Fox!!"))
+        XCTAssertEqual(fox.id, "mr-fox")
+        XCTAssertEqual(fox.preset, "12gb")
+        config.upsertProfile(fox)
+        config.applyProfile(fox)
+        XCTAssertEqual(config.activeProfile, "mr-fox")
+
+        let data = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(AppConfig.self, from: data)
+        XCTAssertEqual(decoded, config)
+        XCTAssertEqual(decoded.applyProfileURL(id: "mr-fox").absoluteString, "http://127.0.0.1:5267/v1/profiles/mr-fox/apply")
+
+        var mutable = decoded
+        mutable.deleteProfile(id: "mr-fox")
+        XCTAssertNil(mutable.activeProfile)
+        XCTAssertNil(mutable.findProfile("mr-fox"))
     }
 
     func testLegacyConfigPreservesServerSettingsAndDropsRetiredKey() throws {

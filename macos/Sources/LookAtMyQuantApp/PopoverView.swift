@@ -53,6 +53,19 @@ struct PopoverView: View {
         return ModelCatalog.displayName(for: serverManager.config.model, swiftOverlay: activeSwiftOverlay)
     }
 
+    private var activeProfileId: String? {
+        serverManager.serverStatus?.activeProfile ?? serverManager.config.activeProfile
+    }
+
+    private var activeProfileTitle: String {
+        if let pid = activeProfileId,
+           let prof = serverManager.config.findProfile(pid)
+        {
+            return prof.name
+        }
+        return "Profile"
+    }
+
     private var activeStatsLine: String? {
         guard serverManager.uiState.isReadyOrBusy else { return nil }
         var parts: [String] = []
@@ -228,6 +241,28 @@ struct PopoverView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 6)
+                    if !serverManager.config.profiles.isEmpty {
+                        Menu(activeProfileTitle) {
+                            ForEach(serverManager.config.profiles) { profile in
+                                let isCurrent = activeProfileId == profile.id
+                                Button {
+                                    Task { await serverManager.applyProfile(profile) }
+                                } label: {
+                                    if isCurrent {
+                                        Label(profile.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(profile.name)
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button("Manage Profiles…") {
+                                openSettings(.models)
+                            }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
                     Menu("Model") {
                         Section("Qwen4-35B-A3B") {
                             ForEach(ModelCatalog.allTiers) { tier in

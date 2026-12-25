@@ -8,6 +8,7 @@ import math
 import os
 import platform
 import plistlib
+import re
 import shutil
 import signal
 import subprocess
@@ -15,7 +16,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,9 @@ APP_BUNDLE_NAME = "LookAtMyQuant-6.app"
 
 
 def default_config_path() -> Path:
+    explicit = os.environ.get("LAMQ_CONFIG_PATH")
+    if explicit:
+        return Path(explicit).expanduser()
     override = os.environ.get("LAMQ_CONFIG_DIR")
     if override:
         return Path(override).expanduser() / "config.json"
@@ -66,6 +70,134 @@ def default_plist_path() -> Path:
     if override:
         return Path(override).expanduser() / f"{LAUNCH_AGENT_LABEL}.plist"
     return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
+
+
+_PROFILE_ID_RE = re.compile(r"[^a-z0-9-]+")
+_VALID_EFFORTS = frozenset({"off", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
+
+
+def normalize_profile_id(raw: str) -> str:
+    """Normalize a profile name or identifier into a clean lowercase URL-safe slug."""
+    slug = _PROFILE_ID_RE.sub("-", str(raw or "").strip().lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    return slug[:64]
+
+
+@dataclass
+class ServerProfile:
+    """Named preset bundling model, drafter, KV, residency, reasoning effort, and default sampling."""
+
+    id: str
+    name: str
+    model: str
+    model_id: str | None = None
+    context: int | None = 262144
+    global_kv: str = "q8_0"
+    reasoning_effort: str = "medium"
+    router_mode: str | None = None
+    gpu_expert_cache_mb: int = 0
+    drafter: str | None = None
+    full_table: bool = False
+    swift_overlay: bool = False
+    preset: str | None = None
+    cache_gb: float | None = None
+    temp: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], *, fallback_model: str = "") -> ServerProfile:
+        raw_name = str(data.get("name") or data.get("id") or "").strip()
+        raw_id = str(data.get("id") or raw_name).strip()
+        pid = normalize_profile_id(raw_id) or normalize_profile_id(raw_name) or "profile"
+        name = raw_name or pid.replace("-", " ").title()
+        model = str(data.get("model") or fallback_model or "").strip()
+        model_id = (str(data["model_id"]).strip() or None) if data.get("model_id") is not None else None
+        raw_ctx = data.get("context", 262144)
+        context = int(raw_ctx) if raw_ctx is not None else None
+        global_kv = str(data.get("global_kv") or "q8_0").strip() or "q8_0"
+        raw_eff = str(data.get("reasoning_effort") or "medium").strip().lower()
+        reasoning_effort = raw_eff if raw_eff in _VALID_EFFORTS else "medium"
+        raw_rm = data.get("router_mode")
+        router_mode = (str(raw_rm).strip() or None) if raw_rm is not None else None
+        raw_gec = data.get("gpu_expert_cache_mb", 0)
+        gpu_expert_cache_mb = max(0, int(raw_gec)) if raw_gec is not None else 0
+        raw_dr = data.get("drafter")
+        drafter = (str(raw_dr).strip() or None) if raw_dr is not None else None
+        if drafter == "auto":
+            drafter = None
+        full_table = bool(data.get("full_table", False))
+        swift_overlay = bool(data.get("swift_overlay", False))
+        raw_preset = data.get("preset")
+        if raw_preset is None:
+            preset = None
+        else:
+            cp = str(raw_preset).strip()
+            preset = None if cp in ("", "auto") else cp
+        raw_cgb = data.get("cache_gb")
+        cache_gb: float | None = None
+        if raw_cgb is not None:
+            try:
+                v = float(raw_cgb)
+                if math.isfinite(v) and v >= 0.0:
+                    cache_gb = v
+            except (TypeError, ValueError):
+                pass
+        temp = float(data["temp"]) if data.get("temp") is not None else None
+        top_p = float(data["top_p"]) if data.get("top_p") is not None else None
+        top_k = int(data["top_k"]) if data.get("top_k") is not None else None
+        return cls(
+            id=pid,
+            name=name,
+            model=model,
+            model_id=model_id,
+            context=context,
+            global_kv=global_kv,
+            reasoning_effort=reasoning_effort,
+            router_mode=router_mode,
+            gpu_expert_cache_mb=gpu_expert_cache_mb,
+            drafter=drafter,
+            full_table=full_table,
+            swift_overlay=swift_overlay,
+            preset=preset,
+            cache_gb=cache_gb,
+            temp=temp,
+            top_p=top_p,
+            top_k=top_k,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def default_profiles_for_hardware(ram_gb: float | None = None) -> list[ServerProfile]:
+    """Return hardware-aware built-in Chat and Coding profiles."""
+    variant, router_mode = recommend_qwen4(ram_gb)
+    coding_drafter = "mtp" if variant.is_split else "dflash2"
+    return [
+        ServerProfile(
+            id="chat",
+            name="Chat",
+            model=variant.repo_id,
+            router_mode=router_mode,
+            drafter="mtp",
+            reasoning_effort="high",
+            temp=0.7,
+            top_p=0.95,
+            top_k=20,
+        ),
+        ServerProfile(
+            id="coding",
+            name="Coding",
+            model=variant.repo_id,
+            router_mode=router_mode,
+            drafter=coding_drafter,
+            reasoning_effort="off",
+            temp=0.0,
+            top_p=None,
+            top_k=None,
+        ),
+    ]
 
 
 @dataclass
@@ -100,18 +232,24 @@ class ServiceConfig:
     auto_start_server: bool = False
     keep_running_in_background: bool = False
     lamq6_bin: str | None = None
+    active_profile: str | None = None
+    profiles: list[ServerProfile] = field(default_factory=list)
 
     @classmethod
     def default_for_hardware(cls, ram_gb: float | None = None) -> ServiceConfig:
         variant, router_mode = recommend_qwen4(ram_gb)
-        return cls(model=variant.repo_id, router_mode=router_mode)
+        return cls(
+            model=variant.repo_id,
+            router_mode=router_mode,
+            profiles=default_profiles_for_hardware(ram_gb),
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, ram_gb: float | None = None) -> ServiceConfig:
         base = cls.default_for_hardware(ram_gb=ram_gb)
         fields = asdict(base)
         for key in fields:
-            if key in data:
+            if key in data and key != "profiles":
                 fields[key] = data[key]
         if not fields.get("model"):
             fields["model"] = base.model
@@ -142,7 +280,99 @@ class ServiceConfig:
         fields["prompt_cache_gb"] = float(fields["prompt_cache_gb"])
         if fields["context"] is not None:
             fields["context"] = int(fields["context"])
+        if "profiles" in data and isinstance(data["profiles"], list):
+            parsed: list[ServerProfile] = []
+            seen_ids: set[str] = set()
+            for item in data["profiles"]:
+                if not isinstance(item, dict):
+                    continue
+                prof = ServerProfile.from_dict(item, fallback_model=fields["model"])
+                if prof.id not in seen_ids:
+                    seen_ids.add(prof.id)
+                    parsed.append(prof)
+            fields["profiles"] = parsed
+        else:
+            fields["profiles"] = default_profiles_for_hardware(ram_gb)
+        raw_active = fields.get("active_profile")
+        if raw_active is not None:
+            norm_active = normalize_profile_id(str(raw_active))
+            known = {p.id for p in fields["profiles"]}
+            fields["active_profile"] = norm_active if norm_active in known else None
+        else:
+            fields["active_profile"] = None
         return cls(**fields)
+
+    def find_profile(self, id_or_name: str) -> ServerProfile | None:
+        key = normalize_profile_id(id_or_name)
+        raw_low = str(id_or_name or "").strip().lower()
+        for prof in self.profiles:
+            if prof.id == key or prof.name.strip().lower() == raw_low:
+                return prof
+        return None
+
+    def upsert_profile(self, profile: ServerProfile) -> ServerProfile:
+        for i, existing in enumerate(self.profiles):
+            if existing.id == profile.id:
+                self.profiles[i] = profile
+                return profile
+        self.profiles.append(profile)
+        return profile
+
+    def delete_profile(self, id_or_name: str) -> ServerProfile | None:
+        target = self.find_profile(id_or_name)
+        if target is None:
+            return None
+        self.profiles = [p for p in self.profiles if p.id != target.id]
+        if self.active_profile == target.id:
+            self.active_profile = None
+        return target
+
+    def apply_profile(self, id_or_name: str) -> ServerProfile:
+        prof = self.find_profile(id_or_name)
+        if prof is None:
+            raise KeyError(f"Profile {id_or_name!r} not found")
+        self.model = prof.model
+        self.model_id = prof.model_id
+        self.context = prof.context
+        self.global_kv = prof.global_kv
+        self.reasoning_effort = prof.reasoning_effort
+        self.router_mode = prof.router_mode
+        self.gpu_expert_cache_mb = max(0, int(prof.gpu_expert_cache_mb))
+        self.drafter = prof.drafter
+        self.full_table = bool(prof.full_table)
+        self.swift_overlay = bool(prof.swift_overlay)
+        self.preset = prof.preset
+        self.cache_gb = prof.cache_gb
+        self.temp = prof.temp
+        self.top_p = prof.top_p
+        self.top_k = prof.top_k
+        self.active_profile = prof.id
+        return prof
+
+    def capture_profile(self, name: str, *, profile_id: str | None = None) -> ServerProfile:
+        cleaned_name = str(name).strip()
+        pid = normalize_profile_id(profile_id or cleaned_name)
+        if not pid:
+            raise ValueError("profile name must contain at least one letter or digit")
+        return ServerProfile(
+            id=pid,
+            name=cleaned_name or pid.replace("-", " ").title(),
+            model=self.model,
+            model_id=self.model_id,
+            context=self.context,
+            global_kv=self.global_kv,
+            reasoning_effort=self.reasoning_effort,
+            router_mode=self.router_mode,
+            gpu_expert_cache_mb=self.gpu_expert_cache_mb,
+            drafter=self.drafter,
+            full_table=self.full_table,
+            swift_overlay=self.swift_overlay,
+            preset=self.preset,
+            cache_gb=self.cache_gb,
+            temp=self.temp,
+            top_p=self.top_p,
+            top_k=self.top_k,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -725,6 +955,29 @@ def _apply_config_flags(cfg: ServiceConfig, args: argparse.Namespace) -> list[st
     if getattr(args, "capacity", None) is not None:
         cfg.capacity = normalize_capacity(int(args.capacity))
         changed.append("capacity")
+    if getattr(args, "reset_sampling", False):
+        cfg.temp = None
+        cfg.top_p = None
+        cfg.top_k = None
+        changed.extend(["temp", "top_p", "top_k"])
+    if getattr(args, "temp", None) is not None:
+        val = float(args.temp)
+        if not math.isfinite(val) or not (0.0 <= val <= 2.0):
+            raise ValueError("--temp must be in [0.0, 2.0]")
+        cfg.temp = val
+        changed.append("temp")
+    if getattr(args, "top_p", None) is not None:
+        val = float(args.top_p)
+        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+            raise ValueError("--top-p must be in [0.0, 1.0]")
+        cfg.top_p = val
+        changed.append("top_p")
+    if getattr(args, "top_k", None) is not None:
+        val = int(args.top_k)
+        if val < 0:
+            raise ValueError("--top-k must be nonnegative")
+        cfg.top_k = val
+        changed.append("top_k")
 
     if is_mistral5_model(cfg.model) and cfg.swift_overlay:
         if getattr(args, "swift", None) is True:
@@ -1334,11 +1587,172 @@ def _cmd_service_run(args: argparse.Namespace) -> int:
         return 0
     if cfg.hf_home:
         os.environ["HF_HOME"] = str(Path(cfg.hf_home).expanduser())
+    os.environ["LAMQ_CONFIG_PATH"] = str(cfg_path)
     if cfg.prompt_cache_dir:
         Path(cfg.prompt_cache_dir).expanduser().mkdir(parents=True, exist_ok=True)
     from .server import main as serve_main
 
     return int(serve_main(build_serve_argv(cfg)))
+
+
+def _post_profile_apply_live(
+    cfg: ServiceConfig,
+    profile_id: str,
+    *,
+    allow_download: bool = False,
+) -> tuple[bool, int, str]:
+    """Send `POST /v1/profiles/<id>/apply` to a running loopback server."""
+    url = f"{_http_base_url(cfg)}/v1/profiles/{profile_id}/apply"
+    body = json.dumps({"allow_download": bool(allow_download)}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    api_key = os.environ.get("LAMQ_API_KEY")
+    if api_key:
+        req.add_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            return True, int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        return False, int(exc.code), detail
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return False, 0, str(exc)
+
+
+def _format_profile_summary(prof: ServerProfile) -> str:
+    parts = [prof.model.split("/")[-1] or prof.model]
+    parts.append(f"drafter={prof.drafter or 'auto'}")
+    if is_mistral5_model(prof.model) and prof.preset:
+        parts.append(f"preset={prof.preset}")
+    elif not is_mistral5_model(prof.model) and prof.router_mode:
+        parts.append(f"router={prof.router_mode}")
+    parts.append(f"effort={prof.reasoning_effort}")
+    if prof.temp is not None:
+        parts.append(f"temp={prof.temp:g}")
+    return ", ".join(parts)
+
+
+def _cmd_service_profile(args: argparse.Namespace) -> int:
+    """List, save, apply, or delete saved server profiles in shared `config.json`."""
+    cfg_path = Path(args.config).expanduser() if args.config else default_config_path()
+    plist_path = default_plist_path()
+    cfg = load_config(cfg_path)
+    action = str(args.profile_command)
+
+    if action == "list":
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "active_profile": cfg.active_profile,
+                        "profiles": [p.to_dict() for p in cfg.profiles],
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        if not cfg.profiles:
+            print("No saved profiles.")
+            return 0
+        for prof in cfg.profiles:
+            mark = "*" if cfg.active_profile == prof.id else " "
+            print(f"{mark} {prof.id:<14s} {prof.name:<16s} {_format_profile_summary(prof)}")
+        return 0
+
+    if action == "save":
+        raw_name = str(args.name).strip()
+        pid = normalize_profile_id(getattr(args, "id", None) or raw_name)
+        if not pid:
+            print("error: profile name must contain at least one letter or digit", file=sys.stderr)
+            return 2
+        existing = cfg.find_profile(pid)
+        draft_cfg = ServiceConfig.from_dict(cfg.to_dict())
+        if existing is not None and not getattr(args, "from_current", False):
+            draft_cfg.apply_profile(existing.id)
+        try:
+            _apply_config_flags(draft_cfg, args)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        prof = draft_cfg.capture_profile(raw_name, profile_id=pid)
+        cfg.upsert_profile(prof)
+        save_config(cfg, cfg_path)
+        if args.json:
+            print(json.dumps({"saved": prof.to_dict(), "profiles": [p.to_dict() for p in cfg.profiles]}, indent=2))
+        else:
+            print(f"Saved profile '{prof.name}' ({prof.id}): {_format_profile_summary(prof)}")
+        return 0
+
+    if action == "delete":
+        removed = cfg.delete_profile(str(args.id))
+        if removed is None:
+            print(f"error: profile {args.id!r} not found", file=sys.stderr)
+            return 1
+        save_config(cfg, cfg_path)
+        if args.json:
+            print(json.dumps({"deleted": removed.id, "active_profile": cfg.active_profile}, indent=2))
+        else:
+            print(f"Deleted profile '{removed.name}' ({removed.id}).")
+        return 0
+
+    if action == "apply":
+        prof = cfg.find_profile(str(args.id))
+        if prof is None:
+            print(f"error: profile {args.id!r} not found", file=sys.stderr)
+            return 1
+        live = fetch_server_status(cfg, timeout=1.5)
+        if live is not None:
+            ok, code, detail = _post_profile_apply_live(
+                cfg,
+                prof.id,
+                allow_download=bool(getattr(args, "allow_download", False)),
+            )
+            if not ok:
+                print(f"error: server rejected profile switch (HTTP {code}): {detail}", file=sys.stderr)
+                return 1
+            cfg.apply_profile(prof.id)
+            save_config(cfg, cfg_path)
+            if plist_path.exists():
+                write_launch_agent_plist(cfg, plist_path=plist_path, config_path=cfg_path, log_path=default_log_path())
+            wait_s = float(getattr(args, "wait", 5.0))
+            deadline = time.monotonic() + max(0.0, wait_s)
+            final_status = None
+            while time.monotonic() < deadline:
+                final_status = fetch_server_status(cfg, timeout=1.5)
+                if isinstance(final_status, dict) and final_status.get("phase") in ("ready", "error"):
+                    break
+                time.sleep(0.5)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "applied": prof.to_dict(),
+                            "live_reload": True,
+                            "status": final_status,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                phase = final_status.get("phase") if isinstance(final_status, dict) else "loading"
+                print(f"Applied profile '{prof.name}' ({prof.id}) live (phase: {phase}).")
+            return 0
+
+        cfg.apply_profile(prof.id)
+        save_config(cfg, cfg_path)
+        if plist_path.exists():
+            write_launch_agent_plist(cfg, plist_path=plist_path, config_path=cfg_path, log_path=default_log_path())
+        if args.json:
+            print(json.dumps({"applied": prof.to_dict(), "live_reload": False}, indent=2))
+        else:
+            print(f"Applied profile '{prof.name}' ({prof.id}) to {cfg_path} (server stopped; applies on next start).")
+        return 0
+
+    return 2
 
 
 def _cmd_service_hardware(args: argparse.Namespace) -> int:
@@ -1482,6 +1896,10 @@ def _add_shared_config_args(parser: argparse.ArgumentParser) -> None:
         choices=VALID_CAPACITIES,
         help="inference duty-cycle capacity percentage (20-100 in 10%% steps, default 100)",
     )
+    parser.add_argument("--temp", type=float, default=None, help="default sampling temperature (0.0-2.0)")
+    parser.add_argument("--top-p", type=float, default=None, help="default nucleus sampling top-p (0.0-1.0)")
+    parser.add_argument("--top-k", type=int, default=None, help="default top-k sampling cutoff (0 disables)")
+    parser.add_argument("--reset-sampling", action="store_true", help="clear saved sampling overrides")
     parser.add_argument("--hf-home", default=None, help="directory for Hugging Face model downloads (e.g. external SSD)")
     parser.add_argument("--prompt-cache-dir", default=None, help="opt-in directory for disk prompt cache (off by default)")
     parser.add_argument("--prompt-cache-gb", type=float, default=None, help="disk prompt cache budget in GiB (default 20)")
@@ -1569,6 +1987,36 @@ def add_service_command(sub: argparse._SubParsersAction) -> None:
 
     p_hw = svc_sub.add_parser("hardware", help="print detected Mac RAM, recommended model, and mounted volumes")
     p_hw.set_defaults(func=_cmd_service_hardware)
+
+    p_prof = svc_sub.add_parser("profile", aliases=["profiles"], help="list, save, apply, or delete saved server profiles")
+    prof_sub = p_prof.add_subparsers(dest="profile_command", required=True)
+
+    p_pl = prof_sub.add_parser("list", help="list saved server profiles")
+    p_pl.add_argument("--config", default=None)
+    p_pl.add_argument("--json", action="store_true")
+    p_pl.set_defaults(func=_cmd_service_profile)
+
+    p_ps = prof_sub.add_parser("save", help="save or update a named server profile")
+    p_ps.add_argument("name", help="profile display name (e.g. Chat, Coding)")
+    p_ps.add_argument("--id", default=None, help="explicit profile slug ID")
+    p_ps.add_argument("--from-current", action="store_true", help="snapshot current config before applying flags")
+    _add_shared_config_args(p_ps)
+    p_ps.add_argument("--json", action="store_true")
+    p_ps.set_defaults(func=_cmd_service_profile)
+
+    p_pa = prof_sub.add_parser("apply", help="apply a saved profile and reload the running server")
+    p_pa.add_argument("id", help="profile ID or name to apply")
+    p_pa.add_argument("--config", default=None)
+    p_pa.add_argument("--allow-download", action="store_true", help="allow downloading uncached profile weights")
+    p_pa.add_argument("--wait", type=float, default=5.0, help="seconds to wait for readiness")
+    p_pa.add_argument("--json", action="store_true")
+    p_pa.set_defaults(func=_cmd_service_profile)
+
+    p_pd = prof_sub.add_parser("delete", aliases=["rm"], help="delete a saved server profile")
+    p_pd.add_argument("id", help="profile ID or name to delete")
+    p_pd.add_argument("--config", default=None)
+    p_pd.add_argument("--json", action="store_true")
+    p_pd.set_defaults(func=_cmd_service_profile)
 
 
 def add_app_command(sub: argparse._SubParsersAction) -> None:

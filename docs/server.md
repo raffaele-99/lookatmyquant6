@@ -80,7 +80,7 @@ The client executes any requested tools and supplies the results in the next req
 - `GET /v1/models` lists the active model ID, aliases, `context_length`, `vision_supported`, and reasoning options.
   The list stays empty when no model is loaded.
 - `GET /v1/status` reports the current `phase`, download progress, active requests, and generation speed.
-  It also reports `vision_supported`, `reasoning_effort`, `available_reasoning_efforts`, and `management_enabled`.
+  It also reports `vision_supported`, `reasoning_effort`, `available_reasoning_efforts`, `active_profile`, and `management_enabled`.
 
 The `phase` field can contain `starting`, `downloading`, `loading`, `warming_up`, `ready`, `unloading`, `unloaded`, or `error`.
 The `memory` field reports MLX allocations.
@@ -101,6 +101,10 @@ Other servers reject management changes with HTTP 403.
   The HTTP server stays available.
 - `GET /v1/settings` reports live settings, model defaults, sampling overrides, and cache status.
 - `PATCH /v1/settings` and `POST /v1/settings` apply live changes without reloading weights.
+- `GET /v1/profiles` lists [saved profiles](#saved-profiles) and reports `active_profile`.
+- `POST /v1/profiles` saves or updates a named profile in shared configuration.
+- `POST /v1/profiles/<id>/apply` applies a saved profile and reloads the model in the background.
+- `DELETE /v1/profiles/<id>` removes a saved profile.
 - `GET /v1/capacity` returns the current inference duty cycle as a percentage.
 - `POST /v1/capacity` accepts `{"capacity": N}` with the same values as [`--capacity`](#generation).
 - `POST /v1/cache/clear` deletes saved disk prompt cache snapshots, even with no model loaded.
@@ -126,6 +130,16 @@ Send only the fields you want to change.
 - Set `max_tokens`, `seed`, or `context_length` to override generation defaults.
 
 Set an optional numeric override to `null` to restore its default.
+
+#### Saved Profiles
+
+Profiles store model, drafter, reasoning, and sampling settings in shared configuration.
+Built-in defaults provide `Chat` (`mtp` with sampled settings) and `Coding` (`dflash2` with greedy settings).
+
+- Set `from_current` to `true` in `POST /v1/profiles` to snapshot active server settings.
+- Applying a profile returns HTTP 202 and reloads weights when required.
+- Set `allow_download` to `true` when applying a profile whose checkpoint is not cached locally.
+- Profile apply and delete requests return HTTP 409 during active generation or model transitions.
 
 ## Prompt Caching
 

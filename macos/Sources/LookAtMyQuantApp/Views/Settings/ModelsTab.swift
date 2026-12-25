@@ -5,6 +5,7 @@ import SwiftUI
 struct ModelsTab: View {
     @ObservedObject var serverManager: ServerManager
     @State private var selectedFamily: ModelFamily
+    @State private var newProfileName = ""
 
     private let contextOptions = [32_768, 65_536, 131_072, 262_144]
 
@@ -21,6 +22,8 @@ struct ModelsTab: View {
 
     var body: some View {
         Form {
+            profilesSection
+
             Section {
                 Picker("Model Family", selection: Binding(
                     get: { selectedFamily },
@@ -90,6 +93,80 @@ struct ModelsTab: View {
             if selectedFamily != detected {
                 selectedFamily = detected
             }
+        }
+    }
+
+    // MARK: - Saved Profiles
+
+    private var activeProfileId: String? {
+        serverManager.serverStatus?.activeProfile ?? serverManager.config.activeProfile
+    }
+
+    private var profilesSection: some View {
+        Section {
+            ForEach(serverManager.config.profiles) { profile in
+                let isActive = activeProfileId == profile.id
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(profile.name)
+                                .font(.body.weight(isActive ? .semibold : .regular))
+                            if isActive {
+                                Text("Active")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor.opacity(0.15))
+                                    .foregroundStyle(Color.accentColor)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        Text(profile.summaryText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 6)
+                    Button("Apply") {
+                        Task { await serverManager.applyProfile(profile) }
+                    }
+                    .controlSize(.small)
+                    .disabled(serverManager.isActionInFlight)
+
+                    Button("Update") {
+                        serverManager.updateProfileFromCurrent(profile)
+                    }
+                    .controlSize(.small)
+                    .help("Overwrite this profile with the settings below")
+
+                    Button(role: .destructive) {
+                        serverManager.deleteProfile(id: profile.id)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .help("Delete profile")
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("New profile name (e.g. Chat, Coding)", text: $newProfileName)
+                    .textFieldStyle(.roundedBorder)
+                Button("Save Current") {
+                    let trimmed = newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    serverManager.saveCurrentAsProfile(name: trimmed)
+                    newProfileName = ""
+                }
+                .controlSize(.small)
+                .disabled(newProfileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        } header: {
+            Text("Profiles")
+        } footer: {
+            Text("Applying a profile switches model, drafter, residency, reasoning effort, and default sampling, then reloads the server.")
         }
     }
 
