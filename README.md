@@ -6,14 +6,14 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mobile-dark.png">
   <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mobile.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.png">
-  <img src="docs/assets/benchmarks.png" alt="LamQ6 vs upstream on M6 with Qwen4-35B-A3B 11.8 GB. At 256K, LamQ6 prefilled 12.15× faster. LamQ6 decoded 50.83 tokens/s at 256K. The upstream run crashed during decode.">
+  <img src="docs/assets/benchmarks.png" alt="LamQ6 vs upstream on M6 with Qwen4-35B-A3B 11.8 GB. At 256K, LamQ6 prefilled 12.54× faster. LamQ6 decoded 52.73 tokens/s at 256K. The upstream run crashed during decode.">
 </picture>
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-mobile-dark.png">
   <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mistral5-mobile.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-dark.png">
-  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 10.8 GB split (24 GB quant). At 16K, LamQ6 decoded 24.39× faster and prefilled 1.91× faster. LamQ6 decoded 14.40 tokens/s at 256K.">
+  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 10.8 GB split (24 GB quant). At 16K, LamQ6 decoded 24.65× faster and prefilled 3.29× faster. LamQ6 decoded 13.32 tokens/s at 256K.">
 </picture>
 
 ## LamQ6
@@ -31,7 +31,7 @@ The native macOS menu bar app manages the server.
 
 ## Performance
 
-On a 24 GB M6 Mac mini, the 11.8 GB Qwen4 checkpoint decodes 50.8 tokens/s at 256K with MTP.
+On a 24 GB M6 Mac mini, the 11.8 GB Qwen4 checkpoint decodes 52.7 tokens/s at 256K with MTP.
 See [Benchmarks](docs/benchmarks.md) for measurements and test conditions.
 
 ### Offloading
