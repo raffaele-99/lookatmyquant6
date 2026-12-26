@@ -56,10 +56,10 @@ UPSTREAM = Run(
 )
 
 # Mistral 5 Nano 24 GB (default 24gb_mac, plain decode vs upstream 2de6663 plain decode).
-# lamq6 765acc4d6d5d4ec56730b5b9b7517fe1a3c4ed9d
+# lamq6 fdacd51d52dc9e04ef0e55854450057dbd41da76
 MISTRAL5_LAMQ6 = Run(
-    decode=(14.25, 25.03, 27.30, 25.32, 16.55, 13.24),
-    prefill=(214.8, 602.0, 487.4, 451.5, 409.0, 374.7),
+    decode=(14.41, 22.45, 27.60, 24.95, 16.21, 11.35),
+    prefill=(240.5, 627.3, 630.7, 623.4, 568.1, 491.3),
 )
 # Upstream 2de6663 measured at 4K and 16K in docs/benchmarks.md (18.61-18.94 GB peak RAM).
 MISTRAL5_UPSTREAM = Run(

@@ -132,6 +132,10 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_M5_LIVE_INDEXER` (default: `auto`): Enable split-plane indexer compression at 384K or longer context. Set `1` to force or `0` to keep raw FP8 keys.
 - `LAMQ_M5_AUTO_ARENA` (default: `1`): Set `0` to disable automatic expert slab trimming on contexts above 64K.
 - `LAMQ_M5_PEBBLE_PREFILL` (default: `1`): Set `0` to disable chunked-slab pebbled prefill on Mistral 5 Nano.
+- `LAMQ_M5_PEBBLE_DEPTH` (default: `2`): Set `1` to disable depth-2 activation slab pipelining during pebbled prefill.
+- `LAMQ_M5_PREFILL_BUFS` (default: auto): Override the number of 32 MiB prefill staging buffers (`2` to `12`).
+- `LAMQ_M5_EAGER_PREFILL` (default: `1`): Set `0` to disable eager next-layer SSD prefetching during prefill.
+- `LAMQ_M5_PREFILL_UBC` (default: `0`): Set `1` to enable mixed page-cache reads during pebbled prefill.
 - `LAMQ_M5_LOOKAHEAD` (default: `1`): Set `0` to disable the zero-extra-RAM `k=+1` MoE lookahead ring.
 - `LAMQ_M5_STREAM_MTP` (default: auto): Set `1` to stream `mtp_rtr2` experts instead of pinning them on GPU.
 
@@ -154,6 +158,9 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_M5_NATIVE_METAL` (default: `1`): Set `0` to disable the [native Metal 4 Mistral 5 Nano decode engine](architecture.md#compiled-decode-and-prefill).
 - `LAMQ_M5_TARGET_MTL4` (default: `1`): Set `0` to fall back to the Metal 3 target command path.
 - `LAMQ_M5_NAX_INDEX` (default: `1`): Set `0` to disable Metal 4 NAX DSA indexer scoring.
+- `LAMQ_M5_INDEX_CHUNK` (default: `256`): Set query chunk size for tiled MPP FlashIndexer prefill.
+- `LAMQ_M5_NAX8_MIN_T` (default: `7`): Minimum batch size for native Metal 4 NAX8 dense `Q4`, `Q6`, and `Q8` projections.
+- `LAMQ_M5_NAX8_LM6_MIN_T` (default: `5`): Minimum batch size for native Metal 4 NAX8 `LM6` spine projections.
 - `LAMQ_M5_NAX8_CERT5P1` (default: `1`): Set `0` to disable Metal 4 NAX `Cert5p1` LM head filtering.
 - `LAMQ_FORCE_MPP` (default: enabled): Set `0` to disable Metal 4 Neural Accelerator (MPP) MoE prefill.
 - `LAMQ_M4_TUNE` (default: enabled): Set `0` to disable M4+ Metal kernel tuning.

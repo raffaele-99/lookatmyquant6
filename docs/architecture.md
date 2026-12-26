@@ -203,8 +203,9 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 #### Compiled Decode and Prefill
 
 - Past 2K, sparse decode keeps GDP, MoE, DSA, and pinned MTP layers compiled through 256K tokens.
-- `_layers_pebble` streams 512-token activation slabs across 16,384-token expert windows.
-  It reuses spare slab pages to limit transient prefill memory to 0.67 GB.
+- `_layers_pebble` streams 512-token activation slabs across 16,384-token expert windows with depth-2 pipelining.
+  It uses a multi-buffer staging ring and eager next-layer prefetching to overlap SSD reads with GPU compute.
+  Prefill wraps prompt loops in `mlx_prefill_wired_scope` to bound Metal working set growth.
 - `common/weight_codecs.py` and `repack.py` use fused FP32 `LM6` for spine and MTP matrices.
   Router GEMV uses 16-weight `BF12-Exact` blocks.
   Single-pass `Cert5p1` bounds prune `lm_head` for `B=1..8`.
@@ -217,9 +218,10 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
   Dedicated `rtr1p75` and three-weight 128 KiB lookup kernels cover all seven trellis rates.
 - `mistral5/native/` compiles a cached Objective-C++ library and Metal 4 binary archive for target and MTP decode.
   The target engine uses a 32-slot Metal 4 ring, command-buffer coalescing, C11 `FastArenaRing`, zero-transpose GDP, and coalesced `Fiber128` MoE decode.
-  Metal 4 NAX accelerates DSA indexer scoring, `Cert5p1` LM head filtering, and GPU sampling through 256K raw FP8 KV.
+  Zero-`tg_x` `32×128` NAX8 `LM6` kernels accelerate `T>=5` spine verification alongside NAX DSA indexer scoring and `Cert5p1` filtering.
+  Opt-in native Metal 4 DFS tree verification runs GDP stack replay and in-place DSA tail compaction in one command buffer.
   16-bit `BF12-Exact` kernels accelerate router gates and small spine projections.
-  The pinned `mtp_rtr2` engine runs attention, MoE, `Cert5p1`-pruned `DraftHead`, and lookup gating in one command buffer.
+  The pinned MTP engine supports both `mtp_rtr2` and MXFP4 `mtp_stock` drafters in one command buffer.
   Disable this path with `LAMQ_M5_NATIVE_METAL=0`.
 
 #### Verification and KV State
@@ -227,7 +229,7 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 - Verification takes ownership of append-only DSA KV buffers to prevent copy-on-write allocations.
   GDP records compact rank-3 deltas for `T>=2`.
 - `metal_kernels.py` and `mpp_kernels.py` share one KV head across 16 query heads for `T=1..8`.
-  The MPP indexer combines `mpp::tensor_ops::matmul2d`, bit-shift FP8 E4M3 decoding, and tiled FlashIndexer prefill.
+  The MPP FlashIndexer combines `matmul2d`, warp-coalesced histogram atomics, and 256-token query chunks during prefill.
 - `kv_codec.py`, `live_indexer.py`, and `live_kv.py` use a 4,096-slot GPU LRU for `LiveSympQE8KV` and `LiveSchurChol4KV`.
   The indexer keeps raw FP8 keys through 256K and switches to `LiveSplitPlaneIndexer` at 384K.
 - `speculative.py` and `_string_automata.c` combine multi-branch SA-IS lookup with mid-tree grafting.
