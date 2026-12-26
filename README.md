@@ -13,7 +13,7 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-mobile-dark.png">
   <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mistral5-mobile.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-dark.png">
-  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 10.8 GB split (24 GB quant). At 16K, LamQ6 decoded 22.91× faster and prefilled 3.53× faster. LamQ6 prefilled 491.3 tokens/s and decoded 11.35 tokens/s at 256K.">
+  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 24 GB quant (24gb_mac). At 16K, LamQ6 decoded 28.11× faster and prefilled 4.01× faster. LamQ6 prefilled 564.8 tokens/s and decoded 15.26 tokens/s at 256K.">
 </picture>
 
 ## LamQ6

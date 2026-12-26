@@ -204,23 +204,27 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 
 - Past 2K, sparse decode keeps GDP, MoE, DSA, and pinned MTP layers compiled through 256K tokens.
 - `_layers_pebble` streams 512-token activation slabs across 16,384-token expert windows with depth-2 pipelining.
-  It uses a multi-buffer staging ring and eager next-layer prefetching to overlap SSD reads with GPU compute.
-  Prefill wraps prompt loops in `mlx_prefill_wired_scope` to bound Metal working set growth.
+  A continuous FIFO cross-layer staging ring (`_PrefillRing`) overlaps eager SSD reads across consecutive MoE layers.
+  Prefill hoists `BF12-Exact` dequantisation once per layer and scopes `mx.eval` to active layer keys.
+  Prefill wraps prompt loops in `mlx_prefill_wired_scope` and caps the MLX buffer cache at `256 MiB` on 24 GB Macs.
 - `common/weight_codecs.py` and `repack.py` use fused FP32 `LM6` for spine and MTP matrices.
-  Router GEMV uses 16-weight `BF12-Exact` blocks.
+  Router GEMV uses 4-simdgroup `BF12-Exact` blocks.
   Single-pass `Cert5p1` bounds prune `lm_head` for `B=1..8`.
-- On M5 and M6, `mpp_kernels.py` runs direct NAX `LM6` prefill with BF16 multi-rotation and fused GDP gate-norm.
-  Mixed MoE prefill sorts expert buckets by trellis rate and caches shift tables in registers.
+- On M5 and M6, `mpp_kernels.py` runs direct NAX `LM6` prefill with `128×8` tiling on `qkv_gate`.
+  Mixed MoE prefill pre-rotates token latents once per window, sorts buckets by rate, and decouples group evaluation from accumulation.
+  Zero-copy strided `bfloat4` convolution and `bfloat4` residual writes remove intermediate prefill buffer copies.
 - `_arena_ring.c` and `arena_ring.py` manage zero-copy slot admission, eight priority `pread` workers, and stall-weighted layer quotas.
-  Priority-1 cold reads sort by file offset and issue `F_RDADVISE` hints before dispatch.
+  Priority-0 cold misses coalesce adjacent file runs via `preadv`, and Priority-1 reads sort by offset with `F_RDADVISE` hints.
   `lookahead.py` uses disk-cached router SVDs for rank-32 lookahead across all 28 MoE layers.
 - `metal_kernels.py` separates resident and pending routes for `T=1..12` to overlap GPU work with SSD reads.
   Dedicated `rtr1p75` and three-weight 128 KiB lookup kernels cover all seven trellis rates.
 - `mistral5/native/` compiles a cached Objective-C++ library and Metal 4 binary archive for target and MTP decode.
   The target engine uses a 32-slot Metal 4 ring, command-buffer coalescing, C11 `FastArenaRing`, zero-transpose GDP, and coalesced `Fiber128` MoE decode.
-  Zero-`tg_x` `32×128` NAX8 `LM6` kernels accelerate `T>=5` spine verification alongside NAX DSA indexer scoring and `Cert5p1` filtering.
+  Direct GPU `HotEmbed` lookups and ping-pong hidden-state buffers remove steady-state MLX evaluation syncs between target and MTP.
+  Deduplicated `T=5..8` MoE kernels avoid double expert reads during speculative verification.
+  Fused C++ survivor-only sampling and Leviathan verification run directly over `Cert5p1` outputs without extra command buffers.
+  Zero-`tg_x` `32×128` NAX8 `LM6` kernels accelerate `T>=5` spine verification alongside fused NAX DSA indexer histograms.
   Opt-in native Metal 4 DFS tree verification runs GDP stack replay and in-place DSA tail compaction in one command buffer.
-  16-bit `BF12-Exact` kernels accelerate router gates and small spine projections.
   The pinned MTP engine supports both `mtp_rtr2` and MXFP4 `mtp_stock` drafters in one command buffer.
   Disable this path with `LAMQ_M5_NATIVE_METAL=0`.
 
@@ -228,8 +232,10 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 
 - Verification takes ownership of append-only DSA KV buffers to prevent copy-on-write allocations.
   GDP records compact rank-3 deltas for `T>=2`.
+- Prefill appends FP8 KV and indexer tensors in-place via a fused Metal kernel with one batched command-buffer barrier per layer.
 - `metal_kernels.py` and `mpp_kernels.py` share one KV head across 16 query heads for `T=1..8`.
-  The MPP FlashIndexer combines `matmul2d`, warp-coalesced histogram atomics, and 256-token query chunks during prefill.
+  Sparse MQA prefill uses `64×16×128` QK and `16×128×64` PV tiles with FP32 score staging.
+  The MPP FlashIndexer uses one threadgroup per key block, cooperative `cT.store`, and 512-token query chunks during prefill.
 - `kv_codec.py`, `live_indexer.py`, and `live_kv.py` use a 4,096-slot GPU LRU for `LiveSympQE8KV` and `LiveSchurChol4KV`.
   The indexer keeps raw FP8 keys through 256K and switches to `LiveSplitPlaneIndexer` at 384K.
 - `speculative.py` and `_string_automata.c` combine multi-branch SA-IS lookup with mid-tree grafting.

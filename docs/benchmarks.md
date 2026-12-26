@@ -7,7 +7,7 @@ Both models use the default `lamq6` settings for the specified commit.
 
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md) `11.8 GB` uses `9d54a1e7c0b433b848dbf7bf5bbd1c42ab704139`.
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md) `3.5+17.1 GB` split uses `10b2586731fddb2056b1a81975b1b818a76fbb48`.
-- [Mistral 5 Nano](mistral5-nano.md) uses `fdacd51d52dc9e04ef0e55854450057dbd41da76`.
+- [Mistral 5 Nano](mistral5-nano.md) uses `95f3ecbc15c6e4da6564052b1c05633c14440646`.
 
 ## Methodology
 
@@ -77,20 +77,20 @@ These runs measure `Mistral-5-Nano-LookAtMyQuant-24GB` with `mtp_rtr2`.
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Peak RAM |
 |---|---:|---:|---:|---:|
-| 4K | 241 tok/s | 14.4 tok/s | 27.4 tok/s | 11.63 GB |
-| 16K | 627 tok/s | 22.5 tok/s | 30.4 tok/s | 12.31 GB |
-| 32K | 631 tok/s | 27.6 tok/s | 33.6 tok/s | 12.42 GB |
-| 64K | 623 tok/s | 25.0 tok/s | 28.4 tok/s | 12.61 GB |
-| 128K | 568 tok/s | 16.2 tok/s | 21.9 tok/s | 12.96 GB |
-| 256K | 491 tok/s | 11.4 tok/s | 20.9 tok/s | 13.85 GB |
+| 4K | 250 tok/s | 16.3 tok/s | 28.8 tok/s | 13.38 GB |
+| 16K | 711 tok/s | 27.6 tok/s | 34.9 tok/s | 14.05 GB |
+| 32K | 722 tok/s | 29.9 tok/s | 32.9 tok/s | 13.78 GB |
+| 64K | 728 tok/s | 28.7 tok/s | 33.3 tok/s | 14.26 GB |
+| 128K | 693 tok/s | 17.8 tok/s | 21.6 tok/s | 14.37 GB |
+| 256K | 565 tok/s | 15.3 tok/s | 28.6 tok/s | 13.88 GB |
 
 ### Upstream Baseline (`2de6663`)
 
-Upstream commit `2de6663dd2d704337b6eecae820d210734825814` runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac`. At 16K, `lamq6` cuts peak unified memory by `6.63 GB` and decodes `22.91×` faster.
+Upstream commit `2de6663dd2d704337b6eecae820d210734825814` runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac`. At 16K, `lamq6` cuts peak unified memory by `4.89 GB` and decodes `28.11×` faster.
 
 | Context | Runtime | Avg Prefill | Avg Decode | Peak RAM | Greedy Parity |
 |---|---|---:|---:|---:|---|
 | 4K | Upstream `2de6663` | 118.1 tok/s | 1.26 tok/s | 18.61 GB | Baseline |
-| 4K | `lamq6` (`fdacd51`) | 240.5 tok/s | 14.41 tok/s | 11.63 GB | Tie on list item |
+| 4K | `lamq6` (`95f3ecb`) | 250.1 tok/s | 16.27 tok/s | 13.38 GB | Tie on list item |
 | 16K | Upstream `2de6663` | 177.5 tok/s | 0.98 tok/s | 18.94 GB | Baseline |
-| 16K | `lamq6` (`fdacd51`) | 627.3 tok/s | 22.45 tok/s | 12.31 GB | Tie on token 2 |
+| 16K | `lamq6` (`95f3ecb`) | 711.2 tok/s | 27.55 tok/s | 14.05 GB | Tie on token 2 |

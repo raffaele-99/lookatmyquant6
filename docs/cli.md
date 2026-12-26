@@ -36,7 +36,7 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 
 | Parameter | <= 28 GiB RAM (24 GB Mac) | > 28 GiB RAM (32 GB+ Mac) | Override |
 |---|---|---|---|
-| Expert residency preset | `24gb_mac` (7.0 GB cap) / `16gb` (16 GB Mac) | `all` (36 GB+) / `24gb_mac` | `--preset`, `--cache-gb` |
+| Expert residency preset | `24gb_mac` (8.8 GB cap) / `16gb` (16 GB Mac) | `all` (36 GB+) / `24gb_mac` | `--preset`, `--cache-gb` |
 | GPU hot-embed cache | `16,384` rows (`96 MiB`) | `65,536` rows (`384 MiB`) | `LAMQ_M5_GPU_EMBED_ROWS` |
 | Prefill expert window | `16,384` tokens (pebbled) | `16,384` tokens (pebbled) | `--prefill-chunk N` |
 | KV cache format | Native `fp8` (`exact` >= 320K, `e8_tight` >= 384K) | Native `fp8` (`exact` >= 320K <= 40 GiB) | `LAMQ_M5_LIVE_KV_COMPRESS` |
@@ -158,7 +158,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_M5_NATIVE_METAL` (default: `1`): Set `0` to disable the [native Metal 4 Mistral 5 Nano decode engine](architecture.md#compiled-decode-and-prefill).
 - `LAMQ_M5_TARGET_MTL4` (default: `1`): Set `0` to fall back to the Metal 3 target command path.
 - `LAMQ_M5_NAX_INDEX` (default: `1`): Set `0` to disable Metal 4 NAX DSA indexer scoring.
-- `LAMQ_M5_INDEX_CHUNK` (default: `256`): Set query chunk size for tiled MPP FlashIndexer prefill.
+- `LAMQ_M5_INDEX_CHUNK` (default: `512`): Set query chunk size for tiled MPP FlashIndexer prefill.
 - `LAMQ_M5_NAX8_MIN_T` (default: `7`): Minimum batch size for native Metal 4 NAX8 dense `Q4`, `Q6`, and `Q8` projections.
 - `LAMQ_M5_NAX8_LM6_MIN_T` (default: `5`): Minimum batch size for native Metal 4 NAX8 `LM6` spine projections.
 - `LAMQ_M5_NAX8_CERT5P1` (default: `1`): Set `0` to disable Metal 4 NAX `Cert5p1` LM head filtering.

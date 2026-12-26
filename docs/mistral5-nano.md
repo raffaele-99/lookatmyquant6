@@ -27,9 +27,9 @@ Three published builds run on Apple Silicon MLX with resident weights or SSD exp
 
 | Checkpoint | Resident RAM (GB) | Disk Size (GB) | `24gb_mac` Peak RAM (GB) | Format |
 |---|---:|---:|---:|---|
-| [38 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB) | 38.4 | 40.0 | 10.8 | `mistral5-nano-lamq-v1` |
-| [32 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB) | 32.5 | 34.1 | 10.8 | `mistral5-nano-lamq-v1` |
-| [24 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB) | 24.0 | 25.7 | 10.8 | `mistral5-nano-lamq-mixed-v1` |
+| [38 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB) | 38.4 | 40.0 | 13.4 | `mistral5-nano-lamq-v1` |
+| [32 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB) | 32.5 | 34.1 | 13.4 | `mistral5-nano-lamq-v1` |
+| [24 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB) | 24.0 | 25.7 | 13.4 | `mistral5-nano-lamq-mixed-v1` |
 
 ## Streaming Presets and Companion Packages
 
@@ -45,7 +45,7 @@ Choose a [residency preset](cli.md#model-and-memory) for the available unified m
 |---|---|---|
 | `auto` (default) | Selected from Mac RAM | All Macs |
 | `all` | Full model resident | 36 GB or more |
-| `24gb_mac` | 7.0 GB cap | 24 GB |
+| `24gb_mac` | 8.8 GB cap | 24 GB |
 | `16gb` | 9.5 GB | 16 GB |
 | `12gb` | 6.5 GB | 12 GB or less |
 
@@ -85,8 +85,8 @@ These KV and FP8 indexer estimates cover all eight target layers and one MTP lay
 | 262,144 (256K) | 1.58 GB | ~1.12 GB | 0.89 GB |
 | 524,288 (512K) | 3.04 GB | ~2.16 GB | ~1.68 GB |
 
-With `24gb_mac`, peak unified memory stays near 13.0 GB at 128K and 13.9 GB during 256K decode.
-Cold 256K prefill peaks near 13.8 GB.
+With `24gb_mac`, peak unified memory stays near 14.4 GB at 128K and 13.9 GB during 256K decode.
+Cold 256K prefill peaks near 13.2 GB.
 
 See [Hardware-Aware Defaults](cli.md#hardware-aware-defaults) for automatic KV compression thresholds.
 Set `LAMQ_M5_LIVE_KV_COMPRESS=e8` to minimise unified memory at 128K to 256K context.

@@ -56,10 +56,10 @@ UPSTREAM = Run(
 )
 
 # Mistral 5 Nano 24 GB (default 24gb_mac, plain decode vs upstream 2de6663 plain decode).
-# lamq6 fdacd51d52dc9e04ef0e55854450057dbd41da76
+# lamq6 95f3ecbc15c6e4da6564052b1c05633c14440646
 MISTRAL5_LAMQ6 = Run(
-    decode=(14.41, 22.45, 27.60, 24.95, 16.21, 11.35),
-    prefill=(240.5, 627.3, 630.7, 623.4, 568.1, 491.3),
+    decode=(16.27, 27.55, 29.87, 28.66, 17.79, 15.26),
+    prefill=(250.1, 711.2, 722.0, 727.7, 692.7, 564.8),
 )
 # Upstream 2de6663 measured at 4K and 16K in docs/benchmarks.md (18.61-18.94 GB peak RAM).
 MISTRAL5_UPSTREAM = Run(
@@ -261,7 +261,7 @@ def render_mistral5_charts(out_path: Path = MISTRAL5_OUT_PATH) -> None:
     kwargs = dict(
         lamq6=MISTRAL5_LAMQ6,
         upstream=MISTRAL5_UPSTREAM,
-        subtitle="Mistral 5 Nano  ·  10.8 GB split (24 GB quant)  ·  M6 Mac mini, 24 GB",
+        subtitle="Mistral 5 Nano  ·  24 GB quant (24gb_mac)  ·  M6 Mac mini, 24 GB",
         upstream_name="Upstream 2de6663",
         missing_label="—",
         missing_muted=True,
