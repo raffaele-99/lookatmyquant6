@@ -221,6 +221,10 @@ typedef struct {
 
     /* Full LM head (optional fused scoring in final CB!) */
     M5LinearDesc lm_head;
+
+    /* Optional HotEmbedCache for zero-MLX-eval GPU embedding gather */
+    uint32_t    hot_embed_rows;
+    LamqPtrView hot_embed_table;  /* BF16 [hot_embed_rows, dim] */
 } M5TargetDesc;
 
 typedef struct {
@@ -252,6 +256,9 @@ typedef struct {
     int8_t   tree_parents[8];
     uint8_t  tree_child_counts[8];
     uint16_t tree_mask[8];
+    /* Optional direct GPU HotEmbed gather (zero MLX _embed_ids eval!) */
+    int32_t  use_hot_embed;
+    uint32_t token_ids[8];
 } M5TargetRunState;
 
 /* =========================================================================
@@ -305,6 +312,8 @@ int m5_mtp_kv_only_step(
     M5MtpEngine *eng,
     uint32_t T,
     uint32_t pos,
+    int32_t  use_hot_embed,
+    const uint32_t *token_ids,
     LamqPtrView emb_bf16,
     LamqPtrView hid_bf16,
     const M5DsaCacheViews *cache
@@ -378,6 +387,8 @@ int m5_target_commit_tree_path(
 /* Per-stage GPU timing telemetry (sum of CB GPU execution times in last target step). */
 double m5_target_last_gpu_ms(const M5TargetEngine *eng);
 uint32_t m5_target_last_io_waits(const M5TargetEngine *eng);
+/* Pointer to active ping-pong h_out BF16 [T, dim] slot in StorageModeShared meta_buf (zero MLX copy!) */
+uint64_t m5_target_hout_ptr(const M5TargetEngine *eng);
 
 /* Exact GPU sampling & Leviathan verification directly on M5TargetEngine private logits_scratch
  * (after m5_target_step with score_mode==3; ZERO 262K logits host copy!) */

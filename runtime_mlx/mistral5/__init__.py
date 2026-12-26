@@ -7,9 +7,9 @@ FORMAT = "mistral5-nano-lamq-v1"
 MIXED_FORMAT = "mistral5-nano-lamq-mixed-v1"
 FORMATS = (FORMAT, MIXED_FORMAT)
 MAC_PRESET = "24gb_mac"
-# 7.0 GB expert arena paired with Exclusive UBC L2 and zero-sync Neyman-Pearson k=+1
-# lookahead keeps peak unified RAM lean through 256K raw FP8 KV on 24 GiB Macs.
-MAC_CACHE_BYTES = 7_000_000_000
+# 8.8 GB expert arena (stays warm through 128K, auto-trimmed to ~7.9 GB at 256K) paired
+# with Exclusive UBC L2 and Neyman-Pearson k=+1 lookahead on 24 GiB Macs.
+MAC_CACHE_BYTES = 8_800_000_000
 PRESETS = ("all", "32gb_5090", "24gb", MAC_PRESET, "16gb", "12gb")
 VARIANTS = ("mtp_rtr2", "mtp_stock")
 TIER1, TIER2 = "tier1_rtr3", "tier2_rtr2p5"

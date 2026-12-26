@@ -1183,7 +1183,7 @@ struct Q4NativeEngine {
             pass.set_buf(4, lin.w3);
             pass.set_buf(5, y_buf, y_off);
             pass.set_bytes(6, &dims, sizeof(dims));
-            pass.dispatch_tgs(MTLSizeMake(lin.M, 1, 1), MTLSizeMake(32, 1, 1));
+            pass.dispatch_tgs(MTLSizeMake((lin.M + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
         }
     }
 

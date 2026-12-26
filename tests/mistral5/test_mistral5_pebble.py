@@ -1,6 +1,8 @@
 """Isolated unit tests for Sprint 5 pebble-optimal prefill, fused HC kernels, and arena aliasing."""
 from __future__ import annotations
 
+import os
+
 import mlx.core as mx
 import numpy as np
 
@@ -211,3 +213,146 @@ def test_lookahead_ring_zero_extra_ram_confirmed_admission_and_lifecycle(tmp_pat
         arena.release_lookahead()
         assert arena._lookahead_ring is None
         assert arena.capacity == orig_cap
+
+
+def test_round3_flash_indexer_and_sparse_mqa_prefill_parity():
+    """Verify FlashIndexer Pass 1+3 (K=D, cT.store, 1 TG/block) and Sparse MQA prefill (desc_qk 64x16x128, desc_pv 16x128x64)."""
+    from runtime_mlx.mistral5.mpp_kernels import (
+        mpp_enabled,
+        mpp_index_topk_prefill,
+        mpp_sparse_mqa_prefill,
+    )
+
+    if not mpp_enabled() or mx.default_device() != mx.gpu:
+        return
+
+    mx.random.seed(17)
+    for h in (4, 16):
+        s_len, t_len, topk = 8192, 16, 2048
+        k_u8 = mx.random.randint(0, 255, (1, s_len, 128), dtype=mx.uint8)
+        k_sc = mx.random.randint(115, 130, (1, s_len, 1), dtype=mx.uint8)
+        q = mx.random.normal((1, t_len, h, 128)).astype(mx.bfloat16)
+        w = mx.random.uniform(0.0, 1.0, (1, t_len, h)).astype(mx.float32)
+        mx.eval(k_u8, k_sc, q, w)
+        out, ovf = mpp_index_topk_prefill(q, (k_u8, k_sc), w, s_len - t_len, topk)
+        ref_scores, _ = metal._index_scores_and_maxima(
+            q, (k_u8, k_sc), w, s_len - t_len, block_width=0
+        )
+        ref_top = mx.argpartition(-ref_scores, kth=topk, axis=-1)[..., :topk]
+        mx.eval(out, ovf, ref_top)
+        assert int(ovf.item()) == 0
+        o_np, r_np = np.asarray(out[0]), np.asarray(ref_top[0])
+        for row in range(t_len):
+            overlap = len(set(o_np[row].tolist()) & set(r_np[row].tolist()))
+            assert overlap == topk, f"FlashIndexer H={h} row={row} overlap={overlap}/{topk}"
+
+    # Sparse MQA prefill with real FP8 values AND extreme E8M0 scale guard (eb in [100, 140], zero NaNs!)
+    s_len, t_len = 4096, 16
+    k_raw = mx.random.normal((1, s_len, 256)).astype(mx.bfloat16) * 2.0
+    v_raw = mx.random.normal((1, s_len, 256)).astype(mx.bfloat16) * 2.0
+    k_u8, k_sc = metal.pack_fp8(k_raw, 128)
+    v_u8, v_sc = metal.pack_fp8(v_raw, 128)
+    q_mqa = mx.random.normal((1, t_len, 16, 256)).astype(mx.bfloat16) * 2.0
+    idx = mx.random.randint(0, s_len, (1, t_len, 2048), dtype=mx.uint32)
+    mx.eval(k_u8, k_sc, v_u8, v_sc, q_mqa, idx)
+    out_mpp = mpp_sparse_mqa_prefill(q_mqa, k_u8, k_sc, v_u8, v_sc, s_len - t_len, idx)
+    mx.eval(out_mpp)
+    old_env = os.environ.get("LAMQ_M5_MPP")
+    try:
+        os.environ["LAMQ_M5_MPP"] = "0"
+        ref_mqa = metal.sparse_mqa(q_mqa, (k_u8, k_sc), (v_u8, v_sc), s_len - t_len, idx, cursor=None)
+        mx.eval(ref_mqa)
+    finally:
+        if old_env is None:
+            os.environ.pop("LAMQ_M5_MPP", None)
+        else:
+            os.environ["LAMQ_M5_MPP"] = old_env
+    o_f = np.asarray(out_mpp.astype(mx.float32))
+    r_f = np.asarray(ref_mqa.astype(mx.float32))
+    cos = float(np.sum(o_f * r_f) / (np.linalg.norm(o_f) * np.linalg.norm(r_f) + 1e-12))
+    assert cos >= 0.999995, f"SparseMQA parity cos={cos}"
+
+    # Extreme scale clamp guard (eb up to 140 must produce zero NaNs)
+    k_sc_hi = mx.random.randint(100, 140, (1, s_len, 2), dtype=mx.uint8)
+    v_sc_hi = mx.random.randint(100, 140, (1, s_len, 2), dtype=mx.uint8)
+    out_hi = mpp_sparse_mqa_prefill(q_mqa, k_u8, k_sc_hi, v_u8, v_sc_hi, s_len - t_len, idx)
+    mx.eval(out_hi)
+    assert not np.isnan(np.asarray(out_hi.astype(mx.float32))).any()
+
+
+def test_round3_inplace_kv_append_cow_and_packed_qkv_conv_residual_write():
+    """Verify zero-copy in-place FP8 KV append (0-diff + COW snapshot safety), packed bfloat4 QKV conv, and Metal residual_write."""
+    from runtime_mlx.mistral5.model import ModelState, _PrefillRing, _RingStream
+
+    if mx.default_device() != mx.gpu:
+        return
+
+    mx.random.seed(23)
+    # 1. Bit-exact in-place FP8 append + snapshot COW safety
+    st = ModelState()
+    st.min_capacity = 2048
+    x0 = mx.random.normal((1, 256, 256)).astype(mx.bfloat16) * 8.0
+    x1 = mx.random.normal((1, 256, 256)).astype(mx.bfloat16) * 0.002
+    x2 = mx.zeros((1, 128, 256), dtype=mx.bfloat16)
+    mx.eval(x0, x1, x2)
+    st.append("layers.5.attention.k", x0, fp8=True)
+    st.position = 256
+    snap = st.snapshot()
+    snap_before = np.asarray(snap.cache["layers.5.attention.k"][:, :256]).copy()
+    st.append("layers.5.attention.k", x1, fp8=True)
+    st.position = 512
+    st.append("layers.5.attention.k", x2, fp8=True)
+    st.position = 640
+    mx.eval(st.cache["layers.5.attention.k"], st.cache["layers.5.attention.k.scale"], snap.cache["layers.5.attention.k"])
+    assert np.array_equal(snap_before, np.asarray(snap.cache["layers.5.attention.k"][:, :256]))
+    for seg, pos in ((x0, 0), (x1, 256), (x2, 512)):
+        rc, rs = metal.pack_fp8(seg, 128)
+        mx.eval(rc, rs)
+        t_s = seg.shape[1]
+        assert bool(mx.array_equal(st.cache["layers.5.attention.k"][:, pos : pos + t_s], rc).item())
+        assert bool(mx.array_equal(st.cache["layers.5.attention.k.scale"][:, pos : pos + t_s], rs).item())
+
+    # 2. Strided bfloat4 fused_qkv_causal_conv_packed bit-exact parity
+    dq, dk, dv, dg, t_c = 64, 192, 96, 32, 37
+    y_full = mx.random.normal((1, t_c, dq + dk + dv + dg)).astype(mx.bfloat16)
+    win = mx.random.normal((1, 3, dq + dk + dv)).astype(mx.bfloat16)
+    conv = mx.random.normal((dq + dk + dv, 4)).astype(mx.bfloat16)
+    mx.eval(y_full, win, conv)
+    ref_conv = metal.fused_qkv_causal_conv(
+        y_full[..., :dq], y_full[..., dq : dq + dk], y_full[..., dq + dk : dq + dk + dv], win, conv
+    )
+    got_conv = metal.fused_qkv_causal_conv_packed(y_full, dq, dk, dv, win, conv)
+    mx.eval(*ref_conv, *got_conv)
+    for a, b in zip(ref_conv, got_conv):
+        assert bool(mx.array_equal(a, b).item())
+
+    # 3. Pure-MLX Metal bfloat4 residual_write bit-exact parity (including small 1-token constant buffer case!)
+    for t_r in (1, 17, 64):
+        streams = mx.random.normal((1, t_r, 3, 256)).astype(mx.bfloat16)
+        update = mx.random.normal((1, t_r, 256)).astype(mx.bfloat16)
+        ww = mx.random.uniform(0.5, 1.5, (3,)).astype(mx.float32)
+        kw = mx.random.uniform(0.5, 1.0, (3,)).astype(mx.float32)
+        mx.eval(streams, update, ww, kw)
+        r_ref = metal._residual_write_generic(streams, update, ww, kw)
+        r_got = metal.residual_write(streams, update, ww, kw)
+        mx.eval(r_ref, r_got)
+        assert bool(mx.array_equal(r_ref, r_got).item())
+
+    # 4. _PrefillRing FIFO layer priority & immediate cross-layer handoff
+    bufs = [mx.zeros((4,), mx.uint32) for _ in range(3)]
+    ring = _PrefillRing(bufs)
+    order_log = []
+    s0 = _RingStream(ring, [("L0_b0", 1), ("L0_b1", 1), ("L0_b2", 1), ("L0_b3", 1)], lambda b, _: order_log.append(b) or [])
+    s1 = _RingStream(ring, [("L1_b0", 1), ("L1_b1", 1)], lambda b, _: order_log.append(b) or [])
+    ring.register(s0)
+    ring.register(s1)
+    assert order_log == ["L0_b0", "L0_b1", "L0_b2"]
+    _, _, b0, _ = s0.in_flight.popleft()
+    ring.release(b0)
+    assert order_log == ["L0_b0", "L0_b1", "L0_b2", "L0_b3"]
+    _, _, b1, _ = s0.in_flight.popleft()
+    ring.release(b1)
+    assert order_log == ["L0_b0", "L0_b1", "L0_b2", "L0_b3", "L1_b0"]
+    s0.cleanup()
+    s1.cleanup()
+    assert len(ring.free) == 3

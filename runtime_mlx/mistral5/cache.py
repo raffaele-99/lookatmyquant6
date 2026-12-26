@@ -236,7 +236,7 @@ def recommend_arena_bytes(
     # Only enforce tight headroom trimming on <= 28 GiB unified-memory machines.
     if total_ram_bytes > (28 << 30):
         return int(base_capacity)
-    target_peak = int(total_ram_bytes * 0.58)  # ~14.95 GB on 24 GiB (desktop zero-swap headroom)
+    target_peak = int(total_ram_bytes * 0.585)  # ~15.07 GB on 24 GiB (keeps 8.8 GB warm through 128K, trims at 256K)
     fixed_and_trans = int(5.25 * (1 << 30))    # 4.37 GB fixed (incl. pinned MTP) + 0.67 GB pebble_v3 + safety
     if isinstance(kv_compressed, str):
         mode = kv_compressed.lower()

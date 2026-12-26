@@ -13,6 +13,7 @@ from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from ..common.repack import repacked_matmul
 from ..common.weight_codecs import (
     Cert5p1LM6,
+    bf12_exact_dequant,
     bf12_exact_matmul,
     cert5p1_lm6_full,
     cert5p1_lm6_pruned,
@@ -682,21 +683,37 @@ def call_repacked(x: mx.array, entry: tuple[mx.array, mx.array, mx.array, int]) 
     return repacked_matmul(x, wq, sc, bi, bits)
 
 
-def call_fused(x: mx.array, entry: tuple[Any, ...]) -> list[mx.array]:
+def call_fused(
+    x: mx.array,
+    entry: tuple[Any, ...],
+    *,
+    hoisted_bf12: dict[int, mx.array] | None = None,
+    return_raw: bool = False,
+):
     """Apply a fused quantized `(wq, sc, bi, bits, splits)`, `("lm6_fused", flm6)`, `("bf12", mat, splits)`, or BF16 `(w_cat, splits)` projection."""
     if len(entry) == 2 and entry[0] == "lm6_fused":
-        return metal.fused_lm6_call(x, entry[1])
+        return metal.fused_lm6_call(x, entry[1], return_raw=return_raw)
     if len(entry) == 5:
         wq, sc, bi, bits, splits = entry
         y = repacked_matmul(x, wq, sc, bi, bits)
     elif len(entry) == 3 and entry[0] == "bf12":
         _, mat, splits = entry
-        y = bf12_exact_matmul(x, mat)
+        if hoisted_bf12 is not None and (x.size // mat.cols) > 8:
+            w = hoisted_bf12.get(id(mat))
+            if w is None:
+                w = bf12_exact_dequant(mat)
+                mx.eval(w)
+                hoisted_bf12[id(mat)] = w
+            y = mx.matmul(x, w.T).astype(x.dtype)
+        else:
+            y = bf12_exact_matmul(x, mat)
     elif len(entry) == 2:
         w_cat, splits = entry
         y = metal.plain(x, w_cat)
     else:
         raise ValueError(f"Unsupported fused linear entry of length {len(entry)}")
+    if return_raw:
+        return y, splits
     if len(splits) == 1:
         return [y]
     outs: list[mx.array] = []

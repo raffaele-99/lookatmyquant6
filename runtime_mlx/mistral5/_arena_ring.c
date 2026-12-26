@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -156,6 +157,8 @@ typedef struct {
     int64_t file_off;
     void *dst_ptr;
     size_t nbytes;
+    struct iovec iov[8];
+    int n_iov;
     int32_t key_id;
     int32_t layer_id;
     int priority;          /* 0 = critical P0 fallback, 1 = speculative P1 LA */
@@ -246,6 +249,7 @@ typedef struct {
     int32_t fb_promote_keys[MAX_ACTIVE_PER_STEP];
     int32_t n_fb_promote;
     int32_t last_fb_count;
+    int32_t last_l1_misses;
 
     /* Persistent priority pthread pread pool */
     int num_workers;
@@ -670,25 +674,58 @@ static void *worker_main(void *arg) {
         }
         atomic_fetch_add_explicit(&a->running_workers, 1, memory_order_acq_rel);
         struct timespec ts0, ts1;
-        bool timed = (!a->dry_run && job->fd >= 0 && job->dst_ptr != NULL);
+        bool timed = (!a->dry_run && job->fd >= 0 && (job->dst_ptr != NULL || job->n_iov > 0));
         if (timed) clock_gettime(CLOCK_MONOTONIC, &ts0);
         if (timed) {
-            uint8_t *dst = (uint8_t *)job->dst_ptr;
-            size_t pos = 0;
-            while (pos < job->nbytes) {
-                size_t chunk = job->nbytes - pos;
-                if (chunk > (64U << 20)) chunk = (64U << 20);
-                ssize_t n = pread(job->fd, dst + pos, chunk, job->file_off + (int64_t)pos);
-                if (n < 0) {
-                    if (errno == EINTR) continue;
-                    job->err = errno;
-                    break;
+            if (job->n_iov > 0) {
+                /* Coalesced contiguous file run into multiple non-contiguous arena slots via single preadv! */
+                struct iovec cur_iov[8];
+                int cur_n = job->n_iov;
+                memcpy(cur_iov, job->iov, (size_t)cur_n * sizeof(struct iovec));
+                int idx = 0;
+                size_t pos = 0;
+                while (pos < job->nbytes && idx < cur_n) {
+                    ssize_t n = preadv(job->fd, &cur_iov[idx], cur_n - idx, job->file_off + (int64_t)pos);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        job->err = errno;
+                        break;
+                    }
+                    if (n == 0) {
+                        job->err = EIO;
+                        break;
+                    }
+                    size_t rem = (size_t)n;
+                    pos += rem;
+                    while (idx < cur_n && rem > 0) {
+                        if (rem >= cur_iov[idx].iov_len) {
+                            rem -= cur_iov[idx].iov_len;
+                            idx++;
+                        } else {
+                            cur_iov[idx].iov_base = (uint8_t *)cur_iov[idx].iov_base + rem;
+                            cur_iov[idx].iov_len -= rem;
+                            rem = 0;
+                        }
+                    }
                 }
-                if (n == 0) {
-                    job->err = EIO;
-                    break;
+            } else {
+                uint8_t *dst = (uint8_t *)job->dst_ptr;
+                size_t pos = 0;
+                while (pos < job->nbytes) {
+                    size_t chunk = job->nbytes - pos;
+                    if (chunk > (64U << 20)) chunk = (64U << 20);
+                    ssize_t n = pread(job->fd, dst + pos, chunk, job->file_off + (int64_t)pos);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        job->err = errno;
+                        break;
+                    }
+                    if (n == 0) {
+                        job->err = EIO;
+                        break;
+                    }
+                    pos += (size_t)n;
                 }
-                pos += (size_t)n;
             }
             clock_gettime(CLOCK_MONOTONIC, &ts1);
         }
@@ -784,6 +821,63 @@ static int32_t submit_job(
     job->file_off = foff;
     job->dst_ptr = dst;
     job->nbytes = nbytes;
+    job->n_iov = 0;
+    job->key_id = key_id;
+    job->layer_id = layer_id;
+    job->priority = prio;
+    job->err = 0;
+    atomic_store_explicit(&job->state, JOB_QUEUED, memory_order_release);
+    if (prio == 0) {
+        atomic_fetch_add_explicit(&a->pending_p0, 1, memory_order_acq_rel);
+        a->q_prio0[a->q0_tail] = jid;
+        a->q0_tail = (a->q0_tail + 1) % MAX_JOBS;
+        a->q0_cnt++;
+    } else {
+        atomic_fetch_add_explicit(&a->pending_p1, 1, memory_order_acq_rel);
+        a->q_prio1[a->q1_tail] = jid;
+        a->q1_tail = (a->q1_tail + 1) % MAX_JOBS;
+        a->q1_cnt++;
+    }
+    pthread_cond_signal(&a->cv_work);
+    pthread_mutex_unlock(&a->mu);
+    return jid;
+}
+
+static int32_t submit_job_iov(
+    FastArenaRing *a,
+    int fd,
+    int64_t foff,
+    const struct iovec *iov,
+    int n_iov,
+    size_t total_bytes,
+    int32_t key_id,
+    int32_t layer_id,
+    int prio
+) {
+    if (n_iov <= 1) {
+        return submit_job(a, fd, foff, (n_iov == 1) ? iov[0].iov_base : NULL, total_bytes, key_id, layer_id, prio);
+    }
+    pthread_mutex_lock(&a->mu);
+    int32_t jid = -1;
+    for (int k = 0; k < MAX_JOBS; ++k) {
+        int32_t cand = (a->next_job_scan + k) % MAX_JOBS;
+        if (atomic_load_explicit(&a->jobs[cand].state, memory_order_acquire) == JOB_FREE) {
+            jid = cand;
+            a->next_job_scan = (cand + 1) % MAX_JOBS;
+            break;
+        }
+    }
+    if (jid < 0) {
+        pthread_mutex_unlock(&a->mu);
+        return -1;
+    }
+    IOJob *job = &a->jobs[jid];
+    job->fd = fd;
+    job->file_off = foff;
+    job->dst_ptr = NULL;
+    job->nbytes = total_bytes;
+    job->n_iov = n_iov;
+    memcpy(job->iov, iov, (size_t)n_iov * sizeof(struct iovec));
     job->key_id = key_id;
     job->layer_id = layer_id;
     job->priority = prio;
@@ -1296,6 +1390,7 @@ static int resolve_layer_core(
 
     /* 2. Classify hits, confirmed LA hits (ready if JOB_DONE & err==0, else pending), and fallbacks */
     uint64_t layer_miss_bytes = 0;
+    int32_t n_la_hits_layer = 0;
     for (int32_t u = 0; u < n_uniq; ++u) {
         int e = uniq_e[u];
         int32_t k = layer_idx * MAX_EXPERTS + e;
@@ -1307,6 +1402,7 @@ static int resolve_layer_core(
         } else if (ent->state == ST_RING_LA) {
             a->misses++;
             a->la_hits++;
+            n_la_hits_layer++;
             layer_miss_bytes += ent->nbytes;
             ent->state = ST_RING_PINNED;
             a->pinned_keys[a->n_pinned++] = k;
@@ -1392,11 +1488,16 @@ static int resolve_layer_core(
         fallbacks[j + 1] = key_e;
     }
 
-    /* 4. Allocate slots and submit P0 CRITICAL-PATH pread jobs (Dual-FD UBC isolation) */
+    /* 4. Allocate slots and submit P0 CRITICAL-PATH pread/preadv jobs (coalescing adjacent file runs!) */
     int fd_ubc = a->layer_fds[layer_idx];
     int fd_dir = a->layer_dir_fds[layer_idx];
     uint64_t bypass_used = 0;
     uint64_t pending_hot_bytes = 0;
+    int fb_fds[MAX_ACTIVE_PER_STEP];
+    int64_t fb_offs[MAX_ACTIVE_PER_STEP];
+    void *fb_dsts[MAX_ACTIVE_PER_STEP];
+    size_t fb_szs[MAX_ACTIVE_PER_STEP];
+    int32_t fb_keys[MAX_ACTIVE_PER_STEP];
     for (int32_t f = 0; f < n_fb; ++f) {
         int e = fallbacks[f];
         int32_t k = layer_idx * MAX_EXPERTS + e;
@@ -1446,17 +1547,51 @@ static int resolve_layer_core(
         }
         /* Optional Dual-FD UBC isolation (default off: XNU UBC cached fd gives faster DMA & L2 hits!) */
         int use_fd = (a->dual_fd_decode && bypass) ? fd_dir : fd_ubc;
-        void *dst = a->slab_base ? (void *)(a->slab_base + woff * 4ULL) : NULL;
-        int32_t jid = submit_job(a, use_fd, foffs[e], dst, sz, k, layer_idx, 0);
-        if (jid < 0) {
-            drain_all_la_jobs(a);
-            jid = submit_job(a, use_fd, foffs[e], dst, sz, k, layer_idx, 0);
-        }
-        if (jid >= 0) a->cur_crit_jobs[a->n_cur_crit_jobs++] = jid;
+        fb_fds[f] = use_fd;
+        fb_offs[f] = foffs[e];
+        fb_dsts[f] = a->slab_base ? (void *)(a->slab_base + woff * 4ULL) : NULL;
+        fb_szs[f] = sz;
+        fb_keys[f] = k;
         a->reads++;
         a->transferred += sz;
     }
+    /* Coalesce consecutive file-adjacent misses into single preadv syscalls (up to 8 iovs) */
+    for (int32_t f = 0; f < n_fb; ) {
+        int32_t run = 1;
+        size_t total_sz = fb_szs[f];
+        if (!a->dry_run && fb_dsts[f] != NULL) {
+            while (f + run < n_fb && run < 8
+                   && fb_fds[f + run] == fb_fds[f]
+                   && fb_dsts[f + run] != NULL
+                   && fb_offs[f + run] == fb_offs[f] + (int64_t)total_sz) {
+                total_sz += fb_szs[f + run];
+                run++;
+            }
+        }
+        int32_t jid = -1;
+        if (run > 1) {
+            struct iovec iov[8];
+            for (int32_t ri = 0; ri < run; ++ri) {
+                iov[ri].iov_base = fb_dsts[f + ri];
+                iov[ri].iov_len = fb_szs[f + ri];
+            }
+            jid = submit_job_iov(a, fb_fds[f], fb_offs[f], iov, run, total_sz, fb_keys[f], layer_idx, 0);
+            if (jid < 0) {
+                drain_all_la_jobs(a);
+                jid = submit_job_iov(a, fb_fds[f], fb_offs[f], iov, run, total_sz, fb_keys[f], layer_idx, 0);
+            }
+        } else {
+            jid = submit_job(a, fb_fds[f], fb_offs[f], fb_dsts[f], fb_szs[f], fb_keys[f], layer_idx, 0);
+            if (jid < 0) {
+                drain_all_la_jobs(a);
+                jid = submit_job(a, fb_fds[f], fb_offs[f], fb_dsts[f], fb_szs[f], fb_keys[f], layer_idx, 0);
+            }
+        }
+        if (jid >= 0) a->cur_crit_jobs[a->n_cur_crit_jobs++] = jid;
+        f += run;
+    }
     a->last_fb_count = n_fb;
+    a->last_l1_misses = n_fb + n_la_hits_layer;
     a->last_resolved_layer = layer_idx;
 
     /* 5. Update per-layer EWMA miss bytes and adaptive-cadence Lagrange KKT DynQuota */
@@ -2497,4 +2632,8 @@ int arena_verify_invariants(const FastArenaRing *a) {
         if (free_count_by_rate[r] != a->free_pools[r].top) return 9;
     }
     return 0;
+}
+
+int32_t arena_last_l1_misses(const FastArenaRing *a) {
+    return a ? a->last_l1_misses : 0;
 }

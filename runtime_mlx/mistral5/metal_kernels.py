@@ -15,13 +15,17 @@ from ..common.topk import block_topk_indices, block_topk_width
 from . import MIXED_RATES
 from . import PERIODS as _PERIODS
 from .mpp_kernels import (
+    fp8_round_bf16,
     mpp_chunk_delta,
     mpp_enabled,
     mpp_expert_tile,
+    mpp_expert_tile_sram512,
     mpp_fused_lm6_prefill,
     mpp_index_scores,
     mpp_index_topk_prefill,
     mpp_sparse_mqa_prefill,
+    quant_rotate768_f16,
+    weighted_sum_rmsnorm_perm,
 )
 
 _FP4 = (0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6)
@@ -192,6 +196,130 @@ def pack_fp8(x, block):
     s = s_u32.view(mx.float32)
     e8m0 = (s_u32 >> 23).astype(mx.uint8)
     return mx.to_fp8(mx.clip(z / s[..., None], -448, 448)).reshape(x.shape), e8m0
+
+
+@lru_cache(None)
+def _pack_fp8_append_inplace_kernel():
+    """Fused bit-exact E4M3FN+E8M0 pack + zero-copy in-place KV/indexer cache append (block=128)."""
+    return mx.fast.metal_kernel(
+        name="nano_pack_fp8_append_inplace_b128",
+        input_names=["x", "dst_c", "dst_s", "pos_arr"],
+        output_names=["tok"],
+        source="""
+        uint row = threadgroup_position_in_grid.x;
+        uint tid = thread_position_in_threadgroup.x;
+        uint pos0 = pos_arr[0];
+        uint t_len = uint(x_shape[1]);
+        uint d_len = uint(x_shape[2]);
+        uint n_blk = d_len >> 7u;
+        uint b_idx = row / (t_len * n_blk);
+        uint rem = row - b_idx * (t_len * n_blk);
+        uint t_idx = rem / n_blk;
+        uint blk_idx = rem - t_idx * n_blk;
+
+        ulong src_off = (ulong(b_idx) * t_len + t_idx) * d_len + (blk_idx << 7u) + tid;
+        float a = float(x[src_off]);
+        float m = simd_max(abs(a));
+        threadgroup float tg_m[4];
+        if ((tid & 31u) == 0u) tg_m[tid >> 5u] = m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float peak = max(max(tg_m[0], tg_m[1]), max(tg_m[2], tg_m[3])) * (1.0f / 448.0f);
+        uint s_u32 = (as_type<uint>(peak) + 0x7fffffu) & 0x7f800000u;
+        if (s_u32 == 0u) s_u32 = 0x3f800000u;
+        float inv_s = as_type<float>((254u << 23u) - s_u32);
+        float q = clamp(a * inv_s, -448.0f, 448.0f);
+
+        uint f = as_type<uint>(q);
+        uint sign = (f >> 24u) & 0x80u;
+        uint abs_f = f & 0x7fffffffu;
+        uchar code;
+        if (isnan(a)) {
+            code = 0x7fu;
+        } else if (abs_f >= 0x43e00000u) {
+            code = uchar(sign | 0x7eu);
+        } else if (abs_f < 0x3c800000u) {
+            uint sub = uint(rint(abs(q) * 512.0f));
+            code = uchar(sign | min(sub, 8u));
+        } else {
+            uint exp_e4 = (abs_f >> 23u) - 120u;
+            uint mant23 = abs_f & 0x7fffffu;
+            uint mant3 = mant23 >> 20u;
+            uint rem20 = mant23 & 0xfffffu;
+            uint round_up = (rem20 > 0x80000u) || (rem20 == 0x80000u && (mant3 & 1u));
+            uint packed = (exp_e4 << 3u) + mant3 + round_up;
+            if (packed > 0x7eu) packed = 0x7eu;
+            code = uchar(sign | packed);
+        }
+
+        uint cap = uint(dst_c_shape[1]);
+        ulong dst_c_off = (ulong(b_idx) * cap + (pos0 + t_idx)) * d_len + (blk_idx << 7u) + tid;
+        const_cast<device uchar*>(dst_c)[dst_c_off] = code;
+        if (tid == 0u) {
+            ulong dst_s_off = (ulong(b_idx) * cap + (pos0 + t_idx)) * n_blk + blk_idx;
+            const_cast<device uchar*>(dst_s)[dst_s_off] = uchar(s_u32 >> 23u);
+        }
+        if (row == 0u && tid == 0u) tok[0] = pos0 + t_len;
+        """,
+    )
+
+
+def pack_fp8_append_inplace(
+    x: mx.array, dst_codes: mx.array, dst_scales: mx.array, pos: int
+) -> tuple[mx.array, mx.array]:
+    """Pack `x` (`[B, T, D]`, `D % 128 == 0`) to FP8 E4M3FN + E8M0 directly into owned cache buffers."""
+    b, t, d = x.shape
+    n_blk = d // 128
+    tok = _pack_fp8_append_inplace_kernel()(
+        inputs=[mx.contiguous(x), dst_codes, dst_scales, mx.array([pos], mx.uint32)],
+        grid=(b * t * n_blk * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1,)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    return mx.depends(dst_codes, tok), mx.depends(dst_scales, tok)
+
+
+@lru_cache(None)
+def _slice_copy_inplace_kernel():
+    """Zero-copy in-place `[B, T, D]` write into an owned `[B, CAP, D]` cache buffer."""
+    return mx.fast.metal_kernel(
+        name="nano_slice_copy_inplace",
+        input_names=["src", "dst", "pos_arr"],
+        output_names=["tok"],
+        source="""
+        uint gid = thread_position_in_grid.x;
+        uint b_len = uint(src_shape[0]);
+        uint t_len = uint(src_shape[1]);
+        uint d_len = uint(src_shape[2]);
+        uint total = b_len * t_len * d_len;
+        uint pos0 = pos_arr[0];
+        if (gid < total) {
+            uint d_idx = gid % d_len;
+            uint bt = gid / d_len;
+            uint t_idx = bt % t_len;
+            uint b_idx = bt / t_len;
+            uint cap = uint(dst_shape[1]);
+            ulong dst_off = (ulong(b_idx) * cap + (pos0 + t_idx)) * d_len + d_idx;
+            const_cast<device T*>(dst)[dst_off] = src[gid];
+        }
+        if (gid == 0u) tok[0] = pos0 + t_len;
+        """,
+    )
+
+
+def slice_copy_inplace(data: mx.array, dst: mx.array, pos: int) -> mx.array:
+    """Write `data` (`[B, T, D]`) in-place into owned `dst` (`[B, CAP, D]`) at `pos`."""
+    total = int(data.size)
+    grid_x = max(256, ((total + 255) // 256) * 256)
+    tok = _slice_copy_inplace_kernel()(
+        inputs=[mx.contiguous(data), dst, mx.array([pos], mx.uint32)],
+        template=[("T", data.dtype)],
+        grid=(grid_x, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1,)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    return mx.depends(dst, tok)
 
 
 def fp8_round(x, block=32):
@@ -1417,8 +1545,8 @@ def _rotate_fused_lm6_bf16(x: mx.array, flm6: FusedLM6) -> mx.array:
     )
 
 
-def fused_lm6_call(x: mx.array, flm6: FusedLM6) -> list[mx.array]:
-    """Execute a multi-seed fused (or single) `FusedLM6` projection returning split BF16 outputs."""
+def fused_lm6_call(x: mx.array, flm6: FusedLM6, *, return_raw: bool = False):
+    """Execute a multi-seed fused (or single) `FusedLM6` projection returning split BF16 outputs (or `(y, splits)` when `return_raw=True`)."""
     n = flm6.cols
     t = x.size // n
     lead = x.shape[:-1]
@@ -1454,6 +1582,8 @@ def fused_lm6_call(x: mx.array, flm6: FusedLM6) -> list[mx.array]:
                 output_dtypes=[mx.bfloat16],
             )[0]
         y = y.reshape(*lead, flm6.rows)
+        if return_raw:
+            return y, flm6.splits
         if len(flm6.splits) == 1:
             return [y]
         outs: list[mx.array] = []
@@ -1483,6 +1613,8 @@ def fused_lm6_call(x: mx.array, flm6: FusedLM6) -> list[mx.array]:
             n,
             flm6.splits,
         ).reshape(*lead, flm6.rows)
+        if return_raw:
+            return y, flm6.splits
         if len(flm6.splits) == 1:
             return [y]
         outs = []
@@ -1537,6 +1669,8 @@ def fused_lm6_call(x: mx.array, flm6: FusedLM6) -> list[mx.array]:
                 chunks.append(c_out)
             outs.append(mx.concatenate(chunks, axis=-1))
         row_off += m
+    if return_raw:
+        return (outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=-1)), flm6.splits
     return outs
 
 
@@ -1732,7 +1866,7 @@ def _fused_projection(z, args, table, rate, down, offsets):
 
 
 def _expert_tile(
-    x, bank, refs, rate, table, inter, quantize, offsets, gemv, *, fused=False
+    x, bank, refs, rate, table, inter, quantize, offsets, gemv, *, fused=False, pre_rotated=False
 ):
     """One packed row per expert. x is [experts, padded hits, dim]."""
     dim = x.shape[-1]
@@ -1741,7 +1875,7 @@ def _expert_tile(
         mpp_enabled()
         and not gemv
         and refs is not None
-        and x.dtype == mx.bfloat16
+        and (x.dtype == mx.bfloat16 or (pre_rotated and x.dtype == mx.float16))
         and (rate in _PERIODS or rate in ("mixed", "mxfp4"))
         and dim % 64 == 0
         and inter % 64 == 0
@@ -1759,6 +1893,7 @@ def _expert_tile(
             inputs_fn=_inputs,
             signs_fn=_signs,
             paley_fn=_paley,
+            pre_rotated=pre_rotated,
         )
     if fused and valid % 8:
         x = mx.pad(x, [(0, 0), (0, -valid % 8), (0, 0)])
@@ -1872,6 +2007,7 @@ def _prefill(
         x = latent_box[0]
         latent_box[0] = None
     dim, top = x.shape[-1], ids.shape[-1]
+    out_dtype = x.dtype
     flat = np.asarray(ids).reshape(-1)
     experts, counts = np.unique(flat, return_counts=True)
     order = np.argsort(flat, kind="stable")
@@ -1879,44 +2015,112 @@ def _prefill(
     x = x.reshape(-1, dim)
     n_tokens = x.shape[0]
     fused_sum = weights is not None
-    acc = mx.zeros((n_tokens, dim), mx.float32) if fused_sum else None
-    w_flat = weights.astype(mx.float32).reshape(-1) if fused_sum else None
+
+    mpp = mpp_enabled()
+    can_trellis_global = (
+        (dim, inter) == (768, 4096)
+        and quantize
+        and out_dtype == mx.bfloat16
+        and (rate in _PERIODS or rate == "mixed" or (mpp and rate == "mxfp4"))
+        and (load is not None or not isinstance(records, (dict, list)))
+    )
+    # Pre-rotate `x` ONCE for all tokens instead of 10x per routed expert copy!
+    x_rot = None
+    if mpp and can_trellis_global:
+        if rate == "mxfp4":
+            x_rot = fp8_round_bf16(x)
+        else:
+            x_rot = quant_rotate768_f16(x, _signs(768, 0), _paley(768))
+        mx.eval(x_rot)
+        del x
+        x = None
+
+    from ..common.metal_ops import apple_silicon_memory_bytes
+
+    total_ram = apple_silicon_memory_bytes()
+    n_routes = n_tokens * top
+    perm_bytes = n_routes * dim * 2
+    # Single-pass PERM_HYB (off by default on <=28 GiB Macs where decoupled per-buffer acc flush avoids 500 MB concat spikes).
+    use_perm_hyb = (
+        fused_sum
+        and dim == 768
+        and top <= 16
+        and out_dtype == mx.bfloat16
+        and abs(norm_eps - 1e-5) < 1e-12
+        and total_ram > (18 << 30)
+        and perm_bytes <= (260 << 20)
+        and os.environ.get("LAMQ_M5_PERM_HYB", "0") == "1"
+    )
+    use_sram512 = (
+        mpp
+        and can_trellis_global
+        and rate != "mxfp4"
+        and os.environ.get("LAMQ_M5_SRAM512", "0") == "1"
+    )
+    acc = mx.zeros((n_tokens, dim), mx.float32) if (fused_sum and not use_perm_hyb) else None
+    w_flat = (
+        weights.astype(mx.float32).reshape(-1)
+        if (fused_sum and not use_perm_hyb)
+        else None
+    )
     if load is None:
         sources = [(np.arange(len(experts)), records, experts)]
     else:
         sources = load(experts, counts)
     outputs, restore = [], []
     for subset, bank, refs in sources:
-        mpp = mpp_enabled()
-        trellis = (
-            (dim, inter) == (768, 4096)
-            and quantize
-            and x.dtype == mx.bfloat16
-            and (rate in _PERIODS or rate == "mixed" or (mpp and rate == "mxfp4"))
-            and not isinstance(bank, (dict, list))
-        )
-        # Split very hot experts within their already-loaded buffer. A
-        # Zipf head can otherwise allocate an entire window of activations.
+        trellis = can_trellis_global and not isinstance(bank, (dict, list))
+        src_x = x_rot if (trellis and x_rot is not None) else x
+        pre_rot = trellis and (x_rot is not None)
+        # Split hot experts: peel exact full 512-token chunks when SRAM unpack-once is eligible,
+        # and keep remaining >256 tails in <=256 chunks so peak activations stay bounded.
         sizes = counts[subset]
         indices = np.arange(len(subset))
         starts = bases[subset]
         if trellis and sizes.max() > 256:
-            repeat = (sizes + 255) // 256
-            indices = np.repeat(indices, repeat)
-            offset = 256 * (
-                np.arange(len(indices)) - (repeat.cumsum() - repeat)[indices]
-            )
-            starts = starts[indices] + offset
-            sizes = np.minimum(sizes[indices] - offset, 256)
+            if use_sram512 and sizes.max() >= 512:
+                idx_list, st_list, sz_list = [], [], []
+                for li in range(len(subset)):
+                    rem = int(sizes[li])
+                    cur = int(starts[li])
+                    while rem >= 512:
+                        idx_list.append(li)
+                        st_list.append(cur)
+                        sz_list.append(512)
+                        cur += 512
+                        rem -= 512
+                    while rem > 256:
+                        idx_list.append(li)
+                        st_list.append(cur)
+                        sz_list.append(256)
+                        cur += 256
+                        rem -= 256
+                    if rem > 0:
+                        idx_list.append(li)
+                        st_list.append(cur)
+                        sz_list.append(rem)
+                indices = np.asarray(idx_list, dtype=np.intp)
+                starts = np.asarray(st_list, dtype=np.intp)
+                sizes = np.asarray(sz_list, dtype=np.intp)
+            else:
+                repeat = (sizes + 255) // 256
+                indices = np.repeat(indices, repeat)
+                offset = 256 * (
+                    np.arange(len(indices)) - (repeat.cumsum() - repeat)[indices]
+                )
+                starts = starts[indices] + offset
+                sizes = np.minimum(sizes[indices] - offset, 256)
         by_count = np.argsort(-sizes)
         start = 0
         buf_outputs = []
+        buf_slots = []
         buf_act_bytes = 0
         while start < len(indices):
             high = int(sizes[by_count[start]])
             if trellis and mpp:
-                # Align directly to MPP matmul2d n_tile boundaries (16/32/64) to cut launches 4x.
-                if high <= 16:
+                if use_sram512 and high == 512:
+                    hits, floor = 512, 512
+                elif high <= 16:
                     hits, floor = 16, 1
                 elif high <= 32:
                     hits, floor = 32, 17
@@ -1934,8 +2138,6 @@ def _prefill(
             if gemv and high <= 4:
                 hits = 4
             # Bound live intermediate activations and both decoded matrices.
-            # On SSD the two input buffers remain live while the hottest
-            # experts run. Reserve room for both of them.
             budget = (
                 32
                 if (fused and slab_sizes is not None)
@@ -1946,6 +2148,8 @@ def _prefill(
                 else 16
             )
             limit = max(1, (budget << 20) // (hits * inter * 4))
+            if use_sram512 and hits == 512:
+                limit = 4 if total_ram <= (28 << 30) else 8
             if not fused and not gemv:
                 limit = min(limit, max(1, (96 << 20) // (4 * dim * inter)))
             if isinstance(bank, (dict, list)):
@@ -1972,49 +2176,108 @@ def _prefill(
             else:
                 lookup = mx.array(refs[pick], mx.uint64 if offsets else mx.uint32)
             tokens = mx.array(slots // top)
-            out = _expert_tile(
-                x[tokens],
-                data,
-                lookup,
-                rate,
-                table,
-                inter,
-                quantize,
-                offsets,
-                gemv,
-                fused=fused,
-            )
-            valid_rows = mx.array(np.flatnonzero(valid), mx.int32)
-            packed = out.reshape(-1, dim)[valid_rows]
-            buf_act_bytes += len(group) * hits * inter * 4
-            act_cap = (24 << 20) if load is not None else (48 << 20)
-            if fused_sum:
-                vslots = slots[valid]
-                tok_idx = mx.array(vslots // top, mx.int32)
-                w_sel = w_flat[mx.array(vslots, mx.int32)]
-                acc = acc.at[tok_idx].add(packed.astype(mx.float32) * w_sel[:, None])
-                if buf_act_bytes >= act_cap:
-                    mx.eval(acc)
-                    buf_act_bytes = 0
+            if use_sram512 and hits == 512 and len(group) >= 2 and lookup is not None and pre_rot:
+                out = mpp_expert_tile_sram512(
+                    src_x[tokens],
+                    data,
+                    lookup,
+                    rate,
+                    table,
+                    inter,
+                    offsets,
+                    mixed_shifts_fn=mixed_shifts,
+                    signs_fn=_signs,
+                )
+                # All 512 slots are valid (floor == 512), so skip flatnonzero gather!
+                packed = out.reshape(-1, dim)
+                vslots = slots.reshape(-1)
             else:
-                buf_outputs.append(packed)
-                restore.append(slots[valid])
-                if buf_act_bytes >= act_cap:
-                    mx.eval(*buf_outputs)
+                out = _expert_tile(
+                    src_x[tokens],
+                    data,
+                    lookup,
+                    rate,
+                    table,
+                    inter,
+                    quantize,
+                    offsets,
+                    gemv,
+                    fused=fused,
+                    pre_rotated=pre_rot,
+                )
+                valid_rows = mx.array(np.flatnonzero(valid), mx.int32)
+                packed = out.reshape(-1, dim)[valid_rows]
+                vslots = slots[valid]
+            buf_act_bytes += len(group) * hits * inter * 4
+            act_cap = (32 << 20) if load is not None else (64 << 20)
+            # Always decouple `mx.eval(*buf_outputs)` from `acc` so expert GEMMs run parallel
+            # without serializing on `acc.at[].add` inside the group loop!
+            buf_outputs.append(packed)
+            if use_perm_hyb or not fused_sum:
+                restore.append(vslots)
+            else:
+                buf_slots.append(vslots)
+            if buf_act_bytes >= act_cap:
+                mx.eval(*buf_outputs)
+                if fused_sum and not use_perm_hyb:
+                    cat_p = buf_outputs[0] if len(buf_outputs) == 1 else mx.concatenate(buf_outputs, axis=0)
+                    cat_s = buf_slots[0] if len(buf_slots) == 1 else np.concatenate(buf_slots)
+                    tok_idx = mx.array(cat_s // top, mx.int32)
+                    w_sel = w_flat[mx.array(cat_s, mx.int32)]
+                    acc = acc.at[tok_idx].add(cat_p.astype(mx.float32) * w_sel[:, None])
+                    mx.eval(acc)
+                    del cat_p, cat_s, tok_idx, w_sel
+                    buf_outputs, buf_slots = [], []
+                else:
                     outputs.extend(buf_outputs)
                     buf_outputs = []
-                    buf_act_bytes = 0
+                buf_act_bytes = 0
             start = end
-        if fused_sum:
-            if buf_act_bytes:
-                mx.eval(acc)
-        elif buf_outputs:
+        if buf_outputs:
             mx.eval(*buf_outputs)
-            outputs.extend(buf_outputs)
+            if fused_sum and not use_perm_hyb:
+                cat_p = buf_outputs[0] if len(buf_outputs) == 1 else mx.concatenate(buf_outputs, axis=0)
+                cat_s = buf_slots[0] if len(buf_slots) == 1 else np.concatenate(buf_slots)
+                tok_idx = mx.array(cat_s // top, mx.int32)
+                w_sel = w_flat[mx.array(cat_s, mx.int32)]
+                acc = acc.at[tok_idx].add(cat_p.astype(mx.float32) * w_sel[:, None])
+                mx.eval(acc)
+                del cat_p, cat_s, tok_idx, w_sel
+            else:
+                outputs.extend(buf_outputs)
+            buf_outputs, buf_slots = [], []
         # Release the last streaming slab before allocating the unsorted output.
         del bank, data
+    if x_rot is not None:
+        del x_rot
+    if use_perm_hyb:
+        # O(N) inverse permutation (zero argsort!) + single fused gather-sum-RMSNorm kernel!
+        restore_all = restore[0] if len(restore) == 1 else np.concatenate(restore)
+        inv_np = np.empty(n_routes, dtype=np.int32)
+        inv_np[restore_all] = np.arange(n_routes, dtype=np.int32)
+        del restore, restore_all
+        inv_perm = mx.array(inv_np.reshape(n_tokens, top), mx.int32)
+        del inv_np
+        packed_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=0)
+        del outputs
+        if slab_sizes is not None and norm_w is not None:
+            z_full = weighted_sum_rmsnorm_perm(packed_all, inv_perm, weights, norm_w)
+            mx.eval(z_full)
+            del packed_all, inv_perm
+            z_slabs = []
+            pos0 = 0
+            for m_len in slab_sizes:
+                z_sl = mx.contiguous(z_full[pos0 : pos0 + m_len][None])
+                mx.eval(z_sl)
+                z_slabs.append(z_sl)
+                pos0 += m_len
+            del z_full
+            return z_slabs
+        res = weighted_sum_rmsnorm_perm(packed_all, inv_perm, weights, None)
+        mx.eval(res)
+        del packed_all, inv_perm
+        return res.reshape(*ids.shape[:-1], dim)
     if fused_sum:
-        out_dtype = x.dtype
         if slab_sizes is not None and norm_w is not None:
             mx.eval(acc)
             # Release latent input & weights before materializing normalized output slabs.
@@ -2033,8 +2296,10 @@ def _prefill(
             del acc
             return z_slabs
         return acc.astype(out_dtype).reshape(*ids.shape[:-1], dim)
-    index = mx.array(np.argsort(np.concatenate(restore)), mx.int32)
-    return mx.concatenate(outputs)[index].reshape(*ids.shape, dim)
+    restore_all = restore[0] if len(restore) == 1 else np.concatenate(restore)
+    inv_np = np.empty(len(restore_all), dtype=np.int32)
+    inv_np[restore_all] = np.arange(len(restore_all), dtype=np.int32)
+    return mx.concatenate(outputs)[mx.array(inv_np, mx.int32)].reshape(*ids.shape, dim)
 
 
 @lru_cache(None)
@@ -5249,12 +5514,70 @@ def read_norm(streams, factors, norm):
     )[0]
 
 
+@lru_cache(None)
+def _residual_write_bf4_kernel():
+    """Bit-exact (`0.00e+00`) vectorized bfloat4 3-stream hyper-connection residual write."""
+    return mx.fast.metal_kernel(
+        name="nano_residual_write_bf4",
+        compile_options={"math_mode": "safe"},
+        input_names=["streams", "update", "write_w", "keep_w"],
+        output_names=["out"],
+        source="""
+        uint gid = thread_position_in_grid.x;
+        uint n4 = uint(N) >> 2u;
+        uint row = gid / n4;
+        uint c4 = gid - row * n4;
+        if (row >= uint(ROWS)) return;
+        float k0 = keep_w[0], k1 = keep_w[1], k2 = keep_w[2];
+        float w0 = write_w[0], w1 = write_w[1], w2 = write_w[2];
+        ulong s_off = ulong(row) * 3ul * uint(N) + c4 * 4u;
+        ulong u_off = ulong(row) * uint(N) + c4 * 4u;
+        auto up = update + u_off;
+        auto sp0 = streams + s_off;
+        auto sp1 = streams + s_off + uint(N);
+        auto sp2 = streams + s_off + 2u * uint(N);
+        float4 u = float4(float(up[0]), float(up[1]), float(up[2]), float(up[3]));
+        float4 s0 = float4(float(sp0[0]), float(sp0[1]), float(sp0[2]), float(sp0[3]));
+        float4 s1 = float4(float(sp1[0]), float(sp1[1]), float(sp1[2]), float(sp1[3]));
+        float4 s2 = float4(float(sp2[0]), float(sp2[1]), float(sp2[2]), float(sp2[3]));
+        float4 p0 = s0 * k0, q0 = u * w0;
+        float4 p1 = s1 * k1, q1 = u * w1;
+        float4 p2 = s2 * k2, q2 = u * w2;
+        *(device bfloat4*)(out + s_off)                = bfloat4(p0 + q0);
+        *(device bfloat4*)(out + s_off + uint(N))      = bfloat4(p1 + q1);
+        *(device bfloat4*)(out + s_off + 2u * uint(N)) = bfloat4(p2 + q2);
+        """,
+    )
+
+
 @mx.compile
-def residual_write(streams, update, write, keep):
+def _residual_write_generic(streams, update, write, keep):
     return (
         streams.astype(mx.float32) * keep[:, None]
         + update.astype(mx.float32)[..., None, :] * write[:, None]
     ).astype(streams.dtype)
+
+
+def residual_write(streams, update, write, keep):
+    if (
+        streams.ndim >= 2
+        and streams.shape[-2] == 3
+        and (streams.shape[-1] % 4) == 0
+        and streams.dtype == mx.bfloat16
+        and update.dtype == mx.bfloat16
+        and mx.default_device() == mx.gpu
+    ):
+        n = int(streams.shape[-1])
+        rows = int(streams.size // (3 * n))
+        return _residual_write_bf4_kernel()(
+            inputs=[mx.contiguous(streams), mx.contiguous(update), write, keep],
+            template=[("N", n), ("ROWS", rows)],
+            grid=(((rows * (n // 4) + 255) // 256) * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[streams.shape],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+    return _residual_write_generic(streams, update, write, keep)
 
 
 @lru_cache(None)
@@ -5268,9 +5591,9 @@ def _fused_write_read_norm_kernel():
         source="""
         uint tid = thread_position_in_threadgroup.x;
         uint row = threadgroup_position_in_grid.x;
-        const device bfloat* s_in = streams + ulong(row) * 3ul * N;
+        auto s_in = streams + ulong(row) * 3ul * N;
         device bfloat* s_out = new_streams + ulong(row) * 3ul * N;
-        const device bfloat* u_in = update + ulong(row) * N;
+        auto u_in = update + ulong(row) * N;
         device bfloat* r_out = read_out + ulong(row) * N;
 
         float k0 = keep_w[0], k1 = keep_w[1], k2 = keep_w[2];
@@ -5335,10 +5658,10 @@ def _fused_combine_write_read_norm_kernel():
         source="""
         uint tid = thread_position_in_threadgroup.x;
         uint row = threadgroup_position_in_grid.x;
-        const device bfloat* s_in = streams + ulong(row) * 3ul * N;
+        auto s_in = streams + ulong(row) * 3ul * N;
         device bfloat* s_out = new_streams + ulong(row) * 3ul * N;
-        const device bfloat* rt_in = routed + ulong(row) * N;
-        const device bfloat* sh_in = shared + ulong(row) * N;
+        auto rt_in = routed + ulong(row) * N;
+        auto sh_in = shared + ulong(row) * N;
         device bfloat* r_out = read_out + ulong(row) * N;
 
         float k0 = keep_w[0], k1 = keep_w[1], k2 = keep_w[2];
@@ -5403,10 +5726,10 @@ def _fused_combine_write_kernel():
         source="""
         uint tid = thread_position_in_threadgroup.x;
         uint row = threadgroup_position_in_grid.x;
-        const device bfloat* s_in = streams + ulong(row) * 3ul * N;
+        auto s_in = streams + ulong(row) * 3ul * N;
         device bfloat* s_out = new_streams + ulong(row) * 3ul * N;
-        const device bfloat* rt_in = routed + ulong(row) * N;
-        const device bfloat* sh_in = shared + ulong(row) * N;
+        auto rt_in = routed + ulong(row) * N;
+        auto sh_in = shared + ulong(row) * N;
         float k0 = keep_w[0], k1 = keep_w[1], k2 = keep_w[2];
         float w0 = write_w[0], w1 = write_w[1], w2 = write_w[2];
         #pragma unroll
@@ -6408,6 +6731,168 @@ def _fused_qkv_conv_kernel():
     )
 
 
+@lru_cache(None)
+def _fused_qkv_conv_packed_bf4_kernel():
+    """Zero-copy strided `bfloat4` length-4 causal conv1d + SiLU directly on fused `qkv_gate` output."""
+    return mx.fast.metal_kernel(
+        name="nano_fused_qkv_conv_packed_bf4_k4",
+        input_names=["packed", "window", "filters"],
+        output_names=["q_out", "k_out", "v_out", "new_window"],
+        source="""
+            constexpr uint TT = 16u;
+            uint d4 = thread_position_in_grid.x;
+            uint d = d4 * 4u;
+            if (d >= uint(D)) return;
+            uint n_t_blks = (uint(T) + TT - 1u) / TT;
+            uint blk = thread_position_in_grid.y;
+            uint batch = blk / n_t_blks;
+            uint tb = (blk % n_t_blks) * TT;
+            uint t_end = min(tb + TT, uint(T));
+
+            uint seg = (d < uint(DQ)) ? 0u : ((d < uint(DQ + DK)) ? 1u : 2u);
+            uint c_off = (seg == 0u) ? d : ((seg == 1u) ? (d - uint(DQ)) : (d - uint(DQ + DK)));
+            uint seg_stride = (seg == 0u) ? uint(DQ) : ((seg == 1u) ? uint(DK) : uint(DV));
+            device bfloat* dst_ptr = (seg == 0u) ? q_out : ((seg == 1u) ? k_out : v_out);
+
+            float4 w0 = float4(float(filters[(d+0u)*4u+0u]), float(filters[(d+1u)*4u+0u]), float(filters[(d+2u)*4u+0u]), float(filters[(d+3u)*4u+0u]));
+            float4 w1 = float4(float(filters[(d+0u)*4u+1u]), float(filters[(d+1u)*4u+1u]), float(filters[(d+2u)*4u+1u]), float(filters[(d+3u)*4u+1u]));
+            float4 w2 = float4(float(filters[(d+0u)*4u+2u]), float(filters[(d+1u)*4u+2u]), float(filters[(d+2u)*4u+2u]), float(filters[(d+3u)*4u+2u]));
+            float4 w3 = float4(float(filters[(d+0u)*4u+3u]), float(filters[(d+1u)*4u+3u]), float(filters[(d+2u)*4u+3u]), float(filters[(d+3u)*4u+3u]));
+
+            ulong win_base = ulong(batch) * 3ul * uint(D) + d;
+            ulong src_base = ulong(batch) * uint(T) * uint(P_STRIDE) + d;
+            ulong dst_base = ulong(batch) * uint(T) * seg_stride + c_off;
+
+            auto ld_src = [&](uint t) -> float4 {
+                auto p = packed + src_base + ulong(t) * uint(P_STRIDE);
+                return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+            };
+            auto ld_win = [&](uint r) -> float4 {
+                auto p = window + win_base + ulong(r) * uint(D);
+                return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+            };
+
+            float4 x0 = (tb >= 3u) ? ld_src(tb - 3u) : ld_win(tb + 0u);
+            float4 x1 = (tb >= 2u) ? ld_src(tb - 2u) : ld_win(tb + 1u);
+            float4 x2 = (tb >= 1u) ? ld_src(tb - 1u) : ld_win(tb + 2u);
+
+            for (uint t = tb; t < t_end; ++t) {
+                float4 x3 = ld_src(t);
+                float4 s = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
+                *(device bfloat4*)(dst_ptr + dst_base + ulong(t) * seg_stride) = bfloat4(s / (1.0f + exp(-s)));
+                x0 = x1;
+                x1 = x2;
+                x2 = x3;
+            }
+            if (t_end == uint(T)) {
+                *(device bfloat4*)(new_window + win_base + 0ul * uint(D)) = bfloat4(x0);
+                *(device bfloat4*)(new_window + win_base + 1ul * uint(D)) = bfloat4(x1);
+                *(device bfloat4*)(new_window + win_base + 2ul * uint(D)) = bfloat4(x2);
+            }
+        """,
+    )
+
+
+def fused_qkv_causal_conv_packed(packed, dq, dk, dv, window, conv):
+    """Apply length-4 causal conv1d + SiLU directly over fused `[B, T, P_STRIDE]` `qkv_gate` output with zero copies."""
+    b, t, p_stride = packed.shape
+    d = dq + dk + dv
+    if (
+        p_stride < d
+        or (dq % 4) != 0
+        or (dk % 4) != 0
+        or (dv % 4) != 0
+        or packed.dtype != mx.bfloat16
+        or conv.shape != (d, 4)
+        or window.shape != (b, 3, d)
+    ):
+        return fused_qkv_causal_conv(
+            packed[..., :dq],
+            packed[..., dq : dq + dk],
+            packed[..., dq + dk : d],
+            window,
+            conv,
+        )
+    ny = b * ((t + 15) // 16)
+    return _fused_qkv_conv_packed_bf4_kernel()(
+        inputs=[mx.contiguous(packed), mx.contiguous(window), mx.contiguous(conv)],
+        template=[
+            ("D", d),
+            ("DQ", dq),
+            ("DK", dk),
+            ("DV", dv),
+            ("P_STRIDE", p_stride),
+            ("T", t),
+        ],
+        grid=((((d // 4) + 255) // 256) * 256, ny, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, t, dq), (b, t, dk), (b, t, dv), window.shape],
+        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16, mx.bfloat16],
+    )
+
+
+@lru_cache(None)
+def _fused_qkv_conv_bf4_kernel():
+    """Vectorized `bfloat4` length-4 causal conv1d + SiLU on separate `(q, k, v, window)`."""
+    return mx.fast.metal_kernel(
+        name="nano_fused_qkv_conv_bf4_k4",
+        input_names=["q", "k", "v", "window", "filters"],
+        output_names=["q_out", "k_out", "v_out", "new_window"],
+        source="""
+            constexpr uint TT = 16u;
+            uint d4 = thread_position_in_grid.x;
+            uint d = d4 * 4u;
+            if (d >= uint(D)) return;
+            uint n_t_blks = (uint(T) + TT - 1u) / TT;
+            uint blk = thread_position_in_grid.y;
+            uint batch = blk / n_t_blks;
+            uint tb = (blk % n_t_blks) * TT;
+            uint t_end = min(tb + TT, uint(T));
+
+            uint seg = (d < uint(DQ)) ? 0u : ((d < uint(DQ + DK)) ? 1u : 2u);
+            uint c_off = (seg == 0u) ? d : ((seg == 1u) ? (d - uint(DQ)) : (d - uint(DQ + DK)));
+            uint seg_stride = (seg == 0u) ? uint(DQ) : ((seg == 1u) ? uint(DK) : uint(DV));
+            ulong win_base = ulong(batch) * 3ul * uint(D) + d;
+            ulong src_base = ulong(batch) * uint(T) * seg_stride + c_off;
+            device bfloat* dst_ptr = (seg == 0u) ? q_out : ((seg == 1u) ? k_out : v_out);
+
+            float4 w0 = float4(float(filters[(d+0u)*4u+0u]), float(filters[(d+1u)*4u+0u]), float(filters[(d+2u)*4u+0u]), float(filters[(d+3u)*4u+0u]));
+            float4 w1 = float4(float(filters[(d+0u)*4u+1u]), float(filters[(d+1u)*4u+1u]), float(filters[(d+2u)*4u+1u]), float(filters[(d+3u)*4u+1u]));
+            float4 w2 = float4(float(filters[(d+0u)*4u+2u]), float(filters[(d+1u)*4u+2u]), float(filters[(d+2u)*4u+2u]), float(filters[(d+3u)*4u+2u]));
+            float4 w3 = float4(float(filters[(d+0u)*4u+3u]), float(filters[(d+1u)*4u+3u]), float(filters[(d+2u)*4u+3u]), float(filters[(d+3u)*4u+3u]));
+
+            auto ld_src = [&](uint t) -> float4 {
+                ulong off = src_base + ulong(t) * seg_stride;
+                if (seg == 0u) return float4(float(q[off+0u]), float(q[off+1u]), float(q[off+2u]), float(q[off+3u]));
+                if (seg == 1u) return float4(float(k[off+0u]), float(k[off+1u]), float(k[off+2u]), float(k[off+3u]));
+                return float4(float(v[off+0u]), float(v[off+1u]), float(v[off+2u]), float(v[off+3u]));
+            };
+            auto ld_win = [&](uint r) -> float4 {
+                auto p = window + win_base + ulong(r) * uint(D);
+                return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+            };
+
+            float4 x0 = (tb >= 3u) ? ld_src(tb - 3u) : ld_win(tb + 0u);
+            float4 x1 = (tb >= 2u) ? ld_src(tb - 2u) : ld_win(tb + 1u);
+            float4 x2 = (tb >= 1u) ? ld_src(tb - 1u) : ld_win(tb + 2u);
+
+            for (uint t = tb; t < t_end; ++t) {
+                float4 x3 = ld_src(t);
+                float4 s = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
+                *(device bfloat4*)(dst_ptr + src_base + ulong(t) * seg_stride) = bfloat4(s / (1.0f + exp(-s)));
+                x0 = x1;
+                x1 = x2;
+                x2 = x3;
+            }
+            if (t_end == uint(T)) {
+                *(device bfloat4*)(new_window + win_base + 0ul * uint(D)) = bfloat4(x0);
+                *(device bfloat4*)(new_window + win_base + 1ul * uint(D)) = bfloat4(x1);
+                *(device bfloat4*)(new_window + win_base + 2ul * uint(D)) = bfloat4(x2);
+            }
+        """,
+    )
+
+
 def fused_qkv_causal_conv(q, k, v, window, conv):
     """Apply length-4 causal conv1d + SiLU directly across (q, k, v) without concat/split copies."""
     b, t, dq = q.shape
@@ -6421,6 +6906,29 @@ def fused_qkv_causal_conv(q, k, v, window, conv):
     ):
         raise ValueError("incompatible fused QKV causal conv shapes")
     ny = b * ((t + 15) // 16)
+    if (
+        q.dtype == mx.bfloat16
+        and k.dtype == mx.bfloat16
+        and v.dtype == mx.bfloat16
+        and window.dtype == mx.bfloat16
+        and (dq % 4) == 0
+        and (dk % 4) == 0
+        and (dv % 4) == 0
+    ):
+        return _fused_qkv_conv_bf4_kernel()(
+            inputs=[
+                mx.contiguous(q),
+                mx.contiguous(k),
+                mx.contiguous(v),
+                mx.contiguous(window),
+                mx.contiguous(conv),
+            ],
+            template=[("D", d), ("DQ", dq), ("DK", dk), ("DV", dv), ("T", t)],
+            grid=((((d // 4) + 255) // 256) * 256, ny, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[q.shape, k.shape, v.shape, window.shape],
+            output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16, mx.bfloat16],
+        )
     return _fused_qkv_conv_kernel()(
         inputs=[
             mx.contiguous(q),
@@ -7668,8 +8176,8 @@ def index_topk(q, keys, weights, position, topk, *, cursor=None, tree_mask=None)
         and os.environ.get("LAMQ_M5_TILED_INDEXER", "1") != "0"
     )
     if use_tiled_mpp:
-        # Zero-score-buffer key-tiled MPP FlashIndexer: chunk=256/512 cuts key DRAM & host syncs 4-8x.
-        chunk_cap = int(os.environ.get("LAMQ_M5_INDEX_CHUNK", "256"))
+        # Zero-score-buffer key-tiled MPP FlashIndexer: chunk=512 halves key DRAM & maximizes Pass-3 reuse.
+        chunk_cap = int(os.environ.get("LAMQ_M5_INDEX_CHUNK", "512"))
         chunk = max(1, min(chunk_cap, chunk_cap // max(1, b)))
         parts = []
         for start in range(0, t, chunk):

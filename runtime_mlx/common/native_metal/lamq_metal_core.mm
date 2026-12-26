@@ -1707,7 +1707,7 @@ int lamq_metal_test_bf12(
         pass.set_buf(4, brp);
         pass.set_buf(5, by);
         pass.set_bytes(6, dims, sizeof(dims));
-        pass.dispatch_tgs(MTLSizeMake(M, 1, 1), MTLSizeMake(32, 1, 1));
+        pass.dispatch_tgs(MTLSizeMake((M + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
         int rc = pass.commit_and_wait();
         ctx->clear_dynamic_maps();
         return rc;

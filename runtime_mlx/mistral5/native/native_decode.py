@@ -218,6 +218,8 @@ class M5TargetDesc(ctypes.Structure):
         ("signs_768", LamqPtrView),
         ("signs_4096", LamqPtrView),
         ("lm_head", M5LinearDesc),
+        ("hot_embed_rows", ctypes.c_uint32),
+        ("hot_embed_table", LamqPtrView),
     ]
 
 
@@ -250,7 +252,66 @@ class M5TargetRunState(ctypes.Structure):
         ("tree_parents", ctypes.c_int8 * 8),
         ("tree_child_counts", ctypes.c_uint8 * 8),
         ("tree_mask", ctypes.c_uint16 * 8),
+        ("use_hot_embed", ctypes.c_int32),
+        ("token_ids", ctypes.c_uint32 * 8),
     ]
+
+
+class M5NativeHiddenRef:
+    """Zero-MLX-eval view into `M5TargetEngine`'s StorageModeShared ping-pong BF16 `h_out` slot."""
+
+    __slots__ = ("ptr", "n_rows", "dim", "_owner")
+
+    def __init__(self, ptr: int, n_rows: int, dim: int, owner: Any = None) -> None:
+        self.ptr = int(ptr)
+        self.n_rows = int(n_rows)
+        self.dim = int(dim)
+        self._owner = owner
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (1, self.n_rows, self.dim)
+
+    def ptr_view(self) -> LamqPtrView:
+        return LamqPtrView(self.ptr, self.n_rows * self.dim * 2)
+
+    def __getitem__(self, key: Any) -> "M5NativeHiddenRef":
+        if isinstance(key, tuple) and len(key) >= 2 and isinstance(key[1], slice):
+            start, stop, step = key[1].indices(self.n_rows)
+            if step == 1:
+                return M5NativeHiddenRef(
+                    self.ptr + start * self.dim * 2, max(0, stop - start), self.dim, self._owner
+                )
+        return self.to_mx()[key]
+
+    def gather_rows(self, indices: list[int]) -> "M5NativeHiddenRef":
+        arr = np.empty((len(indices), self.dim), dtype=np.uint16)
+        row_b = self.dim * 2
+        src = np.ctypeslib.as_array((ctypes.c_uint16 * (self.n_rows * self.dim)).from_address(self.ptr)).reshape(
+            self.n_rows, self.dim
+        )
+        for out_i, r_i in enumerate(indices):
+            arr[out_i] = src[int(r_i)]
+        return M5NativeHiddenRef(int(arr.ctypes.data), len(indices), self.dim, arr)
+
+    def concat(self, other: Any) -> "M5NativeHiddenRef":
+        a_np = np.ctypeslib.as_array((ctypes.c_uint16 * (self.n_rows * self.dim)).from_address(self.ptr)).reshape(
+            self.n_rows, self.dim
+        )
+        if isinstance(other, M5NativeHiddenRef):
+            b_np = np.ctypeslib.as_array((ctypes.c_uint16 * (other.n_rows * other.dim)).from_address(other.ptr)).reshape(
+                other.n_rows, other.dim
+            )
+        else:
+            b_mx = mx.contiguous(other.astype(mx.bfloat16))
+            mx.eval(b_mx)
+            b_np = np.asarray(b_mx.view(mx.uint16)).reshape(-1, self.dim)
+        cat = np.ascontiguousarray(np.concatenate([a_np, b_np], axis=0))
+        return M5NativeHiddenRef(int(cat.ctypes.data), int(cat.shape[0]), self.dim, cat)
+
+    def to_mx(self) -> mx.array:
+        u16 = np.ctypeslib.as_array((ctypes.c_uint16 * (self.n_rows * self.dim)).from_address(self.ptr)).copy()
+        return mx.array(u16.reshape(1, self.n_rows, self.dim)).view(mx.bfloat16)
 
 
 _M5_LIB: ctypes.CDLL | None = None
@@ -310,7 +371,7 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     ]
     lib.m5_mtp_sample_scratch.restype = i32
     lib.m5_mtp_kv_only_step.argtypes = [
-        vp, u32, u32, LamqPtrView, LamqPtrView, ctypes.POINTER(M5DsaCacheViews)
+        vp, u32, u32, i32, u32p, LamqPtrView, LamqPtrView, ctypes.POINTER(M5DsaCacheViews)
     ]
     lib.m5_mtp_kv_only_step.restype = i32
     lib.m5_mtp_step.argtypes = [
@@ -332,6 +393,8 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     lib.m5_target_last_gpu_ms.restype = ctypes.c_double
     lib.m5_target_last_io_waits.argtypes = [vp]
     lib.m5_target_last_io_waits.restype = u32
+    lib.m5_target_hout_ptr.argtypes = [vp]
+    lib.m5_target_hout_ptr.restype = ctypes.c_uint64
     lib.m5_target_step.argtypes = [
         vp, u32, LamqPtrView, ctypes.POINTER(M5TargetRunState),
         LamqPtrView, u32p, i32, LamqPtrView, u32p,
@@ -969,7 +1032,9 @@ class Mistral5NativeMtpEngine:
         h_out = None
         hout_view = LamqPtrView(0, 0)
         to_ev: list[mx.array] = []
-        if hidden is not None:
+        if isinstance(hidden, M5NativeHiddenRef):
+            hid_view = hidden.ptr_view()
+        elif hidden is not None:
             hid = mx.contiguous(hidden.astype(mx.bfloat16))
             to_ev.append(hid)
         if return_hidden:
@@ -1059,18 +1124,48 @@ class Mistral5NativeMtpEngine:
         qc = int(out_q_cnt[0])
         return h_out, int(out_tok[0]), float(out_prob[0]), qc, out_q_ids, out_q_prs, lu_stats_np
 
-    def kv_only_step(self, embeddings: mx.array, hidden: mx.array, state: Any) -> bool:
-        t = int(embeddings.shape[1])
-        if not self.can_run(state, t) or int(embeddings.shape[0]) != 1:
+    def kv_only_step(
+        self,
+        embeddings: mx.array | None,
+        hidden: Any,
+        state: Any,
+        *,
+        token_ids: list[int] | None = None,
+    ) -> bool:
+        use_hot = (
+            embeddings is None
+            and token_ids is not None
+            and 1 <= len(token_ids) <= 8
+            and all(0 <= int(tid) < self.hot_embed_rows for tid in token_ids)
+        )
+        t = len(token_ids) if use_hot else (int(embeddings.shape[1]) if embeddings is not None else 0)
+        if not self.can_run(state, t):
             return False
-        emb = mx.contiguous(embeddings.astype(mx.bfloat16))
-        hid = mx.contiguous(hidden.astype(mx.bfloat16))
-        mx.eval(emb, hid)
+        if not use_hot and (embeddings is None or int(embeddings.shape[0]) != 1):
+            return False
+        to_ev: list[mx.array] = []
+        emb_ref = None
+        if not use_hot:
+            emb_ref = mx.contiguous(embeddings.astype(mx.bfloat16))
+            to_ev.append(emb_ref)
+        hid_ref = None
+        if isinstance(hidden, M5NativeHiddenRef):
+            hid_view = hidden.ptr_view()
+        else:
+            hid_ref = mx.contiguous(hidden.astype(mx.bfloat16))
+            to_ev.append(hid_ref)
+            hid_view = LamqPtrView(0, 0)
+        if to_ev:
+            mx.eval(*to_ev)
+        emb_view = mx_ptr_view(emb_ref) if emb_ref is not None else LamqPtrView(0, 0)
+        if hid_ref is not None:
+            hid_view = mx_ptr_view(hid_ref)
+        tok_arr = (ctypes.c_uint32 * t)(*[int(v) for v in token_ids]) if use_hot else None
         pos = int(state.position)
         cview = self._prepare_dsa_cache(state, pos + t)
         rc = int(
             self._lib.m5_mtp_kv_only_step(
-                self._ptr, t, pos, mx_ptr_view(emb), mx_ptr_view(hid), ctypes.byref(cview)
+                self._ptr, t, pos, 1 if use_hot else 0, tok_arr, emb_view, hid_view, ctypes.byref(cview)
             )
         )
         if rc != 0:
@@ -1117,7 +1212,9 @@ class Mistral5NativeMtpEngine:
         h_out = None
         hout_view = LamqPtrView(0, 0)
         to_ev: list[mx.array] = []
-        if hidden is not None:
+        if isinstance(hidden, M5NativeHiddenRef):
+            hid_view = hidden.ptr_view()
+        elif hidden is not None:
             hid = mx.contiguous(hidden.astype(mx.bfloat16))
             to_ev.append(hid)
         if return_hidden:
@@ -1203,13 +1300,14 @@ class Mistral5NativeMtpEngine:
 class Mistral5NativeTargetEngine:
     """40-block pure Objective-C++ / Metal 4 streaming target decoder for Mistral 5 Nano."""
 
-    def __init__(self, target_decoder: Any, *, draft_head: Any = None) -> None:
+    def __init__(self, target_decoder: Any, *, draft_head: Any = None, hot_embed: Any = None) -> None:
         self._lib = load_m5_metal_lib()
         self._ptr: Any = None
         self._owned: list[Any] = []
         self._cache_sig: tuple[int, int] | None = None
         self._decoder = target_decoder
         self.has_lm_head: bool = False
+        self.hot_embed_rows: int = 0
 
         if self._lib is None or target_decoder is None:
             return
@@ -1380,6 +1478,12 @@ class Mistral5NativeTargetEngine:
         if lm_desc is None:
             lm_desc = _pack_linear_from_decoder(target_decoder, "output", owned)
 
+        hot_rows = 0
+        hot_view = LamqPtrView(0, 0)
+        if hot_embed is not None and hot_embed.table is not None and hot_embed.num_rows > 0:
+            hot_rows = int(hot_embed.num_rows)
+            hot_view = _view(hot_embed.table, owned, dtype=mx.bfloat16)
+
         f128_sh, f128_r1 = target_decoder.mixed_fiber128
         desc = M5TargetDesc(
             dim=int(c.dim),
@@ -1410,6 +1514,8 @@ class Mistral5NativeTargetEngine:
             signs_768=_view(metal._signs(768, 0), owned, dtype=mx.float32),
             signs_4096=_view(metal._signs(4096, 0), owned, dtype=mx.float32),
             lm_head=lm_desc if lm_desc is not None else M5LinearDesc(),
+            hot_embed_rows=hot_rows,
+            hot_embed_table=hot_view,
         )
 
         common_src, m5_src, arch = _metal_sources_and_archive("target")
@@ -1424,6 +1530,7 @@ class Mistral5NativeTargetEngine:
         self._first_gdp_key = next((f"layers.{i}.attention." for i, k, _ in blocks if k == "M"), None)
         self._first_dsa_key = next((f"layers.{i}.attention.k" for i, k, _ in blocks if k != "M"), None)
         self.has_lm_head = lm_desc is not None
+        self.hot_embed_rows = hot_rows
         self._gdp_views = (M5GdpCacheViews * n_blocks)()
         self._dsa_views = (M5DsaCacheViews * n_blocks)()
         self._min_dsa_cap: int = 0
@@ -1442,11 +1549,23 @@ class Mistral5NativeTargetEngine:
     def last_io_waits(self) -> int:
         return int(self._lib.m5_target_last_io_waits(self._ptr)) if self._ptr else 0
 
-    def can_run(self, x: mx.array, state: Any) -> bool:
+    def can_hot_embed(self, token_ids: list[int] | None) -> bool:
+        return (
+            token_ids is not None
+            and 1 <= len(token_ids) <= 8
+            and self.hot_embed_rows > 0
+            and all(0 <= int(tid) < self.hot_embed_rows for tid in token_ids)
+        )
+
+    def can_run(self, x: mx.array | None, state: Any, *, t: int | None = None) -> bool:
         if self._ptr is None:
             return False
-        if int(x.shape[0]) != 1 or not (1 <= int(x.shape[1]) <= 8):
-            return False
+        if x is not None:
+            if int(x.shape[0]) != 1 or not (1 <= int(x.shape[1]) <= 8):
+                return False
+        else:
+            if t is None or not (1 <= int(t) <= 8):
+                return False
         if state.live_kv or state.live_idx or state.tree_meta is not None:
             return False
         # Require either FastArenaRing (streaming) or all MoE slabs resident
@@ -1550,9 +1669,11 @@ class Mistral5NativeTargetEngine:
 
     def step(
         self,
-        x: mx.array,
+        x: mx.array | None,
         state: Any,
         *,
+        token_ids: list[int] | None = None,
+        return_hidden_ref: bool = False,
         save_delta: bool = False,
         mrsp_probs: list[float] | None = None,
         mrsp_tau: float = 0.45,
@@ -1561,19 +1682,28 @@ class Mistral5NativeTargetEngine:
         cert_allow_prune: bool = True,
         cert_log_margin: float = 0.0,
         spec_tree: Any | None = None,
-    ) -> tuple[mx.array, Any]:
+    ) -> tuple[Any, Any]:
         """Run all 40 target blocks in pure ObjC++/Metal 4.
 
-        `score_mode`:
-          - `0`: return `(h_out [1, T_actual, D], None)`
-          - `1`: return `(h_out, argmax_ids_list)` (fuses 262K `lm_head` + 2-pass argmax!)
-          - `2`: return `(h_out, logits_mx [1, T_actual, V])`
+        When `x is None` and `token_ids` are inside `hot_embed_rows`, gathers embeddings
+        directly on GPU with zero MLX graph/eval. When `return_hidden_ref=True`, leaves
+        `h_out` in ping-pong shared `meta_buf` and returns `M5NativeHiddenRef` (zero mx.eval!).
         """
-        t_init = int(x.shape[1])
+        use_hot = (x is None and self.can_hot_embed(token_ids))
+        t_init = len(token_ids) if use_hot else int(x.shape[1])
         pos = int(state.position)
-        x_bf = mx.contiguous(x.astype(mx.bfloat16))
-        h_out = mx.empty((1, t_init, int(self._c.dim)), mx.bfloat16)
-        mx.eval(x_bf, h_out)
+        to_ev: list[mx.array] = []
+        x_bf = None
+        if not use_hot:
+            assert x is not None
+            x_bf = mx.contiguous(x.astype(mx.bfloat16))
+            to_ev.append(x_bf)
+        h_out = None
+        if not return_hidden_ref:
+            h_out = mx.empty((1, t_init, int(self._c.dim)), mx.bfloat16)
+            to_ev.append(h_out)
+        if to_ev:
+            mx.eval(*to_ev)
 
         self._prepare_caches(state, pos + t_init)
 
@@ -1622,7 +1752,11 @@ class Mistral5NativeTargetEngine:
             mrsp_tau=float(mrsp_tau),
             cert_allow_prune=1 if cert_allow_prune else 0,
             cert_log_margin=float(cert_log_margin),
+            use_hot_embed=1 if use_hot else 0,
         )
+        if use_hot and token_ids is not None:
+            for k, tid in enumerate(token_ids[:8]):
+                run.token_ids[k] = int(tid)
         for k in range(8):
             run.extra_seeds[k] = -1
         if extra_seeds:
@@ -1656,14 +1790,16 @@ class Mistral5NativeTargetEngine:
 
         am_buf = (ctypes.c_uint32 * t_init)() if score_mode == 1 else None
         t_actual = ctypes.c_uint32(t_init)
+        x_view = mx_ptr_view(x_bf) if x_bf is not None else LamqPtrView(0, 0)
+        hout_view = mx_ptr_view(h_out) if h_out is not None else LamqPtrView(0, 0)
 
         rc = int(
             self._lib.m5_target_step(
                 self._ptr,
                 t_init,
-                mx_ptr_view(x_bf),
+                x_view,
                 ctypes.byref(run),
-                mx_ptr_view(h_out),
+                hout_view,
                 ctypes.byref(t_actual),
                 int(score_mode),
                 logits_view,
@@ -1675,21 +1811,27 @@ class Mistral5NativeTargetEngine:
 
         ta = int(t_actual.value)
         state.position = pos + ta
-        if ta < t_init:
-            h_out = h_out[:, :ta]
-            if logits_mx is not None:
-                logits_mx = logits_mx[:, :ta]
+        if return_hidden_ref:
+            hout_ret: Any = M5NativeHiddenRef(
+                int(self._lib.m5_target_hout_ptr(self._ptr)), ta, int(self._c.dim), self
+            )
+        else:
+            hout_ret = h_out[:, :ta] if ta < t_init else h_out
+        if ta < t_init and logits_mx is not None:
+            logits_mx = logits_mx[:, :ta]
         if score_mode == 1:
-            return h_out, [int(am_buf[k]) for k in range(ta)]
+            return hout_ret, [int(am_buf[k]) for k in range(ta)]
         if score_mode == 2:
-            return h_out, logits_mx
-        return h_out, None
+            return hout_ret, logits_mx
+        return hout_ret, None
 
     def step_sample(
         self,
-        x: mx.array,
+        x: mx.array | None,
         state: Any,
         *,
+        token_ids: list[int] | None = None,
+        return_hidden_ref: bool = False,
         temp: float,
         min_p: float = 0.0,
         top_p: float = 1.0,
@@ -1697,11 +1839,13 @@ class Mistral5NativeTargetEngine:
         u_val: float = 0.5,
         cert_allow_prune: bool = False,
         cert_log_margin: float = 0.0,
-    ) -> tuple[mx.array, int]:
-        """Pure Metal 4 T=1 target step + Cert5p1 pruning + GPU sampling (ZERO 262K host copy!)."""
+    ) -> tuple[Any, int]:
+        """Pure Metal 4 T=1 target step + Cert5p1 pruning + compact survivor sampling (ZERO 2nd CB!)."""
         h_out, _ = self.step(
             x,
             state,
+            token_ids=token_ids,
+            return_hidden_ref=return_hidden_ref,
             save_delta=False,
             score_mode=3,
             cert_allow_prune=cert_allow_prune,
@@ -1735,9 +1879,11 @@ class Mistral5NativeTargetEngine:
 
     def step_verify_sampled(
         self,
-        x: mx.array,
+        x: mx.array | None,
         state: Any,
         *,
+        token_ids: list[int] | None = None,
+        return_hidden_ref: bool = False,
         temp: float,
         min_p: float,
         top_p: float,
@@ -1754,11 +1900,13 @@ class Mistral5NativeTargetEngine:
         save_delta: bool = True,
         cert_allow_prune: bool = False,
         cert_log_margin: float = 0.0,
-    ) -> tuple[mx.array, list[int], int]:
-        """Pure Metal 4 target verify + Cert5p1 (with draft seeds!) + exact GPU Leviathan rejection!"""
+    ) -> tuple[Any, list[int], int]:
+        """Pure Metal 4 target verify + Cert5p1 (with draft seeds!) + compact survivor Leviathan verify!"""
         h_out, _ = self.step(
             x,
             state,
+            token_ids=token_ids,
+            return_hidden_ref=return_hidden_ref,
             save_delta=save_delta,
             score_mode=3,
             extra_seeds=proposals,
@@ -1825,14 +1973,19 @@ class Mistral5NativeTargetEngine:
 
     def step_tree_greedy(
         self,
-        x: mx.array,
+        x: mx.array | None,
         state: Any,
         spec_tree: Any,
-    ) -> tuple[mx.array, list[int]]:
+        *,
+        token_ids: list[int] | None = None,
+        return_hidden_ref: bool = False,
+    ) -> tuple[Any, list[int]]:
         """Pure Metal 4 speculative tree verification + indirect Cert5p1 greedy argmax."""
         return self.step(
             x,
             state,
+            token_ids=token_ids,
+            return_hidden_ref=return_hidden_ref,
             save_delta=True,
             score_mode=1,
             extra_seeds=[int(t) for t in spec_tree.tokens[1:]],

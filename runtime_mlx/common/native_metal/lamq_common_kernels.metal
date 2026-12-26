@@ -469,18 +469,18 @@ inline void impl_q4_g64_widek(
         const uint wi = c >> 4u;
         const uint2 p0 = w0[wi];
         const float s0 = (float)sc0[g], b0 = (float)bi0[g];
-        const float4 q0a = float4((float)(p0.x & 15u), (float)((p0.x >> 4u) & 15u), (float)((p0.x >> 8u) & 15u), (float)((p0.x >> 12u) & 15u));
-        const float4 q0b = float4((float)((p0.x >> 16u) & 15u), (float)((p0.x >> 20u) & 15u), (float)((p0.x >> 24u) & 15u), (float)(p0.x >> 28u));
-        const float4 q0c = float4((float)(p0.y & 15u), (float)((p0.y >> 4u) & 15u), (float)((p0.y >> 8u) & 15u), (float)((p0.y >> 12u) & 15u));
-        const float4 q0d = float4((float)((p0.y >> 16u) & 15u), (float)((p0.y >> 20u) & 15u), (float)((p0.y >> 24u) & 15u), (float)(p0.y >> 28u));
+        const float4 q0a = float4(ushort4(p0.x, p0.x >> 4u, p0.x >> 8u, p0.x >> 12u) & ushort(15u));
+        const float4 q0b = float4(ushort4(p0.x >> 16u, p0.x >> 20u, p0.x >> 24u, p0.x >> 28u) & ushort(15u));
+        const float4 q0c = float4(ushort4(p0.y, p0.y >> 4u, p0.y >> 8u, p0.y >> 12u) & ushort(15u));
+        const float4 q0d = float4(ushort4(p0.y >> 16u, p0.y >> 20u, p0.y >> 24u, p0.y >> 28u) & ushort(15u));
 
         uint2 p1 = uint2(0u);
         float s1 = 0.0f, b1 = 0.0f;
         if (has1) { p1 = w1[wi]; s1 = (float)sc1[g]; b1 = (float)bi1[g]; }
-        const float4 q1a = float4((float)(p1.x & 15u), (float)((p1.x >> 4u) & 15u), (float)((p1.x >> 8u) & 15u), (float)((p1.x >> 12u) & 15u));
-        const float4 q1b = float4((float)((p1.x >> 16u) & 15u), (float)((p1.x >> 20u) & 15u), (float)((p1.x >> 24u) & 15u), (float)(p1.x >> 28u));
-        const float4 q1c = float4((float)(p1.y & 15u), (float)((p1.y >> 4u) & 15u), (float)((p1.y >> 8u) & 15u), (float)((p1.y >> 12u) & 15u));
-        const float4 q1d = float4((float)((p1.y >> 16u) & 15u), (float)((p1.y >> 20u) & 15u), (float)((p1.y >> 24u) & 15u), (float)(p1.y >> 28u));
+        const float4 q1a = float4(ushort4(p1.x, p1.x >> 4u, p1.x >> 8u, p1.x >> 12u) & ushort(15u));
+        const float4 q1b = float4(ushort4(p1.x >> 16u, p1.x >> 20u, p1.x >> 24u, p1.x >> 28u) & ushort(15u));
+        const float4 q1c = float4(ushort4(p1.y, p1.y >> 4u, p1.y >> 8u, p1.y >> 12u) & ushort(15u));
+        const float4 q1d = float4(ushort4(p1.y >> 16u, p1.y >> 20u, p1.y >> 24u, p1.y >> 28u) & ushort(15u));
 
         #pragma unroll
         for (uint t = 0u; t < TT; ++t) {
@@ -793,55 +793,93 @@ inline void impl_bf12_exact(
     uint K,
     uint e_base,
     uint tg_id,
+    uint sg,
     uint lane
 ) {
-    const uint r = tg_id;
-    if (r >= M) return;
+    // 4 SGs x 2 rows = 8 rows/TG (TG=128): 8x fewer TGs and 2x less x bandwidth!
+    const uint r0 = tg_id * 8u + sg * 2u;
+    if (r0 >= M) return;
+    const bool has1 = (r0 + 1u) < M;
     const ushort eb7 = ushort(e_base << 7u);
-    const device uint* sm_r = sm + (ulong)r * (K >> 2u);
-    const device uint* c4_r = c4 + (ulong)r * (K >> 3u);
+    const ulong sm_str = (ulong)(K >> 2u);
+    const ulong c4_str = (ulong)(K >> 3u);
+    const device uint* sm0 = sm + (ulong)r0 * sm_str;
+    const device uint* c40 = c4 + (ulong)r0 * c4_str;
+    const device uint* sm1 = has1 ? (sm0 + sm_str) : sm0;
+    const device uint* c41 = has1 ? (c40 + c4_str) : c40;
 
-    float acc[TT];
+    float a0[TT], a1[TT];
     #pragma unroll
-    for (uint t = 0u; t < TT; ++t) acc[t] = 0.0f;
+    for (uint t = 0u; t < TT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
 
     const uint k_vec = K & ~511u;
     for (uint col = lane * 16u; col < k_vec; col += 512u) {
-        const uint4 smv = *(const device uint4*)(sm_r + (col >> 2u));
-        const uint2 ccv = *(const device uint2*)(c4_r + (col >> 3u));
-        const float4 w0 = bf12_unpack4_u16(smv.x, ccv.x & 0xFFFFu, eb7);
-        const float4 w1 = bf12_unpack4_u16(smv.y, ccv.x >> 16u, eb7);
-        const float4 w2 = bf12_unpack4_u16(smv.z, ccv.y & 0xFFFFu, eb7);
-        const float4 w3 = bf12_unpack4_u16(smv.w, ccv.y >> 16u, eb7);
+        const uint4 smv0 = *(const device uint4*)(sm0 + (col >> 2u));
+        const uint2 ccv0 = *(const device uint2*)(c40 + (col >> 3u));
+        const float4 w0 = bf12_unpack4_u16(smv0.x, ccv0.x & 0xFFFFu, eb7);
+        const float4 w1 = bf12_unpack4_u16(smv0.y, ccv0.x >> 16u, eb7);
+        const float4 w2 = bf12_unpack4_u16(smv0.z, ccv0.y & 0xFFFFu, eb7);
+        const float4 w3 = bf12_unpack4_u16(smv0.w, ccv0.y >> 16u, eb7);
+
+        float4 u0 = float4(0.0f), u1 = float4(0.0f), u2 = float4(0.0f), u3 = float4(0.0f);
+        if (has1) {
+            const uint4 smv1 = *(const device uint4*)(sm1 + (col >> 2u));
+            const uint2 ccv1 = *(const device uint2*)(c41 + (col >> 3u));
+            u0 = bf12_unpack4_u16(smv1.x, ccv1.x & 0xFFFFu, eb7);
+            u1 = bf12_unpack4_u16(smv1.y, ccv1.x >> 16u, eb7);
+            u2 = bf12_unpack4_u16(smv1.z, ccv1.y & 0xFFFFu, eb7);
+            u3 = bf12_unpack4_u16(smv1.w, ccv1.y >> 16u, eb7);
+        }
         #pragma unroll
         for (uint t = 0u; t < TT; ++t) {
             const device bfloat4* xp = (const device bfloat4*)(x + (ulong)t * K + col);
-            acc[t] += dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1)
-                    + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3);
+            const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
+            a0[t] += dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3);
+            if (has1) a1[t] += dot(x0, u0) + dot(x1, u1) + dot(x2, u2) + dot(x3, u3);
         }
     }
     for (uint col = k_vec + lane * 8u; col < K; col += 256u) {
-        const uint2 smv = *(const device uint2*)(sm_r + (col >> 2u));
-        const uint cc = c4_r[col >> 3u];
-        const float4 w0 = bf12_unpack4_u16(smv.x, cc & 0xFFFFu, eb7);
-        const float4 w1 = bf12_unpack4_u16(smv.y, cc >> 16u, eb7);
+        const uint2 smv0 = *(const device uint2*)(sm0 + (col >> 2u));
+        const uint cc0 = c40[col >> 3u];
+        const float4 w0 = bf12_unpack4_u16(smv0.x, cc0 & 0xFFFFu, eb7);
+        const float4 w1 = bf12_unpack4_u16(smv0.y, cc0 >> 16u, eb7);
+        float4 u0 = float4(0.0f), u1 = float4(0.0f);
+        if (has1) {
+            const uint2 smv1 = *(const device uint2*)(sm1 + (col >> 2u));
+            const uint cc1 = c41[col >> 3u];
+            u0 = bf12_unpack4_u16(smv1.x, cc1 & 0xFFFFu, eb7);
+            u1 = bf12_unpack4_u16(smv1.y, cc1 >> 16u, eb7);
+        }
         #pragma unroll
         for (uint t = 0u; t < TT; ++t) {
             const device bfloat4* xp = (const device bfloat4*)(x + (ulong)t * K + col);
-            acc[t] += dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1);
+            const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
+            a0[t] += dot(x0, w0) + dot(x1, w1);
+            if (has1) a1[t] += dot(x0, u0) + dot(x1, u1);
         }
     }
 
-    const uint p0 = row_ptr[r], p1 = row_ptr[r + 1u];
+    const uint p0 = row_ptr[r0], p1 = row_ptr[r0 + 1u];
+    const uint q0 = has1 ? p1 : 0u, q1 = has1 ? row_ptr[r0 + 2u] : 0u;
     #pragma unroll
     for (uint t = 0u; t < TT; ++t) {
-        float s = acc[t];
+        const device bfloat* xt = x + (ulong)t * K;
+        float s0 = a0[t];
         for (uint p = p0 + lane; p < p1; p += 32u) {
             const uint ep = esc[p];
-            s += as_type<float>(ep & 0xFFFF0000u) * (float)x[(ulong)t * K + (ep & 0xFFFFu)];
+            s0 += as_type<float>(ep & 0xFFFF0000u) * (float)xt[ep & 0xFFFFu];
         }
-        s = simd_sum(s);
-        if (lane == 0u) y[(ulong)t * M + r] = (bfloat)s;
+        s0 = simd_sum(s0);
+        if (lane == 0u) y[(ulong)t * M + r0] = (bfloat)s0;
+        if (has1) {
+            float s1 = a1[t];
+            for (uint p = q0 + lane; p < q1; p += 32u) {
+                const uint ep = esc[p];
+                s1 += as_type<float>(ep & 0xFFFF0000u) * (float)xt[ep & 0xFFFFu];
+            }
+            s1 = simd_sum(s1);
+            if (lane == 0u) y[(ulong)t * M + r0 + 1u] = (bfloat)s1;
+        }
     }
 }
 
@@ -851,8 +889,8 @@ kernel void lamq_bf12_t##TT##_bf16( \
     const device uint* c4 [[buffer(2)]], const device uint* esc [[buffer(3)]], \
     const device uint* row_ptr [[buffer(4)]], device bfloat* y [[buffer(5)]], \
     constant Dims4& d [[buffer(6)]], \
-    uint tg_id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]] \
-) { impl_bf12_exact<TT>(x, sm, c4, esc, row_ptr, y, d.M, d.K, d.aux, tg_id, lane); }
+    uint tg_id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]] \
+) { impl_bf12_exact<TT>(x, sm, c4, esc, row_ptr, y, d.M, d.K, d.aux, tg_id, sg, lane); }
 
 DEF_BF12_KERNEL(1)
 DEF_BF12_KERNEL(2)

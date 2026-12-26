@@ -240,15 +240,6 @@ def _prefill_prompt_optimized(
 
     _check_cancelled()
 
-    cached, snapshot = 0, None
-    if prompt_cache is not None:
-        cached, snapshot = prompt_cache.match(prompt, (runtime, use_mtp, chunk_size))
-    if snapshot is None:
-        state, draft, last = ModelState(), ModelState(), None
-    else:
-        state, draft = snapshot.target.snapshot(), snapshot.draft.snapshot()
-        last = snapshot.hidden
-
     from .model import _next_cache_capacity, _resolve_live_idx_policy, _resolve_live_kv_policy
 
     use_live_kv, live_kv_mode = _resolve_live_kv_policy(len(prompt), prompt_cache)
@@ -258,6 +249,15 @@ def _prefill_prompt_optimized(
         arena.resize_for_context(
             len(prompt), kv_compressed=(live_kv_mode if use_live_kv else False)
         )
+
+    cached, snapshot = 0, None
+    if prompt_cache is not None:
+        cached, snapshot = prompt_cache.match(prompt, (runtime, use_mtp, chunk_size))
+    if snapshot is None:
+        state, draft, last = ModelState(), ModelState(), None
+    else:
+        state, draft = snapshot.target.snapshot(), snapshot.draft.snapshot()
+        last = snapshot.hidden
 
     features = runtime.image_prompt(prompt, image) if image is not None else None
     state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
@@ -292,6 +292,8 @@ def _prefill_prompt_optimized(
         ),
     ):
         for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
+            if start > cached and arena is not None and hasattr(arena, "decay_prefill_freq"):
+                arena.decay_prefill_freq()
             chunk_t0 = time.perf_counter()
             span_len = end - start
             if span_len > 8 and use_pebble:
@@ -328,6 +330,7 @@ def _prefill_prompt_optimized(
                     embed_slab=_emb_slab,
                     on_readout_slab=_on_readout,
                     last_only=True,
+                    is_final_window=(end >= len(prompt)),
                 )
                 last = last_box[0]
                 mx.eval(last, state.cache, draft.cache)
@@ -730,8 +733,7 @@ def _draft_mtp_block(
                         chosen_span_n = list(short_cand)
                 if chosen_span_n is not None:
                     meta["short_accepted"] = True
-                    v_embs_n = _embed_ids(runtime, hot_embed, [[int(token), *chosen_span_n]])
-                    return list(chosen_span_n), v_embs_n, [], [], meta
+                    return list(chosen_span_n), None, [], [], meta
                 if hedge_n is None:
                     meta["short_rejected"] = True
 
@@ -743,8 +745,7 @@ def _draft_mtp_block(
                 and confidence_policy.should_drop_step0(p_j)
             ):
                 meta["early_exit"] = True
-                v_embs_n = _embed_ids(runtime, hot_embed, [[int(token)]])
-                return [], v_embs_n, [], [], meta
+                return [], None, [], [], meta
 
             draft_ids.append(tok_j)
             cur_tok = tok_j
@@ -780,8 +781,7 @@ def _draft_mtp_block(
                     meta["chosen_ep"] = g_ep
                     meta["chosen_mlen"] = g_len
                     meta["mrsp_probs"] = mrsp_n
-                    v_embs_n = _embed_ids(runtime, hot_embed, [[int(token), *draft_ids]])
-                    return draft_ids, v_embs_n, [], [], meta
+                    return draft_ids, None, [], [], meta
 
             if j_n == 0 and hedge_n is not None:
                 k_lim_n = min(k_lim_n, 3)
@@ -812,8 +812,7 @@ def _draft_mtp_block(
                 meta["chosen_mlen"] = h_mlen
                 meta["chosen_ep"] = h_ep
                 meta["hedge_lookup_branch"] = lu_br
-                v_embs_n = _embed_ids(runtime, hot_embed, [list(tree.tokens)])
-                return list(tree.tokens[1:]), v_embs_n, [], [], meta
+                return list(tree.tokens[1:]), None, [], [], meta
 
         if want_tree and step0_top2_n is not None and draft_ids and len(draft_ids) + 2 <= 8:
             tok2, p2 = step0_top2_n
@@ -826,13 +825,11 @@ def _draft_mtp_block(
                 tree = build_dfs_tree(token, [draft_ids, [tok2]])
                 meta["spec_tree"] = tree
                 meta["tree_kind"] = "fork"
-                v_embs_n = _embed_ids(runtime, hot_embed, [list(tree.tokens)])
-                return list(tree.tokens[1:]), v_embs_n, [], [], meta
+                return list(tree.tokens[1:]), None, [], [], meta
 
         if len(mrsp_n) == len(draft_ids) + 1:
             meta["mrsp_probs"] = mrsp_n
-        v_embs_n = _embed_ids(runtime, hot_embed, [[int(token), *draft_ids]])
-        return draft_ids, v_embs_n, [], [], meta
+        return draft_ids, None, [], [], meta
 
     if (
         sampling
@@ -892,8 +889,7 @@ def _draft_mtp_block(
                         chosen_span_n = list(short_cand)
                 if chosen_span_n is not None:
                     meta["short_accepted"] = True
-                    v_embs_n = _embed_ids(runtime, hot_embed, [[int(token), *chosen_span_n]])
-                    return list(chosen_span_n), v_embs_n, [], [], meta
+                    return list(chosen_span_n), None, [], [], meta
                 meta["short_rejected"] = True
 
             if qc_j > 1024:
@@ -941,9 +937,11 @@ def _draft_mtp_block(
                 q_ids_2d,
                 q_prs_2d,
             )
-            v_embs_n = _embed_ids(runtime, hot_embed, [[int(token), *draft_ids]])
-            return draft_ids, v_embs_n, [], [], meta
+            return draft_ids, None, [], [], meta
         draft_ids.clear()
+
+    if hasattr(h_cur, "to_mx"):
+        h_cur = h_cur.to_mx()
 
     can_chain = (
         hot_embed is not None
@@ -1782,7 +1780,6 @@ def generate_optimized(
             # Single-token fallback when only 1 token remains or neither MTP nor lookup can propose.
             can_nat_temp = (not sampling) or (2.0**-126 <= temp <= 2.0**126)
             if remaining == 1 or (not use_mtp and lookup is None):
-                emb = _embed_ids(runtime, active_hot_embed, [[token]])
                 t_eng = (
                     runtime.target._get_native_target()
                     if (can_nat_temp and hasattr(runtime.target, "_get_native_target"))
@@ -1791,21 +1788,31 @@ def generate_optimized(
                 if (
                     t_eng is not None
                     and t_eng.has_lm_head
-                    and t_eng.can_run(emb, state)
+                    and t_eng.can_run(None, state, t=1)
                     and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
                 ):
+                    use_hot_1 = t_eng.can_hot_embed([token])
+                    emb_1 = None if use_hot_1 else _embed_ids(runtime, active_hot_embed, [[token]])
                     if sampling:
                         u0 = float(_m5_draw_uniforms_np(1, next_key())[0])
                         h, tok_s = t_eng.step_sample(
-                            emb, state,
+                            emb_1, state,
+                            token_ids=[token] if use_hot_1 else None,
+                            return_hidden_ref=True,
                             temp=temp, min_p=min_p, top_p=top_p, top_k=top_k, u_val=u0,
                             cert_allow_prune=can_prune_full, cert_log_margin=full_margin,
                         )
                         produced = [tok_s]
                     else:
-                        h, winners_nat = t_eng.step(emb, state, save_delta=False, score_mode=1)
+                        h, winners_nat = t_eng.step(
+                            emb_1, state,
+                            token_ids=[token] if use_hot_1 else None,
+                            return_hidden_ref=True,
+                            save_delta=False, score_mode=1,
+                        )
                         produced = [int(winners_nat[0])]
                 else:
+                    emb = _embed_ids(runtime, active_hot_embed, [[token]])
                     h = runtime.target.run(emb, state)
                     lg = _score_full_logits(
                         runtime, active_draft_head, h, pruned=can_prune_full, log_margin=full_margin
@@ -1851,11 +1858,10 @@ def generate_optimized(
                         guesses = guesses[: guesses.index(eos_id) + 1]
                     lookup_checks += 1
                     candidates = [token, *guesses]
-                    candidate_embs = _embed_ids(runtime, active_hot_embed, [candidates])
+                    candidate_embs = None
                     # Never MRSP-prune active verbatim lookup streaks (acceptance ~90-100%).
                 elif not use_mtp:
                     # No long lookup hit and no MTP companion: single target decode step.
-                    emb = _embed_ids(runtime, active_hot_embed, [[token]])
                     t_eng = (
                         runtime.target._get_native_target()
                         if (can_nat_temp and hasattr(runtime.target, "_get_native_target"))
@@ -1864,21 +1870,31 @@ def generate_optimized(
                     if (
                         t_eng is not None
                         and t_eng.has_lm_head
-                        and t_eng.can_run(emb, state)
+                        and t_eng.can_run(None, state, t=1)
                         and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
                     ):
+                        use_hot_1 = t_eng.can_hot_embed([token])
+                        emb_1 = None if use_hot_1 else _embed_ids(runtime, active_hot_embed, [[token]])
                         if sampling:
                             u0 = float(_m5_draw_uniforms_np(1, next_key())[0])
                             h, tok_s = t_eng.step_sample(
-                                emb, state,
+                                emb_1, state,
+                                token_ids=[token] if use_hot_1 else None,
+                                return_hidden_ref=True,
                                 temp=temp, min_p=min_p, top_p=top_p, top_k=top_k, u_val=u0,
                                 cert_allow_prune=can_prune_full, cert_log_margin=full_margin,
                             )
                             produced = [tok_s]
                         else:
-                            h, winners_nat = t_eng.step(emb, state, save_delta=False, score_mode=1)
+                            h, winners_nat = t_eng.step(
+                                emb_1, state,
+                                token_ids=[token] if use_hot_1 else None,
+                                return_hidden_ref=True,
+                                save_delta=False, score_mode=1,
+                            )
                             produced = [int(winners_nat[0])]
                     else:
+                        emb = _embed_ids(runtime, active_hot_embed, [[token]])
                         h = runtime.target.run(emb, state)
                         lg = _score_full_logits(
                             runtime, active_draft_head, h, pruned=can_prune_full, log_margin=full_margin
@@ -2002,16 +2018,26 @@ def generate_optimized(
                         and t_eng_tree.has_lm_head
                         and spec_tree.size <= 8
                         and spec_tree.max_stack <= 2
-                        and t_eng_tree.can_run(candidate_embs, state)
+                        and t_eng_tree.can_run(None, state, t=spec_tree.size)
                     )
                     if use_native_tree:
                         start_pos_t = int(state.position)
+                        tree_toks = list(spec_tree.tokens)
+                        use_hot_t = (candidate_embs is None) and t_eng_tree.can_hot_embed(tree_toks)
+                        if not use_hot_t and candidate_embs is None:
+                            candidate_embs = _embed_ids(runtime, active_hot_embed, [tree_toks])
                         check, winners_list = t_eng_tree.step_tree_greedy(
-                            candidate_embs, state, spec_tree
+                            None if use_hot_t else candidate_embs,
+                            state,
+                            spec_tree,
+                            token_ids=tree_toks if use_hot_t else None,
+                            return_hidden_ref=True,
                         )
                         produced, path_nodes = verify_tree_greedy(spec_tree, winners_list)
                         verify_s = time.perf_counter() - verify_t0
                     else:
+                        if candidate_embs is None:
+                            candidate_embs = _embed_ids(runtime, active_hot_embed, [list(spec_tree.tokens)])
                         check, work, has_gdp, gdp_backup = _verify_tree(
                             runtime, state, spec_tree, candidate_embs
                         )
@@ -2054,11 +2080,12 @@ def generate_optimized(
                     count = len(path_nodes)
                     if use_native_tree:
                         t_eng_tree.commit_tree_path(state, start_pos_t, path_nodes)
-                        check_path = (
-                            check[:, :count, :]
-                            if path_nodes == list(range(count))
-                            else check[:, mx.array(path_nodes, dtype=mx.int32), :]
-                        )
+                        if path_nodes == list(range(count)):
+                            check_path = check[:, :count]
+                        elif hasattr(check, "gather_rows"):
+                            check_path = check.gather_rows(path_nodes)
+                        else:
+                            check_path = check[:, mx.array(path_nodes, dtype=mx.int32), :]
                     else:
                         check_path, state = _commit_verified_tree_state(
                             runtime,
@@ -2074,12 +2101,23 @@ def generate_optimized(
                         kv_step = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
                         draft_state.position = mark + 1
                         if accepted > 0:
-                            path_tail_mx = mx.array(path_nodes[1:], dtype=mx.int32)
-                            kv_step(
-                                candidate_embs[:, path_tail_mx, :],
-                                check_path[:, :accepted],
-                                draft_state,
-                            )
+                            tail_toks = [int(spec_tree.tokens[idx]) for idx in path_nodes[1:]]
+                            nat_m_t = runtime.mtp._get_native_mtp() if hasattr(runtime.mtp, "_get_native_mtp") else None
+                            if (
+                                nat_m_t is not None
+                                and nat_m_t.can_run(draft_state, accepted)
+                                and all(0 <= tk < nat_m_t.hot_embed_rows for tk in tail_toks)
+                            ):
+                                runtime.mtp.kv_only_step(None, check_path[:, :accepted], draft_state, token_ids=tail_toks)
+                            else:
+                                if candidate_embs is None:
+                                    candidate_embs = _embed_ids(runtime, active_hot_embed, [list(spec_tree.tokens)])
+                                path_tail_mx = mx.array(path_nodes[1:], dtype=mx.int32)
+                                kv_step(
+                                    candidate_embs[:, path_tail_mx, :],
+                                    check_path[:, :accepted].to_mx() if hasattr(check_path, "to_mx") else check_path[:, :accepted],
+                                    draft_state,
+                                )
                     h = check_path[:, -1:]
                     if isinstance(confidence_policy, DinkelbachStoppingPolicy):
                         confidence_policy.record_cycle(
@@ -2118,7 +2156,7 @@ def generate_optimized(
                     if (
                         t_eng_v is not None
                         and t_eng_v.has_lm_head
-                        and t_eng_v.can_run(candidate_embs, state)
+                        and t_eng_v.can_run(None, state, t=orig_cand_len)
                     ):
                         has_gdp = any(kind == "M" for _, kind, _ in runtime.config.blocks)
                         gdp_backup = {}
@@ -2139,6 +2177,9 @@ def generate_optimized(
                             _needs_cow_gdp=state._needs_cow_gdp,
                         )
                         state.cache = {}
+                        use_hot_v = (candidate_embs is None) and t_eng_v.can_hot_embed(candidates)
+                        if not use_hot_v and candidate_embs is None:
+                            candidate_embs = _embed_ids(runtime, active_hot_embed, [candidates])
                         if sampling:
                             u_acc_m5 = _m5_draw_uniforms_np(len(guesses), next_key())
                             u_fin_m5 = float(_m5_draw_uniforms_np(1, next_key())[0])
@@ -2149,8 +2190,10 @@ def generate_optimized(
                                 d_mode_m5 = 1
                                 q_sel_m5, q_cnt_m5, q_str_m5, q_ids_m5, q_prs_m5 = native_q_m5
                             check, produced, accepted = t_eng_v.step_verify_sampled(
-                                candidate_embs,
+                                None if use_hot_v else candidate_embs,
                                 work,
+                                token_ids=candidates if use_hot_v else None,
+                                return_hidden_ref=True,
                                 temp=temp,
                                 min_p=min_p,
                                 top_p=top_p,
@@ -2175,13 +2218,16 @@ def generate_optimized(
                                 mrsp_pruned += orig_cand_len - t_actual
                                 candidates = candidates[:t_actual]
                                 guesses = guesses[: t_actual - 1]
-                                candidate_embs = candidate_embs[:, :t_actual]
+                                if candidate_embs is not None:
+                                    candidate_embs = candidate_embs[:, :t_actual]
                             depth = len(guesses)
                         else:
                             save_d = has_gdp and orig_cand_len >= 2
                             check, predictions = t_eng_v.step(
-                                candidate_embs,
+                                None if use_hot_v else candidate_embs,
                                 work,
+                                token_ids=candidates if use_hot_v else None,
+                                return_hidden_ref=True,
                                 save_delta=save_d,
                                 mrsp_probs=mrsp_probs_cur if orig_cand_len >= 2 else None,
                                 mrsp_tau=tau_cur,
@@ -2195,7 +2241,8 @@ def generate_optimized(
                                 mrsp_pruned += orig_cand_len - t_actual
                                 candidates = candidates[:t_actual]
                                 guesses = guesses[: t_actual - 1]
-                                candidate_embs = candidate_embs[:, :t_actual]
+                                if candidate_embs is not None:
+                                    candidate_embs = candidate_embs[:, :t_actual]
                             depth = len(guesses)
                             accepted = next(
                                 (i for i, g in enumerate(guesses) if g != predictions[i]), depth
@@ -2203,6 +2250,8 @@ def generate_optimized(
                             produced = guesses[:accepted] + [int(predictions[accepted])]
                         verify_s = time.perf_counter() - verify_t0
                     else:
+                        if candidate_embs is None:
+                            candidate_embs = _embed_ids(runtime, active_hot_embed, [candidates])
                         check, work, has_gdp, gdp_backup = _verify_and_commit(
                             runtime,
                             state,
@@ -2340,23 +2389,48 @@ def generate_optimized(
 
                     if use_mtp:
                         kv_step = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
+                        nat_m_c = runtime.mtp._get_native_mtp() if hasattr(runtime.mtp, "_get_native_mtp") else None
                         if from_history:
                             # Long lookup skipped MTP during proposal: feed all `count` committed pairs now.
-                            mtp_h = (
-                                prev_h
-                                if count == 1
-                                else mx.concatenate([prev_h, check[:, :accepted]], axis=1)
+                            hist_toks = candidates[:count]
+                            can_hot_h = (
+                                nat_m_c is not None
+                                and nat_m_c.can_run(draft_state, count)
+                                and all(0 <= tk < nat_m_c.hot_embed_rows for tk in hist_toks)
                             )
-                            kv_step(candidate_embs[:, :count], mtp_h, draft_state)
+                            if can_hot_h:
+                                if count == 1:
+                                    mtp_h = prev_h
+                                elif hasattr(prev_h, "concat"):
+                                    mtp_h = prev_h.concat(check[:, :accepted])
+                                else:
+                                    c_mx = check[:, :accepted].to_mx() if hasattr(check, "to_mx") else check[:, :accepted]
+                                    mtp_h = mx.concatenate([prev_h, c_mx], axis=1)
+                                runtime.mtp.kv_only_step(None, mtp_h, draft_state, token_ids=hist_toks)
+                            else:
+                                if candidate_embs is None:
+                                    candidate_embs = _embed_ids(runtime, active_hot_embed, [candidates])
+                                p_mx = prev_h.to_mx() if hasattr(prev_h, "to_mx") else prev_h
+                                c_mx = check[:, :accepted].to_mx() if hasattr(check, "to_mx") else check[:, :accepted]
+                                mtp_h = p_mx if count == 1 else mx.concatenate([p_mx, c_mx], axis=1)
+                                kv_step(candidate_embs[:, :count], mtp_h, draft_state)
                         else:
                             # Step 0 already used `(emb(token), prev_h)`; overwrite only accepted tail with true target hidden states.
                             draft_state.position = mark + 1
                             if accepted > 0:
-                                kv_step(
-                                    candidate_embs[:, 1:count],
-                                    check[:, :accepted],
-                                    draft_state,
+                                tail_toks = candidates[1:count]
+                                can_hot_t = (
+                                    nat_m_c is not None
+                                    and nat_m_c.can_run(draft_state, accepted)
+                                    and all(0 <= tk < nat_m_c.hot_embed_rows for tk in tail_toks)
                                 )
+                                if can_hot_t:
+                                    runtime.mtp.kv_only_step(None, check[:, :accepted], draft_state, token_ids=tail_toks)
+                                else:
+                                    if candidate_embs is None:
+                                        candidate_embs = _embed_ids(runtime, active_hot_embed, [candidates])
+                                    c_mx = check[:, :accepted].to_mx() if hasattr(check, "to_mx") else check[:, :accepted]
+                                    kv_step(candidate_embs[:, 1:count], c_mx, draft_state)
                     h = check[:, -1:]
                     if isinstance(confidence_policy, DinkelbachStoppingPolicy) and not from_history:
                         _delta_misses = (
