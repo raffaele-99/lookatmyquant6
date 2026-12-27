@@ -2897,6 +2897,7 @@ class _Decoder(_Linears):
         self._native_target_checked = False
         self._native_draft_head = None
         self._native_hot_embed = None
+        self._native_shared_target_owner = None
 
     def _get_native_mtp(self):
         if not self.draft:
@@ -2908,10 +2909,16 @@ class _Decoder(_Linears):
                     from .native import Mistral5NativeMtpEngine, mistral5_native_enabled
 
                     if mistral5_native_enabled():
+                        shared_tgt = (
+                            self._native_shared_target_owner._get_native_target()
+                            if self._native_shared_target_owner is not None
+                            else None
+                        )
                         eng = Mistral5NativeMtpEngine(
                             self,
                             draft_head=self._native_draft_head,
                             hot_embed=self._native_hot_embed,
+                            shared_target=shared_tgt,
                         )
                         if eng.active:
                             self._native_mtp = eng
@@ -5730,6 +5737,7 @@ class M5RuntimeMLX:
             if self.mtp is not None:
                 self.mtp._native_draft_head = self.draft_head
                 self.mtp._native_hot_embed = self.hot_embed
+                self.mtp._native_shared_target_owner = self.target
             self._resources = stack.pop_all()
 
     def _read_rows(self, tokens):
@@ -6292,10 +6300,10 @@ class M5RuntimeMLX:
         return info
 
     def close(self):
-        if getattr(self, "target", None) is not None:
-            self.target.close_native()
         if getattr(self, "mtp", None) is not None:
             self.mtp.close_native()
+        if getattr(self, "target", None) is not None:
+            self.target.close_native()
         if self.cache is not None:
             self.cache.release_lookahead()
             self.cache.slab = None

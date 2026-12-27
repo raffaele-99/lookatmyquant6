@@ -275,6 +275,15 @@ M5MtpEngine *m5_mtp_create(
     char *err_buf,
     size_t err_cap
 );
+M5MtpEngine *m5_mtp_create_shared(
+    const char *archive_path,
+    const char *common_metal_src,
+    const char *m5_metal_src,
+    const M5MtpDesc *desc,
+    M5TargetEngine *shared_target,
+    char *err_buf,
+    size_t err_cap
+);
 void m5_mtp_destroy(M5MtpEngine *eng);
 void m5_mtp_invalidate_cache(M5MtpEngine *eng);
 void m5_mtp_suspend_residency(M5MtpEngine *eng);

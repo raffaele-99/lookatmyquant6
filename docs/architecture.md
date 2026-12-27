@@ -238,7 +238,7 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
   Fused C++ survivor-only sampling and Leviathan verification run over `Cert5p1` outputs tightened by the top `hi5` row.
   Zero-`tg_x` `32×128` NAX8 `LM6` kernels accelerate `T>=7` spine verification alongside fused NAX DSA indexer histograms.
   Multi-depth native Metal 4 DFS tree verification supports `max_stack<=4` GDP stacks and asynchronous GDP and DSA path commits.
-  The pinned MTP engine uses Metal 3 to prevent residency-set thrashing and supports `mtp_rtr2` and MXFP4 `mtp_stock`.
+  The pinned MTP engine shares Target's Metal 4 queue and residency set and supports `mtp_rtr2` and MXFP4 `mtp_stock`.
   It fuses prior KV updates with the next draft step in one command buffer and scores prompt-adaptive `hi5` rows.
   Disable this path with `LAMQ_M5_NATIVE_METAL=0`.
 

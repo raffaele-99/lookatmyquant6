@@ -1215,6 +1215,51 @@ def test_mistral5_native_target_async_commit_and_deep_tree():
     eng.close()
 
 
+def test_mistral5_native_shared_metal4_context_with_async_commit():
+    """Verify M5MtpEngine sharing M5TargetEngine's Metal 4 context & residency set with async commit overlap."""
+    rng = np.random.default_rng(6060)
+    t_dec, dh = _build_synthetic_target(rng, index_topk=12, use_arena=False)
+    m_dec, m_dh, hot, tmp = _build_synthetic_mtp(rng, index_topk=12, fp8_kv=True, rate="rtr2")
+    t_eng = Mistral5NativeTargetEngine(t_dec, draft_head=dh)
+    m_eng_shared = Mistral5NativeMtpEngine(m_dec, draft_head=m_dh, hot_embed=hot, shared_target=t_eng)
+    m_eng_solo = Mistral5NativeMtpEngine(m_dec, draft_head=m_dh, hot_embed=hot)
+    try:
+        assert t_eng.active and m_eng_shared.active and m_eng_solo.active
+        assert m_eng_shared._shared_target is t_eng
+
+        st_t = ModelState()
+        st_m_sh = ModelState()
+        st_m_so = ModelState()
+
+        # Run Target T=4, submit async commit_deltas(wait=False) on aux CB, and immediately run shared MTL4 MTP!
+        x4 = _rand_bf16(rng, (1, 4, 3072), 0.2)
+        h_t, _ = t_eng.step(x4, st_t, save_delta=True, score_mode=1, return_hidden_ref=True)
+        t_eng.commit_deltas(st_t, 0, 2, wait=False)
+
+        toks = [3, 7, 11]
+        hids = _rand_bf16(rng, (1, 3, 3072), 0.2)
+        mx.eval(hids)
+        h_sh, (id_sh, pr_sh, _) = m_eng_shared.draft_step_fused_kv(
+            None, hids, st_m_sh, token_ids=toks, score_mode=1
+        )
+        h_so, (id_so, pr_so, _) = m_eng_solo.draft_step_fused_kv(
+            None, hids, st_m_so, token_ids=toks, score_mode=1
+        )
+        assert _cos(h_sh, h_so) > 0.99999
+        assert np.array_equal(id_sh, id_so)
+        assert np.allclose(pr_sh, pr_so, atol=1e-4)
+
+        # Follow-up target step must wait cleanly on the async commit and succeed.
+        x1 = _rand_bf16(rng, (1, 1, 3072), 0.2)
+        h_next, _ = t_eng.step(x1, st_t, save_delta=False, score_mode=1)
+        assert h_next.shape == (1, 1, 3072)
+    finally:
+        m_eng_shared.close()
+        m_eng_solo.close()
+        t_eng.close()
+        tmp.cleanup()
+
+
 def test_mistral5_native_dag_isolation():
     code = (
         "import sys; import runtime_mlx.mistral5.native; "

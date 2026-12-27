@@ -359,6 +359,8 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
 
     lib.m5_mtp_create.argtypes = [cp, cp, cp, ctypes.POINTER(M5MtpDesc), cp, ctypes.c_size_t]
     lib.m5_mtp_create.restype = vp
+    lib.m5_mtp_create_shared.argtypes = [cp, cp, cp, ctypes.POINTER(M5MtpDesc), vp, cp, ctypes.c_size_t]
+    lib.m5_mtp_create_shared.restype = vp
     lib.m5_mtp_destroy.argtypes = [vp]
     lib.m5_mtp_destroy.restype = None
     lib.m5_mtp_invalidate_cache.argtypes = [vp]
@@ -804,9 +806,11 @@ class Mistral5NativeMtpEngine:
         *,
         draft_head: Any = None,
         hot_embed: Any = None,
+        shared_target: Any = None,
     ) -> None:
         self._lib = load_m5_metal_lib()
         self._ptr: Any = None
+        self._shared_target: Any = None
         self._owned: list[Any] = []
         self._cache_sig: tuple[int, int] | None = None
         self.draft_vocab_size: int = 0
@@ -943,8 +947,16 @@ class Mistral5NativeMtpEngine:
 
         common_src, m5_src, arch = _metal_sources_and_archive("mtp")
         err = ctypes.create_string_buffer(2048)
-        ptr = self._lib.m5_mtp_create(arch, common_src, m5_src, ctypes.byref(desc), err, len(err))
+        tgt_ptr = shared_target._ptr if (shared_target is not None and getattr(shared_target, "_ptr", None)) else None
+        if tgt_ptr:
+            ptr = self._lib.m5_mtp_create_shared(
+                arch, common_src, m5_src, ctypes.byref(desc), tgt_ptr, err, len(err)
+            )
+            self._shared_target = shared_target
+        else:
+            ptr = self._lib.m5_mtp_create(arch, common_src, m5_src, ctypes.byref(desc), err, len(err))
         if not ptr:
+            self._shared_target = None
             return
         self._ptr = ptr
         self._c = c
@@ -1446,8 +1458,10 @@ class Mistral5NativeMtpEngine:
 
     def close(self) -> None:
         if self._ptr is not None and self._lib is not None:
-            self._lib.m5_mtp_destroy(self._ptr)
+            if self._shared_target is None or self._shared_target._ptr is not None:
+                self._lib.m5_mtp_destroy(self._ptr)
             self._ptr = None
+        self._shared_target = None
         self._owned.clear()
 
     def __del__(self) -> None:

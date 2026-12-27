@@ -1496,8 +1496,16 @@ static size_t sparse_scratch_needed(uint32_t T, uint32_t n_keys, uint32_t topk) 
 // Phase 5A: M5MtpEngine (1-CB Pure Metal 4 Pinned `mtp_rtr2` Drafter)
 // ============================================================================
 
+struct M5TargetEngine;
+static LamqMetalContext *m5_target_get_ctx(M5TargetEngine *tgt);
+static bool m5_target_has_pending_commit(const M5TargetEngine *tgt);
+static void m5_target_wait_pending_commit(M5TargetEngine *tgt);
+static void m5_target_poll_pending_commit(M5TargetEngine *tgt);
+
 struct M5MtpEngine {
     LamqMetalContext *ctx = nullptr;
+    M5TargetEngine *shared_target = nullptr;
+    bool owns_ctx = true;
     M5PsoTable ps;
 
     uint32_t dim = 3072, heads = 16, head_dim = 256;
@@ -1562,34 +1570,42 @@ struct M5MtpEngine {
     }
 };
 
-extern "C" M5MtpEngine *m5_mtp_create(
+extern "C" M5MtpEngine *m5_mtp_create_shared(
     const char *archive_path,
     const char *common_metal_src,
     const char *m5_metal_src,
     const M5MtpDesc *desc,
+    M5TargetEngine *shared_target,
     char *err_buf,
     size_t err_cap
 ) {
     if (!desc || !common_metal_src || !m5_metal_src) return nullptr;
     @autoreleasepool {
-        LamqMetalContext *ctx = lamq_metal_create(archive_path);
-        if (!ctx) return nullptr;
-        if (lamq_metal_compile_source(ctx, "common", common_metal_src, err_buf, err_cap) != 0) {
-            lamq_metal_destroy(ctx);
-            return nullptr;
+        LamqMetalContext *shared_ctx = shared_target ? m5_target_get_ctx(shared_target) : nullptr;
+        const bool owns_ctx = (shared_ctx == nullptr);
+        LamqMetalContext *ctx = shared_ctx;
+        if (owns_ctx) {
+            ctx = lamq_metal_create(archive_path);
+            if (!ctx) return nullptr;
+            if (lamq_metal_compile_source(ctx, "common", common_metal_src, err_buf, err_cap) != 0) {
+                lamq_metal_destroy(ctx);
+                return nullptr;
+            }
+            if (lamq_metal_compile_source(ctx, "mistral5", m5_metal_src, err_buf, err_cap) != 0) {
+                lamq_metal_destroy(ctx);
+                return nullptr;
+            }
+            lamq_metal_save_archive(ctx);
         }
-        if (lamq_metal_compile_source(ctx, "mistral5", m5_metal_src, err_buf, err_cap) != 0) {
-            lamq_metal_destroy(ctx);
-            return nullptr;
-        }
-        lamq_metal_save_archive(ctx);
 
         auto *eng = new M5MtpEngine();
         eng->ctx = ctx;
+        eng->shared_target = owns_ctx ? nullptr : shared_target;
+        eng->owns_ctx = owns_ctx;
         if (!eng->ps.init(ctx, false)) {
             if (err_buf && err_cap) snprintf(err_buf, err_cap, "missing required mistral5 mtp PSO");
             delete eng;
-            lamq_metal_destroy(ctx);
+            if (owns_ctx) lamq_metal_destroy(ctx);
             return nullptr;
         }
 
@@ -1662,18 +1678,34 @@ extern "C" M5MtpEngine *m5_mtp_create(
     }
 }
 
+extern "C" M5MtpEngine *m5_mtp_create(
+    const char *archive_path,
+    const char *common_metal_src,
+    const char *m5_metal_src,
+    const M5MtpDesc *desc,
+    char *err_buf,
+    size_t err_cap
+) {
+    return m5_mtp_create_shared(archive_path, common_metal_src, m5_metal_src, desc, nullptr, err_buf, err_cap);
+}
+
 extern "C" void m5_mtp_destroy(M5MtpEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
+        if (eng->shared_target) {
+            m5_target_wait_pending_commit(eng->shared_target);
+        }
         LamqMetalContext *ctx = eng->ctx;
+        const bool owns_ctx = eng->owns_ctx;
         if (ctx) {
             if (eng->host_io_buf) ctx->remove_resident_static(eng->host_io_buf);
             if (eng->sparse_buf) ctx->remove_resident_static(eng->sparse_buf);
             if (eng->logits_scratch) ctx->remove_resident_static(eng->logits_scratch);
             if (eng->active_rows_buf) ctx->remove_resident_static(eng->active_rows_buf);
+            if (!owns_ctx) ctx->flush_static_residency();
         }
         delete eng;
-        lamq_metal_destroy(ctx);
+        if (owns_ctx) lamq_metal_destroy(ctx);
     }
 }
 
@@ -1888,12 +1920,17 @@ extern "C" int m5_mtp_kv_only_step(
         id<MTLBuffer> scratch = ctx->ensure_scratch(off);
         if (!scratch) return -3;
 
-        static const bool mtp_use_mtl4 = []() {
+        static const int mtp_mtl4_env = []() {
             const char *e = getenv("LAMQ_M5_MTP_MTL4");
-            return e && e[0] == '1';
+            if (!e) return -1;
+            return (e[0] == '1') ? 1 : 0;
         }();
+        const bool mtp_use_mtl4 = (mtp_mtl4_env >= 0) ? (mtp_mtl4_env == 1) : (!eng->owns_ctx);
+        if (eng->shared_target) m5_target_poll_pending_commit(eng->shared_target);
         LamqMtl4Pass pass;
-        if (!pass.begin(ctx, mtp_use_mtl4)) return -5;
+        const bool keep_aux_uniforms = (mtp_use_mtl4 && eng->shared_target && m5_target_has_pending_commit(eng->shared_target));
+        const bool begun = keep_aux_uniforms ? pass.begin_chained(ctx, 0, true) : pass.begin(ctx, mtp_use_mtl4);
+        if (!begun) return -5;
         M5Enc enc{&pass, nil, true};
 
         id<MTLBuffer> emb_b = b_emb.buf;
@@ -2128,12 +2165,17 @@ static int m5_mtp_step_impl(
             if (!lg_buf) return -3;
         }
 
-        static const bool mtp_use_mtl4 = []() {
+        static const int mtp_mtl4_env = []() {
             const char *e = getenv("LAMQ_M5_MTP_MTL4");
-            return e && e[0] == '1';
+            if (!e) return -1;
+            return (e[0] == '1') ? 1 : 0;
         }();
+        const bool mtp_use_mtl4 = (mtp_mtl4_env >= 0) ? (mtp_mtl4_env == 1) : (!eng->owns_ctx);
+        if (eng->shared_target) m5_target_poll_pending_commit(eng->shared_target);
         LamqMtl4Pass pass;
-        if (!pass.begin(ctx, mtp_use_mtl4)) return -5;
+        const bool keep_aux_uniforms = (mtp_use_mtl4 && eng->shared_target && m5_target_has_pending_commit(eng->shared_target));
+        const bool begun = keep_aux_uniforms ? pass.begin_chained(ctx, 0, true) : pass.begin(ctx, mtp_use_mtl4);
+        if (!begun) return -5;
         M5Enc enc{&pass, nil, true};
 
         // 0. Optional GPU HotEmbedCache lookup (all T rows)
@@ -3229,6 +3271,32 @@ struct M5TargetEngine {
         }
     }
 };
+
+static LamqMetalContext *m5_target_get_ctx(M5TargetEngine *tgt) {
+    return tgt ? tgt->ctx : nullptr;
+}
+
+static bool m5_target_has_pending_commit(const M5TargetEngine *tgt) {
+    return tgt && (tgt->pending_commit_sig != 0 || tgt->pending_commit_cb3 != nil);
+}
+
+static void m5_target_wait_pending_commit(M5TargetEngine *tgt) {
+    if (tgt) tgt->wait_pending_commit();
+}
+
+static void m5_target_poll_pending_commit(M5TargetEngine *tgt) {
+    if (!tgt) return;
+    if (tgt->pending_commit_sig != 0 && tgt->ctx && tgt->ctx->sync_event) {
+        if (@available(macOS 26.0, *)) {
+            if ([tgt->ctx->sync_event signaledValue] >= tgt->pending_commit_sig) {
+                tgt->pending_commit_sig = 0;
+            }
+        }
+    }
+    if (tgt->pending_commit_cb3 != nil && [tgt->pending_commit_cb3 status] >= MTLCommandBufferStatusCompleted) {
+        tgt->pending_commit_cb3 = nil;
+    }
+}
 
 // CPU resident dedup helper (when run->arena_ring_ptr == NULL, e.g. preset="all" or synthetic tests)
 static void resident_resolve_split(
