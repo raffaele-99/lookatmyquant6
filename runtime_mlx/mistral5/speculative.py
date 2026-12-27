@@ -290,6 +290,8 @@ def _prefill_prompt_optimized(
             getattr(runtime.target, "_native_target", None),
             getattr(runtime.mtp, "_native_mtp", None) if runtime.mtp is not None else None,
         ),
+        min_wired_seq=8192,
+        wired_headroom_bytes=2_800_000_000,
     ):
         for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
             if start > cached and arena is not None and hasattr(arena, "decay_prefill_freq"):
@@ -1694,14 +1696,11 @@ def generate_optimized(
     confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None
     if auto_depth and use_mtp and base_steps >= 2:
         if use_dinkelbach:
-            is_streaming = (
-                getattr(getattr(runtime.target, "bank", None), "cache", None) is not None
-            )
             confidence_policy = DinkelbachStoppingPolicy(
                 base_steps=base_steps,
                 max_steps=min(7, max(base_steps, 7)) if ctx_len <= 8192 else min(6, max(base_steps, 6)),
                 ctx_len=ctx_len,
-                tau_ceil=0.82 if is_streaming else 0.62,
+                tau_ceil=0.52,
             )
         else:
             confidence_policy = DraftConfidencePolicy(

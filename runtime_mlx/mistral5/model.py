@@ -113,6 +113,14 @@ def _config(params):
 
 _lib = ctypes.CDLL(None, use_errno=True)
 _pread = _lib.pread
+
+
+@mx.compile
+def _gdp_decay_beta_compiled(decay_raw, beta_raw, dt_bias, a_log):
+    decay = decay_raw.astype(mx.float32) + dt_bias.astype(mx.float32)
+    g = -mx.exp(a_log.astype(mx.float32)) * mx.logaddexp(decay, 0.0)
+    beta = mx.sigmoid(beta_raw.astype(mx.float32))
+    return g, beta
 _pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
 _pread.restype = ctypes.c_ssize_t
 
@@ -643,7 +651,7 @@ class _Arena:
             # stays inside working set without inducing macOS memory compressor pressure.
             if ram <= (28 << 30):
                 cap = int(getattr(self, "capacity", 0) or 0)
-                total_ubc = min(3_500_000_000, max(1_500_000_000, int(ram * 0.45) - cap))
+                total_ubc = min(3_500_000_000, max(1_500_000_000, int(ram * 0.52) - cap))
             else:
                 total_ubc = min(3_500_000_000, max(0, int(ram * 0.14)))
         if total_ubc <= 0:
@@ -1363,6 +1371,8 @@ class _PrefillRing:
             if not st.to_submit:
                 self.streams.popleft()
                 continue
+            if (not st.bound) and len(st.in_flight) >= st.max_unbound:
+                break
             buf = self.free.popleft()
             batch, n = st.to_submit.popleft()
             jobs = st.submit(batch, buf)
@@ -1376,13 +1386,15 @@ class _PrefillRing:
 class _RingStream:
     """One MoE layer's pending/in-flight batches attached to a `_PrefillRing`."""
 
-    __slots__ = ("ring", "to_submit", "in_flight", "submit")
+    __slots__ = ("ring", "to_submit", "in_flight", "submit", "bound", "max_unbound")
 
-    def __init__(self, ring: _PrefillRing, batches: list, submit_fn):
+    def __init__(self, ring: _PrefillRing, batches: list, submit_fn, *, max_unbound: int = 3):
         self.ring = ring
         self.to_submit: deque = deque(batches)
         self.in_flight: deque = deque()
         self.submit = submit_fn
+        self.bound: bool = False
+        self.max_unbound: int = max_unbound
 
     def cleanup(self) -> None:
         self.ring.unregister(self)
@@ -1745,7 +1757,8 @@ class _Bank:
             batches.append((batch, used))
 
         layer_quota = cache.layer_quota(akey)
-        ubc_env = os.environ.get("LAMQ_M5_PREFILL_UBC", "0").strip().lower()
+        ubc_default = "final" if sys.platform == "darwin" else "0"
+        ubc_env = os.environ.get("LAMQ_M5_PREFILL_UBC", ubc_default).strip().lower()
         use_ubc = (ubc_env == "1") or (ubc_env == "final" and is_final_window)
         ubc_quota = cache.ubc_layer_quota(akey) if use_ubc else 0
         fd_dir = self.fds[layer]
@@ -1900,7 +1913,8 @@ class _Bank:
         starts = self.file_offsets.get(layer)
         rates = self.rates[layer]
         fd_dir = self.fds[layer]
-        ubc_env = os.environ.get("LAMQ_M5_PREFILL_UBC", "0").strip().lower()
+        ubc_default = "final" if sys.platform == "darwin" else "0"
+        ubc_env = os.environ.get("LAMQ_M5_PREFILL_UBC", ubc_default).strip().lower()
         use_ubc = (ubc_env == "1") or (ubc_env == "final" and is_final_window)
         ubc_quota = cache.ubc_layer_quota(akey) if use_ubc else 0
         fd_ubc = self.ubc_fds.get(layer, fd_dir) if use_ubc else fd_dir
@@ -2036,6 +2050,41 @@ class _Bank:
                     if u_used + sz <= ubc_quota:
                         ubc_set.add(e)
                         u_used += sz
+
+            # Prune dead unrouted experts from unsubmitted batches before SSD reads are issued.
+            if rstream is not None:
+                if rstream.to_submit:
+                    pruned = deque()
+                    p_batch, p_used = [], 0
+                    for old_batch, _ in rstream.to_submit:
+                        for e_id, pos, _, sz in old_batch:
+                            if e_id not in exp_to_j:
+                                continue
+                            if p_used and p_used + sz > limit:
+                                pruned.append((p_batch, p_used))
+                                p_batch, p_used = [], 0
+                            p_batch.append((e_id, pos, p_used, sz))
+                            p_used += sz
+                    if p_batch:
+                        pruned.append((p_batch, p_used))
+                    rstream.to_submit = pruned
+                rstream.bound = True
+                ring.pump()
+            elif rstream is None and len(batches) > nb:
+                pruned_tail = []
+                p_batch, p_used = [], 0
+                for old_batch, _ in batches[nb:]:
+                    for e_id, pos, _, sz in old_batch:
+                        if e_id not in exp_to_j:
+                            continue
+                        if p_used and p_used + sz > limit:
+                            pruned_tail.append((p_batch, p_used))
+                            p_batch, p_used = [], 0
+                        p_batch.append((e_id, pos, p_used, sz))
+                        p_used += sz
+                if p_batch:
+                    pruned_tail.append((p_batch, p_used))
+                batches[nb:] = pruned_tail
 
             def load_stream(_experts, _counts):
                 def describe(subset, slab, words):
@@ -3000,20 +3049,18 @@ class _Decoder(_Linears):
                     new_window, new_state = new_window[-1], new_state[-1]
             state.cache[key], state.cache[p] = new_window, new_state
             return linear(z, p + "wo")
-        decay = (
-            decay_proj if decay_proj is not None else linear(x, p + "w_decay")
-        ).astype(mx.float32) + w[p + "decay.dt_bias"].astype(mx.float32)
-        g = -mx.exp(w[p + "decay.A_log"].astype(mx.float32)) * mx.logaddexp(decay, 0.0)
+        decay_raw = decay_proj if decay_proj is not None else linear(x, p + "w_decay")
+        beta_raw = beta_proj if beta_proj is not None else linear(x, p + "w_beta")
+        g, beta = _gdp_decay_beta_compiled(
+            decay_raw, beta_raw, w[p + "decay.dt_bias"], w[p + "decay.A_log"]
+        )
         if c.decay_floor is not None:
             g = mx.maximum(g, c.decay_floor)
-        beta = mx.sigmoid(
-            (beta_proj if beta_proj is not None else linear(x, p + "w_beta")).astype(
-                mx.float32
-            )
-        ).reshape(b, t, h, 3)
+        beta = beta.reshape(b, t, h, 3)
         # Project a wide block once, but advance convolution and the
-        # recurrent state in the same bounded slices as a short prefill.
-        width = max(4, state.mixer_chunk)
+        # recurrent state in 512-token slices so mpp_chunk_delta stays SLC-resident
+        # with zero intermediate contiguous slicing copies even when slab_m == 1024.
+        width = min(max(4, state.mixer_chunk), 512)
         parts = []
         for start in range(0, t, width):
             sl = slice(start, start + width)
@@ -5401,16 +5448,17 @@ class M5RuntimeMLX:
         limit = cache_bytes
         if limit is None:
             if preset == MAC_PRESET:
-                # Cap 24gb_mac at MAC_CACHE_BYTES so spine + MTP + 128K KV + Metal scratch
-                # stay comfortably below a 24 GB Mac's 19.07 GB working set without starving hot experts.
+                # Use MAC_CACHE_BYTES on 24 GiB Apple Silicon Macs so <=64K keeps hot experts
+                # warm in unified memory while recommend_arena_bytes trims safely at 128K/256K.
                 manifest_limit = (
                     (meta.get("presets") or {})
                     .get(preset, {})
                     .get("expert_cache_bytes")
                 )
-                if manifest_limit is not None:
-                    limit = min(int(manifest_limit), MAC_CACHE_BYTES)
-                elif meta["format"] in (FORMAT, "mistral5-nano-lamq-mixed-v1"):
+                if manifest_limit is not None or meta["format"] in (
+                    FORMAT,
+                    "mistral5-nano-lamq-mixed-v1",
+                ):
                     limit = MAC_CACHE_BYTES
                 else:
                     raise ValueError(f"unknown preset {preset}")
@@ -5637,6 +5685,8 @@ class M5RuntimeMLX:
                 getattr(self.target, "_native_target", None),
                 getattr(self.target, "_native_mtp", None),
             ),
+            min_wired_seq=8192,
+            wired_headroom_bytes=2_800_000_000,
         ):
             for start, end in spans:
                 if start > 0 and self.cache is not None:
@@ -5815,6 +5865,8 @@ class M5RuntimeMLX:
                 getattr(self.target, "_native_target", None),
                 getattr(self.mtp, "_native_mtp", None) if self.mtp is not None else None,
             ),
+            min_wired_seq=8192,
+            wired_headroom_bytes=2_800_000_000,
         ):
             for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
                 if start > cached and self.cache is not None:

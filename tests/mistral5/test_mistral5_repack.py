@@ -326,12 +326,34 @@ def test_repack_mixed_bf16_qkv_gate_and_mtp_draft_and_lm_head(monkeypatch):
     orig_v = draft_dec.weights["mtp_layers.0.attention.wv.weight"]
     dstats = repack_decoder_linears(draft_dec, is_draft=True, enable_repack=True)
     assert dstats["kv_fused"] == 1
-    assert dstats["lm6_native_packed"] == 1
-    assert "mtp_linear.weight" in draft_dec.lm6_native
+    if metal.mpp_enabled():
+        # On Apple Silicon MPP, default repacks mtp_linear to native MLX Q6_G64 (18.6 TFLOP/s, 0.30 ms kv_only).
+        assert dstats["repacked"] == 1
+        assert dstats["lm6_native_packed"] == 0
+        assert "mtp_linear.weight" in draft_dec.repacked
+    else:
+        assert dstats["lm6_native_packed"] == 1
+        assert "mtp_linear.weight" in draft_dec.lm6_native
     assert "mtp_linear.weight" not in draft_dec.packed
     dk, dv = call_fused(x, draft_dec.fused["mtp_layers.0.attention.kv"])
     assert _max_abs(dk, metal.plain(x, orig_k)) == 0.0
     assert _max_abs(dv, metal.plain(x, orig_v)) == 0.0
+
+    # Explicit LAMQ_M5_FUSED_LM6=1 still opts back into native lm6_native packing.
+    monkeypatch.setenv("LAMQ_M5_FUSED_LM6", "1")
+    draft_dec_lm6 = SimpleNamespace(
+        c=SimpleNamespace(mtp_layers=1),
+        draft=True,
+        packed={"mtp_linear.weight": p_lin},
+        weights={
+            "mtp_layers.0.attention.wk.weight": orig_k,
+            "mtp_layers.0.attention.wv.weight": orig_v,
+        },
+        tables={"lm6": tbl6},
+    )
+    dstats_lm6 = repack_decoder_linears(draft_dec_lm6, is_draft=True, enable_repack=True)
+    assert dstats_lm6["lm6_native_packed"] == 1
+    assert "mtp_linear.weight" in draft_dec_lm6.lm6_native
 
 
 def test_repack_disabled_preserves_packed():

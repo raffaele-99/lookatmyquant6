@@ -51,14 +51,16 @@ def mlx_prefill_wired_scope(
     *,
     total_seq: int = 0,
     native_engines: Iterable[Any] = (),
+    min_wired_seq: int = 49152,
+    wired_headroom_bytes: int = 0,
 ):
     """Hand off residency from Metal 4 queues to MLX during long prefills, then release before decode.
 
     Keeping MLX's wired limit active alongside `LamqMetalContext`'s `MTLResidencySet` double-counts
     shared `newBufferWithBytesNoCopy` weight pages on unified-memory Macs, causing OOMs or residency
-    thrashing. Detaching Metal 4 residency sets on entry and scoping `set_wired_limit` to deep
-    contexts (`>= 48K` tokens) keeps 64K-256K prefills swap-free while preserving OS page cache
-    residency (e.g. `ple_ngram.bin`) at 4K-32K and keeping Metal 4 decode at peak speed.
+    thrashing. Detaching Metal 4 residency sets on entry and scoping `set_wired_limit` to sequences
+    `>= min_wired_seq` keeps long prefills swap-free while reserving `wired_headroom_bytes` for
+    XNU UBC file cache and keeping Metal 4 decode at peak speed.
     """
     if length < 256:
         yield
@@ -69,15 +71,16 @@ def mlx_prefill_wired_scope(
                 eng.suspend_residency()
             except Exception:
                 pass
-    if max(int(length), int(total_seq)) < 49152:
+    if max(int(length), int(total_seq)) < int(min_wired_seq):
         yield
         return
     prev_wired = None
     try:
         ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
-        if ws > 0 and hasattr(mx, "set_wired_limit"):
+        wired_cap = max(0, ws - max(0, int(wired_headroom_bytes)))
+        if wired_cap > 0 and hasattr(mx, "set_wired_limit"):
             mx.clear_cache()
-            prev_wired = mx.set_wired_limit(ws)
+            prev_wired = mx.set_wired_limit(wired_cap)
     except Exception:
         prev_wired = None
     try:

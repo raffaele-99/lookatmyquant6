@@ -1122,6 +1122,11 @@ def test_sprint14_multi_match_sais_grafting_and_dinkelbach():
     tau_cal = pol.tau_chain(2)
     assert 0.34 <= tau_cal <= 0.62
 
+    # Outlier warmup spike (e.g. 90 ms single cold-residency step) must be clamped and not poison _ema_draft_ms.
+    pol_out = DinkelbachStoppingPolicy(base_steps=3, max_steps=6, ctx_len=16384, tau_ceil=0.52)
+    pol_out.record_cycle(verify_t=4, emitted=3.0, cycle_ms=140.0, verify_ms=50.0, draft_steps=1, draft_ms=90.0)
+    assert pol_out._ema_draft_ms < 5.0
+
     # 3. End-to-end Mid-Tree SA-IS Grafting bit-exactness on EchoPatternRuntime!
     # Prompt has [10, 11, 12, 13, 50, 51, 52, 53, 54], plus a more recent [10, 11, 12, 13, 77]
     # so root SAM proposes 77, MTP rejects 77 and drafts d_1=50 -> graft finds [10,11,12,13,50] -> grafts [51,52,53]!

@@ -45,7 +45,7 @@ Choose a [residency preset](cli.md#model-and-memory) for the available unified m
 |---|---|---|
 | `auto` (default) | Selected from Mac RAM | All Macs |
 | `all` | Full model resident | 36 GB or more |
-| `24gb_mac` | 8.8 GB cap | 24 GB |
+| `24gb_mac` | 11.0 GB cap (trimmed above 64K) | 24 GB |
 | `16gb` | 9.5 GB | 16 GB |
 | `12gb` | 6.5 GB | 12 GB or less |
 

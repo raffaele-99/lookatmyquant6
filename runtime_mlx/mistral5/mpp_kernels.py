@@ -503,6 +503,174 @@ def mpp_moe_projection(
     )[0]
 
 
+@lru_cache(maxsize=8)
+def _mpp_trellis_unpack_f16_kernel(down: bool, rows: int, n: int, rows_per_tg: int):
+    """SRAM `tg_lut[4096]` pre-scaled trellis unpack for hot MoE experts -> `(rows, n)` FP16."""
+    start = f"{n}u * (({rows}u * width + 255u) / 256u) + {n // 2}u" if down else "0u"
+    tail_mask = "if (!c8) bits &= (1u << width) - 1u;" if n % 128 else ""
+    c_row = n // 8
+    src = f"""
+        constexpr uint ROWS = {rows}u, N = {n}u, C_ROW = {c_row}u, RPT = {rows_per_tg}u, NT = 256u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint tg = threadgroup_position_in_grid.x;
+        uint r_start = tg * RPT;
+        if (r_start >= ROWS) return;
+        uint r_end = min(r_start + RPT, ROWS);
+
+        uint e = ids[0];
+        uint r = rates[e], width = 8u + 2u * r;
+        uint stride = ({n}u * width + 255u) / 256u;
+        auto raw = slab + ulong(blocks[e]) * 4ul + {start};
+        auto scale = reinterpret_cast<const device half*>(raw + ulong(ROWS) * stride);
+        auto delta = shifts + 8u * r;
+        uint d0 = uint(delta[0]), d1 = uint(delta[1]), d2 = uint(delta[2]), d3 = uint(delta[3]);
+        uint d4 = uint(delta[4]), d5 = uint(delta[5]), d6 = uint(delta[6]), d7 = uint(delta[7]);
+
+        threadgroup half tg_lut[4096];
+        const device half4* lut_src = reinterpret_cast<const device half4*>(book + 4096u * r);
+        threadgroup half4* lut_dst = reinterpret_cast<threadgroup half4*>(tg_lut);
+        for (uint i = tid; i < 1024u; i += NT) lut_dst[i] = lut_src[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint tot_work = (r_end - r_start) * C_ROW;
+        for (uint idx = tid; idx < tot_work; idx += NT) {{
+            uint rl = idx / C_ROW;
+            uint c8 = idx - rl * C_ROW;
+            uint row = r_start + rl;
+            auto row_data = raw + ulong(row) * stride;
+            uint bit = (C_ROW - 1u - c8) * width;
+            uint wj = bit >> 5u, off = bit & 31u;
+            uint lo = row_data[wj], hi = wj + 1u < stride ? row_data[wj + 1u] : 0u;
+            uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+            {tail_mask}
+            half sc = scale[row];
+            device half4* dst = reinterpret_cast<device half4*>(w_out + ulong(row) * N + c8 * 8u);
+            dst[0] = half4(tg_lut[(bits>>d0)&4095u], tg_lut[(bits>>d1)&4095u], tg_lut[(bits>>d2)&4095u], tg_lut[(bits>>d3)&4095u]) * sc;
+            dst[1] = half4(tg_lut[(bits>>d4)&4095u], tg_lut[(bits>>d5)&4095u], tg_lut[(bits>>d6)&4095u], tg_lut[(bits>>d7)&4095u]) * sc;
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"nano_mpp_tgl_u_f16_d{int(down)}_r{rows}_n{n}_rpt{rows_per_tg}",
+        input_names=["slab", "blocks", "rates", "shifts", "ids", "book"],
+        output_names=["w_out"],
+        compile_options={"math_mode": "fast"},
+        source=src,
+    )
+
+
+@lru_cache(None)
+def _relu2_quant_hadamard4096_f16_2d_kernel():
+    """Fused clamped ReLU^2 + E4M3 quantization + 1-barrier 4096 FWHT on `(H, 4096)` FP16."""
+    return mx.fast.metal_kernel(
+        name="nano_mpp_r2_qhad4096_f16_2d",
+        input_names=["prod", "signs"],
+        output_names=["out"],
+        compile_options={"math_mode": "fast"},
+        source="""
+        uint row = threadgroup_position_in_grid.x;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, sg = tid >> 5u;
+        ulong base = ulong(row) * 4096ul;
+        threadgroup float tg[4096];
+        #pragma unroll
+        for (uint blk = 0u; blk < 4u; ++blk) {
+            uint idx4 = (blk * 256u + tid) * 4u;
+            float4 raw_a = float4(bfloat4(float4(*(const device half4*)(prod + base + idx4))));
+            float4 rv = float4(bfloat4(16.0f * tanh(clamp(raw_a * (1.0f / 16.0f), -10.0f, 10.0f))));
+            float4 fv = float4(bfloat4(max(rv, float4(0.0f)) * max(rv, float4(0.0f))));
+            float4 sg4 = *(const device float4*)(signs + idx4);
+            float m4 = max(max(fv.x, fv.y), max(fv.z, fv.w));
+            m4 = max(m4, simd_shuffle_xor(m4, 1u));
+            m4 = max(m4, simd_shuffle_xor(m4, 2u));
+            m4 = max(m4, simd_shuffle_xor(m4, 4u));
+            float peak = m4 * (1.0f / 448.0f);
+            float s = as_type<float>((as_type<uint>(peak) + 0x7fffffu) & 0x7f800000u);
+            float min_step = (s == 0.0f) ? 1.0f : (s * (1.0f / 512.0f));
+            float4 st4 = max(
+                float4(
+                    as_type<float>(as_type<uint>(fv.x) & 0x7f800000u),
+                    as_type<float>(as_type<uint>(fv.y) & 0x7f800000u),
+                    as_type<float>(as_type<uint>(fv.z) & 0x7f800000u),
+                    as_type<float>(as_type<uint>(fv.w) & 0x7f800000u)
+                ) * 0.125f,
+                float4(min_step)
+            );
+            float4 inv4 = float4(
+                as_type<float>(0x7f000000u - as_type<uint>(st4.x)),
+                as_type<float>(0x7f000000u - as_type<uint>(st4.y)),
+                as_type<float>(0x7f000000u - as_type<uint>(st4.z)),
+                as_type<float>(0x7f000000u - as_type<uint>(st4.w))
+            );
+            float4 qv = (rint(fv * inv4) * st4) * sg4;
+            float a0 = qv.x + qv.y, a1 = qv.x - qv.y;
+            float a2 = qv.z + qv.w, a3 = qv.z - qv.w;
+            qv = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+            #pragma unroll
+            for (uint st = 1u; st < 32u; st *= 2u) {
+                float4 o = simd_shuffle_xor(qv, ushort(st));
+                qv = o + ((lane & st) ? -qv : qv);
+            }
+            *(threadgroup float4*)(tg + idx4) = qv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        constexpr float inv_sq = 0.015625f;
+        #pragma unroll
+        for (uint p = 0u; p < 4u; ++p) {
+            uint col4 = (p * 8u + sg) * 4u;
+            uint idx4 = lane * 128u + col4;
+            float4 qv = *(const threadgroup float4*)(tg + idx4);
+            #pragma unroll
+            for (uint st = 1u; st < 32u; st *= 2u) {
+                float4 o = simd_shuffle_xor(qv, ushort(st));
+                qv = o + ((lane & st) ? -qv : qv);
+            }
+            *(device half4*)(out + base + idx4) = half4(clamp(qv * inv_sq, -65504.0f, 65504.0f));
+        }
+        """,
+    )
+
+
+def mpp_moe_unpack_hot_f16(
+    slab: mx.array,
+    blocks: mx.array,
+    rates: mx.array,
+    shifts: mx.array,
+    e_id: mx.array,
+    book16: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Unpack one mixed-rate MoE expert's pre-scaled `(W1, W2)` into FP16 via 8 KiB SRAM `tg_lut`."""
+    ku1 = _mpp_trellis_unpack_f16_kernel(False, 4096, 768, 128)
+    ku2 = _mpp_trellis_unpack_f16_kernel(True, 768, 4096, 32)
+    args = [slab, blocks, rates, shifts, e_id, book16]
+    w1 = ku1(
+        inputs=args,
+        grid=((4096 // 128) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(4096, 768)],
+        output_dtypes=[mx.float16],
+    )[0]
+    w2 = ku2(
+        inputs=args,
+        grid=((768 // 32) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(768, 4096)],
+        output_dtypes=[mx.float16],
+    )[0]
+    return w1, w2
+
+
+def mpp_relu2_quant_hadamard4096_f16_2d(prod: mx.array, signs: mx.array) -> mx.array:
+    """Apply fused clamped ReLU^2 + E4M3 quantization + 4096 FWHT on `(H, 4096)` FP16."""
+    h = int(prod.shape[0])
+    return _relu2_quant_hadamard4096_f16_2d_kernel()(
+        inputs=[prod, signs],
+        grid=(h * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(h, 4096)],
+        output_dtypes=[mx.float16],
+    )[0]
+
+
 # ---------------------------------------------------------------------------
 # Direct Metal 4 NAX Fused LM6 Prefill GEMM (Zero BF16 DRAM Materialisation)
 # ---------------------------------------------------------------------------

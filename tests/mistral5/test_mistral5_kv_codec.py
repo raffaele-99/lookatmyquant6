@@ -241,8 +241,13 @@ def test_context_aware_arena_and_expert_window():
     class _DummyCache:
         capacity = 11_000_000_000
 
-    assert expert_window(512, _DummyCache(), prompt_len=65536) == 16384
-    assert expert_window(512, _DummyCache(), prompt_len=131072) == 16384
+    from runtime_mlx.mistral5.metal_kernels import mpp_enabled
+
+    exp_32k_to_128k = 32768 if mpp_enabled() else 16384
+    assert expert_window(512, _DummyCache(), prompt_len=16384) == 16384
+    assert expert_window(512, _DummyCache(), prompt_len=65536) == exp_32k_to_128k
+    assert expert_window(512, _DummyCache(), prompt_len=131072) == exp_32k_to_128k
+    assert expert_window(512, _DummyCache(), prompt_len=262144) == 16384
     assert expert_window(512, _DummyCache(), prompt_len=1048576) == 8192
 
 

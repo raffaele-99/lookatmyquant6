@@ -338,21 +338,72 @@ def test_round3_inplace_kv_append_cow_and_packed_qkv_conv_residual_write():
         mx.eval(r_ref, r_got)
         assert bool(mx.array_equal(r_ref, r_got).item())
 
-    # 4. _PrefillRing FIFO layer priority & immediate cross-layer handoff
-    bufs = [mx.zeros((4,), mx.uint32) for _ in range(3)]
+    # 4. _PrefillRing FIFO layer priority, unbound cap, & immediate cross-layer handoff
+    bufs = [mx.zeros((4,), mx.uint32) for _ in range(4)]
     ring = _PrefillRing(bufs)
     order_log = []
-    s0 = _RingStream(ring, [("L0_b0", 1), ("L0_b1", 1), ("L0_b2", 1), ("L0_b3", 1)], lambda b, _: order_log.append(b) or [])
-    s1 = _RingStream(ring, [("L1_b0", 1), ("L1_b1", 1)], lambda b, _: order_log.append(b) or [])
+    s0 = _RingStream(ring, [("L0_b0", 1), ("L0_b1", 1), ("L0_b2", 1), ("L0_b3", 1)], lambda b, _: order_log.append(b) or [], max_unbound=2)
+    s1 = _RingStream(ring, [("L1_b0", 1), ("L1_b1", 1)], lambda b, _: order_log.append(b) or [], max_unbound=2)
     ring.register(s0)
     ring.register(s1)
-    assert order_log == ["L0_b0", "L0_b1", "L0_b2"]
+    # Unbound stream stops at max_unbound=2 so bind() can prune dead experts from remaining batches.
+    assert order_log == ["L0_b0", "L0_b1"]
+    s0.bound = True
+    ring.pump()
+    assert order_log == ["L0_b0", "L0_b1", "L0_b2", "L0_b3"]
     _, _, b0, _ = s0.in_flight.popleft()
     ring.release(b0)
-    assert order_log == ["L0_b0", "L0_b1", "L0_b2", "L0_b3"]
-    _, _, b1, _ = s0.in_flight.popleft()
-    ring.release(b1)
     assert order_log == ["L0_b0", "L0_b1", "L0_b2", "L0_b3", "L1_b0"]
     s0.cleanup()
     s1.cleanup()
-    assert len(ring.free) == 3
+    assert len(ring.free) == 4
+
+
+def test_mpp_hot_expert_sram_unpack_parity():
+    """Verify 8 KiB SRAM tg_lut[4096] pre-scaled FP16 unpack + relu2_qhad4096 matches fused MPP."""
+    from runtime_mlx.mistral5.mpp_kernels import (
+        mpp_enabled,
+        mpp_moe_projection,
+        mpp_moe_unpack_hot_f16,
+        mpp_relu2_quant_hadamard4096_f16_2d,
+        quant_hadamard4096_f16,
+    )
+
+    if not mpp_enabled() or mx.default_device() != mx.gpu:
+        return
+    rng = np.random.default_rng(77)
+    n_words = metal.expert_bytes(768, 4096, "rtr2") // 4
+    slab = mx.array(rng.integers(0, 1 << 32, size=n_words, dtype=np.uint32))
+    # Populate valid small finite scales at the tail of W1 (4096x768) and W2 (768x4096) in the packed expert record.
+    w1_stride = (768 * 16 + 255) // 256  # rtr2 = rate 4 -> width = 8 + 2*4 = 16
+    w2_start = 4096 * w1_stride + 4096 // 2
+    w2_stride = (4096 * 16 + 255) // 256
+    slab_np = np.asarray(slab).copy()
+    sc1_f16 = np.full(4096, 0.05, dtype=np.float16).view(np.uint32)
+    sc2_f16 = np.full(768, 0.05, dtype=np.float16).view(np.uint32)
+    slab_np[4096 * w1_stride : 4096 * w1_stride + sc1_f16.size] = sc1_f16
+    slab_np[w2_start + 768 * w2_stride : w2_start + 768 * w2_stride + sc2_f16.size] = sc2_f16
+    slab = mx.array(slab_np, mx.uint32)
+
+    blocks = mx.array([0], mx.uint32)
+    rates = mx.array([4], mx.uint8)  # rtr2 -> MIXED_RATES index 4, width=16
+    shifts = metal.mixed_shifts()
+    e_id = mx.array([0], mx.uint32)
+    book16 = mx.array(rng.normal(0.0, 0.25, size=(7, 4096)).astype(np.float16))
+    signs4096 = metal._signs(4096, 0)
+    z = mx.array(rng.normal(0.0, 0.2, size=(1, 256, 768)).astype(np.float16))
+    mx.eval(slab, blocks, rates, shifts, e_id, book16, signs4096, z)
+
+    args = [slab, blocks, rates, shifts, e_id]
+    y1_ref = mpp_moe_projection(z, args, book16, "mixed", False, 4096, 768, False)
+    z2_ref = quant_hadamard4096_f16(y1_ref, signs4096)
+    y2_ref = mpp_moe_projection(z2_ref, args, book16, "mixed", True, 768, 4096, False)[0]
+
+    w1, w2 = mpp_moe_unpack_hot_f16(slab, blocks, rates, shifts, e_id, book16)
+    p1 = mx.matmul(z[0], w1.T)
+    z2_got = mpp_relu2_quant_hadamard4096_f16_2d(p1, signs4096)
+    y2_got = mx.matmul(z2_got, w2.T).astype(mx.bfloat16)
+    mx.eval(y2_ref, y2_got)
+    a, b = y2_ref.astype(mx.float32).reshape(-1), y2_got.astype(mx.float32).reshape(-1)
+    cos = float((mx.sum(a * b) / (mx.sqrt(mx.sum(a * a)) * mx.sqrt(mx.sum(b * b)) + 1e-12)).item())
+    assert cos > 0.9999, f"Hot expert SRAM unpack parity cos={cos}"

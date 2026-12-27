@@ -118,8 +118,13 @@ def cert5p1_enabled() -> bool:
 
 
 def fused_lm6_enabled() -> bool:
-    """Return True if zero-Q6-bloat native multi-seed fused `LM6` is enabled (`LAMQ_M5_FUSED_LM6`, default 1)."""
-    return _parse_bool_env("LAMQ_M5_FUSED_LM6", True)
+    """Return True if zero-Q6-bloat native multi-seed fused `LM6` is enabled (`LAMQ_M5_FUSED_LM6`).
+
+    Defaults to False when Apple Silicon Metal 4 MPP is available so spine and MTP `lm6`
+    projections repack to native MLX `Q6_G64` (18.6 TFLOP/s prefill, zero 4-seed RHT
+    rotation, and 0.30 ms native `kv_only_step`). Set `LAMQ_M5_FUSED_LM6=1` to opt back in.
+    """
+    return _parse_bool_env("LAMQ_M5_FUSED_LM6", not metal.mpp_enabled())
 
 
 def default_gpu_embed_rows(vocab_size: int | None = None, *, ram_bytes: int | None = None) -> int:

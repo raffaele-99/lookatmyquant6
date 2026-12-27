@@ -212,16 +212,19 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 #### Compiled Decode and Prefill
 
 - Past 2K, sparse decode keeps GDP, MoE, DSA, and pinned MTP layers compiled through 256K tokens.
-- `_layers_pebble` streams 512-token activation slabs across 16,384-token expert windows with depth-2 pipelining.
-  A continuous FIFO cross-layer staging ring (`_PrefillRing`) overlaps eager SSD reads across consecutive MoE layers.
-  Prefill hoists `BF12-Exact` dequantisation once per layer and scopes `mx.eval` to active layer keys.
-  Prefill wraps prompt loops in `mlx_prefill_wired_scope` and caps the MLX buffer cache at `256 MiB` on 24 GB Macs.
-- `common/weight_codecs.py` and `repack.py` use fused FP32 `LM6` for spine and MTP matrices.
-  Router GEMV uses 4-simdgroup `BF12-Exact` blocks.
+- `_layers_pebble` streams 512-token activation slabs across 16,384-token windows, or 32,768-token windows at 32K to 128K on MPP.
+  A FIFO staging ring (`_PrefillRing`) caps unbound eager reads at three batches and prunes unrouted experts upon binding.
+  Final-window prefill seeds high-density non-resident experts into the bounded macOS page cache at zero extra SSD bandwidth.
+  Prefill hoists `BF12-Exact` dequantisation once per layer, compiles GDP decay and beta ops, and scopes `mx.eval`.
+  Prefill wraps prompt loops in `mlx_prefill_wired_scope` from 8K upward with 2.8 GB headroom for OS file cache.
+- On M5 and M6 MPP, `repack.py` repacks `lm6` spine and MTP matrices to native MLX `Q6_G64`.
+  This removes four-seed Hadamard rotations during prefill and reduces native `kv_only_step` latency to 0.3 ms.
+  Non-MPP Macs retain zero-bloat fused FP32 `LM6`, and router GEMV uses 4-simdgroup `BF12-Exact` blocks.
   Single-pass `Cert5p1` bounds prune `lm_head` for `B=1..8`.
-- On M5 and M6, `mpp_kernels.py` runs direct NAX `LM6` prefill with `128×8` tiling on `qkv_gate`.
-  Mixed MoE prefill pre-rotates token latents once per window, sorts buckets by rate, and pipelines accumulation asynchronously.
-  High-occupancy MoE buckets use asymmetric `32×256` NAX tiles and a single-barrier vectorised 4096-point Hadamard transform.
+- On M5 and M6, mixed MoE prefill pre-rotates token latents once per window and groups buckets by rate.
+  Default permutation combine uses an 8 MiB SLC-pinned batch budget with depth-2 asynchronous evaluation and zero-gather full tiles.
+  High-occupancy buckets use asymmetric `32×256` NAX tiles and a single-barrier vectorised 4096-point Hadamard transform.
+  In 32K windows, experts with at least 768 tokens unpack once through an 8 KiB SRAM table into FP16 matmuls.
   Zero-copy strided `bfloat4` convolution and `bfloat4` residual writes remove intermediate prefill buffer copies.
 - `_arena_ring.c` and `arena_ring.py` manage zero-copy slot admission, eight priority `pread` workers, and stall-weighted layer quotas.
   Priority-0 cold misses coalesce adjacent file runs via `preadv`, and Priority-1 reads sort by offset with `F_RDADVISE` hints.
@@ -246,7 +249,7 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 - Prefill appends FP8 KV and indexer tensors in-place via a fused Metal kernel with one batched command-buffer barrier per layer.
 - `metal_kernels.py` and `mpp_kernels.py` share one KV head across 16 query heads for `T=1..8`.
   Sparse MQA prefill uses `64×16×128` QK and `16×128×64` PV tiles with FP32 score staging.
-  The MPP FlashIndexer uses one threadgroup per key block, cooperative `cT.store`, and 512-token query chunks during prefill.
+  The MPP FlashIndexer engages at 2,560 keys using one threadgroup per key block, cooperative `cT.store`, and 512-token chunks.
 - `kv_codec.py`, `live_indexer.py`, and `live_kv.py` use a 4,096-slot GPU LRU for `LiveSympQE8KV` and `LiveSchurChol4KV`.
   The indexer keeps raw FP8 keys through 256K and switches to `LiveSplitPlaneIndexer` at 384K.
 - `speculative.py` and `_string_automata.c` combine multi-branch SA-IS lookup with mid-tree grafting.

@@ -2040,17 +2040,35 @@ def _prefill(
     total_ram = apple_silicon_memory_bytes()
     n_routes = n_tokens * top
     perm_bytes = n_routes * dim * 2
-    # Single-pass PERM_HYB (off by default on <=28 GiB Macs where decoupled per-buffer acc flush avoids 500 MB concat spikes).
+    # Single-pass PERM_HYB: default ON on >18 GiB Apple Silicon MPP Macs where SLC-pinned
+    # budget=8 MiB + depth-2 async eval avoids acc.at.add serialization and DRAM roundtrips.
+    perm_hyb_default = "1" if (mpp and total_ram > (18 << 30)) else "0"
     use_perm_hyb = (
         fused_sum
+        and slab_sizes is not None
+        and norm_w is not None
         and dim == 768
         and top <= 16
         and out_dtype == mx.bfloat16
         and abs(norm_eps - 1e-5) < 1e-12
         and total_ram > (18 << 30)
-        and perm_bytes <= (260 << 20)
-        and os.environ.get("LAMQ_M5_PERM_HYB", "0") == "1"
+        and perm_bytes <= (520 << 20)
+        and os.environ.get("LAMQ_M5_PERM_HYB", perm_hyb_default) == "1"
     )
+    hot_unpack_default = "1" if n_tokens >= 24576 else "0"
+    use_hot_unpack = (
+        mpp
+        and can_trellis_global
+        and use_perm_hyb
+        and rate == "mixed"
+        and not offsets
+        and os.environ.get("LAMQ_M5_MOE_HOT_UNPACK", hot_unpack_default) != "0"
+    )
+    hot_thresh = int(os.environ.get("LAMQ_M5_MOE_HOT_THRESH", "768"))
+    hot_chunk = 1024
+    hot_book16 = table.astype(mx.float16) if use_hot_unpack else None
+    hot_shifts = mixed_shifts() if use_hot_unpack else None
+    hot_signs4096 = _signs(4096, 0) if use_hot_unpack else None
     use_sram512 = (
         mpp
         and can_trellis_global
@@ -2072,11 +2090,60 @@ def _prefill(
         trellis = can_trellis_global and not isinstance(bank, (dict, list))
         src_x = x_rot if (trellis and x_rot is not None) else x
         pre_rot = trellis and (x_rot is not None)
-        # Split hot experts: peel exact full 512-token chunks when SRAM unpack-once is eligible,
-        # and keep remaining >256 tails in <=256 chunks so peak activations stay bounded.
         sizes = counts[subset]
-        indices = np.arange(len(subset))
         starts = bases[subset]
+        # Hot-expert fast path: unpack W1/W2 ONCE via 8 KiB SRAM tg_lut[4096] and run native
+        # 19 TFLOP/s FP16 NAX mx.matmul with zero padding across exact token counts >= hot_thresh.
+        prev_hot = None
+        if (
+            use_hot_unpack
+            and trellis
+            and pre_rot
+            and isinstance(bank, tuple)
+            and len(bank) >= 3
+            and len(sizes) > 0
+            and int(sizes.max()) >= hot_thresh
+        ):
+            from .mpp_kernels import mpp_moe_unpack_hot_f16, mpp_relu2_quant_hadamard4096_f16_2d
+
+            hot_mask = sizes >= hot_thresh
+            slab_b, blocks_b, rates_b = bank[0], bank[1], bank[2]
+            for li in np.flatnonzero(hot_mask):
+                h_cnt = int(sizes[li])
+                st_i = int(starts[li])
+                sl = order[st_i : st_i + h_cnt].astype(np.int32)
+                e_arr = mx.array([int(refs[li])], mx.uint32)
+                w1, w2 = mpp_moe_unpack_hot_f16(
+                    slab_b, blocks_b, rates_b, hot_shifts, e_arr, hot_book16
+                )
+                for s0 in range(0, h_cnt, hot_chunk):
+                    s1 = min(s0 + hot_chunk, h_cnt)
+                    sl_c = sl[s0:s1]
+                    xe = src_x[mx.array(sl_c // top, mx.int32)]
+                    p1 = mx.matmul(xe, w1.T)
+                    z2 = mpp_relu2_quant_hadamard4096_f16_2d(p1, hot_signs4096)
+                    o = mx.matmul(z2, w2.T).astype(mx.bfloat16)
+                    mx.async_eval(o)
+                    if prev_hot is not None:
+                        mx.eval(prev_hot)
+                    prev_hot = o
+                    outputs.append(o)
+                    restore.append(sl_c)
+                del w1, w2
+            cold_mask = ~hot_mask
+            if not bool(cold_mask.any()):
+                if prev_hot is not None:
+                    mx.eval(prev_hot)
+                    prev_hot = None
+                del bank
+                continue
+            subset = subset[cold_mask]
+            refs = refs[cold_mask]
+            sizes = counts[subset]
+            starts = bases[subset]
+        # Split remaining experts: peel exact full 512-token chunks when SRAM unpack-once is eligible,
+        # and keep remaining >256 tails in <=256 chunks so peak activations stay bounded.
+        indices = np.arange(len(subset))
         if trellis and sizes.max() > 256:
             if use_sram512 and sizes.max() >= 512:
                 idx_list, st_list, sz_list = [], [], []
@@ -2116,6 +2183,7 @@ def _prefill(
         buf_slots = []
         buf_act_bytes = 0
         prev_acc = None
+        prev_perm_bufs = [prev_hot] if prev_hot is not None else None
         while start < len(indices):
             high = int(sizes[by_count[start]])
             if trellis and mpp:
@@ -2139,8 +2207,11 @@ def _prefill(
             if gemv and high <= 4:
                 hits = 4
             # Bound live intermediate activations and both decoded matrices.
+            # On MPP + PERM_HYB, 8 MiB keeps W1/W2 intermediates (y1+z2) inside Apple Silicon SLC.
             budget = (
-                32
+                8
+                if (fused and mpp and use_perm_hyb)
+                else 32
                 if (fused and slab_sizes is not None)
                 else 40
                 if fused
@@ -2206,11 +2277,21 @@ def _prefill(
                     fused=fused,
                     pre_rotated=pre_rot,
                 )
-                valid_rows = mx.array(np.flatnonzero(valid), mx.int32)
-                packed = out.reshape(-1, dim)[valid_rows]
-                vslots = slots[valid]
+                if int(sizes[group].min()) == hits:
+                    packed = out.reshape(-1, dim)
+                    vslots = slots.reshape(-1)
+                else:
+                    valid_rows = mx.array(np.flatnonzero(valid), mx.int32)
+                    packed = out.reshape(-1, dim)[valid_rows]
+                    vslots = slots[valid]
             buf_act_bytes += len(group) * hits * inter * 4
-            act_cap = (32 << 20) if load is not None else (64 << 20)
+            act_cap = (
+                (8 << 20)
+                if (fused and mpp and use_perm_hyb)
+                else (32 << 20)
+                if load is not None
+                else (64 << 20)
+            )
             # Always decouple `mx.eval(*buf_outputs)` from `acc` so expert GEMMs run parallel
             # without serializing on `acc.at[].add` inside the group loop!
             buf_outputs.append(packed)
@@ -2231,6 +2312,13 @@ def _prefill(
                     prev_acc = acc
                     del cat_p, cat_s, tok_idx, w_sel
                     buf_outputs, buf_slots = [], []
+                elif use_perm_hyb:
+                    mx.async_eval(*buf_outputs)
+                    if prev_perm_bufs is not None:
+                        mx.eval(*prev_perm_bufs)
+                    prev_perm_bufs = buf_outputs
+                    outputs.extend(buf_outputs)
+                    buf_outputs = []
                 else:
                     mx.eval(*buf_outputs)
                     outputs.extend(buf_outputs)
@@ -2248,12 +2336,19 @@ def _prefill(
                 prev_acc = None
                 del cat_p, cat_s, tok_idx, w_sel
             else:
+                mx.async_eval(*buf_outputs)
+                if prev_perm_bufs is not None:
+                    mx.eval(*prev_perm_bufs)
+                    prev_perm_bufs = None
                 mx.eval(*buf_outputs)
                 outputs.extend(buf_outputs)
             buf_outputs, buf_slots = [], []
         elif prev_acc is not None:
             mx.eval(prev_acc)
             prev_acc = None
+        elif prev_perm_bufs is not None:
+            mx.eval(*prev_perm_bufs)
+            prev_perm_bufs = None
         # Release the last streaming slab before allocating the unsorted output.
         del bank, data
     if x_rot is not None:
@@ -2270,16 +2365,13 @@ def _prefill(
         del outputs
         if slab_sizes is not None and norm_w is not None:
             z_full = weighted_sum_rmsnorm_perm(packed_all, inv_perm, weights, norm_w)
-            mx.eval(z_full)
-            del packed_all, inv_perm
             z_slabs = []
             pos0 = 0
             for m_len in slab_sizes:
-                z_sl = mx.contiguous(z_full[pos0 : pos0 + m_len][None])
-                mx.eval(z_sl)
-                z_slabs.append(z_sl)
+                z_slabs.append(mx.contiguous(z_full[pos0 : pos0 + m_len][None]))
                 pos0 += m_len
-            del z_full
+            mx.eval(*z_slabs)
+            del z_full, packed_all, inv_perm
             return z_slabs
         res = weighted_sum_rmsnorm_perm(packed_all, inv_perm, weights, None)
         mx.eval(res)
@@ -8179,7 +8271,7 @@ def index_topk(q, keys, weights, position, topk, *, cursor=None, tree_mask=None)
         and h <= 16
         and (64 % h == 0)
         and topk <= 2048
-        and n >= 8192
+        and n >= 2560
         and (not fp8 or k_args[1].shape[-1] == 1)
         and os.environ.get("LAMQ_M5_TILED_INDEXER", "1") != "0"
     )

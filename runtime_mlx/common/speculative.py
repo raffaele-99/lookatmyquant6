@@ -230,7 +230,7 @@ class DinkelbachStoppingPolicy:
         )
         self._ema_emit: float = 0.0
         self._ema_cycle_ms: float = 0.0
-        self._ema_draft_ms: float = 4.0
+        self._ema_draft_ms: float = 2.5
         self._samples: int = 0
         # Per-T verify latency EMAs to estimate empirical marginal dC_verify(T)
         self._verify_ms_by_t: dict[int, float] = {}
@@ -375,7 +375,9 @@ class DinkelbachStoppingPolicy:
         self._samples += 1
         if draft_steps > 0 and draft_ms > 0.0:
             step_ms = draft_ms / float(draft_steps)
-            self._ema_draft_ms = 0.8 * self._ema_draft_ms + 0.2 * step_ms
+            # Clamp one-off cold-residency warmup spikes so a single outlier cannot poison tau_chain.
+            step_cap = max(12.0, self._ema_draft_ms * 3.0)
+            self._ema_draft_ms = 0.8 * self._ema_draft_ms + 0.2 * min(step_ms, step_cap)
         if accepted is not None and pred_acc is not None and pred_acc > 0.0:
             a_cal = 0.18
             self._ema_acc_obs = (1.0 - a_cal) * self._ema_acc_obs + a_cal * float(accepted)

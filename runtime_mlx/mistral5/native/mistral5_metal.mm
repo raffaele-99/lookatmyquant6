@@ -624,7 +624,7 @@ static inline void enc_rotate_bf16_to_f32(
 static inline uint32_t m5_nax8_min_t() {
     static const uint32_t v = []() -> uint32_t {
         const char *e = getenv("LAMQ_M5_NAX8_MIN_T");
-        if (!e || !e[0]) return 7u;
+        if (!e || !e[0]) return 8u;
         int x = atoi(e);
         return (x <= 0) ? 99u : (uint32_t)x;
     }();

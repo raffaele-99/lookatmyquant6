@@ -36,9 +36,9 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 
 | Parameter | <= 28 GiB RAM (24 GB Mac) | > 28 GiB RAM (32 GB+ Mac) | Override |
 |---|---|---|---|
-| Expert residency preset | `24gb_mac` (8.8 GB cap) / `16gb` (16 GB Mac) | `all` (36 GB+) / `24gb_mac` | `--preset`, `--cache-gb` |
+| Expert residency preset | `24gb_mac` (11.0 GB cap) / `16gb` (16 GB Mac) | `all` (36 GB+) / `24gb_mac` | `--preset`, `--cache-gb` |
 | GPU hot-embed cache | `16,384` rows (`96 MiB`) | `65,536` rows (`384 MiB`) | `LAMQ_M5_GPU_EMBED_ROWS` |
-| Prefill expert window | `16,384` tokens (pebbled) | `16,384` tokens (pebbled) | `--prefill-chunk N` |
+| Prefill expert window | `16,384` tokens (`32,768` at 32K–128K on MPP) | `16,384` tokens (`32,768` at 32K–128K on MPP) | `--prefill-chunk N`, `LAMQ_M5_EXPERT_WINDOW` |
 | KV cache format | Native `fp8` (`exact` >= 320K, `e8_tight` >= 384K) | Native `fp8` (`exact` >= 320K <= 40 GiB) | `LAMQ_M5_LIVE_KV_COMPRESS` |
 | Native MTP (`mtp_rtr2`) | Auto-loaded and GPU-pinned (`0.88 GB`) | Auto-loaded and GPU-pinned (`0.88 GB`) | `--no-mtp`, `--mtp-variant`, `LAMQ_M5_STREAM_MTP` |
 | Draft vocabulary shortlist | `65,536` Tekken rows | `65,536` Tekken rows | `LAMQ_M5_DRAFT_VOCAB` |
@@ -134,8 +134,9 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_M5_PEBBLE_PREFILL` (default: `1`): Set `0` to disable chunked-slab pebbled prefill on Mistral 5 Nano.
 - `LAMQ_M5_PEBBLE_DEPTH` (default: `2`): Set `1` to disable depth-2 activation slab pipelining during pebbled prefill.
 - `LAMQ_M5_PREFILL_BUFS` (default: auto): Override the number of 32 MiB prefill staging buffers (`2` to `12`).
+- `LAMQ_M5_EXPERT_WINDOW` (default: auto): Override the pebbled prefill expert window size (`16384` or `32768`).
 - `LAMQ_M5_EAGER_PREFILL` (default: `1`): Set `0` to disable eager next-layer SSD prefetching during prefill.
-- `LAMQ_M5_PREFILL_UBC` (default: `0`): Set `1` to enable mixed page-cache reads during pebbled prefill.
+- `LAMQ_M5_PREFILL_UBC` (default: `final` on macOS): Set `0` to disable final-window page-cache seeding during prefill.
 - `LAMQ_M5_LOOKAHEAD` (default: `1`): Set `0` to disable the zero-extra-RAM `k=+1` MoE lookahead ring.
 - `LAMQ_M5_STREAM_MTP` (default: auto): Set `1` to stream `mtp_rtr2` experts instead of pinning them on GPU.
 
@@ -162,13 +163,16 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_M5_TARGET_MTL4` (default: `1`): Set `0` to fall back to the Metal 3 target command path.
 - `LAMQ_M5_NAX_INDEX` (default: `1`): Set `0` to disable Metal 4 NAX DSA indexer scoring.
 - `LAMQ_M5_INDEX_CHUNK` (default: `512`): Set query chunk size for tiled MPP FlashIndexer prefill.
-- `LAMQ_M5_NAX8_MIN_T` (default: `7`): Minimum batch size for native Metal 4 NAX8 dense `Q4`, `Q6`, and `Q8` projections.
+- `LAMQ_M5_NAX8_MIN_T` (default: `8`): Minimum batch size for native Metal 4 NAX8 dense `Q4`, `Q6`, and `Q8` projections.
 - `LAMQ_M5_NAX8_LM6_MIN_T` (default: `5`): Minimum batch size for native Metal 4 NAX8 `LM6` spine projections.
 - `LAMQ_M5_NAX8_CERT5P1` (default: `1`): Set `0` to disable Metal 4 NAX `Cert5p1` LM head filtering.
 - `LAMQ_FORCE_MPP` (default: enabled): Set `0` to disable Metal 4 Neural Accelerator (MPP) MoE prefill.
 - `LAMQ_M4_TUNE` (default: enabled): Set `0` to disable M4+ Metal kernel tuning.
-- Set `LAMQ_M5_REPACK=0` to disable default Q8 repacking for `lm8` and BF16 MoE projections.
-- `LAMQ_M5_FUSED_LM6` (default: `1`): Set `0` to revert `lm6` spine and MTP matrices to MLX Q6 repacking.
+- Set `LAMQ_M5_REPACK=0` to disable default Q6 and Q8 repacking for spine and BF16 MoE projections.
+- `LAMQ_M5_FUSED_LM6` (default: `0` on MPP, `1` otherwise): Set `1` to keep fused `LM6` instead of MLX Q6 repacking.
+- `LAMQ_M5_PERM_HYB` (default: `1` on MPP above 18 GiB): Set `0` to disable SLC-pinned permutation MoE prefill.
+- `LAMQ_M5_MOE_HOT_UNPACK` (default: auto): Set `1` or `0` to toggle SRAM lookup-table hot-expert unpacking.
+- `LAMQ_M5_MOE_HOT_THRESH` (default: `768`): Minimum routed tokens per expert for SRAM hot-expert unpacking at 32K windows.
 - `LAMQ_M5_NAX_LM6` (default: `1`): Set `0` to disable direct NAX `LM6` prefill on Mistral 5 Nano.
 - `LAMQ_M5_CERT5P1` (default: `1`): Set `0` to disable certified `5+1` `lm_head` pruning on Mistral 5 Nano.
 - `LAMQ_M5_BF12` (default: `1`): Set `0` to disable exact `BF12` packing on BF16 routers and small spine matrices.

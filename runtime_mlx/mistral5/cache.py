@@ -204,10 +204,17 @@ def prefill_window(chunk_size, *, max_window=PREFILL_WINDOW):
 
 
 def expert_window(chunk_size, cache, *, prompt_len=0):
+    env_w = os.environ.get("LAMQ_M5_EXPERT_WINDOW", "").strip()
+    if env_w.isdigit() and int(env_w) >= 512:
+        return prefill_window(chunk_size, max_window=int(env_w))
     if cache is not None:
-        # Chunked-slab pebbling (`_layers_pebble`) holds W=16K transient peak RAM
-        # at ~0.67 GB (below the old W=8K footprint) while running ~1.5x faster.
-        if cache.capacity >= 6_000_000_000 and (prompt_len <= 524288):
+        # On Apple Silicon MPP Macs with >=9 GB arena, W=32K halves SSD sweeps at 32K-128K
+        # while PERM_HYB + budget=8 MiB + wired prefill keeps peak RAM swap-free.
+        if cache.capacity >= 9_000_000_000 and 24576 <= prompt_len <= 131072:
+            from .metal_kernels import mpp_enabled
+
+            limit = 32768 if mpp_enabled() else 16384
+        elif cache.capacity >= 6_000_000_000 and (prompt_len <= 524288):
             limit = 16384
         else:
             limit = 8192
@@ -236,9 +243,9 @@ def recommend_arena_bytes(
     # Only enforce tight headroom trimming on <= 28 GiB unified-memory machines.
     if total_ram_bytes > (28 << 30):
         return int(base_capacity)
-    # Keep 8.8 GB arena warm through 128K (<=14.37 GB peak), then trim extra headroom at 256K+ so 256K stays swap-free.
+    # Keep 11.0 GB arena warm through 64K, then trim at 128K/256K so long context stays swap-free.
     target_peak = int(total_ram_bytes * (0.55 if prompt_len > 196608 else 0.585))
-    fixed_and_trans = int(5.25 * (1 << 30))    # 4.37 GB fixed (incl. pinned MTP) + 0.67 GB pebble_v3 + safety
+    fixed_and_trans = int(5.40 * (1 << 30))    # 4.51 GB fixed (Q6_G64 spine + pinned MTP) + 0.67 GB pebble_v3 + safety
     if isinstance(kv_compressed, str):
         mode = kv_compressed.lower()
         if mode.startswith("e8"):
