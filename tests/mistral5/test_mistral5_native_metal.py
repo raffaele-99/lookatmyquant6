@@ -1076,6 +1076,145 @@ def test_mistral5_native_target_tree_verify_and_commit():
     eng.close()
 
 
+def test_mistral5_native_mtp_fused_kv_and_adaptive_active_rows():
+    """Verify 1-CB draft_step_fused_kv (dense & sparse) and 1-pass hi5 set_active_rows + lookup_cand_ids."""
+    rng = np.random.default_rng(7711)
+    dec, dh, hot, tmp = _build_synthetic_mtp(rng, index_topk=12, fp8_kv=True, rate="rtr2")
+    try:
+        eng = Mistral5NativeMtpEngine(dec, draft_head=dh, hot_embed=hot)
+        assert eng.active and eng.has_draft_head
+
+        st_ref = ModelState()
+        st_fus = ModelState()
+
+        # 1. Dense fused KV prefix (3 tokens) + draft step (token 3) vs separate kv_only_step + draft_step!
+        toks = [2, 5, 9, 14]
+        hids = _rand_bf16(rng, (1, 4, 3072), 0.2)
+        mx.eval(hids)
+
+        assert eng.kv_only_step(None, hids[:, :3], st_ref, token_ids=toks[:3])
+        h_ref, (ids_ref, pr_ref, lu_ref) = eng.draft_step(
+            None, hids[:, 3:4], st_ref, token_id=toks[3], score_mode=1, lookup_cand_ids=[3, 19]
+        )
+        h_fus_ref, (ids_fus, pr_fus, lu_fus) = eng.draft_step_fused_kv(
+            None, hids, st_fus, token_ids=toks, score_mode=1, lookup_cand_ids=[3, 19], return_hidden_ref=True
+        )
+        assert st_fus.position == st_ref.position == 4
+        assert _cos(h_fus_ref.to_mx(), h_ref) > 0.9999
+        assert np.array_equal(ids_fus, ids_ref)
+        assert np.allclose(pr_fus, pr_ref, atol=1e-4)
+        assert np.allclose(lu_fus, lu_ref, atol=1e-4)
+
+        # 2. Advance past index_topk=12 and verify sparse fused KV+draft parity!
+        for _ in range(3):
+            ek = _rand_bf16(rng, (1, 4, 3072), 0.2)
+            hk = _rand_bf16(rng, (1, 4, 3072), 0.2)
+            assert eng.kv_only_step(ek, hk, st_ref)
+            assert eng.kv_only_step(ek, hk, st_fus)
+        assert st_ref.position == st_fus.position == 16
+
+        toks_s = [1, 7, 11]
+        hids_s = _rand_bf16(rng, (1, 3, 3072), 0.2)
+        mx.eval(hids_s)
+        assert eng.kv_only_step(None, hids_s[:, :2], st_ref, token_ids=toks_s[:2])
+        h_ref_s, (ids_ref_s, pr_ref_s, _) = eng.draft_step(
+            None, hids_s[:, 2:3], st_ref, token_id=toks_s[2], score_mode=1
+        )
+        h_fus_s, (ids_fus_s, pr_fus_s, _) = eng.draft_step_fused_kv(
+            None, hids_s, st_fus, token_ids=toks_s, score_mode=1
+        )
+        assert st_fus.position == st_ref.position == 19
+        assert _cos(h_fus_s, h_ref_s) > 0.9999
+        assert np.array_equal(ids_fus_s, ids_ref_s)
+        assert np.allclose(pr_fus_s, pr_ref_s, atol=1e-4)
+
+        # 3. Adaptive 1-pass hi5 active rows over full_lm_head (set_active_rows + clear)
+        if eng.has_full_hi5:
+            active_rows = np.array(sorted(set(range(0, min(256, eng.full_vocab_size), 2))), dtype=np.uint32)
+            assert eng.set_active_rows(active_rows) == active_rows.size
+            st_ar = st_ref.snapshot()
+            h_ar, (ids_ar, pr_ar, lu_ar) = eng.draft_step(
+                None, hids_s[:, 2:3], st_ar, token_id=toks_s[2], score_mode=1,
+                lookup_cand_ids=[int(active_rows[1]), int(active_rows[5])],
+            )
+            assert int(ids_ar[0, 0]) in set(active_rows.tolist())
+            assert int(ids_ar[0, 1]) in set(active_rows.tolist())
+            assert 0.0 < float(pr_ar[0, 0]) <= 1.0
+            assert lu_ar.shape == (2, 2)
+            assert eng.set_active_rows(None) == 0
+
+        eng.close()
+    finally:
+        tmp.cleanup()
+
+
+def test_mistral5_native_target_async_commit_and_deep_tree():
+    """Verify async commit_deltas/commit_tree_path + sync() and max_stack=3 SpecTree + M5NativeHiddenRef."""
+    from types import SimpleNamespace
+    from runtime_mlx.mistral5.speculative import _verify_tree, build_dfs_tree
+
+    rng = np.random.default_rng(9919)
+    dec, dh = _build_synthetic_target(rng, index_topk=12, use_arena=False)
+    eng = Mistral5NativeTargetEngine(dec, draft_head=dh)
+    assert eng.active and eng.has_lm_head
+
+    # 1. Async commit_deltas(wait=False) + sync() matches synchronous commit_deltas(wait=True) bit-for-bit!
+    st_sync = ModelState()
+    st_async = ModelState()
+    x_pre = _rand_bf16(rng, (1, 4, 3072), 0.2)
+    eng.step(x_pre, st_sync, save_delta=False, score_mode=0)
+    eng.step(x_pre, st_async, save_delta=False, score_mode=0)
+
+    x4 = _rand_bf16(rng, (1, 4, 3072), 0.2)
+    pos0 = int(st_sync.position)
+    h_s, am_s = eng.step(x4, st_sync, save_delta=True, score_mode=1, return_hidden_ref=True)
+    eng.commit_deltas(st_sync, pos0, 2, wait=True)
+    h_a, am_a = eng.step(x4, st_async, save_delta=True, score_mode=1, return_hidden_ref=True)
+    eng.commit_deltas(st_async, pos0, 2, wait=False)
+    eng.sync()
+    assert am_s == am_a
+    # Exercise M5NativeHiddenRef concat and gather_rows
+    h_cat = h_s[:, :1].concat(h_s[:, 1:2])
+    h_gath = h_s.gather_rows([0, 2])
+    assert h_cat.to_mx().shape == (1, 2, 3072)
+    assert h_gath.to_mx().shape == (1, 2, 3072)
+
+    x_next = _rand_bf16(rng, (1, 1, 3072), 0.2)
+    hn_s, amn_s = eng.step(x_next, st_sync, save_delta=False, score_mode=1)
+    hn_a, amn_a = eng.step(x_next, st_async, save_delta=False, score_mode=1)
+    assert amn_s == amn_a
+    assert _cos(hn_s, hn_a) > 0.99999
+
+    # 2. Multi-depth max_stack=3 (T=8) tree verify + async commit_tree_path(wait=False) vs MLX reference!
+    rt_stub = SimpleNamespace(config=dec.c, target=dec)
+    tree = build_dfs_tree(10, [[11, 12, 13], [11, 12, 14], [11, 15], [21, 22]])
+    assert tree.size == 8 and tree.max_stack == 3
+    x_t = _rand_bf16(rng, (1, tree.size, 3072), 0.2)
+    check_m, _, _, _ = _verify_tree(rt_stub, st_sync.snapshot(), tree, x_t)
+    lg_m = dh.full_logits(check_m)[0]
+    mx.eval(check_m, lg_m)
+    exp_am = [int(mx.argmax(lg_m[t]).item()) for t in range(tree.size)]
+
+    pos_t = int(st_sync.position)
+    check_ns, am_ns = eng.step_tree_greedy(x_t, st_sync, tree)
+    eng.commit_tree_path(st_sync, pos_t, [0, 1, 2, 4], wait=True)
+    check_na, am_na = eng.step_tree_greedy(x_t, st_async, tree)
+    eng.commit_tree_path(st_async, pos_t, [0, 1, 2, 4], wait=False)
+    eng.sync()
+    lg_ns = dh.full_logits(check_ns)[0]
+    mx.eval(lg_ns)
+    exp_am_ns = [int(mx.argmax(lg_ns[t]).item()) for t in range(tree.size)]
+    assert _cos(check_ns, check_m) > 0.9998
+    assert _cos(lg_ns, lg_m) > 0.9998
+    assert am_ns == exp_am_ns and am_na == am_ns
+
+    hn2_s, amn2_s = eng.step(x_next, st_sync, save_delta=False, score_mode=1)
+    hn2_a, amn2_a = eng.step(x_next, st_async, save_delta=False, score_mode=1)
+    assert amn2_s == amn2_a
+    assert _cos(hn2_s, hn2_a) > 0.99999
+    eng.close()
+
+
 def test_mistral5_native_dag_isolation():
     code = (
         "import sys; import runtime_mlx.mistral5.native; "

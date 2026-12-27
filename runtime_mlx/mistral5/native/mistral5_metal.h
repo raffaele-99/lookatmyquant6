@@ -95,11 +95,12 @@ typedef struct {
     LamqPtrView signs_768;        /* float [768] */
     LamqPtrView signs_4096;       /* float [4096] */
 
-    /* Optional HotEmbedCache + DraftHead (shortlist LM head) */
+    /* Optional HotEmbedCache + DraftHead (shortlist + full Cert5p1LM6 LM head for 1-pass hi5 adaptive vocab) */
     uint32_t hot_embed_rows;
     LamqPtrView hot_embed_table;  /* BF16 [hot_embed_rows, 3072] */
     uint32_t draft_vocab_size;
     M5LinearDesc draft_head;      /* Cert5p1LM6 / LM6_RAW / Q6 / Q8 / BF16 */
+    M5LinearDesc full_lm_head;    /* Full 262K Cert5p1LM6 (0 extra weight RAM) */
 } M5MtpDesc;
 
 typedef struct {
@@ -319,6 +320,39 @@ int m5_mtp_kv_only_step(
     const M5DsaCacheViews *cache
 );
 
+/* Set prompt-adaptive active row indices (sorted uint32) for 1-pass hi5 DraftHead over full_lm_head.
+ * Pass `count == 0` or `rows == NULL` to clear and revert to contiguous `draft_head`. */
+int m5_mtp_set_active_rows(
+    M5MtpEngine *eng,
+    const uint32_t *rows,
+    uint32_t count
+);
+
+/* 1-CB fused KV-only prefix (rows 0..T-2) + full draft step (row T-1) for T in [1..8]!
+ *   - Updates MTP KV/indexer cache for all T positions [pos .. pos+T-1].
+ *   - Runs DSA attention, MoE, Shared FFN, mtp_norm, and DraftHead ONLY on row T-1.
+ *   - Writes 1 row `[1, dim]` to `h_out_bf16` (if non-null) and scores row T-1. */
+int m5_mtp_step_fused_kv(
+    M5MtpEngine *eng,
+    uint32_t T,
+    uint32_t pos,
+    int32_t  use_hot_embed,
+    const uint32_t *token_ids,
+    LamqPtrView emb_bf16,
+    LamqPtrView hid_bf16,
+    const M5DsaCacheViews *cache,
+    LamqPtrView h_out_bf16,
+    int32_t  score_mode,
+    LamqPtrView out_logits_f32,
+    uint32_t *out_top2_ids,
+    float    *out_top2_probs,
+    uint32_t n_lookup_cands,
+    const uint32_t *lookup_cand_ids,
+    float    lookup_inv_temp,
+    float    *out_lookup_stats,
+    float    cert_log_margin
+);
+
 double m5_mtp_last_gpu_ms(const M5MtpEngine *eng);
 
 /* Exact GPU sampling on M5MtpEngine private logits_scratch (after m5_mtp_step with score_mode==3) */
@@ -345,6 +379,7 @@ M5TargetEngine *m5_target_create(
 void m5_target_destroy(M5TargetEngine *eng);
 void m5_target_invalidate_cache(M5TargetEngine *eng);
 void m5_target_suspend_residency(M5TargetEngine *eng);
+void m5_target_sync(M5TargetEngine *eng);
 
 /* Execute all 40 target blocks in pure Objective-C++ / Metal 4 with direct C11 FastArenaRing I/O overlap.
  *   - Writes final readout hidden states `[t_actual, dim]` BF16 into `out_h_bf16`.
@@ -365,15 +400,20 @@ int m5_target_step(
     uint32_t *out_argmax_ids
 );
 
-/* 1-CB O(1) rollback/commit of all 32 GDP layers to accepted `count` tokens (`1 <= count < saved_L`). */
+/* 1-CB O(1) rollback/commit of all 32 GDP layers to accepted `count` tokens (`1 <= count < saved_L`).
+ * When `wait_complete == 0`, submits asynchronously on Target's queue (overlaps behind MTP drafting).
+ */
 int m5_target_commit_deltas(
     M5TargetEngine *eng,
     uint32_t count,
     const M5GdpCacheViews *gdp_caches,
-    uint32_t n_blocks
+    uint32_t n_blocks,
+    int32_t  wait_complete
 );
 
-/* 1-CB O(1) commit of accepted tree path `path_nodes[0..count-1]` across all 32 GDP layers + 8 DSA tails. */
+/* 1-CB O(1) commit of accepted tree path `path_nodes[0..count-1]` across all 32 GDP layers + 8 DSA tails.
+ * When `wait_complete == 0`, submits asynchronously on Target's queue (overlaps behind MTP drafting).
+ */
 int m5_target_commit_tree_path(
     M5TargetEngine *eng,
     uint32_t start_pos,
@@ -381,7 +421,8 @@ int m5_target_commit_tree_path(
     const uint32_t *path_nodes,
     const M5GdpCacheViews *gdp_caches,
     const M5DsaCacheViews *dsa_caches,
-    uint32_t n_blocks
+    uint32_t n_blocks,
+    int32_t  wait_complete
 );
 
 /* Per-stage GPU timing telemetry (sum of CB GPU execution times in last target step). */

@@ -2075,6 +2075,25 @@ def _prefill(
         and rate != "mxfp4"
         and os.environ.get("LAMQ_M5_SRAM512", "0") == "1"
     )
+    use_direct_packed = (
+        use_perm_hyb
+        and mpp
+        and can_trellis_global
+        and rate == "mixed"
+        and not offsets
+        and not use_sram512
+        and os.environ.get("LAMQ_M5_DIRECT_PACKED", "1") != "0"
+    )
+    packed_all_direct = None
+    out_cursor = 0
+    if use_direct_packed:
+        from .mpp_kernels import (
+            copy_f16_to_packed_bf16,
+            mpp_expert_tile_packed,
+        )
+
+        packed_all_direct = mx.empty((n_routes, dim), mx.bfloat16)
+        mx.eval(packed_all_direct)
     acc = mx.zeros((n_tokens, dim), mx.float32) if (fused_sum and not use_perm_hyb) else None
     w_flat = (
         weights.astype(mx.float32).reshape(-1)
@@ -2104,7 +2123,11 @@ def _prefill(
             and len(sizes) > 0
             and int(sizes.max()) >= hot_thresh
         ):
-            from .mpp_kernels import mpp_moe_unpack_hot_f16, mpp_relu2_quant_hadamard4096_f16_2d
+            from .mpp_kernels import (
+                mpp_moe_unpack_w1_f16,
+                mpp_moe_unpack_w2_f16,
+                mpp_relu2_quant_hadamard4096_f16_2d,
+            )
 
             hot_mask = sizes >= hot_thresh
             slab_b, blocks_b, rates_b = bank[0], bank[1], bank[2]
@@ -2113,7 +2136,10 @@ def _prefill(
                 st_i = int(starts[li])
                 sl = order[st_i : st_i + h_cnt].astype(np.int32)
                 e_arr = mx.array([int(refs[li])], mx.uint32)
-                w1, w2 = mpp_moe_unpack_hot_f16(
+                w1 = mpp_moe_unpack_w1_f16(
+                    slab_b, blocks_b, rates_b, hot_shifts, e_arr, hot_book16
+                )
+                w2 = mpp_moe_unpack_w2_f16(
                     slab_b, blocks_b, rates_b, hot_shifts, e_arr, hot_book16
                 )
                 for s0 in range(0, h_cnt, hot_chunk):
@@ -2122,13 +2148,25 @@ def _prefill(
                     xe = src_x[mx.array(sl_c // top, mx.int32)]
                     p1 = mx.matmul(xe, w1.T)
                     z2 = mpp_relu2_quant_hadamard4096_f16_2d(p1, hot_signs4096)
-                    o = mx.matmul(z2, w2.T).astype(mx.bfloat16)
-                    mx.async_eval(o)
-                    if prev_hot is not None:
-                        mx.eval(prev_hot)
-                    prev_hot = o
-                    outputs.append(o)
-                    restore.append(sl_c)
+                    if use_direct_packed:
+                        o_f16 = mx.matmul(z2, w2.T)
+                        done_h = copy_f16_to_packed_bf16(
+                            o_f16, packed_all_direct, out_cursor
+                        )
+                        out_cursor += s1 - s0
+                        mx.async_eval(done_h)
+                        if prev_hot is not None:
+                            mx.eval(prev_hot)
+                        prev_hot = done_h
+                        restore.append(sl_c)
+                    else:
+                        o = mx.matmul(z2, w2.T).astype(mx.bfloat16)
+                        mx.async_eval(o)
+                        if prev_hot is not None:
+                            mx.eval(prev_hot)
+                        prev_hot = o
+                        outputs.append(o)
+                        restore.append(sl_c)
                 del w1, w2
             cold_mask = ~hot_mask
             if not bool(cold_mask.any()):
@@ -2248,7 +2286,37 @@ def _prefill(
             else:
                 lookup = mx.array(refs[pick], mx.uint64 if offsets else mx.uint32)
             tokens = mx.array(slots // top)
-            if use_sram512 and hits == 512 and len(group) >= 2 and lookup is not None and pre_rot:
+            if use_direct_packed and trellis and not gemv and lookup is not None:
+                g_lens = sizes[group].astype(np.uint32)
+                g_offs = np.empty(len(group), dtype=np.uint32)
+                g_offs[0] = out_cursor
+                if len(group) > 1:
+                    g_offs[1:] = out_cursor + np.cumsum(g_lens[:-1], dtype=np.uint32)
+                out_cursor += int(g_lens.sum())
+                packed = mpp_expert_tile_packed(
+                    src_x[tokens],
+                    data,
+                    lookup,
+                    rate,
+                    table,
+                    inter,
+                    quantize,
+                    offsets,
+                    packed_all_direct,
+                    mx.array(g_offs, mx.uint32),
+                    mx.array(g_lens, mx.uint32),
+                    mixed_shifts_fn=mixed_shifts,
+                    inputs_fn=_inputs,
+                    signs_fn=_signs,
+                    paley_fn=_paley,
+                    pre_rotated=pre_rot,
+                )
+                vslots = (
+                    slots.reshape(-1)
+                    if int(sizes[group].min()) == hits
+                    else slots[valid]
+                )
+            elif use_sram512 and hits == 512 and len(group) >= 2 and lookup is not None and pre_rot:
                 out = mpp_expert_tile_sram512(
                     src_x[tokens],
                     data,
@@ -2306,10 +2374,8 @@ def _prefill(
                     tok_idx = mx.array(cat_s // top, mx.int32)
                     w_sel = w_flat[mx.array(cat_s, mx.int32)]
                     acc = acc.at[tok_idx].add(cat_p.astype(mx.float32) * w_sel[:, None])
-                    mx.async_eval(acc)
-                    if prev_acc is not None:
-                        mx.eval(prev_acc)
-                    prev_acc = acc
+                    mx.eval(acc)
+                    prev_acc = None
                     del cat_p, cat_s, tok_idx, w_sel
                     buf_outputs, buf_slots = [], []
                 elif use_perm_hyb:
@@ -2317,7 +2383,8 @@ def _prefill(
                     if prev_perm_bufs is not None:
                         mx.eval(*prev_perm_bufs)
                     prev_perm_bufs = buf_outputs
-                    outputs.extend(buf_outputs)
+                    if not use_direct_packed:
+                        outputs.extend(buf_outputs)
                     buf_outputs = []
                 else:
                     mx.eval(*buf_outputs)
@@ -2341,7 +2408,8 @@ def _prefill(
                     mx.eval(*prev_perm_bufs)
                     prev_perm_bufs = None
                 mx.eval(*buf_outputs)
-                outputs.extend(buf_outputs)
+                if not use_direct_packed:
+                    outputs.extend(buf_outputs)
             buf_outputs, buf_slots = [], []
         elif prev_acc is not None:
             mx.eval(prev_acc)
@@ -2361,10 +2429,16 @@ def _prefill(
         del restore, restore_all
         inv_perm = mx.array(inv_np.reshape(n_tokens, top), mx.int32)
         del inv_np
-        packed_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=0)
+        if use_direct_packed:
+            packed_all = packed_all_direct
+            packed_all_direct = None
+        else:
+            packed_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=0)
         del outputs
         if slab_sizes is not None and norm_w is not None:
-            z_full = weighted_sum_rmsnorm_perm(packed_all, inv_perm, weights, norm_w)
+            z_full = weighted_sum_rmsnorm_perm(
+                packed_all, inv_perm, weights.reshape(n_tokens, top), norm_w
+            ).reshape(n_tokens, dim)
             z_slabs = []
             pos0 = 0
             for m_len in slab_sizes:
@@ -5571,32 +5645,47 @@ def weighted_sum_rmsnorm_perm(
 
 @lru_cache(None)
 def _read_kernel():
+    """Vectorized bfloat4 3-stream hyper-connection read + RMSNorm (`0.00e+00` bit-exact with fused kernels)."""
     return mx.fast.metal_kernel(
-        name="nano_residual_read",
+        name="nano_residual_read_bf4",
+        compile_options={"math_mode": "safe"},
         input_names=["streams", "factors", "norm"],
         output_names=["out"],
         source="""
         uint tid = thread_position_in_threadgroup.x;
         uint row = threadgroup_position_in_grid.x;
-        auto x=streams+row*3*N;
+        constexpr uint N4 = uint(N) >> 2u;
+        constexpr uint ITERS = (N4 + 255u) / 256u;
+        auto s0 = reinterpret_cast<const device bfloat4*>(streams + ulong(row) * 3ul * uint(N));
+        auto s1 = s0 + N4;
+        auto s2 = s0 + 2u * N4;
+        auto nw = reinterpret_cast<const device bfloat4*>(norm);
+        auto r_out = reinterpret_cast<device bfloat4*>(out + ulong(row) * uint(N));
+        float f0 = float(factors[0]), f1 = float(factors[1]), f2 = float(factors[2]);
         threadgroup float block[8];
-        float sum=0, a[N/256];
+        float sum = 0.0f;
+        float4 a[ITERS];
         #pragma unroll
-        for (uint j=0; j<N/256; j++) {
-            uint i=tid+256*j;
-            float f=float(x[i])*float(factors[0])+float(x[i+N])*float(factors[1])
-                    +float(x[i+2*N])*float(factors[2]);
-            a[j]=float(bfloat(f));
-            sum+=a[j]*a[j];
+        for (uint j = 0u; j < ITERS; ++j) {
+            uint i4 = tid + 256u * j;
+            if (i4 < N4) {
+                float4 f = float4(s0[i4]) * f0 + float4(s1[i4]) * f1 + float4(s2[i4]) * f2;
+                float4 r = float4(bfloat4(f));
+                a[j] = r;
+                sum += dot(r, r);
+            }
         }
-        sum=simd_sum(sum);
-        if (!(tid%32)) block[tid/32]=sum;
+        sum = simd_sum(sum);
+        if ((tid & 31u) == 0u) block[tid >> 5u] = sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv=rsqrt(simd_sum(tid%32<8?block[tid%32]:0.f)/N+1e-5f);
+        float total = simd_sum((tid & 31u) < 8u ? block[tid & 31u] : 0.0f);
+        float inv = rsqrt(total / float(N) + 1e-5f);
         #pragma unroll
-        for (uint j=0; j<N/256; j++) {
-            uint i=tid+256*j;
-            out[row*N+i]=bfloat(a[j]*inv*float(norm[i]));
+        for (uint j = 0u; j < ITERS; ++j) {
+            uint i4 = tid + 256u * j;
+            if (i4 < N4) {
+                r_out[i4] = bfloat4(a[j] * inv * float4(nw[i4]));
+            }
         }
         """,
     )
@@ -5682,19 +5771,26 @@ def residual_write(streams, update, write, keep):
 
 @lru_cache(None)
 def _fused_write_read_norm_kernel():
-    """Fused residual_write + next read_norm in ONE Metal kernel (`0.00e+00` bit-exact)."""
+    """Fused vectorized bfloat4 residual_write + next read_norm in ONE Metal kernel (`0.00e+00` bit-exact)."""
     return mx.fast.metal_kernel(
-        name="nano_fused_write_read_norm",
+        name="nano_fused_write_read_norm_bf4",
         compile_options={"math_mode": "safe"},
         input_names=["streams", "update", "write_w", "keep_w", "factors", "norm"],
         output_names=["new_streams", "read_out"],
         source="""
         uint tid = thread_position_in_threadgroup.x;
         uint row = threadgroup_position_in_grid.x;
-        auto s_in = streams + ulong(row) * 3ul * N;
-        device bfloat* s_out = new_streams + ulong(row) * 3ul * N;
-        auto u_in = update + ulong(row) * N;
-        device bfloat* r_out = read_out + ulong(row) * N;
+        constexpr uint N4 = uint(N) >> 2u;
+        constexpr uint ITERS = (N4 + 255u) / 256u;
+        auto s0_in = reinterpret_cast<const device bfloat4*>(streams + ulong(row) * 3ul * uint(N));
+        auto s1_in = s0_in + N4;
+        auto s2_in = s0_in + 2u * N4;
+        auto s0_out = reinterpret_cast<device bfloat4*>(new_streams + ulong(row) * 3ul * uint(N));
+        auto s1_out = s0_out + N4;
+        auto s2_out = s0_out + 2u * N4;
+        auto u_in = reinterpret_cast<const device bfloat4*>(update + ulong(row) * uint(N));
+        auto nw = reinterpret_cast<const device bfloat4*>(norm);
+        auto r_out = reinterpret_cast<device bfloat4*>(read_out + ulong(row) * uint(N));
 
         float k0 = keep_w[0], k1 = keep_w[1], k2 = keep_w[2];
         float w0 = write_w[0], w1 = write_w[1], w2 = write_w[2];
@@ -5702,23 +5798,26 @@ def _fused_write_read_norm_kernel():
 
         threadgroup float block[8];
         float sum = 0.0f;
-        float a[N / 256];
+        float4 a[ITERS];
         #pragma unroll
-        for (uint j = 0; j < N / 256; ++j) {
-            uint i = tid + 256u * j;
-            float u = float(u_in[i]);
-            float p0 = float(s_in[i]) * k0, q0 = u * w0;
-            float p1 = float(s_in[i + N]) * k1, q1 = u * w1;
-            float p2 = float(s_in[i + 2u * N]) * k2, q2 = u * w2;
-            bfloat ns0 = bfloat(p0 + q0);
-            bfloat ns1 = bfloat(p1 + q1);
-            bfloat ns2 = bfloat(p2 + q2);
-            s_out[i] = ns0;
-            s_out[i + N] = ns1;
-            s_out[i + 2u * N] = ns2;
-            float f = float(ns0) * f0 + float(ns1) * f1 + float(ns2) * f2;
-            a[j] = float(bfloat(f));
-            sum += a[j] * a[j];
+        for (uint j = 0u; j < ITERS; ++j) {
+            uint i4 = tid + 256u * j;
+            if (i4 < N4) {
+                float4 u = float4(u_in[i4]);
+                float4 p0 = float4(s0_in[i4]) * k0, q0 = u * w0;
+                float4 p1 = float4(s1_in[i4]) * k1, q1 = u * w1;
+                float4 p2 = float4(s2_in[i4]) * k2, q2 = u * w2;
+                bfloat4 ns0 = bfloat4(p0 + q0);
+                bfloat4 ns1 = bfloat4(p1 + q1);
+                bfloat4 ns2 = bfloat4(p2 + q2);
+                s0_out[i4] = ns0;
+                s1_out[i4] = ns1;
+                s2_out[i4] = ns2;
+                float4 f = float4(ns0) * f0 + float4(ns1) * f1 + float4(ns2) * f2;
+                float4 r = float4(bfloat4(f));
+                a[j] = r;
+                sum += dot(r, r);
+            }
         }
         sum = simd_sum(sum);
         if ((tid & 31u) == 0u) block[tid >> 5u] = sum;
@@ -5726,9 +5825,11 @@ def _fused_write_read_norm_kernel():
         float total = simd_sum((tid & 31u) < 8u ? block[tid & 31u] : 0.0f);
         float inv = rsqrt(total / float(N) + 1e-5f);
         #pragma unroll
-        for (uint j = 0; j < N / 256; ++j) {
-            uint i = tid + 256u * j;
-            r_out[i] = bfloat(a[j] * inv * float(norm[i]));
+        for (uint j = 0u; j < ITERS; ++j) {
+            uint i4 = tid + 256u * j;
+            if (i4 < N4) {
+                r_out[i4] = bfloat4(a[j] * inv * float4(nw[i4]));
+            }
         }
         """,
     )
@@ -5738,7 +5839,7 @@ def fused_write_read_norm(streams, update, write_w, keep_w, factors, norm):
     n = streams.shape[-1]
     rows = streams.size // (3 * n)
     return _fused_write_read_norm_kernel()(
-        inputs=[streams, update, write_w, keep_w, factors, norm],
+        inputs=[mx.contiguous(streams), mx.contiguous(update), write_w, keep_w, factors, mx.contiguous(norm)],
         template=[("N", n)],
         grid=(rows * 256, 1, 1),
         threadgroup=(256, 1, 1),
@@ -5749,20 +5850,27 @@ def fused_write_read_norm(streams, update, write_w, keep_w, factors, norm):
 
 @lru_cache(None)
 def _fused_combine_write_read_norm_kernel():
-    """Fused (routed + shared) + residual_write + next read_norm (`0.00e+00` bit-exact)."""
+    """Fused vectorized bfloat4 (routed + shared) + residual_write + next read_norm (`0.00e+00` bit-exact)."""
     return mx.fast.metal_kernel(
-        name="nano_fused_combine_write_read_norm",
+        name="nano_fused_combine_write_read_norm_bf4",
         compile_options={"math_mode": "safe"},
         input_names=["streams", "routed", "shared", "write_w", "keep_w", "factors", "norm"],
         output_names=["new_streams", "read_out"],
         source="""
         uint tid = thread_position_in_threadgroup.x;
         uint row = threadgroup_position_in_grid.x;
-        auto s_in = streams + ulong(row) * 3ul * N;
-        device bfloat* s_out = new_streams + ulong(row) * 3ul * N;
-        auto rt_in = routed + ulong(row) * N;
-        auto sh_in = shared + ulong(row) * N;
-        device bfloat* r_out = read_out + ulong(row) * N;
+        constexpr uint N4 = uint(N) >> 2u;
+        constexpr uint ITERS = (N4 + 255u) / 256u;
+        auto s0_in = reinterpret_cast<const device bfloat4*>(streams + ulong(row) * 3ul * uint(N));
+        auto s1_in = s0_in + N4;
+        auto s2_in = s0_in + 2u * N4;
+        auto s0_out = reinterpret_cast<device bfloat4*>(new_streams + ulong(row) * 3ul * uint(N));
+        auto s1_out = s0_out + N4;
+        auto s2_out = s0_out + 2u * N4;
+        auto rt_in = reinterpret_cast<const device bfloat4*>(routed + ulong(row) * uint(N));
+        auto sh_in = reinterpret_cast<const device bfloat4*>(shared + ulong(row) * uint(N));
+        auto nw = reinterpret_cast<const device bfloat4*>(norm);
+        auto r_out = reinterpret_cast<device bfloat4*>(read_out + ulong(row) * uint(N));
 
         float k0 = keep_w[0], k1 = keep_w[1], k2 = keep_w[2];
         float w0 = write_w[0], w1 = write_w[1], w2 = write_w[2];
@@ -5770,23 +5878,26 @@ def _fused_combine_write_read_norm_kernel():
 
         threadgroup float block[8];
         float sum = 0.0f;
-        float a[N / 256];
+        float4 a[ITERS];
         #pragma unroll
-        for (uint j = 0; j < N / 256; ++j) {
-            uint i = tid + 256u * j;
-            float u = float(rt_in[i]) + float(sh_in[i]);
-            float p0 = float(s_in[i]) * k0, q0 = u * w0;
-            float p1 = float(s_in[i + N]) * k1, q1 = u * w1;
-            float p2 = float(s_in[i + 2u * N]) * k2, q2 = u * w2;
-            bfloat ns0 = bfloat(p0 + q0);
-            bfloat ns1 = bfloat(p1 + q1);
-            bfloat ns2 = bfloat(p2 + q2);
-            s_out[i] = ns0;
-            s_out[i + N] = ns1;
-            s_out[i + 2u * N] = ns2;
-            float f = float(ns0) * f0 + float(ns1) * f1 + float(ns2) * f2;
-            a[j] = float(bfloat(f));
-            sum += a[j] * a[j];
+        for (uint j = 0u; j < ITERS; ++j) {
+            uint i4 = tid + 256u * j;
+            if (i4 < N4) {
+                float4 u = float4(rt_in[i4]) + float4(sh_in[i4]);
+                float4 p0 = float4(s0_in[i4]) * k0, q0 = u * w0;
+                float4 p1 = float4(s1_in[i4]) * k1, q1 = u * w1;
+                float4 p2 = float4(s2_in[i4]) * k2, q2 = u * w2;
+                bfloat4 ns0 = bfloat4(p0 + q0);
+                bfloat4 ns1 = bfloat4(p1 + q1);
+                bfloat4 ns2 = bfloat4(p2 + q2);
+                s0_out[i4] = ns0;
+                s1_out[i4] = ns1;
+                s2_out[i4] = ns2;
+                float4 f = float4(ns0) * f0 + float4(ns1) * f1 + float4(ns2) * f2;
+                float4 r = float4(bfloat4(f));
+                a[j] = r;
+                sum += dot(r, r);
+            }
         }
         sum = simd_sum(sum);
         if ((tid & 31u) == 0u) block[tid >> 5u] = sum;
@@ -5794,9 +5905,11 @@ def _fused_combine_write_read_norm_kernel():
         float total = simd_sum((tid & 31u) < 8u ? block[tid & 31u] : 0.0f);
         float inv = rsqrt(total / float(N) + 1e-5f);
         #pragma unroll
-        for (uint j = 0; j < N / 256; ++j) {
-            uint i = tid + 256u * j;
-            r_out[i] = bfloat(a[j] * inv * float(norm[i]));
+        for (uint j = 0u; j < ITERS; ++j) {
+            uint i4 = tid + 256u * j;
+            if (i4 < N4) {
+                r_out[i4] = bfloat4(a[j] * inv * float4(nw[i4]));
+            }
         }
         """,
     )
@@ -5806,7 +5919,7 @@ def fused_combine_write_read_norm(streams, routed, shared, write_w, keep_w, fact
     n = streams.shape[-1]
     rows = streams.size // (3 * n)
     return _fused_combine_write_read_norm_kernel()(
-        inputs=[streams, routed, shared, write_w, keep_w, factors, norm],
+        inputs=[mx.contiguous(streams), mx.contiguous(routed), mx.contiguous(shared), write_w, keep_w, factors, mx.contiguous(norm)],
         template=[("N", n)],
         grid=(rows * 256, 1, 1),
         threadgroup=(256, 1, 1),
@@ -5817,31 +5930,39 @@ def fused_combine_write_read_norm(streams, routed, shared, write_w, keep_w, fact
 
 @lru_cache(None)
 def _fused_combine_write_kernel():
-    """Fused (routed + shared) + residual_write (`0.00e+00` bit-exact)."""
+    """Fused vectorized bfloat4 (routed + shared) + residual_write (`0.00e+00` bit-exact)."""
     return mx.fast.metal_kernel(
-        name="nano_fused_combine_write",
+        name="nano_fused_combine_write_bf4",
         compile_options={"math_mode": "safe"},
         input_names=["streams", "routed", "shared", "write_w", "keep_w"],
         output_names=["new_streams"],
         source="""
         uint tid = thread_position_in_threadgroup.x;
         uint row = threadgroup_position_in_grid.x;
-        auto s_in = streams + ulong(row) * 3ul * N;
-        device bfloat* s_out = new_streams + ulong(row) * 3ul * N;
-        auto rt_in = routed + ulong(row) * N;
-        auto sh_in = shared + ulong(row) * N;
+        constexpr uint N4 = uint(N) >> 2u;
+        constexpr uint ITERS = (N4 + 255u) / 256u;
+        auto s0_in = reinterpret_cast<const device bfloat4*>(streams + ulong(row) * 3ul * uint(N));
+        auto s1_in = s0_in + N4;
+        auto s2_in = s0_in + 2u * N4;
+        auto s0_out = reinterpret_cast<device bfloat4*>(new_streams + ulong(row) * 3ul * uint(N));
+        auto s1_out = s0_out + N4;
+        auto s2_out = s0_out + 2u * N4;
+        auto rt_in = reinterpret_cast<const device bfloat4*>(routed + ulong(row) * uint(N));
+        auto sh_in = reinterpret_cast<const device bfloat4*>(shared + ulong(row) * uint(N));
         float k0 = keep_w[0], k1 = keep_w[1], k2 = keep_w[2];
         float w0 = write_w[0], w1 = write_w[1], w2 = write_w[2];
         #pragma unroll
-        for (uint j = 0; j < N / 256; ++j) {
-            uint i = tid + 256u * j;
-            float u = float(rt_in[i]) + float(sh_in[i]);
-            float p0 = float(s_in[i]) * k0, q0 = u * w0;
-            float p1 = float(s_in[i + N]) * k1, q1 = u * w1;
-            float p2 = float(s_in[i + 2u * N]) * k2, q2 = u * w2;
-            s_out[i] = bfloat(p0 + q0);
-            s_out[i + N] = bfloat(p1 + q1);
-            s_out[i + 2u * N] = bfloat(p2 + q2);
+        for (uint j = 0u; j < ITERS; ++j) {
+            uint i4 = tid + 256u * j;
+            if (i4 < N4) {
+                float4 u = float4(rt_in[i4]) + float4(sh_in[i4]);
+                float4 p0 = float4(s0_in[i4]) * k0, q0 = u * w0;
+                float4 p1 = float4(s1_in[i4]) * k1, q1 = u * w1;
+                float4 p2 = float4(s2_in[i4]) * k2, q2 = u * w2;
+                s0_out[i4] = bfloat4(p0 + q0);
+                s1_out[i4] = bfloat4(p1 + q1);
+                s2_out[i4] = bfloat4(p2 + q2);
+            }
         }
         """,
     )
@@ -5851,7 +5972,7 @@ def fused_combine_write(streams, routed, shared, write_w, keep_w):
     n = streams.shape[-1]
     rows = streams.size // (3 * n)
     return _fused_combine_write_kernel()(
-        inputs=[streams, routed, shared, write_w, keep_w],
+        inputs=[mx.contiguous(streams), mx.contiguous(routed), mx.contiguous(shared), write_w, keep_w],
         template=[("N", n)],
         grid=(rows * 256, 1, 1),
         threadgroup=(256, 1, 1),
@@ -6782,7 +6903,7 @@ def _fused_qkv_conv_kernel():
         input_names=["q", "k", "v", "window", "filters"],
         output_names=["q_out", "k_out", "v_out", "new_window"],
         source="""
-            constexpr uint TT = 16u;
+            constexpr uint TT = 64u;
             uint d = thread_position_in_grid.x;
             if (d >= uint(D)) return;
             uint n_t_blks = (uint(T) + TT - 1u) / TT;
@@ -6839,7 +6960,7 @@ def _fused_qkv_conv_packed_bf4_kernel():
         input_names=["packed", "window", "filters"],
         output_names=["q_out", "k_out", "v_out", "new_window"],
         source="""
-            constexpr uint TT = 16u;
+            constexpr uint TT = 64u;
             uint d4 = thread_position_in_grid.x;
             uint d = d4 * 4u;
             if (d >= uint(D)) return;
@@ -6854,22 +6975,24 @@ def _fused_qkv_conv_packed_bf4_kernel():
             uint seg_stride = (seg == 0u) ? uint(DQ) : ((seg == 1u) ? uint(DK) : uint(DV));
             device bfloat* dst_ptr = (seg == 0u) ? q_out : ((seg == 1u) ? k_out : v_out);
 
-            float4 w0 = float4(float(filters[(d+0u)*4u+0u]), float(filters[(d+1u)*4u+0u]), float(filters[(d+2u)*4u+0u]), float(filters[(d+3u)*4u+0u]));
-            float4 w1 = float4(float(filters[(d+0u)*4u+1u]), float(filters[(d+1u)*4u+1u]), float(filters[(d+2u)*4u+1u]), float(filters[(d+3u)*4u+1u]));
-            float4 w2 = float4(float(filters[(d+0u)*4u+2u]), float(filters[(d+1u)*4u+2u]), float(filters[(d+2u)*4u+2u]), float(filters[(d+3u)*4u+2u]));
-            float4 w3 = float4(float(filters[(d+0u)*4u+3u]), float(filters[(d+1u)*4u+3u]), float(filters[(d+2u)*4u+3u]), float(filters[(d+3u)*4u+3u]));
+            float4 f0 = float4(*(const device bfloat4*)(filters + (d + 0u) * 4u));
+            float4 f1 = float4(*(const device bfloat4*)(filters + (d + 1u) * 4u));
+            float4 f2 = float4(*(const device bfloat4*)(filters + (d + 2u) * 4u));
+            float4 f3 = float4(*(const device bfloat4*)(filters + (d + 3u) * 4u));
+            float4 w0 = float4(f0.x, f1.x, f2.x, f3.x);
+            float4 w1 = float4(f0.y, f1.y, f2.y, f3.y);
+            float4 w2 = float4(f0.z, f1.z, f2.z, f3.z);
+            float4 w3 = float4(f0.w, f1.w, f2.w, f3.w);
 
             ulong win_base = ulong(batch) * 3ul * uint(D) + d;
             ulong src_base = ulong(batch) * uint(T) * uint(P_STRIDE) + d;
             ulong dst_base = ulong(batch) * uint(T) * seg_stride + c_off;
 
             auto ld_src = [&](uint t) -> float4 {
-                auto p = packed + src_base + ulong(t) * uint(P_STRIDE);
-                return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+                return float4(*(const device bfloat4*)(packed + src_base + ulong(t) * uint(P_STRIDE)));
             };
             auto ld_win = [&](uint r) -> float4 {
-                auto p = window + win_base + ulong(r) * uint(D);
-                return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+                return float4(*(const device bfloat4*)(window + win_base + ulong(r) * uint(D)));
             };
 
             float4 x0 = (tb >= 3u) ? ld_src(tb - 3u) : ld_win(tb + 0u);
@@ -6899,6 +7022,7 @@ def fused_qkv_causal_conv_packed(packed, dq, dk, dv, window, conv):
     d = dq + dk + dv
     if (
         p_stride < d
+        or (p_stride % 4) != 0
         or (dq % 4) != 0
         or (dk % 4) != 0
         or (dv % 4) != 0
@@ -6913,7 +7037,7 @@ def fused_qkv_causal_conv_packed(packed, dq, dk, dv, window, conv):
             window,
             conv,
         )
-    ny = b * ((t + 15) // 16)
+    ny = b * ((t + 63) // 64)
     return _fused_qkv_conv_packed_bf4_kernel()(
         inputs=[mx.contiguous(packed), mx.contiguous(window), mx.contiguous(conv)],
         template=[
@@ -6939,7 +7063,7 @@ def _fused_qkv_conv_bf4_kernel():
         input_names=["q", "k", "v", "window", "filters"],
         output_names=["q_out", "k_out", "v_out", "new_window"],
         source="""
-            constexpr uint TT = 16u;
+            constexpr uint TT = 64u;
             uint d4 = thread_position_in_grid.x;
             uint d = d4 * 4u;
             if (d >= uint(D)) return;
@@ -7005,7 +7129,7 @@ def fused_qkv_causal_conv(q, k, v, window, conv):
         or v.shape[:2] != (b, t)
     ):
         raise ValueError("incompatible fused QKV causal conv shapes")
-    ny = b * ((t + 15) // 16)
+    ny = b * ((t + 63) // 64)
     if (
         q.dtype == mx.bfloat16
         and k.dtype == mx.bfloat16

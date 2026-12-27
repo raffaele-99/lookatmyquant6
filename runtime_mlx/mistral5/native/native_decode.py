@@ -111,6 +111,7 @@ class M5MtpDesc(ctypes.Structure):
         ("hot_embed_table", LamqPtrView),
         ("draft_vocab_size", ctypes.c_uint32),
         ("draft_head", M5LinearDesc),
+        ("full_lm_head", M5LinearDesc),
     ]
 
 
@@ -374,6 +375,14 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
         vp, u32, u32, i32, u32p, LamqPtrView, LamqPtrView, ctypes.POINTER(M5DsaCacheViews)
     ]
     lib.m5_mtp_kv_only_step.restype = i32
+    lib.m5_mtp_set_active_rows.argtypes = [vp, u32p, u32]
+    lib.m5_mtp_set_active_rows.restype = i32
+    lib.m5_mtp_step_fused_kv.argtypes = [
+        vp, u32, u32, i32, u32p, LamqPtrView, LamqPtrView,
+        ctypes.POINTER(M5DsaCacheViews), LamqPtrView,
+        i32, LamqPtrView, u32p, f32p, u32, u32p, f32, f32p, f32,
+    ]
+    lib.m5_mtp_step_fused_kv.restype = i32
     lib.m5_mtp_step.argtypes = [
         vp, u32, u32, i32, u32, LamqPtrView, LamqPtrView,
         ctypes.POINTER(M5DsaCacheViews), LamqPtrView,
@@ -389,6 +398,8 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     lib.m5_target_invalidate_cache.restype = None
     lib.m5_target_suspend_residency.argtypes = [vp]
     lib.m5_target_suspend_residency.restype = None
+    lib.m5_target_sync.argtypes = [vp]
+    lib.m5_target_sync.restype = None
     lib.m5_target_last_gpu_ms.argtypes = [vp]
     lib.m5_target_last_gpu_ms.restype = ctypes.c_double
     lib.m5_target_last_io_waits.argtypes = [vp]
@@ -400,11 +411,11 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
         LamqPtrView, u32p, i32, LamqPtrView, u32p,
     ]
     lib.m5_target_step.restype = i32
-    lib.m5_target_commit_deltas.argtypes = [vp, u32, ctypes.POINTER(M5GdpCacheViews), u32]
+    lib.m5_target_commit_deltas.argtypes = [vp, u32, ctypes.POINTER(M5GdpCacheViews), u32, i32]
     lib.m5_target_commit_deltas.restype = i32
     lib.m5_target_commit_tree_path.argtypes = [
         vp, u32, u32, u32p,
-        ctypes.POINTER(M5GdpCacheViews), ctypes.POINTER(M5DsaCacheViews), u32,
+        ctypes.POINTER(M5GdpCacheViews), ctypes.POINTER(M5DsaCacheViews), u32, i32,
     ]
     lib.m5_target_commit_tree_path.restype = i32
     lib.m5_target_sample_scratch.argtypes = [vp, ctypes.POINTER(LamqSampleCfg), f32p, u32p, f32p]
@@ -591,10 +602,10 @@ def _pack_cert5p1(
     has_r2 = getattr(head, "row_r2", None) is not None
     if seed_ids is None and has_r2:
         rows = int(head.rows)
-        if rows >= 1256:
-            s_np = np.concatenate([np.arange(0, 64, dtype=np.int32), np.arange(1000, 1192, dtype=np.int32)])
+        if rows >= 2048:
+            s_np = np.concatenate([np.arange(0, 64, dtype=np.int32), np.arange(1000, 1960, dtype=np.int32)])
         else:
-            s_np = np.arange(0, min(256, rows), dtype=np.int32)
+            s_np = np.arange(0, min(1024, rows), dtype=np.int32)
         seed_ids = mx.array(s_np, dtype=mx.int32)
         mx.eval(seed_ids)
     r2_view = _view(head.row_r2, owned, dtype=mx.float16) if has_r2 else LamqPtrView(0, 0)
@@ -799,7 +810,10 @@ class Mistral5NativeMtpEngine:
         self._owned: list[Any] = []
         self._cache_sig: tuple[int, int] | None = None
         self.draft_vocab_size: int = 0
+        self.full_vocab_size: int = 0
         self.has_draft_head: bool = False
+        self.has_full_hi5: bool = False
+        self.active_rows_len: int = 0
         self.hot_embed_rows: int = 0
 
         if self._lib is None or mtp_decoder is None:
@@ -854,6 +868,7 @@ class Mistral5NativeMtpEngine:
             return
 
         dh_desc, dh_vocab = _pack_draft_head_linear(draft_head, owned, shortlist=True)
+        full_dh_desc, full_dh_vocab = _pack_draft_head_linear(draft_head, owned, shortlist=False)
         hot_rows = 0
         hot_view = LamqPtrView(0, 0)
         if hot_embed is not None and hot_embed.table is not None and hot_embed.num_rows > 0:
@@ -923,6 +938,7 @@ class Mistral5NativeMtpEngine:
             hot_embed_table=hot_view,
             draft_vocab_size=dh_vocab,
             draft_head=dh_desc if dh_desc is not None else M5LinearDesc(),
+            full_lm_head=full_dh_desc if full_dh_desc is not None else M5LinearDesc(),
         )
 
         common_src, m5_src, arch = _metal_sources_and_archive("mtp")
@@ -933,7 +949,13 @@ class Mistral5NativeMtpEngine:
         self._ptr = ptr
         self._c = c
         self.draft_vocab_size = dh_vocab
+        self.full_vocab_size = full_dh_vocab
         self.has_draft_head = dh_desc is not None
+        self.has_full_hi5 = bool(
+            full_dh_desc is not None
+            and full_dh_desc.kind == M5_LIN_CERT5P1
+            and os.environ.get("LAMQ_M5_MTP_HI5_DRAFT", "1") != "0"
+        )
         self.hot_embed_rows = hot_rows
         self._dsa_view: M5DsaCacheViews | None = None
         self._dsa_cap: int = 0
@@ -1173,6 +1195,139 @@ class Mistral5NativeMtpEngine:
         state.position = pos + t
         return True
 
+    def set_active_rows(self, rows: np.ndarray | None) -> int:
+        """Set prompt-adaptive sorted uint32 row indices for 1-pass hi5 DraftHead (None clears)."""
+        if self._ptr is None:
+            return 0
+        if rows is None or len(rows) == 0:
+            self._lib.m5_mtp_set_active_rows(self._ptr, None, 0)
+            self.active_rows_len = 0
+            return 0
+        arr = np.ascontiguousarray(rows, dtype=np.uint32).reshape(-1)
+        rc = int(
+            self._lib.m5_mtp_set_active_rows(
+                self._ptr,
+                arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                int(arr.size),
+            )
+        )
+        if rc != 0:
+            self.active_rows_len = 0
+            return 0
+        self.active_rows_len = int(arr.size)
+        return self.active_rows_len
+
+    def draft_step_fused_kv(
+        self,
+        embeddings: mx.array | None,
+        hidden: Any,
+        state: Any,
+        *,
+        token_ids: list[int] | None = None,
+        score_mode: int = 1,
+        lookup_cand_ids: list[int] | None = None,
+        lookup_inv_temp: float = 1.0,
+        return_hidden: bool = True,
+        return_hidden_ref: bool = False,
+    ) -> tuple[Any, Any]:
+        """Run 1-CB fused KV-only prefix (0..T-2) + full draft step (T-1) for T in [1..8]."""
+        use_hot = (
+            embeddings is None
+            and token_ids is not None
+            and 1 <= len(token_ids) <= 8
+            and all(0 <= int(tid) < self.hot_embed_rows for tid in token_ids)
+        )
+        t = len(token_ids) if use_hot else (int(embeddings.shape[1]) if embeddings is not None else 0)
+        assert 1 <= t <= 8
+        to_ev: list[mx.array] = []
+        emb_ref = None
+        if not use_hot:
+            assert embeddings is not None
+            emb_ref = mx.contiguous(embeddings.astype(mx.bfloat16))
+            to_ev.append(emb_ref)
+        hid_ref = None
+        hid_view = LamqPtrView(0, 0)
+        if isinstance(hidden, M5NativeHiddenRef):
+            hid_view = hidden.ptr_view()
+        else:
+            assert hidden is not None
+            hid_ref = mx.contiguous(hidden.astype(mx.bfloat16))
+            to_ev.append(hid_ref)
+        h_out: Any = None
+        hout_view = LamqPtrView(0, 0)
+        if return_hidden_ref:
+            h_np = np.empty((1, int(self._c.dim)), dtype=np.uint16)
+            h_out = M5NativeHiddenRef(int(h_np.ctypes.data), 1, int(self._c.dim), h_np)
+            hout_view = h_out.ptr_view()
+        elif return_hidden:
+            h_out = mx.empty((1, 1, int(self._c.dim)), mx.bfloat16)
+            to_ev.append(h_out)
+        if to_ev:
+            mx.eval(*to_ev)
+        emb_view = mx_ptr_view(emb_ref) if emb_ref is not None else LamqPtrView(0, 0)
+        if hid_ref is not None:
+            hid_view = mx_ptr_view(hid_ref)
+        if return_hidden and not return_hidden_ref and h_out is not None:
+            hout_view = mx_ptr_view(h_out)
+        tok_arr = (ctypes.c_uint32 * t)(*[int(v) for v in token_ids]) if use_hot else None
+
+        pos = int(state.position)
+        cview = self._prepare_dsa_cache(state, pos + t)
+
+        logits_mx = None
+        logits_view = LamqPtrView(0, 0)
+        if score_mode == 2:
+            logits_mx = mx.empty((1, 1, self.draft_vocab_size), mx.float32)
+            mx.eval(logits_mx)
+            logits_view = mx_ptr_view(logits_mx)
+
+        top2_ids = (ctypes.c_uint32 * 2)() if score_mode == 1 else None
+        top2_probs = (ctypes.c_float * 2)() if score_mode == 1 else None
+        n_lu = len(lookup_cand_ids) if lookup_cand_ids else 0
+        if n_lu > 8:
+            n_lu = 8
+        lu_cands = (ctypes.c_uint32 * n_lu)(*[int(x) for x in lookup_cand_ids[:n_lu]]) if n_lu > 0 else None
+        lu_stats = (ctypes.c_float * (2 * n_lu))() if n_lu > 0 else None
+
+        rc = int(
+            self._lib.m5_mtp_step_fused_kv(
+                self._ptr,
+                t,
+                pos,
+                1 if use_hot else 0,
+                tok_arr,
+                emb_view,
+                hid_view,
+                ctypes.byref(cview),
+                hout_view,
+                int(score_mode),
+                logits_view,
+                top2_ids,
+                top2_probs,
+                n_lu,
+                lu_cands,
+                float(lookup_inv_temp),
+                lu_stats,
+                ctypes.c_float(0.0),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"m5_mtp_step_fused_kv failed (rc={rc})")
+        state.position = pos + t
+
+        lu_np = (
+            np.ctypeslib.as_array(lu_stats).reshape(n_lu, 2).copy()
+            if (n_lu > 0 and lu_stats is not None)
+            else None
+        )
+        if score_mode == 1:
+            ids_np = np.ctypeslib.as_array(top2_ids).reshape(1, 2).copy()
+            pr_np = np.ctypeslib.as_array(top2_probs).reshape(1, 2).copy()
+            return h_out, (ids_np, pr_np, lu_np)
+        if score_mode == 2:
+            return h_out, (logits_mx, lu_np)
+        return h_out, None
+
     def draft_step(
         self,
         embeddings: mx.array | None,
@@ -1184,7 +1339,8 @@ class Mistral5NativeMtpEngine:
         lookup_cand_ids: list[int] | None = None,
         lookup_inv_temp: float = 1.0,
         return_hidden: bool = True,
-    ) -> tuple[mx.array | None, Any]:
+        return_hidden_ref: bool = False,
+    ) -> tuple[Any, Any]:
         """Run 1-CB MTP draft step.
 
         `score_mode`:
@@ -1209,7 +1365,7 @@ class Mistral5NativeMtpEngine:
 
         hid = None
         hid_view = LamqPtrView(0, 0)
-        h_out = None
+        h_out: Any = None
         hout_view = LamqPtrView(0, 0)
         to_ev: list[mx.array] = []
         if isinstance(hidden, M5NativeHiddenRef):
@@ -1217,14 +1373,18 @@ class Mistral5NativeMtpEngine:
         elif hidden is not None:
             hid = mx.contiguous(hidden.astype(mx.bfloat16))
             to_ev.append(hid)
-        if return_hidden:
+        if return_hidden_ref:
+            h_np = np.empty((t, int(self._c.dim)), dtype=np.uint16)
+            h_out = M5NativeHiddenRef(int(h_np.ctypes.data), t, int(self._c.dim), h_np)
+            hout_view = h_out.ptr_view()
+        elif return_hidden:
             h_out = mx.empty((1, t, int(self._c.dim)), mx.bfloat16)
             to_ev.append(h_out)
         if to_ev:
             mx.eval(*to_ev)
         if hid is not None:
             hid_view = mx_ptr_view(hid)
-        if h_out is not None:
+        if return_hidden and not return_hidden_ref and h_out is not None:
             hout_view = mx_ptr_view(h_out)
 
         pos = int(state.position)
@@ -1960,12 +2120,19 @@ class Mistral5NativeTargetEngine:
         acc = int(out_m.value)
         return h_out, props[:acc] + [int(out_f.value)], acc
 
-    def commit_deltas(self, state: Any, start_pos: int, count: int) -> None:
+    def sync(self) -> None:
+        """Wait for any pending asynchronous GDP/DSA commit to complete."""
+        if self._ptr is not None and self._lib is not None:
+            self._lib.m5_target_sync(self._ptr)
+
+    def commit_deltas(
+        self, state: Any, start_pos: int, count: int, *, wait: bool = True
+    ) -> None:
         """1-CB O(1) rollback of all 32 GDP layers to `count` accepted tokens."""
         state.position = int(start_pos) + int(count)
         rc = int(
             self._lib.m5_target_commit_deltas(
-                self._ptr, int(count), self._gdp_views, len(self._blocks)
+                self._ptr, int(count), self._gdp_views, len(self._blocks), 1 if wait else 0
             )
         )
         if rc != 0:
@@ -1988,14 +2155,17 @@ class Mistral5NativeTargetEngine:
             return_hidden_ref=return_hidden_ref,
             save_delta=True,
             score_mode=1,
-            extra_seeds=[int(t) for t in spec_tree.tokens[1:]],
+            extra_seeds=[
+                int(spec_tree.tokens[ch[0]]) if ch else -1
+                for ch in spec_tree.children
+            ],
             cert_allow_prune=True,
             cert_log_margin=0.0,
             spec_tree=spec_tree,
         )
 
     def commit_tree_path(
-        self, state: Any, start_pos: int, path_nodes: list[int]
+        self, state: Any, start_pos: int, path_nodes: list[int], *, wait: bool = True
     ) -> None:
         """1-CB O(1) commit of accepted tree path across all 32 GDP layers + in-place DSA tails."""
         cnt = len(path_nodes)
@@ -2010,6 +2180,7 @@ class Mistral5NativeTargetEngine:
                 self._gdp_views,
                 self._dsa_views,
                 len(self._blocks),
+                1 if wait else 0,
             )
         )
         if rc != 0:

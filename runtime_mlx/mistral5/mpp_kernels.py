@@ -126,7 +126,7 @@ def _quant_rotate768_f16_kernel():
 
 @lru_cache(None)
 def _quant_hadamard4096_f16_kernel():
-    """Fused 32-elem E4M3 quantization + signs + 4096-point FWHT -> FP16 (1 barrier, zero FP32 div)."""
+    """Fused 32-elem E4M3 quantization + signs + 4096-point FWHT -> FP16 (1 barrier, 0-bank-conflict SRAM)."""
     return mx.fast.metal_kernel(
         name="nano_mpp_qhad4096_f16",
         input_names=["x", "signs"],
@@ -137,10 +137,11 @@ def _quant_hadamard4096_f16_kernel():
         uint tid = thread_position_in_threadgroup.x;
         uint lane = tid & 31u, sg = tid >> 5u;
         ulong base = ulong(row) * 4096ul;
-        threadgroup float tg[4096];
+        threadgroup float4 tg[32 * 33];
         #pragma unroll
         for (uint blk = 0u; blk < 4u; ++blk) {
-            uint idx4 = (blk * 256u + tid) * 4u;
+            uint gtid = blk * 256u + tid;
+            uint idx4 = gtid * 4u;
             float4 fv = float4(*(const device bfloat4*)(x + base + idx4));
             float4 sg4 = *(const device float4*)(signs + idx4);
             float4 af = abs(fv);
@@ -178,25 +179,112 @@ def _quant_hadamard4096_f16_kernel():
                 float4 o = simd_shuffle_xor(qv, ushort(st));
                 qv = o + ((lane & st) ? -qv : qv);
             }
-            *(threadgroup float4*)(tg + idx4) = qv;
+            tg[(gtid >> 5u) * 33u + (gtid & 31u)] = qv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         constexpr float inv_sq = 0.015625f;
-        // Final 32-point SIMD FWHT across stride 128 completes 4096-point FWHT in 1 barrier.
+        // Final 32-point SIMD FWHT across stride 128 completes 4096-point FWHT in 1 barrier (0 bank conflicts).
         #pragma unroll
         for (uint p = 0u; p < 4u; ++p) {
-            uint col4 = (p * 8u + sg) * 4u;
-            uint idx4 = lane * 128u + col4;
-            float4 qv = *(const threadgroup float4*)(tg + idx4);
+            uint c32 = p * 8u + sg;
+            float4 qv = tg[lane * 33u + c32];
             #pragma unroll
             for (uint st = 1u; st < 32u; st *= 2u) {
                 float4 o = simd_shuffle_xor(qv, ushort(st));
                 qv = o + ((lane & st) ? -qv : qv);
             }
-            *(device half4*)(out + base + idx4) = half4(clamp(qv * inv_sq, -65504.0f, 65504.0f));
+            *(device half4*)(out + base + (lane * 32u + c32) * 4u) = half4(clamp(qv * inv_sq, -65504.0f, 65504.0f));
         }
         """,
     )
+
+
+@lru_cache(None)
+def _quant_hadamard4096_f16_valid_kernel():
+    """Valid-only fused 32-elem E4M3 quantization + signs + 1-barrier 0-bank-conflict 4096 FWHT -> FP16."""
+    return mx.fast.metal_kernel(
+        name="nano_mpp_qhad4096_f16_valid",
+        input_names=["x", "signs", "valid_lens"],
+        output_names=["out"],
+        compile_options={"math_mode": "fast"},
+        source="""
+        uint row = threadgroup_position_in_grid.x;
+        uint hits = uint(x_shape[1]);
+        uint route = row / hits;
+        uint tok = row - route * hits;
+        if (tok >= valid_lens[route]) return;
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, sg = tid >> 5u;
+        ulong base = ulong(row) * 4096ul;
+        threadgroup float4 tg[32 * 33];
+        #pragma unroll
+        for (uint blk = 0u; blk < 4u; ++blk) {
+            uint gtid = blk * 256u + tid;
+            uint idx4 = gtid * 4u;
+            float4 fv = float4(*(const device bfloat4*)(x + base + idx4));
+            float4 sg4 = *(const device float4*)(signs + idx4);
+            float4 af = abs(fv);
+            float m4 = max(max(af.x, af.y), max(af.z, af.w));
+            m4 = max(m4, simd_shuffle_xor(m4, 1u));
+            m4 = max(m4, simd_shuffle_xor(m4, 2u));
+            m4 = max(m4, simd_shuffle_xor(m4, 4u));
+            float peak = m4 * (1.0f / 448.0f);
+            float s = as_type<float>((as_type<uint>(peak) + 0x7fffffu) & 0x7f800000u);
+            float min_step = (s == 0.0f) ? 1.0f : (s * (1.0f / 512.0f));
+            float4 st4 = max(
+                float4(
+                    as_type<float>(as_type<uint>(af.x) & 0x7f800000u),
+                    as_type<float>(as_type<uint>(af.y) & 0x7f800000u),
+                    as_type<float>(as_type<uint>(af.z) & 0x7f800000u),
+                    as_type<float>(as_type<uint>(af.w) & 0x7f800000u)
+                ) * 0.125f,
+                float4(min_step)
+            );
+            float4 inv4 = float4(
+                as_type<float>(0x7f000000u - as_type<uint>(st4.x)),
+                as_type<float>(0x7f000000u - as_type<uint>(st4.y)),
+                as_type<float>(0x7f000000u - as_type<uint>(st4.z)),
+                as_type<float>(0x7f000000u - as_type<uint>(st4.w))
+            );
+            float4 qv = (rint(fv * inv4) * st4) * sg4;
+            float a0 = qv.x + qv.y, a1 = qv.x - qv.y;
+            float a2 = qv.z + qv.w, a3 = qv.z - qv.w;
+            qv = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+            #pragma unroll
+            for (uint st = 1u; st < 32u; st *= 2u) {
+                float4 o = simd_shuffle_xor(qv, ushort(st));
+                qv = o + ((lane & st) ? -qv : qv);
+            }
+            tg[(gtid >> 5u) * 33u + (gtid & 31u)] = qv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        constexpr float inv_sq = 0.015625f;
+        #pragma unroll
+        for (uint p = 0u; p < 4u; ++p) {
+            uint c32 = p * 8u + sg;
+            float4 qv = tg[lane * 33u + c32];
+            #pragma unroll
+            for (uint st = 1u; st < 32u; st *= 2u) {
+                float4 o = simd_shuffle_xor(qv, ushort(st));
+                qv = o + ((lane & st) ? -qv : qv);
+            }
+            *(device half4*)(out + base + (lane * 32u + c32) * 4u) = half4(clamp(qv * inv_sq, -65504.0f, 65504.0f));
+        }
+        """,
+    )
+
+
+def quant_hadamard4096_f16_valid(
+    x: mx.array, signs: mx.array, valid_lens: mx.array
+) -> mx.array:
+    rows = x.size // 4096
+    return _quant_hadamard4096_f16_valid_kernel()(
+        inputs=[x, signs, valid_lens],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[mx.float16],
+    )[0]
 
 
 @lru_cache(None)
@@ -304,6 +392,7 @@ def _mpp_moe_kernel(
     n_tile: int,
     k_tile: int,
     sg: int,
+    valid_only: bool = False,
 ):
     """M5/M6 Neural Accelerator `mpp::tensor_ops::matmul2d` MoE projection kernel.
 
@@ -395,6 +484,11 @@ def _mpp_moe_kernel(
         else:
             epilogue = "dst[ulong(tok) * M + row] = bfloat(cT[i] * float(scale[row]));"
 
+    valid_guard = "uint v_len = valid_lens[route]; if (t0 >= v_len) return;" if valid_only else ""
+    extent_expr = "int(v_len)" if valid_only else "int(hits)"
+    tok_lim = "v_len" if valid_only else "hits"
+    extra_in = ["valid_lens"] if valid_only else []
+
     src = f"""
         constexpr uint N = {n}u, M = {rows}u, MT = {m_tile}u, NT = {n_tile}u, KT = {k_tile}u;
         constexpr uint C_PER_ROW = {k_tile // 8}u;
@@ -402,6 +496,7 @@ def _mpp_moe_kernel(
         uint base = threadgroup_position_in_grid.x * MT;
         uint route = threadgroup_position_in_grid.y;
         uint t0 = threadgroup_position_in_grid.z * NT;
+        {valid_guard}
         uint hits = uint(x_shape[1]);
         {bind}
         {fp4_stage}
@@ -418,7 +513,7 @@ def _mpp_moe_kernel(
             tg_w, metal::extents<int, {k_tile}, {m_tile}>()
         );
         auto tX_full = metal::tensor<device {elem_ty}, metal::extents<int, {n}, metal::dynamic_extent>, metal::tensor_inline>(
-            (device {elem_ty}*)z, metal::extents<int, {n}, metal::dynamic_extent>(int(hits))
+            (device {elem_ty}*)z, metal::extents<int, {n}, metal::dynamic_extent>({extent_expr})
         );
         auto tX0 = tX_full.slice<{k_tile}, {n_tile}>(0, int(t0));
         auto cT = op.get_destination_cooperative_tensor<decltype(tW), decltype(tX0), float>();
@@ -450,20 +545,36 @@ def _mpp_moe_kernel(
             if (cT.is_valid_element(i)) {{
                 auto idx = cT.get_multidimensional_index(i);
                 uint tok = t0 + uint(idx[0]), row = base + uint(idx[1]);
-                if (tok < hits && row < M) {{
+                if (tok < {tok_lim} && row < M) {{
                     {epilogue}
                 }}
             }}
         }}
     """
     return mx.fast.metal_kernel(
-        name=f"nano_mpp_{rate}_d{int(down)}_o{int(offsets)}_r{rows}_n{n}_m{m_tile}_t{n_tile}_k{k_tile}_s{sg}",
-        input_names=["x", *names, "book"],
+        name=f"nano_mpp_{rate}_d{int(down)}_o{int(offsets)}_r{rows}_n{n}_m{m_tile}_t{n_tile}_k{k_tile}_s{sg}_v{int(valid_only)}",
+        input_names=["x", *names, "book", *extra_in],
         output_names=["out"],
         header=_MPP_HEADER,
         source=src,
         compile_options={"math_mode": "fast"},
     )
+
+
+def _select_moe_tiles(
+    rate: str, down: bool, rows: int, n: int, hits: int
+) -> tuple[int, int, int, int]:
+    wide = os.environ.get("LAMQ_M5_MOE_WIDE_TILES", "1") != "0"
+    if wide and hits > 128 and (rows % 32) == 0 and (n % 64) == 0:
+        # Verified M6 asymmetric NAX tiles: sg=8 wins on BOTH W1 (0.398ms) and W2 (0.348ms vs 0.647ms sg=4).
+        return 32, 256, 64, 8
+    if wide and hits > 64 and (rows % 32) == 0 and (n % 64) == 0:
+        # Verified M6 H=65..128 NAX tile: +15% W1 and +9% W2 vs (64, 128, 64, sg=8).
+        return 32, 128, 64, 4
+    m_tile, sg = 64, 4
+    n_tile = 16 if hits <= 16 else (32 if hits <= 32 else 64)
+    k_tile = 64 if (n % 64 == 0 and rate == "mixed" and hits <= 16) else 32
+    return m_tile, n_tile, k_tile, sg
 
 
 def mpp_moe_projection(
@@ -475,23 +586,18 @@ def mpp_moe_projection(
     rows: int,
     n: int,
     offsets: bool,
+    valid_lens: mx.array | None = None,
 ) -> mx.array:
     """Execute one MoE expert projection (`W1` or `W2`) via MPP `matmul2d`."""
     batch, hits, _ = z.shape
-    wide = os.environ.get("LAMQ_M5_MOE_WIDE_TILES", "1") != "0"
-    if wide and hits > 128 and (rows % 32) == 0 and (n % 64) == 0:
-        # Verified M6 asymmetric NAX tiles: 1x trellis decode across 256 tokens (1.35x W1, 1.31x W2).
-        m_tile, n_tile, k_tile = 32, 256, 64
-        sg = 4 if down else 8
-    elif wide and hits > 64 and (rows % 64) == 0 and (n % 64) == 0:
-        m_tile, n_tile, k_tile, sg = 64, 128, 64, 8
-    else:
-        m_tile, sg = 64, 4
-        n_tile = 16 if hits <= 16 else (32 if hits <= 32 else 64)
-        k_tile = 64 if (n % 64 == 0 and (hits > 64 or (rate == "mixed" and hits <= 16))) else 32
-    kernel = _mpp_moe_kernel(rate, down, offsets, rows, n, m_tile, n_tile, k_tile, sg)
+    m_tile, n_tile, k_tile, sg = _select_moe_tiles(rate, down, rows, n, hits)
+    valid_only = valid_lens is not None
+    kernel = _mpp_moe_kernel(
+        rate, down, offsets, rows, n, m_tile, n_tile, k_tile, sg, valid_only=valid_only
+    )
+    inputs = [z, *args, table, valid_lens] if valid_only else [z, *args, table]
     return kernel(
-        inputs=[z, *args, table],
+        inputs=inputs,
         grid=(
             (rows + m_tile - 1) // m_tile * sg * 32,
             batch,
@@ -500,6 +606,224 @@ def mpp_moe_projection(
         threadgroup=(sg * 32, 1, 1),
         output_shapes=[(batch, hits, rows)],
         output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+@lru_cache(maxsize=128)
+def _mpp_moe_w2_packed_kernel(
+    rate: str,
+    offsets: bool,
+    rows: int,
+    n: int,
+    m_tile: int,
+    n_tile: int,
+    k_tile: int,
+    sg: int,
+):
+    """Direct-write MPP `W2` kernel streaming valid rows sequentially into pre-allocated `packed_all`."""
+    n_threads = sg * 32
+    chunks_total = (m_tile * k_tile) // 8
+    assert chunks_total % n_threads == 0
+    chunks_per_thr = chunks_total // n_threads
+    stock = rate == "mxfp4"
+    mixed = rate == "mixed"
+    elem_ty = "bfloat" if stock else "half"
+    vec4_ty = "bfloat4" if stock else "half4"
+
+    if mixed:
+        names = ["slab", "blocks", "rates", "shifts", "ids"]
+        start = f"{n}u * (({rows}u * width + 255u) / 256u) + {n // 2}u"
+        bind = f"""
+            uint e = ids[route];
+            uint r = rates[e], width = 8u + 2u * r;
+            uint stride = ({n}u * width + 255u) / 256u;
+            auto lut = book + 4096u * r;
+            auto delta = shifts + 8u * r;
+            uint d0 = uint(delta[0]), d1 = uint(delta[1]), d2 = uint(delta[2]), d3 = uint(delta[3]);
+            uint d4 = uint(delta[4]), d5 = uint(delta[5]), d6 = uint(delta[6]), d7 = uint(delta[7]);
+            auto raw = slab + ulong(blocks[e]) * 4ul + {start};
+            auto scale = reinterpret_cast<const device half*>(raw + ulong({rows}u) * stride);
+        """
+        row_ptr = "auto row_data = raw + ulong(row) * stride;"
+        tail_mask = "if (!col) bits &= (1u << width) - 1u;" if n % 128 else ""
+        decode_body = f"""
+            uint bit = ({n // 8}u - 1u - (col >> 3)) * width;
+            uint wj = bit >> 5u, off = bit & 31u;
+            uint lo = row_data[wj], hi = wj + 1u < stride ? row_data[wj + 1u] : 0u;
+            uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
+            {tail_mask}
+        """
+        vals = [f"lut[(bits >> d{i}) & 4095u]" for i in range(8)]
+        fp4_stage = ""
+    else:
+        names = ["bank", "ids"]
+        offset = _matrix_bytes(rate, n, rows)
+        exp_stride = 1 if offsets else _expert_bytes(n, rows, rate) // 4
+        row_stride = _row_bytes(rate, n)
+        scale_ty = "uchar" if stock else "half"
+        bind = f"""
+            auto raw = reinterpret_cast<const device uchar*>(bank + size_t(ids[route]) * {exp_stride}ul) + {offset}u;
+            auto scale = reinterpret_cast<const device {scale_ty}*>(raw + {rows * row_stride}u);
+        """
+        row_ptr = f"auto row_data = raw + ulong(row) * {row_stride}u;"
+        decode_body, indices = _unpack_code(rate, n)
+        if stock:
+            fp4_stage = """
+                threadgroup float tg_fp4[16];
+                if (tid < 16u) tg_fp4[tid] = float(book[tid]);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            """
+            decode_body += f"""
+                uint e_sc = scale[ulong(row) * {n // 32}u + (col >> 5)];
+                float factor = e_sc == 255u ? NAN : as_type<float>(e_sc ? (e_sc << 23) : 0x00400000u);
+            """
+            vals = [f"bfloat(tg_fp4[{idx}] * factor)" for idx in indices]
+        else:
+            fp4_stage = ""
+            vals = [f"book[{idx}]" for idx in indices]
+
+    if stock:
+        epilogue = "dst_p[(p_base + ulong(tok)) * M + row] = bfloat(cT[i]);"
+    else:
+        epilogue = "dst_p[(p_base + ulong(tok)) * M + row] = bfloat(cT[i] * float(scale[row]));"
+
+    src = f"""
+        constexpr uint N = {n}u, M = {rows}u, MT = {m_tile}u, NT = {n_tile}u, KT = {k_tile}u;
+        constexpr uint C_PER_ROW = {k_tile // 8}u;
+        uint tid = thread_position_in_threadgroup.x;
+        uint base = threadgroup_position_in_grid.x * MT;
+        uint route = threadgroup_position_in_grid.y;
+        uint t0 = threadgroup_position_in_grid.z * NT;
+        if (threadgroup_position_in_grid.x == 0u && route == 0u && threadgroup_position_in_grid.z == 0u && tid == 0u)
+            done[0] = 0u;
+        uint v_len = valid_lens[route];
+        if (t0 >= v_len) return;
+        uint hits = uint(x_shape[1]);
+        ulong p_base = ulong(out_offsets[route]);
+        {bind}
+        {fp4_stage}
+        threadgroup {elem_ty} tg_w[MT * KT];
+        auto z = x + ulong(route) * hits * N;
+        device bfloat* dst_p = const_cast<device bfloat*>(packed_all);
+
+        constexpr auto desc = matmul2d_descriptor(
+            {m_tile}, {n_tile}, {k_tile}, false, true, false,
+            matmul2d_descriptor::mode::multiply_accumulate
+        );
+        matmul2d<desc, execution_simdgroups<{sg}>> op;
+        auto tW = metal::tensor<threadgroup {elem_ty}, metal::extents<int, {k_tile}, {m_tile}>, metal::tensor_inline>(
+            tg_w, metal::extents<int, {k_tile}, {m_tile}>()
+        );
+        auto tX_full = metal::tensor<device {elem_ty}, metal::extents<int, {n}, metal::dynamic_extent>, metal::tensor_inline>(
+            (device {elem_ty}*)z, metal::extents<int, {n}, metal::dynamic_extent>(int(v_len))
+        );
+        auto tX0 = tX_full.slice<{k_tile}, {n_tile}>(0, int(t0));
+        auto cT = op.get_destination_cooperative_tensor<decltype(tW), decltype(tX0), float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+        for (uint k = 0; k < N; k += KT) {{
+            #pragma unroll
+            for (uint ci = 0; ci < {chunks_per_thr}u; ++ci) {{
+                uint g_ch = tid + ci * {n_threads}u;
+                uint r_loc = g_ch / C_PER_ROW, c8 = g_ch - r_loc * C_PER_ROW;
+                uint row = min(base + r_loc, M - 1u);
+                uint col = k + c8 * 8u;
+                {row_ptr}
+                {decode_body}
+                threadgroup {elem_ty}* wp = tg_w + r_loc * KT + c8 * 8u;
+                *(threadgroup {vec4_ty}*)(wp) = {vec4_ty}({vals[0]}, {vals[1]}, {vals[2]}, {vals[3]});
+                *(threadgroup {vec4_ty}*)(wp + 4u) = {vec4_ty}({vals[4]}, {vals[5]}, {vals[6]}, {vals[7]});
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tX = tX_full.slice<{k_tile}, {n_tile}>(int(k), int(t0));
+            op.run(tW, tX, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {{
+            if (cT.is_valid_element(i)) {{
+                auto idx = cT.get_multidimensional_index(i);
+                uint tok = t0 + uint(idx[0]), row = base + uint(idx[1]);
+                if (tok < v_len && row < M) {{
+                    {epilogue}
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"nano_mpp_w2p_{rate}_o{int(offsets)}_r{rows}_n{n}_m{m_tile}_t{n_tile}_k{k_tile}_s{sg}",
+        input_names=["x", *names, "book", "packed_all", "out_offsets", "valid_lens"],
+        output_names=["done"],
+        header=_MPP_HEADER,
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+def mpp_moe_w2_packed(
+    z: mx.array,
+    args: list[mx.array],
+    table: mx.array,
+    rate: str,
+    rows: int,
+    n: int,
+    offsets: bool,
+    packed_all: mx.array,
+    out_offsets: mx.array,
+    valid_lens: mx.array,
+) -> mx.array:
+    """Execute MoE `W2` via MPP `matmul2d` writing valid rows directly into `packed_all`."""
+    batch, hits, _ = z.shape
+    m_tile, n_tile, k_tile, sg = _select_moe_tiles(rate, True, rows, n, hits)
+    kernel = _mpp_moe_w2_packed_kernel(rate, offsets, rows, n, m_tile, n_tile, k_tile, sg)
+    return kernel(
+        inputs=[z, *args, table, packed_all, out_offsets, valid_lens],
+        grid=(
+            (rows + m_tile - 1) // m_tile * sg * 32,
+            batch,
+            (hits + n_tile - 1) // n_tile,
+        ),
+        threadgroup=(sg * 32, 1, 1),
+        output_shapes=[(1,)],
+        output_dtypes=[mx.uint32],
+    )[0]
+
+
+@lru_cache(None)
+def _copy_f16_to_packed_bf16_kernel():
+    """Fuse FP16->BF16 cast directly into pre-allocated `packed_all` at `out_offset`."""
+    return mx.fast.metal_kernel(
+        name="nano_mpp_copy_f16_to_packed_bf16",
+        input_names=["src", "packed_all", "off_arr"],
+        output_names=["done"],
+        source="""
+        uint gid = thread_position_in_grid.x;
+        uint n4 = uint(src_shape[0]) * (uint(src_shape[1]) >> 2u);
+        if (gid < n4) {
+            ulong base4 = (ulong(off_arr[0]) * uint(src_shape[1])) >> 2u;
+            half4 v = reinterpret_cast<const device half4*>(src)[gid];
+            reinterpret_cast<device bfloat4*>(const_cast<device bfloat*>(packed_all))[base4 + gid] = bfloat4(v);
+        }
+        if (gid == 0u) done[0] = off_arr[0];
+        """,
+    )
+
+
+def copy_f16_to_packed_bf16(
+    src_f16: mx.array, packed_all: mx.array, out_offset: int
+) -> mx.array:
+    """Cast `(H, D)` FP16 directly into `packed_all[out_offset : out_offset + H]` as BF16."""
+    n4 = int(src_f16.size) // 4
+    grid_x = max(256, ((n4 + 255) // 256) * 256)
+    return _copy_f16_to_packed_bf16_kernel()(
+        inputs=[mx.contiguous(src_f16), packed_all, mx.array([out_offset], mx.uint32)],
+        grid=(grid_x, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1,)],
+        output_dtypes=[mx.uint32],
     )[0]
 
 
@@ -513,11 +837,12 @@ def _mpp_trellis_unpack_f16_kernel(down: bool, rows: int, n: int, rows_per_tg: i
         constexpr uint ROWS = {rows}u, N = {n}u, C_ROW = {c_row}u, RPT = {rows_per_tg}u, NT = 256u;
         uint tid = thread_position_in_threadgroup.x;
         uint tg = threadgroup_position_in_grid.x;
+        uint b = threadgroup_position_in_grid.y;
         uint r_start = tg * RPT;
         if (r_start >= ROWS) return;
         uint r_end = min(r_start + RPT, ROWS);
 
-        uint e = ids[0];
+        uint e = ids[b];
         uint r = rates[e], width = 8u + 2u * r;
         uint stride = ({n}u * width + 255u) / 256u;
         auto raw = slab + ulong(blocks[e]) * 4ul + {start};
@@ -544,7 +869,7 @@ def _mpp_trellis_unpack_f16_kernel(down: bool, rows: int, n: int, rows_per_tg: i
             uint bits = (lo >> off) | (off ? hi << (32u - off) : 0u);
             {tail_mask}
             half sc = scale[row];
-            device half4* dst = reinterpret_cast<device half4*>(w_out + ulong(row) * N + c8 * 8u);
+            device half4* dst = reinterpret_cast<device half4*>(w_out + (ulong(b) * ROWS + row) * N + c8 * 8u);
             dst[0] = half4(tg_lut[(bits>>d0)&4095u], tg_lut[(bits>>d1)&4095u], tg_lut[(bits>>d2)&4095u], tg_lut[(bits>>d3)&4095u]) * sc;
             dst[1] = half4(tg_lut[(bits>>d4)&4095u], tg_lut[(bits>>d5)&4095u], tg_lut[(bits>>d6)&4095u], tg_lut[(bits>>d7)&4095u]) * sc;
         }}
@@ -560,7 +885,7 @@ def _mpp_trellis_unpack_f16_kernel(down: bool, rows: int, n: int, rows_per_tg: i
 
 @lru_cache(None)
 def _relu2_quant_hadamard4096_f16_2d_kernel():
-    """Fused clamped ReLU^2 + E4M3 quantization + 1-barrier 4096 FWHT on `(H, 4096)` FP16."""
+    """Fused clamped ReLU^2 + E4M3 quantization + 1-barrier 0-bank-conflict 4096 FWHT on `(H, 4096)` FP16."""
     return mx.fast.metal_kernel(
         name="nano_mpp_r2_qhad4096_f16_2d",
         input_names=["prod", "signs"],
@@ -571,10 +896,11 @@ def _relu2_quant_hadamard4096_f16_2d_kernel():
         uint tid = thread_position_in_threadgroup.x;
         uint lane = tid & 31u, sg = tid >> 5u;
         ulong base = ulong(row) * 4096ul;
-        threadgroup float tg[4096];
+        threadgroup float4 tg[32 * 33];
         #pragma unroll
         for (uint blk = 0u; blk < 4u; ++blk) {
-            uint idx4 = (blk * 256u + tid) * 4u;
+            uint gtid = blk * 256u + tid;
+            uint idx4 = gtid * 4u;
             float4 raw_a = float4(bfloat4(float4(*(const device half4*)(prod + base + idx4))));
             float4 rv = float4(bfloat4(16.0f * tanh(clamp(raw_a * (1.0f / 16.0f), -10.0f, 10.0f))));
             float4 fv = float4(bfloat4(max(rv, float4(0.0f)) * max(rv, float4(0.0f))));
@@ -610,24 +936,65 @@ def _relu2_quant_hadamard4096_f16_2d_kernel():
                 float4 o = simd_shuffle_xor(qv, ushort(st));
                 qv = o + ((lane & st) ? -qv : qv);
             }
-            *(threadgroup float4*)(tg + idx4) = qv;
+            tg[(gtid >> 5u) * 33u + (gtid & 31u)] = qv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         constexpr float inv_sq = 0.015625f;
         #pragma unroll
         for (uint p = 0u; p < 4u; ++p) {
-            uint col4 = (p * 8u + sg) * 4u;
-            uint idx4 = lane * 128u + col4;
-            float4 qv = *(const threadgroup float4*)(tg + idx4);
+            uint c32 = p * 8u + sg;
+            float4 qv = tg[lane * 33u + c32];
             #pragma unroll
             for (uint st = 1u; st < 32u; st *= 2u) {
                 float4 o = simd_shuffle_xor(qv, ushort(st));
                 qv = o + ((lane & st) ? -qv : qv);
             }
-            *(device half4*)(out + base + idx4) = half4(clamp(qv * inv_sq, -65504.0f, 65504.0f));
+            *(device half4*)(out + base + (lane * 32u + c32) * 4u) = half4(clamp(qv * inv_sq, -65504.0f, 65504.0f));
         }
         """,
     )
+
+
+def mpp_moe_unpack_w1_f16(
+    slab: mx.array,
+    blocks: mx.array,
+    rates: mx.array,
+    shifts: mx.array,
+    e_ids: mx.array,
+    book16: mx.array,
+) -> mx.array:
+    """Unpack one or more mixed-rate MoE experts' pre-scaled `W1` into FP16 via 8 KiB SRAM `tg_lut`."""
+    b = int(e_ids.size)
+    ku1 = _mpp_trellis_unpack_f16_kernel(False, 4096, 768, 128)
+    out_shape = (4096, 768) if b == 1 else (b, 4096, 768)
+    return ku1(
+        inputs=[slab, blocks, rates, shifts, e_ids, book16],
+        grid=((4096 // 128) * 256, b, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[mx.float16],
+    )[0]
+
+
+def mpp_moe_unpack_w2_f16(
+    slab: mx.array,
+    blocks: mx.array,
+    rates: mx.array,
+    shifts: mx.array,
+    e_ids: mx.array,
+    book16: mx.array,
+) -> mx.array:
+    """Unpack one or more mixed-rate MoE experts' pre-scaled `W2` into FP16 via 8 KiB SRAM `tg_lut`."""
+    b = int(e_ids.size)
+    ku2 = _mpp_trellis_unpack_f16_kernel(True, 768, 4096, 32)
+    out_shape = (768, 4096) if b == 1 else (b, 768, 4096)
+    return ku2(
+        inputs=[slab, blocks, rates, shifts, e_ids, book16],
+        grid=((768 // 32) * 256, b, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[mx.float16],
+    )[0]
 
 
 def mpp_moe_unpack_hot_f16(
@@ -639,24 +1006,10 @@ def mpp_moe_unpack_hot_f16(
     book16: mx.array,
 ) -> tuple[mx.array, mx.array]:
     """Unpack one mixed-rate MoE expert's pre-scaled `(W1, W2)` into FP16 via 8 KiB SRAM `tg_lut`."""
-    ku1 = _mpp_trellis_unpack_f16_kernel(False, 4096, 768, 128)
-    ku2 = _mpp_trellis_unpack_f16_kernel(True, 768, 4096, 32)
-    args = [slab, blocks, rates, shifts, e_id, book16]
-    w1 = ku1(
-        inputs=args,
-        grid=((4096 // 128) * 256, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(4096, 768)],
-        output_dtypes=[mx.float16],
-    )[0]
-    w2 = ku2(
-        inputs=args,
-        grid=((768 // 32) * 256, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(768, 4096)],
-        output_dtypes=[mx.float16],
-    )[0]
-    return w1, w2
+    return (
+        mpp_moe_unpack_w1_f16(slab, blocks, rates, shifts, e_id, book16),
+        mpp_moe_unpack_w2_f16(slab, blocks, rates, shifts, e_id, book16),
+    )
 
 
 def mpp_relu2_quant_hadamard4096_f16_2d(prod: mx.array, signs: mx.array) -> mx.array:
@@ -849,6 +1202,55 @@ def mpp_expert_tile(
             z = inputs_fn(x, rate, quantize, short=False).astype(mx.float16)
         x = mpp_moe_projection(z, args, book, rate, bool(down), rows, n, offsets)
     return x
+
+
+def mpp_expert_tile_packed(
+    x: mx.array,
+    bank,
+    refs: mx.array,
+    rate: str,
+    table: mx.array | None,
+    inter: int,
+    quantize: bool,
+    offsets: bool,
+    packed_all: mx.array,
+    out_offsets: mx.array,
+    valid_lens: mx.array,
+    *,
+    mixed_shifts_fn,
+    inputs_fn,
+    signs_fn,
+    paley_fn,
+    pre_rotated: bool = False,
+) -> mx.array:
+    """Run 2-matrix MoE expert tile (`W1` + direct-write `W2`) straight into `packed_all`."""
+    dim = x.shape[-1]
+    mixed = rate == "mixed"
+    stock = rate == "mxfp4"
+    args = [*bank, mixed_shifts_fn(), refs] if mixed else [bank, refs]
+    book = mx.array(_FP4, mx.float16) if stock else table.astype(mx.float16)
+
+    if pre_rotated:
+        z1 = x
+    elif stock:
+        z1 = fp8_round_bf16(x) if quantize else x
+    elif quantize and dim == 768:
+        z1 = quant_rotate768_f16(x, signs_fn(768, 0), paley_fn(768))
+    else:
+        z1 = inputs_fn(x, rate, quantize, short=False).astype(mx.float16)
+    y1 = mpp_moe_projection(
+        z1, args, book, rate, False, inter, dim, offsets, valid_lens=valid_lens
+    )
+
+    if stock:
+        z2 = fp8_round_bf16(y1) if quantize else y1
+    elif quantize and inter == 4096:
+        z2 = quant_hadamard4096_f16_valid(y1, signs_fn(4096, 0), valid_lens)
+    else:
+        z2 = inputs_fn(y1, rate, quantize, short=False).astype(mx.float16)
+    return mpp_moe_w2_packed(
+        z2, args, book, rate, dim, inter, offsets, packed_all, out_offsets, valid_lens
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2036,6 +2438,7 @@ def _prefill_finalize_topk_kernel():
         threadgroup uint out_s[K_PAD];
         for (uint j = tid; j < uint(K_PAD); j += NT)
             out_s[j] = (j < n_gt) ? row_gt[j] : 0xFFFFFFFFu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         uint need = uint(K) - n_gt;
         if (need > 0u) {

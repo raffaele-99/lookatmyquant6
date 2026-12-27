@@ -213,7 +213,7 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 
 - Past 2K, sparse decode keeps GDP, MoE, DSA, and pinned MTP layers compiled through 256K tokens.
 - `_layers_pebble` streams 512-token activation slabs across 16,384-token windows, or 32,768-token windows at 32K to 128K on MPP.
-  A FIFO staging ring (`_PrefillRing`) caps unbound eager reads at two batches and prunes unrouted experts upon binding.
+  A FIFO staging ring (`_PrefillRing`) caps unbound eager reads at three batches and prunes unrouted experts upon binding.
   Final-window prefill seeds high-density non-resident experts into the bounded macOS page cache at zero extra SSD bandwidth.
   Prefill hoists `BF12-Exact` dequantisation once per layer, compiles GDP decay and beta ops, and scopes `mx.eval`.
   Prefill wraps prompt loops in `mlx_prefill_wired_scope` from 8K upward with 2.8 GB headroom for OS file cache.
@@ -222,7 +222,7 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
   Non-MPP Macs retain zero-bloat fused FP32 `LM6`, and router GEMV uses 4-simdgroup `BF12-Exact` blocks.
   Single-pass `Cert5p1` bounds prune `lm_head` for `B=1..8`.
 - On M5 and M6, mixed MoE prefill pre-rotates token latents once per window and groups buckets by rate.
-  Default permutation combine uses an 8 MiB SLC-pinned batch budget with depth-2 asynchronous evaluation and zero-gather full tiles.
+  Default permutation combine uses direct packed output writes, an 8 MiB SLC-pinned batch budget, and depth-2 asynchronous evaluation.
   High-occupancy buckets use asymmetric `32×256` NAX tiles and a single-barrier vectorised 4096-point Hadamard transform.
   In 32K windows, experts with at least 768 tokens unpack once through an 8 KiB SRAM table into FP16 matmuls.
   Zero-copy strided `bfloat4` convolution and `bfloat4` residual writes remove intermediate prefill buffer copies.
@@ -235,11 +235,11 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
   The target engine uses a 32-slot Metal 4 ring, command-buffer coalescing, C11 `FastArenaRing`, zero-transpose GDP, and coalesced `Fiber128` MoE decode.
   Direct GPU `HotEmbed` lookups and ping-pong hidden-state buffers remove steady-state MLX evaluation syncs between target and MTP.
   Deduplicated `T=5..8` MoE kernels avoid double expert reads during speculative verification.
-  Fused C++ survivor-only sampling and Leviathan verification run directly over `Cert5p1` outputs without extra command buffers.
-  Zero-`tg_x` `32×128` NAX8 `LM6` kernels accelerate `T>=5` spine verification alongside fused NAX DSA indexer histograms.
-  Opt-in native Metal 4 DFS tree verification runs GDP stack replay and in-place DSA tail compaction in one command buffer.
-  The pinned MTP engine supports both `mtp_rtr2` and MXFP4 `mtp_stock` drafters in one command buffer.
-  Greedy 65K draft scoring runs directly inside that command buffer without fallback passes.
+  Fused C++ survivor-only sampling and Leviathan verification run over `Cert5p1` outputs tightened by the top `hi5` row.
+  Zero-`tg_x` `32×128` NAX8 `LM6` kernels accelerate `T>=7` spine verification alongside fused NAX DSA indexer histograms.
+  Multi-depth native Metal 4 DFS tree verification supports `max_stack<=4` GDP stacks and asynchronous GDP and DSA path commits.
+  The pinned MTP engine uses Metal 3 to prevent residency-set thrashing and supports `mtp_rtr2` and MXFP4 `mtp_stock`.
+  It fuses prior KV updates with the next draft step in one command buffer and scores prompt-adaptive `hi5` rows.
   Disable this path with `LAMQ_M5_NATIVE_METAL=0`.
 
 #### Verification and KV State

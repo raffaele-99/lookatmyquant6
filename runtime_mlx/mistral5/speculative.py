@@ -1,10 +1,13 @@
 """High-throughput lossless speculative decoding engine for Mistral 5 Nano on Apple Silicon MLX."""
 from __future__ import annotations
 
+import base64
+import json
 import math
 import os
 import time
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
@@ -40,6 +43,112 @@ from .model import ModelState, compact_dsa_tree_path
 from .repack import DraftHead, HotEmbedCache
 
 _MIN_P_FAST_CAP = 1024
+_TEKKEN_SCRIPT_CACHE: dict[str, tuple[int, np.ndarray]] = {}
+
+
+def _classify_tekken_piece(piece: bytes) -> int:
+    """Return a compact 12-bit script mask for a Tekken BPE byte piece."""
+    if piece.isascii():
+        return 0x001
+    text = piece.decode("utf-8", "ignore")
+    if not text:
+        return 0x800
+    mask = 0
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x80:
+            continue
+        if (0x00C0 <= cp <= 0x024F or 0x1E00 <= cp <= 0x1EFF) and ch.isalpha():
+            mask |= 0x002  # Latin extended letters
+        elif 0x0400 <= cp <= 0x052F:
+            mask |= 0x004  # Cyrillic
+        elif 0x0370 <= cp <= 0x03FF:
+            mask |= 0x008  # Greek
+        elif 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFF:
+            mask |= 0x010  # Arabic / Persian
+        elif 0x0590 <= cp <= 0x05FF:
+            mask |= 0x020  # Hebrew
+        elif 0x0900 <= cp <= 0x0DFF:
+            mask |= 0x040  # Indic
+        elif (
+            0x3400 <= cp <= 0x9FFF
+            or 0xF900 <= cp <= 0xFAFF
+            or 0x3000 <= cp <= 0x303F
+            or 0xFF00 <= cp <= 0xFFEF
+            or 0x20000 <= cp <= 0x2FA1F
+        ):
+            mask |= 0x080  # CJK
+        elif 0x3040 <= cp <= 0x30FF or 0x31F0 <= cp <= 0x31FF:
+            mask |= 0x100  # Japanese Kana
+        elif 0x1100 <= cp <= 0x11FF or 0x3130 <= cp <= 0x318F or 0xAC00 <= cp <= 0xD7AF:
+            mask |= 0x200  # Korean Hangul
+        elif 0x0E00 <= cp <= 0x0FFF or 0x1780 <= cp <= 0x17FF:
+            mask |= 0x400  # Thai / Lao / Khmer
+        else:
+            mask |= 0x800  # Punctuation / Math / Symbols / Emoji
+    return mask or 0x800
+
+
+def _get_tekken_script_masks(runtime: Any) -> tuple[int, np.ndarray] | None:
+    """Lazily load and cache per-token Unicode script masks from `tekken.json`."""
+    cache_paths = getattr(runtime, "cache_paths", None)
+    if not cache_paths:
+        return None
+    tek_path = Path(cache_paths[0]) / "tekken.json"
+    if not tek_path.is_file():
+        return None
+    key = str(tek_path.resolve())
+    cached = _TEKKEN_SCRIPT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        data = json.loads(tek_path.read_bytes())
+        cfg = data["config"]
+        offset = int(cfg["default_num_special_tokens"])
+        vocab_size = int(cfg["default_vocab_size"])
+        masks = np.zeros(vocab_size, dtype=np.uint16)
+        masks[:offset] = 0x001
+        for entry in data["vocab"][: vocab_size - offset]:
+            idx = offset + int(entry["rank"])
+            if idx < vocab_size:
+                masks[idx] = _classify_tekken_piece(base64.b64decode(entry["token_bytes"]))
+        res = (offset, masks)
+        _TEKKEN_SCRIPT_CACHE[key] = res
+        return res
+    except Exception:
+        return None
+
+
+def _build_adaptive_active_rows(runtime: Any, prompt_arr: np.ndarray, full_vocab: int) -> np.ndarray | None:
+    """Build sorted uint32 active rows over `full_lm_head` for 1-pass hi5 adaptive-vocab drafting."""
+    if os.environ.get("LAMQ_M5_ADAPTIVE_VOCAB", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    info = _get_tekken_script_masks(runtime)
+    if info is None:
+        return None
+    offset, masks = info
+    v_lim = min(int(full_vocab), int(masks.shape[0]))
+    if v_lim <= 0:
+        return None
+    raw_cap = os.environ.get("LAMQ_M5_ADAPTIVE_CAP", "131072").strip()
+    row_cap = v_lim if (not raw_cap or int(raw_cap) <= 0) else min(v_lim, int(raw_cap))
+    univ_prefix = min(row_cap, max(offset, 8192))
+
+    p_ids = prompt_arr[(prompt_arr >= 0) & (prompt_arr < v_lim)]
+    p_script = int(np.bitwise_or.reduce(masks[p_ids])) if p_ids.size > 0 else 0x001
+    # Always enable ASCII (0x001) + any non-ASCII scripts present in the prompt (excluding rare 0x800 symbol noise
+    # unless multiple symbol tokens appear, while universal top-8K already includes common punctuation/quotes/dashes).
+    sym_hits = int(np.count_nonzero((masks[p_ids] & 0x800) != 0)) if p_ids.size > 0 else 0
+    active_mask = (p_script & ~0x800) | 0x001
+    if sym_hits >= 4:
+        active_mask |= 0x800
+
+    sel = np.zeros(v_lim, dtype=bool)
+    sel[:univ_prefix] = True
+    sel[:row_cap] |= (masks[:row_cap] & active_mask) != 0
+    if p_ids.size > 0:
+        sel[p_ids] = True
+    return np.flatnonzero(sel).astype(np.uint32)
 
 
 def _validate_sampling(temp: float, min_p: float, top_p: float, top_k: int) -> None:
@@ -286,6 +395,11 @@ def _prefill_prompt_optimized(
     )
     from ..common.native_metal import mlx_prefill_wired_scope
 
+    if arena is not None and cached == 0 and len(prompt) >= 4096:
+        if hasattr(arena, "decay_prefill_freq"):
+            arena.decay_prefill_freq(0.25)
+        if hasattr(arena, "demote_all_tiers"):
+            arena.demote_all_tiers()
     with mlx_prefill_wired_scope(
         len(prompt) - cached,
         total_seq=len(prompt),
@@ -327,7 +441,7 @@ def _prefill_prompt_optimized(
                             kv_step(ej, hj[:, :-1], draft)
                             del ej
                     last_box[0] = mx.array(hj[:, -1:])
-                    mx.eval(last_box[0], draft.cache)
+                    return (last_box[0], draft.cache)
 
                 runtime.target.run_pebble(
                     span_len,
@@ -367,6 +481,9 @@ def _prefill_prompt_optimized(
     assert last is not None
     if arena is not None and len(prompt) >= 64 and hasattr(arena, "rebalance_hot"):
         arena.rebalance_hot()
+        bank = getattr(runtime.target, "bank", None)
+        if bank is not None and hasattr(bank, "advise_ubc_l2"):
+            bank.advise_ubc_l2()
     return last, state, draft, cached
 
 
@@ -616,6 +733,7 @@ def _draft_mtp_block(
     lookup_obj: PromptLookup | None = None,
     graft_limit: int = 0,
     allow_tree: bool = False,
+    kv_prefix: tuple[list[int], Any, Any] | None = None,
 ) -> tuple[list[int], mx.array, list[mx.array], list[mx.array], dict[str, Any]]:
     """Run MTP drafting with multi-branch lookup gating, Mid-Tree SA-IS grafting, Dinkelbach stopping, and compact trees."""
     meta: dict[str, Any] = {
@@ -646,8 +764,22 @@ def _draft_mtp_block(
     step0_top2: tuple[int, float] | None = None
     hedge_cand: tuple[int, int, list[int]] | None = None
 
-    # Filter multi-branch lookup candidates against draft shortlist before launching step 0.
-    s_vocab = draft_head.shortlist_size if draft_head is not None else runtime.config.vocab_size
+    # Pure Metal 4 MTP drafting fast paths (ZERO per-step mx.eval, ZERO h_out host copy, GPU HotEmbed gather!)
+    mtp_dec_n = getattr(runtime, "mtp", None)
+    nat_mtp_n = mtp_dec_n._get_native_mtp() if (mtp_dec_n is not None and hasattr(mtp_dec_n, "_get_native_mtp")) else None
+    nat_full_hi5 = bool(
+        (not sampling)
+        and nat_mtp_n is not None
+        and nat_mtp_n.has_full_hi5
+        and nat_mtp_n.active_rows_len > 0
+    )
+
+    # Filter multi-branch lookup candidates against draft shortlist (or full 262K vocab when hi5 adaptive DraftHead is active!)
+    s_vocab = (
+        int(nat_mtp_n.full_vocab_size)
+        if nat_full_hi5
+        else (draft_head.shortlist_size if draft_head is not None else runtime.config.vocab_size)
+    )
     valid_lookup: list[tuple[int, int, list[int], float]] = []
     if lookup_cands:
         for mlen, ep, span, p_th in lookup_cands:
@@ -664,45 +796,65 @@ def _draft_mtp_block(
             meta["short_rejected"] = True
             short_cand = None
 
-    # Pure Metal 4 MTP drafting fast paths (ZERO per-step mx.eval, ZERO h_out host copy, GPU HotEmbed gather!)
-    mtp_dec_n = getattr(runtime, "mtp", None)
-    nat_mtp_n = mtp_dec_n._get_native_mtp() if (mtp_dec_n is not None and hasattr(mtp_dec_n, "_get_native_mtp")) else None
     if (
         (not sampling)
         and nat_mtp_n is not None
         and nat_mtp_n.has_draft_head
-        and nat_mtp_n.can_run(draft_state, 1)
+        and nat_mtp_n.can_run(draft_state, (len(kv_prefix[0]) + 1) if kv_prefix is not None else 1)
         and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
     ):
         cur_tok = int(token)
         cum_conf_n = 1.0
         mrsp_n: list[float] = [1.0]
         k_lim_n = k_max
-        step0_top2_n: tuple[int, float] | None = None
+        mark_n = int(draft_state.position) + (len(kv_prefix[0]) if kv_prefix is not None else 0)
+        h_d0_ref: Any = None
+        step_top2_n: list[tuple[int, float, float]] = []  # (tok2, p2, reach_before_j)
         hedge_n: tuple[int, int, list[int]] | None = None
         for j_n in range(k_lim_n):
-            use_hot_j = 0 <= cur_tok < nat_mtp_n.hot_embed_rows
-            emb_j = None if use_hot_j else _embed_ids(runtime, hot_embed, [[cur_tok]])
             lu_cands_j = (
                 [int(sp[0]) for _, _, sp, _ in valid_lookup]
                 if (j_n == 0 and valid_lookup)
                 else ([int(short_cand_idx)] if (j_n == 0 and short_cand_idx is not None) else None)
             )
-            _, (ids_np_j, pr_np_j, lu_np_j) = nat_mtp_n.draft_step(
-                emb_j,
-                h_cur if j_n == 0 else None,
-                draft_state,
-                token_id=cur_tok,
-                score_mode=1,
-                lookup_cand_ids=lu_cands_j,
-                lookup_inv_temp=1.0,
-                return_hidden=False,
-            )
+            want_h0 = (j_n == 0 and want_tree)
+            if j_n == 0 and kv_prefix is not None:
+                p_toks, _, p_full_h = kv_prefix
+                fused_toks = [*p_toks, cur_tok]
+                use_hot_f = all(0 <= tk < nat_mtp_n.hot_embed_rows for tk in fused_toks)
+                emb_f = None if use_hot_f else _embed_ids(runtime, hot_embed, [fused_toks])
+                h_d0_ref, (ids_np_j, pr_np_j, lu_np_j) = nat_mtp_n.draft_step_fused_kv(
+                    emb_f,
+                    p_full_h,
+                    draft_state,
+                    token_ids=fused_toks,
+                    score_mode=1,
+                    lookup_cand_ids=lu_cands_j,
+                    lookup_inv_temp=1.0,
+                    return_hidden=False,
+                    return_hidden_ref=want_h0,
+                )
+            else:
+                use_hot_j = 0 <= cur_tok < nat_mtp_n.hot_embed_rows
+                emb_j = None if use_hot_j else _embed_ids(runtime, hot_embed, [[cur_tok]])
+                h_out_j, (ids_np_j, pr_np_j, lu_np_j) = nat_mtp_n.draft_step(
+                    emb_j,
+                    h_cur if j_n == 0 else None,
+                    draft_state,
+                    token_id=cur_tok,
+                    score_mode=1,
+                    lookup_cand_ids=lu_cands_j,
+                    lookup_inv_temp=1.0,
+                    return_hidden=False,
+                    return_hidden_ref=want_h0,
+                )
+                if want_h0:
+                    h_d0_ref = h_out_j
             meta["steps_run"] += 1
             tok_j = int(ids_np_j[0, 0])
             p_j = float(pr_np_j[0, 0])
-            if j_n == 0 and want_tree:
-                step0_top2_n = (int(ids_np_j[0, 1]), float(pr_np_j[0, 1]))
+            if want_tree and j_n <= 2:
+                step_top2_n.append((int(ids_np_j[0, 1]), float(pr_np_j[0, 1]), float(cum_conf_n)))
 
             if j_n == 0 and lu_np_j is not None:
                 chosen_span_n: list[int] | None = None
@@ -819,18 +971,91 @@ def _draft_mtp_block(
                 meta["hedge_lookup_branch"] = lu_br
                 return list(tree.tokens[1:]), None, [], [], meta
 
-        if want_tree and step0_top2_n is not None and draft_ids and len(draft_ids) + 2 <= 8:
-            tok2, p2 = step0_top2_n
-            tau_sib = (
-                confidence_policy.tau_sibling()
-                if isinstance(confidence_policy, DinkelbachStoppingPolicy)
-                else (0.24 if len(draft_ids) == 1 else 0.30)
+        if want_tree and step_top2_n and draft_ids and len(draft_ids) + 2 <= 8:
+            branches_n: list[list[int]] = [list(draft_ids)]
+            cur_nodes = 1 + len(draft_ids)
+            tok2_0, p2_0, _ = step_top2_n[0]
+            env_sib0 = os.environ.get("LAMQ_M5_TREE_SIB0")
+            tau_sib0 = (
+                float(env_sib0)
+                if env_sib0
+                else (
+                    confidence_policy.tau_sibling()
+                    if isinstance(confidence_policy, DinkelbachStoppingPolicy)
+                    else (0.24 if len(draft_ids) == 1 else 0.30)
+                )
             )
-            if tok2 != draft_ids[0] and p2 >= tau_sib:
-                tree = build_dfs_tree(token, [draft_ids, [tok2]])
-                meta["spec_tree"] = tree
-                meta["tree_kind"] = "fork"
-                return list(tree.tokens[1:]), None, [], [], meta
+            tau_ext0 = float(os.environ.get("LAMQ_M5_TREE_EXT0", "0.26"))
+            tau_deep = float(os.environ.get("LAMQ_M5_TREE_DEEP", "0.24"))
+            if tok2_0 != draft_ids[0] and p2_0 >= tau_sib0 and cur_nodes + 1 <= 8:
+                alt_br = [tok2_0]
+                cur_nodes += 1
+                if (
+                    tau_ext0 > 0.0
+                    and p2_0 >= tau_ext0
+                    and cur_nodes + 1 <= 8
+                    and h_d0_ref is not None
+                    and (eos_id is None or tok2_0 != eos_id)
+                ):
+                    draft_state.position = mark_n + 1
+                    if nat_mtp_n.can_run(draft_state, 1):
+                        use_hot_a1 = 0 <= tok2_0 < nat_mtp_n.hot_embed_rows
+                        emb_a1 = None if use_hot_a1 else _embed_ids(runtime, hot_embed, [[tok2_0]])
+                        _, (ids_a1, pr_a1, _) = nat_mtp_n.draft_step(
+                            emb_a1,
+                            h_d0_ref,
+                            draft_state,
+                            token_id=tok2_0,
+                            score_mode=1,
+                            return_hidden=False,
+                        )
+                        meta["steps_run"] += 1
+                        tok_a1 = int(ids_a1[0, 0])
+                        p_a1 = float(pr_a1[0, 0])
+                        alt_br.append(tok_a1)
+                        cur_nodes += 1
+                        if (
+                            p2_0 * p_a1 >= tau_ext0 * 0.85
+                            and cur_nodes + 1 <= 8
+                            and (eos_id is None or tok_a1 != eos_id)
+                            and nat_mtp_n.can_run(draft_state, 1)
+                        ):
+                            use_hot_a2 = 0 <= tok_a1 < nat_mtp_n.hot_embed_rows
+                            emb_a2 = None if use_hot_a2 else _embed_ids(runtime, hot_embed, [[tok_a1]])
+                            _, (ids_a2, _, _) = nat_mtp_n.draft_step(
+                                emb_a2,
+                                None,
+                                draft_state,
+                                token_id=tok_a1,
+                                score_mode=1,
+                                return_hidden=False,
+                            )
+                            meta["steps_run"] += 1
+                            alt_br.append(int(ids_a2[0, 0]))
+                            cur_nodes += 1
+                branches_n.append(alt_br)
+
+            if tau_deep > 0.0 and cur_nodes + 1 <= 8 and len(step_top2_n) > 1:
+                deep_cands: list[tuple[float, int, int]] = []
+                for dj in range(1, len(step_top2_n)):
+                    if dj < len(draft_ids):
+                        dtok2, dp2, dreach = step_top2_n[dj]
+                        dscore = dreach * dp2
+                        if dtok2 != draft_ids[dj] and dscore >= tau_deep:
+                            deep_cands.append((dscore, dj, dtok2))
+                deep_cands.sort(reverse=True)
+                for _, dj, dtok2 in deep_cands:
+                    if cur_nodes + 1 > 8 or len(branches_n) >= 4:
+                        break
+                    branches_n.append([*draft_ids[:dj], dtok2])
+                    cur_nodes += 1
+
+            if len(branches_n) > 1:
+                tree = build_dfs_tree(token, branches_n)
+                if tree.size <= 8 and tree.max_stack <= 4:
+                    meta["spec_tree"] = tree
+                    meta["tree_kind"] = "fork"
+                    return list(tree.tokens[1:]), None, [], [], meta
 
         if len(mrsp_n) == len(draft_ids) + 1:
             meta["mrsp_probs"] = mrsp_n
@@ -1574,6 +1799,7 @@ def _commit_verified_state(
     has_gdp: bool,
     gdp_backup: dict[str, mx.array],
     orig_len: int | None = None,
+    async_commit: bool = False,
 ) -> tuple[mx.array, ModelState]:
     """Commit `count` verified tokens cleanly, rolling back GDP state via O(1) journal or exact replay."""
     expected_len = len(candidates) if orig_len is None else int(orig_len)
@@ -1582,7 +1808,7 @@ def _commit_verified_state(
             work.position = state.position + count
         elif work.journal and "__native_target__" in work.journal:
             t_eng, start_pos = work.journal["__native_target__"]
-            t_eng.commit_deltas(work, start_pos, count)
+            t_eng.commit_deltas(work, start_pos, count, wait=not async_commit)
         elif work.journal:
             work.position = state.position + count
             for name, history in work.journal.items():
@@ -1699,11 +1925,16 @@ def generate_optimized(
     confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None
     if auto_depth and use_mtp and base_steps >= 2:
         if use_dinkelbach:
+            _tf = float(os.environ.get("LAMQ_M5_DINK_FLOOR", "0.26"))
+            _tc = float(os.environ.get("LAMQ_M5_DINK_CEIL", "0.46"))
+            _tp = float(os.environ.get("LAMQ_M5_DINK_PRIOR", "0.36"))
             confidence_policy = DinkelbachStoppingPolicy(
                 base_steps=base_steps,
-                max_steps=min(7, max(base_steps, 7)) if ctx_len <= 8192 else min(6, max(base_steps, 6)),
+                max_steps=min(7, max(base_steps, 7)),
                 ctx_len=ctx_len,
-                tau_ceil=0.52,
+                tau_floor=_tf,
+                tau_ceil=_tc,
+                prior_tau=_tp,
             )
         else:
             confidence_policy = DraftConfidencePolicy(
@@ -1721,10 +1952,10 @@ def generate_optimized(
     lookup: PromptLookup | None = None
     lookup_checks = 0
     lookup_matches = 0
-    # Context-aware Dinkelbach lookup caps (Track 4 Section 5.2)
-    base_lookup_cap = min(max_lookup, 7 if ctx_len <= 8192 else 5)
+    # Context-aware Dinkelbach lookup caps (MTP hi5 131K gate keeps n>=3 fast and lossless at all depths!)
+    base_lookup_cap = min(max_lookup, 7)
     streak_lookup_cap = min(max_lookup, 14 if ctx_len <= 8192 else 7)
-    graft_cap = 3 if ctx_len <= 8192 else 2
+    graft_cap = 3
     lookup_steps = base_lookup_cap
     lookup_streak = 0
     short_lookup_checks = 0
@@ -1739,7 +1970,7 @@ def generate_optimized(
     mtp_early_exits = 0
     mtp_extended_blocks = 0
     allow_tree_verify = (
-        os.environ.get("LAMQ_M5_TREE_VERIFY", "0") == "1"
+        os.environ.get("LAMQ_M5_TREE_VERIFY", "1") == "1"
         and bool(getattr(runtime.target, "supports_tree_verify", False))
         and not sampling
     )
@@ -1772,6 +2003,46 @@ def generate_optimized(
     if use_lookup:
         lookup = PromptLookup(prompt_arr.tolist(), remaining + 1)
         lookup.push([token])
+
+    nat_mtp_active = None
+    if (
+        use_mtp
+        and (not sampling)
+        and runtime.mtp is not None
+        and hasattr(runtime.mtp, "_get_native_mtp")
+        and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
+    ):
+        _nm = runtime.mtp._get_native_mtp()
+        if _nm is not None and _nm.has_full_hi5:
+            _arows = _build_adaptive_active_rows(runtime, prompt_arr, _nm.full_vocab_size)
+            if _arows is not None and _arows.size > 0 and _nm.set_active_rows(_arows) > 0:
+                nat_mtp_active = _nm
+
+    fused_kv_draft_ok = (
+        use_mtp
+        and (not sampling)
+        and os.environ.get("LAMQ_M5_FUSED_KV_DRAFT", "1") != "0"
+    )
+    pending_mtp_kv: tuple[list[int], Any, Any] | None = None
+
+    def _flush_pending_mtp_kv() -> None:
+        nonlocal pending_mtp_kv
+        if pending_mtp_kv is None:
+            return
+        p_toks, p_kv_hids, _ = pending_mtp_kv
+        pending_mtp_kv = None
+        kv_step_fn = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
+        nat_m_f = runtime.mtp._get_native_mtp() if hasattr(runtime.mtp, "_get_native_mtp") else None
+        if (
+            nat_m_f is not None
+            and nat_m_f.can_run(draft_state, len(p_toks))
+            and all(0 <= tk < nat_m_f.hot_embed_rows for tk in p_toks)
+        ):
+            runtime.mtp.kv_only_step(None, p_kv_hids, draft_state, token_ids=p_toks)
+        else:
+            p_embs = _embed_ids(runtime, active_hot_embed, [p_toks])
+            p_h = p_kv_hids.to_mx() if hasattr(p_kv_hids, "to_mx") else p_kv_hids
+            kv_step_fn(p_embs, p_h, draft_state)
 
     try:
         yield token
@@ -1823,17 +2094,24 @@ def generate_optimized(
                     mx.eval(choice, state.cache)
                     produced = [int(choice.item())]
             else:
-                mark = draft_state.position
+                mark = draft_state.position + (len(pending_mtp_kv[0]) if pending_mtp_kv is not None else 0)
                 max_prop = remaining - 1
                 was_cooling = bool(lookup is not None and lookup.in_cooldown)
-                # Direct un-gated long lookup for active streaks, short contexts (<=8K), or no-MTP.
-                # At long contexts (>8K) on non-streak matches, gate through pinned MTP-1 below!
-                allow_direct_long = (
-                    (lookup is not None)
-                    and (not use_mtp or lookup_streak >= 1 or ctx_len <= 8192)
+                # Allow direct long verbatim lookup (>=12 tokens) for both Plain and MTP.
+                # Keep T = 1 + len(guesses) <= 8 whenever native Metal 4 target is active so
+                # lookup bursts never fall out of Metal 4 or tear down FastArenaRing!
+                allow_direct_long = lookup is not None
+                _nat_tgt_cap = (
+                    7
+                    if (
+                        hasattr(runtime.target, "_get_native_target")
+                        and runtime.target._get_native_target() is not None
+                    )
+                    else max_lookup
                 )
                 long_limit = min(
                     max_prop,
+                    _nat_tgt_cap,
                     max_lookup if ctx_len <= 8192 else streak_lookup_cap,
                 )
                 guesses = (
@@ -1856,6 +2134,7 @@ def generate_optimized(
                 draft_steps_run = 0
 
                 if from_history:
+                    _flush_pending_mtp_kv()
                     if eos_id is not None and eos_id in guesses:
                         guesses = guesses[: guesses.index(eos_id) + 1]
                     lookup_checks += 1
@@ -1922,8 +2201,8 @@ def generate_optimized(
                     short_gate_prob = 0.25
                     if lookup is not None and not was_cooling and max_prop >= 3:
                         s_lim = min(max_prop, base_lookup_cap)
-                        # Multi-match SA-IS (up to 2 distinct continuations, down to n>=3!)
-                        min_m = 3 if ctx_len <= 8192 else 5
+                        # Multi-match SA-IS (up to 2 distinct continuations, down to n>=3, MTP-gated!)
+                        min_m = int(os.environ.get("LAMQ_M5_LU_MIN_M", "3"))
                         raw_multi = lookup.propose_multi(s_lim, min_len=min_m, max_branches=2)
                         if raw_multi:
                             built_cands: list[tuple[int, int, list[int], float]] = []
@@ -1943,6 +2222,23 @@ def generate_optimized(
                                     built_cands.append((mlen, ep, sp, p_th))
                             if built_cands:
                                 lookup_cands = built_cands
+                    kv_pref_cur: tuple[list[int], Any, Any] | None = None
+                    if pending_mtp_kv is not None:
+                        _nm_p = (
+                            runtime.mtp._get_native_mtp()
+                            if (fused_kv_draft_ok and hasattr(runtime.mtp, "_get_native_mtp"))
+                            else None
+                        )
+                        if (
+                            _nm_p is not None
+                            and _nm_p.has_draft_head
+                            and (draft_head is None or draft_head is getattr(runtime, "draft_head", None))
+                            and _nm_p.can_run(draft_state, len(pending_mtp_kv[0]) + 1)
+                        ):
+                            kv_pref_cur = pending_mtp_kv
+                            pending_mtp_kv = None
+                        else:
+                            _flush_pending_mtp_kv()
                     guesses, candidate_embs, draft_q_idxs, draft_probs, dmeta = _draft_mtp_block(
                         runtime,
                         active_draft_head,
@@ -1968,6 +2264,7 @@ def generate_optimized(
                         lookup_obj=lookup if not was_cooling else None,
                         graft_limit=graft_cap if (not sampling and lookup is not None and not was_cooling) else 0,
                         allow_tree=allow_tree_verify,
+                        kv_prefix=kv_pref_cur,
                     )
                     draft_steps_run = int(dmeta.get("steps_run", 0))
                     mrsp_probs_cur = dmeta.get("mrsp_probs")
@@ -2019,7 +2316,7 @@ def generate_optimized(
                         t_eng_tree is not None
                         and t_eng_tree.has_lm_head
                         and spec_tree.size <= 8
-                        and spec_tree.max_stack <= 2
+                        and spec_tree.max_stack <= 4
                         and t_eng_tree.can_run(None, state, t=spec_tree.size)
                     )
                     if use_native_tree:
@@ -2080,8 +2377,9 @@ def generate_optimized(
 
                     prev_h = h
                     count = len(path_nodes)
+                    will_continue_t = (remaining > len(produced)) and (eos_id is None or eos_id not in produced)
                     if use_native_tree:
-                        t_eng_tree.commit_tree_path(state, start_pos_t, path_nodes)
+                        t_eng_tree.commit_tree_path(state, start_pos_t, path_nodes, wait=not (use_mtp and will_continue_t))
                         if path_nodes == list(range(count)):
                             check_path = check[:, :count]
                         elif hasattr(check, "gather_rows"):
@@ -2104,8 +2402,18 @@ def generate_optimized(
                         draft_state.position = mark + 1
                         if accepted > 0:
                             tail_toks = [int(spec_tree.tokens[idx]) for idx in path_nodes[1:]]
+                            will_continue = will_continue_t
                             nat_m_t = runtime.mtp._get_native_mtp() if hasattr(runtime.mtp, "_get_native_mtp") else None
                             if (
+                                fused_kv_draft_ok
+                                and will_continue
+                                and accepted <= 7
+                                and nat_m_t is not None
+                                and nat_m_t.has_draft_head
+                                and nat_m_t.can_run(draft_state, accepted + 1)
+                            ):
+                                pending_mtp_kv = (tail_toks, check_path[:, :accepted], check_path)
+                            elif (
                                 nat_m_t is not None
                                 and nat_m_t.can_run(draft_state, accepted)
                                 and all(0 <= tk < nat_m_t.hot_embed_rows for tk in tail_toks)
@@ -2129,6 +2437,7 @@ def generate_optimized(
                             verify_ms=verify_s * 1e3,
                             draft_steps=draft_steps_run,
                             draft_ms=draft_s * 1e3,
+                            update_verify_bucket=False,
                         )
                 else:
                     orig_cand_len = len(candidates)
@@ -2376,6 +2685,7 @@ def generate_optimized(
 
                     prev_h = h
                     count = accepted + 1
+                    will_continue_l = (remaining > len(produced)) and (eos_id is None or eos_id not in produced)
                     check, state = _commit_verified_state(
                         runtime,
                         state,
@@ -2387,20 +2697,33 @@ def generate_optimized(
                         has_gdp=has_gdp,
                         gdp_backup=gdp_backup,
                         orig_len=orig_cand_len,
+                        async_commit=(use_mtp and will_continue_l),
                     )
 
                     if use_mtp:
                         kv_step = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
                         nat_m_c = runtime.mtp._get_native_mtp() if hasattr(runtime.mtp, "_get_native_mtp") else None
                         if from_history:
-                            # Long lookup skipped MTP during proposal: feed all `count` committed pairs now.
+                            # Long lookup skipped MTP during proposal: defer into fused KV+draft when count <= 7!
                             hist_toks = candidates[:count]
                             can_hot_h = (
                                 nat_m_c is not None
                                 and nat_m_c.can_run(draft_state, count)
                                 and all(0 <= tk < nat_m_c.hot_embed_rows for tk in hist_toks)
                             )
-                            if can_hot_h:
+                            if (
+                                fused_kv_draft_ok
+                                and will_continue_l
+                                and count <= 7
+                                and nat_m_c is not None
+                                and nat_m_c.has_draft_head
+                                and nat_m_c.can_run(draft_state, count + 1)
+                                and hasattr(prev_h, "concat")
+                            ):
+                                mtp_h = prev_h if count == 1 else prev_h.concat(check[:, :accepted])
+                                full_h = prev_h.concat(check[:, :count])
+                                pending_mtp_kv = (hist_toks, mtp_h, full_h)
+                            elif can_hot_h:
                                 if count == 1:
                                     mtp_h = prev_h
                                 elif hasattr(prev_h, "concat"):
@@ -2421,18 +2744,29 @@ def generate_optimized(
                             draft_state.position = mark + 1
                             if accepted > 0:
                                 tail_toks = candidates[1:count]
-                                can_hot_t = (
-                                    nat_m_c is not None
-                                    and nat_m_c.can_run(draft_state, accepted)
-                                    and all(0 <= tk < nat_m_c.hot_embed_rows for tk in tail_toks)
-                                )
-                                if can_hot_t:
-                                    runtime.mtp.kv_only_step(None, check[:, :accepted], draft_state, token_ids=tail_toks)
+                                will_continue = will_continue_l
+                                if (
+                                    fused_kv_draft_ok
+                                    and will_continue
+                                    and accepted <= 7
+                                    and nat_m_c is not None
+                                    and nat_m_c.has_draft_head
+                                    and nat_m_c.can_run(draft_state, accepted + 1)
+                                ):
+                                    pending_mtp_kv = (tail_toks, check[:, :accepted], check)
                                 else:
-                                    if candidate_embs is None:
-                                        candidate_embs = _embed_ids(runtime, active_hot_embed, [candidates])
-                                    c_mx = check[:, :accepted].to_mx() if hasattr(check, "to_mx") else check[:, :accepted]
-                                    kv_step(candidate_embs[:, 1:count], c_mx, draft_state)
+                                    can_hot_t = (
+                                        nat_m_c is not None
+                                        and nat_m_c.can_run(draft_state, accepted)
+                                        and all(0 <= tk < nat_m_c.hot_embed_rows for tk in tail_toks)
+                                    )
+                                    if can_hot_t:
+                                        runtime.mtp.kv_only_step(None, check[:, :accepted], draft_state, token_ids=tail_toks)
+                                    else:
+                                        if candidate_embs is None:
+                                            candidate_embs = _embed_ids(runtime, active_hot_embed, [candidates])
+                                        c_mx = check[:, :accepted].to_mx() if hasattr(check, "to_mx") else check[:, :accepted]
+                                        kv_step(candidate_embs[:, 1:count], c_mx, draft_state)
                     h = check[:, -1:]
                     if isinstance(confidence_policy, DinkelbachStoppingPolicy) and not from_history:
                         _delta_misses = (
@@ -2461,7 +2795,11 @@ def generate_optimized(
                             pred_acc=_pred_acc,
                             cold_misses=_delta_misses,
                             service_ms=_svc_ms,
-                            update_verify_bucket=(not is_lookup_proposal and t_actual == orig_cand_len),
+                            update_verify_bucket=(
+                                not is_lookup_proposal
+                                and t_actual == orig_cand_len
+                                and (_delta_misses is None or _delta_misses <= 4)
+                            ),
                         )
 
             cycle_s = time.perf_counter() - cycle_t0
@@ -2479,6 +2817,12 @@ def generate_optimized(
                 lookup.push(emitted_this_cycle)
             _check_capacity_step(cycle_s)
     finally:
+        if hasattr(runtime.target, "_get_native_target"):
+            _nt_end = runtime.target._get_native_target()
+            if _nt_end is not None:
+                _nt_end.sync()
+        if nat_mtp_active is not None:
+            nat_mtp_active.set_active_rows(None)
         if stats_out is not None:
             stats_out.update(
                 {

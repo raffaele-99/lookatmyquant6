@@ -100,6 +100,7 @@ void LamqMetalContext::suspend_residency() {
             if (res_dynamic_obj) [q4 removeResidencySet:(id<MTLResidencySet>)res_dynamic_obj];
             residency_attached = false;
         }
+        flush_static_residency();
     }
 }
 

@@ -270,7 +270,7 @@ class _Safe:
 
 
 class _Linears:
-    _bf12_hoisted: dict[int, mx.array] | None = None
+    _bf12_hoisted: dict[Any, mx.array] | None = None
 
     def __init__(self, root, info, path):
         self.tables = _tables(root)
@@ -752,6 +752,26 @@ class _Arena:
                 self.freq[k] = nv
             else:
                 del self.freq[k]
+
+    def demote_all_tiers(self):
+        """Demote decode-promoted tiers back to tier 0 before a fresh full-prompt prefill."""
+        t0 = self.tiers[0]
+        tier_of = self.tier_of
+        for b in range(1, 16):
+            tb = self.tiers[b]
+            if not tb:
+                continue
+            for k, buf in tb.items():
+                t0[k] = buf
+                tier_of[k] = 0
+            tb.clear()
+        seen = self.seen_cnt
+        for k in list(seen):
+            nv = seen[k] >> 1
+            if nv:
+                seen[k] = nv
+            else:
+                del seen[k]
 
     def replace_same_size(self, victim_key, new_key, src_words) -> bool:
         """O(1) zero-fragmentation in-place L1 slot replacement between equal-size experts in the same layer."""
@@ -1391,7 +1411,7 @@ class _RingStream:
 
     __slots__ = ("ring", "to_submit", "in_flight", "submit", "bound", "max_unbound")
 
-    def __init__(self, ring: _PrefillRing, batches: list, submit_fn, *, max_unbound: int = 2):
+    def __init__(self, ring: _PrefillRing, batches: list, submit_fn, *, max_unbound: int = 3):
         self.ring = ring
         self.to_submit: deque = deque(batches)
         self.in_flight: deque = deque()
@@ -1774,6 +1794,15 @@ class _Bank:
         for j in range(len(experts)):
             e = int(experts[j])
             cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+        if is_final_window:
+            ids_2d = flat.reshape(-1, self.top_k)
+            n_tok = int(ids_2d.shape[0])
+            if n_tok >= 512:
+                t_near = np.bincount(ids_2d[-min(n_tok, 512) :].reshape(-1), minlength=self.experts)
+                t_mid = np.bincount(ids_2d[-min(n_tok, 2048) :].reshape(-1), minlength=self.experts)
+                for e_id in np.flatnonzero(t_mid):
+                    ei = int(e_id)
+                    cache.freq[(akey, ei)] = cache.freq.get((akey, ei), 0.0) + 2.0 * float(t_mid[ei]) + 8.0 * float(t_near[ei])
 
         def _dens(e_id: int) -> float:
             sz = sizes[e_id] if self.mixed else sizes
@@ -1806,7 +1835,7 @@ class _Bank:
             for e in remaining_misses:
                 sz = sizes[e] if self.mixed else sizes
                 cand = res_by_sz.get(sz)
-                if cand and _dens(e) > cand[0][0] * 1.15:
+                if cand and _dens(e) > cand[0][0] * 1.02:
                     _, vic = cand.pop(0)
                     replace_map[e] = vic
                 else:
@@ -2005,6 +2034,15 @@ class _Bank:
             for j in range(len(experts)):
                 e = int(experts[j])
                 cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+            if is_final_window:
+                ids_2d = flat.reshape(-1, self.top_k)
+                n_tok = int(ids_2d.shape[0])
+                if n_tok >= 512:
+                    t_near = np.bincount(ids_2d[-min(n_tok, 512) :].reshape(-1), minlength=self.experts)
+                    t_mid = np.bincount(ids_2d[-min(n_tok, 2048) :].reshape(-1), minlength=self.experts)
+                    for e_id in np.flatnonzero(t_mid):
+                        ei = int(e_id)
+                        cache.freq[(akey, ei)] = cache.freq.get((akey, ei), 0.0) + 2.0 * float(t_mid[ei]) + 8.0 * float(t_near[ei])
 
             def _dens(e_id: int) -> float:
                 sz = sizes[e_id] if self.mixed else sizes
@@ -2038,7 +2076,7 @@ class _Bank:
                 for e in rem_misses:
                     sz = sizes[e] if self.mixed else sizes
                     cand = res_by_sz.get(sz)
-                    if cand and _dens(e) > cand[0][0] * 1.15:
+                    if cand and _dens(e) > cand[0][0] * 1.02:
                         _, vic = cand.pop(0)
                         replace_map[e] = vic
 
@@ -2188,6 +2226,72 @@ class _Bank:
             return load_stream
 
         return bind, cleanup
+
+    def advise_ubc_l2(self) -> None:
+        """Hint XNU UBC L2 with top non-resident Rank-2 experts via async F_RDADVISE."""
+        if (
+            sys.platform != "darwin"
+            or not self.mixed
+            or self.cache is None
+            or not self.ubc_fds
+            or os.environ.get("LAMQ_M5_UBC_ADVISE", "0").strip().lower()
+            in ("0", "false", "no", "off")
+        ):
+            return
+        cache = self.cache
+        cap_env = os.environ.get("LAMQ_M5_UBC_ADVISE_MB", "").strip()
+        max_total = int(cap_env) * (1 << 20) if cap_env else 0
+        total_sent = 0
+        _F_RDADVISE = 44
+        _MAX_CHUNK = 16 << 20
+        for layer, sizes in self.sizes.items():
+            akey = self.layer_base + layer
+            ubc_quota = cache.ubc_layer_quota(akey)
+            fd_ubc = self.ubc_fds.get(layer)
+            starts = self.file_offsets.get(layer)
+            if ubc_quota <= 0 or fd_ubc is None or starts is None:
+                continue
+            if max_total > 0 and total_sent >= max_total:
+                break
+            cands = []
+            for e in range(self.experts):
+                if (akey, e) in cache.hot:
+                    continue
+                f = cache.freq.get((akey, e), 0.0)
+                if f > 0.0:
+                    sz = int(sizes[e])
+                    dens = (f + 0.5) * (1.0 + _KNAPSACK_LATENCY_BYTES / sz)
+                    cands.append((dens, e, sz))
+            if not cands:
+                continue
+            cands.sort(key=lambda t: -t[0])
+            chosen = []
+            used = 0
+            for _, e, sz in cands:
+                if used + sz > ubc_quota:
+                    continue
+                if max_total > 0 and total_sent + used + sz > max_total:
+                    break
+                chosen.append((int(starts[e]), sz))
+                used += sz
+            if not chosen:
+                continue
+            total_sent += used
+            chosen.sort(key=lambda t: t[0])
+            run_off, run_len = chosen[0]
+            for off, sz in chosen[1:]:
+                if off == run_off + run_len and run_len + sz <= _MAX_CHUNK:
+                    run_len += sz
+                else:
+                    try:
+                        fcntl.fcntl(fd_ubc, _F_RDADVISE, struct.pack("qi0q", run_off, run_len))
+                    except OSError:
+                        pass
+                    run_off, run_len = off, sz
+            try:
+                fcntl.fcntl(fd_ubc, _F_RDADVISE, struct.pack("qi0q", run_off, run_len))
+            except OSError:
+                pass
 
     def prefetch(self, i, ids, *, offsets=False):
         if self.cache is None:
@@ -3367,12 +3471,13 @@ class _Decoder(_Linears):
         mat = self.bf12.get(p + "gate.weight")
         if mat is not None:
             if self._bf12_hoisted is not None and (x.size // mat.cols) > 8:
-                w = self._bf12_hoisted.get(id(mat))
-                if w is None:
-                    w = bf12_exact_dequant(mat)
-                    mx.eval(w)
-                    self._bf12_hoisted[id(mat)] = w
-                return mx.matmul(x.astype(mx.float32), w.astype(mx.float32).T)
+                gk = (id(mat), "f32t")
+                w_f32_t = self._bf12_hoisted.get(gk)
+                if w_f32_t is None:
+                    w_f32_t = mx.contiguous(bf12_exact_dequant(mat).astype(mx.float32).T)
+                    mx.eval(w_f32_t)
+                    self._bf12_hoisted[gk] = w_f32_t
+                return mx.matmul(x.astype(mx.float32), w_f32_t)
             return bf12_exact_matmul(x, mat, out_dtype=mx.float32)
         return metal.plain(x, self.weights[p + "gate.weight"], router=True)
 
@@ -4488,15 +4593,13 @@ class _Decoder(_Linears):
 
         pipe_depth = 2 if os.environ.get("LAMQ_M5_PEBBLE_DEPTH", "2") == "2" else 1
         stream_prefill = t > 8 and self.bank.cache is not None
-        # On 24 GiB Macs, 512 MiB at <=16K reuses the 252 MiB PERM_HYB buffer across all 28 MoE layers;
-        # 256 MiB at 32K-128K and 128 MiB at >128K prevent VM compressor churn.
+        # On 24 GiB Macs, 256 MiB at <=128K avoids VM compressor churn while preserving UBC L2;
+        # 128 MiB at >128K leaves extra headroom for long-context KV buffers.
         if low_ram and mx.default_device() == mx.gpu:
             if total_ram <= (18 << 30):
                 cl_bytes = 64 << 20
             elif (base + t) > 131072:
                 cl_bytes = 128 << 20
-            elif (base + t) <= 16384:
-                cl_bytes = 512 << 20
             else:
                 cl_bytes = 256 << 20
             prev_cache_limit = mx.set_cache_limit(cl_bytes)
@@ -4792,11 +4895,24 @@ class _Decoder(_Linears):
                     if nxt_is_moe:
                         nxt_lat_p, nxt_id_p, nxt_wt_p = [], [], []
 
+                    final_block = (b_idx == n_blocks - 1) and (not nxt_is_moe)
+                    fuse_final_ro = final_block and (on_readout_slab is not None)
+                    fuse_final_last = final_block and (on_readout_slab is None) and last_only
+                    if fuse_final_ro or fuse_final_last:
+                        fused_final_h = None
+
                     prev_c = None
                     for j in range(n_slabs):
+                        if fuse_final_last and j < n_slabs - 1:
+                            slabs[j] = None
+                            z_slabs[j] = None
+                            continue
                         sj = get_slab(j)
                         zj = z_slabs[j]
                         z_slabs[j] = None
+                        if fuse_final_last:
+                            sj = sj[:, -1:]
+                            zj = zj[:, -1:]
                         sh_j = self._ffn(
                             self._branch(sj, p + "ffn"), p + "shared_experts."
                         )
@@ -4819,24 +4935,62 @@ class _Decoder(_Linears):
                             nxt_lat_p.append(lat_j)
                             nxt_id_p.append(gi)
                             nxt_wt_p.append(gw)
+                        elif fuse_final_ro:
+                            _, hj = self._combine_write_read_norm(
+                                sj,
+                                rt_j,
+                                sh_j,
+                                p,
+                                "wide_residual_readout",
+                                "norm",
+                            )
+                            del sj, rt_j, sh_j
+                            slabs[j] = None
+                            s0, s1 = slab_ranges[j]
+                            ro_eval = on_readout_slab(s0, s1, hj)
+                            if j == n_slabs - 1:
+                                fused_final_h = mx.array(hj[:, -1:])
+                            del hj
+                            if ro_eval is not None:
+                                cur_c = ro_eval if isinstance(ro_eval, tuple) else (ro_eval,)
+                            else:
+                                cur_c = ()
+                        elif fuse_final_last:
+                            _, hj = self._combine_write_read_norm(
+                                sj,
+                                rt_j,
+                                sh_j,
+                                p,
+                                "wide_residual_readout",
+                                "norm",
+                            )
+                            del sj, rt_j, sh_j
+                            slabs[j] = None
+                            fused_final_h = hj
+                            cur_c = (hj,)
                         else:
                             sj = self._combine_write(sj, rt_j, sh_j, p)
                             del rt_j, sh_j
                             cur_c = (sj,)
-                        if pipe_depth == 1:
-                            mx.eval(*cur_c)
-                        else:
-                            mx.async_eval(*cur_c)
-                            if prev_c is not None:
-                                mx.eval(*prev_c)
-                            prev_c = cur_c
-                        slabs[j] = sj
-                        del sj
+                        if cur_c:
+                            if pipe_depth == 1:
+                                mx.eval(*cur_c)
+                            else:
+                                mx.async_eval(*cur_c)
+                                if prev_c is not None:
+                                    mx.eval(*prev_c)
+                                prev_c = cur_c
+                        if not (fuse_final_ro or fuse_final_last):
+                            slabs[j] = sj
+                            del sj
                     if prev_c is not None:
                         mx.eval(*prev_c)
                         prev_c = None
                     self._bf12_hoisted.clear()
                     del z_slabs
+                    if fuse_final_ro or fuse_final_last:
+                        state.position = base + t
+                        return fused_final_h
                     if nxt_is_moe:
                         next_route = (
                             mx.concatenate(nxt_lat_p, 1),
@@ -4851,14 +5005,26 @@ class _Decoder(_Linears):
             state.position = base + t
             if on_readout_slab is not None:
                 last_h = None
+                prev_ro = None
                 for j, (s0, s1) in enumerate(slab_ranges):
                     sj = get_slab(j)
                     hj = self._read_norm(sj, "wide_residual_readout", "norm")
                     del sj
-                    on_readout_slab(s0, s1, hj)
+                    ro_eval = on_readout_slab(s0, s1, hj)
                     if j == n_slabs - 1:
                         last_h = mx.array(hj[:, -1:])
                     del hj
+                    if ro_eval is not None:
+                        cur_ro = ro_eval if isinstance(ro_eval, tuple) else (ro_eval,)
+                        if pipe_depth == 1:
+                            mx.eval(*cur_ro)
+                        else:
+                            mx.async_eval(*cur_ro)
+                            if prev_ro is not None:
+                                mx.eval(*prev_ro)
+                            prev_ro = cur_ro
+                if prev_ro is not None:
+                    mx.eval(*prev_ro)
                 return last_h
             if last_only:
                 sj = get_slab(n_slabs - 1)
@@ -5584,30 +5750,8 @@ class M5RuntimeMLX:
             start = i + 1
         return rows
 
-    def embed(self, ids):
-        ids = np.asarray(ids, dtype=np.int64)
-        hot = getattr(self, "hot_embed", None)
-        if hot is not None and hot.num_rows > 0 and ids.size > 0:
-            if ids.size == 1:
-                token = int(ids.item())
-                if 0 <= token < hot.num_rows:
-                    return hot.table[token].reshape(*ids.shape, self.config.dim)
-            elif int(ids.min()) >= 0 and int(ids.max()) < hot.num_rows:
-                return hot.lookup_gpu(mx.array(ids, mx.int32))
+    def _embed_cold_rows(self, ids: np.ndarray) -> mx.array:
         cache = self._embeddings
-        if ids.size == 1 and 0 <= int(ids.item()) < self.config.vocab_size:
-            token = int(ids.item())
-            if token in cache:
-                cache.move_to_end(token)
-            else:
-                cache.update(self._read_rows([token]))
-                if len(cache) > 4096:
-                    cache.popitem(last=False)
-            return (
-                mx.array(np.frombuffer(cache[token], np.uint16))
-                .view(mx.bfloat16)
-                .reshape(*ids.shape, self.config.dim)
-            )
         unique, inverse = np.unique(ids, return_inverse=True)
         if not unique.size or unique[0] < 0 or unique[-1] >= self.config.vocab_size:
             raise ValueError("invalid token IDs")
@@ -5634,6 +5778,44 @@ class M5RuntimeMLX:
             .reshape(len(unique), -1)
         )
         return data[mx.array(inverse.reshape(ids.shape), mx.int32)]
+
+    def embed(self, ids):
+        ids = np.asarray(ids, dtype=np.int64)
+        hot = getattr(self, "hot_embed", None)
+        if hot is not None and hot.num_rows > 0 and ids.size > 0:
+            if ids.size == 1:
+                token = int(ids.item())
+                if 0 <= token < hot.num_rows:
+                    return hot.table[token].reshape(*ids.shape, self.config.dim)
+            else:
+                id_min, id_max = int(ids.min()), int(ids.max())
+                if id_min >= 0 and id_max < hot.num_rows:
+                    return hot.lookup_gpu(mx.array(ids, mx.int32))
+                if id_min >= 0 and id_max < self.config.vocab_size:
+                    flat = ids.reshape(-1)
+                    cold_mask = flat >= hot.num_rows
+                    cold_pos = np.flatnonzero(cold_mask)
+                    safe = np.where(cold_mask, 0, flat).astype(np.int32)
+                    out = hot.table[mx.array(safe, mx.int32)]
+                    if cold_pos.size:
+                        cold_rows = self._embed_cold_rows(flat[cold_pos])
+                        out[mx.array(cold_pos, mx.int32)] = cold_rows
+                    return out.reshape(*ids.shape, self.config.dim)
+        cache = self._embeddings
+        if ids.size == 1 and 0 <= int(ids.item()) < self.config.vocab_size:
+            token = int(ids.item())
+            if token in cache:
+                cache.move_to_end(token)
+            else:
+                cache.update(self._read_rows([token]))
+                if len(cache) > 4096:
+                    cache.popitem(last=False)
+            return (
+                mx.array(np.frombuffer(cache[token], np.uint16))
+                .view(mx.bfloat16)
+                .reshape(*ids.shape, self.config.dim)
+            )
+        return self._embed_cold_rows(ids)
 
     def logits(self, hidden):
         return self.target.linear(hidden.astype(mx.float32), "output")
@@ -5684,6 +5866,9 @@ class M5RuntimeMLX:
         use_pebble = os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
         from ..common.native_metal import mlx_prefill_wired_scope
 
+        if self.cache is not None and state.position == 0 and ids.shape[1] >= 4096:
+            self.cache.decay_prefill_freq(0.25)
+            self.cache.demote_all_tiers()
         with mlx_prefill_wired_scope(
             int(ids.shape[1]),
             total_seq=int(state.position) + int(ids.shape[1]),
@@ -5867,6 +6052,9 @@ class M5RuntimeMLX:
         use_pebble = os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
         from ..common.native_metal import mlx_prefill_wired_scope
 
+        if self.cache is not None and cached == 0 and len(prompt) >= 4096:
+            self.cache.decay_prefill_freq(0.25)
+            self.cache.demote_all_tiers()
         with mlx_prefill_wired_scope(
             len(prompt) - cached,
             total_seq=len(prompt),
@@ -5902,7 +6090,7 @@ class M5RuntimeMLX:
                                 self.mtp.kv_only_step(ej, hj[:, :-1], draft)
                                 del ej
                         last_box[0] = mx.array(hj[:, -1:])
-                        mx.eval(last_box[0], draft.cache)
+                        return (last_box[0], draft.cache)
 
                     self.target.run_pebble(
                         span_len,
@@ -5941,6 +6129,8 @@ class M5RuntimeMLX:
                     )
         if self.cache is not None and len(prompt) >= 64:
             self.cache.rebalance_hot()
+            if hasattr(self.target, "bank") and self.target.bank is not None:
+                self.target.bank.advise_ubc_l2()
         return last, state, draft, cached
 
     def generate(
@@ -6108,6 +6298,8 @@ class M5RuntimeMLX:
             self.mtp.close_native()
         if self.cache is not None:
             self.cache.release_lookahead()
+            self.cache.slab = None
+            self.cache.host = None
         self._resources.close()
         self._embeddings.clear()
         metal.clear_constants()

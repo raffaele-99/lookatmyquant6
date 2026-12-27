@@ -407,3 +407,137 @@ def test_mpp_hot_expert_sram_unpack_parity():
     a, b = y2_ref.astype(mx.float32).reshape(-1), y2_got.astype(mx.float32).reshape(-1)
     cos = float((mx.sum(a * b) / (mx.sqrt(mx.sum(a * a)) * mx.sqrt(mx.sum(b * b)) + 1e-12)).item())
     assert cos > 0.9999, f"Hot expert SRAM unpack parity cos={cos}"
+
+
+def test_flash_indexer_finalize_barrier_determinism_and_exact_parity():
+    """Guard against the n_eq == need threadgroup race in nano_mpp_prefill_finalize_topk."""
+    from runtime_mlx.mistral5.mpp_kernels import mpp_enabled
+
+    if not mpp_enabled() or mx.default_device() != mx.gpu:
+        return
+    mx.random.seed(42)
+    t_len, n_keys, ih, idim, topk = 512, 2560, 4, 128, 2048
+    pos = n_keys - t_len
+    iq = mx.random.normal((1, t_len, ih, idim)).astype(mx.bfloat16)
+    ik_u8 = mx.random.randint(0, 255, (1, n_keys, idim), dtype=mx.uint8)
+    ik_sc = mx.random.randint(100, 140, (1, n_keys, 1), dtype=mx.uint8)
+    iw = mx.random.normal((1, t_len, ih)).astype(mx.float32)
+    mx.eval(iq, ik_u8, ik_sc, iw)
+
+    old_env = os.environ.get("LAMQ_M5_TILED_INDEXER")
+    try:
+        os.environ["LAMQ_M5_TILED_INDEXER"] = "1"
+        runs = [metal.index_topk(iq, (ik_u8, ik_sc), iw, pos, topk) for _ in range(4)]
+        mx.eval(*runs)
+        for idx in range(1, len(runs)):
+            assert int(mx.sum(runs[0] != runs[idx]).item()) == 0, f"FlashIndexer non-deterministic on run {idx}"
+
+        os.environ["LAMQ_M5_TILED_INDEXER"] = "0"
+        ref = metal.index_topk(iq, (ik_u8, ik_sc), iw, pos, topk)
+        mx.eval(ref)
+        diff = int(mx.sum(mx.sort(runs[0], axis=-1) != mx.sort(ref, axis=-1)).item())
+        assert diff == 0, f"FlashIndexer vs reference mismatch: {diff}"
+    finally:
+        if old_env is None:
+            os.environ.pop("LAMQ_M5_TILED_INDEXER", None)
+        else:
+            os.environ["LAMQ_M5_TILED_INDEXER"] = old_env
+
+
+def test_direct_packed_and_perm_hyb_prefill_parity():
+    """Verify LAMQ_M5_DIRECT_PACKED=1 and PERM_HYB=1 match fallback PERM_HYB=0 on mixed-rate MoE prefill."""
+    from runtime_mlx.mistral5.mpp_kernels import mpp_enabled
+
+    if not mpp_enabled() or mx.default_device() != mx.gpu:
+        return
+    rng = np.random.default_rng(109)
+    n_exp = 8
+    # Pack 8 small mixed-rate experts (rate 4 = rtr2, width 16) into one contiguous slab.
+    ebytes = metal.expert_bytes(768, 4096, "rtr2")
+    n_words = ebytes // 4
+    w1_stride = (768 * 16 + 255) // 256
+    w2_start = 4096 * w1_stride + 4096 // 2
+    w2_stride = (4096 * 16 + 255) // 256
+    slab_np = rng.integers(0, 1 << 32, size=n_exp * n_words, dtype=np.uint32)
+    sc1 = np.full(4096, 0.04, dtype=np.float16).view(np.uint32)
+    sc2 = np.full(768, 0.04, dtype=np.float16).view(np.uint32)
+    for e in range(n_exp):
+        base = e * n_words
+        slab_np[base + 4096 * w1_stride : base + 4096 * w1_stride + sc1.size] = sc1
+        slab_np[base + w2_start + 768 * w2_stride : base + w2_start + 768 * w2_stride + sc2.size] = sc2
+    slab = mx.array(slab_np, mx.uint32)
+    blocks = mx.array([e * (n_words // 4) for e in range(n_exp)], mx.uint32)
+    rates = mx.array([4] * n_exp, mx.uint8)
+    book16 = mx.array(rng.normal(0.0, 0.25, size=(7, 4096)).astype(np.float16))
+    t_len, top = 40, 4
+    x = mx.array(rng.normal(0.0, 0.2, size=(1, t_len, 768)).astype(np.float32)).astype(mx.bfloat16)
+    ids = mx.array(rng.integers(0, n_exp, size=(1, t_len, top), dtype=np.int32))
+    wts = mx.array(rng.uniform(0.1, 0.5, size=(1, t_len, top)).astype(np.float32))
+    norm_w = mx.array(rng.uniform(0.5, 1.5, size=(768,)).astype(np.float32)).astype(mx.bfloat16)
+    mx.eval(slab, blocks, rates, book16, x, ids, wts, norm_w)
+
+    saved = {k: os.environ.get(k) for k in ("LAMQ_M5_PERM_HYB", "LAMQ_M5_DIRECT_PACKED")}
+    outs = {}
+    try:
+        for tag, ph, dp in (("direct", "1", "1"), ("perm", "1", "0"), ("acc", "0", "0")):
+            os.environ["LAMQ_M5_PERM_HYB"] = ph
+            os.environ["LAMQ_M5_DIRECT_PACKED"] = dp
+            y_slabs = metal._prefill(
+                x,
+                (slab, blocks, rates),
+                ids,
+                "mixed",
+                book16,
+                4096,
+                True,
+                weights=wts,
+                slab_sizes=[t_len],
+                norm_w=norm_w,
+                norm_eps=1e-5,
+            )
+            y = y_slabs[0]
+            mx.eval(y)
+            outs[tag] = np.asarray(y.astype(mx.float32)).reshape(-1)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    for tag in ("direct", "perm"):
+        a, b = outs[tag], outs["acc"]
+        cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+        assert cos > 0.9999, f"MoE prefill {tag} vs acc cos={cos}"
+    assert np.allclose(outs["direct"], outs["perm"], atol=1e-2, rtol=1e-2)
+
+
+def test_runtime_embed_partial_hot_embed_hit():
+    """Verify M5RuntimeMLX.embed() mixes GPU HotEmbedCache rows with cold fallback rows accurately."""
+    from types import SimpleNamespace
+    from runtime_mlx.mistral5.model import M5RuntimeMLX
+
+    rng = np.random.default_rng(31)
+    vocab, hot_n, dim = 64, 32, 16
+    full_tbl = mx.array(rng.normal(0.0, 1.0, size=(vocab, dim)).astype(np.float32)).astype(mx.bfloat16)
+    mx.eval(full_tbl)
+
+    class _HotStub:
+        num_rows = hot_n
+        table = full_tbl[:hot_n]
+
+        def lookup_gpu(self, idx):
+            return self.table[idx]
+
+    rt = object.__new__(M5RuntimeMLX)
+    rt.config = SimpleNamespace(dim=dim, vocab_size=vocab)
+    rt.hot_embed = _HotStub()
+    rt._embeddings = {}
+    rt._embed_cold_rows = lambda cold_ids: full_tbl[mx.array(cold_ids, mx.int32)]
+
+    # Mix hot (< 32) and cold (>= 32) token IDs across a 2D batch.
+    tok_ids = np.array([[0, 35, 17, 63, 31, 32, 5, 48]], dtype=np.int64)
+    got = rt.embed(tok_ids)
+    ref = full_tbl[mx.array(tok_ids, mx.int32)]
+    mx.eval(got, ref)
+    assert np.array_equal(np.asarray(got.view(mx.uint16)), np.asarray(ref.view(mx.uint16)))
