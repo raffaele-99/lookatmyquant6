@@ -213,7 +213,7 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 
 - Past 2K, sparse decode keeps GDP, MoE, DSA, and pinned MTP layers compiled through 256K tokens.
 - `_layers_pebble` streams 512-token activation slabs across 16,384-token windows, or 32,768-token windows at 32K to 128K on MPP.
-  A FIFO staging ring (`_PrefillRing`) caps unbound eager reads at three batches and prunes unrouted experts upon binding.
+  A FIFO staging ring (`_PrefillRing`) caps unbound eager reads at two batches and prunes unrouted experts upon binding.
   Final-window prefill seeds high-density non-resident experts into the bounded macOS page cache at zero extra SSD bandwidth.
   Prefill hoists `BF12-Exact` dequantisation once per layer, compiles GDP decay and beta ops, and scopes `mx.eval`.
   Prefill wraps prompt loops in `mlx_prefill_wired_scope` from 8K upward with 2.8 GB headroom for OS file cache.

@@ -246,6 +246,9 @@ def _prefill_prompt_optimized(
     use_live_idx = _resolve_live_idx_policy(len(prompt), use_live_kv, live_kv_mode)
     arena = getattr(runtime, "cache", None)
     if arena is not None and len(prompt) > 65536 and hasattr(arena, "resize_for_context"):
+        nat_tgt = getattr(runtime.target, "_native_target", None)
+        if nat_tgt is not None and hasattr(nat_tgt, "suspend_residency"):
+            nat_tgt.suspend_residency()
         arena.resize_for_context(
             len(prompt), kv_compressed=(live_kv_mode if use_live_kv else False)
         )

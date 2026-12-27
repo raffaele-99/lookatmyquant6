@@ -494,6 +494,9 @@ class _Arena:
         self._bypass_headroom = 0
         self.slab = None
         self.host = None
+        import gc
+
+        gc.collect()
         mx.clear_cache()
         self.capacity = target
         sizes, experts, max_routes, min_bytes, size_counts, max_per_layer, priority_counts = (
@@ -1388,7 +1391,7 @@ class _RingStream:
 
     __slots__ = ("ring", "to_submit", "in_flight", "submit", "bound", "max_unbound")
 
-    def __init__(self, ring: _PrefillRing, batches: list, submit_fn, *, max_unbound: int = 3):
+    def __init__(self, ring: _PrefillRing, batches: list, submit_fn, *, max_unbound: int = 2):
         self.ring = ring
         self.to_submit: deque = deque(batches)
         self.in_flight: deque = deque()
@@ -4485,12 +4488,15 @@ class _Decoder(_Linears):
 
         pipe_depth = 2 if os.environ.get("LAMQ_M5_PEBBLE_DEPTH", "2") == "2" else 1
         stream_prefill = t > 8 and self.bank.cache is not None
-        # On 24 GiB Macs, 256 MiB cache limit (128 MiB at >128K) avoids per-slab Metal buffer reallocation & VM compressor churn.
+        # On 24 GiB Macs, 512 MiB at <=16K reuses the 252 MiB PERM_HYB buffer across all 28 MoE layers;
+        # 256 MiB at 32K-128K and 128 MiB at >128K prevent VM compressor churn.
         if low_ram and mx.default_device() == mx.gpu:
             if total_ram <= (18 << 30):
                 cl_bytes = 64 << 20
             elif (base + t) > 131072:
                 cl_bytes = 128 << 20
+            elif (base + t) <= 16384:
+                cl_bytes = 512 << 20
             else:
                 cl_bytes = 256 << 20
             prev_cache_limit = mx.set_cache_limit(cl_bytes)
@@ -5827,6 +5833,9 @@ class M5RuntimeMLX:
         use_live_kv, live_kv_mode = _resolve_live_kv_policy(len(prompt), prompt_cache)
         use_live_idx = _resolve_live_idx_policy(len(prompt), use_live_kv, live_kv_mode)
         if self.cache is not None and len(prompt) > 65536:
+            nat_tgt = getattr(self.target, "_native_target", None)
+            if nat_tgt is not None and hasattr(nat_tgt, "suspend_residency"):
+                nat_tgt.suspend_residency()
             self.cache.resize_for_context(
                 len(prompt), kv_compressed=(live_kv_mode if use_live_kv else False)
             )

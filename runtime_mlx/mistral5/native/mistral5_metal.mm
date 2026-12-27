@@ -3314,7 +3314,15 @@ extern "C" void m5_target_invalidate_cache(M5TargetEngine *eng) {
 
 extern "C" void m5_target_suspend_residency(M5TargetEngine *eng) {
     if (!eng || !eng->ctx) return;
-    @autoreleasepool { eng->ctx->suspend_residency(); }
+    @autoreleasepool {
+        if (eng->cached_arena_slab.buf) {
+            eng->ctx->remove_resident_static(eng->cached_arena_slab.buf);
+            eng->cached_arena_slab = {nil, 0, 0};
+            eng->cached_arena_ptr = 0;
+            eng->cached_arena_bytes = 0;
+        }
+        eng->ctx->suspend_residency();
+    }
 }
 
 extern "C" double m5_target_last_gpu_ms(const M5TargetEngine *eng) {
