@@ -336,6 +336,8 @@ def default_qwen4_prefill_chunk(*, pending_bytes: int = 0, split: bool = False) 
             if split:
                 # The host cache and in-flight cold batches are outside MLX.
                 available -= 512 << 20
+            if not split and available >= 3584 << 20:
+                return 2048
             if available >= 2 << 30:
                 return 1024
             if available >= 1280 << 20:

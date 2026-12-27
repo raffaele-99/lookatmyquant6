@@ -43,7 +43,7 @@ from ..common.repack import (
     maybe_repack_linear_mlx as _maybe_repack_linear_mlx,
     rot_apply_vec as _rot_apply_vec,
 )
-from .kernels import _q4_rht2048_k, _q4_swiglu_rht512_k
+from .kernels import _q4_moe_reduce_hc_combine_norm_k, _q4_rht2048_k, _q4_swiglu_rht512_k
 from .linear import FusedDenseStageMLX, _make_packed_linear, _packed_matvec_mx
 from .split_moe import SplitExpertsMLX
 from .ops import (
@@ -89,6 +89,12 @@ class _StreamedMoESide:
         by_id = {FK_FMT_ID[f]: f for f in formats if is_rtr_fmt(f)}
         self.fids = _moe_kernel_fids(by_id, n)
         self.tables = _lut_inputs(fast_luts)
+        staged_tables = _lut_inputs(fast_luts, staged=True)
+        self.mpp_tables = list(self.tables)
+        self.mpp_tables[3] = staged_tables[3]
+        if n < 1024:
+            self.mpp_tables[4] = staged_tables[4]
+        self.mpp_tables[5] = staged_tables[5]
         self.nv_tables = [fast_luts["nvfp4_e2m1"], fast_luts["nvfp4_e4m3"]]
         scalar_fids = _moe_scalar_fids(self.fids)
         self.periodic = bool(scalar_fids)
@@ -101,6 +107,7 @@ class _StreamedMoESide:
             ])
             mx.eval(self.tables[-1])
             self.scalar_luts = self.tables[-1]
+            self.mpp_tables[-1] = self.scalar_luts
         self.fiber128 = _use_fiber128()
         self.decode_tables = (
             build_moe_decode_luts(fast_luts, self.fids, staged=False, fiber128=True)
@@ -402,8 +409,8 @@ class PackedQwen4MoEMLX:
         mid = _pc_swiglu_c(gu_out, self.I)
         return project("dn", df, dn, mid, None, self.H, self.I, self.dn_luts)
 
-    def _fast_experts(self, x: mx.array, part: mx.array, top_w: mx.array, sh: mx.array, *, is_gpu: bool) -> mx.array:
-        """Apply routed experts via single-launch `UnifiedMoESide` (grouped <=256 slots or MPP prefill >256)."""
+    def _fast_experts_raw(self, x: mx.array, part: mx.array, *, is_gpu: bool) -> mx.array:
+        """Compute per-slot routed expert outputs `dn_out[N*k, H]` via single-launch `UnifiedMoESide`."""
         k = part.shape[1]
         eids = part.reshape(-1).astype(mx.uint32)
         n_slots = eids.shape[0]
@@ -455,9 +462,73 @@ class PackedQwen4MoEMLX:
             xr_dn, eids, x_div=1, sorted_cache=sorted_cache, plan=plan, x_raw_f16=mid_nv,
             all_valid=True,
         )
-        dn_out = _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
+        return _rotate_expert_output(dn_y, eids, self._dn_s_out_all, self._dn_out_mask)
 
-        return _moe_reduce_c(dn_out, top_w, sh, x.shape[0], k, self.H)
+    def _fast_experts(self, x: mx.array, part: mx.array, top_w: mx.array, sh: mx.array, *, is_gpu: bool) -> mx.array:
+        """Apply routed experts via single-launch `UnifiedMoESide` (grouped <=256 slots or MPP prefill >256)."""
+        dn_out = self._fast_experts_raw(x, part, is_gpu=is_gpu)
+        return _moe_reduce_c(dn_out, top_w, sh, x.shape[0], part.shape[1], self.H)
+
+    def forward_fused_hc(
+        self,
+        hidden_states: mx.array,
+        hyper_in: mx.array,
+        inj: mx.array,
+        next_norm_w: mx.array | None,
+        *,
+        is_gpu: bool,
+    ) -> tuple[mx.array, mx.array | None] | None:
+        """Run fast MoE + fused FP32 reduction + 4-stream HC combine (+ optional next RMSNorm) in one pass.
+
+        Returns `None` if ineligible so the caller falls back cleanly to unfused `mlp()` + combine.
+        """
+        if not (
+            is_gpu
+            and self.H == 2048
+            and self.cfg.num_experts_per_tok == 8
+            and getattr(self, "_dn_s_out_all", None) is None
+            and hidden_states.dtype == mx.bfloat16
+            and hyper_in.dtype == mx.bfloat16
+            and inj.dtype == mx.bfloat16
+            and (next_norm_w is None or next_norm_w.dtype == mx.bfloat16)
+        ):
+            return None
+        B, T, H = hidden_states.shape
+        x = hidden_states.reshape(-1, H)
+        N = x.shape[0]
+        k = 8
+        if self._split_experts is not None:
+            if not (N * k >= 1024 and _has_mpp()):
+                return None
+            sh_g, sh_u = self.shared_gu_fused(x)
+            sh = self.shared_down(_shared_swiglu_c(sh_g, sh_u))
+            sh = _fa_gate_c(sh, _steering_linear(x, self.shared_gate_w))
+            part, top_w = moe_route(x, self.router_w, k, min(k, self.E - 1), self.cfg.norm_topk_prob, is_gpu=True)
+            return self._split_experts.forward_mpp_fused_hc(x, part, top_w, sh, hyper_in, inj, next_norm_w)
+        if not self._fast_moe:
+            return None
+        slots = 16384 if _has_mpp() else 4096
+        if N * k > slots:
+            return None
+
+        sh_g, sh_u = self.shared_gu_fused(x)
+        sh = self.shared_down(_shared_swiglu_c(sh_g, sh_u))
+        sh = _fa_gate_c(sh, _steering_linear(x, self.shared_gate_w))
+        part, top_w = moe_route(x, self.router_w, k, min(k, self.E - 1), self.cfg.norm_topk_prob, is_gpu=True)
+        dn_out = self._fast_experts_raw(x, part, is_gpu=True)
+
+        with_norm = next_norm_w is not None
+        nw = next_norm_w if with_norm else inj  # dummy non-null buffer when WITH_NORM=False
+        norm_shape = hyper_in.shape if with_norm else (1,)
+        h_out, h_norm_out = _q4_moe_reduce_hc_combine_norm_k(
+            inputs=[dn_out, top_w, sh, hyper_in, inj, nw],
+            template=[("WITH_NORM", with_norm)],
+            grid=(N * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[hyper_in.shape, norm_shape],
+            output_dtypes=[mx.bfloat16, mx.bfloat16],
+        )
+        return h_out, (h_norm_out if with_norm else None)
 
     def _stream_experts(self, x: mx.array, part: mx.array, top_w: mx.array, sh: mx.array) -> mx.array:
         N, H = x.shape
@@ -496,11 +567,10 @@ class PackedQwen4MoEMLX:
         part, top_w = moe_route(x, self.router_w, k, kth, self.cfg.norm_topk_prob, is_gpu=is_gpu)
 
         if self._fast_moe:
-            # The sorted MPP planner uses 32-bit slot indices. Limit the intermediate
-            # activations to one 1024-token Qwen4 chunk even for larger user overrides.
+            # The sorted MPP planner uses 32-bit slot indices; allow up to 2048-token chunks on M5/M6.
             slots = 4096 if is_gpu else _MAX_ROUTED_SLOTS
             if is_gpu and N * k > slots and _has_mpp():
-                slots = 8192
+                slots = 16384
             chunk_n = max(1, slots // k)
             if N <= chunk_n:
                 return self._fast_experts(x, part, top_w, sh, is_gpu=is_gpu).reshape(B, T, H)

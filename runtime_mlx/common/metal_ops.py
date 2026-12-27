@@ -1707,6 +1707,904 @@ def get_gdn_chunk_stage2_c32_kernel():
     )
 
 
+# ---------------------------------------------------------------------------
+# Metal 4 NAX QSA Indexer Scorer (BM=64 groups x BN=32 query-heads x BK=64)
+# ---------------------------------------------------------------------------
+
+_QSA_SCORE_NAX_BMAX_SRC = """
+    constexpr uint BG = 64u, NT = 128u;
+    constexpr uint BW_SAFE = BW > 0 ? uint(BW) : 1u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tg_x = threadgroup_position_in_grid.x;
+    const uint tg_y = threadgroup_position_in_grid.y;
+    const uint g_base = tg_x * BG;
+    const uint r_base = tg_y * 64u;
+    const uint width = meta[0];
+    const uint n_rows = meta[1];
+    if (g_base >= width || r_base >= n_rows) return;
+    const uint r_cnt = min(64u, n_rows - r_base);
+    const uint n_blocks = (BW > 0) ? (width / BW_SAFE) : 0u;
+
+    threadgroup int tg_comp[64];
+    if (tid < r_cnt) tg_comp[tid] = int(complete[r_base + tid]);
+    else if (tid < 64u) tg_comp[tid] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int max_comp = 0;
+    if (tid < 64u) max_comp = tg_comp[tid];
+    max_comp = simd_max(max_comp);
+    threadgroup int tg_maxc[2];
+    if (lane == 0u && sg < 2u) tg_maxc[sg] = max_comp;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    max_comp = max(tg_maxc[0], tg_maxc[1]);
+
+    // Causal early exit: entire 64-group tile lies past every query's complete prefix.
+    if (int(g_base) >= max_comp) {
+        const uint g_end = min(BG, width - g_base);
+        for (uint idx = tid; idx < r_cnt * g_end; idx += NT) {
+            const uint rl = idx / g_end;
+            const uint gl = idx - rl * g_end;
+            scores[ulong(r_base + rl) * width + g_base + gl] = -INFINITY;
+        }
+        if (BW > 0) {
+            const uint b_base = g_base / BW_SAFE;
+            const uint b_end = min(BG / BW_SAFE, n_blocks - b_base);
+            for (uint idx = tid; idx < r_cnt * b_end; idx += NT) {
+                const uint rl = idx / b_end;
+                const uint bl = idx - rl * b_end;
+                bmax[ulong(r_base + rl) * n_blocks + b_base + bl] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    // Load 64 compressed group keys x 128 bfloat into 16 KiB SRAM once for all <=64 queries.
+    threadgroup bfloat tg_k[BG * 128u];
+    threadgroup float tg_s[BG * 32u]; // 8 KiB -> 24 KiB total TG SRAM
+    for (uint idx4 = tid; idx4 < (BG * 128u) / 4u; idx4 += NT) {
+        const uint gl = idx4 >> 5u;
+        const uint d4 = (idx4 & 31u) * 4u;
+        const uint g = g_base + gl;
+        if (int(g) < max_comp) {
+            *(threadgroup bfloat4*)(tg_k + gl * 128u + d4) = *(const device bfloat4*)(groups + ulong(g) * 128ul + d4);
+        } else {
+            *(threadgroup bfloat4*)(tg_k + gl * 128u + d4) = bfloat4(0);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc = matmul2d_descriptor(
+        64, 32, 64, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto tK_full = metal::tensor<threadgroup bfloat, metal::extents<int, 128, 64>, metal::tensor_inline>(
+        tg_k, metal::extents<int, 128, 64>()
+    );
+    auto tQ_all = metal::tensor<device bfloat, metal::extents<int, 128, metal::dynamic_extent>, metal::tensor_inline>(
+        (device bfloat*)iq, metal::extents<int, 128, metal::dynamic_extent>(int(n_rows * 4u))
+    );
+    auto tS_f32 = metal::tensor<threadgroup float, metal::extents<int, 32, 64>, metal::tensor_inline>(
+        tg_s, metal::extents<int, 32, 64>()
+    );
+    auto tK0 = tK_full.template slice<64, 64>(0, 0);
+    auto tK1 = tK_full.template slice<64, 64>(64, 0);
+
+    for (uint sub = 0u; sub < r_cnt; sub += 8u) {
+        const uint sub_cnt = min(8u, r_cnt - sub);
+        const uint q_row0 = (r_base + sub) * 4u;
+        auto tQ0 = tQ_all.template slice<64, 32>(0, int(q_row0));
+        auto tQ1 = tQ_all.template slice<64, 32>(64, int(q_row0));
+        auto cT = op.template get_destination_cooperative_tensor<decltype(tK0), decltype(tQ0), float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+        op.run(tK0, tQ0, cT);
+        op.run(tK1, tQ1, cT);
+        cT.store(tS_f32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Each simdgroup handles 2 of the 8 queries; each lane handles groups (lane, lane+32).
+        #pragma unroll
+        for (uint rp = 0u; rp < 2u; ++rp) {
+            const uint tp = sg * 2u + rp;
+            if (tp >= sub_cnt) continue;
+            const uint r = r_base + sub + tp;
+            const int comp = tg_comp[sub + tp];
+            const uint g0 = g_base + lane;
+            const uint g1 = g_base + lane + 32u;
+            float sc0 = -INFINITY;
+            if (int(g0) < comp && g0 < width) {
+                const float4 h4 = *(const threadgroup float4*)(tg_s + lane * 32u + tp * 4u);
+                sc0 = max(h4.x, 0.0f) + max(h4.y, 0.0f) + max(h4.z, 0.0f) + max(h4.w, 0.0f);
+            }
+            if (g0 < width) scores[ulong(r) * width + g0] = sc0;
+
+            float sc1 = -INFINITY;
+            if (int(g1) < comp && g1 < width) {
+                const float4 h4 = *(const threadgroup float4*)(tg_s + (lane + 32u) * 32u + tp * 4u);
+                sc1 = max(h4.x, 0.0f) + max(h4.y, 0.0f) + max(h4.z, 0.0f) + max(h4.w, 0.0f);
+            }
+            if (g1 < width) scores[ulong(r) * width + g1] = sc1;
+
+            if (BW > 0) {
+                if (BW_SAFE == 64u) {
+                    float m = max(sc0, sc1);
+                    m = max(m, simd_shuffle_xor(m, 1u));
+                    m = max(m, simd_shuffle_xor(m, 2u));
+                    m = max(m, simd_shuffle_xor(m, 4u));
+                    m = max(m, simd_shuffle_xor(m, 8u));
+                    m = max(m, simd_shuffle_xor(m, 16u));
+                    if (lane == 0u) {
+                        const uint b_idx = g_base / 64u;
+                        if (b_idx < n_blocks) bmax[ulong(r) * n_blocks + b_idx] = m;
+                    }
+                } else {
+                    float m0 = sc0, m1 = sc1;
+                    if (BW_SAFE >= 2u)  { m0 = max(m0, simd_shuffle_xor(m0, 1u));  m1 = max(m1, simd_shuffle_xor(m1, 1u)); }
+                    if (BW_SAFE >= 4u)  { m0 = max(m0, simd_shuffle_xor(m0, 2u));  m1 = max(m1, simd_shuffle_xor(m1, 2u)); }
+                    if (BW_SAFE >= 8u)  { m0 = max(m0, simd_shuffle_xor(m0, 4u));  m1 = max(m1, simd_shuffle_xor(m1, 4u)); }
+                    if (BW_SAFE >= 16u) { m0 = max(m0, simd_shuffle_xor(m0, 8u));  m1 = max(m1, simd_shuffle_xor(m1, 8u)); }
+                    if (BW_SAFE >= 32u) { m0 = max(m0, simd_shuffle_xor(m0, 16u)); m1 = max(m1, simd_shuffle_xor(m1, 16u)); }
+                    if ((lane & (BW_SAFE - 1u)) == 0u) {
+                        const uint b0 = (g_base + lane) / BW_SAFE;
+                        const uint b1 = (g_base + lane + 32u) / BW_SAFE;
+                        if (b0 < n_blocks) bmax[ulong(r) * n_blocks + b0] = m0;
+                        if (b1 < n_blocks) bmax[ulong(r) * n_blocks + b1] = m1;
+                    }
+                }
+            }
+        }
+        if (sub + 8u < r_cnt) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def get_qsa_score_nax_bmax_kernel():
+    """Lazy-compiled Metal 4 NAX QSA indexer scorer (`BM=64 groups x BN=32 q-heads x BK=64`) with optional `bmax`."""
+    return mx.fast.metal_kernel(
+        name="lamq_qsa_score_nax_bmax_f32",
+        input_names=["iq", "groups", "complete", "meta"],
+        output_names=["scores", "bmax"],
+        header=_MPP_HEADER_COMMON,
+        source=_QSA_SCORE_NAX_BMAX_SRC,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metal 4 NAX Sparse-Gather Online-Softmax SDPA (MQ=8, BK=64, D=256, bfloat)
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=16)
+def make_sparse_gather_sdpa_nax_kernel(
+    bits: int,
+    *,
+    n_heads: int = 16,
+    kv_heads: int = 2,
+    head_dim: int = 256,
+    group_size: int = 4,
+):
+    """Metal 4 NAX `bfloat` 8:1 GQA sparse-gather SDPA (`MQ=8, BK=64, D=256`, 21.6 KiB TG SRAM)."""
+    if head_dim != 256 or n_heads != kv_heads * 8:
+        raise ValueError(f"Unsupported NAX sparse SDPA shape: n_heads={n_heads}, kv_heads={kv_heads}, head_dim={head_dim}")
+    if bits == 0:
+        in_names = ["q", "k_cache", "v_cache", "group_ids", "counts", "meta"]
+        load_k_half = """
+            const ulong row_off = ((ulong)h_kv * cap + (ulong)pos) * 256ul + ulong(d_base + lan8 * 16u);
+            dst_ptr[0] = *(const device bfloat4*)(k_cache + row_off);
+            dst_ptr[1] = *(const device bfloat4*)(k_cache + row_off + 4u);
+            dst_ptr[2] = *(const device bfloat4*)(k_cache + row_off + 8u);
+            dst_ptr[3] = *(const device bfloat4*)(k_cache + row_off + 12u);
+        """
+        load_v_half = """
+            const ulong row_off = ((ulong)h_kv * cap + (ulong)pos) * 256ul + ulong(d_base + lan8 * 16u);
+            dst_ptr[0] = *(const device bfloat4*)(v_cache + row_off);
+            dst_ptr[1] = *(const device bfloat4*)(v_cache + row_off + 4u);
+            dst_ptr[2] = *(const device bfloat4*)(v_cache + row_off + 8u);
+            dst_ptr[3] = *(const device bfloat4*)(v_cache + row_off + 12u);
+        """
+    elif bits == 8:
+        in_names = ["q", "k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias", "group_ids", "counts", "meta"]
+        load_k_half = """
+            const ulong row_id = (ulong)h_kv * cap + (ulong)pos;
+            const ulong w_off = row_id * 64ul + ulong(dh * 32u + lan8 * 4u);
+            const ulong s_off = row_id * 8ul + ulong(dh * 4u + (lan8 >> 1u));
+            const uint4 kw = *(const device uint4*)(k_cache + w_off);
+            const float ks = float(k_scale[s_off]), kb = float(k_bias[s_off]);
+            dst_ptr[0] = bfloat4(fma(float4(as_type<uchar4>(kw.x)), float4(ks), float4(kb)));
+            dst_ptr[1] = bfloat4(fma(float4(as_type<uchar4>(kw.y)), float4(ks), float4(kb)));
+            dst_ptr[2] = bfloat4(fma(float4(as_type<uchar4>(kw.z)), float4(ks), float4(kb)));
+            dst_ptr[3] = bfloat4(fma(float4(as_type<uchar4>(kw.w)), float4(ks), float4(kb)));
+        """
+        load_v_half = """
+            const ulong row_id = (ulong)h_kv * cap + (ulong)pos;
+            const ulong w_off = row_id * 64ul + ulong(dh * 32u + lan8 * 4u);
+            const ulong s_off = row_id * 8ul + ulong(dh * 4u + (lan8 >> 1u));
+            const uint4 vw = *(const device uint4*)(v_cache + w_off);
+            const float vs = float(v_scale[s_off]), vb = float(v_bias[s_off]);
+            dst_ptr[0] = bfloat4(fma(float4(as_type<uchar4>(vw.x)), float4(vs), float4(vb)));
+            dst_ptr[1] = bfloat4(fma(float4(as_type<uchar4>(vw.y)), float4(vs), float4(vb)));
+            dst_ptr[2] = bfloat4(fma(float4(as_type<uchar4>(vw.z)), float4(vs), float4(vb)));
+            dst_ptr[3] = bfloat4(fma(float4(as_type<uchar4>(vw.w)), float4(vs), float4(vb)));
+        """
+    elif bits == 4:
+        in_names = ["q", "k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias", "group_ids", "counts", "meta"]
+        load_k_half = """
+            const ulong row_id = (ulong)h_kv * cap + (ulong)pos;
+            const ulong w_off = row_id * 32ul + ulong(dh * 16u + lan8 * 2u);
+            const ulong s_off = row_id * 8ul + ulong(dh * 4u + (lan8 >> 1u));
+            const uint2 kw = *(const device uint2*)(k_cache + w_off);
+            const float ks = float(k_scale[s_off]), kb = float(k_bias[s_off]);
+            dst_ptr[0] = bfloat4(fma(float4(float(kw.x & 15u), float((kw.x >> 4u) & 15u), float((kw.x >> 8u) & 15u), float((kw.x >> 12u) & 15u)), float4(ks), float4(kb)));
+            dst_ptr[1] = bfloat4(fma(float4(float((kw.x >> 16u) & 15u), float((kw.x >> 20u) & 15u), float((kw.x >> 24u) & 15u), float((kw.x >> 28u) & 15u)), float4(ks), float4(kb)));
+            dst_ptr[2] = bfloat4(fma(float4(float(kw.y & 15u), float((kw.y >> 4u) & 15u), float((kw.y >> 8u) & 15u), float((kw.y >> 12u) & 15u)), float4(ks), float4(kb)));
+            dst_ptr[3] = bfloat4(fma(float4(float((kw.y >> 16u) & 15u), float((kw.y >> 20u) & 15u), float((kw.y >> 24u) & 15u), float((kw.y >> 28u) & 15u)), float4(ks), float4(kb)));
+        """
+        load_v_half = """
+            const ulong row_id = (ulong)h_kv * cap + (ulong)pos;
+            const ulong w_off = row_id * 32ul + ulong(dh * 16u + lan8 * 2u);
+            const ulong s_off = row_id * 8ul + ulong(dh * 4u + (lan8 >> 1u));
+            const uint2 vw = *(const device uint2*)(v_cache + w_off);
+            const float vs = float(v_scale[s_off]), vb = float(v_bias[s_off]);
+            dst_ptr[0] = bfloat4(fma(float4(float(vw.x & 15u), float((vw.x >> 4u) & 15u), float((vw.x >> 8u) & 15u), float((vw.x >> 12u) & 15u)), float4(vs), float4(vb)));
+            dst_ptr[1] = bfloat4(fma(float4(float((vw.x >> 16u) & 15u), float((vw.x >> 20u) & 15u), float((vw.x >> 24u) & 15u), float((vw.x >> 28u) & 15u)), float4(vs), float4(vb)));
+            dst_ptr[2] = bfloat4(fma(float4(float(vw.y & 15u), float((vw.y >> 4u) & 15u), float((vw.y >> 8u) & 15u), float((vw.y >> 12u) & 15u)), float4(vs), float4(vb)));
+            dst_ptr[3] = bfloat4(fma(float4(float((vw.y >> 16u) & 15u), float((vw.y >> 20u) & 15u), float((vw.y >> 24u) & 15u), float((vw.y >> 28u) & 15u)), float4(vs), float4(vb)));
+        """
+    else:
+        raise ValueError(f"Unsupported NAX sparse-gather SDPA bits={bits}")
+
+    src = f"""
+        constexpr uint BK = 64u, MQ = 8u, D = 256u, NT = 128u;
+        constexpr uint GS = {group_size}u;
+        constexpr float SCALE = 0.0625f;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint t = threadgroup_position_in_grid.y;
+        const uint h_kv = threadgroup_position_in_grid.z;
+        const uint length = meta[0];
+        const uint count = meta[1];
+        const uint cap = meta[2];
+        const uint keep = count / GS - 1u;
+        const uint seen = uint(counts[t]);
+        const uint tail = (seen / GS) * GS;
+        const ulong idx_base = ulong(t) * keep;
+        const uint h_q0 = h_kv * MQ;
+
+        // Stage scaled Q[8, 256] once into 4 KiB SRAM.
+        threadgroup bfloat tg_q[MQ * D];
+        threadgroup bfloat tg_kv[BK * 128u];   // 16 KiB (reused for FP32 scores [64x8]=2 KiB!)
+        threadgroup bfloat tg_p[MQ * BK];      // 1 KiB
+        threadgroup uint tg_pos[BK];
+        threadgroup uint tg_ok[BK];
+        threadgroup float tg_alpha[MQ];
+        threadgroup float tg_inv_l[MQ];
+
+        for (uint idx4 = tid; idx4 < (MQ * D) / 4u; idx4 += NT) {{
+            const uint qr = idx4 >> 6u;
+            const uint d0 = (idx4 & 63u) * 4u;
+            const ulong q_off = ((ulong(h_q0 + qr) * length + t) * D) + d0;
+            const bfloat4 qv = *(const device bfloat4*)(q + q_off);
+            *(threadgroup bfloat4*)(tg_q + qr * D + d0) = bfloat4(float4(qv) * SCALE);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float row_peak[2] = {{-1.e30f, -1.e30f}};
+        float row_mass[2] = {{0.0f, 0.0f}};
+
+        constexpr auto desc_qk = matmul2d_descriptor(
+            64, 8, 128, false, true, false,
+            matmul2d_descriptor::mode::multiply_accumulate
+        );
+        constexpr auto desc_pv = matmul2d_descriptor(
+            8, 128, 64, false, false, false,
+            matmul2d_descriptor::mode::multiply_accumulate
+        );
+        matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+        matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+        auto tQ_full = metal::tensor<threadgroup bfloat, metal::extents<int, D, MQ>, metal::tensor_inline>(
+            tg_q, metal::extents<int, D, MQ>()
+        );
+        auto tK_half = metal::tensor<threadgroup bfloat, metal::extents<int, 128, BK>, metal::tensor_inline>(
+            tg_kv, metal::extents<int, 128, BK>()
+        );
+        auto tS_f32 = metal::tensor<threadgroup float, metal::extents<int, MQ, BK>, metal::tensor_inline>(
+            reinterpret_cast<threadgroup float*>(tg_kv), metal::extents<int, MQ, BK>()
+        );
+        auto tP = metal::tensor<threadgroup bfloat, metal::extents<int, BK, MQ>, metal::tensor_inline>(
+            tg_p, metal::extents<int, BK, MQ>()
+        );
+        auto tV = metal::tensor<threadgroup bfloat, metal::extents<int, 128, BK>, metal::tensor_inline>(
+            tg_kv, metal::extents<int, 128, BK>()
+        );
+
+        auto oT0 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+        auto oT1 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < oT0.get_capacity(); ++i)
+            if (oT0.is_valid_element(i)) {{ oT0[i] = 0.0f; oT1[i] = 0.0f; }}
+
+        const uint grp8 = tid >> 3u;  // 0..15 (16 rows/pass, 4 passes = 64 rows)
+        const uint lan8 = tid & 7u;   // 0..7  (16 elems/thread = 128 elems, 128B burst per row)
+
+        for (uint j0 = 0u; j0 < count; j0 += BK) {{
+            if (tid < BK) {{
+                const uint j = j0 + tid;
+                if (j < count) {{
+                    const bool grouped = j < keep * GS;
+                    const uint base = grouped ? uint(group_ids[idx_base + j / GS]) * GS : tail;
+                    const uint pos = base + (j % GS);
+                    const bool ok = pos < (grouped ? tail : seen);
+                    tg_pos[tid] = ok ? pos : 0u;
+                    tg_ok[tid] = ok ? 1u : 0u;
+                }} else {{
+                    tg_pos[tid] = 0u;
+                    tg_ok[tid] = 0u;
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto tQ0 = tQ_full.template slice<128, MQ>(0, 0);
+            auto cT = op_qk.template get_destination_cooperative_tensor<decltype(tK_half), decltype(tQ0), float>();
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+                if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+            #pragma unroll
+            for (uint dh = 0u; dh < 2u; ++dh) {{
+                const uint d_base = dh * 128u;
+                #pragma unroll
+                for (uint p = 0u; p < 4u; ++p) {{
+                    const uint k_loc = p * 16u + grp8;
+                    threadgroup bfloat4* dst_ptr = reinterpret_cast<threadgroup bfloat4*>(
+                        tg_kv + k_loc * 128u + lan8 * 16u
+                    );
+                    if (tg_ok[k_loc]) {{
+                        const uint pos = tg_pos[k_loc];
+                        {load_k_half}
+                    }} else {{
+                        dst_ptr[0] = bfloat4(0); dst_ptr[1] = bfloat4(0);
+                        dst_ptr[2] = bfloat4(0); dst_ptr[3] = bfloat4(0);
+                    }}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                auto tQ_dh = tQ_full.template slice<128, MQ>(int(d_base), 0);
+                op_qk.run(tK_half, tQ_dh, cT);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+
+            cT.store(tS_f32);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const threadgroup float* s_buf = reinterpret_cast<const threadgroup float*>(tg_kv);
+            const bool v0 = (tg_ok[lane] != 0u);
+            const bool v1 = (tg_ok[lane + 32u] != 0u);
+            #pragma unroll
+            for (uint r = 0u; r < 2u; ++r) {{
+                const uint qr = sg * 2u + r;
+                const float s0 = v0 ? s_buf[lane * MQ + qr] : -1.e30f;
+                const float s1 = v1 ? s_buf[(lane + 32u) * MQ + qr] : -1.e30f;
+                const float blk_max = simd_max(max(s0, s1));
+                const float next_peak = max(row_peak[r], blk_max);
+                const float a = (row_mass[r] > 0.0f) ? metal::exp(row_peak[r] - next_peak) : 0.0f;
+                const float p0 = v0 ? metal::exp(s0 - next_peak) : 0.0f;
+                const float p1 = v1 ? metal::exp(s1 - next_peak) : 0.0f;
+                row_mass[r] = row_mass[r] * a + simd_sum(p0 + p1);
+                row_peak[r] = next_peak;
+                tg_p[qr * BK + lane] = bfloat(p0);
+                tg_p[qr * BK + lane + 32u] = bfloat(p1);
+                if (lane == 0u) tg_alpha[qr] = a;
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (j0 > 0u) {{
+                #pragma unroll
+                for (uint16_t i = 0; i < oT0.get_capacity(); ++i) {{
+                    if (oT0.is_valid_element(i)) {{
+                        auto idx = oT0.get_multidimensional_index(i);
+                        const float a = tg_alpha[uint(idx[1])];
+                        oT0[i] *= a;
+                        oT1[i] *= a;
+                    }}
+                }}
+            }}
+
+            #pragma unroll
+            for (uint dh = 0u; dh < 2u; ++dh) {{
+                const uint d_base = dh * 128u;
+                #pragma unroll
+                for (uint p = 0u; p < 4u; ++p) {{
+                    const uint k_loc = p * 16u + grp8;
+                    threadgroup bfloat4* dst_ptr = reinterpret_cast<threadgroup bfloat4*>(
+                        tg_kv + k_loc * 128u + lan8 * 16u
+                    );
+                    if (tg_ok[k_loc]) {{
+                        const uint pos = tg_pos[k_loc];
+                        {load_v_half}
+                    }} else {{
+                        dst_ptr[0] = bfloat4(0); dst_ptr[1] = bfloat4(0);
+                        dst_ptr[2] = bfloat4(0); dst_ptr[3] = bfloat4(0);
+                    }}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (dh == 0u) op_pv.run(tP, tV, oT0);
+                else          op_pv.run(tP, tV, oT1);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r)
+            if (lane == 0u) tg_inv_l[sg * 2u + r] = (row_mass[r] > 0.0f) ? (1.0f / row_mass[r]) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint16_t i = 0; i < oT0.get_capacity(); ++i) {{
+            if (oT0.is_valid_element(i)) {{
+                auto idx = oT0.get_multidimensional_index(i);
+                const uint d_loc = uint(idx[0]), qr = uint(idx[1]);
+                const float inv = tg_inv_l[qr];
+                const ulong o_off = ((ulong(h_q0 + qr) * length + t) * D) + d_loc;
+                out[o_off + 0u] = bfloat(oT0[i] * inv);
+                out[o_off + 128u] = bfloat(oT1[i] * inv);
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"lamq_sparse_sdpa_nax_b{bits}_h{n_heads}x{kv_heads}_g{group_size}",
+        input_names=in_names,
+        output_names=["out"],
+        header=_MPP_HEADER_COMMON,
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
+_QSA_UNION_BQ2_SRC = """
+    constexpr uint N_PAD = 1024u;
+    const uint pair = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x; // 0..255
+    const uint sg = simdgroup_index_in_threadgroup;    // 0..7
+    const uint lane = thread_index_in_simdgroup;       // 0..31
+    const uint length = meta[0];
+    const uint keep = meta[1];
+    const uint gs = meta[2];
+    const uint max_u = meta[3];
+    const uint t0 = pair * 2u;
+    const uint t1 = t0 + 1u;
+    const bool has_q1 = t1 < length;
+    const uint tail_g0 = uint(counts[t0]) / gs;
+    const uint tail_g1 = has_q1 ? (uint(counts[t1]) / gs) : 0u;
+
+    threadgroup uint tg_k[N_PAD];
+    const ulong base0 = ulong(t0) * keep;
+    const ulong base1 = ulong(t1) * keep;
+    #pragma unroll
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        const uint i = pass * 256u + tid;
+        uint v0 = 0xFFFFFFFFu;
+        if (i < keep) {
+            const uint g = uint(group_ids[base0 + i]);
+            if (g < tail_g0) v0 = (g << 2u) | 1u;
+        }
+        tg_k[i] = v0;
+        uint v1 = 0xFFFFFFFFu;
+        if (has_q1 && i < keep) {
+            const uint g = uint(group_ids[base1 + i]);
+            if (g < tail_g1) v1 = (g << 2u) | 2u;
+        }
+        tg_k[512u + i] = v1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = 2u; k <= N_PAD; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            #pragma unroll
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                const uint p = pass * 256u + tid;
+                const uint i0 = ((p & ~(j - 1u)) << 1u) | (p & (j - 1u));
+                const uint i1 = i0 | j;
+                const uint a = tg_k[i0];
+                const uint b = tg_k[i1];
+                const bool asc = (i0 & k) == 0u;
+                if ((a > b) == asc) {
+                    tg_k[i0] = b;
+                    tg_k[i1] = a;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint base4 = tid * 4u;
+    uint out_v[4];
+    uint is_h[4];
+    uint local_cnt = 0u;
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        const uint idx = base4 + m;
+        const uint kv = tg_k[idx];
+        uint h = 0u;
+        uint packed = 0u;
+        if (kv != 0xFFFFFFFFu) {
+            const uint g = kv >> 2u;
+            const bool prev_same = (idx > 0u) && ((tg_k[idx - 1u] >> 2u) == g);
+            if (!prev_same) {
+                h = 1u;
+                uint mask = kv & 3u;
+                if (idx + 1u < N_PAD) {
+                    const uint nxt = tg_k[idx + 1u];
+                    if (nxt != 0xFFFFFFFFu && (nxt >> 2u) == g) mask |= (nxt & 3u);
+                }
+                packed = (g << 2u) | mask;
+            }
+        }
+        is_h[m] = h;
+        out_v[m] = packed;
+        local_cnt += h;
+    }
+
+    const uint sg_ex = simd_prefix_exclusive_sum(local_cnt);
+    const uint sg_tot = simd_sum(local_cnt);
+    threadgroup uint tg_sg[8];
+    if (lane == 0u) tg_sg[sg] = sg_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint sg_base = 0u;
+    #pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {
+        if (s < sg) sg_base += tg_sg[s];
+    }
+    uint dst = sg_base + sg_ex;
+    const ulong pair_off = ulong(pair) * max_u;
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        if (is_h[m] != 0u) {
+            u_packed[pair_off + dst] = out_v[m];
+            dst += 1u;
+        }
+    }
+    if (tid == 0u) {
+        uint total_u = 0u;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) total_u += tg_sg[s];
+        u_counts[pair] = total_u;
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def get_qsa_union_bq2_kernel():
+    """Bitonic-sort exact 2-query group union + 2-bit query mask (`keep <= 512`)."""
+    return mx.fast.metal_kernel(
+        name="lamq_qsa_union_bq2_u32",
+        input_names=["group_ids", "counts", "meta"],
+        output_names=["u_packed", "u_counts"],
+        source=_QSA_UNION_BQ2_SRC,
+    )
+
+
+@lru_cache(maxsize=16)
+def make_sparse_gather_sdpa_nax_bq2_kernel(
+    bits: int,
+    *,
+    n_heads: int = 16,
+    kv_heads: int = 2,
+    head_dim: int = 256,
+    group_size: int = 4,
+):
+    """Metal 4 NAX `BQ=2` (`MQ=16 = 2 queries x 8 GQA heads`, `BK=64`, `D=256`) exact block-union sparse SDPA."""
+    if head_dim != 256 or n_heads != kv_heads * 8:
+        raise ValueError(f"Unsupported NAX BQ=2 sparse SDPA shape: n_heads={n_heads}, kv_heads={kv_heads}, head_dim={head_dim}")
+    if bits == 0:
+        in_names = ["q", "k_cache", "v_cache", "u_packed", "u_counts", "counts", "meta"]
+        load_k_half = """
+            const ulong row_off = ((ulong)h_kv * cap + (ulong)pos) * 256ul + ulong(d_base + lan8 * 16u);
+            dst_ptr[0] = *(const device bfloat4*)(k_cache + row_off);
+            dst_ptr[1] = *(const device bfloat4*)(k_cache + row_off + 4u);
+            dst_ptr[2] = *(const device bfloat4*)(k_cache + row_off + 8u);
+            dst_ptr[3] = *(const device bfloat4*)(k_cache + row_off + 12u);
+        """
+        load_v_half = """
+            const ulong row_off = ((ulong)h_kv * cap + (ulong)pos) * 256ul + ulong(d_base + lan8 * 16u);
+            dst_ptr[0] = *(const device bfloat4*)(v_cache + row_off);
+            dst_ptr[1] = *(const device bfloat4*)(v_cache + row_off + 4u);
+            dst_ptr[2] = *(const device bfloat4*)(v_cache + row_off + 8u);
+            dst_ptr[3] = *(const device bfloat4*)(v_cache + row_off + 12u);
+        """
+    elif bits == 8:
+        in_names = ["q", "k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias", "u_packed", "u_counts", "counts", "meta"]
+        load_k_half = """
+            const ulong row_id = (ulong)h_kv * cap + (ulong)pos;
+            const ulong w_off = row_id * 64ul + ulong(dh * 32u + lan8 * 4u);
+            const ulong s_off = row_id * 8ul + ulong(dh * 4u + (lan8 >> 1u));
+            const uint4 kw = *(const device uint4*)(k_cache + w_off);
+            const float ks = float(k_scale[s_off]), kb = float(k_bias[s_off]);
+            dst_ptr[0] = bfloat4(fma(float4(as_type<uchar4>(kw.x)), float4(ks), float4(kb)));
+            dst_ptr[1] = bfloat4(fma(float4(as_type<uchar4>(kw.y)), float4(ks), float4(kb)));
+            dst_ptr[2] = bfloat4(fma(float4(as_type<uchar4>(kw.z)), float4(ks), float4(kb)));
+            dst_ptr[3] = bfloat4(fma(float4(as_type<uchar4>(kw.w)), float4(ks), float4(kb)));
+        """
+        load_v_half = """
+            const ulong row_id = (ulong)h_kv * cap + (ulong)pos;
+            const ulong w_off = row_id * 64ul + ulong(dh * 32u + lan8 * 4u);
+            const ulong s_off = row_id * 8ul + ulong(dh * 4u + (lan8 >> 1u));
+            const uint4 vw = *(const device uint4*)(v_cache + w_off);
+            const float vs = float(v_scale[s_off]), vb = float(v_bias[s_off]);
+            dst_ptr[0] = bfloat4(fma(float4(as_type<uchar4>(vw.x)), float4(vs), float4(vb)));
+            dst_ptr[1] = bfloat4(fma(float4(as_type<uchar4>(vw.y)), float4(vs), float4(vb)));
+            dst_ptr[2] = bfloat4(fma(float4(as_type<uchar4>(vw.z)), float4(vs), float4(vb)));
+            dst_ptr[3] = bfloat4(fma(float4(as_type<uchar4>(vw.w)), float4(vs), float4(vb)));
+        """
+    elif bits == 4:
+        in_names = ["q", "k_cache", "k_scale", "k_bias", "v_cache", "v_scale", "v_bias", "u_packed", "u_counts", "counts", "meta"]
+        load_k_half = """
+            const ulong row_id = (ulong)h_kv * cap + (ulong)pos;
+            const ulong w_off = row_id * 32ul + ulong(dh * 16u + lan8 * 2u);
+            const ulong s_off = row_id * 8ul + ulong(dh * 4u + (lan8 >> 1u));
+            const uint2 kw = *(const device uint2*)(k_cache + w_off);
+            const float ks = float(k_scale[s_off]), kb = float(k_bias[s_off]);
+            dst_ptr[0] = bfloat4(fma(float4(float(kw.x & 15u), float((kw.x >> 4u) & 15u), float((kw.x >> 8u) & 15u), float((kw.x >> 12u) & 15u)), float4(ks), float4(kb)));
+            dst_ptr[1] = bfloat4(fma(float4(float((kw.x >> 16u) & 15u), float((kw.x >> 20u) & 15u), float((kw.x >> 24u) & 15u), float((kw.x >> 28u) & 15u)), float4(ks), float4(kb)));
+            dst_ptr[2] = bfloat4(fma(float4(float(kw.y & 15u), float((kw.y >> 4u) & 15u), float((kw.y >> 8u) & 15u), float((kw.y >> 12u) & 15u)), float4(ks), float4(kb)));
+            dst_ptr[3] = bfloat4(fma(float4(float((kw.y >> 16u) & 15u), float((kw.y >> 20u) & 15u), float((kw.y >> 24u) & 15u), float((kw.y >> 28u) & 15u)), float4(ks), float4(kb)));
+        """
+        load_v_half = """
+            const ulong row_id = (ulong)h_kv * cap + (ulong)pos;
+            const ulong w_off = row_id * 32ul + ulong(dh * 16u + lan8 * 2u);
+            const ulong s_off = row_id * 8ul + ulong(dh * 4u + (lan8 >> 1u));
+            const uint2 vw = *(const device uint2*)(v_cache + w_off);
+            const float vs = float(v_scale[s_off]), vb = float(v_bias[s_off]);
+            dst_ptr[0] = bfloat4(fma(float4(float(vw.x & 15u), float((vw.x >> 4u) & 15u), float((vw.x >> 8u) & 15u), float((vw.x >> 12u) & 15u)), float4(vs), float4(vb)));
+            dst_ptr[1] = bfloat4(fma(float4(float((vw.x >> 16u) & 15u), float((vw.x >> 20u) & 15u), float((vw.x >> 24u) & 15u), float((vw.x >> 28u) & 15u)), float4(vs), float4(vb)));
+            dst_ptr[2] = bfloat4(fma(float4(float(vw.y & 15u), float((vw.y >> 4u) & 15u), float((vw.y >> 8u) & 15u), float((vw.y >> 12u) & 15u)), float4(vs), float4(vb)));
+            dst_ptr[3] = bfloat4(fma(float4(float((vw.y >> 16u) & 15u), float((vw.y >> 20u) & 15u), float((vw.y >> 24u) & 15u), float((vw.y >> 28u) & 15u)), float4(vs), float4(vb)));
+        """
+    else:
+        raise ValueError(f"Unsupported NAX BQ=2 sparse-gather SDPA bits={bits}")
+
+    src = f"""
+        constexpr uint BK = 64u, MQ = 16u, D = 256u, NT = 128u;
+        constexpr uint GS = {group_size}u;
+        constexpr float SCALE = 0.0625f;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint pair = threadgroup_position_in_grid.y;
+        const uint h_kv = threadgroup_position_in_grid.z;
+        const uint length = meta[0];
+        const uint max_u = meta[1];
+        const uint cap = meta[2];
+        const uint t0 = pair * 2u;
+        const uint t1 = t0 + 1u;
+        const bool has_q1 = t1 < length;
+        const uint seen0 = uint(counts[t0]);
+        const uint seen1 = has_q1 ? uint(counts[t1]) : 0u;
+        const uint tail0 = (seen0 / GS) * GS;
+        const uint tail1 = (seen1 / GS) * GS;
+        const bool same_tail = has_q1 && (tail0 == tail1);
+        const uint u_cnt = u_counts[pair];
+        const uint u_toks = u_cnt * GS;
+        const uint total_toks = u_toks + ((has_q1 && !same_tail) ? (2u * GS) : GS);
+        const ulong u_base = ulong(pair) * max_u;
+        const uint h_q0 = h_kv * 8u;
+
+        // 8 KiB Q + 16 KiB KV (reused for 4 KiB FP32 S) + 2 KiB P + 0.6 KiB meta = 26.6 KiB SRAM.
+        threadgroup bfloat tg_q[MQ * D];
+        threadgroup bfloat tg_kv[BK * 128u];
+        threadgroup bfloat tg_p[MQ * BK];
+        threadgroup uint tg_pos[BK];
+        threadgroup uint tg_ok[BK];
+        threadgroup float tg_alpha[MQ];
+        threadgroup float tg_inv_l[MQ];
+
+        for (uint idx4 = tid; idx4 < (MQ * D) / 4u; idx4 += NT) {{
+            const uint qr = idx4 >> 6u;
+            const uint d0 = (idx4 & 63u) * 4u;
+            bfloat4 qv = bfloat4(0);
+            if (qr < 8u) {{
+                const ulong q_off = ((ulong(h_q0 + qr) * length + t0) * D) + d0;
+                qv = bfloat4(float4(*(const device bfloat4*)(q + q_off)) * SCALE);
+            }} else if (has_q1) {{
+                const ulong q_off = ((ulong(h_q0 + (qr - 8u)) * length + t1) * D) + d0;
+                qv = bfloat4(float4(*(const device bfloat4*)(q + q_off)) * SCALE);
+            }}
+            *(threadgroup bfloat4*)(tg_q + qr * D + d0) = qv;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float row_peak[4] = {{-1.e30f, -1.e30f, -1.e30f, -1.e30f}};
+        float row_mass[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        const uint q_bit = (sg < 2u) ? 1u : 2u;
+
+        constexpr auto desc_qk = matmul2d_descriptor(
+            64, 16, 128, false, true, false,
+            matmul2d_descriptor::mode::multiply_accumulate
+        );
+        constexpr auto desc_pv = matmul2d_descriptor(
+            16, 128, 64, false, false, false,
+            matmul2d_descriptor::mode::multiply_accumulate
+        );
+        matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+        matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+        auto tQ_full = metal::tensor<threadgroup bfloat, metal::extents<int, D, MQ>, metal::tensor_inline>(
+            tg_q, metal::extents<int, D, MQ>()
+        );
+        auto tK_half = metal::tensor<threadgroup bfloat, metal::extents<int, 128, BK>, metal::tensor_inline>(
+            tg_kv, metal::extents<int, 128, BK>()
+        );
+        auto tS_f32 = metal::tensor<threadgroup float, metal::extents<int, MQ, BK>, metal::tensor_inline>(
+            reinterpret_cast<threadgroup float*>(tg_kv), metal::extents<int, MQ, BK>()
+        );
+        auto tP = metal::tensor<threadgroup bfloat, metal::extents<int, BK, MQ>, metal::tensor_inline>(
+            tg_p, metal::extents<int, BK, MQ>()
+        );
+        auto tV = metal::tensor<threadgroup bfloat, metal::extents<int, 128, BK>, metal::tensor_inline>(
+            tg_kv, metal::extents<int, 128, BK>()
+        );
+
+        auto oT0 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+        auto oT1 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < oT0.get_capacity(); ++i)
+            if (oT0.is_valid_element(i)) {{ oT0[i] = 0.0f; oT1[i] = 0.0f; }}
+
+        const uint grp8 = tid >> 3u;
+        const uint lan8 = tid & 7u;
+
+        for (uint j0 = 0u; j0 < total_toks; j0 += BK) {{
+            if (tid < BK) {{
+                const uint j = j0 + tid;
+                if (j < u_toks) {{
+                    const uint pk = u_packed[u_base + (j / GS)];
+                    tg_pos[tid] = (pk >> 2u) * GS + (j % GS);
+                    tg_ok[tid] = pk & 3u;
+                }} else if (j < u_toks + GS) {{
+                    const uint pos = tail0 + (j - u_toks);
+                    uint mask = (pos < seen0) ? 1u : 0u;
+                    if (same_tail && pos < seen1) mask |= 2u;
+                    tg_pos[tid] = (mask != 0u) ? pos : 0u;
+                    tg_ok[tid] = mask;
+                }} else if (j < total_toks) {{
+                    const uint pos = tail1 + (j - u_toks - GS);
+                    const bool ok1 = has_q1 && (pos < seen1);
+                    tg_pos[tid] = ok1 ? pos : 0u;
+                    tg_ok[tid] = ok1 ? 2u : 0u;
+                }} else {{
+                    tg_pos[tid] = 0u;
+                    tg_ok[tid] = 0u;
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto tQ0 = tQ_full.template slice<128, MQ>(0, 0);
+            auto cT = op_qk.template get_destination_cooperative_tensor<decltype(tK_half), decltype(tQ0), float>();
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+                if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+            #pragma unroll
+            for (uint dh = 0u; dh < 2u; ++dh) {{
+                const uint d_base = dh * 128u;
+                #pragma unroll
+                for (uint p = 0u; p < 4u; ++p) {{
+                    const uint k_loc = p * 16u + grp8;
+                    threadgroup bfloat4* dst_ptr = reinterpret_cast<threadgroup bfloat4*>(
+                        tg_kv + k_loc * 128u + lan8 * 16u
+                    );
+                    if (tg_ok[k_loc] != 0u) {{
+                        const uint pos = tg_pos[k_loc];
+                        {load_k_half}
+                    }} else {{
+                        dst_ptr[0] = bfloat4(0); dst_ptr[1] = bfloat4(0);
+                        dst_ptr[2] = bfloat4(0); dst_ptr[3] = bfloat4(0);
+                    }}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                auto tQ_dh = tQ_full.template slice<128, MQ>(int(d_base), 0);
+                op_qk.run(tK_half, tQ_dh, cT);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+
+            cT.store(tS_f32);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const threadgroup float* s_buf = reinterpret_cast<const threadgroup float*>(tg_kv);
+            const bool v0 = (tg_ok[lane] & q_bit) != 0u;
+            const bool v1 = (tg_ok[lane + 32u] & q_bit) != 0u;
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {{
+                const uint qr = sg * 4u + r;
+                const float s0 = v0 ? s_buf[lane * MQ + qr] : -1.e30f;
+                const float s1 = v1 ? s_buf[(lane + 32u) * MQ + qr] : -1.e30f;
+                const float blk_max = simd_max(max(s0, s1));
+                const float next_peak = max(row_peak[r], blk_max);
+                const float a = (row_mass[r] > 0.0f) ? metal::exp(row_peak[r] - next_peak) : 0.0f;
+                const float p0 = v0 ? metal::exp(s0 - next_peak) : 0.0f;
+                const float p1 = v1 ? metal::exp(s1 - next_peak) : 0.0f;
+                row_mass[r] = row_mass[r] * a + simd_sum(p0 + p1);
+                row_peak[r] = next_peak;
+                tg_p[qr * BK + lane] = bfloat(p0);
+                tg_p[qr * BK + lane + 32u] = bfloat(p1);
+                if (lane == 0u) tg_alpha[qr] = a;
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (j0 > 0u) {{
+                #pragma unroll
+                for (uint16_t i = 0; i < oT0.get_capacity(); ++i) {{
+                    if (oT0.is_valid_element(i)) {{
+                        auto idx = oT0.get_multidimensional_index(i);
+                        const float a = tg_alpha[uint(idx[1])];
+                        oT0[i] *= a;
+                        oT1[i] *= a;
+                    }}
+                }}
+            }}
+
+            #pragma unroll
+            for (uint dh = 0u; dh < 2u; ++dh) {{
+                const uint d_base = dh * 128u;
+                #pragma unroll
+                for (uint p = 0u; p < 4u; ++p) {{
+                    const uint k_loc = p * 16u + grp8;
+                    threadgroup bfloat4* dst_ptr = reinterpret_cast<threadgroup bfloat4*>(
+                        tg_kv + k_loc * 128u + lan8 * 16u
+                    );
+                    if (tg_ok[k_loc] != 0u) {{
+                        const uint pos = tg_pos[k_loc];
+                        {load_v_half}
+                    }} else {{
+                        dst_ptr[0] = bfloat4(0); dst_ptr[1] = bfloat4(0);
+                        dst_ptr[2] = bfloat4(0); dst_ptr[3] = bfloat4(0);
+                    }}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (dh == 0u) op_pv.run(tP, tV, oT0);
+                else          op_pv.run(tP, tV, oT1);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r)
+            if (lane == 0u) tg_inv_l[sg * 4u + r] = (row_mass[r] > 0.0f) ? (1.0f / row_mass[r]) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint16_t i = 0; i < oT0.get_capacity(); ++i) {{
+            if (oT0.is_valid_element(i)) {{
+                auto idx = oT0.get_multidimensional_index(i);
+                const uint d_loc = uint(idx[0]), qr = uint(idx[1]);
+                const float inv = tg_inv_l[qr];
+                if (qr < 8u) {{
+                    const ulong o_off = ((ulong(h_q0 + qr) * length + t0) * D) + d_loc;
+                    out[o_off + 0u] = bfloat(oT0[i] * inv);
+                    out[o_off + 128u] = bfloat(oT1[i] * inv);
+                }} else if (has_q1) {{
+                    const ulong o_off = ((ulong(h_q0 + (qr - 8u)) * length + t1) * D) + d_loc;
+                    out[o_off + 0u] = bfloat(oT0[i] * inv);
+                    out[o_off + 128u] = bfloat(oT1[i] * inv);
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"lamq_sparse_sdpa_nax_bq2_b{bits}_h{n_heads}x{kv_heads}_g{group_size}",
+        input_names=in_names,
+        output_names=["out"],
+        header=_MPP_HEADER_COMMON,
+        source=src,
+        compile_options={"math_mode": "fast"},
+    )
+
+
 def run_gdn_chunk_nax(
     x_gdn: mx.array,
     ab_p: mx.array,

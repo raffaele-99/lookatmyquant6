@@ -155,7 +155,11 @@ Cold routed experts stream from read-only files into a 2-slot reusable staging r
 
 When `--gpu-expert-cache-mb` is positive, `SplitExpertsMLX` allocates a per-layer dynamic GPU LRU expert pool across all 40 layers. After prefill, `common/kkt_quota.py` reallocates per-layer cache budgets via Lagrange KKT multipliers toward high-miss layers. Initial GPU seeding and quota resizing read via `F_NOCACHE` descriptors so GPU experts never duplicate in OS cache. Multi-expert decode misses read through the 8-worker C11 priority `pread` pool (`common/pread_pool.py`). Under memory pressure, Exclusive Dual-FD routes warm Rank-2 experts through cached descriptors while bypassing Rank-3 experts. When storage latency exceeds 0.5 ms, an online rank-32 bilinear predictor (`common/lookahead.py`) prefetches next-layer cold misses. Pebbled prefill groups up to 2,048 tokens per MoE pass to halve cold reads. In-place MLX buffer donation overwrites evicted slots without copying full layer buffers. Setting the budget to `0` allocates zero dynamic GPU cache memory.
 
-The compact n-gram table maps `ple_ngram.bin` into read-only `mmap` for zero-syscall bucket gathers. A background worker prefetches Layer 1 n-gram lookups during decode. Chunked prefill computes the next chunk's n-gram rows one chunk ahead.
+The compact n-gram table maps hot buckets in `ple_ngram.bin` into read-only `mmap` with random-access hints.
+During prefill batches, large cold tail buckets stream across worker threads via `F_NOCACHE` `pread` calls.
+This keeps unified memory flat at long context without polluting the OS page cache.
+A background worker prefetches Layer 1 n-gram lookups during decode.
+Chunked and pebbled split prefill compute the next chunk's n-gram rows ahead of Layer 1.
 
 #### Zero-Sync `SympQ-E8` Live KV Compression (`qwen4/live_kv.py`)
 
@@ -175,17 +179,20 @@ Other Apple Silicon GPUs use 8-row tiled Metal recurrence kernels.
 
 Prefill uses the following optimisations on Apple M5 and M6 GPUs.
 
-- Prefill chunking up to `1024` tokens based on available Metal working set
-- Fused two-launch NAX Q8 hyper-connection projections with zero intermediate `[T, 8192]` buffer
+- Prefill chunking up to `2048` interior tokens based on available Metal working set
+- Two-launch `K=64` NAX Q8 hyper-connection kernels with coalesced `h_norm` reads and zero `[T, 8192]` buffer
+- Fused multi-wave MoE gather-reduction, shared-expert add, four-stream hyper-connection combine, and group-2048 RMSNorm
 - Shared sorted expert offsets between `GU` and `DN`
-- `rtr2` and `rtr3` pair lookup tables inside `dec_mpp` with `tile_t=32` below `8192` slots
+- Hybrid L1 lookup tables inside `dec_mpp` using 8 KiB scalar tables for `rtr1`, `rtr3`, and narrow `rtr2`
 - Streamed 128-expert MPP GEMM waves for split checkpoints across a transient 2-slot staging ring
+- Per-layer evaluation under tight 24 GB headroom to keep 256K prefill out of swap
 
 #### Fused Sparse-Gather QSA SDPA and Indexer Scoring
 
-A single Metal kernel computes sparse-gather online-softmax attention on `bf16`, `q8_0`, and `q4_0` KV caches.
-- Prefill executes in one pass.
-- Decode and verification use an 8-way split-K reduction in 8 KB threadgroup memory.
+Dedicated Metal kernels compute sparse-gather online-softmax attention on `bf16`, `q8_0`, and `q4_0` KV caches.
+- On M5 and M6, prefill runs a `BQ=2` block-union NAX sparse SDPA kernel with 128-byte KV loads.
+- Decode and verification use the scalar FP32-weighted kernel, with 8-way split-K reduction for `T<=8`.
+- On M5 and M6, a Metal 4 NAX indexer scores 64-group tiles and fuses block maxima in registers.
 - At 64K to 256K, the fused QSA indexer eliminates 80 to 335 MB of FP32 copies per token.
 
 #### Group Selection Scaling

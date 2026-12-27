@@ -101,9 +101,16 @@ def _prefill_ranges(length: int, step: int, block: int, dense_left: int):
     """Group complete blocks without crossing the dense-to-sparse attention transition."""
     full = length - length % block
     dense = min(full, max(0, dense_left // block * block))
+    first = True
     for start, stop in ((0, dense), (dense, full)):
-        for i in range(start, stop, step):
-            yield i, min(i + step, stop)
+        i = start
+        while i < stop:
+            # Keep chunk 0 at <= 1024 so cold PLE reads do not double the initial stall.
+            take = min(1024, step) if (first and step > 1024 and (stop - i) > 1024) else step
+            hi = min(i + take, stop)
+            yield i, hi
+            first = False
+            i = hi
     if full < length:
         yield full, length
 
@@ -728,6 +735,11 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         aux_captured: list[mx.array] = []
         need_final_norm = (logits_mode != "none") or (return_hidden and not return_wide_hidden) or capture_final_aux
         pipeline = is_gpu and not self.is_split and n_layers > 4
+        tight_mem = False
+        if pipeline and T >= 256 and 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES:
+            ws = int(mx.device_info().get("max_recommended_working_set_size", 0))
+            if ws > 0 and (ws - mx.get_active_memory()) < (4 << 30):
+                tight_mem = True
         for li, layer in enumerate(self.layers):
             cap = aux_captured if li in aux_capture_layers else None
             if li + 1 < n_layers:
@@ -751,9 +763,13 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     capture_aux=cap, tree_plan=tree_plan,
                 )
                 h_norm_carry = None
+            # Under tight working-set headroom (e.g. 256K on 24 GB Macs), retire each layer
+            # immediately so 4-layer graph pipelining does not inflate peak Metal memory into swap.
+            if tight_mem and li + 1 < n_layers:
+                mx.eval(h, h_norm_carry)
             # Start the GPU before the n-gram reads, then submit each group of
             # four layers while the host builds the next part of the graph.
-            if pipeline and li + 1 < n_layers and (li == 0 or (li + 1) % 4 == 0):
+            elif pipeline and li + 1 < n_layers and (li == 0 or (li + 1) % 4 == 0):
                 mx.async_eval(h, h_norm_carry)
         if cache is not None:
             cache.seen_tokens += T
@@ -848,180 +864,267 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         if cur_w:
             windows.append(cur_w)
 
-        for win in windows:
-            if active_cancel is not None and active_cancel():
-                raise InferenceCancelled()
-            win_t0 = time.perf_counter()
-            win_start_pos = cache.seen_tokens
-            win_len = sum(r1 - r0 for r0, r1 in win)
-            win_end_pos = win_start_pos + win_len
-            is_last_win = win[-1][1] == total_len
-            capture_dflash_win = is_dflash2 and (win_end_pos > dflash_window_start)
-            aux_layer_ids = drafter.target_layer_ids if capture_dflash_win else None
-            aux_capture_layers = frozenset(lid + 1 for lid in aux_layer_ids) if aux_layer_ids else frozenset()
-            capture_final_aux = n_layers in aux_capture_layers
-            need_hidden = (not is_dflash2 and drafter is not None) or (not is_dflash2 and is_last_win and output_head)
-            need_final_norm = (is_last_win and output_head) or (need_hidden and not wide) or capture_final_aux
+        ple_layers = [layer for layer in self.layers if layer.has_ple]
+        last_ple_li = max((layer.layer_idx for layer in ple_layers), default=-1)
+        ple_ctxs: dict[int, np.ndarray] = {}
+        ctx_len = max(0, int(ple_layers[0].cfg.ngram_size) - 1) if ple_layers else 0
+        eos_id = int(ple_layers[0].cfg.eos_token_id) if ple_layers else 0
+        for layer in ple_layers:
+            prev = cache.ple_ctx.get(layer.layer_idx)
+            ple_ctxs[layer.layer_idx] = (
+                np.asarray(prev, dtype=np.int64)
+                if prev is not None
+                else np.full((ids.shape[0], ctx_len), eos_id, dtype=np.int64)
+            )
 
-            slab_ids: list[np.ndarray] = []
-            slab_embs: list[mx.array] = []
-            slab_h: list[mx.array] = []
-            slab_hn: list[mx.array | None] = []
-            slab_starts: list[int] = []
-            slab_cos: list[mx.array] = []
-            slab_sin: list[mx.array] = []
-            cur_pos = win_start_pos
-            for r0, r1 in win:
-                part_np = ids[:, r0:r1]
-                t_s = part_np.shape[1]
-                cos_s, sin_s = self.angles(cur_pos, t_s, delta, None)
-                emb_s = self.embed.lookup_np(part_np)
-                h_s = mx.tile(emb_s, (1, 1, self.config.hc_count))
-                slab_ids.append(part_np)
-                if drafter is not None and not is_dflash2:
-                    slab_embs.append(emb_s)
-                slab_h.append(h_s)
-                slab_hn.append(None)
-                slab_starts.append(cur_pos)
-                slab_cos.append(cos_s)
-                slab_sin.append(sin_s)
-                cur_pos += t_s
+        with ExitStack() as ple_stack:
+            ple_pool = (
+                ple_stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-split"))
+                if ple_layers
+                else None
+            )
 
-            aux_per_slab: list[list[mx.array]] = [[] for _ in win]
-            n_slabs = len(win)
+            def _submit_win_ple(win_ranges: list[tuple[int, int]]) -> list[dict] | None:
+                if ple_pool is None:
+                    return None
+                out_list: list[dict] = []
+                for r0, r1 in win_ranges:
+                    part = ids[:, r0:r1]
+                    pend = {
+                        layer.layer_idx: ple_pool.submit(layer.read_ple, part, ple_ctxs[layer.layer_idx].copy())
+                        for layer in ple_layers
+                    }
+                    if ctx_len > 0:
+                        for layer in ple_layers:
+                            li_p = layer.layer_idx
+                            hist = np.concatenate([ple_ctxs[li_p], part], axis=1)
+                            ple_ctxs[li_p] = hist[:, -ctx_len:].copy()
+                    out_list.append(pend)
+                return out_list
 
-            for li, layer in enumerate(self.layers):
+            cur_win_ple = _submit_win_ple(windows[0]) if windows else None
+
+            for wi, win in enumerate(windows):
                 if active_cancel is not None and active_cancel():
                     raise InferenceCancelled()
-                if li + 1 < n_layers:
-                    nxt = self.layers[li + 1]
-                    nxt_w = nxt.attn_hc.hc_norm if not nxt.has_ple else None
-                else:
-                    nxt_w = self.final_mixer.hc_norm if need_final_norm else None
+                win_t0 = time.perf_counter()
+                win_start_pos = cache.seen_tokens
+                win_len = sum(r1 - r0 for r0, r1 in win)
+                win_end_pos = win_start_pos + win_len
+                is_last_win = win[-1][1] == total_len
+                capture_dflash_win = is_dflash2 and (win_end_pos > dflash_window_start)
+                aux_layer_ids = drafter.target_layer_ids if capture_dflash_win else None
+                aux_capture_layers = frozenset(lid + 1 for lid in aux_layer_ids) if aux_layer_ids else frozenset()
+                capture_final_aux = n_layers in aux_capture_layers
+                need_hidden = (not is_dflash2 and drafter is not None) or (not is_dflash2 and is_last_win and output_head)
+                need_final_norm = (is_last_win and output_head) or (need_hidden and not wide) or capture_final_aux
 
-                xs: list[mx.array] = []
-                hypers: list[mx.array] = []
-                injs: list[mx.array] = []
-                parts: list[mx.array] = []
-                topws: list[mx.array] = []
-                shs: list[mx.array] = []
-                lens: list[int] = []
+                slab_ids: list[np.ndarray] = []
+                slab_embs: list[mx.array] = []
+                slab_h: list[mx.array] = []
+                slab_hn: list[mx.array | None] = []
+                slab_starts: list[int] = []
+                slab_cos: list[mx.array] = []
+                slab_sin: list[mx.array] = []
+                cur_pos = win_start_pos
+                for r0, r1 in win:
+                    part_np = ids[:, r0:r1]
+                    t_s = part_np.shape[1]
+                    cos_s, sin_s = self.angles(cur_pos, t_s, delta, None)
+                    emb_s = self.embed.lookup_np(part_np)
+                    h_s = mx.tile(emb_s, (1, 1, self.config.hc_count))
+                    slab_ids.append(part_np)
+                    if drafter is not None and not is_dflash2:
+                        slab_embs.append(emb_s)
+                    slab_h.append(h_s)
+                    slab_hn.append(None)
+                    slab_starts.append(cur_pos)
+                    slab_cos.append(cos_s)
+                    slab_sin.append(sin_s)
+                    cur_pos += t_s
 
-                for sj in range(n_slabs):
-                    cap = aux_per_slab[sj] if li in aux_capture_layers else None
-                    x_j, hyp_j, inj_j, p_j, tw_j, sh_j = layer.forward_attn_and_route(
-                        slab_h[sj],
-                        slab_ids[sj],
-                        slab_cos[sj],
-                        slab_sin[sj],
-                        self.cos_table,
-                        self.sin_table,
-                        cache,
-                        start_pos=slab_starts[sj],
-                        custom_rope=custom_rope,
-                        h_norm_in=slab_hn[sj],
-                        is_gpu=True,
-                        capture_aux=cap,
+                aux_per_slab: list[list[mx.array]] = [[] for _ in win]
+                n_slabs = len(win)
+                next_win_ple: list[dict] | None = None
+
+                for li, layer in enumerate(self.layers):
+                    if active_cancel is not None and active_cancel():
+                        raise InferenceCancelled()
+                    if li + 1 < n_layers:
+                        nxt = self.layers[li + 1]
+                        nxt_w = nxt.attn_hc.hc_norm if not nxt.has_ple else None
+                    else:
+                        nxt_w = self.final_mixer.hc_norm if need_final_norm else None
+
+                    xs: list[mx.array] = []
+                    hypers: list[mx.array] = []
+                    injs: list[mx.array] = []
+                    parts: list[mx.array] = []
+                    topws: list[mx.array] = []
+                    shs: list[mx.array] = []
+                    lens: list[int] = []
+
+                    for sj in range(n_slabs):
+                        cap = aux_per_slab[sj] if li in aux_capture_layers else None
+                        x_j, hyp_j, inj_j, p_j, tw_j, sh_j = layer.forward_attn_and_route(
+                            slab_h[sj],
+                            slab_ids[sj],
+                            slab_cos[sj],
+                            slab_sin[sj],
+                            self.cos_table,
+                            self.sin_table,
+                            cache,
+                            start_pos=slab_starts[sj],
+                            custom_rope=custom_rope,
+                            h_norm_in=slab_hn[sj],
+                            is_gpu=True,
+                            pending_ple=(cur_win_ple[sj] if cur_win_ple is not None else None),
+                            capture_aux=cap,
+                        )
+                        mx.async_eval(x_j, hyp_j, inj_j, p_j, tw_j, sh_j)
+                        slab_h[sj] = None  # type: ignore[assignment]
+                        slab_hn[sj] = None
+                        xs.append(x_j)
+                        hypers.append(hyp_j)
+                        injs.append(inj_j)
+                        parts.append(p_j)
+                        topws.append(tw_j)
+                        shs.append(sh_j)
+                        lens.append(int(x_j.shape[0]))
+
+                    if li == last_ple_li and wi + 1 < len(windows):
+                        next_win_ple = _submit_win_ple(windows[wi + 1])
+
+                    x_all = xs[0] if n_slabs == 1 else mx.concatenate(xs, axis=0)
+                    part_all = parts[0] if n_slabs == 1 else mx.concatenate(parts, axis=0)
+                    topw_all = topws[0] if n_slabs == 1 else mx.concatenate(topws, axis=0)
+                    sh_all = shs[0] if n_slabs == 1 else mx.concatenate(shs, axis=0)
+                    del xs, parts, topws, shs
+
+                    need_partial_tail = (
+                        li + 1 == n_layers
+                        and is_last_win
+                        and wide
+                        and output_head
+                        and nxt_w is not None
+                        and 0 < block < lens[-1]
                     )
-                    mx.async_eval(x_j, hyp_j, inj_j, p_j, tw_j, sh_j)
-                    slab_h[sj] = None  # type: ignore[assignment]
-                    slab_hn[sj] = None
-                    xs.append(x_j)
-                    hypers.append(hyp_j)
-                    injs.append(inj_j)
-                    parts.append(p_j)
-                    topws.append(tw_j)
-                    shs.append(sh_j)
-                    lens.append(int(x_j.shape[0]))
+                    fused_res = None
+                    if (
+                        not need_partial_tail
+                        and layer.cfg.hidden_size == 2048
+                        and layer.cfg.hc_count == 4
+                        and abs(layer.cfg.rms_norm_eps - 1e-6) < 1e-12
+                    ):
+                        hyp_all = hypers[0] if n_slabs == 1 else mx.concatenate(hypers, axis=1)
+                        inj_all = injs[0] if n_slabs == 1 else mx.concatenate(injs, axis=1)
+                        fused_res = layer.mlp._split_experts.forward_mpp_fused_hc(
+                            x_all, part_all, topw_all, sh_all, hyp_all, inj_all, nxt_w,
+                        )
+                        del hyp_all, inj_all
 
-                x_all = xs[0] if n_slabs == 1 else mx.concatenate(xs, axis=0)
-                part_all = parts[0] if n_slabs == 1 else mx.concatenate(parts, axis=0)
-                topw_all = topws[0] if n_slabs == 1 else mx.concatenate(topws, axis=0)
-                sh_all = shs[0] if n_slabs == 1 else mx.concatenate(shs, axis=0)
-                del xs, parts, topws, shs
-                m_all = layer.mlp._split_experts(x_all, part_all, topw_all, sh_all)
-                del x_all, part_all, topw_all, sh_all
-
-                off = 0
-                fin_eval: list[mx.array] = []
-                for sj in range(n_slabs):
-                    lj = lens[sj]
-                    m_j = m_all[off : off + lj].reshape(1, lj, -1)
-                    off += lj
-                    is_last_slab = is_last_win and (sj == n_slabs - 1)
-                    nt = block if (li + 1 == n_layers and wide and is_last_slab and output_head) else 0
-                    h_next, hn_next = layer.finish_mlp_stage(
-                        hypers[sj], m_j, injs[sj], next_norm_w=nxt_w, norm_tail=nt, is_gpu=True,
-                    )
-                    fin_eval.append(h_next)
-                    if hn_next is not None:
-                        fin_eval.append(hn_next)
-                    slab_h[sj] = h_next
-                    slab_hn[sj] = hn_next
-                if fin_eval:
-                    mx.async_eval(*fin_eval)
-                del m_all, hypers, injs, fin_eval
-
-            cache.seen_tokens = win_end_pos
-            cache.rope_delta = delta
-
-            for sj in range(n_slabs):
-                is_last_slab = is_last_win and (sj == n_slabs - 1)
-                h_j = slab_h[sj]
-                hn_j = slab_hn[sj]
-                s_start = slab_starts[sj]
-                s_end = s_start + slab_ids[sj].shape[1]
-                if is_dflash2:
-                    assert d_kv is not None
-                    d_kv.rope_delta = cache.rope_delta
-                    if s_end > dflash_window_start:
-                        if capture_final_aux:
-                            h_fin = self.final_mixer(h_j, h_norm=hn_j)
-                            aux_per_slab[sj].append(h_fin)
-                            if is_last_slab and output_head:
-                                logits = self.lm_head(h_fin[:, -1:])
-                        elif is_last_slab and output_head:
-                            logits = self.lm_head(self.final_mixer(h_j[:, -1:], h_norm=hn_j[:, -1:] if hn_j is not None else None))
-                        aux_h = mx.concatenate(aux_per_slab[sj], axis=-1)
-                        if s_start < dflash_window_start:
-                            drop = dflash_window_start - s_start
-                            aux_h = aux_h[:, drop:, :]
-                            d_kv.seen = dflash_window_start
-                            drafter.append_target_hidden(aux_h, d_kv, start_pos=dflash_window_start)
+                    if fused_res is not None:
+                        del x_all, part_all, topw_all, sh_all, hypers, injs
+                        h_all, hn_all = fused_res
+                        if hn_all is not None:
+                            mx.async_eval(h_all, hn_all)
                         else:
-                            drafter.append_target_hidden(aux_h, d_kv, start_pos=s_start)
+                            mx.async_eval(h_all)
+                        off = 0
+                        for sj in range(n_slabs):
+                            lj = lens[sj]
+                            slab_h[sj] = h_all if n_slabs == 1 else h_all[:, off : off + lj, :]
+                            slab_hn[sj] = (
+                                None
+                                if hn_all is None
+                                else (hn_all if n_slabs == 1 else hn_all[:, off : off + lj, :])
+                            )
+                            off += lj
+                        del h_all, hn_all
                     else:
-                        if is_last_slab and output_head:
-                            logits = self.lm_head(self.final_mixer(h_j[:, -1:], h_norm=hn_j[:, -1:] if hn_j is not None else None))
-                        d_kv.seen = s_end
-                elif need_hidden:
-                    if is_last_slab and output_head:
-                        h_sel = h_j[:, -1:]
-                        hn_sel = hn_j[:, -1:] if hn_j is not None else None
-                        logits = self.lm_head(self.final_mixer(h_sel, h_norm=hn_sel))
-                    if wide:
-                        h_cur = mx.array(h_j[:, -1:])
-                        if d_kv is not None:
-                            d_kv.rope_delta = cache.rope_delta
-                            _prefill_drafter(drafter, d_kv, slab_embs[sj], h_j, block, None)
-                            d_kv.last_hidden = h_cur
-                    else:
-                        h_fin = self.final_mixer(h_j, h_norm=hn_j)
-                        h_cur = mx.array(h_fin[:, -1:])
-                        if is_last_slab and output_head:
-                            logits = self.lm_head(h_cur)
-                        if d_kv is not None:
-                            _prefill_drafter(drafter, d_kv, slab_embs[sj], h_fin, block, None)
-                            d_kv.last_hidden = h_cur
-                elif is_last_slab and output_head:
-                    h_fin = self.final_mixer(h_j[:, -1:], h_norm=hn_j[:, -1:] if hn_j is not None else None)
-                    logits = self.lm_head(h_fin)
+                        m_all = layer.mlp._split_experts(x_all, part_all, topw_all, sh_all)
+                        del x_all, part_all, topw_all, sh_all
+                        off = 0
+                        fin_eval: list[mx.array] = []
+                        for sj in range(n_slabs):
+                            lj = lens[sj]
+                            m_j = m_all[off : off + lj].reshape(1, lj, -1)
+                            off += lj
+                            is_last_slab = is_last_win and (sj == n_slabs - 1)
+                            nt = block if (li + 1 == n_layers and wide and is_last_slab and output_head) else 0
+                            h_next, hn_next = layer.finish_mlp_stage(
+                                hypers[sj], m_j, injs[sj], next_norm_w=nxt_w, norm_tail=nt, is_gpu=True,
+                            )
+                            fin_eval.append(h_next)
+                            if hn_next is not None:
+                                fin_eval.append(hn_next)
+                            slab_h[sj] = h_next
+                            slab_hn[sj] = hn_next
+                        if fin_eval:
+                            mx.async_eval(*fin_eval)
+                        del m_all, hypers, injs, fin_eval
 
-            pending = d_kv.pending_arrays() if d_kv is not None else ()
-            cache.materialize(logits, h_cur, *pending)
-            cap_ctrl = current_capacity_controller()
-            if cap_ctrl is not None:
-                cap_ctrl.pace(time.perf_counter() - win_t0, cancel_check=active_cancel)
+                cur_win_ple = next_win_ple
+                cache.seen_tokens = win_end_pos
+                cache.rope_delta = delta
+
+                for sj in range(n_slabs):
+                    is_last_slab = is_last_win and (sj == n_slabs - 1)
+                    h_j = slab_h[sj]
+                    hn_j = slab_hn[sj]
+                    s_start = slab_starts[sj]
+                    s_end = s_start + slab_ids[sj].shape[1]
+                    if is_dflash2:
+                        assert d_kv is not None
+                        d_kv.rope_delta = cache.rope_delta
+                        if s_end > dflash_window_start:
+                            if capture_final_aux:
+                                h_fin = self.final_mixer(h_j, h_norm=hn_j)
+                                aux_per_slab[sj].append(h_fin)
+                                if is_last_slab and output_head:
+                                    logits = self.lm_head(h_fin[:, -1:])
+                            elif is_last_slab and output_head:
+                                logits = self.lm_head(self.final_mixer(h_j[:, -1:], h_norm=hn_j[:, -1:] if hn_j is not None else None))
+                            aux_h = mx.concatenate(aux_per_slab[sj], axis=-1)
+                            if s_start < dflash_window_start:
+                                drop = dflash_window_start - s_start
+                                aux_h = aux_h[:, drop:, :]
+                                d_kv.seen = dflash_window_start
+                                drafter.append_target_hidden(aux_h, d_kv, start_pos=dflash_window_start)
+                            else:
+                                drafter.append_target_hidden(aux_h, d_kv, start_pos=s_start)
+                        else:
+                            if is_last_slab and output_head:
+                                logits = self.lm_head(self.final_mixer(h_j[:, -1:], h_norm=hn_j[:, -1:] if hn_j is not None else None))
+                            d_kv.seen = s_end
+                    elif need_hidden:
+                        if is_last_slab and output_head:
+                            h_sel = h_j[:, -1:]
+                            hn_sel = hn_j[:, -1:] if hn_j is not None else None
+                            logits = self.lm_head(self.final_mixer(h_sel, h_norm=hn_sel))
+                        if wide:
+                            h_cur = mx.array(h_j[:, -1:])
+                            if d_kv is not None:
+                                d_kv.rope_delta = cache.rope_delta
+                                _prefill_drafter(drafter, d_kv, slab_embs[sj], h_j, block, None)
+                                d_kv.last_hidden = h_cur
+                        else:
+                            h_fin = self.final_mixer(h_j, h_norm=hn_j)
+                            h_cur = mx.array(h_fin[:, -1:])
+                            if is_last_slab and output_head:
+                                logits = self.lm_head(h_cur)
+                            if d_kv is not None:
+                                _prefill_drafter(drafter, d_kv, slab_embs[sj], h_fin, block, None)
+                                d_kv.last_hidden = h_cur
+                    elif is_last_slab and output_head:
+                        h_fin = self.final_mixer(h_j[:, -1:], h_norm=hn_j[:, -1:] if hn_j is not None else None)
+                        logits = self.lm_head(h_fin)
+
+                pending = d_kv.pending_arrays() if d_kv is not None else ()
+                cache.materialize(logits, h_cur, *pending)
+                cap_ctrl = current_capacity_controller()
+                if cap_ctrl is not None:
+                    cap_ctrl.pace(time.perf_counter() - win_t0, cancel_check=active_cancel)
         return logits, h_cur
 
     def prefill_chunk_size(

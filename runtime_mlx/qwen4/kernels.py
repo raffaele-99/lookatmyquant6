@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 
 import mlx.core as mx
 import numpy as np
 
+from ..common.dense_stage import _has_mpp, _u32
 from ..common.metal_ops import (
     gdn_pre_dyn_kernel as _q4_gdn_pre_dyn_k,
     gdn_pre_dyn_tiled_kernel as _q4_gdn_pre_dyn_tiled_k,
@@ -23,7 +25,11 @@ from ..common.metal_ops import (
     gdn_step_tiled_ab_kernel as _q4_gdn_step_tiled_ab_k,
     gdn_step_tree_ab_kernel as _q4_gdn_step_tree_ab_k,
     get_gdn_post_kernel as _get_q4_gdn_post_k,
+    get_qsa_score_nax_bmax_kernel as _get_q4_qsa_score_nax_k,
+    get_qsa_union_bq2_kernel as _get_q4_qsa_union_bq2_k,
     make_sparse_gather_sdpa_kernel as _make_qsa_sdpa_kernel,
+    make_sparse_gather_sdpa_nax_bq2_kernel as _make_qsa_sdpa_nax_bq2_kernel,
+    make_sparse_gather_sdpa_nax_kernel as _make_qsa_sdpa_nax_kernel,
     qsa_score_kernel as _q4_qsa_score_k,
     qsa_score_multi_bmax_kernel,
     qsa_score_multi_kernel,
@@ -33,7 +39,6 @@ from ..common.metal_ops import (
     split_k_sdpa_merge as _qsa_split_merge_c,
     swiglu_rht512_kernel as _q4_swiglu_rht512_k,
 )
-from ..common.dense_stage import _u32
 from ..common.topk import block_topk_indices, block_topk_width
 
 # Fused Qwen4 HC residual combine + next group-2048 RMSNorm in 1 Metal launch (exact bfloat16 parity)
@@ -78,15 +83,187 @@ _q4_hc_combine_norm_k = mx.fast.metal_kernel(
     source=_QWEN4_HC_COMBINE_NORM_SRC,
 )
 
+# Fused MoE top-8 FP32 reduction + shared residual + 4-stream HC combine (+ optional group-2048 RMSNorm).
+# Grid: (T * 256, 1, 1), Threadgroup: (256, 1, 1). Reads dn_out[T*8, 2048] ONCE with coalesced float4 loads.
+_QWEN4_MOE_REDUCE_HC_COMBINE_NORM_SRC = """
+    const uint t = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x; // 0..255
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint i0 = tid * 4u;
+    const uint i1 = 1024u + i0;
+
+    float tw[8];
+    const ulong tw_off = (ulong)t * 8ul;
+    #pragma unroll
+    for (uint e = 0u; e < 8u; ++e) tw[e] = top_w[tw_off + e];
+
+    float4 r0 = float4(0.0f);
+    float4 r1 = float4(0.0f);
+    const ulong dn_base = (ulong)t * (8ul * 2048ul);
+    #pragma unroll
+    for (uint e = 0u; e < 8u; ++e) {
+        const ulong eo = dn_base + (ulong)e * 2048ul;
+        const float w = tw[e];
+        const float4 d0 = *(const device float4*)(dn_out + eo + i0);
+        const float4 d1 = *(const device float4*)(dn_out + eo + i1);
+        r0 = fma(d0, float4(w), r0);
+        r1 = fma(d1, float4(w), r1);
+    }
+
+    const ulong sh_off = (ulong)t * 2048ul;
+    const bfloat4 s0 = *(const device bfloat4*)(sh + sh_off + i0);
+    const bfloat4 s1 = *(const device bfloat4*)(sh + sh_off + i1);
+    const float4 del0 = float4(bfloat4(float4(bfloat4(r0)) + float4(s0)));
+    const float4 del1 = float4(bfloat4(float4(bfloat4(r1)) + float4(s1)));
+
+    const ulong inj_off = (ulong)t * 4ul;
+    const float inj_f[4] = {
+        (float)inj[inj_off + 0u],
+        (float)inj[inj_off + 1u],
+        (float)inj[inj_off + 2u],
+        (float)inj[inj_off + 3u],
+    };
+    threadgroup float red[4][8];
+    const ulong h_tok = (ulong)t * 8192ul;
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        const float inj_v = inj_f[c];
+        const ulong h_off = h_tok + (ulong)c * 2048ul;
+        const float4 h0 = float4(*(const device bfloat4*)(hyper_in + h_off + i0));
+        const float4 h1 = float4(*(const device bfloat4*)(hyper_in + h_off + i1));
+        const bfloat4 ob0 = bfloat4(fma(del0, float4(inj_v), h0));
+        const bfloat4 ob1 = bfloat4(fma(del1, float4(inj_v), h1));
+        *(device bfloat4*)(h_out + h_off + i0) = ob0;
+        *(device bfloat4*)(h_out + h_off + i1) = ob1;
+
+        if (WITH_NORM) {
+            const float4 v0 = float4(ob0);
+            const float4 v1 = float4(ob1);
+            float ss = dot(v0, v0) + dot(v1, v1);
+            ss = simd_sum(ss);
+            if (lane == 0u) red[c][sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ss = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) ss += red[c][i];
+            const float inv = metal::precise::rsqrt(ss * (1.0f / 2048.0f) + 1e-6f);
+            const ulong w_off0 = (ulong)c * 2048ul + i0;
+            const ulong w_off1 = (ulong)c * 2048ul + i1;
+            const float4 w0 = float4((float)norm_w[w_off0], (float)norm_w[w_off0 + 1u], (float)norm_w[w_off0 + 2u], (float)norm_w[w_off0 + 3u]);
+            const float4 w1 = float4((float)norm_w[w_off1], (float)norm_w[w_off1 + 1u], (float)norm_w[w_off1 + 2u], (float)norm_w[w_off1 + 3u]);
+            *(device bfloat4*)(h_norm_out + h_off + i0) = bfloat4(v0 * inv * (float4(1.0f) + w0));
+            *(device bfloat4*)(h_norm_out + h_off + i1) = bfloat4(v1 * inv * (float4(1.0f) + w1));
+        }
+    }
+"""
+
+_q4_moe_reduce_hc_combine_norm_k = mx.fast.metal_kernel(
+    name="qwen4_moe_reduce_hc_combine_norm_2048",
+    input_names=["dn_out", "top_w", "sh", "hyper_in", "inj", "norm_w"],
+    output_names=["h_out", "h_norm_out"],
+    source=_QWEN4_MOE_REDUCE_HC_COMBINE_NORM_SRC,
+)
+
+# Multi-wave gathered MoE top-8 FP32 reduction + shared residual + 4-stream HC combine (+ optional group-2048 RMSNorm).
+# Reads up to 4 FP32 wave buffers directly via packed `inv[T*8] = (wave_id << 28) | row_in_wave`,
+# eliminating both `mx.concatenate(outputs)` and `out_all[inv]` 128 MB FP32 copies on split checkpoints.
+_QWEN4_MOE_GATHER_REDUCE_HC_COMBINE_NORM_SRC = """
+    const uint t = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x; // 0..255
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint i0 = tid * 4u;
+    const uint i1 = 1024u + i0;
+
+    float tw[8];
+    uint pk_v[8];
+    const ulong tw_off = (ulong)t * 8ul;
+    #pragma unroll
+    for (uint e = 0u; e < 8u; ++e) {
+        tw[e] = top_w[tw_off + e];
+        pk_v[e] = inv[tw_off + e];
+    }
+
+    float4 r0 = float4(0.0f);
+    float4 r1 = float4(0.0f);
+    #pragma unroll
+    for (uint e = 0u; e < 8u; ++e) {
+        const uint pk = pk_v[e];
+        const uint wid = pk >> 28u;
+        const ulong eo = (ulong)(pk & 0x0FFFFFFFu) * 2048ul;
+        const device float* src = (wid == 0u) ? dn0 : ((wid == 1u) ? dn1 : ((wid == 2u) ? dn2 : dn3));
+        const float w = tw[e];
+        const float4 d0 = *(const device float4*)(src + eo + i0);
+        const float4 d1 = *(const device float4*)(src + eo + i1);
+        r0 = fma(d0, float4(w), r0);
+        r1 = fma(d1, float4(w), r1);
+    }
+
+    const ulong sh_off = (ulong)t * 2048ul;
+    const bfloat4 s0 = *(const device bfloat4*)(sh + sh_off + i0);
+    const bfloat4 s1 = *(const device bfloat4*)(sh + sh_off + i1);
+    const float4 del0 = float4(bfloat4(float4(bfloat4(r0)) + float4(s0)));
+    const float4 del1 = float4(bfloat4(float4(bfloat4(r1)) + float4(s1)));
+
+    const ulong inj_off = (ulong)t * 4ul;
+    const float inj_f[4] = {
+        (float)inj[inj_off + 0u],
+        (float)inj[inj_off + 1u],
+        (float)inj[inj_off + 2u],
+        (float)inj[inj_off + 3u],
+    };
+    threadgroup float red[4][8];
+    const ulong h_tok = (ulong)t * 8192ul;
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        const float inj_v = inj_f[c];
+        const ulong h_off = h_tok + (ulong)c * 2048ul;
+        const float4 h0 = float4(*(const device bfloat4*)(hyper_in + h_off + i0));
+        const float4 h1 = float4(*(const device bfloat4*)(hyper_in + h_off + i1));
+        const bfloat4 ob0 = bfloat4(fma(del0, float4(inj_v), h0));
+        const bfloat4 ob1 = bfloat4(fma(del1, float4(inj_v), h1));
+        *(device bfloat4*)(h_out + h_off + i0) = ob0;
+        *(device bfloat4*)(h_out + h_off + i1) = ob1;
+
+        if (WITH_NORM) {
+            const float4 v0 = float4(ob0);
+            const float4 v1 = float4(ob1);
+            float ss = dot(v0, v0) + dot(v1, v1);
+            ss = simd_sum(ss);
+            if (lane == 0u) red[c][sg] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ss = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) ss += red[c][i];
+            const float inv_rms = metal::precise::rsqrt(ss * (1.0f / 2048.0f) + 1e-6f);
+            const ulong w_off0 = (ulong)c * 2048ul + i0;
+            const ulong w_off1 = (ulong)c * 2048ul + i1;
+            const float4 w0 = float4((float)norm_w[w_off0], (float)norm_w[w_off0 + 1u], (float)norm_w[w_off0 + 2u], (float)norm_w[w_off0 + 3u]);
+            const float4 w1 = float4((float)norm_w[w_off1], (float)norm_w[w_off1 + 1u], (float)norm_w[w_off1 + 2u], (float)norm_w[w_off1 + 3u]);
+            *(device bfloat4*)(h_norm_out + h_off + i0) = bfloat4(v0 * inv_rms * (float4(1.0f) + w0));
+            *(device bfloat4*)(h_norm_out + h_off + i1) = bfloat4(v1 * inv_rms * (float4(1.0f) + w1));
+        }
+    }
+"""
+
+_q4_moe_gather_reduce_hc_combine_norm_k = mx.fast.metal_kernel(
+    name="qwen4_moe_gather_reduce_hc_combine_norm_2048",
+    input_names=["dn0", "dn1", "dn2", "dn3", "inv", "top_w", "sh", "hyper_in", "inj", "norm_w"],
+    output_names=["h_out", "h_norm_out"],
+    source=_QWEN4_MOE_GATHER_REDUCE_HC_COMBINE_NORM_SRC,
+)
+
 _Q4_MPP_HDR = (
     "#include <metal_tensor>\n"
     "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
     "using namespace mpp::tensor_ops;\n"
 )
 
+# Single-launch K=64 Metal 4 NAX Q8 HC down+inject with vectorized uchar4 unpack (zero partials buffer).
 _Q4_HC_NAX_DN_Q8_SRC = """
     uint T_len = uint(X_shape[0]);
-    constexpr uint M = 260u, K = 8192u, GPR = 128u, WPR = 2048u;
+    constexpr uint M = 260u, GPR = 128u, WPR = 2048u;
     uint tid = thread_position_in_threadgroup.x;
     uint m0 = threadgroup_position_in_grid.x * 64u;
     uint t0 = threadgroup_position_in_grid.y * 64u;
@@ -97,44 +274,44 @@ _Q4_HC_NAX_DN_Q8_SRC = """
     uint row_idx = m0 + local_row;
     bool valid_r = row_idx < M;
 
-    constexpr auto desc = matmul2d_descriptor(64, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc = matmul2d_descriptor(
+        64, 64, 64, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
     matmul2d<desc, execution_simdgroups<4>> op;
-    auto tW0 = metal::tensor<threadgroup bfloat, metal::extents<int, 32, 64>, metal::tensor_inline>(tg_w, metal::extents<int, 32, 64>(), array<int64_t, 2>{1, 64});
-    auto tW1 = metal::tensor<threadgroup bfloat, metal::extents<int, 32, 64>, metal::tensor_inline>(tg_w + 32, metal::extents<int, 32, 64>(), array<int64_t, 2>{1, 64});
+    auto tW = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 64>, metal::tensor_inline>(
+        tg_w, metal::extents<int, 64, 64>()
+    );
     auto tX = metal::tensor<device bfloat, metal::extents<int, 8192, metal::dynamic_extent>, metal::tensor_inline>(
         (device bfloat*)X, metal::extents<int, 8192, metal::dynamic_extent>(int(T_len))
     );
-    auto x0 = tX.slice<32, 64>(0, int(t0));
-    auto cT = op.get_destination_cooperative_tensor<decltype(tW0), decltype(x0), float>();
+    auto x0 = tX.slice<64, 64>(0, int(t0));
+    auto cT = op.get_destination_cooperative_tensor<decltype(tW), decltype(x0), float>();
     #pragma unroll
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
 
     for (uint g = 0u; g < GPR; ++g) {
-        threadgroup bfloat* dst = tg_w + local_row * 64u + half_c * 32u;
+        threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(tg_w + local_row * 64u + half_c * 32u);
         if (valid_r) {
-            float s = float(scales[(ulong)row_idx * GPR + g]);
-            float b = float(biases[(ulong)row_idx * GPR + g]);
+            float4 vs = float4(float(scales[(ulong)row_idx * GPR + g]));
+            float4 vb = float4(float(biases[(ulong)row_idx * GPR + g]));
             const device uint4* wp = (const device uint4*)(wq + (ulong)row_idx * WPR + g * 16u + half_c * 8u);
             uint4 p0 = wp[0], p1 = wp[1];
-            uint words[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
-            #pragma unroll
-            for (uint i = 0u; i < 8u; ++i) {
-                uint w = words[i];
-                dst[i*4u+0u] = bfloat(fma(float(w & 255u), s, b));
-                dst[i*4u+1u] = bfloat(fma(float((w >> 8u) & 255u), s, b));
-                dst[i*4u+2u] = bfloat(fma(float((w >> 16u) & 255u), s, b));
-                dst[i*4u+3u] = bfloat(fma(float(w >> 24u), s, b));
-            }
+            dst4[0] = bfloat4(fma(float4(as_type<uchar4>(p0.x)), vs, vb));
+            dst4[1] = bfloat4(fma(float4(as_type<uchar4>(p0.y)), vs, vb));
+            dst4[2] = bfloat4(fma(float4(as_type<uchar4>(p0.z)), vs, vb));
+            dst4[3] = bfloat4(fma(float4(as_type<uchar4>(p0.w)), vs, vb));
+            dst4[4] = bfloat4(fma(float4(as_type<uchar4>(p1.x)), vs, vb));
+            dst4[5] = bfloat4(fma(float4(as_type<uchar4>(p1.y)), vs, vb));
+            dst4[6] = bfloat4(fma(float4(as_type<uchar4>(p1.z)), vs, vb));
+            dst4[7] = bfloat4(fma(float4(as_type<uchar4>(p1.w)), vs, vb));
         } else {
             #pragma unroll
-            for (uint i = 0u; i < 32u; ++i) dst[i] = bfloat(0.0f);
+            for (uint i = 0u; i < 8u; ++i) dst4[i] = bfloat4(0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        int k0 = int(g * 64u);
-        auto xk0 = tX.slice<32, 64>(k0, int(t0));
-        auto xk1 = tX.slice<32, 64>(k0 + 32, int(t0));
-        op.run(tW0, xk0, cT);
-        op.run(tW1, xk1, cT);
+        auto xk = tX.slice<64, 64>(int(g * 64u), int(t0));
+        op.run(tW, xk, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     #pragma unroll
@@ -153,73 +330,91 @@ _Q4_HC_NAX_DN_Q8_SRC = """
     }
 """
 
+# Coalesced K=64 Metal 4 NAX Q8 HC up + sigmoid + mean4 (cUp.store -> coalesced bfloat4 h_norm reads, 0 [T, 8192] buffer).
 _Q4_HC_NAX_UP_MIX_Q8_SRC = """
     uint T_len = uint(mix_w_shape[0]);
-    constexpr uint H = 2048u, K = 256u, GPR = 4u, WPR = 64u;
+    constexpr uint H = 2048u, GPR = 4u, WPR = 64u;
     uint tid = thread_position_in_threadgroup.x;
     uint h0 = threadgroup_position_in_grid.x * 64u;
     uint t0 = threadgroup_position_in_grid.y * 64u;
     if (h0 >= H || t0 >= T_len) return;
 
-    threadgroup bfloat tg_w[64u * 64u];
+    threadgroup bfloat tg_w[64u * 64u];  // 8 KiB
+    threadgroup float  tg_s[64u * 64u];  // 16 KiB -> 24 KiB total
     uint local_row = tid >> 1u, half_c = tid & 1u;
 
-    constexpr auto desc = matmul2d_descriptor(64, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    // tX (left: [64_K, 64_T]) x tW^T (right: [64_K, 64_H]) -> cUp [64_H contiguous, 64_T]!
+    constexpr auto desc = matmul2d_descriptor(
+        64, 64, 64, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
     matmul2d<desc, execution_simdgroups<4>> op;
-    auto tW0 = metal::tensor<threadgroup bfloat, metal::extents<int, 32, 64>, metal::tensor_inline>(tg_w, metal::extents<int, 32, 64>(), array<int64_t, 2>{1, 64});
-    auto tW1 = metal::tensor<threadgroup bfloat, metal::extents<int, 32, 64>, metal::tensor_inline>(tg_w + 32, metal::extents<int, 32, 64>(), array<int64_t, 2>{1, 64});
     auto tX = metal::tensor<device bfloat, metal::extents<int, 256, metal::dynamic_extent>, metal::tensor_inline>(
         (device bfloat*)mix_w, metal::extents<int, 256, metal::dynamic_extent>(int(T_len))
     );
-    auto x0 = tX.slice<32, 64>(0, int(t0));
-    auto cAcc = op.get_destination_cooperative_tensor<decltype(tW0), decltype(x0), float>();
-    auto cUp  = op.get_destination_cooperative_tensor<decltype(tW0), decltype(x0), float>();
+    auto tW = metal::tensor<threadgroup bfloat, metal::extents<int, 64, 64>, metal::tensor_inline>(
+        tg_w, metal::extents<int, 64, 64>()
+    );
+    auto tS = metal::tensor<threadgroup float, metal::extents<int, 64, 64>, metal::tensor_inline>(
+        tg_s, metal::extents<int, 64, 64>()
+    );
+    auto x0 = tX.slice<64, 64>(0, int(t0));
+    auto cUp = op.get_destination_cooperative_tensor<decltype(x0), decltype(tW), float>();
+
+    // Each thread accumulates 8 tokens x 4 contiguous h dims in registers -> coalesced 128B reads of h_norm.
+    const uint tok_g = tid >> 4u;       // 0..7 (8 tokens/pass, 8 passes = 64 tokens)
+    const uint h_q = (tid & 15u) * 4u;  // 0, 4, ..., 60
+    float4 acc[8];
     #pragma unroll
-    for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) if (cAcc.is_valid_element(i)) cAcc[i] = 0.0f;
+    for (uint p = 0u; p < 8u; ++p) acc[p] = float4(0.0f);
 
     for (uint c = 0u; c < 4u; ++c) {
         #pragma unroll
         for (uint16_t i = 0; i < cUp.get_capacity(); ++i) if (cUp.is_valid_element(i)) cUp[i] = 0.0f;
         uint row_idx = c * H + h0 + local_row;
         for (uint g = 0u; g < GPR; ++g) {
-            threadgroup bfloat* dst = tg_w + local_row * 64u + half_c * 32u;
-            float s = float(scales[(ulong)row_idx * GPR + g]);
-            float b = float(biases[(ulong)row_idx * GPR + g]);
+            threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(tg_w + local_row * 64u + half_c * 32u);
+            float4 vs = float4(float(scales[(ulong)row_idx * GPR + g]));
+            float4 vb = float4(float(biases[(ulong)row_idx * GPR + g]));
             const device uint4* wp = (const device uint4*)(wq + (ulong)row_idx * WPR + g * 16u + half_c * 8u);
             uint4 p0 = wp[0], p1 = wp[1];
-            uint words[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
-            #pragma unroll
-            for (uint i = 0u; i < 8u; ++i) {
-                uint w = words[i];
-                dst[i*4u+0u] = bfloat(fma(float(w & 255u), s, b));
-                dst[i*4u+1u] = bfloat(fma(float((w >> 8u) & 255u), s, b));
-                dst[i*4u+2u] = bfloat(fma(float((w >> 16u) & 255u), s, b));
-                dst[i*4u+3u] = bfloat(fma(float(w >> 24u), s, b));
-            }
+            dst4[0] = bfloat4(fma(float4(as_type<uchar4>(p0.x)), vs, vb));
+            dst4[1] = bfloat4(fma(float4(as_type<uchar4>(p0.y)), vs, vb));
+            dst4[2] = bfloat4(fma(float4(as_type<uchar4>(p0.z)), vs, vb));
+            dst4[3] = bfloat4(fma(float4(as_type<uchar4>(p0.w)), vs, vb));
+            dst4[4] = bfloat4(fma(float4(as_type<uchar4>(p1.x)), vs, vb));
+            dst4[5] = bfloat4(fma(float4(as_type<uchar4>(p1.y)), vs, vb));
+            dst4[6] = bfloat4(fma(float4(as_type<uchar4>(p1.z)), vs, vb));
+            dst4[7] = bfloat4(fma(float4(as_type<uchar4>(p1.w)), vs, vb));
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            int k0 = int(g * 64u);
-            auto xk0 = tX.slice<32, 64>(k0, int(t0));
-            auto xk1 = tX.slice<32, 64>(k0 + 32, int(t0));
-            op.run(tW0, xk0, cUp);
-            op.run(tW1, xk1, cUp);
+            auto xk = tX.slice<64, 64>(int(g * 64u), int(t0));
+            op.run(xk, tW, cUp);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        cUp.store(tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
         #pragma unroll
-        for (uint16_t i = 0; i < cUp.get_capacity(); ++i) if (cUp.is_valid_element(i)) {
-            auto idx = cUp.get_multidimensional_index(i);
-            uint tok = t0 + uint(idx[0]), h_loc = uint(idx[1]);
+        for (uint p = 0u; p < 8u; ++p) {
+            const uint tl = p * 8u + tok_g;
+            const uint tok = t0 + tl;
             if (tok < T_len) {
-                float wv = 1.0f / (1.0f + metal::precise::exp(-float(bfloat(cUp[i]))));
-                float hv = float(h_norm[ulong(tok) * 8192ul + c * H + h0 + h_loc]);
-                cAcc[i] += wv * hv;
+                const float4 uv = float4(bfloat4(*(const threadgroup float4*)(tg_s + tl * 64u + h_q)));
+                const float4 wv = float4(1.0f) / (float4(1.0f) + metal::precise::exp(-uv));
+                const float4 hv = float4(*(const device bfloat4*)(h_norm + ulong(tok) * 8192ul + ulong(c) * H + h0 + h_q));
+                acc[p] = fma(wv, hv, acc[p]);
             }
         }
+        if (c < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+
     #pragma unroll
-    for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) if (cAcc.is_valid_element(i)) {
-        auto idx = cAcc.get_multidimensional_index(i);
-        uint tok = t0 + uint(idx[0]), h_loc = uint(idx[1]);
-        if (tok < T_len) mixed[ulong(tok) * H + h0 + h_loc] = bfloat(cAcc[i] * 0.25f);
+    for (uint p = 0u; p < 8u; ++p) {
+        const uint tl = p * 8u + tok_g;
+        const uint tok = t0 + tl;
+        if (tok < T_len) {
+            *(device bfloat4*)(mixed + ulong(tok) * H + h0 + h_q) = bfloat4(acc[p] * 0.25f);
+        }
     }
 """
 
@@ -227,7 +422,7 @@ _Q4_HC_NAX_UP_MIX_Q8_SRC = """
 @lru_cache(maxsize=1)
 def _get_q4_hc_nax_dn_k():
     return mx.fast.metal_kernel(
-        name="qwen4_hc_nax_dn_q8_8192",
+        name="qwen4_hc_nax_dn_k64_q8_8192",
         input_names=["X", "wq", "scales", "biases"],
         output_names=["mix_w", "inj"],
         header=_Q4_MPP_HDR,
@@ -239,7 +434,7 @@ def _get_q4_hc_nax_dn_k():
 @lru_cache(maxsize=1)
 def _get_q4_hc_nax_up_mix_k():
     return mx.fast.metal_kernel(
-        name="qwen4_hc_nax_up_mix_q8_2048",
+        name="qwen4_hc_nax_up_mix_coal_q8_2048",
         input_names=["mix_w", "wq", "scales", "biases", "h_norm"],
         output_names=["mixed"],
         header=_Q4_MPP_HDR,
@@ -257,7 +452,7 @@ def run_q4_hc_nax_q8(
     sc_u: mx.array,
     bi_u: mx.array,
 ) -> tuple[mx.array, mx.array]:
-    """Fused 2-launch Metal 4 NAX Q8 hyper-connection (`dn+silu+inj` + `up+sigmoid+mean4`, zero `[T, 8192]` intermediate)."""
+    """Fused 2-launch K=64 Metal 4 NAX Q8 hyper-connection (`dn+silu+inj` + coalesced `up+sigmoid+mean4`, zero `[T, 8192]` buffer)."""
     lead = h_norm.shape[:-1]
     t_len = int(h_norm.size // 8192)
     h2 = mx.contiguous(h_norm).reshape(t_len, 8192)
@@ -329,28 +524,50 @@ def _select_qsa_indices(
             # scorers mask groups beyond the causal boundary before reading keys.
             width = (n_groups + 1023) // 1024 * 1024 if allow_argpartition and n_groups >= 8192 else n_groups
             if h_idx == 4 and d_idx == 128 and n > 1:
-                # Prefer full vectors. Only odd tiles without a divisor need a tail.
-                rows = next((r for r in (4, 3, 2) if n % r == 0), 4)
-                threads = 128
-                grid = (((width + 63) // 64) * threads, (n + rows - 1) // rows, 1)
                 bw = block_topk_width(width, keep) if allow_argpartition else None
-                if bw in (4, 8, 16, 32, 64) and (width % bw) == 0:
-                    scores, bmax = qsa_score_multi_bmax_kernel(
+                use_bw = bw in (4, 8, 16, 32, 64) and (width % bw) == 0
+                if (
+                    n >= 8
+                    and iq_sub.dtype == mx.bfloat16
+                    and groups_c.dtype == mx.bfloat16
+                    and _has_mpp()
+                    and os.environ.get("LAMQ_QWEN4_NAX_QSA", "1") != "0"
+                ):
+                    bw_val = int(bw) if use_bw else 0
+                    bmax_shape = (1, n, width // bw_val) if bw_val > 0 else (1,)
+                    scores, bmax_out = _get_q4_qsa_score_nax_k()(
                         inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
-                        template=[("R", rows), ("PARTIAL", bool(n % rows)), ("BW", bw)],
-                        grid=grid, threadgroup=(threads, 1, 1),
-                        output_shapes=[(1, n, width), (1, n, width // bw)],
+                        template=[("BW", bw_val)],
+                        grid=(((width + 63) // 64) * 128, (n + 63) // 64, 1),
+                        threadgroup=(128, 1, 1),
+                        output_shapes=[(1, n, width), bmax_shape],
                         output_dtypes=[mx.float32, mx.float32],
                     )
-                    bmax_bw = bw
+                    if bw_val > 0:
+                        bmax = bmax_out
+                        bmax_bw = bw_val
                 else:
-                    scores = qsa_score_multi_kernel(
-                        inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
-                        template=[("R", rows), ("PARTIAL", bool(n % rows))],
-                        grid=grid, threadgroup=(threads, 1, 1),
-                        output_shapes=[(1, n, width)],
-                        output_dtypes=[mx.float32],
-                    )[0]
+                    # Prefer full vectors. Only odd tiles without a divisor need a tail.
+                    rows = next((r for r in (4, 3, 2) if n % r == 0), 4)
+                    threads = 128
+                    grid = (((width + 63) // 64) * threads, (n + rows - 1) // rows, 1)
+                    if use_bw:
+                        scores, bmax = qsa_score_multi_bmax_kernel(
+                            inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
+                            template=[("R", rows), ("PARTIAL", bool(n % rows)), ("BW", bw)],
+                            grid=grid, threadgroup=(threads, 1, 1),
+                            output_shapes=[(1, n, width), (1, n, width // bw)],
+                            output_dtypes=[mx.float32, mx.float32],
+                        )
+                        bmax_bw = bw
+                    else:
+                        scores = qsa_score_multi_kernel(
+                            inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
+                            template=[("R", rows), ("PARTIAL", bool(n % rows))],
+                            grid=grid, threadgroup=(threads, 1, 1),
+                            output_shapes=[(1, n, width)],
+                            output_dtypes=[mx.float32],
+                        )[0]
             else:
                 scores = _q4_qsa_score_k(
                     inputs=[mx.contiguous(iq_sub), groups_c, comp_i32, _u32(width, n)],
@@ -459,10 +676,84 @@ def _qsa_sparse_sdpa_fast(
     n_groups_max = max(1, end // gs)
     # Fused scorer sums indexer heads in registers and writes (1, n, width) FP32 scores.
     score_row_bytes = n_groups_max * 4 if use_fused_score else (h_idx * n_groups_max * 4)
-    score_tile = max(4, min(64, (16 << 20) // max(1, score_row_bytes)))
+    use_nax_qsa = _has_mpp() and os.environ.get("LAMQ_QWEN4_NAX_QSA", "1") != "0"
+    max_tile = 256 if use_nax_qsa else 64
+    score_tile = max(4, min(max_tile, (16 << 20) // max(1, score_row_bytes)))
     kv_in = [*k_parts, *v_parts]
-    outputs = []
     vector = use_fused_score and h_idx == 4 and iq.shape[-1] == 128
+
+    # When NAX sparse SDPA runs on prefill (length > 16, keeping T=1..16 decode/verify on FP32 scalar SDPA),
+    # flush contiguous slabs whenever `keep = group_ids.shape[-1]` changes (e.g. crossing `indexer_budget`
+    # mid-chunk) and dispatch BQ=2 (MQ=16) exact block-union NAX SDPA whenever `keep <= 512`.
+    if use_nax_qsa and length > 16:
+        slab_outputs: list[mx.array] = []
+        gids_parts: list[mx.array] = []
+        cnt_parts: list[mx.array] = []
+        slab_start = 0
+        slab_len = 0
+        slab_keep = -1
+
+        def _flush_nax_slab() -> None:
+            nonlocal slab_len, slab_keep
+            if not gids_parts:
+                return
+            all_gids = mx.contiguous(gids_parts[0] if len(gids_parts) == 1 else mx.concatenate(gids_parts, axis=1))
+            all_cnts = mx.contiguous(cnt_parts[0] if len(cnt_parts) == 1 else mx.concatenate(cnt_parts, axis=1))
+            q_sub = mx.contiguous(q if (slab_start == 0 and slab_len == length) else q[:, :, slab_start : slab_start + slab_len])
+            keep_s = int(all_gids.shape[-1])
+            if keep_s <= 512 and slab_len >= 2:
+                n_pairs = (slab_len + 1) // 2
+                max_u = min(1024, max(1, keep_s * 2))
+                u_packed, u_counts = _get_q4_qsa_union_bq2_k()(
+                    inputs=[all_gids, all_cnts, _u32(slab_len, keep_s, gs, max_u)],
+                    grid=(n_pairs * 256, 1, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(n_pairs, max_u), (n_pairs,)],
+                    output_dtypes=[mx.uint32, mx.uint32],
+                )
+                kern_bq2 = _make_qsa_sdpa_nax_bq2_kernel(bits, group_size=gs)
+                out_s = kern_bq2(
+                    inputs=[q_sub, *kv_in, u_packed, u_counts, all_cnts, _u32(slab_len, max_u, cap)],
+                    grid=(128, n_pairs, 2),
+                    threadgroup=(128, 1, 1),
+                    output_shapes=[(1, 16, slab_len, 256)],
+                    output_dtypes=[mx.bfloat16],
+                )[0]
+            else:
+                count = (keep_s + 1) * gs
+                kern = _make_qsa_sdpa_nax_kernel(bits, group_size=gs)
+                out_s = kern(
+                    inputs=[q_sub, *kv_in, all_gids, all_cnts, _u32(slab_len, count, cap)],
+                    grid=(128, slab_len, 2),
+                    threadgroup=(128, 1, 1),
+                    output_shapes=[(1, 16, slab_len, 256)],
+                    output_dtypes=[mx.bfloat16],
+                )[0]
+            slab_outputs.append(out_s)
+            gids_parts.clear()
+            cnt_parts.clear()
+            slab_len = 0
+            slab_keep = -1
+
+        for t, n in _qsa_score_tiles(length, score_tile, vector):
+            group_ids, counts = _select_qsa_indices(
+                iq, groups_c, keys_f32_t, None,
+                b=1, t=t, n=n, length=length, start=start, end=end, gs=gs, budget=budget,
+                use_fused_score=use_fused_score, allow_argpartition=True,
+            )
+            cur_keep = int(group_ids.shape[-1])
+            if gids_parts and cur_keep != slab_keep:
+                _flush_nax_slab()
+            if not gids_parts:
+                slab_start = t
+                slab_keep = cur_keep
+            gids_parts.append(group_ids)
+            cnt_parts.append(counts)
+            slab_len += n
+        _flush_nax_slab()
+        return slab_outputs[0] if len(slab_outputs) == 1 else mx.concatenate(slab_outputs, axis=2)
+
+    outputs = []
     for t, n in _qsa_score_tiles(length, score_tile, vector):
         group_ids, counts = _select_qsa_indices(
             iq, groups_c, keys_f32_t, None,
@@ -974,6 +1265,8 @@ __all__ = [
     "_q4_gdn_step_tiled_ab_k",
     "_q4_gdn_step_tree_ab_k",
     "_q4_hc_combine_norm_k",
+    "_q4_moe_gather_reduce_hc_combine_norm_k",
+    "_q4_moe_reduce_hc_combine_norm_k",
     "_q4_qsa_score_k",
     "_q4_rht2048_k",
     "_q4_rht2048_multi_k",

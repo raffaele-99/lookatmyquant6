@@ -24,7 +24,7 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 | Parameter | < 28 GiB RAM (24 GB Mac) | >= 28 GiB RAM (32 GB+ Mac) | Override |
 |---|---|---|---|
 | BF16 embeddings (1.02 GB) | Streamed (`mmap`) | GPU-resident | `LAMQ_QWEN4_GPU_EMBED` |
-| Prefill chunk size | Auto (`256`–`1024`) | Auto (`256`–`1024`) | `--prefill-chunk N` |
+| Prefill chunk size | Auto (`256`–`2048`) | Auto (`256`–`2048`) | `--prefill-chunk N` |
 | KV cache format | `q8_0` | `q8_0` | `--global-kv` |
 | Native MTP KV format | `q8_0` | `q8_0` | `LAMQ_QWEN4_MTP_KV` |
 | `DFlash2` codebooks | `Q4` (`72 MB`) | `Q8` (`135 MB`) | `LAMQ_QWEN4_DFLASH2_CODEBOOK_BITS` |
@@ -84,7 +84,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 ### Model and Memory
 
 - `--global-kv MODE` (default: `q8_0`): Set the KV cache format to `q8_0`, `bf16`, or `q4_0`.
-- `--prefill-chunk N` (default: auto): Set prompt tokens processed per chunk (`256`, `512`, or `1024` automatically).
+- `--prefill-chunk N` (default: auto): Set prompt tokens processed per chunk (`256` to `2048` automatically).
 - `--router-mode MODE`: Select `stock`, `balanced`, or `fast` routing for disk-streaming splits.
 - `--gpu-expert-cache-mb MB` (default: `0`): Set the dynamic GPU LRU expert cache budget in MiB for split checkpoints. Values above `0` also enable native MTP automatically.
 - `--full-table`: Use the 40.96 GB BF16 n-gram table instead of the 6.88 GB compact table.
@@ -155,6 +155,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_SPLIT_IO_MODE` (default: auto): Set `mmap` or `pread` to override Qwen4 native split cold expert reads.
 - `LAMQ_QWEN4_NAX_GDN` (default: `1`): Set `0` to disable chunkwise NAX GDN prefill on Qwen4.
 - `LAMQ_QWEN4_NAX_HC` (default: `1`): Set `0` to disable fused NAX Q8 hyper-connection prefill on Qwen4.
+- `LAMQ_QWEN4_NAX_QSA` (default: `1`): Set `0` to disable NAX QSA indexer and sparse SDPA prefill on Qwen4.
 - `LAMQ_M5_NATIVE_METAL` (default: `1`): Set `0` to disable the [native Metal 4 Mistral 5 Nano decode engine](architecture.md#compiled-decode-and-prefill).
 - `LAMQ_M5_TARGET_MTL4` (default: `1`): Set `0` to fall back to the Metal 3 target command path.
 - `LAMQ_M5_NAX_INDEX` (default: `1`): Set `0` to disable Metal 4 NAX DSA indexer scoring.

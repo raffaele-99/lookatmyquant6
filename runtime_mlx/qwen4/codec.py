@@ -564,6 +564,11 @@ class PLETableReader:
         self._idx_fd = os.open(str(idx_path), os.O_RDONLY)
         idx_size = os.fstat(self._idx_fd).st_size
         self._idx_mm = mmap.mmap(self._idx_fd, idx_size, access=mmap.ACCESS_READ)
+        if hasattr(self._idx_mm, "madvise") and hasattr(mmap, "MADV_RANDOM"):
+            try:
+                self._idx_mm.madvise(mmap.MADV_RANDOM)
+            except OSError:
+                pass
         self.bucket_ids = np.frombuffer(self._idx_mm, dtype=np.uint8, count=self.num_rows, offset=0)
         n_blk = (self.num_rows + self.block_rows - 1) // self.block_rows
         self.block_prefix = np.frombuffer(
@@ -571,13 +576,35 @@ class PLETableReader:
         ).reshape(n_blk, self.n_buckets)
 
         # Memory-map ple_ngram.bin read-only (0 private RAM; zero pread syscalls on lookups)
-        self._bin_fd = os.open(str(self.dir / "ple_ngram.bin"), os.O_RDONLY)
+        bin_path = str(self.dir / "ple_ngram.bin")
+        self._bin_fd = os.open(bin_path, os.O_RDONLY)
+        self._bin_nocache_fd: int | None = None
+        if sys.platform == "darwin":
+            try:
+                import fcntl
+
+                f_nocache = getattr(fcntl, "F_NOCACHE", None)
+                if f_nocache is not None:
+                    nc_fd = os.open(bin_path, os.O_RDONLY)
+                    try:
+                        fcntl.fcntl(nc_fd, f_nocache, 1)
+                        self._bin_nocache_fd = nc_fd
+                    except OSError:
+                        os.close(nc_fd)
+            except OSError:
+                pass
         bin_size = os.fstat(self._bin_fd).st_size
         self._bin_mm: mmap.mmap | None = None
         self._bin_view: np.ndarray | None = None
         self._bucket_views: dict[int, np.ndarray] = {}
+        self._cold_nocache_buckets: set[int] = set()
         if bin_size > 0:
             self._bin_mm = mmap.mmap(self._bin_fd, bin_size, access=mmap.ACCESS_READ)
+            if hasattr(self._bin_mm, "madvise") and hasattr(mmap, "MADV_RANDOM"):
+                try:
+                    self._bin_mm.madvise(mmap.MADV_RANDOM)
+                except OSError:
+                    pass
             self._bin_view = np.frombuffer(self._bin_mm, dtype=np.uint8)
             for kb, em in enumerate(self.buckets):
                 if em["fmt"] in ("mean", "zero"):
@@ -588,6 +615,10 @@ class PLETableReader:
                 nbytes = int(em.get("nbytes", rows * rb))
                 if rb > 0 and nbytes >= rb and bo + nbytes <= bin_size:
                     self._bucket_views[kb] = self._bin_view[bo : bo + nbytes].reshape(nbytes // rb, rb)
+                    # Large cold tail buckets (>=256 MiB) stream via F_NOCACHE pread during prefill
+                    # so 128K-256K prompts never bloat process RSS by gigabytes of cold file pages.
+                    if self._bin_nocache_fd is not None and nbytes >= (256 << 20):
+                        self._cold_nocache_buckets.add(kb)
 
         # Optional hot-bucket RAM pinning: preload hottest contiguous prefix b00..bK within ple_ram_mb
         self._pinned_raw: dict[int, bytes] = {}
@@ -647,6 +678,9 @@ class PLETableReader:
         if getattr(self, "_bin_fd", None) is not None:
             os.close(self._bin_fd)
             self._bin_fd = None
+        if getattr(self, "_bin_nocache_fd", None) is not None:
+            os.close(self._bin_nocache_fd)
+            self._bin_nocache_fd = None
 
     def _pread_one(self, req: tuple[int, int]) -> bytes:
         row_bytes, off = req
@@ -768,13 +802,16 @@ class PLETableReader:
                 loc = int(block_prefix[bi, kb]) + prev
                 by_bucket.setdefault(kb, []).append((ui, loc, r_id))
 
-        # Pass 1: resolve RAM-pinned and mmap-backed buckets directly; fall back to parallel preads otherwise.
+        # Pass 1: resolve RAM-pinned, mmap-backed, and F_NOCACHE cold-tail buckets.
         bucket_mats: dict[int, np.ndarray] = {}
         bucket_raw: dict[int, list[bytes | memoryview]] = {}
         cold_reqs: list[tuple[int, int]] = []
         cold_slices: list[tuple[int, int, int]] = []  # (kb, start_idx, count)
         pool = self._io_pool
         mmap_tasks: list[tuple[int, np.ndarray, np.ndarray]] = []
+        nocache_tasks: list[tuple[int, int, int, np.ndarray]] = []  # (kb, base_off, row_bytes, locs)
+        prefill_batch = len(active_uis) >= 512
+        nocache_fd = self._bin_nocache_fd if prefill_batch else None
         for kb, triples in by_bucket.items():
             em = self.buckets[kb]
             row_bytes = int(em["row_bytes"])
@@ -782,6 +819,11 @@ class PLETableReader:
             if mv is not None:
                 bucket_raw[kb] = [mv[loc * row_bytes : (loc + 1) * row_bytes] for _, loc, _ in triples]
                 self.ram_hits += len(triples)
+            elif nocache_fd is not None and kb in self._cold_nocache_buckets:
+                locs = np.fromiter((loc for _, loc, _ in triples), dtype=np.int64, count=len(triples))
+                nocache_tasks.append((kb, int(em["byte_offset"]), row_bytes, locs))
+                self.disk_reads += len(triples)
+                self.disk_bytes += len(triples) * row_bytes
             elif kb in self._bucket_views:
                 locs = np.fromiter((loc for _, loc, _ in triples), dtype=np.int64, count=len(triples))
                 bview = self._bucket_views[kb]
@@ -797,42 +839,52 @@ class PLETableReader:
                 self.disk_reads += len(triples)
                 self.disk_bytes += len(triples) * row_bytes
 
-        if mmap_tasks:
-            total_mm = sum(len(locs) for _, _, locs in mmap_tasks)
-            if pool is not None and total_mm >= 8:
-                if total_mm >= 512 and len(mmap_tasks) > 1:
-                    for kb, mat in pool.map(lambda t: (t[0], np.ascontiguousarray(t[1][t[2]])), mmap_tasks):
-                        bucket_mats[kb] = mat
+        if mmap_tasks or nocache_tasks:
+            # Always split large buckets across all I/O workers so cold NVMe pages/preads run at
+            # QD=16 instead of stalling one worker serially on a multi-gigabyte tail bucket.
+            work_items: list[tuple[int, Any]] = []  # (kind: 0=mmap, 1=nocache, payload)
+            for kb, bview, locs in mmap_tasks:
+                n_loc = len(locs)
+                mat = np.empty((n_loc, bview.shape[1]), dtype=np.uint8)
+                bucket_mats[kb] = mat
+                if pool is not None and n_loc > 4:
+                    step = max(4, (n_loc + self.io_workers - 1) // self.io_workers)
+                    for s0 in range(0, n_loc, step):
+                        work_items.append((0, (bview, locs, mat, s0, min(n_loc, s0 + step))))
                 else:
-                    # Small decode/verify batches: split across worker threads so cold NVMe mmap pages
-                    # fault concurrently at QD=8..16 instead of serially at QD=1.
-                    chunks: list[tuple[int, int, np.ndarray, np.ndarray]] = []
-                    for kb, bview, locs in mmap_tasks:
-                        n_loc = len(locs)
-                        if n_loc <= 4:
-                            chunks.append((kb, 0, bview, locs))
-                        else:
-                            step = max(4, (n_loc + self.io_workers - 1) // self.io_workers)
-                            for ci, s0 in enumerate(range(0, n_loc, step)):
-                                chunks.append((kb, ci, bview, locs[s0 : s0 + step]))
-                    if len(chunks) > 1:
-                        grouped: dict[int, list[tuple[int, np.ndarray]]] = {}
-                        for kb, ci, mat in pool.map(
-                            lambda t: (t[0], t[1], np.ascontiguousarray(t[2][t[3]])), chunks
-                        ):
-                            grouped.setdefault(kb, []).append((ci, mat))
-                        for kb, parts in grouped.items():
-                            if len(parts) == 1:
-                                bucket_mats[kb] = parts[0][1]
-                            else:
-                                parts.sort(key=lambda p: p[0])
-                                bucket_mats[kb] = np.concatenate([p[1] for p in parts], axis=0)
-                    else:
-                        for kb, bview, locs in mmap_tasks:
-                            bucket_mats[kb] = np.ascontiguousarray(bview[locs])
+                    work_items.append((0, (bview, locs, mat, 0, n_loc)))
+            for kb, base_off, rb, locs in nocache_tasks:
+                n_loc = len(locs)
+                mat = np.empty((n_loc, rb), dtype=np.uint8)
+                bucket_mats[kb] = mat
+                if pool is not None and n_loc > 4:
+                    step = max(4, (n_loc + self.io_workers - 1) // self.io_workers)
+                    for s0 in range(0, n_loc, step):
+                        work_items.append((1, (nocache_fd, base_off, rb, locs, mat, s0, min(n_loc, s0 + step))))
+                else:
+                    work_items.append((1, (nocache_fd, base_off, rb, locs, mat, 0, n_loc)))
+
+            def _exec_ple_chunk(item: tuple[int, Any]) -> None:
+                kind, payload = item
+                if kind == 0:
+                    bview, locs, mat, s0, s1 = payload
+                    mat[s0:s1] = bview[locs[s0:s1]]
+                else:
+                    fd, base_off, rb, locs, mat, s0, s1 = payload
+                    mv = memoryview(mat[s0:s1]).cast("B")
+                    for i, loc in enumerate(locs[s0:s1].tolist()):
+                        off = base_off + loc * rb
+                        data = os.pread(fd, rb, off)
+                        if len(data) != rb:
+                            data = _pread_exact(fd, rb, off)
+                        mv[i * rb : (i + 1) * rb] = data
+
+            if pool is not None and len(work_items) > 1:
+                for _ in pool.map(_exec_ple_chunk, work_items):
+                    pass
             else:
-                for kb, bview, locs in mmap_tasks:
-                    bucket_mats[kb] = np.ascontiguousarray(bview[locs])
+                for item in work_items:
+                    _exec_ple_chunk(item)
 
         if cold_reqs:
             fetched = self._read_rows(self._pread_one, cold_reqs)

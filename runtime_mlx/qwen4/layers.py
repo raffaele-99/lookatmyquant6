@@ -1150,6 +1150,10 @@ class Qwen4DecoderLayerMLX:
             mlp_h_norm = None
 
         h_in, hyper_in, inj = self.mlp_hc(hidden_states, h_norm=mlp_h_norm)
+        if can_fuse_cn and not (next_norm_w is not None and 0 < norm_tail < hyper_in.shape[1]):
+            fused_out = self.mlp.forward_fused_hc(h_in, hyper_in, inj, next_norm_w, is_gpu=is_gpu)
+            if fused_out is not None:
+                return fused_out if next_norm_w is not None else fused_out[0]
         m_out = self.mlp(h_in, is_gpu=is_gpu)
         if next_norm_w is not None:
             if can_fuse_cn and next_norm_w.dtype == mx.bfloat16:
@@ -1189,12 +1193,14 @@ class Qwen4DecoderLayerMLX:
         custom_rope: bool = False,
         h_norm_in: mx.array | None = None,
         is_gpu: bool = True,
+        pending_ple: dict | None = None,
         capture_aux: list[mx.array] | None = None,
     ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
         """Run PLE + attention + HC combine + MoE routing + shared expert for pebbled split prefill."""
         if self.has_ple:
             hidden_states = hidden_states + self._run_ple(
-                hidden_states, input_ids_np, cache, record_hist=False, pending=None,
+                hidden_states, input_ids_np, cache, record_hist=False,
+                pending=None if pending_ple is None else pending_ple.get(self.layer_idx),
             )
             h_norm_in = None
 

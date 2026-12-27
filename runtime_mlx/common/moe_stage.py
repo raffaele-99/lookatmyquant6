@@ -667,10 +667,15 @@ kernel void {name}(
 def _emit_decode_ch16_tg(a, fid: int, n: int, ptr_expr: str, out_expr: str, scalar_lut: str | None = None):
     """Emit ch=16 bit-unpack directly into threadgroup `half[16]` (unscaled — row scale applied in epilogue)."""
     if scalar_lut is not None:
+        a("{")
         window = _TrellisWindow(_RTR_FORMAT[fid], n, 16)
         window.emit_base(a, "c")
-        for i, state in enumerate(window.emit_states(a, ptr_expr)):
-            a(f"({out_expr})[{i}] = {scalar_lut}[{state}];")
+        window.emit_words(a, ptr_expr)
+        states = [window.extract(bit, 12) for bit in window.offsets]
+        for q in range(4):
+            vs = ", ".join(f"{scalar_lut}[{states[q * 4 + j]}]" for j in range(4))
+            a(f"  *(threadgroup half4*)({out_expr} + {q * 4}u) = half4({vs});")
+        a("}")
         return
     if fid in (0, 1):
         k = 1 if fid == 0 else 2
@@ -852,8 +857,13 @@ def _make_unified_moe_prefill_mpp_kernel(
     k_tile: int = 32,
     sg: int = 4,
     n_rg: int = 1,
+    scalar_rtr: bool = True,
 ):
-    """M5 Neural Accelerator (`mpp::tensor_ops::matmul2d`) format-homogeneous prefill MoE kernel (10 KB SRAM, 1.50x faster)."""
+    """M5/M6 Neural Accelerator (`mpp::tensor_ops::matmul2d`) format-homogeneous prefill MoE kernel.
+
+    When `scalar_rtr=True` (default), `rtr1`/`rtr2`/`rtr3` decode via 8 KiB L1-resident scalar LUTs
+    (`lut_rtr{1,2,3}` = 4096 halfs) instead of 64–128 KiB pair tables, avoiding L1 thrashing.
+    """
     assert n % k_tile == 0 and (m_tile * k_tile) % (16 * sg * 32) == 0
     steps = n // k_tile
     n_threads = sg * 32
@@ -861,6 +871,14 @@ def _make_unified_moe_prefill_mpp_kernel(
     has_ht = any(f in fids for f in (0, 1, 2))
     has_nv = 7 in fids
     adaptive_n = (16, 32) if tile_t == 32 else (16, 32, 64)
+    rtr1_ty = "half" if scalar_rtr else "half4"
+    scalar_rtr2 = scalar_rtr and (n < 1024)
+    rtr2_ty = "half" if scalar_rtr2 else "half2"
+    rtr3_ty = "half" if scalar_rtr else "half2"
+    rtr_sig = (
+        f"const device {rtr1_ty}* tv_rtr1, const device {rtr2_ty}* tv_rtr2, "
+        f"const device {rtr3_ty}* tv_rtr3, const device half* scalar_luts, "
+    )
 
     H = [
         "#include <metal_tensor>",
@@ -903,10 +921,16 @@ def _make_unified_moe_prefill_mpp_kernel(
             f"inline void dec_mpp_f{fid}("
             "const device uint* ecodes, threadgroup half* tg_w, "
             "const threadgroup half4* tg_ht4, const threadgroup half2* tg_ht2, "
-            "const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, "
+            f"{rtr_sig}"
             "uint rbase, uint m_rows, uint s_step, uint tid) {"
         )
         ha(f"    constexpr uint C_PER_ROW = {k_tile // 16}u;")
+        if scalar_rtr and (fid in (3, 5) or (scalar_rtr2 and fid == 4)):
+            dec_scalar_lut = f"tv_rtr{fid - 2}"
+        elif fid in (4, 5):
+            dec_scalar_lut = None
+        else:
+            dec_scalar_lut = _moe_scalar_lut(fids, fid)
         for ci in range(ch16_per_thr):
             ha(f"    {{ const uint g_ch = tid + {ci * n_threads}u;")
             ha("      const uint r_loc = g_ch / C_PER_ROW, c_loc = g_ch - r_loc * C_PER_ROW;")
@@ -918,7 +942,7 @@ def _make_unified_moe_prefill_mpp_kernel(
                 n,
                 ptr_expr=f"ecodes + (ulong)row * {wpr_c}u",
                 out_expr="tg_w + r_loc * KTILE + c_loc * 16u",
-                scalar_lut=None if fid in (4, 5) else _moe_scalar_lut(fids, fid),
+                scalar_lut=dec_scalar_lut,
             )
             ha("    }")
         ha("}")
@@ -932,7 +956,7 @@ def _make_unified_moe_prefill_mpp_kernel(
             f"const device half* x, const device uint* ecodes, const device half* escales, {nv_sig}"
             "threadgroup half* tg_w, threadgroup half* tg_x, "
             "const threadgroup half4* tg_ht4, const threadgroup half2* tg_ht2, "
-            "const device half4* tv_rtr1, const device half2* tv_rtr2, const device half2* tv_rtr3, const device half* scalar_luts, "
+            f"{rtr_sig}"
             "const threadgroup uint* tg_xrow, const threadgroup uint* tg_out_slot, device float* y, "
             "uint fid, uint rbase, uint m_rows, uint y_stride, uint cnt, uint tid) {"
         )
@@ -998,7 +1022,7 @@ def _make_unified_moe_prefill_mpp_kernel(
         ]
     L += [
         "const device half4* t_ht1 = (const device half4*)lut_ht1; const device half4* t_ht2 = (const device half4*)lut_ht2;",
-        "const device half4* tv_rtr1 = (const device half4*)lut_rtr1; const device half2* tv_rtr2 = (const device half2*)lut_rtr2; const device half2* tv_rtr3 = (const device half2*)lut_rtr3;",
+        f"const device {rtr1_ty}* tv_rtr1 = (const device {rtr1_ty}*)lut_rtr1; const device {rtr2_ty}* tv_rtr2 = (const device {rtr2_ty}*)lut_rtr2; const device {rtr3_ty}* tv_rtr3 = (const device {rtr3_ty}*)lut_rtr3;",
         "threadgroup half tg_w[MTILE * KTILE];",
         "threadgroup half tg_x[TILE_T * KTILE];",
         "threadgroup half4 tg_ht4[512]; const threadgroup half2* tg_ht2 = (const threadgroup half2*)tg_ht4;" if has_ht else "threadgroup half4 tg_ht4[1]; const threadgroup half2* tg_ht2 = (const threadgroup half2*)tg_ht4;",
@@ -1039,8 +1063,9 @@ def _make_unified_moe_prefill_mpp_kernel(
     if has_nv:
         in_names += ["x_raw", "nv_scales", "exp_nv_scale_off", "nv_outer", "lut_e2m1", "lut_e4m3"]
     tag = "_".join(str(f) for f in fids)
+    sr_sfx = "_sr35" if scalar_rtr else ""
     return mx.fast.metal_kernel(
-        name=f"ink_umoe_prefill_mpp_n{n}_f{tag}_si{int(sorted_in)}_so{int(sorted_out)}_m{m_tile}_t{tile_t}_rg{n_rg}",
+        name=f"ink_umoe_prefill_mpp_n{n}_f{tag}_si{int(sorted_in)}_so{int(sorted_out)}_m{m_tile}_t{tile_t}_rg{n_rg}{sr_sfx}",
         input_names=in_names,
         output_names=["y"],
         header="\n".join(H),
@@ -1564,6 +1589,14 @@ class UnifiedMoESide:
         self._fiber128 = (not self._stage_rtr) and _use_fiber128()
         self._lut_args_mpp = _lut_inputs(fast_luts)
         self._lut_args_prefill_v2 = _lut_inputs(fast_luts, staged=True)
+        # Hybrid MPP prefill LUTs: for wide K (n>=1024, GU) keep 64 KiB rtr2_g2 while replacing
+        # 128 KiB rtr1_g3/rtr3_g2 with 8 KiB L1 scalar LUTs; for narrow K (n<1024, DN) use 8 KiB
+        # scalar LUTs for rtr1/rtr2/rtr3 to stay L1-resident across short tiles.
+        self._lut_args_mpp_hybrid = list(self._lut_args_mpp)
+        self._lut_args_mpp_hybrid[3] = self._lut_args_prefill_v2[3]
+        if self.n_cols < 1024:
+            self._lut_args_mpp_hybrid[4] = self._lut_args_prefill_v2[4]
+        self._lut_args_mpp_hybrid[5] = self._lut_args_prefill_v2[5]
         if scalar_fids:
             # Metal embeds these offsets in each dispatch branch. An absent format may
             # have no real table in the pack, but must occupy its full slot.
@@ -1571,7 +1604,7 @@ class UnifiedMoESide:
             tables = [fast_luts[_RTR_FORMAT[f]].reshape(4096) if f in slab_by_fid else empty for f in scalar_fids]
             scalar_luts = mx.concatenate(tables) if len(tables) > 1 else tables[0]
             mx.eval(scalar_luts)
-            self._lut_args_mpp[-1] = self._lut_args_prefill_v2[-1] = scalar_luts
+            self._lut_args_mpp[-1] = self._lut_args_prefill_v2[-1] = self._lut_args_mpp_hybrid[-1] = scalar_luts
         if self._fiber128:
             self._lut_args = build_moe_decode_luts(fast_luts, self.fids, staged=False, fiber128=True)
         else:
@@ -1704,10 +1737,10 @@ class UnifiedMoESide:
             m_tile, sg_p = 64, 4
             rblocks = (self.m_rows + m_tile - 1) // m_tile
             kern = _make_unified_moe_prefill_mpp_kernel(
-                self.n_cols, self.fids, sorted_in=sorted_in, sorted_out=sorted_out, m_tile=m_tile, tile_t=tile_t, k_tile=32, sg=sg_p, n_rg=self.n_rg,
+                self.n_cols, self.fids, sorted_in=sorted_in, sorted_out=sorted_out, m_tile=m_tile, tile_t=tile_t, k_tile=32, sg=sg_p, n_rg=self.n_rg, scalar_rtr=True,
             )
             return kern(
-                inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self._kern_fid, self.exp_code_off, self.exp_scale_off, *self._lut_args_mpp, units, ucnt, _u32(self.m_rows, x_div), order, *nv_tail],
+                inputs=[x_rot_f16.reshape(-1), self.codes, self.scales, self._kern_fid, self.exp_code_off, self.exp_scale_off, *self._lut_args_mpp_hybrid, units, ucnt, _u32(self.m_rows, x_div), order, *nv_tail],
                 grid=(max_u * sg_p * 32, rblocks, 1),
                 threadgroup=(sg_p * 32, 1, 1),
                 output_shapes=[(n_slots, self.m_rows)],

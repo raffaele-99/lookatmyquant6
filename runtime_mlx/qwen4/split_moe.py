@@ -23,6 +23,7 @@ from ..common.moe_stage import (
 )
 from ..common.repack import rot_apply_vec
 from .codec import ID_TO_FMT, _read_cold_into, is_rtr_fmt, unpack_signs_np
+from .kernels import _q4_moe_gather_reduce_hc_combine_norm_k
 from .ops import _moe_gather_reduce_c, _moe_reduce_c, _pc_swiglu_c
 
 _MAX_SLOTS = 256  # The grouped kernel packs each slot into one byte.
@@ -186,11 +187,14 @@ def _project_mpp(stage, weights, x, n_slots, units_mx, unit_count, n_units, x_di
     """Run Metal 4 MPP `matmul2d` prefill projection over format-grouped `(eid, base, cnt)` units."""
     m_tile, sg_p = 64, 4
     rblocks = (stage.m + m_tile - 1) // m_tile
+    mpp_tables = getattr(stage, "mpp_tables", None)
+    use_scalar_rtr = mpp_tables is not None
     kernel = _make_unified_moe_prefill_mpp_kernel(
         stage.n, stage.fids, sorted_in=sorted_in, sorted_out=True, m_tile=m_tile, tile_t=tile_t, k_tile=32, sg=sg_p,
+        scalar_rtr=use_scalar_rtr,
     )
     return kernel(
-        inputs=[x.reshape(-1), *weights, *stage.tables, units_mx, unit_count, _u32(stage.m, x_div), slot_order],
+        inputs=[x.reshape(-1), *weights, *(mpp_tables if use_scalar_rtr else stage.tables), units_mx, unit_count, _u32(stage.m, x_div), slot_order],
         grid=(n_units * sg_p * 32, rblocks, 1),
         threadgroup=(sg_p * 32, 1, 1),
         output_shapes=[(n_slots, stage.m)],
@@ -1265,8 +1269,8 @@ class SplitExpertsMLX:
         inv[pos_all] = np.arange(ids.size, dtype=np.uint32)
         return _moe_gather_reduce_c(out_all, mx.array(inv), top_w, shared, n, k, self.dn.m)
 
-    def _run_mpp_prefill(self, xr, ids, cold_mask, top_w, shared, n, k):
-        """Stream 64-expert waves through M5/M6 MPP `matmul2d` with ~60 MiB transient buffers."""
+    def _run_mpp_prefill_waves(self, xr, ids, cold_mask, n, k):
+        """Run hot + cold MPP waves and return `(positions, outputs)` without materialising concatenation."""
         pool = self._dyn_pool
         hot_pos, cold_pos, standalone_counts = self._prepare_prefill_pool(ids, cold_mask)
         positions: list[np.ndarray] = []
@@ -1329,6 +1333,11 @@ class SplitExpertsMLX:
                 self._sync_pool_fences()
                 pool.seed_from_counts(self.index, self.store, standalone_counts)
 
+        return positions, outputs
+
+    def _run_mpp_prefill(self, xr, ids, cold_mask, top_w, shared, n, k):
+        """Stream 64-expert waves through M5/M6 MPP `matmul2d` with ~60 MiB transient buffers."""
+        positions, outputs = self._run_mpp_prefill_waves(xr, ids, cold_mask, n, k)
         pos_all = positions[0] if len(positions) == 1 else np.concatenate(positions)
         out_all = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs)
         if len(positions) == 1 and pos_all[0] == 0 and np.all(pos_all[1:] == pos_all[:-1] + 1):
@@ -1336,6 +1345,65 @@ class SplitExpertsMLX:
         inv = np.empty(ids.size, dtype=np.uint32)
         inv[pos_all] = np.arange(ids.size, dtype=np.uint32)
         return _moe_gather_reduce_c(out_all, mx.array(inv), top_w, shared, n, k, self.dn.m)
+
+    def forward_mpp_fused_hc(
+        self,
+        x: mx.array,
+        part: mx.array,
+        top_w: mx.array,
+        shared: mx.array,
+        hyper_in: mx.array,
+        inj: mx.array,
+        next_norm_w: mx.array | None,
+    ) -> tuple[mx.array, mx.array | None] | None:
+        """Stream MPP waves + zero-concat multi-wave fused gather-reduce + 4-stream HC combine (+ optional norm)."""
+        n, k = part.shape
+        n_slots = int(n * k)
+        if not (
+            n_slots >= 1024
+            and k == 8
+            and self.dn.m == 2048
+            and _has_mpp()
+            and x.dtype == mx.bfloat16
+            and hyper_in.dtype == mx.bfloat16
+            and inj.dtype == mx.bfloat16
+            and (next_norm_w is None or next_norm_w.dtype == mx.bfloat16)
+        ):
+            return None
+        xr = rht2048_kernel(
+            inputs=[x, self.input_signs], grid=(n * 256, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(n, 2048)], output_dtypes=[mx.float16],
+        )[0]
+        ids = np.asarray(part).reshape(-1)
+        cold_mask = self.cold[ids]
+        if cold_mask.any() and getattr(self.store, "_admission", None):
+            uniq_cold, counts_cold = np.unique(ids[cold_mask], return_counts=True)
+            self.store.begin_layer(self.index, uniq_cold, counts_cold, is_prefill=True)
+        positions, outputs = self._run_mpp_prefill_waves(xr, ids, cold_mask, n, k)
+        if len(outputs) <= 4:
+            inv = np.empty(ids.size, dtype=np.uint32)
+            for wi, pos in enumerate(positions):
+                inv[pos] = (np.uint32(wi) << np.uint32(28)) | np.arange(len(pos), dtype=np.uint32)
+            dn0 = outputs[0]
+            dn_bufs = [outputs[i] if i < len(outputs) else dn0 for i in range(4)]
+        else:
+            pos_all = np.concatenate(positions)
+            out_all = mx.concatenate(outputs)
+            inv = np.empty(ids.size, dtype=np.uint32)
+            inv[pos_all] = np.arange(ids.size, dtype=np.uint32)
+            dn_bufs = [out_all, out_all, out_all, out_all]
+        with_norm = next_norm_w is not None
+        nw = next_norm_w if with_norm else inj
+        norm_shape = hyper_in.shape if with_norm else (1,)
+        h_out, h_norm_out = _q4_moe_gather_reduce_hc_combine_norm_k(
+            inputs=[*dn_bufs, mx.array(inv), top_w, shared, hyper_in, inj, nw],
+            template=[("WITH_NORM", with_norm)],
+            grid=(n * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[hyper_in.shape, norm_shape],
+            output_dtypes=[mx.bfloat16, mx.bfloat16],
+        )
+        return h_out, (h_norm_out if with_norm else None)
 
     def _run_decode_cached(self, x, xr, part, ids, top_w, shared, n, k, spec_next_logits: mx.array | None = None):
         """Run decode/verify step using the unified hot + dynamic LRU GPU expert pool."""

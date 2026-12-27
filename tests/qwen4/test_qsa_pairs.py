@@ -110,7 +110,9 @@ def test_vector_qsa_scores_match_individual_queries(groups, dtype):
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("n", [2, 3, 5, 6, 7, 19, 21, 64])
-def test_vector_selection_preserves_uneven_causal_tiles(n):
+def test_vector_selection_preserves_uneven_causal_tiles(n, monkeypatch):
+    # Scalar multi-row scorer matches single-query scalar reduction order bit-for-bit.
+    monkeypatch.setenv("LAMQ_QWEN4_NAX_QSA", "0")
     # Start inside a tile. The padded final score group has no backing key.
     groups, offset = 8193, 3
     start = groups * 4 - n - offset
