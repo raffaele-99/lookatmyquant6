@@ -609,6 +609,45 @@ def test_uniform_moe_fast_half4_resident_and_streaming(rate, t, monkeypatch):
     assert float(mx.max(mx.abs(fast_r.astype(mx.float32) - fast_s.astype(mx.float32))).item()) == 0.0
 
 
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal GPU required")
+def test_quant_hadamard4096_f16_parity():
+    """Verify 1-barrier vectorised quant_hadamard4096_f16 matches pure-MLX reference."""
+    rng = np.random.default_rng(77)
+    x_np = rng.standard_normal((12, 4096)).astype(np.float32)
+    x_np[0::2] = np.maximum(x_np[0::2], 0.0) ** 2  # sparse ReLU2 distribution
+    x_np[1, :512] = 0.0  # all-zero E4M3 blocks
+    x = mx.array(x_np, dtype=mx.bfloat16)
+    signs = mk._signs(4096, 0)
+    got = mpp.quant_hadamard4096_f16(x, signs)
+    ref = mk._inputs(x, "rtr2", True, False).astype(mx.float16)
+    mx.eval(got, ref)
+    diff = mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))
+    assert float(mx.max(diff).item()) <= 1e-2
+    assert _cosine(got, ref) > 0.999999
+
+
+@pytest.mark.skipif(not _has_mpp(), reason="Apple M5/M6 MPP required")
+@pytest.mark.parametrize("hits", [128, 192, 256])
+def test_mpp_moe_wide_tiles_parity(monkeypatch, hits):
+    """Verify asymmetric M6 NAX MoE prefill tiles match baseline 64x64 tiles for W1 and W2."""
+    bank, table = _make_expert_bank("mixed", 4, dim=768, inter=4096, seed=13 + hits)
+    refs = mx.arange(4, dtype=mx.uint32)
+    rng = np.random.default_rng(100 + hits)
+    z1 = mx.array((rng.standard_normal((4, hits, 768)) * 0.2).astype(np.float16))
+    z2 = mx.array((rng.standard_normal((4, hits, 4096)) * 0.2).astype(np.float16))
+    args = [*bank, mk.mixed_shifts(), refs]
+    book = table.astype(mx.float16)
+
+    for down, z, rows, n in ((False, z1, 4096, 768), (True, z2, 768, 4096)):
+        monkeypatch.setenv("LAMQ_M5_MOE_WIDE_TILES", "0")
+        ref = mpp.mpp_moe_projection(z, args, book, "mixed", down, rows, n, True)
+        monkeypatch.setenv("LAMQ_M5_MOE_WIDE_TILES", "1")
+        wide = mpp.mpp_moe_projection(z, args, book, "mixed", down, rows, n, True)
+        mx.eval(ref, wide)
+        assert _cosine(wide, ref) > 0.99999
+        assert float(mx.max(mx.abs(wide.astype(mx.float32) - ref.astype(mx.float32))).item()) <= 1e-2
+
+
 def test_no_legacy_or_torch_imports():
     """Confirm mistral5 kernels load zero PyTorch or legacy modules in a fresh interpreter."""
     import subprocess

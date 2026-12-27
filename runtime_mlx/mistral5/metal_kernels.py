@@ -2115,6 +2115,7 @@ def _prefill(
         buf_outputs = []
         buf_slots = []
         buf_act_bytes = 0
+        prev_acc = None
         while start < len(indices):
             high = int(sizes[by_count[start]])
             if trellis and mpp:
@@ -2218,23 +2219,25 @@ def _prefill(
             else:
                 buf_slots.append(vslots)
             if buf_act_bytes >= act_cap:
-                mx.eval(*buf_outputs)
                 if fused_sum and not use_perm_hyb:
                     cat_p = buf_outputs[0] if len(buf_outputs) == 1 else mx.concatenate(buf_outputs, axis=0)
                     cat_s = buf_slots[0] if len(buf_slots) == 1 else np.concatenate(buf_slots)
                     tok_idx = mx.array(cat_s // top, mx.int32)
                     w_sel = w_flat[mx.array(cat_s, mx.int32)]
                     acc = acc.at[tok_idx].add(cat_p.astype(mx.float32) * w_sel[:, None])
-                    mx.eval(acc)
+                    mx.async_eval(acc)
+                    if prev_acc is not None:
+                        mx.eval(prev_acc)
+                    prev_acc = acc
                     del cat_p, cat_s, tok_idx, w_sel
                     buf_outputs, buf_slots = [], []
                 else:
+                    mx.eval(*buf_outputs)
                     outputs.extend(buf_outputs)
                     buf_outputs = []
                 buf_act_bytes = 0
             start = end
         if buf_outputs:
-            mx.eval(*buf_outputs)
             if fused_sum and not use_perm_hyb:
                 cat_p = buf_outputs[0] if len(buf_outputs) == 1 else mx.concatenate(buf_outputs, axis=0)
                 cat_s = buf_slots[0] if len(buf_slots) == 1 else np.concatenate(buf_slots)
@@ -2242,10 +2245,15 @@ def _prefill(
                 w_sel = w_flat[mx.array(cat_s, mx.int32)]
                 acc = acc.at[tok_idx].add(cat_p.astype(mx.float32) * w_sel[:, None])
                 mx.eval(acc)
+                prev_acc = None
                 del cat_p, cat_s, tok_idx, w_sel
             else:
+                mx.eval(*buf_outputs)
                 outputs.extend(buf_outputs)
             buf_outputs, buf_slots = [], []
+        elif prev_acc is not None:
+            mx.eval(prev_acc)
+            prev_acc = None
         # Release the last streaming slab before allocating the unsorted output.
         del bank, data
     if x_rot is not None:

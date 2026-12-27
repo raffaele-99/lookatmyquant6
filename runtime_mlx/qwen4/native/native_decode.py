@@ -299,6 +299,9 @@ class Q4CacheDesc(ctypes.Structure):
     ]
 
 
+Q4_PLE_FILL_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
 class Q4ForwardArgs(ctypes.Structure):
     _fields_ = [
         ("T", ctypes.c_uint32),
@@ -339,6 +342,8 @@ class Q4ForwardArgs(ctypes.Structure):
         ("split_io_mode", ctypes.c_uint32),
         ("split_cold_misses_out", ctypes.c_uint32),
         ("split_cold_bytes_out", ctypes.c_uint64),
+        ("ple_fill_cb", Q4_PLE_FILL_CB),
+        ("ple_fill_user", ctypes.c_void_p),
     ]
 
 
@@ -1847,6 +1852,236 @@ class Qwen4NativeEngine:
         cd_map[ckey] = (cdesc, keep)
         return cdesc, keep
 
+    @staticmethod
+    def _f32_to_bf16_u16(emb_np: np.ndarray) -> np.ndarray:
+        """Fast IEEE-754 float32 -> bfloat16 round-to-nearest-even (zero MLX dispatch!)."""
+        f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
+        return ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+    def _prepare_ple(
+        self,
+        ids_np: np.ndarray,
+        cache: "Qwen4CacheMLX",
+        *,
+        record_hist: bool,
+        pending_ple=None,
+        prefetched_ple: dict[tuple[bytes, int], Any] | None = None,
+        tree_plan: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray | None, Any, list[BaseException | None]]:
+        """Prepare PLE rows either synchronously (1-CB when already ready) or overlapped with GPU Layer 0."""
+        ple_layers = self.model._ple_layers
+        err_box: list[BaseException | None] = [None]
+        if not ple_layers:
+            return None, None, err_box
+
+        # Single PLE layer fast path (Layer 1 on Qwen4-35B-A3B): supports incremental prefetch + Layer-0 overlap!
+        can_async = (
+            len(ple_layers) == 1
+            and not self.model.layers[0].has_ple
+            and getattr(self.model, "_ple_pool", None) is not None
+            and os.environ.get("LAMQ_QWEN4_ASYNC_PLE", "1") != "0"
+        )
+        if len(ple_layers) == 1:
+            lyr = ple_layers[0]
+            li = lyr.layer_idx
+            pending = pending_ple.get(li) if pending_ple else None
+            prev = cache.ple_ctx.get(li)
+            if pending is not None:
+                if (not can_async) or pending.done():
+                    emb_np, prev_ctx, new_ctx = pending.result()
+                    if tree_plan is not None:
+                        cache.ple_ctx_hist[li] = (prev_ctx, ids_np)
+                    else:
+                        cache.ple_ctx[li] = new_ctx
+                        if record_hist:
+                            cache.ple_ctx_hist[li] = np.concatenate([prev_ctx, ids_np], axis=1)
+                    return self._f32_to_bf16_u16(emb_np), None, err_box
+
+                def _cb_pending(_user: int, dst_ptr: int) -> int:
+                    try:
+                        emb_np, prev_ctx, new_ctx = pending.result()
+                        if tree_plan is not None:
+                            cache.ple_ctx_hist[li] = (prev_ctx, ids_np)
+                        else:
+                            cache.ple_ctx[li] = new_ctx
+                            if record_hist:
+                                cache.ple_ctx_hist[li] = np.concatenate([prev_ctx, ids_np], axis=1)
+                        u16 = self._f32_to_bf16_u16(emb_np)
+                        ctypes.memmove(dst_ptr, int(u16.ctypes.data), int(u16.nbytes))
+                        return 0
+                    except BaseException as exc:
+                        err_box[0] = exc
+                        return -1
+
+                return None, Q4_PLE_FILL_CB(_cb_pending), err_box
+
+            # Resolve hits vs misses against optional incremental prefetch map (zero deadlock!).
+            T = int(ids_np.shape[1])
+            ngram_size = lyr.cfg.ngram_size
+            ctx_len = ngram_size - 1
+            eos_id = lyr.cfg.eos_token_id
+            prev_arr = prev if prev is not None else np.full((1, ctx_len), eos_id, dtype=np.int64)
+            hits: list[tuple[int, Any]] = []
+            misses: list[int] = []
+            new_ctx_pre: np.ndarray | None = None
+            if prefetched_ple and int(ids_np.shape[0]) == 1:
+                if tree_plan is None:
+                    hist = np.concatenate([prev_arr, ids_np], axis=1)
+                    new_ctx_pre = hist[:, -ctx_len:].copy()
+                    for t in range(T):
+                        ctx_t = np.ascontiguousarray(hist[:, t : t + ctx_len], dtype=np.int64)
+                        fut = prefetched_ple.get((ctx_t.tobytes(), int(ids_np[0, t])))
+                        if fut is not None:
+                            hits.append((t, fut))
+                        else:
+                            misses.append(t)
+                else:
+                    parents: list[int] = tree_plan["parents"]
+                    new_ctx_pre = prev_arr
+                    for u in range(T):
+                        ctx_u = np.empty((1, ctx_len), dtype=np.int64)
+                        cur = parents[u]
+                        for back in range(1, ctx_len + 1):
+                            if cur >= 0:
+                                ctx_u[0, ctx_len - back] = ids_np[0, cur]
+                                cur = parents[cur]
+                            else:
+                                hist_off = 1 - (cur + 1)
+                                idx_p = ctx_len - hist_off
+                                ctx_u[0, ctx_len - back] = prev_arr[0, idx_p] if idx_p >= 0 else eos_id
+                                cur -= 1
+                        fut = prefetched_ple.get((ctx_u.tobytes(), int(ids_np[0, u])))
+                        if fut is not None:
+                            hits.append((u, fut))
+                        else:
+                            misses.append(u)
+
+            # Fast 1-CB path when ALL T tokens are already prefetched and completed!
+            if hits and not misses and all(f.done() for _, f in hits):
+                out = np.empty((1, T, lyr.cfg.ple_embed_dim), dtype=np.float32)
+                for pos, fut in hits:
+                    out[0, pos] = fut.result()[0, 0]
+                if tree_plan is not None:
+                    cache.ple_ctx_hist[li] = (prev_arr, ids_np)
+                else:
+                    assert new_ctx_pre is not None
+                    cache.ple_ctx[li] = new_ctx_pre
+                    if record_hist:
+                        cache.ple_ctx_hist[li] = np.concatenate([prev_arr, ids_np], axis=1)
+                return self._f32_to_bf16_u16(out), None, err_box
+
+            if can_async:
+                pool = self.model._ple_pool
+                if hits:
+                    miss_fut = None
+                    if misses:
+                        # Compute exact n-gram IDs for missed positions and submit ONLY lookup_rows to pool!
+                        if tree_plan is None:
+                            from ..codec import compute_qwen4_ngram_ids_np
+                            ng_all, _ = compute_qwen4_ngram_ids_np(
+                                ids_np, prev_arr, lyr.ple_mult, lyr.ple_vsizes, lyr.ple_offsets,
+                                eos_token_id=eos_id, ngram_size=ngram_size, heads_per_ngram=lyr.cfg.heads_per_ngram,
+                            )
+                        else:
+                            parents = tree_plan["parents"]
+                            hpn = lyr.cfg.heads_per_ngram
+                            ng_all = np.empty((1, T, ctx_len * hpn), dtype=np.int64)
+                            mixed = ids_np * lyr.ple_mult[0]
+                            previous = None
+                            for shift in range(1, ngram_size):
+                                earlier = np.empty((1, T), dtype=np.int64)
+                                for u in range(T):
+                                    cur = u
+                                    rem_hops = shift
+                                    while rem_hops > 0 and cur >= 0:
+                                        cur = parents[cur]
+                                        rem_hops -= 1
+                                    if cur >= 0:
+                                        earlier[0, u] = ids_np[0, cur]
+                                    else:
+                                        back = 1 + rem_hops
+                                        earlier[0, u] = prev_arr[0, ctx_len - back] if back <= ctx_len else eos_id
+                                previous = earlier if previous is None else np.where(previous == eos_id, eos_id, earlier)
+                                mixed ^= previous * lyr.ple_mult[shift]
+                                heads = slice((shift - 1) * hpn, shift * hpn)
+                                out_h = ng_all[..., heads]
+                                np.remainder(mixed[..., None], lyr.ple_vsizes[heads], out=out_h)
+                                out_h += lyr.ple_offsets[heads]
+                        ng_miss = np.ascontiguousarray(ng_all[:, misses, :])
+                        miss_fut = pool.submit(lyr.ple_reader.lookup_rows, ng_miss)
+
+                    def _cb_hybrid(_user: int, dst_ptr: int) -> int:
+                        try:
+                            out = np.empty((1, T, lyr.cfg.ple_embed_dim), dtype=np.float32)
+                            if miss_fut is not None:
+                                mrows = miss_fut.result().reshape(1, len(misses), lyr.cfg.ple_embed_dim)
+                                for k_m, pos in enumerate(misses):
+                                    out[0, pos] = mrows[0, k_m]
+                            for pos, fut in hits:
+                                out[0, pos] = fut.result()[0, 0]
+                            if tree_plan is not None:
+                                cache.ple_ctx_hist[li] = (prev_arr, ids_np)
+                            else:
+                                assert new_ctx_pre is not None
+                                cache.ple_ctx[li] = new_ctx_pre
+                                if record_hist:
+                                    cache.ple_ctx_hist[li] = np.concatenate([prev_arr, ids_np], axis=1)
+                            u16 = self._f32_to_bf16_u16(out)
+                            ctypes.memmove(dst_ptr, int(u16.ctypes.data), int(u16.nbytes))
+                            return 0
+                        except BaseException as exc:
+                            err_box[0] = exc
+                            return -1
+
+                    return None, Q4_PLE_FILL_CB(_cb_hybrid), err_box
+
+                # Zero prefetched hits: submit full read_ple / read_ple_tree onto _ple_pool while Layer 0 runs!
+                if tree_plan is not None:
+                    full_fut = pool.submit(lyr.read_ple_tree, ids_np, prev, tree_plan)
+                else:
+                    full_fut = pool.submit(lyr.read_ple, ids_np, prev)
+
+                def _cb_full(_user: int, dst_ptr: int) -> int:
+                    try:
+                        emb_np, prev_ctx, new_ctx = full_fut.result()
+                        if tree_plan is not None:
+                            cache.ple_ctx_hist[li] = (prev_ctx, ids_np)
+                        else:
+                            cache.ple_ctx[li] = new_ctx
+                            if record_hist:
+                                cache.ple_ctx_hist[li] = np.concatenate([prev_ctx, ids_np], axis=1)
+                        u16 = self._f32_to_bf16_u16(emb_np)
+                        ctypes.memmove(dst_ptr, int(u16.ctypes.data), int(u16.nbytes))
+                        return 0
+                    except BaseException as exc:
+                        err_box[0] = exc
+                        return -1
+
+                return None, Q4_PLE_FILL_CB(_cb_full), err_box
+
+        # Synchronous fallback (multi-PLE or LAMQ_QWEN4_ASYNC_PLE=0)
+        ple_u16: np.ndarray | None = None
+        for lyr in ple_layers:
+            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
+            if pending is not None:
+                emb_np, prev_ctx, new_ctx = pending.result()
+            elif prefetched_ple:
+                emb_np, prev_ctx, new_ctx = lyr.read_ple_with_prefetched(
+                    ids_np, cache.ple_ctx.get(lyr.layer_idx), prefetched_ple, tree_plan=tree_plan,
+                )
+            elif tree_plan is not None:
+                emb_np, prev_ctx, new_ctx = lyr.read_ple_tree(ids_np, cache.ple_ctx.get(lyr.layer_idx), tree_plan)
+            else:
+                emb_np, prev_ctx, new_ctx = lyr.read_ple(ids_np, cache.ple_ctx.get(lyr.layer_idx))
+            if tree_plan is not None:
+                cache.ple_ctx_hist[lyr.layer_idx] = (prev_ctx, ids_np)
+            else:
+                cache.ple_ctx[lyr.layer_idx] = new_ctx
+                if record_hist:
+                    cache.ple_ctx_hist[lyr.layer_idx] = np.concatenate([prev_ctx, ids_np], axis=1)
+            ple_u16 = self._f32_to_bf16_u16(emb_np)
+        return ple_u16, None, err_box
+
     def forward(
         self,
         ids_np: np.ndarray,
@@ -1859,27 +2094,16 @@ class Qwen4NativeEngine:
         inputs_embeds: mx.array | None = None,
         aux_layer_ids: tuple[int, ...] | None = None,
         pending_ple=None,
+        prefetched_ple=None,
     ):
         T = int(ids_np.shape[1])
         start_pos = int(cache.seen_tokens)
         end_pos = start_pos + T
         s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=record_hist)
 
-        # Read PLE n-gram table rows on CPU -> BF16 uint16 bytes copied directly into unified-memory io_buf (0 mx.eval!)
-        ple_u16: np.ndarray | None = None
-        for lyr in self.model._ple_layers:
-            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
-            if pending is not None:
-                emb_np, prev_ctx, new_ctx = pending.result()
-            else:
-                prev = cache.ple_ctx.get(lyr.layer_idx)
-                emb_np, prev_ctx, new_ctx = lyr.read_ple(ids_np, prev)
-            cache.ple_ctx[lyr.layer_idx] = new_ctx
-            if record_hist:
-                cache.ple_ctx_hist[lyr.layer_idx] = np.concatenate([prev_ctx, ids_np], axis=1)
-            # Fast IEEE-754 float32 -> bfloat16 round-to-nearest-even (15 us on T*2048 floats, zero MLX dispatch!)
-            f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
-            ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+        ple_u16, ple_cb, ple_err = self._prepare_ple(
+            ids_np, cache, record_hist=record_hist, pending_ple=pending_ple, prefetched_ple=prefetched_ple,
+        )
 
         # Token embeddings: GPU-resident table OR streamed BF16 uint16 direct copy OR mx.array inputs_embeds
         x_emb_mx: mx.array | None = None
@@ -1939,8 +2163,12 @@ class Qwen4NativeEngine:
             aux_final,
             LamqPtrView(0, T * aux_slots * 2048 * 2) if aux_slots > 0 else LamqPtrView(0, 0),
         )
+        if ple_cb is not None:
+            fargs.ple_fill_cb = ple_cb
         rc = self._run_forward(cdesc, fargs)
-        del keep_c
+        del keep_c, ple_cb
+        if ple_err[0] is not None:
+            raise ple_err[0]
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward failed (rc={rc})")
 
@@ -1975,6 +2203,7 @@ class Qwen4NativeEngine:
         cache: "Qwen4CacheMLX",
         *,
         pending_ple=None,
+        prefetched_ple=None,
     ) -> int:
         """Ultra-fast T=1 greedy decode returning the next token ID directly from unified memory (ZERO MLX ops!)."""
         ids_np = np.array([[int(tok_id)]], dtype=np.int64)
@@ -1982,17 +2211,9 @@ class Qwen4NativeEngine:
         end_pos = start_pos + 1
         self._ensure_cache_ready(cache, end_pos, record_hist=False)
 
-        ple_u16: np.ndarray | None = None
-        for lyr in self.model._ple_layers:
-            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
-            if pending is not None:
-                emb_np, _, new_ctx = pending.result()
-            else:
-                prev = cache.ple_ctx.get(lyr.layer_idx)
-                emb_np, _, new_ctx = lyr.read_ple(ids_np, prev)
-            cache.ple_ctx[lyr.layer_idx] = new_ctx
-            f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
-            ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+        ple_u16, ple_cb, ple_err = self._prepare_ple(
+            ids_np, cache, record_hist=False, pending_ple=pending_ple, prefetched_ple=prefetched_ple,
+        )
 
         x_emb_u16: np.ndarray | None = None
         x_emb_mx: mx.array | None = None
@@ -2021,8 +2242,12 @@ class Qwen4NativeEngine:
             0, 0,
             LamqPtrView(0, 0),
         )
+        if ple_cb is not None:
+            fargs.ple_fill_cb = ple_cb
         rc = self._run_forward(cdesc, fargs)
-        del keep_c
+        del keep_c, ple_cb
+        if ple_err[0] is not None:
+            raise ple_err[0]
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(greedy) failed (rc={rc})")
         cache.seen_tokens = end_pos
@@ -2087,6 +2312,7 @@ class Qwen4NativeEngine:
         min_p: float = 0.0,
         u_val: float = 0.5,
         pending_ple=None,
+        prefetched_ple=None,
     ) -> int:
         """Pure Metal 4 T=1 sampled decode: forward + GPU top_k/top_p/min_p draw with ZERO MLX logits copy!"""
         ids_np = np.array([[int(tok_id)]], dtype=np.int64)
@@ -2094,17 +2320,9 @@ class Qwen4NativeEngine:
         end_pos = start_pos + 1
         self._ensure_cache_ready(cache, end_pos, record_hist=False)
 
-        ple_u16: np.ndarray | None = None
-        for lyr in self.model._ple_layers:
-            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
-            if pending is not None:
-                emb_np, _, new_ctx = pending.result()
-            else:
-                prev = cache.ple_ctx.get(lyr.layer_idx)
-                emb_np, _, new_ctx = lyr.read_ple(ids_np, prev)
-            cache.ple_ctx[lyr.layer_idx] = new_ctx
-            f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
-            ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+        ple_u16, ple_cb, ple_err = self._prepare_ple(
+            ids_np, cache, record_hist=False, pending_ple=pending_ple, prefetched_ple=prefetched_ple,
+        )
 
         x_emb_u16: np.ndarray | None = None
         x_emb_mx: mx.array | None = None
@@ -2142,8 +2360,12 @@ class Qwen4NativeEngine:
             fargs.sample_top_p = float(top_p)
             fargs.sample_min_p = float(min_p)
             fargs.sample_u[0] = float(u_val)
+        if ple_cb is not None:
+            fargs.ple_fill_cb = ple_cb
         rc = self._run_forward(cdesc, fargs)
-        del keep_c
+        del keep_c, ple_cb
+        if ple_err[0] is not None:
+            raise ple_err[0]
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(sample) failed (rc={rc})")
         cache.seen_tokens = end_pos
@@ -2185,6 +2407,7 @@ class Qwen4NativeEngine:
         skip_aux_copy: bool = False,
         skip_wide_copy: bool = False,
         pending_ple=None,
+        prefetched_ple=None,
     ) -> tuple[list[int], int, mx.array | None]:
         """Pure Metal 4 sampled verification (`T=1..8`): 1-CB target forward + exact GPU Leviathan rejection!"""
         T = int(ids_np.shape[1])
@@ -2194,19 +2417,9 @@ class Qwen4NativeEngine:
         end_pos = start_pos + T
         s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=record_hist)
 
-        ple_u16: np.ndarray | None = None
-        for lyr in self.model._ple_layers:
-            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
-            if pending is not None:
-                emb_np, prev_ctx, new_ctx = pending.result()
-            else:
-                prev = cache.ple_ctx.get(lyr.layer_idx)
-                emb_np, prev_ctx, new_ctx = lyr.read_ple(ids_np, prev)
-            cache.ple_ctx[lyr.layer_idx] = new_ctx
-            if record_hist:
-                cache.ple_ctx_hist[lyr.layer_idx] = np.concatenate([prev_ctx, ids_np], axis=1)
-            f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
-            ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+        ple_u16, ple_cb, ple_err = self._prepare_ple(
+            ids_np, cache, record_hist=record_hist, pending_ple=pending_ple, prefetched_ple=prefetched_ple,
+        )
 
         x_emb_mx: mx.array | None = None
         x_emb_u16: np.ndarray | None = None
@@ -2266,8 +2479,12 @@ class Qwen4NativeEngine:
             fargs.sample_min_p = float(min_p)
             for t in range(T):
                 fargs.sample_u[t] = float(u_final)
+        if ple_cb is not None:
+            fargs.ple_fill_cb = ple_cb
         rc = self._run_forward(cdesc, fargs)
-        del keep_c
+        del keep_c, ple_cb
+        if ple_err[0] is not None:
+            raise ple_err[0]
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(verify_sampled) failed (rc={rc})")
 
@@ -2411,6 +2628,7 @@ class Qwen4NativeEngine:
         skip_aux_copy: bool = False,
         skip_wide_copy: bool = False,
         pending_ple=None,
+        prefetched_ple=None,
     ) -> tuple[list[int], mx.array | None]:
         """Single-CB greedy verification (`T=1..8`): computes argmax on GPU with ZERO 4-8 MB logits copy!"""
         T = int(ids_np.shape[1])
@@ -2418,19 +2636,9 @@ class Qwen4NativeEngine:
         end_pos = start_pos + T
         s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=record_hist)
 
-        ple_u16: np.ndarray | None = None
-        for lyr in self.model._ple_layers:
-            pending = pending_ple.get(lyr.layer_idx) if pending_ple else None
-            if pending is not None:
-                emb_np, prev_ctx, new_ctx = pending.result()
-            else:
-                prev = cache.ple_ctx.get(lyr.layer_idx)
-                emb_np, prev_ctx, new_ctx = lyr.read_ple(ids_np, prev)
-            cache.ple_ctx[lyr.layer_idx] = new_ctx
-            if record_hist:
-                cache.ple_ctx_hist[lyr.layer_idx] = np.concatenate([prev_ctx, ids_np], axis=1)
-            f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
-            ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+        ple_u16, ple_cb, ple_err = self._prepare_ple(
+            ids_np, cache, record_hist=record_hist, pending_ple=pending_ple, prefetched_ple=prefetched_ple,
+        )
 
         x_emb_mx: mx.array | None = None
         x_emb_u16: np.ndarray | None = None
@@ -2480,8 +2688,12 @@ class Qwen4NativeEngine:
             aux_final,
             LamqPtrView(0, T * aux_slots * 2048 * 2) if aux_slots > 0 else LamqPtrView(0, 0),
         )
+        if ple_cb is not None:
+            fargs.ple_fill_cb = ple_cb
         rc = self._run_forward(cdesc, fargs)
-        del keep_c
+        del keep_c, ple_cb
+        if ple_err[0] is not None:
+            raise ple_err[0]
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(verify_greedy) failed (rc={rc})")
 
@@ -2520,6 +2732,7 @@ class Qwen4NativeEngine:
         *,
         return_wide_hidden: bool = True,
         skip_wide_copy: bool = False,
+        prefetched_ple=None,
     ) -> tuple[list[int], mx.array | None]:
         """Single-CB DFS-preorder SpecTree greedy verification (`T=1..8`, 0 B extra RAM, leaves cache untouched until commit_tree!)."""
         T = int(ids_np.shape[1])
@@ -2552,15 +2765,9 @@ class Qwen4NativeEngine:
             gdn_anc[u * 3 + 1] = a1
             gdn_anc[u * 3 + 2] = a2
 
-        ple_u16: np.ndarray | None = None
-        if self.model._ple_layers:
-            tree_plan_min = {"parents": parents}
-            for lyr in self.model._ple_layers:
-                prev = cache.ple_ctx.get(lyr.layer_idx)
-                emb_np, prev_ctx, _ = lyr.read_ple_tree(ids_np, prev, tree_plan_min)
-                cache.ple_ctx_hist[lyr.layer_idx] = (prev_ctx, ids_np)
-                f32_u32 = np.ascontiguousarray(emb_np, dtype=np.float32).view(np.uint32).reshape(-1)
-                ple_u16 = ((f32_u32 + np.uint32(0x7FFF) + ((f32_u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+        ple_u16, ple_cb, ple_err = self._prepare_ple(
+            ids_np, cache, record_hist=True, prefetched_ple=prefetched_ple, tree_plan={"parents": parents},
+        )
 
         x_emb_mx: mx.array | None = None
         x_emb_u16: np.ndarray | None = None
@@ -2595,8 +2802,12 @@ class Qwen4NativeEngine:
             0, 0, LamqPtrView(0, 0),
             1, depths_packed, anc_lo, anc_hi, par_arr, cc_arr, gdn_anc,
         )
+        if ple_cb is not None:
+            fargs.ple_fill_cb = ple_cb
         rc = self._run_forward(cdesc, fargs)
-        del keep_c
+        del keep_c, ple_cb
+        if ple_err[0] is not None:
+            raise ple_err[0]
         if rc != 0:
             raise RuntimeError(f"q4_engine_forward(verify_tree_greedy) failed (rc={rc})")
 
@@ -3359,6 +3570,17 @@ class Qwen4NativeEngine:
         kv_cache.ensure_capacity(target_cap, batch_size=1)
         if not getattr(kv_cache, "_native_owned", False):
             mx.eval(*kv_cache.k, *kv_cache.v)
+            re_eval: list[mx.array] = []
+            for li in range(kv_cache.n_layers):
+                for buf_list in (kv_cache.k, kv_cache.v):
+                    try:
+                        mx_ptr_view(buf_list[li])
+                    except (TypeError, ValueError):
+                        buf_list[li] = mx.contiguous(buf_list[li])
+                        re_eval.append(buf_list[li])
+            if re_eval:
+                mx.eval(*re_eval)
+                kv_cache._alloc_gen = getattr(kv_cache, "_alloc_gen", 0) + 1
             kv_cache._native_owned = True
         self._sync_dynamic_key(
             "_last_df2_key",

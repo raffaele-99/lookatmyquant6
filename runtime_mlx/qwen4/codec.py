@@ -847,8 +847,8 @@ class PLETableReader:
                 n_loc = len(locs)
                 mat = np.empty((n_loc, bview.shape[1]), dtype=np.uint8)
                 bucket_mats[kb] = mat
-                if pool is not None and n_loc > 4:
-                    step = max(4, (n_loc + self.io_workers - 1) // self.io_workers)
+                if pool is not None and n_loc > 1:
+                    step = max(1, (n_loc + self.io_workers - 1) // self.io_workers)
                     for s0 in range(0, n_loc, step):
                         work_items.append((0, (bview, locs, mat, s0, min(n_loc, s0 + step))))
                 else:
@@ -857,8 +857,8 @@ class PLETableReader:
                 n_loc = len(locs)
                 mat = np.empty((n_loc, rb), dtype=np.uint8)
                 bucket_mats[kb] = mat
-                if pool is not None and n_loc > 4:
-                    step = max(4, (n_loc + self.io_workers - 1) // self.io_workers)
+                if pool is not None and n_loc > 1:
+                    step = max(1, (n_loc + self.io_workers - 1) // self.io_workers)
                     for s0 in range(0, n_loc, step):
                         work_items.append((1, (nocache_fd, base_off, rb, locs, mat, s0, min(n_loc, s0 + step))))
                 else:

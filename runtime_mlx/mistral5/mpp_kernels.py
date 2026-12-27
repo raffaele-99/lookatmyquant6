@@ -126,75 +126,75 @@ def _quant_rotate768_f16_kernel():
 
 @lru_cache(None)
 def _quant_hadamard4096_f16_kernel():
-    """Fused 32-elem E4M3 quantization + signs + 4096-point FWHT -> FP16 (2 barriers)."""
+    """Fused 32-elem E4M3 quantization + signs + 4096-point FWHT -> FP16 (1 barrier, zero FP32 div)."""
     return mx.fast.metal_kernel(
         name="nano_mpp_qhad4096_f16",
         input_names=["x", "signs"],
         output_names=["out"],
+        compile_options={"math_mode": "fast"},
         source="""
         uint row = threadgroup_position_in_grid.x;
         uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u, sg = tid >> 5u;
         ulong base = ulong(row) * 4096ul;
         threadgroup float tg[4096];
         #pragma unroll
-        for (uint blk = 0; blk < 16u; ++blk) {
-            uint idx = blk * 256u + tid;
-            float a = float(x[base + idx]);
-            float peak = simd_max(abs(a)) * (1.0f / 448.0f);
+        for (uint blk = 0u; blk < 4u; ++blk) {
+            uint idx4 = (blk * 256u + tid) * 4u;
+            float4 fv = float4(*(const device bfloat4*)(x + base + idx4));
+            float4 sg4 = *(const device float4*)(signs + idx4);
+            float4 af = abs(fv);
+            float m4 = max(max(af.x, af.y), max(af.z, af.w));
+            // 8 consecutive lanes (32 elements) share one E4M3 quantization block.
+            m4 = max(m4, simd_shuffle_xor(m4, 1u));
+            m4 = max(m4, simd_shuffle_xor(m4, 2u));
+            m4 = max(m4, simd_shuffle_xor(m4, 4u));
+            float peak = m4 * (1.0f / 448.0f);
             float s = as_type<float>((as_type<uint>(peak) + 0x7fffffu) & 0x7f800000u);
-            float step = max(
-                as_type<float>(as_type<uint>(abs(a)) & 0x7f800000u) * 0.125f,
-                s == 0.0f ? 1.0f : s * (1.0f / 512.0f)
+            float min_step = (s == 0.0f) ? 1.0f : (s * (1.0f / 512.0f));
+            float4 st4 = max(
+                float4(
+                    as_type<float>(as_type<uint>(af.x) & 0x7f800000u),
+                    as_type<float>(as_type<uint>(af.y) & 0x7f800000u),
+                    as_type<float>(as_type<uint>(af.z) & 0x7f800000u),
+                    as_type<float>(as_type<uint>(af.w) & 0x7f800000u)
+                ) * 0.125f,
+                float4(min_step)
             );
-            float v = (rint(a / step) * step) * signs[idx];
+            // Exact reciprocal for power-of-two IEEE-754 float step via exponent complement.
+            float4 inv4 = float4(
+                as_type<float>(0x7f000000u - as_type<uint>(st4.x)),
+                as_type<float>(0x7f000000u - as_type<uint>(st4.y)),
+                as_type<float>(0x7f000000u - as_type<uint>(st4.z)),
+                as_type<float>(0x7f000000u - as_type<uint>(st4.w))
+            );
+            float4 qv = (rint(fv * inv4) * st4) * sg4;
+            // 4-point in-register FWHT + 32-lane SIMD FWHT = 128-point FWHT before barrier.
+            float a0 = qv.x + qv.y, a1 = qv.x - qv.y;
+            float a2 = qv.z + qv.w, a3 = qv.z - qv.w;
+            qv = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
             #pragma unroll
             for (uint st = 1u; st < 32u; st *= 2u) {
-                float o = simd_shuffle_xor(v, ushort(st));
-                v = o + ((tid & st) ? -v : v);
+                float4 o = simd_shuffle_xor(qv, ushort(st));
+                qv = o + ((lane & st) ? -qv : qv);
             }
-            tg[idx] = v;
+            *(threadgroup float4*)(tg + idx4) = qv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint lane = tid & 31u, sg = tid >> 5;
-        #pragma unroll
-        for (uint g = 0; g < 2u; ++g) {
-            uint off = (g * 8u + sg) * 256u + lane;
-            float v[8];
-            #pragma unroll
-            for (uint k = 0; k < 8u; ++k) v[k] = tg[off + k * 32u];
-            #pragma unroll
-            for (uint st = 1u; st < 8u; st *= 2u) {
-                #pragma unroll
-                for (uint k = 0; k < 8u; ++k) {
-                    if (!(k & st)) {
-                        float a = v[k], b = v[k | st];
-                        v[k] = a + b;
-                        v[k | st] = a - b;
-                    }
-                }
-            }
-            #pragma unroll
-            for (uint k = 0; k < 8u; ++k) tg[off + k * 32u] = v[k];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float v[16];
-        #pragma unroll
-        for (uint k = 0; k < 16u; ++k) v[k] = tg[tid + k * 256u];
-        #pragma unroll
-        for (uint st = 1u; st < 16u; st *= 2u) {
-            #pragma unroll
-            for (uint k = 0; k < 16u; ++k) {
-                if (!(k & st)) {
-                    float a = v[k], b = v[k | st];
-                    v[k] = a + b;
-                    v[k | st] = a - b;
-                }
-            }
-        }
         constexpr float inv_sq = 0.015625f;
+        // Final 32-point SIMD FWHT across stride 128 completes 4096-point FWHT in 1 barrier.
         #pragma unroll
-        for (uint k = 0; k < 16u; ++k)
-            out[base + tid + k * 256u] = half(clamp(v[k] * inv_sq, -65504.0f, 65504.0f));
+        for (uint p = 0u; p < 4u; ++p) {
+            uint col4 = (p * 8u + sg) * 4u;
+            uint idx4 = lane * 128u + col4;
+            float4 qv = *(const threadgroup float4*)(tg + idx4);
+            #pragma unroll
+            for (uint st = 1u; st < 32u; st *= 2u) {
+                float4 o = simd_shuffle_xor(qv, ushort(st));
+                qv = o + ((lane & st) ? -qv : qv);
+            }
+            *(device half4*)(out + base + idx4) = half4(clamp(qv * inv_sq, -65504.0f, 65504.0f));
+        }
         """,
     )
 
@@ -478,9 +478,17 @@ def mpp_moe_projection(
 ) -> mx.array:
     """Execute one MoE expert projection (`W1` or `W2`) via MPP `matmul2d`."""
     batch, hits, _ = z.shape
-    m_tile, sg = 64, 4
-    n_tile = 16 if hits <= 16 else (32 if hits <= 32 else 64)
-    k_tile = 64 if (n % 64 == 0 and (hits > 64 or (rate == "mixed" and hits <= 16))) else 32
+    wide = os.environ.get("LAMQ_M5_MOE_WIDE_TILES", "1") != "0"
+    if wide and hits > 128 and (rows % 32) == 0 and (n % 64) == 0:
+        # Verified M6 asymmetric NAX tiles: 1x trellis decode across 256 tokens (1.35x W1, 1.31x W2).
+        m_tile, n_tile, k_tile = 32, 256, 64
+        sg = 4 if down else 8
+    elif wide and hits > 64 and (rows % 64) == 0 and (n % 64) == 0:
+        m_tile, n_tile, k_tile, sg = 64, 128, 64, 8
+    else:
+        m_tile, sg = 64, 4
+        n_tile = 16 if hits <= 16 else (32 if hits <= 32 else 64)
+        k_tile = 64 if (n % 64 == 0 and (hits > 64 or (rate == "mixed" and hits <= 16))) else 32
     kernel = _mpp_moe_kernel(rate, down, offsets, rows, n, m_tile, n_tile, k_tile, sg)
     return kernel(
         inputs=[z, *args, table],

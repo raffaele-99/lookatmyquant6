@@ -306,6 +306,9 @@ typedef struct {
     uint32_t split_io_mode;          /* 0 = mmap memcpy (fallback pread), 1 = pread (+ dual-FD UBC) */
     uint32_t split_cold_misses_out;  /* output: total unique cold experts fetched across all layers */
     uint64_t split_cold_bytes_out;   /* output: total cold expert bytes read across all layers */
+    /* Optional async PLE fill callback: runs overlapped with Layer 0 GPU execution before CB1 commits */
+    int (*ple_fill_cb)(void *user, void *dst_ple_u16);
+    void *ple_fill_user;
 } Q4ForwardArgs;
 
 Q4NativeEngine *q4_engine_create(

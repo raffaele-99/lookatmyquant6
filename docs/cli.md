@@ -156,6 +156,8 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_NAX_GDN` (default: `1`): Set `0` to disable chunkwise NAX GDN prefill on Qwen4.
 - `LAMQ_QWEN4_NAX_HC` (default: `1`): Set `0` to disable fused NAX Q8 hyper-connection prefill on Qwen4.
 - `LAMQ_QWEN4_NAX_QSA` (default: `1`): Set `0` to disable NAX QSA indexer and sparse SDPA prefill on Qwen4.
+- `LAMQ_QWEN4_ASYNC_PLE` (default: `1`): Set `0` to disable Layer 0 and n-gram table overlap during native Metal 4 decode.
+- `LAMQ_QWEN4_PREFETCH_PLE` (default: `1`): Set `0` to disable incremental n-gram table prefetching during MTP and `DFlash2` drafting.
 - `LAMQ_M5_NATIVE_METAL` (default: `1`): Set `0` to disable the [native Metal 4 Mistral 5 Nano decode engine](architecture.md#compiled-decode-and-prefill).
 - `LAMQ_M5_TARGET_MTL4` (default: `1`): Set `0` to fall back to the Metal 3 target command path.
 - `LAMQ_M5_NAX_INDEX` (default: `1`): Set `0` to disable Metal 4 NAX DSA indexer scoring.
@@ -175,6 +177,8 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_M5_REPACK_LM_HEAD` (default: `0`): Set `6` or `8` to repack the Mistral 5 Nano output head.
 - `LAMQ_M5_FAST_LM_HEAD` (default: `1`): Set `0` to disable bit-exact threadgroup-staged FP32 `lm6` output head GEMV.
 - `LAMQ_M5_MPP` (default: `1`): Set `0` to disable M5/M6 MPP MoE prefill and indexer kernels on Mistral 5 Nano.
+- `LAMQ_M5_MOE_WIDE_TILES` (default: `1`): Set `0` to disable asymmetric `32×256` NAX MoE prefill tiles on Mistral 5 Nano.
+- `LAMQ_M5_MTP_C5_GREEDY` (default: `0`): Set `1` to enable `Cert5p1` pruning on the 65K greedy draft head.
 - `LAMQ_M5_FAST_MIXED` (default: `1`): Set `0` to disable optimised mixed and uniform trellis MoE decode kernels.
 
 ### Speculative Drafting

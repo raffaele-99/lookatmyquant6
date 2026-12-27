@@ -1545,3 +1545,113 @@ def test_qwen4_nax_chunk_gdn_and_hc_prefill_parity(synth_model: Qwen4MLXModel, m
     nxt_off = eng.forward_greedy_token(tok_off, c_off)
     nxt_on = eng.forward_greedy_token(tok_on, c_on)
     assert nxt_on == nxt_off
+
+
+def test_qwen4_async_ple_overlap_and_incremental_prefetch_parity(
+    synth_model: Qwen4MLXModel, tmp_path: Path, monkeypatch,
+) -> None:
+    """Verify bit-exact Layer-0/PLE 2-CB overlap, incremental PLE prefetch, and DFlash2 n_keep>8 lookup safety."""
+    from runtime_mlx.common.speculative import build_dfs_tree
+    from runtime_mlx.qwen4.generate import _PLEPrefetcher, stream_qwen4
+    from runtime_mlx.qwen4.mtp import load_qwen4_drafter_mlx
+
+    m = synth_model
+    eng = m._get_native_engine()
+    assert eng is not None and len(m._ple_layers) == 1 and m._ple_pool is not None
+    ple_lyr = m._ple_layers[0]
+    eos_id = m.config.eos_token_id
+    ctx_len = m.config.ngram_size - 1
+
+    # 1. Bit-exact read_ple_with_prefetched vs read_ple & read_ple_tree (including EOS + partial/full hits)
+    for prev_arr in (
+        np.array([[eos_id, 17]], dtype=np.int64),
+        np.array([[42, eos_id]], dtype=np.int64),
+        np.array([[11, 29]], dtype=np.int64),
+    ):
+        ids_lin = np.array([[5, 19, 31, 47, 61]], dtype=np.int64)
+        ref_r, ref_p, ref_n = ple_lyr.read_ple(ids_lin, prev_arr)
+
+        # Partial hit (only tokens 0, 1, 2 prefetched) and full hit (all 5 prefetched)
+        for n_pre in (1, 3, 5):
+            pref = _PLEPrefetcher(ple_lyr, m._ple_pool)
+            pref.submit_span(prev_arr, [int(x) for x in ids_lin[0, :n_pre]])
+            got_r, got_p, got_n = ple_lyr.read_ple_with_prefetched(ids_lin, prev_arr, pref.futures)
+            assert np.array_equal(got_r, ref_r)
+            assert np.array_equal(got_p, ref_p)
+            assert np.array_equal(got_n, ref_n)
+
+        # Multi-branch DFS SpecTree parity (main branch + sibling fork prefetched)
+        tree = build_dfs_tree(5, [[19, 31, 47], [88, 99]])
+        ids_tr = np.array([list(tree.tokens)], dtype=np.int64)
+        tp = {"parents": list(tree.parents)}
+        ref_tr, ref_tp, _ = ple_lyr.read_ple_tree(ids_tr, prev_arr, tp)
+        pref_tr = _PLEPrefetcher(ple_lyr, m._ple_pool)
+        ctx_after_root = pref_tr.submit(prev_arr, 5)
+        pref_tr.submit_span(ctx_after_root, [19, 31])
+        pref_tr.submit(ctx_after_root, 88)
+        got_tr, got_tp, _ = ple_lyr.read_ple_with_prefetched(ids_tr, prev_arr, pref_tr.futures, tree_plan=tp)
+        assert np.array_equal(got_tr, ref_tr)
+        assert np.array_equal(got_tp, ref_tp)
+
+    # 2. Exact native forward parity: LAMQ_QWEN4_ASYNC_PLE=1 vs 0 across T=1 greedy, sampled, verify, and tree!
+    prompt = [5, 11, 42, 7, 19, 100, 200, 33, 55, 77]
+    c0 = m.make_cache(max_seq=64)
+    c1 = m.make_cache(max_seq=64)
+    m.prefill(prompt, c0)
+    m.prefill(prompt, c1)
+
+    monkeypatch.setenv("LAMQ_QWEN4_ASYNC_PLE", "0")
+    t_off = eng.forward_greedy_token(23, c0)
+    s_off = eng.forward_sample_token(t_off, c0, temp=0.7, top_p=0.95, top_k=16, u_val=0.37)
+    v_ids = np.array([[s_off, 14, 28, 42, 56]], dtype=np.int64)
+    vg_off, _ = eng.forward_verify_greedy(v_ids, c0, record_hist=True)
+    c0.rollback_verify(2, c0.seen_tokens - 5)
+    tree_v = build_dfs_tree(vg_off[1], [[12, 24], [36]])
+    vt_off, _ = eng.forward_verify_tree_greedy(np.array([list(tree_v.tokens)], dtype=np.int64), c0, tree_v)
+
+    monkeypatch.setenv("LAMQ_QWEN4_ASYNC_PLE", "1")
+    t_on = eng.forward_greedy_token(23, c1)
+    s_on = eng.forward_sample_token(t_on, c1, temp=0.7, top_p=0.95, top_k=16, u_val=0.37)
+    # Mix prefetched anchor + async tail for verify_greedy and verify_tree_greedy!
+    pref_v = _PLEPrefetcher(ple_lyr, m._ple_pool)
+    pref_v.submit(c1.ple_ctx[ple_lyr.layer_idx], s_on)
+    vg_on, _ = eng.forward_verify_greedy(v_ids, c1, record_hist=True, prefetched_ple=pref_v.futures)
+    c1.rollback_verify(2, c1.seen_tokens - 5)
+    pref_vt = _PLEPrefetcher(ple_lyr, m._ple_pool)
+    c_after = pref_vt.submit(c1.ple_ctx[ple_lyr.layer_idx], vg_on[1])
+    pref_vt.submit(c_after, 12)
+    vt_on, _ = eng.forward_verify_tree_greedy(
+        np.array([list(tree_v.tokens)], dtype=np.int64), c1, tree_v, prefetched_ple=pref_vt.futures,
+    )
+    assert t_on == t_off
+    assert s_on == s_off
+    assert vg_on == vg_off
+    assert vt_on == vt_off
+    assert np.array_equal(c0.ple_ctx[ple_lyr.layer_idx], c1.ple_ctx[ple_lyr.layer_idx])
+    assert ctx_len >= 1
+
+    # 3. E2E stream_qwen4 MTP + DFlash2 bit-exactness (including DFlash2 long PromptLookup n_keep > 8 regression!)
+    mtp = load_qwen4_drafter_mlx(_build_synth_mtp_dir(tmp_path, seed=9101), m)
+    monkeypatch.setenv("LAMQ_QWEN4_DINKELBACH", "0")
+    monkeypatch.setenv("LAMQ_QWEN4_ASYNC_PLE", "0")
+    monkeypatch.setenv("LAMQ_QWEN4_PREFETCH_PLE", "0")
+    out_mtp_off = [t for ch in stream_qwen4(m, prompt, max_tokens=20, temp=0.0, drafter=mtp, draft_steps=3) for t in ch]
+    monkeypatch.setenv("LAMQ_QWEN4_ASYNC_PLE", "1")
+    monkeypatch.setenv("LAMQ_QWEN4_PREFETCH_PLE", "1")
+    out_mtp_on = [t for ch in stream_qwen4(m, prompt, max_tokens=20, temp=0.0, drafter=mtp, draft_steps=3) for t in ch]
+    assert out_mtp_on == out_mtp_off
+    del mtp
+
+    df2 = load_qwen4_drafter_mlx(_build_synth_df2_dir(tmp_path, seed=9102), m)
+    try:
+        # Repeating prompt triggers PromptLookup matches > 8 tokens (regression test for df2_drafter_only_fuse!)
+        rep_prompt = [5, 11, 42, 7, 19, 23, 29, 31, 37, 41, 43, 47] * 4
+        monkeypatch.setenv("LAMQ_QWEN4_ASYNC_PLE", "0")
+        monkeypatch.setenv("LAMQ_QWEN4_PREFETCH_PLE", "0")
+        out_df_off = [t for ch in stream_qwen4(m, rep_prompt, max_tokens=24, temp=0.0, drafter=df2) for t in ch]
+        monkeypatch.setenv("LAMQ_QWEN4_ASYNC_PLE", "1")
+        monkeypatch.setenv("LAMQ_QWEN4_PREFETCH_PLE", "1")
+        out_df_on = [t for ch in stream_qwen4(m, rep_prompt, max_tokens=24, temp=0.0, drafter=df2) for t in ch]
+        assert out_df_on == out_df_off
+    finally:
+        df2.close()

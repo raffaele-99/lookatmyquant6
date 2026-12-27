@@ -2023,9 +2023,13 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                 b_xemb = eng->ctx->wrap_fresh(args->x_emb);
             }
         }
+        const bool async_ple_2cb = (!eng->is_split && eng->n_ple > 0u && !eng->layers[0].has_ple && args->ple_fill_cb != nullptr);
+        const bool async_ple_split = (eng->is_split && eng->n_ple > 0u && !eng->layers[0].has_ple && args->ple_fill_cb != nullptr);
         LamqBufRef b_ple{sb, 0, 0};
         if (eng->n_ple > 0u) {
-            if (args->ple_emb_cpu != nullptr) {
+            if (async_ple_2cb || async_ple_split) {
+                b_ple = {iob, (NSUInteger)eng->io_ple_off, (NSUInteger)(T * 2048u * 2u)};
+            } else if (args->ple_emb_cpu != nullptr) {
                 std::memcpy(io_base + eng->io_ple_off, args->ple_emb_cpu, (size_t)T * 2048u * 2u);
                 b_ple = {iob, (NSUInteger)eng->io_ple_off, (NSUInteger)(T * 2048u * 2u)};
             } else {
@@ -2112,10 +2116,15 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
         args->split_cold_bytes_out = 0u;
 
         // ====================================================================
-        // SINGLE-CB METAL 4 DISPATCH (or 41-CB Pipelined Split Metal 4 Dispatch)
+        // SINGLE-CB METAL 4 DISPATCH (or 2-CB Layer-0/PLE Overlap / 41-CB Split)
         // ====================================================================
         LamqMtl4Pass pass;
-        if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+        if (async_ple_2cb) {
+            if (!pass.begin_aux(eng->ctx, !eng->use_serial)) return -12;
+        } else {
+            if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+        }
+        bool cb1_chained = false;
         auto barrier = [&]() { pass.barrier(); };
 
         NSUInteger h_cur_off = eng->scr.h_a;
@@ -3142,6 +3151,23 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                 std::swap(h_cur_off, h_nxt_off);
                 h_norm_valid = do_nxt_norm;
             }
+
+            if (li == 0u && async_ple_2cb) {
+                // Commit Embed + Layer 0 asynchronously on CB0, then encode Layers 1..39 + LMHead on CB1
+                // concurrently with BOTH GPU Layer 0 AND the background CPU PLE read!
+                if (pass.commit_async() != 0) return -20;
+                const uint64_t l0_sig = pass.async_sig;
+                if (!pass.begin_chained(eng->ctx, l0_sig, !eng->use_serial)) {
+                    pass.wait();
+                    return -12;
+                }
+                cb1_chained = true;
+            } else if (li == 0u && async_ple_split) {
+                if (pass.commit_and_wait() != 0) return -20;
+                total_gpu_ms += eng->ctx->last_gpu_ms;
+                if (args->ple_fill_cb(args->ple_fill_user, io_base + eng->io_ple_off) != 0) return -26;
+                if (!pass.begin(eng->ctx, !eng->use_serial)) return -12;
+            }
         }
 
         // Optional wide_h_out copy [T, 8192] (for Native MTP!)
@@ -3297,6 +3323,12 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                 }
             }
 
+            if (cb1_chained) {
+                if (args->ple_fill_cb(args->ple_fill_user, io_base + eng->io_ple_off) != 0) {
+                    pass.discard();
+                    return -26;
+                }
+            }
             int rc = pass.commit_and_wait();
             if (rc != 0) return -20;
             if (eng->is_split) {
@@ -3420,6 +3452,12 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
             return 0;
         }
 
+        if (cb1_chained) {
+            if (args->ple_fill_cb(args->ple_fill_user, io_base + eng->io_ple_off) != 0) {
+                pass.discard();
+                return -26;
+            }
+        }
         int rc = pass.commit_and_wait();
         if (rc == 0 && eng->is_split) {
             total_gpu_ms += eng->ctx->last_gpu_ms;

@@ -54,6 +54,63 @@ if TYPE_CHECKING:
 _DRAFT_ID_MAPS: "weakref.WeakKeyDictionary[Any, dict[int, int]]" = weakref.WeakKeyDictionary()
 
 
+def _ple_shift_ctx(ctx: np.ndarray, tok_id: int) -> np.ndarray:
+    """Shift a `[1, ctx_len]` int64 PLE token context left by 1 and append `tok_id`."""
+    ctx_len = int(ctx.shape[1])
+    out = np.empty((1, ctx_len), dtype=np.int64)
+    if ctx_len > 1:
+        out[0, :-1] = ctx[0, 1:]
+    out[0, -1] = int(tok_id)
+    return out
+
+
+class _PLEPrefetcher:
+    """Per-round incremental PLE prefetch session on `model._ple_pool` (zero extra RAM, bit-exact)."""
+
+    __slots__ = ("layer", "pool", "futures")
+
+    def __init__(self, layer: Any, pool: Any):
+        self.layer = layer
+        self.pool = pool
+        self.futures: dict[tuple[bytes, int], Any] = {}
+
+    def submit(self, ctx: np.ndarray, tok_id: int) -> np.ndarray:
+        ctx_c = np.ascontiguousarray(ctx, dtype=np.int64)
+        tid = int(tok_id)
+        key = (ctx_c.tobytes(), tid)
+        if key not in self.futures:
+            self.futures[key] = self.pool.submit(self.layer.read_ple_single, tid, ctx_c)
+        return _ple_shift_ctx(ctx_c, tid)
+
+    def submit_span(self, ctx: np.ndarray, toks: list[int]) -> np.ndarray:
+        cur = ctx
+        for tid in toks:
+            cur = self.submit(cur, tid)
+        return cur
+
+    def cancel_pending(self) -> None:
+        for fut in self.futures.values():
+            fut.cancel()
+        self.futures.clear()
+
+
+def _post_rollback_ple_ctx(cache: Any, ple_layer: Any, n_keep: int, do_rollback: bool) -> np.ndarray:
+    """Compute the exact `[1, ctx_len]` int64 PLE context active after committing `n_keep` tokens."""
+    li = ple_layer.layer_idx
+    ctx_len = ple_layer.cfg.ngram_size - 1
+    if do_rollback and li in cache.ple_ctx_hist:
+        hist = cache.ple_ctx_hist[li]
+        if isinstance(hist, tuple):
+            # Tree verify history handled separately via commit_path.
+            prev = cache.ple_ctx.get(li)
+            return prev.copy() if prev is not None else np.full((1, ctx_len), ple_layer.cfg.eos_token_id, dtype=np.int64)
+        return np.ascontiguousarray(hist[:, n_keep : n_keep + ctx_len], dtype=np.int64)
+    prev = cache.ple_ctx.get(li)
+    if prev is None:
+        return np.full((1, ctx_len), ple_layer.cfg.eos_token_id, dtype=np.int64)
+    return np.ascontiguousarray(prev, dtype=np.int64)
+
+
 def _draw_uniforms_np(n: int, key: mx.array | None) -> np.ndarray:
     """Draw `n` uniform float32 values in [0, 1) without GPU dispatch overhead."""
     if n <= 0:
@@ -284,6 +341,8 @@ def _draft_block_native_mtp(
     graft_limit: int,
     eos_ids: set[int] | None,
     allow_tree: bool,
+    ple_pref: _PLEPrefetcher | None = None,
+    ple_ctx_after_anchor: np.ndarray | None = None,
 ):
     """ZERO-MLX single-CB Native Metal 4 MTP drafting (greedy AND temp > 0 GPU sampling)."""
     d_vids_np = model.lm_head.draft_vocab_ids_np
@@ -392,6 +451,7 @@ def _draft_block_native_mtp(
         return None
 
     t_d = next_id
+    ple_cur_ctx = ple_ctx_after_anchor
     cum_conf_val = 1.0
     nat_q_sel: list[float] = []
     nat_q_rows: list[tuple[int, np.ndarray, np.ndarray]] = []
@@ -545,16 +605,37 @@ def _draft_block_native_mtp(
                     chosen_span = list(short_cand)
             if chosen_span is not None:
                 meta["short_accepted"] = True
+                if ple_pref is not None and ple_cur_ctx is not None:
+                    ple_pref.submit_span(ple_cur_ctx, list(chosen_span))
                 return list(chosen_span), None, [], [], None, meta
             if hedge_cand is None:
                 meta["short_rejected"] = True
             else:
                 k_max = min(k_max, 3)
+                if ple_pref is not None and ple_cur_ctx is not None:
+                    h_cap = min(len(hedge_cand[2]), 5, remaining)
+                    ple_pref.submit_span(ple_cur_ctx, list(hedge_cand[2][:h_cap]))
+
+        if j == 0 and want_tree and step0_top2 is not None and ple_pref is not None and ple_cur_ctx is not None:
+            tok2_p, p2_p = step0_top2
+            tau_sib_p = (
+                float(os.environ.get("LAMQ_QWEN4_TAU_SIB", "0.24"))
+                if not model.is_split
+                else (
+                    confidence_policy.tau_sibling()
+                    if isinstance(confidence_policy, DinkelbachStoppingPolicy)
+                    else 0.28
+                )
+            )
+            if tok2_p != tok_int and p2_p >= tau_sib_p:
+                ple_pref.submit(ple_cur_ctx, tok2_p)
 
         if j == 0 and k_max > 1:
             d_kv.mark_anchor()
         t_d = tok_int
         draft_ids.append(t_d)
+        if ple_pref is not None and ple_cur_ctx is not None:
+            ple_cur_ctx = ple_pref.submit(ple_cur_ctx, t_d)
         if sampling:
             nat_q_sel.append(p1)
             nat_q_rows.append((qc, q_full_ids, q_row_prs))
@@ -565,6 +646,8 @@ def _draft_block_native_mtp(
         if step_done == 1 and not sampling and hedge_cand is None:
             grafted = _try_graft_nat(t_d, float(p1))
             if grafted is not None:
+                if ple_pref is not None and ple_cur_ctx is not None and len(grafted) > 1:
+                    ple_pref.submit_span(ple_cur_ctx, grafted[1:])
                 return grafted, None, [], [], None, meta
         if confidence_policy is not None:
             if not confidence_policy.should_continue_step(step_done, float(p1), cum_conf_val, remaining):
@@ -630,6 +713,8 @@ def _draft_block(
     eos_ids: set[int] | None = None,
     allow_tree: bool = False,
     h_cur_io_row: int | None = None,
+    ple_pref: _PLEPrefetcher | None = None,
+    ple_ctx_after_anchor: np.ndarray | None = None,
 ):
     """Run learned MTP drafting with multi-branch lookup gating, Mid-Tree SA-IS grafting, Dinkelbach stopping, and compact trees."""
     if (
@@ -650,6 +735,7 @@ def _draft_block(
                 short_cand=short_cand, short_gate_prob=short_gate_prob,
                 lookup_cands=lookup_cands, lookup_obj=lookup_obj,
                 graft_limit=graft_limit, eos_ids=eos_ids, allow_tree=allow_tree,
+                ple_pref=ple_pref, ple_ctx_after_anchor=ple_ctx_after_anchor,
             )
     draft_ids: list[int] = []
     draft_probs: list[mx.array] = []
@@ -1414,6 +1500,8 @@ def stream_qwen4(
     lookup: PromptLookup | None = None
     prev_cache_limit: int | None = None
     low_ram = 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES
+    active_ple_pref: _PLEPrefetcher | None = None
+    active_ple_after_anchor: np.ndarray | None = None
 
     def _cap_long_ctx_buffer_cache() -> None:
         nonlocal prev_cache_limit
@@ -1448,6 +1536,27 @@ def stream_qwen4(
         max_lookup_steps = 15
         if lookup:
             lookup.push([next_id])
+        ple_layers_m = getattr(model, "_ple_layers", ())
+        ple_pool_m = getattr(model, "_ple_pool", None)
+        ple_prefetch_ok = (
+            len(ple_layers_m) == 1
+            and ple_pool_m is not None
+            and not has_vision_or_3d
+            and os.environ.get("LAMQ_QWEN4_PREFETCH_PLE", "1") != "0"
+        )
+        ple_layer_0 = ple_layers_m[0] if ple_prefetch_ok else None
+
+        def _ensure_anchor_ple_prefetch() -> None:
+            nonlocal active_ple_pref, active_ple_after_anchor
+            if not ple_prefetch_ok or ple_layer_0 is None or active_ple_pref is not None:
+                return
+            if pending_df2_sync is not None:
+                do_rb_p, n_k_p, _, _, _ = pending_df2_sync
+                base_ctx = _post_rollback_ple_ctx(cache, ple_layer_0, n_k_p, do_rb_p)
+            else:
+                base_ctx = _post_rollback_ple_ctx(cache, ple_layer_0, 0, False)
+            active_ple_pref = _PLEPrefetcher(ple_layer_0, ple_pool_m)
+            active_ple_after_anchor = active_ple_pref.submit(base_ctx, next_id)
 
         while generated < max_tokens:
             _cap_long_ctx_buffer_cache()
@@ -1555,6 +1664,7 @@ def stream_qwen4(
                     k_d = len(draft_ids)
                     lookup_checks += 1
                 elif is_dflash2:
+                    _ensure_anchor_ple_prefetch()
                     lookup_steps = draft_steps
                     lookup_k7_streak = 0
                     lookup_cands = _build_multi_lookup_cands(min_len_floor=5)
@@ -1632,6 +1742,7 @@ def stream_qwen4(
                         lookup.reject_short()
                     k_d = len(draft_ids)
                 else:
+                    _ensure_anchor_ple_prefetch()
                     lookup_steps = draft_steps
                     lookup_k7_streak = 0
                     lookup_cands = _build_multi_lookup_cands(min_len_floor=(5 if sampling else 3))
@@ -1656,6 +1767,8 @@ def stream_qwen4(
                         eos_ids=eos,
                         allow_tree=allow_tree_verify,
                         h_cur_io_row=h_cur_io_row,
+                        ple_pref=active_ple_pref,
+                        ple_ctx_after_anchor=active_ple_after_anchor,
                     )
                     draft_steps_run = int(draft_meta.get("steps_run", 0))
                     spec_tree = draft_meta.get("spec_tree")
@@ -1760,6 +1873,9 @@ def stream_qwen4(
                 else:
                     v_in = None
                     verify_embs = None
+                round_ple_futs = active_ple_pref.futures if active_ple_pref is not None else None
+                active_ple_pref = None
+                active_ple_after_anchor = None
                 cache_sync_ok = False
                 verify_t0 = time.perf_counter()
                 if spec_tree is not None:
@@ -1768,6 +1884,7 @@ def stream_qwen4(
                             v_np, cache, spec_tree,
                             return_wide_hidden=wide,
                             skip_wide_copy=(native_mtp_eng is not None),
+                            prefetched_ple=round_ple_futs,
                         )
                     else:
                         v_logits, v_h = model(
@@ -1818,6 +1935,15 @@ def stream_qwen4(
                     n_keep_tree = len(commit_path)
                     if not hit_eos or cache_active:
                         if native_mtp_eng is not None:
+                            if not hit_eos and ple_prefetch_ok and ple_layer_0 is not None and ple_layer_0.layer_idx in cache.ple_ctx_hist:
+                                pch_t = cache.ple_ctx_hist[ple_layer_0.layer_idx]
+                                if isinstance(pch_t, tuple):
+                                    prev_c_t, ids_t = pch_t
+                                    ctx_len_t = ple_layer_0.cfg.ngram_size - 1
+                                    full_t = np.concatenate([prev_c_t, ids_t[:, commit_path]], axis=1)
+                                    next_ctx_t = np.ascontiguousarray(full_t[:, -ctx_len_t:], dtype=np.int64)
+                                    active_ple_pref = _PLEPrefetcher(ple_layer_0, ple_pool_m)
+                                    active_ple_after_anchor = active_ple_pref.submit(next_ctx_t, next_id)
                             d_kv.truncate(d_base + 1)
                             native_mtp_eng.mtp_sync_fast(
                                 cache,
@@ -1917,6 +2043,7 @@ def stream_qwen4(
                                 u_accept=u_acc, u_final=u_fin,
                                 record_hist=True, aux_layer_ids=drafter.target_layer_ids,
                                 skip_aux_copy=native_df2_io_aux,
+                                prefetched_ple=round_ple_futs,
                             )
                         else:
                             acc_s, n_m_s, v_h = native_v_eng.forward_verify_sampled(
@@ -1929,6 +2056,7 @@ def stream_qwen4(
                                 record_hist=True, return_hidden=True,
                                 return_wide_hidden=wide,
                                 skip_wide_copy=(native_mtp_eng is not None),
+                                prefetched_ple=round_ple_futs,
                             )
                         native_sampled_res = (acc_s, n_m_s)
                     elif is_dflash2:
@@ -1937,12 +2065,14 @@ def stream_qwen4(
                             v_np, cache, record_hist=True,
                             aux_layer_ids=drafter.target_layer_ids,
                             skip_aux_copy=native_df2_io_aux,
+                            prefetched_ple=round_ple_futs,
                         )
                     else:
                         native_verify_toks, v_h = native_v_eng.forward_verify_greedy(
                             v_np, cache, record_hist=True, return_hidden=True,
                             return_wide_hidden=wide,
                             skip_wide_copy=(native_mtp_eng is not None),
+                            prefetched_ple=round_ple_futs,
                         )
                     v_logits = None
                 else:
@@ -2137,6 +2267,7 @@ def stream_qwen4(
                 n_keep = n_match + 1
                 df2_drafter_only_fuse = (
                     is_dflash2
+                    and n_keep <= 8
                     and not native_df2_io_aux
                     and not has_vision_or_3d
                     and getattr(cache, "live_kv_mode", "off") == "off"
@@ -2165,6 +2296,11 @@ def stream_qwen4(
                     pending_df2_sync = (False, n_keep, start_pos, verify_ids, v_h)
                     h_cur = None
                 elif native_mtp_eng is not None:
+                    # Prefetch next anchor token's PLE row concurrently with 1.1 ms mtp_sync_fast!
+                    if ple_prefetch_ok and ple_layer_0 is not None and (max_tokens - generated) > 0:
+                        next_ctx_m = _post_rollback_ple_ctx(cache, ple_layer_0, n_keep, n_keep < len(verify_ids))
+                        active_ple_pref = _PLEPrefetcher(ple_layer_0, ple_pool_m)
+                        active_ple_after_anchor = active_ple_pref.submit(next_ctx_m, next_id)
                     if not from_history:
                         d_kv.truncate(d_base + 1)
                         upd_toks = verify_ids[1:n_keep]
@@ -2214,6 +2350,8 @@ def stream_qwen4(
                         sync_fn=(lambda: mx.eval(*d_kv.pending_arrays())) if ((wide and native_mtp_eng is None) or (is_dflash2 and pending_df2_sync is None)) else None,
                     )
     finally:
+        if active_ple_pref is not None:
+            active_ple_pref.cancel_pending()
         if pending_df2_sync is not None and cache_active:
             _flush_pending_df2_sync()
         if wide and d_kv is not None and d_kv.last_hidden is None and h_cur_io_row is not None and cache_active:

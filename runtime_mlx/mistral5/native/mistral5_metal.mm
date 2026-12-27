@@ -2504,9 +2504,14 @@ extern "C" int m5_mtp_step(
                 && eng->ps.p_cert5p1_seed_thresh != nil
                 && eng->ps.p_cert5p1_prep_refine != nil
             );
+            static const bool allow_mtp_c5_greedy_65k = []() {
+                const char *e = getenv("LAMQ_M5_MTP_C5_GREEDY");
+                return e && e[0] == '1';
+            }();
             const bool do_c5_greedy = (
                 c5_base
                 && score_mode == 1
+                && (dh.M > 65536u || allow_mtp_c5_greedy_65k)
                 && eng->ps.p_cert5p1_filter_t1_z != nil
                 && eng->ps.p_cert5p1_refine_f32 != nil
                 && eng->ps.p_cert5p1_top2_z_surv != nil

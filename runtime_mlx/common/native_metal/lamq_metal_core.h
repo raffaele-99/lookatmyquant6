@@ -214,6 +214,8 @@ struct LamqMetalContext {
     id<NSObject> queue4_obj = nil;        /* id<MTL4CommandQueue> */
     id<NSObject> alloc4_obj = nil;        /* id<MTL4CommandAllocator> */
     id<NSObject> cb4_obj = nil;           /* id<MTL4CommandBuffer> */
+    id<NSObject> alloc4_aux_obj = nil;    /* id<MTL4CommandAllocator> for overlapped CB0 */
+    id<NSObject> cb4_aux_obj = nil;       /* id<MTL4CommandBuffer> for overlapped CB0 */
     id<NSObject> arg_table4_obj = nil;    /* id<MTL4ArgumentTable> */
     id<NSObject> res_static_obj = nil;    /* id<MTLResidencySet> */
     id<NSObject> res_dynamic_obj = nil;   /* id<MTLResidencySet> */
@@ -297,14 +299,18 @@ static inline size_t lamq_align_up(size_t v, size_t align) {
 struct LamqMtl4Pass {
     LamqMetalContext *ctx = nullptr;
     bool use_mtl4 = false;
+    bool use_aux_cb = false;
     id<MTLCommandBuffer> cb3 = nil;
     id<MTLComputeCommandEncoder> enc3 = nil;
     id<NSObject> enc4_obj = nil;        /* id<MTL4ComputeCommandEncoder> */
     id<MTLComputePipelineState> cur_pso = nil;
+    uint64_t wait_before_commit_sig = 0;
     uint64_t async_sig = 0;
     double async_t0 = 0.0;
 
     bool begin(LamqMetalContext *c, bool prefer_mtl4 = true);
+    bool begin_aux(LamqMetalContext *c, bool prefer_mtl4 = true);
+    bool begin_chained(LamqMetalContext *c, uint64_t wait_sig, bool prefer_mtl4 = true);
     void set_pso(id<MTLComputePipelineState> p);
     void set_buf(NSUInteger idx, id<MTLBuffer> buf, NSUInteger offset = 0);
     void set_buf(NSUInteger idx, const LamqBufRef &r) { set_buf(idx, r.buf, r.offset); }
@@ -319,6 +325,7 @@ struct LamqMtl4Pass {
     int commit_async();
     int wait();
     int commit_and_wait();
+    void discard();
 };
 
 /* Direct MTLBuffer sampling & Leviathan verify entry points (for Qwen4 & Mistral 5 Nano internal GPU buffers,

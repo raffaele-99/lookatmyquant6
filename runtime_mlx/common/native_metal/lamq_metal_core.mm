@@ -244,6 +244,8 @@ bool LamqMtl4Pass::begin(LamqMetalContext *c, bool prefer_mtl4) {
     enc3 = nil;
     enc4_obj = nil;
     use_mtl4 = false;
+    use_aux_cb = false;
+    wait_before_commit_sig = 0;
     if (!c) return false;
     if (prefer_mtl4 && c->supports_metal4 && c->queue4_obj && c->alloc4_obj && c->cb4_obj && c->arg_table4_obj) {
         if (@available(macOS 26.0, *)) {
@@ -252,6 +254,75 @@ bool LamqMtl4Pass::begin(LamqMetalContext *c, bool prefer_mtl4) {
             id<MTL4ArgumentTable> argt = (id<MTL4ArgumentTable>)c->arg_table4_obj;
             [alloc reset];
             c->reset_uniforms();
+            [cb beginCommandBufferWithAllocator:alloc];
+            id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+            if (e) {
+                [e setArgumentTable:argt];
+                enc4_obj = e;
+                use_mtl4 = true;
+                return true;
+            }
+            [cb endCommandBuffer];
+        }
+    }
+    cb3 = [c->queue commandBufferWithUnretainedReferences];
+    if (!cb3) return false;
+    enc3 = [cb3 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    return enc3 != nil;
+}
+
+bool LamqMtl4Pass::begin_aux(LamqMetalContext *c, bool prefer_mtl4) {
+    ctx = c;
+    cur_pso = nil;
+    cb3 = nil;
+    enc3 = nil;
+    enc4_obj = nil;
+    use_mtl4 = false;
+    use_aux_cb = false;
+    wait_before_commit_sig = 0;
+    if (!c) return false;
+    if (prefer_mtl4 && c->supports_metal4 && c->queue4_obj && c->alloc4_aux_obj && c->cb4_aux_obj && c->arg_table4_obj) {
+        if (@available(macOS 26.0, *)) {
+            id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)c->alloc4_aux_obj;
+            id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)c->cb4_aux_obj;
+            id<MTL4ArgumentTable> argt = (id<MTL4ArgumentTable>)c->arg_table4_obj;
+            [alloc reset];
+            c->reset_uniforms();
+            [cb beginCommandBufferWithAllocator:alloc];
+            id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+            if (e) {
+                [e setArgumentTable:argt];
+                enc4_obj = e;
+                use_mtl4 = true;
+                use_aux_cb = true;
+                return true;
+            }
+            [cb endCommandBuffer];
+        }
+    }
+    cb3 = [c->queue commandBufferWithUnretainedReferences];
+    if (!cb3) return false;
+    enc3 = [cb3 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    return enc3 != nil;
+}
+
+bool LamqMtl4Pass::begin_chained(LamqMetalContext *c, uint64_t wait_sig, bool prefer_mtl4) {
+    ctx = c;
+    cur_pso = nil;
+    cb3 = nil;
+    enc3 = nil;
+    enc4_obj = nil;
+    use_mtl4 = false;
+    use_aux_cb = false;
+    wait_before_commit_sig = wait_sig;
+    if (!c) return false;
+    if (prefer_mtl4 && c->supports_metal4 && c->queue4_obj && c->alloc4_obj && c->cb4_obj && c->arg_table4_obj) {
+        if (@available(macOS 26.0, *)) {
+            id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)c->alloc4_obj;
+            id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)c->cb4_obj;
+            id<MTL4ArgumentTable> argt = (id<MTL4ArgumentTable>)c->arg_table4_obj;
+            [alloc reset];
+            // Do NOT reset uniform_buf here: the in-flight aux CB0 still reads uniforms [0..off0).
             [cb beginCommandBufferWithAllocator:alloc];
             id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
             if (e) {
@@ -402,9 +473,13 @@ int LamqMtl4Pass::commit_async() {
         if (@available(macOS 26.0, *)) {
             ctx->commit_residency_sets();
             [(id<MTL4ComputeCommandEncoder>)enc4_obj endEncoding];
-            id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)ctx->cb4_obj;
+            id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)(use_aux_cb ? ctx->cb4_aux_obj : ctx->cb4_obj);
             [cb endCommandBuffer];
             id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)ctx->queue4_obj;
+            if (wait_before_commit_sig != 0) {
+                [q waitForEvent:ctx->sync_event value:wait_before_commit_sig];
+                wait_before_commit_sig = 0;
+            }
             id<MTL4CommandBuffer> cbs[1] = {cb};
             async_t0 = lamq_now_ms();
             [q commit:cbs count:1];
@@ -417,6 +492,7 @@ int LamqMtl4Pass::commit_async() {
     [enc3 endEncoding];
     [cb3 commit];
     enc3 = nil;
+    wait_before_commit_sig = 0;
     return 0;
 }
 
@@ -440,6 +516,30 @@ int LamqMtl4Pass::commit_and_wait() {
     int rc = commit_async();
     if (rc != 0) return rc;
     return wait();
+}
+
+void LamqMtl4Pass::discard() {
+    if (use_mtl4) {
+        if (@available(macOS 26.0, *)) {
+            if (enc4_obj) {
+                [(id<MTL4ComputeCommandEncoder>)enc4_obj endEncoding];
+                enc4_obj = nil;
+                id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)(use_aux_cb ? ctx->cb4_aux_obj : ctx->cb4_obj);
+                [cb endCommandBuffer];
+            }
+            if (wait_before_commit_sig != 0) {
+                [ctx->sync_event waitUntilSignaledValue:wait_before_commit_sig timeoutMS:60000];
+                wait_before_commit_sig = 0;
+            }
+        }
+        return;
+    }
+    if (enc3) {
+        [enc3 endEncoding];
+        enc3 = nil;
+    }
+    cb3 = nil;
+    wait_before_commit_sig = 0;
 }
 
 int LamqMetalContext::compile_source(const char *lib_tag, const char *source_utf8, std::string &err_out) {
@@ -1149,6 +1249,8 @@ LamqMetalContext *lamq_metal_create(const char *archive_path) {
                 id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
                 id<MTL4CommandAllocator> a4 = [dev newCommandAllocator];
                 id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+                id<MTL4CommandAllocator> a4_aux = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb4_aux = [dev newCommandBuffer];
                 MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
                 atd.maxBufferBindCount = 31;
                 NSError *m4err = nil;
@@ -1161,10 +1263,12 @@ LamqMetalContext *lamq_metal_create(const char *archive_path) {
                 id<MTLResidencySet> rdyn = [dev newResidencySetWithDescriptor:drsd error:&m4err];
                 id<MTLSharedEvent> sev = [dev newSharedEvent];
                 id<MTLBuffer> ubuf = [dev newBufferWithLength:kUniformBufBytes options:MTLResourceStorageModeShared];
-                if (q4 && a4 && cb4 && argt && rstat && rdyn && sev && ubuf) {
+                if (q4 && a4 && cb4 && a4_aux && cb4_aux && argt && rstat && rdyn && sev && ubuf) {
                     ctx->queue4_obj = q4;
                     ctx->alloc4_obj = a4;
                     ctx->cb4_obj = cb4;
+                    ctx->alloc4_aux_obj = a4_aux;
+                    ctx->cb4_aux_obj = cb4_aux;
                     ctx->arg_table4_obj = argt;
                     ctx->res_static_obj = rstat;
                     ctx->res_dynamic_obj = rdyn;

@@ -517,6 +517,111 @@ class Qwen4DecoderLayerMLX:
         rows = self.ple_reader.lookup_rows(ng_ids).reshape(B, T, self.cfg.ple_embed_dim)
         return rows, prev_ctx, new_ctx
 
+    def read_ple_single(self, tok_id: int, ctx_arr: np.ndarray) -> np.ndarray:
+        """Read and decode one token's PLE row `[1, 1, ple_embed_dim]` given its exact `[1, ctx_len]` context."""
+        ids_np = np.array([[int(tok_id)]], dtype=np.int64)
+        ng_ids, _ = compute_qwen4_ngram_ids_np(
+            ids_np, ctx_arr, self.ple_mult, self.ple_vsizes, self.ple_offsets,
+            eos_token_id=self.cfg.eos_token_id, ngram_size=self.cfg.ngram_size, heads_per_ngram=self.cfg.heads_per_ngram,
+        )
+        return self.ple_reader.lookup_rows(ng_ids).reshape(1, 1, self.cfg.ple_embed_dim)
+
+    def read_ple_with_prefetched(
+        self,
+        input_ids_np: np.ndarray,
+        prev_ctx: np.ndarray | None,
+        prefetched: dict[tuple[bytes, int], Any] | None,
+        tree_plan: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Bit-exact PLE read reusing per-token prefetched futures and batching any remaining positions."""
+        if not prefetched or int(input_ids_np.shape[0]) != 1:
+            if tree_plan is not None:
+                return self.read_ple_tree(input_ids_np, prev_ctx, tree_plan)
+            return self.read_ple(input_ids_np, prev_ctx)
+        B, T = input_ids_np.shape
+        ngram_size = self.cfg.ngram_size
+        ctx_len = ngram_size - 1
+        eos_id = self.cfg.eos_token_id
+        if prev_ctx is None:
+            prev_ctx = np.full((1, ctx_len), eos_id, dtype=np.int64)
+        ids = np.asarray(input_ids_np, dtype=np.int64)
+        # Compute exact per-position context keys and check prefetched futures.
+        hits: list[tuple[int, Any]] = []
+        misses: list[int] = []
+        if tree_plan is None:
+            hist = np.concatenate([prev_ctx, ids], axis=1)
+            new_ctx = hist[:, -ctx_len:].copy()
+            for t in range(T):
+                ctx_t = np.ascontiguousarray(hist[:, t : t + ctx_len], dtype=np.int64)
+                fut = prefetched.get((ctx_t.tobytes(), int(ids[0, t])))
+                if fut is not None:
+                    hits.append((t, fut))
+                else:
+                    misses.append(t)
+        else:
+            parents: list[int] = tree_plan["parents"]
+            new_ctx = prev_ctx
+            for u in range(T):
+                ctx_u = np.empty((1, ctx_len), dtype=np.int64)
+                cur = parents[u]
+                for back in range(1, ctx_len + 1):
+                    if cur >= 0:
+                        ctx_u[0, ctx_len - back] = ids[0, cur]
+                        cur = parents[cur]
+                    else:
+                        hist_off = 1 - (cur + 1)  # cur == -1 -> 1 step before root
+                        idx_p = ctx_len - hist_off
+                        ctx_u[0, ctx_len - back] = prev_ctx[0, idx_p] if idx_p >= 0 else eos_id
+                        cur -= 1
+                fut = prefetched.get((ctx_u.tobytes(), int(ids[0, u])))
+                if fut is not None:
+                    hits.append((u, fut))
+                else:
+                    misses.append(u)
+        if not hits:
+            if tree_plan is not None:
+                return self.read_ple_tree(input_ids_np, prev_ctx, tree_plan)
+            return self.read_ple(input_ids_np, prev_ctx)
+        out = np.empty((1, T, self.cfg.ple_embed_dim), dtype=np.float32)
+        if misses:
+            # Compute exact n-gram IDs for all positions (microseconds) and batch-lookup ONLY missed rows!
+            if tree_plan is None:
+                ng_all, _ = compute_qwen4_ngram_ids_np(
+                    ids, prev_ctx, self.ple_mult, self.ple_vsizes, self.ple_offsets,
+                    eos_token_id=eos_id, ngram_size=ngram_size, heads_per_ngram=self.cfg.heads_per_ngram,
+                )
+            else:
+                parents = tree_plan["parents"]
+                hpn = self.cfg.heads_per_ngram
+                ng_all = np.empty((1, T, ctx_len * hpn), dtype=np.int64)
+                mixed = ids * self.ple_mult[0]
+                previous = None
+                for shift in range(1, ngram_size):
+                    earlier = np.empty((1, T), dtype=np.int64)
+                    for u in range(T):
+                        cur = u
+                        rem_hops = shift
+                        while rem_hops > 0 and cur >= 0:
+                            cur = parents[cur]
+                            rem_hops -= 1
+                        if cur >= 0:
+                            earlier[0, u] = ids[0, cur]
+                        else:
+                            back = 1 + rem_hops
+                            earlier[0, u] = prev_ctx[0, ctx_len - back] if back <= ctx_len else eos_id
+                    previous = earlier if previous is None else np.where(previous == eos_id, eos_id, earlier)
+                    mixed ^= previous * self.ple_mult[shift]
+                    heads = slice((shift - 1) * hpn, shift * hpn)
+                    out_h = ng_all[..., heads]
+                    np.remainder(mixed[..., None], self.ple_vsizes[heads], out=out_h)
+                    out_h += self.ple_offsets[heads]
+            miss_rows = self.ple_reader.lookup_rows(ng_all[:, misses, :]).reshape(1, len(misses), self.cfg.ple_embed_dim)
+            for k_m, pos in enumerate(misses):
+                out[0, pos] = miss_rows[0, k_m]
+        for pos, fut in hits:
+            out[0, pos] = fut.result()[0, 0]
+        return out, prev_ctx, new_ctx
+
     def read_ple_tree(self, input_ids_np: np.ndarray, prev_ctx: np.ndarray | None, tree_plan: dict[str, Any]):
         """Read and decode exact ancestor n-gram rows on CPU for a DFS-preorder `SpecTree`."""
         B, T = input_ids_np.shape

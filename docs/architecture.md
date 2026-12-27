@@ -156,9 +156,11 @@ Cold routed experts stream from read-only files into a 2-slot reusable staging r
 When `--gpu-expert-cache-mb` is positive, `SplitExpertsMLX` allocates a per-layer dynamic GPU LRU expert pool across all 40 layers. After prefill, `common/kkt_quota.py` reallocates per-layer cache budgets via Lagrange KKT multipliers toward high-miss layers. Initial GPU seeding and quota resizing read via `F_NOCACHE` descriptors so GPU experts never duplicate in OS cache. Multi-expert decode misses read through the 8-worker C11 priority `pread` pool (`common/pread_pool.py`). Under memory pressure, Exclusive Dual-FD routes warm Rank-2 experts through cached descriptors while bypassing Rank-3 experts. When storage latency exceeds 0.5 ms, an online rank-32 bilinear predictor (`common/lookahead.py`) prefetches next-layer cold misses. Pebbled prefill groups up to 2,048 tokens per MoE pass to halve cold reads. In-place MLX buffer donation overwrites evicted slots without copying full layer buffers. Setting the budget to `0` allocates zero dynamic GPU cache memory.
 
 The compact n-gram table maps hot buckets in `ple_ngram.bin` into read-only `mmap` with random-access hints.
+Small decode lookups split across worker threads at queue depth 16 to overlap page faults.
 During prefill batches, large cold tail buckets stream across worker threads via `F_NOCACHE` `pread` calls.
 This keeps unified memory flat at long context without polluting the OS page cache.
-A background worker prefetches Layer 1 n-gram lookups during decode.
+During native Metal 4 decode, Layer 0 executes in parallel with Layer 1 n-gram lookups via chained command buffers.
+MTP and `DFlash2` runs prefetch per-token n-gram rows on a background worker during drafting and sync.
 Chunked and pebbled split prefill compute the next chunk's n-gram rows ahead of Layer 1.
 
 #### Zero-Sync `SympQ-E8` Live KV Compression (`qwen4/live_kv.py`)
@@ -218,7 +220,8 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
   Router GEMV uses 4-simdgroup `BF12-Exact` blocks.
   Single-pass `Cert5p1` bounds prune `lm_head` for `B=1..8`.
 - On M5 and M6, `mpp_kernels.py` runs direct NAX `LM6` prefill with `128×8` tiling on `qkv_gate`.
-  Mixed MoE prefill pre-rotates token latents once per window, sorts buckets by rate, and decouples group evaluation from accumulation.
+  Mixed MoE prefill pre-rotates token latents once per window, sorts buckets by rate, and pipelines accumulation asynchronously.
+  High-occupancy MoE buckets use asymmetric `32×256` NAX tiles and a single-barrier vectorised 4096-point Hadamard transform.
   Zero-copy strided `bfloat4` convolution and `bfloat4` residual writes remove intermediate prefill buffer copies.
 - `_arena_ring.c` and `arena_ring.py` manage zero-copy slot admission, eight priority `pread` workers, and stall-weighted layer quotas.
   Priority-0 cold misses coalesce adjacent file runs via `preadv`, and Priority-1 reads sort by offset with `F_RDADVISE` hints.
@@ -233,6 +236,7 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
   Zero-`tg_x` `32×128` NAX8 `LM6` kernels accelerate `T>=5` spine verification alongside fused NAX DSA indexer histograms.
   Opt-in native Metal 4 DFS tree verification runs GDP stack replay and in-place DSA tail compaction in one command buffer.
   The pinned MTP engine supports both `mtp_rtr2` and MXFP4 `mtp_stock` drafters in one command buffer.
+  Greedy 65K draft scoring runs directly inside that command buffer without fallback passes.
   Disable this path with `LAMQ_M5_NATIVE_METAL=0`.
 
 #### Verification and KV State
