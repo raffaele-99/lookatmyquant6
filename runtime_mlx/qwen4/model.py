@@ -200,8 +200,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         self._native_engine: Any = None
         self._native_checked: bool = False
         self._repack_config: tuple[int, int, int] = (
-            int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "8")),
-            int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "6")),
+            int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "6")),
+            int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "5")),
             int(os.environ.get("LAMQ_QWEN4_REPACK_HEAD", "0")),
         )
         self.manifest = json.loads((self.packed_dir / "manifest.json").read_text())
@@ -650,6 +650,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
     ):
         if logits_mode not in ("all", "last", "none"):
             raise ValueError("logits_mode must be 'all', 'last', or 'none'")
+        if cache is not None:
+            cache.flush_deferred_gdn()
         B, T = input_ids.shape
         if ids_np is None:
             ids_np = np.array(input_ids, dtype=np.int64)

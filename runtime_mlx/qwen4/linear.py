@@ -646,6 +646,7 @@ class PackedQwen4LMHeadMLX:
         self._draft_cfg: tuple[int, int, mx.array] | None = None
         self._draft_ids_np: np.ndarray | None = None
         self._repacked_q: tuple[mx.array, mx.array, mx.array, int] | None = None
+        self._pre_q6: Any = None
         self._cert4p1: Cert4p1TailMLX | None = None
         st = mx.load(str(packed_dir / "head_packed.safetensors"))
         self.buckets: list[dict[str, Any]] = []
@@ -762,6 +763,34 @@ class PackedQwen4LMHeadMLX:
         if tail_buckets:
             prefix_rows = int(sum(int(b["m"]) for b in prefix_buckets))
             self._cert4p1 = Cert4p1TailMLX(tail_buckets, luts["lm5"], full_order, prefix_rows)
+            use_pre_q6 = (
+                os.environ.get("LAMQ_QWEN4_CERT4P1_PRE_Q6", "1").strip().lower() not in ("0", "false", "no", "off")
+                and len(self._fast_groups) == 2
+                and self._fast_groups[0]["kind"] == "single"
+                and self._fast_groups[1]["kind"] == "stage"
+                and prefix_rows >= 4096
+                and (self.D % 64) == 0
+            )
+            if use_pre_q6:
+                from ..common.repack import RepackedQLinearMLX
+
+                g1 = self._fast_groups[1]
+                w_parts = [self._fast_groups[0]["bucket"]["dense"].astype(mx.bfloat16)]
+                w_st = g1["stage"].dequant_f16().astype(mx.float32)
+                s_in_mat = g1["s_in"]
+                off_r = 0
+                for bi_idx, br in enumerate(g1["bucket_rows"]):
+                    wb = _rot_apply_vec(w_st[off_r : off_r + br], s_in_mat[bi_idx], transpose=True).astype(mx.bfloat16)
+                    mx.eval(wb)
+                    w_parts.append(wb)
+                    off_r += br
+                del w_st
+                w_pre = mx.concatenate(w_parts, axis=0)
+                del w_parts
+                wq, sc, bi = mx.quantize(w_pre, group_size=64, bits=6)
+                del w_pre
+                mx.eval(wq, sc, bi)
+                self._pre_q6 = RepackedQLinearMLX(wq, sc, bi, 6, prefix_rows, self.D)
         mx.eval(self.inv_perm)
 
         def _build_draft_cfg(n_bk: int) -> tuple[int, int, mx.array, np.ndarray] | None:

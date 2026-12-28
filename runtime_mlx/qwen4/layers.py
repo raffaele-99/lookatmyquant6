@@ -118,9 +118,9 @@ class Qwen4GatedResidualMLX:
             return
 
         sub_base = prefix.split(f"layers.{layer_idx}.")[-1]
-        hc_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "8"))
-        self._hc_bits = hc_bits if hc_bits in (6, 8) else 8
-        build_stage = hc_bits not in (6, 8)
+        hc_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "6"))
+        self._hc_bits = hc_bits if hc_bits in (4, 5, 6, 8) else 6
+        build_stage = hc_bits not in (4, 5, 6, 8)
         dn = _make_packed_linear(
             layer_idx, f"{sub_base}.input_mix_weight_down", layer_tensors, layer_meta, steering, luts, fast_luts,
             build_stage=build_stage,
@@ -130,7 +130,7 @@ class Qwen4GatedResidualMLX:
             build_stage=build_stage,
         )
         # Repack real-size (>=256) HC down+inject & up (including rtr5 and native MTP) into native Metal 4 quantized_matmul
-        if hc_bits in (6, 8) and _can_repack_linear_mlx(dn) and _can_repack_linear_mlx(up):
+        if hc_bits in (4, 5, 6, 8) and _can_repack_linear_mlx(dn) and _can_repack_linear_mlx(up):
             self._down_m = dn.m
             self._dn_q8 = _repack_packed_linear_to_mlx_q8(dn, extra_rows_bf16=self.block_inject, bits=self._hc_bits)
             self._up_q8 = _repack_packed_linear_to_mlx_q8(up, bits=self._hc_bits)
@@ -204,7 +204,7 @@ class Qwen4DecoderLayerMLX:
         self.cfg = cfg
         self.layer_type = cfg.layer_types[layer_idx]
         pref = prefix or f"model.language_model.layers.{layer_idx}"
-        dense_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "6"))
+        dense_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "5"))
 
         self.attn_hc = Qwen4GatedResidualMLX(
             f"{pref}.attn_hyper_connection", layer_idx, layer_tensors, layer_meta, steering, luts, fast_luts, cfg, use_combine=True,
@@ -246,7 +246,7 @@ class Qwen4DecoderLayerMLX:
             layer_idx, "ple.value_proj", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
         )
         # Only one layer carries PLE (~16M params -> +4MB at Q8), keep Q8 for near-zero error.
-        rep_ple_k = _maybe_repack_linear_mlx(self.ple_key_proj, bits=8) if dense_bits in (6, 8) else None
+        rep_ple_k = _maybe_repack_linear_mlx(self.ple_key_proj, bits=8) if dense_bits in (4, 5, 6, 8) else None
         if rep_ple_k is not None:
             self.ple_key_proj = rep_ple_k
             self.ple_value_proj._ensure_stage()
@@ -284,7 +284,7 @@ class Qwen4DecoderLayerMLX:
         )
         self.out_proj = _make_packed_linear(
             layer_idx, "linear_attn.out_proj", layer_tensors, layer_meta, steering, luts, fast_luts,
-            build_stage=(dense_bits not in (6, 8)),
+            build_stage=(dense_bits not in (4, 5, 6, 8)),
         )
         self._qkvz_w: mx.array | None = None
         self._qkvz_split = 0
@@ -320,7 +320,7 @@ class Qwen4DecoderLayerMLX:
                 )
             self.in_proj_qkv = None
             self.in_proj_z = None
-            if dense_bits in (6, 8):
+            if dense_bits in (4, 5, 6, 8):
                 rep_out = _maybe_repack_linear_mlx(self.out_proj, bits=dense_bits)
                 if rep_out is not None:
                     self.out_proj = rep_out
@@ -328,7 +328,7 @@ class Qwen4DecoderLayerMLX:
                     self.out_proj._ensure_stage()
             if isinstance(self.out_proj, PackedQwen4LinearMLX):
                 self.out_proj.try_pack_bf12()
-        elif dense_bits in (6, 8):
+        elif dense_bits in (4, 5, 6, 8):
             rep_qkvz = _maybe_repack_fused_mlx([self.in_proj_qkv, self.in_proj_z], bits=dense_bits)
             if rep_qkvz is not None:
                 self.qkvz_fused = rep_qkvz
@@ -363,6 +363,7 @@ class Qwen4DecoderLayerMLX:
         self.key_dim = self.cfg.linear_num_key_heads * self.cfg.linear_key_head_dim
         self.val_dim = self.cfg.linear_num_value_heads * self.cfg.linear_value_head_dim
         self._kv_idx_w = None
+        self._kv_idx_q8: _RepackedQLinearMLX | None = None
         self._kv_idx_splits = (0, 0)
         self._idx_qk_w = None
 
@@ -382,9 +383,9 @@ class Qwen4DecoderLayerMLX:
         )
         self.o_proj = _make_packed_linear(
             layer_idx, "self_attn.o_proj", layer_tensors, layer_meta, steering, luts, fast_luts,
-            build_stage=(dense_bits not in (6, 8)),
+            build_stage=(dense_bits not in (4, 5, 6, 8)),
         )
-        if dense_bits in (6, 8):
+        if dense_bits in (4, 5, 6, 8):
             rep_q = _maybe_repack_linear_mlx(self.q_proj, bits=dense_bits)
             if rep_q is not None:
                 self.q_proj = rep_q
@@ -406,6 +407,7 @@ class Qwen4DecoderLayerMLX:
         self.idx_q_norm = attn_weight("indexer.q_layernorm")
         self.idx_k_norm = attn_weight("indexer.k_layernorm")
         self._kv_idx_w: mx.array | None = None
+        self._kv_idx_q8: _RepackedQLinearMLX | None = None
         self._kv_idx_splits: tuple[int, int] = (0, 0)
         self._idx_qk_w: mx.array | None = idx_qk_w
 
@@ -444,9 +446,18 @@ class Qwen4DecoderLayerMLX:
         if can_fuse_kv_idx:
             if isinstance(self.q_proj, PackedQwen4LinearMLX):
                 self.q_proj._ensure_stage()
-            self._kv_idx_w = mx.concatenate([self.k_proj.codes, self.v_proj.codes, idx_qk_w], axis=0)
+            kv_idx_w = mx.concatenate([self.k_proj.codes, self.v_proj.codes, idx_qk_w], axis=0)
             self._kv_idx_splits = (self.k_proj.m, self.k_proj.m + self.v_proj.m)
-            mx.eval(self._kv_idx_w)
+            repack_kvidx = os.environ.get("LAMQ_QWEN4_REPACK_KVIDX", "1").strip().lower() not in ("0", "false", "no", "off")
+            if repack_kvidx and int(kv_idx_w.shape[0]) >= 1024 and int(kv_idx_w.shape[1]) >= 1024 and (int(kv_idx_w.shape[1]) % 64) == 0:
+                wq, sc, bi = mx.quantize(kv_idx_w.astype(mx.bfloat16), group_size=64, bits=8)
+                mx.eval(wq, sc, bi)
+                self._kv_idx_q8 = _RepackedQLinearMLX(wq, sc, bi, 8, int(kv_idx_w.shape[0]), int(kv_idx_w.shape[1]))
+                self._kv_idx_w = None
+                del kv_idx_w
+            else:
+                self._kv_idx_w = kv_idx_w
+                mx.eval(self._kv_idx_w)
             self._idx_qk_w = None
             self.k_proj = None
             self.v_proj = None
@@ -1099,7 +1110,12 @@ class Qwen4DecoderLayerMLX:
     ) -> mx.array | None:
         """Full QSA sparse/dense attention block on `x[B, T, H]` -> `[B, T, H]`."""
         B, T, _ = x.shape
-        if self._kv_idx_w is not None:
+        if self._kv_idx_q8 is not None:
+            q_raw = None if cache_only else self.q_proj(x)
+            kv_idx = self._kv_idx_q8(x)
+            s0, s1 = self._kv_idx_splits
+            k_raw, v_raw, iqk = kv_idx[..., :s0], kv_idx[..., s0:s1], kv_idx[..., s1:]
+        elif self._kv_idx_w is not None:
             q_raw = None if cache_only else self.q_proj(x)
             kv_idx = _steering_linear(x, self._kv_idx_w)
             s0, s1 = self._kv_idx_splits

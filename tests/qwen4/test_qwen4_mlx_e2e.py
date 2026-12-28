@@ -476,7 +476,7 @@ def test_qwen4_native_mtp_greedy_and_sampled_speculation(
         plain_tokens = [
             tok
             for chunk in stream_qwen4(
-                model, prompt, max_tokens=12, temp=0.0, eos_ids={255},
+                model, prompt, max_tokens=12, temp=0.0, eos_ids={-1},
             )
             for tok in chunk
         ]
@@ -488,7 +488,7 @@ def test_qwen4_native_mtp_greedy_and_sampled_speculation(
             mtp_tokens = [
                 tok
                 for chunk in stream_qwen4(
-                    model, prompt, max_tokens=12, temp=0.0, eos_ids={255},
+                    model, prompt, max_tokens=12, temp=0.0, eos_ids={-1},
                     drafter=drafter, draft_steps=draft_steps, stats_out=stats,
                 )
                 for tok in chunk
@@ -826,6 +826,9 @@ def test_qwen4_hot_and_post_gen_cache_multiturn_parity(
     use_mtp: bool,
 ) -> None:
     target_dir, mtp_dir = synthetic_qwen4_dirs
+    # Pin Q8 HC on this tiny synthetic H=128 model so bf16 prefill-vs-decode matmul order
+    # does not flip a random-Gaussian argmax tie while testing hot prompt-cache rewinding.
+    monkeypatch.setenv("LAMQ_QWEN4_REPACK_HC", "8")
     model = Qwen4MLXModel(target_dir, kv_mode=kv_mode)
     try:
         drafter = load_qwen4_drafter_mlx(mtp_dir, model) if use_mtp else None
@@ -1015,6 +1018,9 @@ def test_qwen4_multi_checkpoint_late_divergence_rollback_parity(
     use_mtp: bool,
 ) -> None:
     target_dir, mtp_dir = synthetic_qwen4_dirs
+    # Pin Q8 HC on this tiny synthetic H=128 model so bf16 prefill-vs-decode matmul order
+    # does not flip a random-Gaussian argmax tie while testing hot prompt-cache rewinding.
+    monkeypatch.setenv("LAMQ_QWEN4_REPACK_HC", "8")
     model = Qwen4MLXModel(target_dir, kv_mode=kv_mode)
     try:
         drafter = load_qwen4_drafter_mlx(mtp_dir, model) if use_mtp else None

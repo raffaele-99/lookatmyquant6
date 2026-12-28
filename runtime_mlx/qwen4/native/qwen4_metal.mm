@@ -244,6 +244,30 @@ struct Q4Dims {
     uint32_t a, b, c, d;
 };
 
+struct Q4GdnCfg {
+    uint32_t T;
+    uint32_t flags;
+    uint32_t write_off;
+    uint32_t n_pending;
+    uint32_t pend[4];
+};
+
+static inline Q4GdnCfg q4_make_gdn_cfg(
+    uint32_t T, uint32_t flags, uint32_t write_off, uint32_t n_pending, const uint8_t *pend_slots
+) {
+    Q4GdnCfg c{};
+    c.T = T;
+    c.flags = flags;
+    c.write_off = write_off;
+    c.n_pending = n_pending;
+    if (pend_slots) {
+        for (uint32_t i = 0u; i < n_pending && i < 16u; ++i) {
+            c.pend[i >> 2u] |= ((uint32_t)pend_slots[i] << ((i & 3u) * 8u));
+        }
+    }
+    return c;
+}
+
 struct Q4BoundLinear {
     int32_t kind = Q4_LIN_NONE;
     uint32_t M = 0, K = 0, aux = 0;
@@ -311,6 +335,7 @@ struct Q4BoundLayer {
     Q4BoundLinear qsa_q_proj;
     Q4BoundLinear qsa_o_proj;
     LamqBufRef qsa_kv_idx_w{nil, 0, 0};
+    Q4BoundLinear qsa_kv_idx_lin;
     LamqBufRef qsa_q_norm{nil, 0, 0};
     LamqBufRef qsa_k_norm{nil, 0, 0};
     LamqBufRef qsa_idx_q_norm{nil, 0, 0};
@@ -357,6 +382,7 @@ struct Q4BoundLMHead {
     LamqBufRef tail_mat_ends{nil, 0, 0};
     LamqBufRef top_to_vocab{nil, 0, 0};
     LamqBufRef tail_to_vocab{nil, 0, 0};
+    Q4BoundLinear pre_q6;
 };
 
 // Scratch Arena Offsets (bump-allocated inside ONE static MTLBuffer!)
@@ -389,7 +415,7 @@ struct Q4ScratchLayout {
             off = lamq_align_up(off + std::max<size_t>(bytes, 256u), 256u);
             return cur;
         };
-        constexpr uint32_t TMAX = 8u;
+        constexpr uint32_t TMAX = 16u;
         h_a = alloc(TMAX * 8192u * 2u);
         h_b = alloc(TMAX * 8192u * 2u);
         h_norm = alloc(TMAX * 8192u * 2u);
@@ -416,8 +442,8 @@ struct Q4ScratchLayout {
         q_rot = alloc(16u * TMAX * 256u * 2u);
         gate = alloc(TMAX * 4096u * 2u);
         iq_rot = alloc(TMAX * 4u * 128u * 2u);
-        o_part = alloc(8u * 16u * TMAX * 256u * 4u);
-        lse_part = alloc(8u * 16u * TMAX * 4u);
+        o_part = alloc(16u * 16u * TMAX * 256u * 4u);
+        lse_part = alloc(16u * 16u * TMAX * 4u);
         attn_gated = alloc(TMAX * 4096u * 2u);
         group_ids = alloc(TMAX * 512u * 4u);
         max_groups_cap = std::max<uint32_t>(max_groups, 1024u);
@@ -432,7 +458,7 @@ struct Q4ScratchLayout {
         r_eids = alloc(TMAX * 8u * 4u);
         r_topw = alloc(TMAX * 8u * 4u);
         moe_plan = alloc(520u * 4u);
-        moe_f456_plan = alloc((48u + 12u * 256u) * 4u);
+        moe_f456_plan = alloc((48u + 12u * 512u) * 4u);
         xr_gu = alloc(TMAX * 2048u * 2u);
         gu_out = alloc(TMAX * 8u * 1024u * 4u);
         xr_dn = alloc(TMAX * 8u * 512u * 2u);
@@ -443,14 +469,14 @@ struct Q4ScratchLayout {
         lm_xr = alloc((size_t)std::max<uint32_t>(n_mats, 1u) * TMAX * 2048u * 2u);
         lm_xr_tail = alloc((size_t)std::max<uint32_t>(tail_n_mats, 1u) * TMAX * 2048u * 2u);
         lm_y0 = alloc((size_t)TMAX * std::max<uint32_t>(m0, 1u) * 4u);
-        lm_y1 = alloc((size_t)TMAX * std::max<uint32_t>(m1, 1u) * 4u);
-        cert_x_norm = alloc(64u * 4u);
+        lm_y1 = alloc((size_t)TMAX * std::max<uint32_t>(m0 + m1, 1u) * 4u);
+        cert_x_norm = alloc((size_t)std::max<uint32_t>(tail_n_mats, 8u) * TMAX * 4u);
         cert_pre_vals = alloc(TMAX * 64u * 4u);
         cert_pre_ids = alloc(TMAX * 64u * 4u);
         cert_thresh = alloc(TMAX * 4u);
         cert_surv_vals = alloc(TMAX * 2048u * 4u);
         cert_surv_ids = alloc(TMAX * 2048u * 4u);
-        cert_surv_cnt = alloc(64u);
+        cert_surv_cnt = alloc(128u);
         cert_cand_list = alloc(262144u * 8u);
         mtp_en = alloc(TMAX * 2048u * 2u);
         mtp_hn = alloc(4u * TMAX * 2048u * 2u);
@@ -485,13 +511,13 @@ struct Q4RollbackLayout {
     size_t ple_prev_conv = 0, ple_gvn_hist = 0;
     size_t qsa_prev_ring = 0, qsa_ik_hist = 0;
     size_t gdn_conv_stride = 3u * 8192u * 2u;
-    size_t gdn_qkv_stride = 8u * 8192u * 2u;
-    size_t gdn_x_stride = 8u * 8192u * 4u;
-    size_t gdn_ab_stride = 8u * 64u * 2u;
+    size_t gdn_qkv_stride = 16u * 8192u * 2u;
+    size_t gdn_x_stride = 32u * 8192u * 4u;
+    size_t gdn_ab_stride = 32u * 64u * 2u;
     size_t ple_conv_stride = 9u * 8192u * 2u;
-    size_t ple_gvn_stride = 8u * 8192u * 2u;
+    size_t ple_gvn_stride = 16u * 8192u * 2u;
     size_t qsa_ring_stride = 16u * 128u * 2u;
-    size_t qsa_ik_stride = 8u * 128u * 2u;
+    size_t qsa_ik_stride = 16u * 128u * 2u;
     size_t total_bytes = 0;
 
     void build(uint32_t n_gdn, uint32_t n_ple, uint32_t n_qsa, uint32_t raw_ring) {
@@ -501,7 +527,7 @@ struct Q4RollbackLayout {
             off = lamq_align_up(off + std::max<size_t>(bytes, 256u), 256u);
             return cur;
         };
-        qsa_ring_stride = (size_t)std::max<uint32_t>(raw_ring, 8u) * 128u * 2u;
+        qsa_ring_stride = (size_t)std::max<uint32_t>(raw_ring, 16u) * 128u * 2u;
         gdn_prev_conv = alloc((size_t)std::max<uint32_t>(n_gdn, 1u) * gdn_conv_stride);
         gdn_qkv_hist = alloc((size_t)std::max<uint32_t>(n_gdn, 1u) * gdn_qkv_stride);
         gdn_x_hist = alloc((size_t)std::max<uint32_t>(n_gdn, 1u) * gdn_x_stride);
@@ -522,6 +548,7 @@ struct Q4BoundMTP {
     Q4BoundLinear fc_hid;
     Q4BoundLayer layer;
     Q4BoundHC final_mixer;
+    Q4BoundLinear kv_idx_lin;
     uint32_t draft_stage_mats = 0;
     uint32_t draft_stage_rows = 0;
     uint32_t draft_tail_mats = 0;
@@ -610,19 +637,19 @@ struct Q4NativeEngine {
 
     // Split-pack staging buffers (allocated lazily ONLY when is_split != 0!)
     static constexpr size_t kSplitPlanAOff      = 0u;
-    static constexpr size_t kSplitSubSlotsAOff  = 12288u;
-    static constexpr size_t kSplitSubEidsAOff   = 12544u;
-    static constexpr size_t kSplitPlanBOff      = 16384u;
-    static constexpr size_t kSplitSubSlotsBOff  = 28672u;
-    static constexpr size_t kSplitSubEidsBOff   = 28928u;
-    static constexpr size_t kSplitColdGuCoffOff = 29184u;
-    static constexpr size_t kSplitColdGuSoffOff = 30208u;
-    static constexpr size_t kSplitColdDnCoffOff = 31232u;
-    static constexpr size_t kSplitColdDnSoffOff = 32256u;
-    static constexpr size_t kSplitColdSignOff   = 33280u;
-    static constexpr size_t kSplitPlanCOff      = 40960u;
-    static constexpr size_t kSplitSubSlotsCOff  = 53248u;
-    static constexpr size_t kSplitSubEidsCOff   = 53504u;
+    static constexpr size_t kSplitSubSlotsAOff  = 18432u;
+    static constexpr size_t kSplitSubEidsAOff   = 18688u;
+    static constexpr size_t kSplitPlanBOff      = 24576u;
+    static constexpr size_t kSplitSubSlotsBOff  = 43008u;
+    static constexpr size_t kSplitSubEidsBOff   = 43264u;
+    static constexpr size_t kSplitColdGuCoffOff = 45056u;
+    static constexpr size_t kSplitColdGuSoffOff = 46080u;
+    static constexpr size_t kSplitColdDnCoffOff = 47104u;
+    static constexpr size_t kSplitColdDnSoffOff = 48128u;
+    static constexpr size_t kSplitColdSignOff   = 49152u;
+    static constexpr size_t kSplitPlanCOff      = 57344u;
+    static constexpr size_t kSplitSubSlotsCOff  = 75776u;
+    static constexpr size_t kSplitSubEidsCOff   = 76032u;
     id<MTLBuffer> split_meta_buf = nil;
     id<MTLBuffer> cold_stage_buf = nil;
     size_t cold_stage_cap = 0;
@@ -639,7 +666,7 @@ struct Q4NativeEngine {
     size_t io_x_off = 0, io_ple_off = 0, io_logits_off = 0, io_wide_off = 0, io_final_off = 0, io_aux_off = 0;
     size_t io_amx_ids_off = 0, io_amx_vals_off = 0, io_amx_pids_off = 0, io_amx_pvals_off = 0;
     size_t io_topk_ids_off = 0, io_topk_probs_off = 0, io_cert_qcnt_off = 0, io_cert_ovf_off = 0;
-    size_t io_split_eids_off = 0;
+    size_t io_split_eids_off = 0, io_mtp_anchor_qr_off = 0;
     size_t io_cap = 0;
 
     // Track static residency allocations for replaceable drafters (removed cleanly on rebind/destroy)
@@ -657,14 +684,25 @@ struct Q4NativeEngine {
     }
 
     // Cached PSOs for hot dispatch (zero hash-map lookups per layer!)
-    id<MTLComputePipelineState> p_q8[8] = {nil}, p_q8_sk[8] = {nil}, p_q6[8] = {nil}, p_q4[8] = {nil};
+    id<MTLComputePipelineState> p_q8[8] = {nil}, p_q8_sk[8] = {nil}, p_q6[8] = {nil}, p_q6_sk[8] = {nil}, p_q6_lm[8] = {nil}, p_q5[8] = {nil}, p_q5_sk[8] = {nil}, p_q5_lm[8] = {nil}, p_q4[8] = {nil}, p_q4_wk[8] = {nil};
     id<MTLComputePipelineState> p_bf16[8] = {nil}, p_fp16[8] = {nil}, p_bf12[8] = {nil};
-    id<MTLComputePipelineState> p_nax_bf16 = nil, p_nax_q8 = nil, p_nax_q6 = nil, p_nax_q4 = nil;
-    id<MTLComputePipelineState> p_nax8_bf16 = nil, p_nax8_q8 = nil, p_nax8_q6 = nil, p_nax8_q4 = nil;
-    uint32_t nax8_min_T = 8u;
+    id<MTLComputePipelineState> p_nax_bf16 = nil, p_nax_q8 = nil, p_nax_q6 = nil, p_nax_q6_bn32 = nil, p_nax_q5 = nil, p_nax_q5_bn32 = nil, p_nax_q4 = nil;
+    id<MTLComputePipelineState> p_nax8_bf16 = nil, p_nax8_q8 = nil, p_nax8_q6 = nil, p_nax8_q6_bn32 = nil, p_nax8_q5 = nil, p_nax8_q5_bn32 = nil, p_nax8_q4 = nil;
+    id<MTLComputePipelineState> p_nax8_q6_lm_bn32 = nil, p_nax_q6_lm_bn32 = nil;
+    uint32_t nax8_min_T = 9u;
+    uint32_t nax8_q6_min_T = 9u;
+    uint32_t nax8_q5_min_T = 6u;
+    uint32_t cert_nax_min_T = 9u;
+    bool moe_nobar = false;
+    bool mtp_pre_only = false;
+    bool mtp_coarse_hi4 = true;
+    uint32_t mtp_coarse_k_steps = 2u; // 2 -> K=512 (12.6 MB, 100.0% top-20 recall at z=3.5), 4 -> K=1024
+    float mtp_coarse_z = 3.5f;
     id<MTLComputePipelineState> p_lm_bf16[8] = {nil}, p_lm_fp16[8] = {nil};
     id<MTLComputePipelineState> p_router_f32[8] = {nil}, p_router_bf16[8] = {nil};
     id<MTLComputePipelineState> p_hc_upmix_q8[8] = {nil};
+    id<MTLComputePipelineState> p_hc_upmix_q6[8] = {nil};
+    id<MTLComputePipelineState> p_hc_upmix_q4[8] = {nil};
     id<MTLComputePipelineState> p_argmax = nil, p_argmax_part = nil, p_argmax_reduce = nil;
     id<MTLComputePipelineState> p_rht2048 = nil, p_rht2048_multi = nil, p_swiglu_rht512 = nil;
     id<MTLComputePipelineState> p_embed_tile = nil, p_ple_gate = nil, p_ple_conv = nil, p_ple_rb = nil;
@@ -678,6 +716,8 @@ struct Q4NativeEngine {
     id<MTLComputePipelineState> p_qsa_kv_store[3] = {nil}; // 0:bf16, 1:q8, 2:q4
     id<MTLComputePipelineState> p_qsa_score = nil, p_qsa_topk = nil;
     id<MTLComputePipelineState> p_qsa_dense_sdpa[3] = {nil}, p_qsa_sparse_sdpa[3] = {nil};
+    id<MTLComputePipelineState> p_qsa_dense_sdpa_sgm[3] = {nil}, p_qsa_sparse_sdpa_sgm[3] = {nil};
+    id<MTLComputePipelineState> p_qsa_dense_sdpa_m[3][3] = {{nil}}; // [kv_idx_mode][TB-2: 0=m2, 1=m3, 2=m4]
     id<MTLComputePipelineState> p_qsa_merge_gate = nil;
     id<MTLComputePipelineState> p_router_top8 = nil, p_router_top8_plan_f456 = nil, p_sh_swiglu = nil, p_moe_reduce = nil;
     id<MTLComputePipelineState> p_moe_reduce_hc_combine_norm = nil;
@@ -690,7 +730,9 @@ struct Q4NativeEngine {
     id<MTLComputePipelineState> p_mtp_pre_norm = nil, p_mtp_fc_add_norm = nil;
     id<MTLComputePipelineState> p_concat_logits = nil, p_top2_prob = nil;
     id<MTLComputePipelineState> p_cert_x_norm = nil, p_cert_prefix_topk = nil;
-    id<MTLComputePipelineState> p_cert_filter[8] = {nil}, p_cert_prep_refine = nil, p_cert_refine = nil, p_cert_full[8] = {nil};
+    id<MTLComputePipelineState> p_cert_filter[8] = {nil}, p_mtp_coarse_filter[4] = {nil};
+    id<MTLComputePipelineState> p_nax8_cert4p1_filter = nil;
+    id<MTLComputePipelineState> p_cert_prep_refine = nil, p_cert_refine = nil, p_cert_full[8] = {nil};
     id<MTLComputePipelineState> p_cert_scatter_pre = nil, p_cert_merge = nil;
 
     bool cache_psos() {
@@ -700,7 +742,13 @@ struct Q4NativeEngine {
             std::snprintf(buf, sizeof(buf), "lamq_q8_g64_t%u_bf16", t); p_q8[t - 1] = get(buf);
             std::snprintf(buf, sizeof(buf), "lamq_q8_g64_sk_t%u_bf16", t); p_q8_sk[t - 1] = get(buf);
             std::snprintf(buf, sizeof(buf), "lamq_q6_g64_t%u_bf16", t); p_q6[t - 1] = get(buf);
+            std::snprintf(buf, sizeof(buf), "lamq_q6_g64_sk_t%u_bf16", t); p_q6_sk[t - 1] = get(buf);
+            std::snprintf(buf, sizeof(buf), "lamq_q6_g64_lm_t%u_f32", t); p_q6_lm[t - 1] = get(buf);
+            std::snprintf(buf, sizeof(buf), "lamq_q5_g64_t%u_bf16", t); p_q5[t - 1] = get(buf);
+            std::snprintf(buf, sizeof(buf), "lamq_q5_g64_sk_t%u_bf16", t); p_q5_sk[t - 1] = get(buf);
+            std::snprintf(buf, sizeof(buf), "lamq_q5_g64_lm_t%u_f32", t); p_q5_lm[t - 1] = get(buf);
             std::snprintf(buf, sizeof(buf), "lamq_q4_g64_t%u_bf16", t); p_q4[t - 1] = get(buf);
+            std::snprintf(buf, sizeof(buf), "lamq_q4_g64_wk_t%u_bf16", t); p_q4_wk[t - 1] = get(buf);
             std::snprintf(buf, sizeof(buf), "lamq_bf16_t%u_bf16", t); p_bf16[t - 1] = get(buf);
             std::snprintf(buf, sizeof(buf), "lamq_fp16_t%u_bf16", t); p_fp16[t - 1] = get(buf);
             std::snprintf(buf, sizeof(buf), "lamq_bf12_t%u_bf16", t); p_bf12[t - 1] = get(buf);
@@ -709,25 +757,68 @@ struct Q4NativeEngine {
             std::snprintf(buf, sizeof(buf), "q4_router_f32_t%u", t); p_router_f32[t - 1] = get(buf);
             std::snprintf(buf, sizeof(buf), "q4_router_bf16_t%u", t); p_router_bf16[t - 1] = get(buf);
             std::snprintf(buf, sizeof(buf), "q4_hc_up_mix_q8_t%u", t); p_hc_upmix_q8[t - 1] = get(buf);
+            std::snprintf(buf, sizeof(buf), "q4_hc_up_mix_q6_t%u", t); p_hc_upmix_q6[t - 1] = get(buf);
             std::snprintf(buf, sizeof(buf), "q4_cert4p1_filter_t%u_f32", t); p_cert_filter[t - 1] = get(buf);
             std::snprintf(buf, sizeof(buf), "q4_cert4p1_full_t%u_f32", t); p_cert_full[t - 1] = get(buf);
-            if (!p_q8[t - 1] || !p_q8_sk[t - 1] || !p_q6[t - 1] || !p_q4[t - 1] || !p_bf16[t - 1] || !p_fp16[t - 1] ||
+            if (!p_q8[t - 1] || !p_q8_sk[t - 1] || !p_q6[t - 1] || !p_q6_sk[t - 1] || !p_q6_lm[t - 1] || !p_q5[t - 1] || !p_q5_sk[t - 1] || !p_q5_lm[t - 1] || !p_q4[t - 1] || !p_bf16[t - 1] || !p_fp16[t - 1] ||
                 !p_bf12[t - 1] || !p_lm_bf16[t - 1] || !p_lm_fp16[t - 1] || !p_router_f32[t - 1] ||
-                !p_router_bf16[t - 1] || !p_hc_upmix_q8[t - 1] || !p_cert_filter[t - 1] || !p_cert_full[t - 1]) {
+                !p_router_bf16[t - 1] || !p_hc_upmix_q8[t - 1] || !p_hc_upmix_q6[t - 1] || !p_cert_filter[t - 1] || !p_cert_full[t - 1]) {
                 return false;
             }
         }
         p_nax_bf16 = get("lamq_nax_bf16_gemm");
         p_nax_q8 = get("lamq_nax_q8_g64_gemm");
         p_nax_q6 = get("lamq_nax_q6_g64_gemm");
+        p_nax_q6_bn32 = get("lamq_nax_q6_g64_bn32_gemm");
+        p_nax_q5 = get("lamq_nax_q5_g64_gemm");
+        p_nax_q5_bn32 = get("lamq_nax_q5_g64_bn32_gemm");
         p_nax_q4 = get("lamq_nax_q4_g64_gemm");
         p_nax8_bf16 = get("lamq_nax8_bf16_gemm");
         p_nax8_q8 = get("lamq_nax8_q8_g64_gemm");
         p_nax8_q6 = get("lamq_nax8_q6_g64_gemm");
+        p_nax8_q6_bn32 = get("lamq_nax8_q6_g64_bn32_gemm");
+        p_nax8_q5 = get("lamq_nax8_q5_g64_gemm");
+        p_nax8_q5_bn32 = get("lamq_nax8_q5_g64_bn32_gemm");
         p_nax8_q4 = get("lamq_nax8_q4_g64_gemm");
+        p_nax8_q6_lm_bn32 = get("lamq_nax8_q6_g64_lm_bn32_f32");
+        p_nax_q6_lm_bn32 = get("lamq_nax_q6_g64_lm_bn32_f32");
         if (const char *env_nax = std::getenv("LAMQ_Q4_NAX8_MIN_T")) {
             int v = std::atoi(env_nax);
             if (v > 0) nax8_min_T = (uint32_t)v;
+        }
+        if (const char *env_q6 = std::getenv("LAMQ_Q4_NAX8_Q6_MIN_T")) {
+            int v = std::atoi(env_q6);
+            if (v > 0) nax8_q6_min_T = (uint32_t)v;
+        }
+        if (const char *env_q5 = std::getenv("LAMQ_Q4_NAX8_Q5_MIN_T")) {
+            int v = std::atoi(env_q5);
+            if (v > 0) nax8_q5_min_T = (uint32_t)v;
+        }
+        if (const char *env_cn = std::getenv("LAMQ_Q4_CERT_NAX_MIN_T")) {
+            int v = std::atoi(env_cn);
+            if (v > 0) cert_nax_min_T = (uint32_t)v;
+        }
+        if (const char *env_mb = std::getenv("LAMQ_Q4_MOE_NOBAR")) {
+            moe_nobar = (std::atoi(env_mb) != 0);
+        }
+        if (const char *env_mp = std::getenv("LAMQ_Q4_MTP_PRE_ONLY")) {
+            mtp_pre_only = (std::atoi(env_mp) != 0);
+        }
+        for (uint32_t t = 1u; t <= 8u; ++t) {
+            std::snprintf(buf, sizeof(buf), "q4_hc_up_mix_q4_t%u", t);
+            p_hc_upmix_q4[t - 1u] = get(buf);
+        }
+        p_nax8_cert4p1_filter = get("q4_nax8_cert4p1_filter_f32");
+        if (const char *env_mc = std::getenv("LAMQ_Q4_MTP_COARSE_HI4")) {
+            mtp_coarse_hi4 = (std::atoi(env_mc) != 0);
+        }
+        if (const char *env_mk = std::getenv("LAMQ_Q4_MTP_COARSE_U32")) {
+            int v = std::atoi(env_mk);
+            if (v == 64 || v == 128) mtp_coarse_k_steps = (uint32_t)(v / 32);
+        }
+        if (const char *env_mz = std::getenv("LAMQ_Q4_MTP_COARSE_Z")) {
+            float v = (float)std::atof(env_mz);
+            if (v > 0.5f && v < 20.0f) mtp_coarse_z = v;
         }
         p_argmax = get("lamq_argmax_f32");
         p_argmax_part = get("lamq_argmax_part_f32");
@@ -769,6 +860,21 @@ struct Q4NativeEngine {
         p_qsa_dense_sdpa[0] = get("q4_qsa_dense_sdpa_splitk_bf16");
         p_qsa_dense_sdpa[1] = get("q4_qsa_dense_sdpa_splitk_q8");
         p_qsa_dense_sdpa[2] = get("q4_qsa_dense_sdpa_splitk_q4");
+        p_qsa_dense_sdpa_sgm[0] = get("q4_qsa_dense_sdpa_sgm_bf16");
+        p_qsa_dense_sdpa_sgm[1] = get("q4_qsa_dense_sdpa_sgm_q8");
+        p_qsa_dense_sdpa_sgm[2] = get("q4_qsa_dense_sdpa_sgm_q4");
+        p_qsa_sparse_sdpa_sgm[0] = get("q4_qsa_sparse_sdpa_sgm_bf16");
+        p_qsa_sparse_sdpa_sgm[1] = get("q4_qsa_sparse_sdpa_sgm_q8");
+        p_qsa_sparse_sdpa_sgm[2] = get("q4_qsa_sparse_sdpa_sgm_q4");
+        {
+            static const char *kKvTag[3] = {"bf16", "q8", "q4"};
+            for (uint32_t km = 0u; km < 3u; ++km) {
+                for (uint32_t tb = 2u; tb <= 4u; ++tb) {
+                    std::snprintf(buf, sizeof(buf), "q4_qsa_dense_sdpa_m%u_%s", tb, kKvTag[km]);
+                    p_qsa_dense_sdpa_m[km][tb - 2u] = get(buf);
+                }
+            }
+        }
         p_qsa_sparse_sdpa[0] = get("q4_qsa_sparse_sdpa_splitk_bf16");
         p_qsa_sparse_sdpa[1] = get("q4_qsa_sparse_sdpa_splitk_q8");
         p_qsa_sparse_sdpa[2] = get("q4_qsa_sparse_sdpa_splitk_q4");
@@ -793,6 +899,10 @@ struct Q4NativeEngine {
         p_top2_prob = get("lamq_top2_prob_f32");
         p_cert_x_norm = get("q4_cert4p1_x_norm_f16");
         p_cert_prefix_topk = get("q4_cert4p1_prefix_topk_f32");
+        for (uint32_t t = 1u; t <= 4u; ++t) {
+            std::snprintf(buf, sizeof(buf), "q4_mtp_cert4p1_coarse_filter_t%u_f32", t);
+            p_mtp_coarse_filter[t - 1u] = get(buf);
+        }
         p_cert_prep_refine = get("q4_cert4p1_prep_refine");
         p_cert_refine = get("q4_cert4p1_refine_f32");
         p_cert_scatter_pre = get("q4_cert4p1_scatter_prefix_f32");
@@ -833,21 +943,22 @@ struct Q4NativeEngine {
             off = lamq_align_up(off + std::max<size_t>(bytes, 256u), 256u);
             return cur;
         };
-        io_x_off = alloc(8u * 2048u * 2u);
-        io_ple_off = alloc(8u * 2048u * 2u);
-        io_wide_off = alloc(8u * 8192u * 2u);
-        io_final_off = alloc(8u * 2048u * 2u);
-        io_aux_off = alloc((size_t)8u * max_aux_slots * 2048u * 2u);
-        io_amx_ids_off = alloc(64u);
-        io_amx_vals_off = alloc(64u);
-        io_amx_pids_off = alloc(8u * 64u * 4u);
-        io_amx_pvals_off = alloc(8u * 64u * 4u);
-        io_topk_ids_off = alloc(8u * 64u * 4u);
-        io_topk_probs_off = alloc(8u * 64u * 4u);
-        io_cert_qcnt_off = alloc(64u);
-        io_cert_ovf_off = alloc(64u);
-        io_split_eids_off = alloc(256u);
-        io_logits_off = alloc((size_t)8u * std::max<uint32_t>(vocab_size, 1u) * 4u);
+        io_x_off = alloc(16u * 2048u * 2u);
+        io_ple_off = alloc(16u * 2048u * 2u);
+        io_wide_off = alloc(16u * 8192u * 2u);
+        io_final_off = alloc(16u * 2048u * 2u);
+        io_aux_off = alloc((size_t)16u * max_aux_slots * 2048u * 2u);
+        io_amx_ids_off = alloc(128u);
+        io_amx_vals_off = alloc(128u);
+        io_amx_pids_off = alloc(16u * 64u * 4u);
+        io_amx_pvals_off = alloc(16u * 64u * 4u);
+        io_topk_ids_off = alloc(16u * 64u * 4u);
+        io_topk_probs_off = alloc(16u * 64u * 4u);
+        io_cert_qcnt_off = alloc(128u);
+        io_cert_ovf_off = alloc(16u * 64u);
+        io_split_eids_off = alloc(512u);
+        io_mtp_anchor_qr_off = alloc(16u * 256u * 2u);
+        io_logits_off = alloc((size_t)16u * std::max<uint32_t>(vocab_size, 1u) * 4u);
         const size_t aligned = lamq_align_up(off, 16384u);
         if (io_buf != nil && io_cap >= aligned) return io_buf;
         if (io_buf != nil) ctx->remove_resident_static(io_buf);
@@ -859,7 +970,7 @@ struct Q4NativeEngine {
 
     id<MTLBuffer> ensure_split_meta() {
         if (split_meta_buf != nil) return split_meta_buf;
-        split_meta_buf = [ctx->device newBufferWithLength:65536u options:MTLResourceStorageModeShared];
+        split_meta_buf = [ctx->device newBufferWithLength:98304u options:MTLResourceStorageModeShared];
         if (split_meta_buf != nil) ctx->ensure_resident_static(split_meta_buf);
         return split_meta_buf;
     }
@@ -1098,16 +1209,44 @@ struct Q4NativeEngine {
         id<MTLBuffer> x_buf, NSUInteger x_off,
         id<MTLBuffer> y_buf, NSUInteger y_off
     ) const {
-        const uint32_t ti = T - 1u;
-        const NSUInteger ntg = (lin.M + 7u) / 8u;
         Q4Dims dims{T, lin.M, lin.K, lin.aux};
-        // Metal 4 NAX (mpp::tensor_ops::matmul2d): use BM=8 tile for T=nax8_min_T..8 (zero wasted
-        // rows at T=8!), BM=16 tile for T>=16, and register-streaming SIMD GEMV for T < nax8_min_T.
+        // Metal 4 NAX BN=32 double-buffered Q5/Q6 GEMM (4 threads/row, 10-12 KiB SRAM):
+        // Handles T in [nax8_q5_min_T..16] in ONE shot!
+        if (ctx->supports_metal4 && lin.kind == Q4_LIN_Q5 && T >= nax8_q5_min_T && lin.M >= 1024u && lin.K >= 512u && (lin.K & 63u) == 0u) {
+            id<MTLComputePipelineState> st = (T <= 8u) ? p_nax8_q5_bn32 : p_nax_q5_bn32;
+            if (st != nil) {
+                pass.set_pso(st);
+                pass.set_buf(0, x_buf, x_off);
+                pass.set_buf(1, lin.w0);
+                pass.set_buf(2, lin.w1);
+                pass.set_buf(3, lin.w2);
+                pass.set_buf(4, y_buf, y_off);
+                pass.set_bytes(5, &dims, sizeof(dims));
+                pass.dispatch_tgs(MTLSizeMake((lin.M + 31u) / 32u, (T <= 8u) ? 1u : ((T + 15u) / 16u), 1), MTLSizeMake(128, 1, 1));
+                return;
+            }
+        }
+        if (ctx->supports_metal4 && lin.kind == Q4_LIN_Q6 && ((T >= nax8_q6_min_T && T <= 8u && lin.M >= 4096u) || (T >= 9u && lin.M >= 1024u)) &&
+            lin.K >= 512u && (lin.K & 63u) == 0u) {
+            id<MTLComputePipelineState> st = (T <= 8u) ? p_nax8_q6_bn32 : p_nax_q6_bn32;
+            if (st != nil) {
+                pass.set_pso(st);
+                pass.set_buf(0, x_buf, x_off);
+                pass.set_buf(1, lin.w0);
+                pass.set_buf(2, lin.w1);
+                pass.set_buf(3, lin.w2);
+                pass.set_buf(4, y_buf, y_off);
+                pass.set_bytes(5, &dims, sizeof(dims));
+                pass.dispatch_tgs(MTLSizeMake((lin.M + 31u) / 32u, (T <= 8u) ? 1u : ((T + 15u) / 16u), 1), MTLSizeMake(128, 1, 1));
+                return;
+            }
+        }
         if (ctx->supports_metal4 && T >= nax8_min_T && lin.M >= 1024u && lin.K >= 512u && (lin.K & 63u) == 0u) {
             const bool use8 = (T <= 8u);
             const NSUInteger ty = use8 ? ((T + 7u) / 8u) : ((T + 15u) / 16u);
             id<MTLComputePipelineState> st_q8 = use8 ? p_nax8_q8 : p_nax_q8;
-            id<MTLComputePipelineState> st_q6 = use8 ? p_nax8_q6 : p_nax_q6;
+            id<MTLComputePipelineState> st_q6 = use8 ? ((p_nax8_q6_bn32 != nil && lin.M >= 4096u) ? p_nax8_q6_bn32 : p_nax8_q6) : (p_nax_q6_bn32 != nil ? p_nax_q6_bn32 : p_nax_q6);
+            id<MTLComputePipelineState> st_q5 = use8 ? (p_nax8_q5_bn32 != nil ? p_nax8_q5_bn32 : p_nax8_q5) : (p_nax_q5_bn32 != nil ? p_nax_q5_bn32 : p_nax_q5);
             id<MTLComputePipelineState> st_q4 = use8 ? p_nax8_q4 : p_nax_q4;
             id<MTLComputePipelineState> st_bf = use8 ? p_nax8_bf16 : p_nax_bf16;
             if (lin.kind == Q4_LIN_Q8 && st_q8 != nil) {
@@ -1122,6 +1261,7 @@ struct Q4NativeEngine {
                 return;
             }
             if (lin.kind == Q4_LIN_Q6 && st_q6 != nil) {
+                const bool use_bn32 = (st_q6 == p_nax8_q6_bn32 || st_q6 == p_nax_q6_bn32);
                 pass.set_pso(st_q6);
                 pass.set_buf(0, x_buf, x_off);
                 pass.set_buf(1, lin.w0);
@@ -1129,7 +1269,19 @@ struct Q4NativeEngine {
                 pass.set_buf(3, lin.w2);
                 pass.set_buf(4, y_buf, y_off);
                 pass.set_bytes(5, &dims, sizeof(dims));
-                pass.dispatch_tgs(MTLSizeMake((lin.M + 63u) / 64u, ty, 1), MTLSizeMake(128, 1, 1));
+                pass.dispatch_tgs(MTLSizeMake(use_bn32 ? ((lin.M + 31u) / 32u) : ((lin.M + 63u) / 64u), ty, 1), MTLSizeMake(128, 1, 1));
+                return;
+            }
+            if (lin.kind == Q4_LIN_Q5 && st_q5 != nil) {
+                const bool use_bn32 = (st_q5 == p_nax8_q5_bn32 || st_q5 == p_nax_q5_bn32);
+                pass.set_pso(st_q5);
+                pass.set_buf(0, x_buf, x_off);
+                pass.set_buf(1, lin.w0);
+                pass.set_buf(2, lin.w1);
+                pass.set_buf(3, lin.w2);
+                pass.set_buf(4, y_buf, y_off);
+                pass.set_bytes(5, &dims, sizeof(dims));
+                pass.dispatch_tgs(MTLSizeMake(use_bn32 ? ((lin.M + 31u) / 32u) : ((lin.M + 63u) / 64u), ty, 1), MTLSizeMake(128, 1, 1));
                 return;
             }
             if (lin.kind == Q4_LIN_Q4 && st_q4 != nil) {
@@ -1153,37 +1305,92 @@ struct Q4NativeEngine {
                 return;
             }
         }
-        if (lin.kind == Q4_LIN_Q8 || lin.kind == Q4_LIN_Q6 || lin.kind == Q4_LIN_Q4) {
-            const bool use_widek_q8 = (lin.kind == Q4_LIN_Q8 && lin.K >= 4096u && (lin.K & 511u) == 0u && lin.M <= 1024u);
-            id<MTLComputePipelineState> st = use_widek_q8 ? p_q8_sk[ti]
-                                           : (lin.kind == Q4_LIN_Q8) ? p_q8[ti]
-                                           : (lin.kind == Q4_LIN_Q6) ? p_q6[ti] : p_q4[ti];
-            pass.set_pso(st);
-            pass.set_buf(0, x_buf, x_off);
-            pass.set_buf(1, lin.w0);
-            pass.set_buf(2, lin.w1);
-            pass.set_buf(3, lin.w2);
-            pass.set_buf(4, y_buf, y_off);
-            pass.set_bytes(5, &dims, sizeof(dims));
-            pass.dispatch_tgs(MTLSizeMake(use_widek_q8 ? ((lin.M + 3u) / 4u) : ntg, 1, 1), MTLSizeMake(128, 1, 1));
-        } else if (lin.kind == Q4_LIN_BF16 || lin.kind == Q4_LIN_FP16) {
-            id<MTLComputePipelineState> st = (lin.kind == Q4_LIN_BF16) ? p_bf16[ti] : p_fp16[ti];
-            pass.set_pso(st);
-            pass.set_buf(0, x_buf, x_off);
-            pass.set_buf(1, lin.w0);
-            pass.set_buf(2, y_buf, y_off);
-            pass.set_bytes(3, &dims, sizeof(dims));
+        const NSUInteger ntg = (lin.M + 7u) / 8u;
+        for (uint32_t t0 = 0u; t0 < T; t0 += 8u) {
+            const uint32_t tc = std::min<uint32_t>(8u, T - t0);
+            const uint32_t ti = tc - 1u;
+            const NSUInteger xo = x_off + (NSUInteger)t0 * lin.K * 2u;
+            const NSUInteger yo = y_off + (NSUInteger)t0 * lin.M * 2u;
+            Q4Dims dc{tc, lin.M, lin.K, lin.aux};
+            if (lin.kind == Q4_LIN_Q8 || lin.kind == Q4_LIN_Q6 || lin.kind == Q4_LIN_Q5 || lin.kind == Q4_LIN_Q4) {
+                const bool use_widek_q8 = (lin.kind == Q4_LIN_Q8 && lin.K >= 4096u && (lin.K & 511u) == 0u && lin.M <= 1024u);
+                const bool use_widek_q6 = (lin.kind == Q4_LIN_Q6 && lin.K >= 4096u && (lin.K & 511u) == 0u && lin.M <= 2048u);
+                const bool use_widek_q5 = (lin.kind == Q4_LIN_Q5 && lin.K >= 4096u && (lin.K & 511u) == 0u && lin.M <= 2048u);
+                const bool use_widek_q4 = (lin.kind == Q4_LIN_Q4 && lin.K >= 1024u && (lin.K & 511u) == 0u && p_q4_wk[ti] != nil);
+                id<MTLComputePipelineState> st = use_widek_q8 ? p_q8_sk[ti]
+                                               : use_widek_q6 ? p_q6_sk[ti]
+                                               : use_widek_q5 ? p_q5_sk[ti]
+                                               : use_widek_q4 ? p_q4_wk[ti]
+                                               : (lin.kind == Q4_LIN_Q8) ? p_q8[ti]
+                                               : (lin.kind == Q4_LIN_Q6) ? p_q6[ti]
+                                               : (lin.kind == Q4_LIN_Q5) ? p_q5[ti] : p_q4[ti];
+                pass.set_pso(st);
+                pass.set_buf(0, x_buf, xo);
+                pass.set_buf(1, lin.w0);
+                pass.set_buf(2, lin.w1);
+                pass.set_buf(3, lin.w2);
+                pass.set_buf(4, y_buf, yo);
+                pass.set_bytes(5, &dc, sizeof(dc));
+                pass.dispatch_tgs(MTLSizeMake((use_widek_q8 || use_widek_q6 || use_widek_q5) ? ((lin.M + 3u) / 4u) : ntg, 1, 1), MTLSizeMake(128, 1, 1));
+            } else if (lin.kind == Q4_LIN_BF16 || lin.kind == Q4_LIN_FP16) {
+                id<MTLComputePipelineState> st = (lin.kind == Q4_LIN_BF16) ? p_bf16[ti] : p_fp16[ti];
+                pass.set_pso(st);
+                pass.set_buf(0, x_buf, xo);
+                pass.set_buf(1, lin.w0);
+                pass.set_buf(2, y_buf, yo);
+                pass.set_bytes(3, &dc, sizeof(dc));
+                pass.dispatch_tgs(MTLSizeMake(ntg, 1, 1), MTLSizeMake(128, 1, 1));
+            } else if (lin.kind == Q4_LIN_BF12) {
+                pass.set_pso(p_bf12[ti]);
+                pass.set_buf(0, x_buf, xo);
+                pass.set_buf(1, lin.w0);
+                pass.set_buf(2, lin.w1);
+                pass.set_buf(3, lin.w2);
+                pass.set_buf(4, lin.w3);
+                pass.set_buf(5, y_buf, yo);
+                pass.set_bytes(6, &dc, sizeof(dc));
+                pass.dispatch_tgs(MTLSizeMake((lin.M + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
+            }
+        }
+    }
+
+    void encode_bf16_raw(
+        LamqMtl4Pass &pass,
+        const LamqBufRef &w_buf,
+        uint32_t T,
+        uint32_t M,
+        uint32_t K,
+        id<MTLBuffer> x_buf, NSUInteger x_off,
+        id<MTLBuffer> y_buf, NSUInteger y_off
+    ) const {
+        const NSUInteger ntg = (M + 7u) / 8u;
+        for (uint32_t t0 = 0u; t0 < T; t0 += 8u) {
+            const uint32_t tc = std::min<uint32_t>(8u, T - t0);
+            Q4Dims d{tc, M, K, 0u};
+            pass.set_pso(p_bf16[tc - 1u]);
+            pass.set_buf(0, x_buf, x_off + (NSUInteger)t0 * K * 2u);
+            pass.set_buf(1, w_buf);
+            pass.set_buf(2, y_buf, y_off + (NSUInteger)t0 * M * 2u);
+            pass.set_bytes(3, &d, sizeof(d));
             pass.dispatch_tgs(MTLSizeMake(ntg, 1, 1), MTLSizeMake(128, 1, 1));
-        } else if (lin.kind == Q4_LIN_BF12) {
-            pass.set_pso(p_bf12[ti]);
-            pass.set_buf(0, x_buf, x_off);
-            pass.set_buf(1, lin.w0);
-            pass.set_buf(2, lin.w1);
-            pass.set_buf(3, lin.w2);
-            pass.set_buf(4, lin.w3);
-            pass.set_buf(5, y_buf, y_off);
-            pass.set_bytes(6, &dims, sizeof(dims));
-            pass.dispatch_tgs(MTLSizeMake((lin.M + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
+        }
+    }
+
+    void encode_router(
+        LamqMtl4Pass &pass,
+        const LamqBufRef &router_w,
+        bool is_bf16,
+        uint32_t T,
+        id<MTLBuffer> x_buf, NSUInteger x_off,
+        id<MTLBuffer> y_buf, NSUInteger y_off
+    ) const {
+        for (uint32_t t0 = 0u; t0 < T; t0 += 8u) {
+            const uint32_t tc = std::min<uint32_t>(8u, T - t0);
+            pass.set_pso(is_bf16 ? p_router_bf16[tc - 1u] : p_router_f32[tc - 1u]);
+            pass.set_buf(0, x_buf, x_off + (NSUInteger)t0 * 2048u * 2u);
+            pass.set_buf(1, router_w);
+            pass.set_buf(2, y_buf, y_off + (NSUInteger)t0 * 256u * 4u);
+            pass.dispatch_tgs(MTLSizeMake(64, 1, 1), MTLSizeMake(128, 1, 1));
         }
     }
 
@@ -1198,28 +1405,29 @@ struct Q4NativeEngine {
     ) const {
         encode_linear(pass, hc.dn, T, sb, h_norm_off, sb, scr.hc_dn);
         if (hc.use_combine && hc.separate_inject) {
-            Q4Dims d{T, 4u, 8192u, 0u};
-            pass.set_pso(p_bf16[T - 1u]);
-            pass.set_buf(0, sb, h_norm_off);
-            pass.set_buf(1, hc.block_inject);
-            pass.set_buf(2, sb, scr.hc_inj_raw);
-            pass.set_bytes(3, &d, sizeof(d));
-            pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
+            encode_bf16_raw(pass, hc.block_inject, T, 4u, 8192u, sb, h_norm_off, sb, scr.hc_inj_raw);
         }
         pass.barrier();
 
-        if (hc.up.kind == Q4_LIN_Q8 && hc.down_m == 256u && hc.up.M == 8192u && hc.up.K == 256u && !hc.separate_inject) {
+        if ((hc.up.kind == Q4_LIN_Q8 || hc.up.kind == Q4_LIN_Q6 ||
+             (hc.up.kind == Q4_LIN_Q4 && p_hc_upmix_q4[0] != nil)) &&
+            hc.down_m == 256u && hc.up.M == 8192u && hc.up.K == 256u && !hc.separate_inject) {
             Q4Dims cfg{hc.dn.M, hc.use_combine, 0u, 0u};
-            pass.set_pso(p_hc_upmix_q8[T - 1u]);
-            pass.set_buf(0, sb, scr.hc_dn);
-            pass.set_buf(1, hc.up.w0);
-            pass.set_buf(2, hc.up.w1);
-            pass.set_buf(3, hc.up.w2);
-            pass.set_buf(4, sb, h_norm_off);
-            pass.set_buf(5, sb, out_mixed_off);
-            pass.set_buf(6, sb, out_inj_off);
-            pass.set_bytes(7, &cfg, sizeof(cfg));
-            pass.dispatch_tgs(MTLSizeMake(256, 1, 1), MTLSizeMake(128, 1, 1));
+            const NSUInteger ntg = (hc.up.kind == Q4_LIN_Q6 || hc.up.kind == Q4_LIN_Q4) ? 128u : 256u;
+            for (uint32_t t0 = 0u; t0 < T; t0 += 8u) {
+                const uint32_t tc = std::min<uint32_t>(8u, T - t0);
+                pass.set_pso((hc.up.kind == Q4_LIN_Q4) ? p_hc_upmix_q4[tc - 1u]
+                            : (hc.up.kind == Q4_LIN_Q6) ? p_hc_upmix_q6[tc - 1u] : p_hc_upmix_q8[tc - 1u]);
+                pass.set_buf(0, sb, scr.hc_dn + (NSUInteger)t0 * hc.dn.M * 2u);
+                pass.set_buf(1, hc.up.w0);
+                pass.set_buf(2, hc.up.w1);
+                pass.set_buf(3, hc.up.w2);
+                pass.set_buf(4, sb, h_norm_off + (NSUInteger)t0 * 8192u * 2u);
+                pass.set_buf(5, sb, out_mixed_off + (NSUInteger)t0 * 2048u * 2u);
+                pass.set_buf(6, sb, out_inj_off + (NSUInteger)t0 * 4u * 2u);
+                pass.set_bytes(7, &cfg, sizeof(cfg));
+                pass.dispatch_tgs(MTLSizeMake(ntg, 1, 1), MTLSizeMake(128, 1, 1));
+            }
             return;
         }
 
@@ -1271,7 +1479,7 @@ struct Q4NativeEngine {
         for (uint32_t k = 0u; k < 3u; ++k) {
             if ((side.f456_mask & (1u << k)) == 0u) continue;
             // rtr4 (k == 2) uses an 8 KiB LUT that fits inside L1 alongside rtr3 -> skip 80 barriers/fwd!
-            if (dispatched_any && k < 2u) pass.barrier();
+            if (dispatched_any && k < 2u && !moe_nobar) pass.barrier();
             const uint32_t s1 = slot_base + k;
             pass.set_pso(is_gu ? p_moe_gu_t1[k] : p_moe_dn_t1[k]);
             pass.set_buf(0, sb, x_off);
@@ -1280,13 +1488,13 @@ struct Q4NativeEngine {
             pass.set_buf(3, side.exp_code_off);
             pass.set_buf(4, side.exp_scale_off);
             pass.set_buf(5, side.luts[4u + k]);
-            pass.set_buf(6, sb, scr.moe_f456_plan + 192u + (NSUInteger)s1 * 1024u);
+            pass.set_buf(6, sb, scr.moe_f456_plan + 192u + (NSUInteger)s1 * 2048u);
             pass.set_buf(7, sb, y_off);
             pass.dispatch_indirect(sb, scr.moe_f456_plan + (NSUInteger)s1 * 16u, MTLSizeMake(256, 1, 1));
             if (T > 1u) {
                 const uint32_t sm = 6u + s1;
                 pass.set_pso(is_gu ? p_moe_gu_g[k] : p_moe_dn_g[k]);
-                pass.set_buf(6, sb, scr.moe_f456_plan + 192u + (NSUInteger)sm * 1024u);
+                pass.set_buf(6, sb, scr.moe_f456_plan + 192u + (NSUInteger)sm * 2048u);
                 pass.dispatch_indirect(sb, scr.moe_f456_plan + (NSUInteger)sm * 16u, MTLSizeMake(128, 1, 1));
             }
             dispatched_any = true;
@@ -1361,91 +1569,227 @@ struct Q4NativeEngine {
         NSUInteger q_ids_off,
         id<MTLBuffer> q_probs_buf,
         NSUInteger q_probs_off,
-        bool encode_df2_hsel = false
+        bool encode_df2_hsel = false,
+        bool use_mtp_coarse = false,
+        uint32_t out_slot = 0u,
+        NSUInteger ovf_off_override = 0u
     ) const {
         const auto &bh = lm_head;
-        {
-            Q4Dims d{T_lm, bh.m0, 2048u, 0u};
-            pass.set_pso(bh.b0_is_bf16 ? p_lm_bf16[T_lm - 1u] : p_lm_fp16[T_lm - 1u]);
-            pass.set_buf(0, sb, hf_off);
-            pass.set_buf(1, bh.b0_dense);
-            pass.set_buf(2, sb, scr.lm_y0);
-            pass.set_bytes(3, &d, sizeof(d));
-            pass.dispatch_tgs(MTLSizeMake((bh.m0 + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
-        }
-        {
-            Q4Dims d{T_lm, 0u, 0u, 0u};
-            pass.set_pso(p_rht2048_multi);
-            pass.set_buf(0, sb, hf_off);
-            pass.set_buf(1, bh.s_in);
-            pass.set_buf(2, sb, scr.lm_xr);
-            pass.set_bytes(3, &d, sizeof(d));
-            pass.dispatch_tgs(MTLSizeMake(pre_mats * T_lm, 1, 1), MTLSizeMake(256, 1, 1));
-        }
-        if (tail_mats > 0u) {
-            Q4Dims d{T_lm, 0u, 0u, 0u};
-            pass.set_pso(p_rht2048_multi);
-            pass.set_buf(0, sb, hf_off);
-            pass.set_buf(1, bh.tail_s_in);
-            pass.set_buf(2, sb, scr.lm_xr_tail);
-            pass.set_bytes(3, &d, sizeof(d));
-            pass.dispatch_tgs(MTLSizeMake(tail_mats * T_lm, 1, 1), MTLSizeMake(256, 1, 1));
-        }
-        if (encode_df2_hsel) {
-            Q4Dims d{T_lm, 256u, 2048u, 0u};
-            pass.set_pso(p_bf16[T_lm - 1u]);
-            pass.set_buf(0, sb, hf_off);
-            pass.set_buf(1, df2.sel_hidden_proj);
-            pass.set_buf(2, sb, scr.df2_hsel);
-            pass.set_bytes(3, &d, sizeof(d));
-            pass.dispatch_tgs(MTLSizeMake(32, 1, 1), MTLSizeMake(128, 1, 1));
-        }
-        pass.barrier();
+        const NSUInteger ovf_off = (ovf_off_override != 0u) ? ovf_off_override : (NSUInteger)io_cert_ovf_off;
+        const bool use_pre_q6 = (bh.pre_q6.kind == Q4_LIN_Q6 && bh.pre_q6.M == (bh.m0 + pre_rows) && bh.pre_q6.K == 2048u);
+        if (use_pre_q6) {
+            if (ctx->supports_metal4 && T_lm >= 9u && p_nax_q6_lm_bn32 != nil) {
+                Q4Dims d{T_lm, bh.pre_q6.M, 2048u, 0u};
+                pass.set_pso(p_nax_q6_lm_bn32);
+                pass.set_buf(0, sb, hf_off);
+                pass.set_buf(1, bh.pre_q6.w0);
+                pass.set_buf(2, bh.pre_q6.w1);
+                pass.set_buf(3, bh.pre_q6.w2);
+                pass.set_buf(4, sb, scr.lm_y1);
+                pass.set_bytes(5, &d, sizeof(d));
+                pass.dispatch_tgs(MTLSizeMake((bh.pre_q6.M + 31u) / 32u, (T_lm + 15u) / 16u, 1), MTLSizeMake(128, 1, 1));
+            } else if (ctx->supports_metal4 && T_lm >= nax8_q6_min_T && T_lm <= 8u && p_nax8_q6_lm_bn32 != nil) {
+                Q4Dims d{T_lm, bh.pre_q6.M, 2048u, 0u};
+                pass.set_pso(p_nax8_q6_lm_bn32);
+                pass.set_buf(0, sb, hf_off);
+                pass.set_buf(1, bh.pre_q6.w0);
+                pass.set_buf(2, bh.pre_q6.w1);
+                pass.set_buf(3, bh.pre_q6.w2);
+                pass.set_buf(4, sb, scr.lm_y1);
+                pass.set_bytes(5, &d, sizeof(d));
+                pass.dispatch_tgs(MTLSizeMake((bh.pre_q6.M + 31u) / 32u, 1, 1), MTLSizeMake(128, 1, 1));
+            } else {
+                for (uint32_t t0 = 0u; t0 < T_lm; t0 += 8u) {
+                    const uint32_t tc = std::min<uint32_t>(8u, T_lm - t0);
+                    Q4Dims d{tc, bh.pre_q6.M, 2048u, 0u};
+                    pass.set_pso(p_q6_lm[tc - 1u]);
+                    pass.set_buf(0, sb, hf_off + (NSUInteger)t0 * 2048u * 2u);
+                    pass.set_buf(1, bh.pre_q6.w0);
+                    pass.set_buf(2, bh.pre_q6.w1);
+                    pass.set_buf(3, bh.pre_q6.w2);
+                    pass.set_buf(4, sb, scr.lm_y1 + (NSUInteger)t0 * bh.pre_q6.M * 4u);
+                    pass.set_bytes(5, &d, sizeof(d));
+                    pass.dispatch_tgs(MTLSizeMake((bh.pre_q6.M + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
+                }
+            }
+            if (tail_mats > 0u) {
+                Q4Dims d{T_lm, 0u, 0u, 0u};
+                pass.set_pso(p_rht2048_multi);
+                pass.set_buf(0, sb, hf_off);
+                pass.set_buf(1, bh.tail_s_in);
+                pass.set_buf(2, sb, scr.lm_xr_tail);
+                pass.set_bytes(3, &d, sizeof(d));
+                pass.dispatch_tgs(MTLSizeMake(tail_mats * T_lm, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            if (encode_df2_hsel) {
+                for (uint32_t t0 = 0u; t0 < T_lm; t0 += 8u) {
+                    const uint32_t tc = std::min<uint32_t>(8u, T_lm - t0);
+                    Q4Dims d{tc, 256u, 2048u, 0u};
+                    pass.set_pso(p_bf16[tc - 1u]);
+                    pass.set_buf(0, sb, hf_off + (size_t)t0 * 2048u * 2u);
+                    pass.set_buf(1, df2.sel_hidden_proj);
+                    pass.set_buf(2, sb, scr.df2_hsel + (size_t)t0 * 256u * 2u);
+                    pass.set_bytes(3, &d, sizeof(d));
+                    pass.dispatch_tgs(MTLSizeMake(32, 1, 1), MTLSizeMake(128, 1, 1));
+                }
+            }
+            pass.barrier();
 
-        {
-            uint32_t meta[3] = {pre_rows, pre_mats, pre_ntg};
-            pass.set_pso(pre_pso);
-            pass.set_buf(0, sb, scr.lm_xr);
-            pass.set_buf(1, bh.codes);
-            pass.set_buf(2, bh.scales);
-            pass.set_buf(3, bh.levels);
-            pass.set_buf(4, bh.dims);
-            for (int i = 0; i < 7; ++i) pass.set_buf((NSUInteger)(5 + i), bh.luts[i]);
-            pass.set_bytes(12, meta, sizeof(meta));
-            pass.set_buf(13, sb, scr.lm_y1);
-            pass.dispatch_tgs(MTLSizeMake(pre_ntg, 1, 1), MTLSizeMake(pre_sg * 32u, 1, 1));
-        }
-        {
-            uint32_t xnm[2] = {tail_mats, T_lm};
-            pass.set_pso(p_cert_x_norm);
-            pass.set_buf(0, sb, scr.lm_xr_tail);
-            pass.set_buf(1, sb, scr.cert_x_norm);
-            pass.set_buf(2, sb, scr.cert_surv_cnt);
-            pass.set_buf(3, iob, io_cert_ovf_off);
-            pass.set_bytes(4, xnm, sizeof(xnm));
-            pass.dispatch_tgs(MTLSizeMake(std::max<uint32_t>(tail_mats * T_lm, 1u), 1, 1), MTLSizeMake(256, 1, 1));
-        }
-        pass.barrier();
+            if (tail_mats > 0u && tail_rows > 0u) {
+                uint32_t xnm[2] = {tail_mats, T_lm};
+                pass.set_pso(p_cert_x_norm);
+                pass.set_buf(0, sb, scr.lm_xr_tail);
+                pass.set_buf(1, sb, scr.cert_x_norm);
+                pass.set_buf(2, sb, scr.cert_surv_cnt);
+                pass.set_buf(3, iob, ovf_off);
+                pass.set_bytes(4, xnm, sizeof(xnm));
+                pass.dispatch_tgs(MTLSizeMake(std::max<uint32_t>(tail_mats * T_lm, 1u), 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            {
+                uint32_t pm[5] = {T_lm, 0u, bh.pre_q6.M, K, map_vocab};
+                const bool tighten = (out_mode == 2u && fcfg != nullptr && fcfg[0] > 0.0f && (fcfg[1] < 1.0f || fcfg[2] > 0.0f));
+                float pfcfg[4] = {
+                    fcfg ? fcfg[0] : 1.0f,
+                    fcfg ? fcfg[1] : 1.0f,
+                    fcfg ? fcfg[2] : 0.0f,
+                    tighten ? 1.0f : 0.0f
+                };
+                pass.set_pso(p_cert_prefix_topk);
+                pass.set_buf(0, sb, scr.lm_y0);
+                pass.set_buf(1, sb, scr.lm_y1);
+                pass.set_buf(2, bh.top_to_vocab);
+                pass.set_buf(3, sb, scr.cert_pre_vals);
+                pass.set_buf(4, sb, scr.cert_pre_ids);
+                pass.set_buf(5, sb, scr.cert_thresh);
+                pass.set_bytes(6, pm, sizeof(pm));
+                pass.set_bytes(7, pfcfg, sizeof(pfcfg));
+                pass.dispatch_tgs(MTLSizeMake(T_lm, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            pass.barrier();
+        } else {
+            {
+                Q4Dims d{T_lm, bh.m0, 2048u, 0u};
+                pass.set_pso(bh.b0_is_bf16 ? p_lm_bf16[T_lm - 1u] : p_lm_fp16[T_lm - 1u]);
+                pass.set_buf(0, sb, hf_off);
+                pass.set_buf(1, bh.b0_dense);
+                pass.set_buf(2, sb, scr.lm_y0);
+                pass.set_bytes(3, &d, sizeof(d));
+                pass.dispatch_tgs(MTLSizeMake((bh.m0 + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
+            }
+            {
+                Q4Dims d{T_lm, 0u, 0u, 0u};
+                pass.set_pso(p_rht2048_multi);
+                pass.set_buf(0, sb, hf_off);
+                pass.set_buf(1, bh.s_in);
+                pass.set_buf(2, sb, scr.lm_xr);
+                pass.set_bytes(3, &d, sizeof(d));
+                pass.dispatch_tgs(MTLSizeMake(pre_mats * T_lm, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            if (tail_mats > 0u) {
+                Q4Dims d{T_lm, 0u, 0u, 0u};
+                pass.set_pso(p_rht2048_multi);
+                pass.set_buf(0, sb, hf_off);
+                pass.set_buf(1, bh.tail_s_in);
+                pass.set_buf(2, sb, scr.lm_xr_tail);
+                pass.set_bytes(3, &d, sizeof(d));
+                pass.dispatch_tgs(MTLSizeMake(tail_mats * T_lm, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            if (encode_df2_hsel) {
+                for (uint32_t t0 = 0u; t0 < T_lm; t0 += 8u) {
+                    const uint32_t tc = std::min<uint32_t>(8u, T_lm - t0);
+                    Q4Dims d{tc, 256u, 2048u, 0u};
+                    pass.set_pso(p_bf16[tc - 1u]);
+                    pass.set_buf(0, sb, hf_off + (size_t)t0 * 2048u * 2u);
+                    pass.set_buf(1, df2.sel_hidden_proj);
+                    pass.set_buf(2, sb, scr.df2_hsel + (size_t)t0 * 256u * 2u);
+                    pass.set_bytes(3, &d, sizeof(d));
+                    pass.dispatch_tgs(MTLSizeMake(32, 1, 1), MTLSizeMake(128, 1, 1));
+                }
+            }
+            pass.barrier();
 
-        {
-            uint32_t pm[5] = {T_lm, bh.m0, pre_rows, K, map_vocab};
-            pass.set_pso(p_cert_prefix_topk);
-            pass.set_buf(0, sb, scr.lm_y0);
-            pass.set_buf(1, sb, scr.lm_y1);
-            pass.set_buf(2, bh.top_to_vocab);
-            pass.set_buf(3, sb, scr.cert_pre_vals);
-            pass.set_buf(4, sb, scr.cert_pre_ids);
-            pass.set_buf(5, sb, scr.cert_thresh);
-            pass.set_bytes(6, pm, sizeof(pm));
-            pass.dispatch_tgs(MTLSizeMake(T_lm, 1, 1), MTLSizeMake(256, 1, 1));
+            {
+                uint32_t meta[3] = {pre_rows, pre_mats, pre_ntg};
+                pass.set_pso(pre_pso);
+                pass.set_buf(0, sb, scr.lm_xr);
+                pass.set_buf(1, bh.codes);
+                pass.set_buf(2, bh.scales);
+                pass.set_buf(3, bh.levels);
+                pass.set_buf(4, bh.dims);
+                for (int i = 0; i < 7; ++i) pass.set_buf((NSUInteger)(5 + i), bh.luts[i]);
+                pass.set_bytes(12, meta, sizeof(meta));
+                pass.set_buf(13, sb, scr.lm_y1);
+                pass.dispatch_tgs(MTLSizeMake(pre_ntg, 1, 1), MTLSizeMake(pre_sg * 32u, 1, 1));
+            }
+            if (tail_mats > 0u && tail_rows > 0u) {
+                uint32_t xnm[2] = {tail_mats, T_lm};
+                pass.set_pso(p_cert_x_norm);
+                pass.set_buf(0, sb, scr.lm_xr_tail);
+                pass.set_buf(1, sb, scr.cert_x_norm);
+                pass.set_buf(2, sb, scr.cert_surv_cnt);
+                pass.set_buf(3, iob, ovf_off);
+                pass.set_bytes(4, xnm, sizeof(xnm));
+                pass.dispatch_tgs(MTLSizeMake(std::max<uint32_t>(tail_mats * T_lm, 1u), 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            pass.barrier();
+
+            {
+                uint32_t pm[5] = {T_lm, bh.m0, pre_rows, K, map_vocab};
+                const bool tighten = (out_mode == 2u && fcfg != nullptr && fcfg[0] > 0.0f && (fcfg[1] < 1.0f || fcfg[2] > 0.0f));
+                float pfcfg[4] = {
+                    fcfg ? fcfg[0] : 1.0f,
+                    fcfg ? fcfg[1] : 1.0f,
+                    fcfg ? fcfg[2] : 0.0f,
+                    tighten ? 1.0f : 0.0f
+                };
+                pass.set_pso(p_cert_prefix_topk);
+                pass.set_buf(0, sb, scr.lm_y0);
+                pass.set_buf(1, sb, scr.lm_y1);
+                pass.set_buf(2, bh.top_to_vocab);
+                pass.set_buf(3, sb, scr.cert_pre_vals);
+                pass.set_buf(4, sb, scr.cert_pre_ids);
+                pass.set_buf(5, sb, scr.cert_thresh);
+                pass.set_bytes(6, pm, sizeof(pm));
+                pass.set_bytes(7, pfcfg, sizeof(pfcfg));
+                pass.dispatch_tgs(MTLSizeMake(T_lm, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            pass.barrier();
         }
-        pass.barrier();
 
         if (tail_mats > 0u && tail_rows > 0u) {
             constexpr uint32_t CAND_CAP = 262144u;
-            {
-                uint32_t flm[4] = {tail_rows, tail_mats, CAND_CAP, 0u};
-                pass.set_pso(p_cert_filter[T_lm - 1u]);
+            bool tail_64_aligned = true;
+            uint32_t cum_r = 0u;
+            for (uint32_t mi = 0u; mi + 1u < tail_mats; ++mi) {
+                cum_r += bh.tail_mat_rows[mi];
+                if ((cum_r & 63u) != 0u) { tail_64_aligned = false; break; }
+            }
+            if (use_mtp_coarse && mtp_coarse_hi4 && T_lm >= 1u && T_lm <= 4u && tail_rows >= 4096u &&
+                p_mtp_coarse_filter[T_lm - 1u] != nil && tail_64_aligned) {
+                const uint32_t nk = mtp_coarse_k_steps; // 2 (K=512) or 4 (K=1024)
+                const float scale_k = 8.0f / (float)nk;
+                const float sig_fac = std::sqrt(scale_k - 1.0f) * 0.42f * mtp_coarse_z;
+                uint32_t cm[4] = {tail_rows, tail_mats, CAND_CAP, nk};
+                float cfm[4] = {scale_k, sig_fac, 0.0f, 0.0f};
+                pass.set_pso(p_mtp_coarse_filter[T_lm - 1u]);
+                pass.set_buf(0, sb, scr.lm_xr_tail);
+                pass.set_buf(1, sb, scr.cert_x_norm);
+                pass.set_buf(2, bh.tail_hi4);
+                pass.set_buf(3, bh.tail_scales);
+                pass.set_buf(4, bh.tail_lut32);
+                pass.set_buf(5, bh.tail_mat_ends);
+                pass.set_buf(6, sb, scr.cert_thresh);
+                pass.set_buf(7, sb, scr.cert_cand_list);
+                pass.set_buf(8, sb, scr.cert_surv_cnt);
+                pass.set_buf(9, iob, ovf_off);
+                pass.set_bytes(10, cm, sizeof(cm));
+                pass.set_bytes(11, cfm, sizeof(cfm));
+                const uint32_t c_rows_per_tg = (T_lm <= 2u) ? 32u : 16u;
+                pass.dispatch_tgs(MTLSizeMake((tail_rows + c_rows_per_tg - 1u) / c_rows_per_tg, 1, 1), MTLSizeMake(256, 1, 1));
+                pass.barrier();
+            } else if (p_nax8_cert4p1_filter != nil && T_lm >= cert_nax_min_T && T_lm <= 8u && tail_64_aligned) {
+                uint32_t flm[4] = {tail_rows, tail_mats, CAND_CAP, T_lm};
+                pass.set_pso(p_nax8_cert4p1_filter);
                 pass.set_buf(0, sb, scr.lm_xr_tail);
                 pass.set_buf(1, sb, scr.cert_x_norm);
                 pass.set_buf(2, bh.tail_hi4);
@@ -1456,10 +1800,30 @@ struct Q4NativeEngine {
                 pass.set_buf(7, sb, scr.cert_thresh);
                 pass.set_buf(8, sb, scr.cert_cand_list);
                 pass.set_buf(9, sb, scr.cert_surv_cnt);
-                pass.set_buf(10, iob, io_cert_ovf_off);
+                pass.set_buf(10, iob, ovf_off);
                 pass.set_bytes(11, flm, sizeof(flm));
-                const uint32_t rows_per_tg = (T_lm <= 4u) ? 32u : 16u;
-                pass.dispatch_tgs(MTLSizeMake((tail_rows + rows_per_tg - 1u) / rows_per_tg, 1, 1), MTLSizeMake(256, 1, 1));
+                pass.dispatch_tgs(MTLSizeMake((tail_rows + 63u) / 64u, 1, 1), MTLSizeMake(128, 1, 1));
+                pass.barrier();
+            } else {
+                for (uint32_t t0 = 0u; t0 < T_lm; t0 += 8u) {
+                    const uint32_t tc = std::min<uint32_t>(8u, T_lm - t0);
+                    uint32_t flm[4] = {tail_rows, tail_mats, CAND_CAP, (T_lm << 8u) | t0};
+                    pass.set_pso(p_cert_filter[tc - 1u]);
+                    pass.set_buf(0, sb, scr.lm_xr_tail);
+                    pass.set_buf(1, sb, scr.cert_x_norm);
+                    pass.set_buf(2, bh.tail_hi4);
+                    pass.set_buf(3, bh.tail_scales);
+                    pass.set_buf(4, bh.tail_r2);
+                    pass.set_buf(5, bh.tail_lut32);
+                    pass.set_buf(6, bh.tail_mat_ends);
+                    pass.set_buf(7, sb, scr.cert_thresh);
+                    pass.set_buf(8, sb, scr.cert_cand_list);
+                    pass.set_buf(9, sb, scr.cert_surv_cnt);
+                    pass.set_buf(10, iob, ovf_off);
+                    pass.set_bytes(11, flm, sizeof(flm));
+                    const uint32_t rows_per_tg = (tc <= 3u) ? 32u : 16u;
+                    pass.dispatch_tgs(MTLSizeMake((tail_rows + rows_per_tg - 1u) / rows_per_tg, 1, 1), MTLSizeMake(256, 1, 1));
+                }
                 pass.barrier();
             }
             {
@@ -1484,16 +1848,17 @@ struct Q4NativeEngine {
                 pass.set_buf(8, sb, scr.cert_surv_vals);
                 pass.set_buf(9, sb, scr.cert_surv_ids);
                 pass.set_buf(10, sb, scr.cert_surv_cnt);
-                pass.set_buf(11, iob, io_cert_ovf_off);
+                pass.set_buf(11, iob, ovf_off);
                 pass.set_bytes(12, rfm, sizeof(rfm));
-                pass.dispatch_indirect(sb, scr.cert_surv_cnt + 48u, MTLSizeMake(128, 1, 1));
+                pass.dispatch_indirect(sb, scr.cert_surv_cnt + 80u, MTLSizeMake(128, 1, 1));
                 pass.barrier();
             }
         }
 
         {
-            uint32_t mm[4] = {T_lm, K, out_mode, write_q};
-            float dummy_u[8] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+            const uint32_t no_tail_bit = (tail_mats == 0u || tail_rows == 0u) ? 2u : 0u;
+            uint32_t mm[4] = {T_lm, K, out_mode, (write_q & 1u) | no_tail_bit | (out_slot << 8u)};
+            float dummy_u[16] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
             float dummy_f[4] = {1.0f, 1.0f, 0.0f, 0.0f};
             pass.set_pso(p_cert_merge);
             pass.set_buf(0, sb, scr.cert_pre_vals);
@@ -1501,8 +1866,8 @@ struct Q4NativeEngine {
             pass.set_buf(2, sb, scr.cert_surv_vals);
             pass.set_buf(3, sb, scr.cert_surv_ids);
             pass.set_buf(4, sb, scr.cert_surv_cnt);
-            pass.set_buf(5, iob, io_cert_ovf_off);
-            pass.set_bytes(6, u_vals ? u_vals : dummy_u, 8u * sizeof(float));
+            pass.set_buf(5, iob, ovf_off);
+            pass.set_bytes(6, u_vals ? u_vals : dummy_u, 16u * sizeof(float));
             pass.set_buf(7, iob, io_amx_ids_off);
             pass.set_buf(8, iob, io_amx_vals_off);
             pass.set_buf(9, iob, io_cert_qcnt_off);
@@ -1532,6 +1897,61 @@ struct Q4NativeEngine {
         uint32_t scatter_vocab
     ) const {
         const auto &bh = lm_head;
+        const bool use_pre_q6 = (bh.pre_q6.kind == Q4_LIN_Q6 && bh.pre_q6.M == (bh.m0 + pre_rows) && bh.pre_q6.K == 2048u);
+        if (use_pre_q6) {
+            for (uint32_t t0 = 0u; t0 < T_lm; t0 += 8u) {
+                const uint32_t tc = std::min<uint32_t>(8u, T_lm - t0);
+                Q4Dims d{tc, bh.pre_q6.M, 2048u, 0u};
+                pass.set_pso(p_q6_lm[tc - 1u]);
+                pass.set_buf(0, sb, hf_off + (NSUInteger)t0 * 2048u * 2u);
+                pass.set_buf(1, bh.pre_q6.w0);
+                pass.set_buf(2, bh.pre_q6.w1);
+                pass.set_buf(3, bh.pre_q6.w2);
+                pass.set_buf(4, sb, scr.lm_y1 + (NSUInteger)t0 * bh.pre_q6.M * 4u);
+                pass.set_bytes(5, &d, sizeof(d));
+                pass.dispatch_tgs(MTLSizeMake((bh.pre_q6.M + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
+            }
+            pass.barrier();
+            {
+                uint32_t sm[5] = {T_lm, out_stride, 0u, bh.pre_q6.M, scatter_vocab};
+                pass.set_pso(p_cert_scatter_pre);
+                pass.set_buf(0, sb, scr.lm_y0);
+                pass.set_buf(1, sb, scr.lm_y1);
+                pass.set_buf(2, bh.top_to_vocab);
+                pass.set_buf(3, b_logits);
+                pass.set_bytes(4, sm, sizeof(sm));
+                pass.dispatch_tgs(MTLSizeMake((bh.pre_q6.M + 255u) / 256u, T_lm, 1), MTLSizeMake(256, 1, 1));
+            }
+            if (tail_mats > 0u && tail_rows > 0u) {
+                for (uint32_t t0 = 0u; t0 < T_lm; t0 += 8u) {
+                    const uint32_t tc = std::min<uint32_t>(8u, T_lm - t0);
+                    {
+                        Q4Dims d{tc, 0u, 0u, 0u};
+                        pass.set_pso(p_rht2048_multi);
+                        pass.set_buf(0, sb, hf_off + (NSUInteger)t0 * 2048u * 2u);
+                        pass.set_buf(1, bh.tail_s_in);
+                        pass.set_buf(2, sb, scr.lm_xr_tail);
+                        pass.set_bytes(3, &d, sizeof(d));
+                        pass.dispatch_tgs(MTLSizeMake(tail_mats * tc, 1, 1), MTLSizeMake(256, 1, 1));
+                    }
+                    pass.barrier();
+                    uint32_t fm[5] = {tail_rows, tail_mats, out_stride, bh.m0 + pre_rows, scatter_vocab};
+                    pass.set_pso(p_cert_full[tc - 1u]);
+                    pass.set_buf(0, sb, scr.lm_xr_tail);
+                    pass.set_buf(1, bh.tail_hi4);
+                    pass.set_buf(2, bh.tail_lo1);
+                    pass.set_buf(3, bh.tail_scales);
+                    pass.set_buf(4, bh.tail_lut32);
+                    pass.set_buf(5, bh.tail_mat_ends);
+                    pass.set_buf(6, bh.tail_to_vocab);
+                    pass.set_buf(7, b_logits.buf, b_logits.offset + (NSUInteger)t0 * out_stride * 4u);
+                    pass.set_bytes(8, fm, sizeof(fm));
+                    pass.dispatch_tgs(MTLSizeMake((tail_rows + 15u) / 16u, 1, 1), MTLSizeMake(256, 1, 1));
+                    if (t0 + 8u < T_lm) pass.barrier();
+                }
+            }
+            return;
+        }
         {
             Q4Dims d{T_lm, bh.m0, 2048u, 0u};
             pass.set_pso(bh.b0_is_bf16 ? p_lm_bf16[T_lm - 1u] : p_lm_fp16[T_lm - 1u]);
@@ -1745,6 +2165,11 @@ int q4_engine_bind_model(Q4NativeEngine *eng, const Q4ModelDesc *desc) {
                 return -4;
             }
         }
+        if (hd.pre_q6.kind != Q4_LIN_NONE) {
+            bh.pre_q6 = eng->bind_linear(hd.pre_q6);
+        } else {
+            bh.pre_q6 = Q4BoundLinear{};
+        }
 
         // Bind layers
         eng->layers.clear();
@@ -1781,7 +2206,13 @@ int q4_engine_bind_model(Q4NativeEngine *eng, const Q4ModelDesc *desc) {
                 bl.qsa_slot = (int32_t)(eng->n_qsa++);
                 bl.qsa_q_proj = eng->bind_linear(ld.qsa_q_proj);
                 bl.qsa_o_proj = eng->bind_linear(ld.qsa_o_proj);
-                bl.qsa_kv_idx_w = eng->ctx->wrap(ld.qsa_kv_idx_w, false);
+                if (ld.qsa_kv_idx_lin.kind != Q4_LIN_NONE) {
+                    bl.qsa_kv_idx_lin = eng->bind_linear(ld.qsa_kv_idx_lin);
+                    bl.qsa_kv_idx_w = {nil, 0, 0};
+                } else {
+                    bl.qsa_kv_idx_lin = Q4BoundLinear{};
+                    bl.qsa_kv_idx_w = eng->ctx->wrap(ld.qsa_kv_idx_w, false);
+                }
                 bl.qsa_q_norm = eng->ctx->wrap(ld.qsa_q_norm, false);
                 bl.qsa_k_norm = eng->ctx->wrap(ld.qsa_k_norm, false);
                 bl.qsa_idx_q_norm = eng->ctx->wrap(ld.qsa_idx_q_norm, false);
@@ -1973,10 +2404,15 @@ void *q4_engine_io_topk_probs_ptr(Q4NativeEngine *eng) {
     return (uint8_t *)[eng->io_buf contents] + eng->io_topk_probs_off;
 }
 
+void *q4_engine_io_mtp_anchor_qr_ptr(Q4NativeEngine *eng) {
+    if (!eng || !eng->io_buf) return nullptr;
+    return (uint8_t *)[eng->io_buf contents] + eng->io_mtp_anchor_qr_off;
+}
+
 int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardArgs *args) {
     if (!eng || !eng->model_bound || eng->n_layers == 0u || !cache || !args) return -1;
     const uint32_t T = args->T;
-    if (T == 0u || T > 8u) return -2;
+    if (T == 0u || T > 16u) return -2;
     const int kv_idx_mode = (cache->kv_bits == 0u) ? 0 : (cache->kv_bits == 8u ? 1 : (cache->kv_bits == 4u ? 2 : -1));
     if (kv_idx_mode < 0) return -3;
 
@@ -1984,7 +2420,18 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
         const uint32_t start_pos = args->start_pos;
         const uint32_t end_pos = start_pos + T;
         const bool is_tree = (args->tree_mode != 0u);
-        const bool need_rb = (args->record_hist != 0u) || is_tree;
+        const bool lm_supports_t16 = (eng->lm_head.tail_n_mats > 0u && eng->lm_head.pre_q6.kind != Q4_LIN_NONE && eng->lm_head.pre_q6.M > 0u);
+        if ((is_tree || eng->is_split || !lm_supports_t16) && T > 8u) return -2;
+        const uint32_t gdn_woff = (args->record_hist != 0u || is_tree) ? args->gdn_write_off : 0u;
+        const uint32_t gdn_npend = args->gdn_n_pending;
+        const bool gdn_defer_w = (args->gdn_defer_write != 0u) && (args->record_hist != 0u) && !is_tree;
+        if (gdn_woff + T > 32u || gdn_npend > 16u) return -2;
+        uint32_t gdn_pend_u32[4] = {0u, 0u, 0u, 0u};
+        for (uint32_t p = 0u; p < gdn_npend; ++p) {
+            if (args->gdn_pend_slots[p] >= 32u) return -2;
+            gdn_pend_u32[p >> 2u] |= ((uint32_t)args->gdn_pend_slots[p] << ((p & 3u) * 8u));
+        }
+        const bool need_rb = (args->record_hist != 0u) || is_tree || (gdn_npend != 0u);
         uint32_t max_depth = T - 1u;
         if (is_tree) {
             max_depth = 0u;
@@ -2075,7 +2522,7 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                 c_gdn_conv[li] = eng->ctx->wrap(cache->gdn_conv[li], true);
                 c_gdn_rec[li] = eng->ctx->wrap(cache->gdn_rec[li], true);
                 if (!c_gdn_conv[li].buf || !c_gdn_rec[li].buf) return -8;
-                if (args->record_hist != 0u && !is_tree) {
+                if (args->record_hist != 0u && !is_tree && !gdn_defer_w) {
                     c_gdn_alt[li] = eng->ctx->wrap(cache->gdn_rec_alt[li], true);
                     if (!c_gdn_alt[li].buf) return -9;
                 } else {
@@ -2249,19 +2696,13 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                 const bool rec = need_rb;
                 id<MTLBuffer> ab_buf = rec ? rb_buf : sb;
                 NSUInteger ab_off = rec ? (eng->rb.gdn_ab_hist + (size_t)bl.gdn_slot * eng->rb.gdn_ab_stride) : eng->scr.ab;
+                NSUInteger ab_w_off = rec ? (ab_off + (size_t)gdn_woff * 64u * 2u) : eng->scr.ab;
                 id<MTLBuffer> xg_buf = rec ? rb_buf : sb;
                 NSUInteger xg_off = rec ? (eng->rb.gdn_x_hist + (size_t)bl.gdn_slot * eng->rb.gdn_x_stride) : eng->scr.x_gdn;
+                NSUInteger xg_w_off = rec ? (xg_off + (size_t)gdn_woff * 8192u * 4u) : eng->scr.x_gdn;
 
                 eng->encode_linear(pass, bl.gdn_qkvz, T, sb, eng->scr.h_in, sb, eng->scr.qkvz);
-                {
-                    Q4Dims d{T, 64u, 2048u, 0u};
-                    pass.set_pso(eng->p_bf16[T - 1u]);
-                    pass.set_buf(0, sb, eng->scr.h_in);
-                    pass.set_buf(1, bl.gdn_in_proj_ab);
-                    pass.set_buf(2, ab_buf, ab_off);
-                    pass.set_bytes(3, &d, sizeof(d));
-                    pass.dispatch_tgs(MTLSizeMake(8, 1, 1), MTLSizeMake(128, 1, 1));
-                }
+                eng->encode_bf16_raw(pass, bl.gdn_in_proj_ab, T, 64u, 2048u, sb, eng->scr.h_in, ab_buf, ab_w_off);
                 barrier();
 
                 if (is_tree) {
@@ -2275,19 +2716,22 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                     pass.set_buf(0, sb, eng->scr.qkvz);
                     pass.set_buf(1, c_gdn_conv[li]);
                     pass.set_buf(2, bl.gdn_conv_w);
-                    pass.set_buf(3, xg_buf, xg_off);
+                    pass.set_buf(3, xg_buf, xg_w_off);
                     pass.set_buf(4, rb_buf, prev_c_off);
                     pass.set_buf(5, rb_buf, qkv_h_off);
                     pass.set_bytes(6, gmeta, sizeof(gmeta));
                     pass.dispatch_tgs(MTLSizeMake(64, 1, 1), MTLSizeMake(128, 1, 1));
                     barrier();
 
-                    int32_t smeta[17];
+                    int32_t smeta[23];
                     smeta[0] = (int32_t)T;
                     for (uint32_t u = 0u; u < 8u; ++u) {
                         smeta[1u + u] = args->tree_parents[u];
                         smeta[9u + u] = (int32_t)args->tree_child_counts[u];
                     }
+                    smeta[17] = (int32_t)gdn_woff;
+                    smeta[18] = (int32_t)gdn_npend;
+                    for (uint32_t k = 0u; k < 4u; ++k) smeta[19u + k] = (int32_t)gdn_pend_u32[k];
                     pass.set_pso(eng->p_gdn_step_tree);
                     pass.set_buf(0, xg_buf, xg_off);
                     pass.set_buf(1, ab_buf, ab_off);
@@ -2308,7 +2752,7 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                         pass.set_buf(0, sb, eng->scr.qkvz);
                         pass.set_buf(1, c_gdn_conv[li]);
                         pass.set_buf(2, bl.gdn_conv_w);
-                        pass.set_buf(3, xg_buf, xg_off);
+                        pass.set_buf(3, xg_buf, xg_w_off);
                         pass.set_buf(4, prev_buf, prev_c_off);
                         pass.set_buf(5, prev_buf, qkv_h_off);
                         pass.set_bytes(6, &cfg, sizeof(cfg));
@@ -2316,7 +2760,10 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                         barrier();
                     }
                     {
-                        Q4Dims cfg{T, 0u, 0u, 0u};
+                        // flags: bit0=state_only(0), bit1=commit_in (when record_hist && n_pending>0), bit2=skip_out (when gdn_defer_w)
+                        const uint32_t gdn_flags = ((args->record_hist != 0u && gdn_npend > 0u) ? 2u : 0u)
+                                                 | (gdn_defer_w ? 4u : 0u);
+                        Q4GdnCfg cfg = q4_make_gdn_cfg(T, gdn_flags, gdn_woff, gdn_npend, args->gdn_pend_slots);
                         pass.set_pso(eng->p_gdn_step);
                         pass.set_buf(0, xg_buf, xg_off);
                         pass.set_buf(1, ab_buf, ab_off);
@@ -2349,19 +2796,15 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                 const bool rec = need_rb;
                 const uint32_t depths_pk = is_tree ? args->tree_depths_packed : 0u;
                 eng->encode_linear(pass, bl.qsa_q_proj, T, sb, eng->scr.h_in, sb, eng->scr.q_raw);
-                {
-                    Q4Dims d{T, 1664u, 2048u, 0u};
-                    pass.set_pso(eng->p_bf16[T - 1u]);
-                    pass.set_buf(0, sb, eng->scr.h_in);
-                    pass.set_buf(1, bl.qsa_kv_idx_w);
-                    pass.set_buf(2, sb, eng->scr.kv_idx);
-                    pass.set_bytes(3, &d, sizeof(d));
-                    pass.dispatch_tgs(MTLSizeMake((1664u + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
+                if (bl.qsa_kv_idx_lin.kind != Q4_LIN_NONE) {
+                    eng->encode_linear(pass, bl.qsa_kv_idx_lin, T, sb, eng->scr.h_in, sb, eng->scr.kv_idx);
+                } else {
+                    eng->encode_bf16_raw(pass, bl.qsa_kv_idx_w, T, 1664u, 2048u, sb, eng->scr.h_in, sb, eng->scr.kv_idx);
                 }
                 barrier();
 
                 {
-                    Q4Dims cfg{T, start_pos, depths_pk, 0u};
+                    Q4Dims cfg{T, start_pos, depths_pk, is_tree ? 1u : 0u};
                     pass.set_pso(eng->p_qsa_prep_q);
                     pass.set_buf(0, sb, eng->scr.q_raw);
                     pass.set_buf(1, bl.qsa_q_norm);
@@ -2373,7 +2816,7 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                     pass.dispatch_tgs(MTLSizeMake(T * 16u, 1, 1), MTLSizeMake(256, 1, 1));
                 }
                 {
-                    uint32_t kv_meta[5] = {T, start_pos, start_pos, cache->cap, depths_pk};
+                    uint32_t kv_meta[6] = {T, start_pos, start_pos, cache->cap, depths_pk, is_tree ? 1u : 0u};
                     pass.set_pso(eng->p_qsa_kv_store[kv_idx_mode]);
                     pass.set_buf(0, sb, eng->scr.kv_idx);
                     pass.set_buf(1, bl.qsa_k_norm);
@@ -2389,7 +2832,7 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                     pass.dispatch_tgs(MTLSizeMake(T * 2u, 1, 1), MTLSizeMake(256, 1, 1));
                 }
                 {
-                    Q4Dims cfg{T, start_pos, depths_pk, 0u};
+                    Q4Dims cfg{T, start_pos, depths_pk, is_tree ? 1u : 0u};
                     pass.set_pso(eng->p_qsa_prep_iq);
                     pass.set_buf(0, sb, eng->scr.kv_idx);
                     pass.set_buf(1, bl.qsa_idx_q_norm);
@@ -2451,17 +2894,29 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                     }
                 }
 
+                id<MTLComputePipelineState> sgm_st = is_sparse
+                    ? eng->p_qsa_sparse_sdpa_sgm[kv_idx_mode]
+                    : eng->p_qsa_dense_sdpa_sgm[kv_idx_mode];
+                const bool use_sgm = (sgm_st != nil);
+                const bool use_dense_m = (!use_sgm && !is_sparse && T >= 2u && eng->p_qsa_dense_sdpa_m[kv_idx_mode][0] != nil);
+                const uint32_t sdpa_tb = (T <= 4u) ? T : ((T <= 6u) ? 3u : 4u);
+                const uint32_t sdpa_ng = use_dense_m ? ((T + sdpa_tb - 1u) / sdpa_tb) : T;
+                const uint32_t sdpa_splits = use_sgm
+                    ? ((T <= 2u) ? 12u : 6u)
+                    : (use_dense_m ? ((sdpa_ng == 1u) ? 16u : 12u) : ((T <= 2u) ? 12u : 8u));
                 {
-                    constexpr uint32_t N_SPLITS = 8u;
                     uint32_t meta[8] = {
-                        T, start_pos, cache->cap, N_SPLITS, keep,
+                        T, start_pos, cache->cap, sdpa_splits, keep,
                         is_tree ? args->tree_anc_lo : 0u,
                         is_tree ? args->tree_anc_hi : 0u,
-                        is_tree ? 1u : 0u
+                        is_tree ? T : 0u
                     };
-                    id<MTLComputePipelineState> sdpa_st = is_sparse
-                        ? eng->p_qsa_sparse_sdpa[kv_idx_mode]
-                        : eng->p_qsa_dense_sdpa[kv_idx_mode];
+                    id<MTLComputePipelineState> sdpa_st = use_sgm
+                        ? sgm_st
+                        : (is_sparse
+                            ? eng->p_qsa_sparse_sdpa[kv_idx_mode]
+                            : (use_dense_m ? eng->p_qsa_dense_sdpa_m[kv_idx_mode][sdpa_tb - 2u]
+                                           : eng->p_qsa_dense_sdpa[kv_idx_mode]));
                     pass.set_pso(sdpa_st);
                     pass.set_buf(0, sb, eng->scr.q_rot);
                     pass.set_buf(1, c_kc[li]);
@@ -2474,12 +2929,12 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                     pass.set_buf(8, sb, eng->scr.o_part);
                     pass.set_buf(9, sb, eng->scr.lse_part);
                     pass.set_bytes(10, meta, sizeof(meta));
-                    pass.dispatch_tgs(MTLSizeMake(1, T * 2u, N_SPLITS), MTLSizeMake(256, 1, 1));
+                    pass.dispatch_tgs(MTLSizeMake(1, sdpa_ng * 2u, sdpa_splits), MTLSizeMake(use_sgm ? 128u : 256u, 1, 1));
                     barrier();
                 }
 
                 {
-                    Q4Dims cfg{T, 8u, 0u, 0u};
+                    Q4Dims cfg{T, sdpa_splits, 0u, 0u};
                     pass.set_pso(eng->p_qsa_merge_gate);
                     pass.set_buf(0, sb, eng->scr.o_part);
                     pass.set_buf(1, sb, eng->scr.lse_part);
@@ -2516,22 +2971,8 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
 
             // --- 256-Expert MoE + Shared Expert (4-way hardware concurrency!) ---
             eng->encode_linear(pass, bl.sh_gu, T, sb, eng->scr.h_in, sb, eng->scr.sh_gu);
-            {
-                Q4Dims d{T, 1u, 2048u, 0u};
-                pass.set_pso(eng->p_bf16[T - 1u]);
-                pass.set_buf(0, sb, eng->scr.h_in);
-                pass.set_buf(1, bl.sh_gate_w);
-                pass.set_buf(2, sb, eng->scr.sh_gate);
-                pass.set_bytes(3, &d, sizeof(d));
-                pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
-            }
-            {
-                pass.set_pso(bl.router_w_bf16 ? eng->p_router_bf16[T - 1u] : eng->p_router_f32[T - 1u]);
-                pass.set_buf(0, sb, eng->scr.h_in);
-                pass.set_buf(1, bl.router_w);
-                pass.set_buf(2, sb, eng->scr.r_logits);
-                pass.dispatch_tgs(MTLSizeMake(64, 1, 1), MTLSizeMake(128, 1, 1));
-            }
+            eng->encode_bf16_raw(pass, bl.sh_gate_w, T, 1u, 2048u, sb, eng->scr.h_in, sb, eng->scr.sh_gate);
+            eng->encode_router(pass, bl.router_w, bl.router_w_bf16 != 0, T, sb, eng->scr.h_in, sb, eng->scr.r_logits);
             {
                 pass.set_pso(eng->p_rht2048);
                 pass.set_buf(0, sb, eng->scr.h_in);
@@ -3219,19 +3660,21 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                     used_cert_pruned = true;
                     cert_out_mode = want_cert_sample ? 2u : 0u;
                     const uint32_t K = want_cert_sample ? args->sample_top_k : 1u;
+                    const uint32_t sti = std::min<uint32_t>(T_lm, 8u) - 1u;
                     const float fcfg[4] = {args->sample_temp, args->sample_top_p, args->sample_min_p, 0.0f};
                     eng->encode_cert4p1_pruned(
                         pass, sb, iob, hf_off, T_lm,
-                        bh.n_mats, bh.m1, bh.stage_pso[T_lm - 1u], bh.stage_sg[T_lm - 1u], bh.stage_ntg[T_lm - 1u],
+                        bh.n_mats, bh.m1, bh.stage_pso[sti], bh.stage_sg[sti], bh.stage_ntg[sti],
                         bh.tail_n_mats, bh.tail_m,
                         K, cert_out_mode, want_cert_sample ? args->sample_write_q : 0u, 1u,
                         want_cert_sample ? args->sample_u : nullptr, fcfg,
                         iob, eng->io_topk_ids_off, iob, eng->io_topk_probs_off, false
                     );
                 } else if (has_cert) {
+                    const uint32_t sti = std::min<uint32_t>(T_lm, 8u) - 1u;
                     eng->encode_cert4p1_full(
                         pass, sb, b_logits, hf_off, T_lm,
-                        bh.n_mats, bh.m1, bh.stage_pso[T_lm - 1u], bh.stage_sg[T_lm - 1u], bh.stage_ntg[T_lm - 1u],
+                        bh.n_mats, bh.m1, bh.stage_pso[sti], bh.stage_sg[sti], bh.stage_ntg[sti],
                         bh.tail_n_mats, bh.tail_m, bh.vocab_size, 1u
                     );
                     if (args->compute_argmax != 0u) {
@@ -3349,7 +3792,7 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                     const auto &bh = eng->lm_head;
                     LamqMtl4Pass fb;
                     if (!fb.begin(eng->ctx, !eng->use_serial)) return -21;
-                    {
+                    if (T_lm <= 8u) {
                         uint32_t fm[5] = {bh.tail_m, bh.tail_n_mats, bh.vocab_size, bh.m0 + bh.m1, 1u};
                         fb.set_pso(eng->p_cert_full[T_lm - 1u]);
                         fb.set_buf(0, sb, eng->scr.lm_xr_tail);
@@ -3362,9 +3805,38 @@ int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardAr
                         fb.set_buf(7, b_logits);
                         fb.set_bytes(8, fm, sizeof(fm));
                         fb.dispatch_tgs(MTLSizeMake((bh.tail_m + 15u) / 16u, 1, 1), MTLSizeMake(256, 1, 1));
+                    } else {
+                        const NSUInteger hf_off = (args->logits_mode == 1u)
+                            ? (eng->scr.h_final + (NSUInteger)(T - 1u) * 2048u * 2u)
+                            : eng->scr.h_final;
+                        for (uint32_t t0 = 0u; t0 < T_lm; t0 += 8u) {
+                            const uint32_t tc = std::min<uint32_t>(8u, T_lm - t0);
+                            Q4Dims rd{tc, 0u, 0u, 0u};
+                            fb.set_pso(eng->p_rht2048_multi);
+                            fb.set_buf(0, sb, hf_off + (NSUInteger)t0 * 2048u * 2u);
+                            fb.set_buf(1, bh.tail_s_in);
+                            fb.set_buf(2, sb, eng->scr.lm_xr_tail);
+                            fb.set_bytes(3, &rd, sizeof(rd));
+                            fb.dispatch_tgs(MTLSizeMake(bh.tail_n_mats * tc, 1, 1), MTLSizeMake(256, 1, 1));
+                            fb.barrier();
+                            uint32_t fm[5] = {bh.tail_m, bh.tail_n_mats, bh.vocab_size, bh.m0 + bh.m1, 1u};
+                            fb.set_pso(eng->p_cert_full[tc - 1u]);
+                            fb.set_buf(0, sb, eng->scr.lm_xr_tail);
+                            fb.set_buf(1, bh.tail_hi4);
+                            fb.set_buf(2, bh.tail_lo1);
+                            fb.set_buf(3, bh.tail_scales);
+                            fb.set_buf(4, bh.tail_lut32);
+                            fb.set_buf(5, bh.tail_mat_ends);
+                            fb.set_buf(6, bh.tail_to_vocab);
+                            fb.set_buf(7, b_logits.buf, b_logits.offset + (NSUInteger)t0 * bh.vocab_size * 4u);
+                            fb.set_bytes(8, fm, sizeof(fm));
+                            fb.dispatch_tgs(MTLSizeMake((bh.tail_m + 15u) / 16u, 1, 1), MTLSizeMake(256, 1, 1));
+                            if (t0 + 8u < T_lm) fb.barrier();
+                        }
                     }
                     {
-                        uint32_t sm[5] = {T_lm, bh.vocab_size, bh.m0, bh.m1, 1u};
+                        const bool use_pq6 = (bh.pre_q6.kind == Q4_LIN_Q6 && bh.pre_q6.M == (bh.m0 + bh.m1) && bh.pre_q6.K == 2048u);
+                        uint32_t sm[5] = {T_lm, bh.vocab_size, use_pq6 ? 0u : bh.m0, use_pq6 ? bh.pre_q6.M : bh.m1, 1u};
                         fb.set_pso(eng->p_cert_scatter_pre);
                         fb.set_buf(0, sb, eng->scr.lm_y0);
                         fb.set_buf(1, sb, eng->scr.lm_y1);
@@ -3474,7 +3946,9 @@ static int q4_encode_rollback(
     LamqMtl4Pass &pass,
     const Q4CacheDesc *cache,
     uint32_t n_keep,
-    uint32_t start_pos
+    uint32_t start_pos,
+    uint32_t gdn_write_off = 0u,
+    bool defer_gdn = false
 ) {
     if (!eng->rb_buf || !cache) return -1;
     for (uint32_t li = 0; li < eng->n_layers; ++li) {
@@ -3492,9 +3966,7 @@ static int q4_encode_rollback(
         }
         if (!bl.is_full_attn) {
             auto c_gc = eng->ctx->wrap(cache->gdn_conv[li], true);
-            auto c_gr = eng->ctx->wrap(cache->gdn_rec[li], true);
-            auto c_ga = eng->ctx->wrap(cache->gdn_rec_alt[li], true);
-            if (!c_gc.buf || !c_gr.buf || !c_ga.buf) return -3;
+            if (!c_gc.buf) return -3;
             {
                 Q4Dims cfg{n_keep, 0u, 0u, 0u};
                 pass.set_pso(eng->p_gdn_conv_rb);
@@ -3504,8 +3976,12 @@ static int q4_encode_rollback(
                 pass.set_bytes(3, &cfg, sizeof(cfg));
                 pass.dispatch_tgs(MTLSizeMake(32, 1, 1), MTLSizeMake(256, 1, 1));
             }
-            {
-                Q4Dims cfg{n_keep, 1u, 0u, 0u};
+            if (!defer_gdn) {
+                auto c_gr = eng->ctx->wrap(cache->gdn_rec[li], true);
+                auto c_ga = eng->ctx->wrap(cache->gdn_rec_alt[li], true);
+                if (!c_gr.buf) return -3;
+                if (!c_ga.buf) c_ga = c_gr;
+                Q4GdnCfg cfg = q4_make_gdn_cfg(n_keep, 1u, gdn_write_off, 0u, nullptr);
                 pass.set_pso(eng->p_gdn_step);
                 pass.set_buf(0, eng->rb_buf, eng->rb.gdn_x_hist + (size_t)bl.gdn_slot * eng->rb.gdn_x_stride);
                 pass.set_buf(1, eng->rb_buf, eng->rb.gdn_ab_hist + (size_t)bl.gdn_slot * eng->rb.gdn_ab_stride);
@@ -3532,15 +4008,60 @@ static int q4_encode_rollback(
     return 0;
 }
 
-int q4_engine_rollback(Q4NativeEngine *eng, const Q4CacheDesc *cache, uint32_t n_keep, uint32_t start_pos) {
-    if (!eng || !eng->model_bound || !cache || !eng->rb_buf || n_keep == 0u || n_keep > 8u) return -1;
+int q4_engine_rollback_ex(
+    Q4NativeEngine *eng,
+    const Q4CacheDesc *cache,
+    uint32_t n_keep,
+    uint32_t gdn_write_off,
+    uint32_t start_pos
+) {
+    if (!eng || !eng->model_bound || !cache || !eng->rb_buf || n_keep == 0u || n_keep > 16u || gdn_write_off + n_keep > 32u) return -1;
     @autoreleasepool {
         LamqMtl4Pass pass;
         if (!pass.begin(eng->ctx, !eng->use_serial)) return -9;
-        int rc = q4_encode_rollback(eng, pass, cache, n_keep, start_pos);
+        int rc = q4_encode_rollback(eng, pass, cache, n_keep, start_pos, gdn_write_off, false);
         if (rc != 0) { pass.commit_and_wait(); return rc; }
         return (pass.commit_and_wait() == 0) ? 0 : -10;
     }
+}
+
+int q4_engine_rollback(Q4NativeEngine *eng, const Q4CacheDesc *cache, uint32_t n_keep, uint32_t start_pos) {
+    return q4_engine_rollback_ex(eng, cache, n_keep, 0u, start_pos);
+}
+
+int q4_engine_flush_gdn_path(Q4NativeEngine *eng, const Q4CacheDesc *cache, const uint32_t *slots, uint32_t n_pending) {
+    if (!eng || !eng->model_bound || !cache || !eng->rb_buf || !slots || n_pending == 0u || n_pending > 16u) return -1;
+    @autoreleasepool {
+        uint32_t path_meta[17] = {n_pending, 0};
+        for (uint32_t i = 0u; i < n_pending; ++i) {
+            if (slots[i] >= 32u) return -2;
+            path_meta[1u + i] = slots[i];
+        }
+        LamqMtl4Pass pass;
+        if (!pass.begin(eng->ctx, !eng->use_serial)) return -9;
+        for (uint32_t li = 0; li < eng->n_layers; ++li) {
+            const auto &bl = eng->layers[li];
+            if (bl.is_full_attn) continue;
+            auto c_gr = eng->ctx->wrap(cache->gdn_rec[li], true);
+            if (!c_gr.buf) { pass.commit_and_wait(); return -3; }
+            pass.set_pso(eng->p_gdn_step_path);
+            pass.set_buf(0, eng->rb_buf, eng->rb.gdn_x_hist + (size_t)bl.gdn_slot * eng->rb.gdn_x_stride);
+            pass.set_buf(1, eng->rb_buf, eng->rb.gdn_ab_hist + (size_t)bl.gdn_slot * eng->rb.gdn_ab_stride);
+            pass.set_buf(2, bl.gdn_A_exp_neg);
+            pass.set_buf(3, bl.gdn_dt_bias);
+            pass.set_buf(4, c_gr);
+            pass.set_bytes(5, path_meta, sizeof(path_meta));
+            pass.dispatch_tgs(MTLSizeMake(1, 16, 32), MTLSizeMake(32, 8, 1));
+        }
+        return (pass.commit_and_wait() == 0) ? 0 : -10;
+    }
+}
+
+int q4_engine_flush_gdn(Q4NativeEngine *eng, const Q4CacheDesc *cache, uint32_t n_pending) {
+    if (n_pending == 0u || n_pending > 16u) return -1;
+    uint32_t seq[16];
+    for (uint32_t i = 0u; i < n_pending; ++i) seq[i] = i;
+    return q4_engine_flush_gdn_path(eng, cache, seq, n_pending);
 }
 
 static int q4_encode_commit_tree(
@@ -3550,7 +4071,9 @@ static int q4_encode_commit_tree(
     const uint32_t *path_nodes,
     uint32_t n_keep,
     uint32_t start_pos,
-    uint32_t is_linear_prefix
+    uint32_t is_linear_prefix,
+    uint32_t gdn_write_off = 0u,
+    bool defer_gdn = false
 ) {
     if (!eng->rb_buf || !cache || !path_nodes || n_keep == 0u || n_keep > 8u) return -1;
     auto b_cos = eng->ctx->wrap(cache->cos_table, true);
@@ -3559,7 +4082,11 @@ static int q4_encode_commit_tree(
     id<MTLBuffer> sb = eng->ctx->ensure_scratch(eng->scr.total_bytes);
 
     uint32_t path_meta[9] = {n_keep, 0, 0, 0, 0, 0, 0, 0, 0};
-    for (uint32_t s = 0u; s < n_keep; ++s) path_meta[1u + s] = path_nodes[s];
+    uint32_t gdn_path_meta[9] = {n_keep, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint32_t s = 0u; s < n_keep; ++s) {
+        path_meta[1u + s] = path_nodes[s];
+        gdn_path_meta[1u + s] = gdn_write_off + path_nodes[s];
+    }
 
     for (uint32_t li = 0; li < eng->n_layers; ++li) {
         const auto &bl = eng->layers[li];
@@ -3575,8 +4102,7 @@ static int q4_encode_commit_tree(
         }
         if (!bl.is_full_attn) {
             auto c_gc = eng->ctx->wrap(cache->gdn_conv[li], true);
-            auto c_gr = eng->ctx->wrap(cache->gdn_rec[li], true);
-            if (!c_gc.buf || !c_gr.buf) return -4;
+            if (!c_gc.buf) return -4;
             {
                 pass.set_pso(eng->p_gdn_conv_commit_path);
                 pass.set_buf(0, eng->rb_buf, eng->rb.gdn_prev_conv + (size_t)bl.gdn_slot * eng->rb.gdn_conv_stride);
@@ -3585,14 +4111,16 @@ static int q4_encode_commit_tree(
                 pass.set_bytes(3, path_meta, sizeof(path_meta));
                 pass.dispatch_tgs(MTLSizeMake(32, 1, 1), MTLSizeMake(256, 1, 1));
             }
-            {
+            if (!defer_gdn) {
+                auto c_gr = eng->ctx->wrap(cache->gdn_rec[li], true);
+                if (!c_gr.buf) return -4;
                 pass.set_pso(eng->p_gdn_step_path);
                 pass.set_buf(0, eng->rb_buf, eng->rb.gdn_x_hist + (size_t)bl.gdn_slot * eng->rb.gdn_x_stride);
                 pass.set_buf(1, eng->rb_buf, eng->rb.gdn_ab_hist + (size_t)bl.gdn_slot * eng->rb.gdn_ab_stride);
                 pass.set_buf(2, bl.gdn_A_exp_neg);
                 pass.set_buf(3, bl.gdn_dt_bias);
                 pass.set_buf(4, c_gr);
-                pass.set_bytes(5, path_meta, sizeof(path_meta));
+                pass.set_bytes(5, gdn_path_meta, sizeof(gdn_path_meta));
                 pass.dispatch_tgs(MTLSizeMake(1, 16, 32), MTLSizeMake(32, 8, 1));
             }
         } else {
@@ -3704,6 +4232,9 @@ int q4_engine_bind_mtp(Q4NativeEngine *eng, const Q4MTPDesc *desc) {
         bm.fc_emb = eng->bind_linear(desc->fc_emb, true, reg);
         bm.fc_hid = eng->bind_linear(desc->fc_hid, true, reg);
         bm.final_mixer = eng->bind_hc(desc->final_mixer, true, reg);
+        if (desc->kv_idx_lin.kind != 0u) {
+            bm.kv_idx_lin = eng->bind_linear(desc->kv_idx_lin, true, reg);
+        }
 
         const auto &ld = desc->layer;
         auto &bl = bm.layer;
@@ -3780,15 +4311,21 @@ static void q4_encode_mtp_prefix_and_kv(
     uint32_t rope_off,
     uint32_t rope_start,
     bool cache_only,
-    bool use_gpu_tok,
-    const int32_t *token_ids
+    uint32_t gpu_tok_mode,
+    const int32_t *token_ids,
+    bool last_only_q = false,
+    bool is_tree = false,
+    uint32_t depths_pk = 0u
 ) {
     const auto &bm = eng->mtp;
     const auto &bl = bm.layer;
     auto barrier = [&]() { pass.barrier(); };
+    const uint32_t q_T = last_only_q ? 1u : T;
+    const uint32_t q_idx = last_only_q ? (T - 1u) : 0u;
+    const uint32_t q_rope_start = rope_start + q_idx;
 
     {
-        Q4Dims cfg{T, use_gpu_tok ? 1u : 0u, (uint32_t)eng->has_gpu_rows, 0u};
+        Q4Dims cfg{T, gpu_tok_mode, (uint32_t)eng->has_gpu_rows, 0u};
         pass.set_pso(eng->p_mtp_pre_norm);
         pass.set_buf(0, b_tok);
         pass.set_buf(1, b_hw);
@@ -3800,7 +4337,7 @@ static void q4_encode_mtp_prefix_and_kv(
                      eng->embed_dense.buf ? eng->embed_dense.offset : 0);
         pass.set_buf(7, eng->embed_rows.buf ? eng->embed_rows.buf : sb,
                      eng->embed_rows.buf ? eng->embed_rows.offset : 0);
-        pass.set_bytes(8, token_ids, 8u * sizeof(int32_t));
+        pass.set_bytes(8, token_ids, 16u * sizeof(int32_t));
         pass.set_bytes(9, &cfg, sizeof(cfg));
         pass.dispatch_tgs(MTLSizeMake(T * 5u, 1, 1), MTLSizeMake(256, 1, 1));
         barrier();
@@ -3834,21 +4371,17 @@ static void q4_encode_mtp_prefix_and_kv(
     barrier();
 
     if (!cache_only) {
-        eng->encode_linear(pass, bl.qsa_q_proj, T, sb, eng->scr.h_in, sb, eng->scr.q_raw);
+        eng->encode_linear(pass, bl.qsa_q_proj, q_T, sb, eng->scr.h_in + (NSUInteger)q_idx * 2048u * 2u, sb, eng->scr.q_raw);
     }
-    {
-        Q4Dims d{T, 1664u, 2048u, 0u};
-        pass.set_pso(eng->p_bf16[T - 1u]);
-        pass.set_buf(0, sb, eng->scr.h_in);
-        pass.set_buf(1, bl.qsa_kv_idx_w);
-        pass.set_buf(2, sb, eng->scr.kv_idx);
-        pass.set_bytes(3, &d, sizeof(d));
-        pass.dispatch_tgs(MTLSizeMake((1664u + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
+    if (bm.kv_idx_lin.kind != 0u) {
+        eng->encode_linear(pass, bm.kv_idx_lin, T, sb, eng->scr.h_in, sb, eng->scr.kv_idx);
+    } else {
+        eng->encode_bf16_raw(pass, bl.qsa_kv_idx_w, T, 1664u, 2048u, sb, eng->scr.h_in, sb, eng->scr.kv_idx);
     }
     barrier();
 
     if (!cache_only) {
-        Q4Dims cfg{T, rope_start, 0u, 0u};
+        Q4Dims cfg{q_T, q_rope_start, is_tree ? depths_pk : 0u, is_tree ? 1u : 0u};
         pass.set_pso(eng->p_qsa_prep_q);
         pass.set_buf(0, sb, eng->scr.q_raw);
         pass.set_buf(1, bl.qsa_q_norm);
@@ -3857,10 +4390,10 @@ static void q4_encode_mtp_prefix_and_kv(
         pass.set_buf(4, sb, eng->scr.q_rot);
         pass.set_buf(5, sb, eng->scr.gate);
         pass.set_bytes(6, &cfg, sizeof(cfg));
-        pass.dispatch_tgs(MTLSizeMake(T * 16u, 1, 1), MTLSizeMake(256, 1, 1));
+        pass.dispatch_tgs(MTLSizeMake(q_T * 16u, 1, 1), MTLSizeMake(256, 1, 1));
     }
     {
-        uint32_t kv_meta[5] = {T, start_pos, rope_start, cache->cap, 0u};
+        uint32_t kv_meta[6] = {T, start_pos, rope_start, cache->cap, is_tree ? depths_pk : 0u, is_tree ? 1u : 0u};
         pass.set_pso(eng->p_qsa_kv_store[kv_idx_mode]);
         pass.set_buf(0, sb, eng->scr.kv_idx);
         pass.set_buf(1, bl.qsa_k_norm);
@@ -3876,17 +4409,17 @@ static void q4_encode_mtp_prefix_and_kv(
         pass.dispatch_tgs(MTLSizeMake(T * 2u, 1, 1), MTLSizeMake(256, 1, 1));
     }
     if (!cache_only) {
-        Q4Dims cfg{T, rope_start, 0u, 0u};
+        Q4Dims cfg{q_T, q_rope_start, is_tree ? depths_pk : 0u, is_tree ? 1u : 0u};
         pass.set_pso(eng->p_qsa_prep_iq);
-        pass.set_buf(0, sb, eng->scr.kv_idx);
+        pass.set_buf(0, sb, eng->scr.kv_idx + (NSUInteger)q_idx * 1664u * 2u);
         pass.set_buf(1, bl.qsa_idx_q_norm);
         pass.set_buf(2, b_cos);
         pass.set_buf(3, b_sin);
         pass.set_buf(4, sb, eng->scr.iq_rot);
         pass.set_bytes(5, &cfg, sizeof(cfg));
-        pass.dispatch_tgs(MTLSizeMake(T * 4u, 1, 1), MTLSizeMake(128, 1, 1));
+        pass.dispatch_tgs(MTLSizeMake(q_T * 4u, 1, 1), MTLSizeMake(128, 1, 1));
     }
-    {
+    if (!is_tree) {
         uint32_t meta[6] = {T, start_pos, cache->raw_ring, 0u, rope_off, cache->raw_width ? cache->raw_width : 256u};
         pass.set_pso(eng->p_qsa_update_ik);
         pass.set_buf(0, sb, eng->scr.kv_idx);
@@ -3902,21 +4435,43 @@ static void q4_encode_mtp_prefix_and_kv(
     }
 }
 
-int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MTPArgs *args) {
+static int q4_mtp_forward_impl(
+    Q4NativeEngine *eng,
+    const Q4CacheDesc *target_cache,
+    const Q4MTPCacheDesc *cache,
+    const Q4MTPSyncArgs *sync_args,
+    Q4MTPArgs *args
+) {
     if (!eng || !eng->mtp.bound || !cache || !args) return -1;
+    const uint32_t upd_T = sync_args ? sync_args->upd_T : 0u;
     const uint32_t T = args->T;
-    if (T == 0u || T > 8u) return -2;
+    const uint32_t T_pre = upd_T + T;
+    const bool is_tree = (args->tree_mode != 0u);
+    if (T == 0u || T_pre > 16u) return -2;
+    if (upd_T > 0u && (T != 1u || is_tree)) return -2;
+    if (is_tree && (args->tree_total_nodes == 0u || args->tree_total_nodes > 8u)) return -2;
     const int kv_idx_mode = (cache->kv_bits == 0u) ? 0 : (cache->kv_bits == 8u ? 1 : (cache->kv_bits == 4u ? 2 : -1));
     if (kv_idx_mode < 0) return -3;
 
     @autoreleasepool {
         const auto &bm = eng->mtp;
         const auto &bl = bm.layer;
-        const uint32_t start_pos = args->start_pos;
+        const uint32_t pre_start_pos = (sync_args && upd_T > 0u) ? sync_args->mtp_start_pos : args->start_pos;
+        const uint32_t start_pos = pre_start_pos + upd_T;
         const uint32_t end_pos = start_pos + T;
+        const uint32_t tree_base = is_tree ? args->tree_base_pos : start_pos;
+        const uint32_t tree_total = is_tree ? args->tree_total_nodes : 0u;
         const uint32_t rope_off = (uint32_t)(1 + args->rope_delta);
-        const uint32_t rope_start = start_pos + rope_off;
-        const uint32_t n_groups = end_pos / eng->indexer_gs;
+        const uint32_t pre_rope_start = (is_tree ? tree_base : pre_start_pos) + rope_off;
+        uint32_t max_depth = T - 1u;
+        if (is_tree) {
+            max_depth = 0u;
+            for (uint32_t t = 0u; t < T; ++t) {
+                const uint32_t d = (args->tree_depths_packed >> (t * 4u)) & 15u;
+                if (d > max_depth) max_depth = d;
+            }
+        }
+        const uint32_t n_groups = is_tree ? (tree_base / eng->indexer_gs) : (end_pos / eng->indexer_gs);
         if (n_groups > eng->scr.max_groups_cap) {
             const uint32_t new_g = std::max<uint32_t>(n_groups, eng->scr.max_groups_cap * 2u);
             eng->scr.build(new_g, eng->lm_head.m0, eng->lm_head.m1, eng->lm_head.n_mats, eng->lm_head.tail_n_mats);
@@ -3930,14 +4485,44 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
         auto b_sin = eng->ctx->wrap(cache->sin_table, true);
 
         const bool use_gpu_tok = (args->use_gpu_tok != 0u && eng->has_gpu_embed != 0);
-        LamqBufRef b_tok{iob, (NSUInteger)eng->io_ple_off, (NSUInteger)(T * 2048u * 2u)};
+        int32_t all_tok_ids[16] = {0};
+        for (uint32_t t = 0u; t < upd_T; ++t) all_tok_ids[t] = sync_args->upd_token_ids[t];
+        for (uint32_t t = 0u; t < T; ++t) all_tok_ids[upd_T + t] = args->token_ids[t];
+
+        LamqBufRef b_tok{iob, (NSUInteger)eng->io_ple_off, (NSUInteger)(T_pre * 2048u * 2u)};
         if (!use_gpu_tok) {
+            if (upd_T > 0u) {
+                if (!sync_args->upd_tok_emb_cpu) return -5;
+                std::memcpy(io_base + eng->io_ple_off, sync_args->upd_tok_emb_cpu, (size_t)upd_T * 2048u * 2u);
+            }
             const void *src = args->tok_emb_cpu ? args->tok_emb_cpu : (const void *)(uintptr_t)args->tok_emb.ptr;
             if (!src) return -5;
-            std::memcpy(io_base + eng->io_ple_off, src, (size_t)T * 2048u * 2u);
+            std::memcpy(io_base + eng->io_ple_off + (size_t)upd_T * 2048u * 2u, src, (size_t)T * 2048u * 2u);
         }
-        LamqBufRef b_hw{iob, (NSUInteger)eng->io_aux_off, (NSUInteger)(T * 8192u * 2u)};
-        if (args->use_io_h_wide != 0u) {
+        LamqBufRef b_hw{iob, (NSUInteger)eng->io_aux_off, (NSUInteger)(T_pre * 8192u * 2u)};
+        if (upd_T > 0u) {
+            const uint8_t *wide_src = io_base + eng->io_wide_off;
+            uint8_t *dst = io_base + eng->io_aux_off;
+            if (sync_args->upd_h_from_io != 0u) {
+                for (uint32_t t = 0u; t < upd_T; ++t) {
+                    if (t == 0u && sync_args->upd_has_prev_h != 0u) {
+                        if (!sync_args->upd_prev_h_cpu) return -5;
+                        std::memcpy(dst, sync_args->upd_prev_h_cpu, 8192u * 2u);
+                    } else {
+                        std::memcpy(dst + (size_t)t * 8192u * 2u, wide_src + (size_t)sync_args->upd_h_rows[t] * 8192u * 2u, 8192u * 2u);
+                    }
+                }
+            } else {
+                if (!sync_args->upd_h_wide.ptr) return -5;
+                std::memcpy(dst, (const void *)(uintptr_t)sync_args->upd_h_wide.ptr, (size_t)upd_T * 8192u * 2u);
+            }
+            if (args->use_io_h_wide != 0u) {
+                std::memcpy(dst + (size_t)upd_T * 8192u * 2u, wide_src + (size_t)args->h_wide_row_off * 8192u * 2u, 8192u * 2u);
+            } else {
+                if (!args->h_wide.ptr) return -5;
+                std::memcpy(dst + (size_t)upd_T * 8192u * 2u, (const void *)(uintptr_t)args->h_wide.ptr, 8192u * 2u);
+            }
+        } else if (args->use_io_h_wide != 0u) {
             b_hw = {iob, (NSUInteger)(eng->io_wide_off + (size_t)args->h_wide_row_off * 8192u * 2u), (NSUInteger)(T * 8192u * 2u)};
         } else {
             if (!args->h_wide.ptr) return -5;
@@ -3961,25 +4546,44 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
         if (!pass.begin(eng->ctx, !eng->use_serial)) return -7;
         auto barrier = [&]() { pass.barrier(); };
 
+        // Concurrent target cache rollback / commit_tree (100% disjoint buffers -> zero barrier needed!)
+        if (sync_args && sync_args->target_sync_mode == 1u) {
+            int rc_t = q4_encode_rollback(
+                eng, pass, target_cache, sync_args->target_n_keep, sync_args->target_start_pos,
+                sync_args->gdn_write_off, sync_args->defer_gdn != 0u
+            );
+            if (rc_t != 0) { pass.commit_and_wait(); return rc_t; }
+        } else if (sync_args && sync_args->target_sync_mode == 2u) {
+            int rc_t = q4_encode_commit_tree(
+                eng, pass, target_cache, sync_args->target_path, sync_args->target_n_keep,
+                sync_args->target_start_pos, sync_args->target_is_linear_prefix,
+                sync_args->gdn_write_off, sync_args->defer_gdn != 0u
+            );
+            if (rc_t != 0) { pass.commit_and_wait(); return rc_t; }
+        }
+
         q4_encode_mtp_prefix_and_kv(
             eng, pass, sb, b_tok, b_hw, b_cos, b_sin,
             c_kc, c_ks, c_kb, c_vc, c_vs, c_vb, c_qr, c_qc,
-            cache, kv_idx_mode, T, start_pos, rope_off, rope_start,
-            args->cache_only != 0u, use_gpu_tok, args->token_ids
+            cache, kv_idx_mode, T_pre, pre_start_pos, rope_off, pre_rope_start,
+            args->cache_only != 0u, use_gpu_tok ? 1u : 0u, all_tok_ids, (upd_T > 0u),
+            is_tree, args->tree_depths_packed
         );
-        NSUInteger h_cur_off = eng->scr.h_a;
+        NSUInteger h_cur_off = eng->scr.h_a + (NSUInteger)upd_T * 8192u * 2u;
         NSUInteger h_nxt_off = eng->scr.h_b;
+        const NSUInteger attn_inj_off = eng->scr.hc_inj + (NSUInteger)upd_T * 4u * 2u;
 
         bool mtp_used_cert_sample = false;
         bool mtp_is_draft = false;
         uint32_t mtp_pre_rows = 0u, mtp_t_mats = 0u, mtp_t_rows = 0u, mtp_out_v = 0u;
         if (!args->cache_only) {
             barrier();
-            const bool is_sparse = (end_pos > eng->indexer_budget);
+            const uint32_t max_end = is_tree ? (tree_base + max_depth + 1u) : end_pos;
+            const bool is_sparse = (max_end > eng->indexer_budget) && (n_groups > 0u);
             const uint32_t keep = std::min<uint32_t>(eng->indexer_budget / eng->indexer_gs, n_groups);
             if (is_sparse) {
                 {
-                    Q4Dims cfg{T, start_pos, n_groups, 0u};
+                    Q4Dims cfg{T, is_tree ? tree_base : start_pos, n_groups, is_tree ? 1u : 0u};
                     pass.set_pso(eng->p_qsa_score);
                     pass.set_buf(0, sb, eng->scr.iq_rot);
                     pass.set_buf(1, c_qc);
@@ -3998,10 +4602,30 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
                     barrier();
                 }
             }
+            id<MTLComputePipelineState> sgm_st = is_sparse
+                ? eng->p_qsa_sparse_sdpa_sgm[kv_idx_mode]
+                : eng->p_qsa_dense_sdpa_sgm[kv_idx_mode];
+            const bool use_sgm = (sgm_st != nil);
+            const bool use_dense_m = (!use_sgm && !is_sparse && T >= 2u && eng->p_qsa_dense_sdpa_m[kv_idx_mode][0] != nil);
+            const uint32_t sdpa_tb = (T <= 4u) ? T : ((T <= 6u) ? 3u : 4u);
+            const uint32_t sdpa_ng = use_dense_m ? ((T + sdpa_tb - 1u) / sdpa_tb) : T;
+            const uint32_t N_SPLITS = use_sgm
+                ? ((T <= 2u) ? 12u : 6u)
+                : (use_dense_m ? ((sdpa_ng == 1u) ? 16u : 12u) : ((T <= 2u) ? 12u : 8u));
             {
-                constexpr uint32_t N_SPLITS = 8u;
-                uint32_t meta[8] = {T, start_pos, cache->cap, N_SPLITS, keep, 0u, 0u, 0u};
-                pass.set_pso(is_sparse ? eng->p_qsa_sparse_sdpa[kv_idx_mode] : eng->p_qsa_dense_sdpa[kv_idx_mode]);
+                uint32_t meta[8] = {
+                    T, is_tree ? tree_base : start_pos, cache->cap, N_SPLITS, keep,
+                    is_tree ? args->tree_anc_lo : 0u,
+                    is_tree ? args->tree_anc_hi : 0u,
+                    is_tree ? tree_total : 0u
+                };
+                id<MTLComputePipelineState> sdpa_st = use_sgm
+                    ? sgm_st
+                    : (is_sparse
+                        ? eng->p_qsa_sparse_sdpa[kv_idx_mode]
+                        : (use_dense_m ? eng->p_qsa_dense_sdpa_m[kv_idx_mode][sdpa_tb - 2u]
+                                       : eng->p_qsa_dense_sdpa[kv_idx_mode]));
+                pass.set_pso(sdpa_st);
                 pass.set_buf(0, sb, eng->scr.q_rot);
                 pass.set_buf(1, c_kc);
                 pass.set_buf(2, c_ks);
@@ -4013,11 +4637,11 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
                 pass.set_buf(8, sb, eng->scr.o_part);
                 pass.set_buf(9, sb, eng->scr.lse_part);
                 pass.set_bytes(10, meta, sizeof(meta));
-                pass.dispatch_tgs(MTLSizeMake(1, T * 2u, N_SPLITS), MTLSizeMake(256, 1, 1));
+                pass.dispatch_tgs(MTLSizeMake(1, sdpa_ng * 2u, N_SPLITS), MTLSizeMake(use_sgm ? 128u : 256u, 1, 1));
                 barrier();
             }
             {
-                Q4Dims cfg{T, 8u, 0u, 0u};
+                Q4Dims cfg{T, N_SPLITS, 0u, 0u};
                 pass.set_pso(eng->p_qsa_merge_gate);
                 pass.set_buf(0, sb, eng->scr.o_part);
                 pass.set_buf(1, sb, eng->scr.lse_part);
@@ -4035,14 +4659,15 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
                 pass.set_pso(eng->p_hc_combine_norm);
                 pass.set_buf(0, sb, h_cur_off);
                 pass.set_buf(1, sb, eng->scr.a_out);
-                pass.set_buf(2, sb, eng->scr.hc_inj);
+                pass.set_buf(2, sb, attn_inj_off);
                 pass.set_buf(3, bl.mlp_hc.hc_norm);
                 pass.set_buf(4, sb, h_nxt_off);
                 pass.set_buf(5, sb, eng->scr.h_norm);
                 pass.set_bytes(6, &cfg, sizeof(cfg));
                 pass.dispatch_tgs(MTLSizeMake(T * 4u, 1, 1), MTLSizeMake(256, 1, 1));
                 barrier();
-                std::swap(h_cur_off, h_nxt_off);
+                h_cur_off = h_nxt_off;
+                h_nxt_off = eng->scr.h_a;
             }
 
             eng->encode_hc(pass, bl.mlp_hc, T, sb, eng->scr.h_norm, eng->scr.h_in, eng->scr.hc_inj);
@@ -4210,8 +4835,8 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
                 const bool is_draft = (args->logits_mode == 2u && (bm.draft_stage_mats > 0u || bm.draft_tail_mats > 0u));
                 const uint32_t st_mats = is_draft ? bm.draft_stage_mats : bh.n_mats;
                 const uint32_t st_rows = is_draft ? bm.draft_stage_rows : bh.m1;
-                const uint32_t t_mats = has_cert ? (is_draft ? bm.draft_tail_mats : bh.tail_n_mats) : 0u;
-                const uint32_t t_rows = has_cert ? (is_draft ? bm.draft_tail_rows : bh.tail_m) : 0u;
+                const uint32_t t_mats = has_cert ? ((is_draft && eng->mtp_pre_only) ? 0u : (is_draft ? bm.draft_tail_mats : bh.tail_n_mats)) : 0u;
+                const uint32_t t_rows = has_cert ? ((is_draft && eng->mtp_pre_only) ? 0u : (is_draft ? bm.draft_tail_rows : bh.tail_m)) : 0u;
                 const uint32_t out_v = is_draft ? (bh.m0 + st_rows + t_rows) : bh.vocab_size;
                 id<MTLComputePipelineState> st_pso = is_draft ? bm.draft_stage_pso[T - 1u] : bh.stage_pso[T - 1u];
                 const uint32_t sg = is_draft ? bm.draft_stage_sg[T - 1u] : bh.stage_sg[T - 1u];
@@ -4232,7 +4857,8 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
                         t_mats, t_rows,
                         args->sample_top_k, 2u, args->sample_write_q, 1u,
                         args->sample_u, fcfg,
-                        iob, eng->io_topk_ids_off, iob, eng->io_topk_probs_off, false
+                        iob, eng->io_topk_ids_off, iob, eng->io_topk_probs_off, false,
+                        is_draft
                     );
                 } else if (has_cert) {
                     LamqBufRef b_lg{iob, (NSUInteger)eng->io_logits_off, (NSUInteger)((size_t)T * out_v * 4u)};
@@ -4347,7 +4973,8 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
                     fb.dispatch_tgs(MTLSizeMake((mtp_t_rows + 15u) / 16u, 1, 1), MTLSizeMake(256, 1, 1));
                 }
                 {
-                    uint32_t sm[5] = {T, mtp_out_v, bh.m0, mtp_pre_rows, mtp_is_draft ? 0u : 1u};
+                    const bool use_pq6 = (bh.pre_q6.kind == Q4_LIN_Q6 && bh.pre_q6.M == (bh.m0 + mtp_pre_rows) && bh.pre_q6.K == 2048u);
+                    uint32_t sm[5] = {T, mtp_out_v, use_pq6 ? 0u : bh.m0, use_pq6 ? bh.pre_q6.M : mtp_pre_rows, mtp_is_draft ? 0u : 1u};
                     fb.set_pso(eng->p_cert_scatter_pre);
                     fb.set_buf(0, sb, eng->scr.lm_y0);
                     fb.set_buf(1, sb, eng->scr.lm_y1);
@@ -4425,6 +5052,423 @@ int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MT
     }
 }
 
+int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MTPArgs *args) {
+    return q4_mtp_forward_impl(eng, nullptr, cache, nullptr, args);
+}
+
+int q4_engine_mtp_sync_and_step(
+    Q4NativeEngine *eng,
+    const Q4CacheDesc *target_cache,
+    const Q4MTPCacheDesc *mtp_cache,
+    const Q4MTPSyncArgs *sync_args,
+    Q4MTPArgs *step_args
+) {
+    return q4_mtp_forward_impl(eng, target_cache, mtp_cache, sync_args, step_args);
+}
+
+int q4_engine_mtp_chain_sample(
+    Q4NativeEngine *eng,
+    const Q4CacheDesc *target_cache,
+    const Q4MTPCacheDesc *cache,
+    const Q4MTPSyncArgs *sync_args,
+    Q4MTPArgs *args,
+    uint32_t chain_len,
+    uint32_t save_anchor_after_0,
+    uint32_t *n_ok_out
+) {
+    if (!eng || !eng->mtp.bound || !cache || !args || !n_ok_out) return -1;
+    *n_ok_out = 0u;
+    const uint32_t upd_T = sync_args ? sync_args->upd_T : 0u;
+    if (chain_len == 0u || chain_len > 15u || args->T != 1u || args->tree_mode != 0u || args->cache_only != 0u) return -2;
+    if (upd_T + 1u > 16u || eng->has_gpu_embed == 0 || eng->lm_head.tail_n_mats == 0u) return -2;
+    if (args->sample_mode != 1u || args->sample_top_k == 0u || args->sample_top_k > 64u) return -2;
+    const int kv_idx_mode = (cache->kv_bits == 0u) ? 0 : (cache->kv_bits == 8u ? 1 : (cache->kv_bits == 4u ? 2 : -1));
+    if (kv_idx_mode < 0) return -3;
+
+    @autoreleasepool {
+        const auto &bm = eng->mtp;
+        const auto &bl = bm.layer;
+        const auto &bh = eng->lm_head;
+        const uint32_t pre_start_pos = (sync_args && upd_T > 0u) ? sync_args->mtp_start_pos : args->start_pos;
+        const uint32_t step0_pos = pre_start_pos + upd_T;
+        const uint32_t max_end_pos = step0_pos + chain_len;
+        const uint32_t rope_off = (uint32_t)(1 + args->rope_delta);
+        const uint32_t max_n_groups = max_end_pos / eng->indexer_gs;
+        if (max_n_groups > eng->scr.max_groups_cap) {
+            const uint32_t new_g = std::max<uint32_t>(max_n_groups, eng->scr.max_groups_cap * 2u);
+            eng->scr.build(new_g, bh.m0, bh.m1, bh.n_mats, bh.tail_n_mats);
+        }
+        id<MTLBuffer> sb = eng->ctx->ensure_scratch(eng->scr.total_bytes);
+        if (!sb) return -4;
+        id<MTLBuffer> iob = eng->io_buf;
+        uint8_t *io_base = (uint8_t *)[iob contents];
+
+        auto b_cos = eng->ctx->wrap(cache->cos_table, true);
+        auto b_sin = eng->ctx->wrap(cache->sin_table, true);
+        auto c_kc  = eng->ctx->wrap(cache->k_cache, true);
+        auto c_vc  = eng->ctx->wrap(cache->v_cache, true);
+        auto c_qr  = eng->ctx->wrap(cache->qsa_k_raw, true);
+        auto c_qc  = eng->ctx->wrap(cache->qsa_k_cmp, true);
+        if (!b_cos.buf || !b_sin.buf || !c_kc.buf || !c_vc.buf || !c_qr.buf || !c_qc.buf) return -5;
+        LamqBufRef c_ks{sb, 0, 0}, c_kb{sb, 0, 0}, c_vs{sb, 0, 0}, c_vb{sb, 0, 0};
+        if (cache->kv_bits != 0u) {
+            c_ks = eng->ctx->wrap(cache->k_scale, true);
+            c_kb = eng->ctx->wrap(cache->k_bias, true);
+            c_vs = eng->ctx->wrap(cache->v_scale, true);
+            c_vb = eng->ctx->wrap(cache->v_bias, true);
+            if (!c_ks.buf || !c_kb.buf || !c_vs.buf || !c_vb.buf) return -6;
+        }
+
+        const uint32_t T_pre0 = upd_T + 1u;
+        int32_t all_tok_ids[16] = {0};
+        for (uint32_t t = 0u; t < upd_T; ++t) all_tok_ids[t] = sync_args->upd_token_ids[t];
+        all_tok_ids[upd_T] = args->token_ids[0];
+        LamqBufRef b_tok0{iob, (NSUInteger)eng->io_ple_off, (NSUInteger)(T_pre0 * 2048u * 2u)};
+        LamqBufRef b_hw0{iob, (NSUInteger)eng->io_aux_off, (NSUInteger)(T_pre0 * 8192u * 2u)};
+        if (upd_T > 0u) {
+            const uint8_t *wide_src = io_base + eng->io_wide_off;
+            uint8_t *dst = io_base + eng->io_aux_off;
+            if (sync_args->upd_h_from_io != 0u) {
+                for (uint32_t t = 0u; t < upd_T; ++t) {
+                    if (t == 0u && sync_args->upd_has_prev_h != 0u) {
+                        if (!sync_args->upd_prev_h_cpu) return -5;
+                        std::memcpy(dst, sync_args->upd_prev_h_cpu, 8192u * 2u);
+                    } else {
+                        std::memcpy(dst + (size_t)t * 8192u * 2u, wide_src + (size_t)sync_args->upd_h_rows[t] * 8192u * 2u, 8192u * 2u);
+                    }
+                }
+            } else {
+                if (!sync_args->upd_h_wide.ptr) return -5;
+                std::memcpy(dst, (const void *)(uintptr_t)sync_args->upd_h_wide.ptr, (size_t)upd_T * 8192u * 2u);
+            }
+            if (args->use_io_h_wide != 0u) {
+                std::memcpy(dst + (size_t)upd_T * 8192u * 2u, wide_src + (size_t)args->h_wide_row_off * 8192u * 2u, 8192u * 2u);
+            } else {
+                if (!args->h_wide.ptr) return -5;
+                std::memcpy(dst + (size_t)upd_T * 8192u * 2u, (const void *)(uintptr_t)args->h_wide.ptr, 8192u * 2u);
+            }
+        } else if (args->use_io_h_wide != 0u) {
+            b_hw0 = {iob, (NSUInteger)(eng->io_wide_off + (size_t)args->h_wide_row_off * 8192u * 2u), 8192u * 2u};
+        } else {
+            if (!args->h_wide.ptr) return -5;
+            std::memcpy(io_base + eng->io_aux_off, (const void *)(uintptr_t)args->h_wide.ptr, 8192u * 2u);
+        }
+
+        const bool is_draft = (args->logits_mode == 2u && (bm.draft_stage_mats > 0u || bm.draft_tail_mats > 0u));
+        const uint32_t st_mats = is_draft ? bm.draft_stage_mats : bh.n_mats;
+        const uint32_t st_rows = is_draft ? bm.draft_stage_rows : bh.m1;
+        const uint32_t t_mats = (is_draft && eng->mtp_pre_only) ? 0u : (is_draft ? bm.draft_tail_mats : bh.tail_n_mats);
+        const uint32_t t_rows = (is_draft && eng->mtp_pre_only) ? 0u : (is_draft ? bm.draft_tail_rows : bh.tail_m);
+        id<MTLComputePipelineState> st_pso = is_draft ? bm.draft_stage_pso[0] : bh.stage_pso[0];
+        const uint32_t sg = is_draft ? bm.draft_stage_sg[0] : bh.stage_sg[0];
+        const uint32_t ntg = is_draft ? bm.draft_stage_ntg[0] : bh.stage_ntg[0];
+        const float fcfg[4] = {args->sample_temp, args->sample_top_p, args->sample_min_p, 0.0f};
+        const bool both_f456 = (bl.gu_side.f456_mask != 0u && bl.dn_side.f456_mask != 0u);
+        const int32_t zero_ids[16] = {0};
+
+        LamqMtl4Pass pass;
+        if (!pass.begin(eng->ctx, !eng->use_serial)) return -7;
+        auto barrier = [&]() { pass.barrier(); };
+
+        // Concurrent target cache rollback / commit_tree alongside step 0!
+        if (sync_args && sync_args->target_sync_mode == 1u) {
+            int rc_t = q4_encode_rollback(
+                eng, pass, target_cache, sync_args->target_n_keep, sync_args->target_start_pos,
+                sync_args->gdn_write_off, sync_args->defer_gdn != 0u
+            );
+            if (rc_t != 0) { pass.commit_and_wait(); return rc_t; }
+        } else if (sync_args && sync_args->target_sync_mode == 2u) {
+            int rc_t = q4_encode_commit_tree(
+                eng, pass, target_cache, sync_args->target_path, sync_args->target_n_keep,
+                sync_args->target_start_pos, sync_args->target_is_linear_prefix,
+                sync_args->gdn_write_off, sync_args->defer_gdn != 0u
+            );
+            if (rc_t != 0) { pass.commit_and_wait(); return rc_t; }
+        }
+
+        NSUInteger prev_h_off = eng->scr.h_a;
+        for (uint32_t step = 0u; step < chain_len; ++step) {
+            const uint32_t cur_pos = step0_pos + step;
+            const uint32_t end_pos = cur_pos + 1u;
+            const uint32_t n_groups = end_pos / eng->indexer_gs;
+
+            NSUInteger h_cur_off = eng->scr.h_a;
+            NSUInteger h_nxt_off = eng->scr.h_b;
+            NSUInteger attn_inj_off = eng->scr.hc_inj;
+            if (step == 0u) {
+                q4_encode_mtp_prefix_and_kv(
+                    eng, pass, sb, b_tok0, b_hw0, b_cos, b_sin,
+                    c_kc, c_ks, c_kb, c_vc, c_vs, c_vb, c_qr, c_qc,
+                    cache, kv_idx_mode, T_pre0, pre_start_pos, rope_off, pre_start_pos + rope_off,
+                    false, 1u, all_tok_ids, (upd_T > 0u), false, 0u
+                );
+                h_cur_off = eng->scr.h_a + (NSUInteger)upd_T * 8192u * 2u;
+                attn_inj_off = eng->scr.hc_inj + (NSUInteger)upd_T * 4u * 2u;
+            } else {
+                barrier();
+                LamqBufRef dev_tok{iob, (NSUInteger)(eng->io_amx_ids_off + (step - 1u) * 4u), 4u};
+                LamqBufRef prev_hw{sb, prev_h_off, 8192u * 2u};
+                q4_encode_mtp_prefix_and_kv(
+                    eng, pass, sb, dev_tok, prev_hw, b_cos, b_sin,
+                    c_kc, c_ks, c_kb, c_vc, c_vs, c_vb, c_qr, c_qc,
+                    cache, kv_idx_mode, 1u, cur_pos, rope_off, cur_pos + rope_off,
+                    false, 2u, zero_ids, false, false, 0u
+                );
+            }
+            barrier();
+
+            // Snapshot c_qr right after step 0 updates it (before step 1 overwrites speculative slots!).
+            if (step == 0u && save_anchor_after_0 != 0u) {
+                const uint32_t rw = cache->raw_width ? cache->raw_width : 256u;
+                const uint32_t rr = cache->raw_ring;
+                Q4Dims scfg{rr, rw, rw, 0u};
+                pass.set_pso(eng->p_copy_strided);
+                pass.set_buf(0, c_qr);
+                pass.set_buf(1, iob, eng->io_mtp_anchor_qr_off);
+                pass.set_bytes(2, &scfg, sizeof(scfg));
+                pass.dispatch_tgs(MTLSizeMake((rw + 255u) / 256u, rr, 1), MTLSizeMake(256, 1, 1));
+            }
+
+            const bool is_sparse = (end_pos > eng->indexer_budget) && (n_groups > 0u);
+            const uint32_t keep = std::min<uint32_t>(eng->indexer_budget / eng->indexer_gs, n_groups);
+            if (is_sparse) {
+                {
+                    Q4Dims cfg{1u, cur_pos, n_groups, 0u};
+                    pass.set_pso(eng->p_qsa_score);
+                    pass.set_buf(0, sb, eng->scr.iq_rot);
+                    pass.set_buf(1, c_qc);
+                    pass.set_buf(2, sb, eng->scr.qsa_scores);
+                    pass.set_bytes(3, &cfg, sizeof(cfg));
+                    pass.dispatch_tgs(MTLSizeMake((n_groups + 31u) / 32u, 1, 1), MTLSizeMake(256, 1, 1));
+                    barrier();
+                }
+                {
+                    Q4Dims cfg{1u, n_groups, keep, 0u};
+                    pass.set_pso(eng->p_qsa_topk);
+                    pass.set_buf(0, sb, eng->scr.qsa_scores);
+                    pass.set_buf(1, sb, eng->scr.group_ids);
+                    pass.set_bytes(2, &cfg, sizeof(cfg));
+                    pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+                    barrier();
+                }
+            }
+            id<MTLComputePipelineState> sgm_st = is_sparse
+                ? eng->p_qsa_sparse_sdpa_sgm[kv_idx_mode]
+                : eng->p_qsa_dense_sdpa_sgm[kv_idx_mode];
+            const bool use_sgm = (sgm_st != nil);
+            const uint32_t N_SPLITS = 12u;
+            {
+                uint32_t meta[8] = {1u, cur_pos, cache->cap, N_SPLITS, keep, 0u, 0u, 0u};
+                id<MTLComputePipelineState> sdpa_st = use_sgm
+                    ? sgm_st
+                    : (is_sparse ? eng->p_qsa_sparse_sdpa[kv_idx_mode] : eng->p_qsa_dense_sdpa[kv_idx_mode]);
+                pass.set_pso(sdpa_st);
+                pass.set_buf(0, sb, eng->scr.q_rot);
+                pass.set_buf(1, c_kc);
+                pass.set_buf(2, c_ks);
+                pass.set_buf(3, c_kb);
+                pass.set_buf(4, c_vc);
+                pass.set_buf(5, c_vs);
+                pass.set_buf(6, c_vb);
+                pass.set_buf(7, sb, eng->scr.group_ids);
+                pass.set_buf(8, sb, eng->scr.o_part);
+                pass.set_buf(9, sb, eng->scr.lse_part);
+                pass.set_bytes(10, meta, sizeof(meta));
+                pass.dispatch_tgs(MTLSizeMake(1, 2u, N_SPLITS), MTLSizeMake(use_sgm ? 128u : 256u, 1, 1));
+                barrier();
+            }
+            {
+                Q4Dims cfg{1u, N_SPLITS, 0u, 0u};
+                pass.set_pso(eng->p_qsa_merge_gate);
+                pass.set_buf(0, sb, eng->scr.o_part);
+                pass.set_buf(1, sb, eng->scr.lse_part);
+                pass.set_buf(2, sb, eng->scr.gate);
+                pass.set_buf(3, sb, eng->scr.attn_gated);
+                pass.set_bytes(4, &cfg, sizeof(cfg));
+                pass.dispatch_tgs(MTLSizeMake(16u, 1, 1), MTLSizeMake(256, 1, 1));
+                barrier();
+            }
+            eng->encode_linear(pass, bl.qsa_o_proj, 1u, sb, eng->scr.attn_gated, sb, eng->scr.a_out);
+            barrier();
+
+            {
+                Q4Dims cfg{1u, 1u, 0u, 0u};
+                pass.set_pso(eng->p_hc_combine_norm);
+                pass.set_buf(0, sb, h_cur_off);
+                pass.set_buf(1, sb, eng->scr.a_out);
+                pass.set_buf(2, sb, attn_inj_off);
+                pass.set_buf(3, bl.mlp_hc.hc_norm);
+                pass.set_buf(4, sb, h_nxt_off);
+                pass.set_buf(5, sb, eng->scr.h_norm);
+                pass.set_bytes(6, &cfg, sizeof(cfg));
+                pass.dispatch_tgs(MTLSizeMake(4u, 1, 1), MTLSizeMake(256, 1, 1));
+                barrier();
+                h_cur_off = h_nxt_off;
+                h_nxt_off = eng->scr.h_a;
+            }
+
+            eng->encode_hc(pass, bl.mlp_hc, 1u, sb, eng->scr.h_norm, eng->scr.h_in, eng->scr.hc_inj);
+            barrier();
+
+            eng->encode_linear(pass, bl.sh_gu, 1u, sb, eng->scr.h_in, sb, eng->scr.sh_gu);
+            {
+                Q4Dims d{1u, 1u, 2048u, 0u};
+                pass.set_pso(eng->p_bf16[0]);
+                pass.set_buf(0, sb, eng->scr.h_in);
+                pass.set_buf(1, bl.sh_gate_w);
+                pass.set_buf(2, sb, eng->scr.sh_gate);
+                pass.set_bytes(3, &d, sizeof(d));
+                pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
+            }
+            {
+                pass.set_pso(bl.router_w_bf16 ? eng->p_router_bf16[0] : eng->p_router_f32[0]);
+                pass.set_buf(0, sb, eng->scr.h_in);
+                pass.set_buf(1, bl.router_w);
+                pass.set_buf(2, sb, eng->scr.r_logits);
+                pass.dispatch_tgs(MTLSizeMake(64, 1, 1), MTLSizeMake(128, 1, 1));
+            }
+            {
+                pass.set_pso(eng->p_rht2048);
+                pass.set_buf(0, sb, eng->scr.h_in);
+                pass.set_buf(1, bl.gu_s_in);
+                pass.set_buf(2, sb, eng->scr.xr_gu);
+                pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            barrier();
+
+            {
+                Q4Dims cfg{1u, 0u, 0u, 0u};
+                pass.set_pso(eng->p_sh_swiglu);
+                pass.set_buf(0, sb, eng->scr.sh_gu);
+                pass.set_buf(1, sb, eng->scr.sh_mid);
+                pass.set_bytes(2, &cfg, sizeof(cfg));
+                pass.dispatch_tgs(MTLSizeMake(2u, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            if (both_f456) {
+                Q4Dims pcfg{1u, bl.gu_side.f456_mask, bl.dn_side.f456_mask, 0u};
+                pass.set_pso(eng->p_router_top8_plan_f456);
+                pass.set_buf(0, sb, eng->scr.r_logits);
+                pass.set_buf(1, bl.gu_side.exp_fid);
+                pass.set_buf(2, bl.dn_side.exp_fid);
+                pass.set_buf(3, sb, eng->scr.r_eids);
+                pass.set_buf(4, sb, eng->scr.r_topw);
+                pass.set_buf(5, sb, eng->scr.moe_f456_plan);
+                pass.set_bytes(6, &pcfg, sizeof(pcfg));
+                pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+                barrier();
+
+                eng->encode_linear(pass, bl.sh_dn, 1u, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
+                eng->encode_moe_f456(pass, bl.gu_side, 1u, true, sb, eng->scr.xr_gu, eng->scr.gu_out);
+                barrier();
+            } else {
+                pass.set_pso(eng->p_router_top8);
+                pass.set_buf(0, sb, eng->scr.r_logits);
+                pass.set_buf(1, sb, eng->scr.r_eids);
+                pass.set_buf(2, sb, eng->scr.r_topw);
+                pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+                barrier();
+
+                eng->encode_linear(pass, bl.sh_dn, 1u, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
+                if (bl.gu_side.f456_mask != 0u || bl.dn_side.f456_mask != 0u) {
+                    Q4Dims pcfg{8u, bl.gu_side.f456_mask, bl.dn_side.f456_mask, 0u};
+                    pass.set_pso(eng->p_moe_plan_f456);
+                    pass.set_buf(0, sb, eng->scr.r_eids);
+                    pass.set_buf(1, bl.gu_side.exp_fid);
+                    pass.set_buf(2, bl.dn_side.exp_fid);
+                    pass.set_buf(3, sb, eng->scr.moe_f456_plan);
+                    pass.set_bytes(4, &pcfg, sizeof(pcfg));
+                    pass.dispatch_tgs(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+                    barrier();
+                }
+                if (bl.gu_side.f456_mask != 0u) {
+                    eng->encode_moe_f456(pass, bl.gu_side, 1u, true, sb, eng->scr.xr_gu, eng->scr.gu_out);
+                } else {
+                    eng->encode_moe_side(pass, bl.gu_side, 1u, 8u, sb, eng->scr.xr_gu, eng->scr.r_eids, eng->scr.gu_out);
+                }
+                barrier();
+            }
+
+            {
+                pass.set_pso(eng->p_swiglu_rht512);
+                pass.set_buf(0, sb, eng->scr.gu_out);
+                pass.set_buf(1, bl.dn_s_in_all);
+                pass.set_buf(2, sb, eng->scr.r_eids);
+                pass.set_buf(3, sb, eng->scr.xr_dn);
+                pass.dispatch_tgs(MTLSizeMake(8u, 1, 1), MTLSizeMake(256, 1, 1));
+                barrier();
+            }
+            if (bl.dn_side.f456_mask != 0u) {
+                eng->encode_moe_f456(pass, bl.dn_side, 1u, false, sb, eng->scr.xr_dn, eng->scr.dn_out);
+            } else {
+                eng->encode_moe_side(pass, bl.dn_side, 1u, 1u, sb, eng->scr.xr_dn, eng->scr.r_eids, eng->scr.dn_out);
+            }
+            barrier();
+
+            {
+                Q4Dims cfg{1u, 1u, 0u, 0u};
+                pass.set_pso(eng->p_moe_reduce_hc_combine_norm);
+                pass.set_buf(0, sb, eng->scr.dn_out);
+                pass.set_buf(1, sb, eng->scr.r_topw);
+                pass.set_buf(2, sb, eng->scr.sh_dn);
+                pass.set_buf(3, sb, eng->scr.sh_gate);
+                pass.set_buf(4, sb, h_cur_off);
+                pass.set_buf(5, sb, eng->scr.hc_inj);
+                pass.set_buf(6, bm.final_mixer.hc_norm);
+                pass.set_buf(7, sb, h_nxt_off);
+                pass.set_buf(8, sb, eng->scr.h_norm);
+                pass.set_bytes(9, &cfg, sizeof(cfg));
+                pass.dispatch_tgs(MTLSizeMake(4u, 1, 1), MTLSizeMake(256, 1, 1));
+                barrier();
+                std::swap(h_cur_off, h_nxt_off);
+            }
+            prev_h_off = h_cur_off;
+
+            // Only copy final step's h_wide to io_wide_off (for optional Stage-2 extension CB!).
+            if (step + 1u == chain_len) {
+                Q4Dims cfg{1u, 8192u, 8192u, 0u};
+                pass.set_pso(eng->p_copy_strided);
+                pass.set_buf(0, sb, h_cur_off);
+                pass.set_buf(1, iob, eng->io_wide_off);
+                pass.set_bytes(2, &cfg, sizeof(cfg));
+                pass.dispatch_tgs(MTLSizeMake(32, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+            eng->encode_hc(pass, bm.final_mixer, 1u, sb, eng->scr.h_norm, eng->scr.h_final, eng->scr.hc_inj);
+            barrier();
+
+            float step_u[16] = {args->sample_u[step], 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+            eng->encode_cert4p1_pruned(
+                pass, sb, iob, eng->scr.h_final, 1u,
+                st_mats, st_rows, st_pso, sg, ntg,
+                t_mats, t_rows,
+                args->sample_top_k, 2u, args->sample_write_q, 1u,
+                step_u, fcfg,
+                iob, eng->io_topk_ids_off, iob, eng->io_topk_probs_off, false,
+                is_draft, step, (NSUInteger)(eng->io_cert_ovf_off + (size_t)step * 64u)
+            );
+        }
+
+        int rc = pass.commit_and_wait();
+        if (rc != 0) return -20;
+
+        uint32_t n_ok = 0u;
+        for (uint32_t step = 0u; step < chain_len; ++step) {
+            const uint32_t *ovf = (const uint32_t *)(io_base + eng->io_cert_ovf_off + (size_t)step * 64u);
+            if (ovf[0] != 0u) break;
+            n_ok = step + 1u;
+        }
+        const uint32_t *toks = (const uint32_t *)(io_base + eng->io_amx_ids_off);
+        const float *prs = (const float *)(io_base + eng->io_amx_vals_off);
+        const uint32_t *qcnt = (const uint32_t *)(io_base + eng->io_cert_qcnt_off);
+        for (uint32_t step = 0u; step < n_ok; ++step) {
+            args->sample_tok_out[step] = toks[step];
+            args->sample_prob_out[step] = prs[step];
+            args->sample_q_cnt_out[step] = qcnt[step];
+        }
+        *n_ok_out = n_ok;
+        return 0;
+    }
+}
+
 int q4_engine_mtp_sync(
     Q4NativeEngine *eng,
     const Q4CacheDesc *target_cache,
@@ -4435,7 +5479,7 @@ int q4_engine_mtp_sync(
     const bool do_tgt = (args->target_sync_mode != 0u);
     const bool do_upd = (args->upd_T > 0u);
     if (!do_tgt && !do_upd) return 0;
-    if (do_upd && (!eng->mtp.bound || !mtp_cache || args->upd_T > 8u)) return -2;
+    if (do_upd && (!eng->mtp.bound || !mtp_cache || args->upd_T > 15u)) return -2;
 
     @autoreleasepool {
         id<MTLBuffer> sb = eng->ctx->ensure_scratch(eng->scr.total_bytes);
@@ -4498,12 +5542,16 @@ int q4_engine_mtp_sync(
         if (!pass.begin(eng->ctx, !eng->use_serial)) return -8;
 
         if (args->target_sync_mode == 1u) {
-            int rc = q4_encode_rollback(eng, pass, target_cache, args->target_n_keep, args->target_start_pos);
+            int rc = q4_encode_rollback(
+                eng, pass, target_cache, args->target_n_keep, args->target_start_pos,
+                args->gdn_write_off, args->defer_gdn != 0u
+            );
             if (rc != 0) { pass.commit_and_wait(); return rc; }
         } else if (args->target_sync_mode == 2u) {
             int rc = q4_encode_commit_tree(
                 eng, pass, target_cache, args->target_path, args->target_n_keep,
-                args->target_start_pos, args->target_is_linear_prefix
+                args->target_start_pos, args->target_is_linear_prefix,
+                args->gdn_write_off, args->defer_gdn != 0u
             );
             if (rc != 0) { pass.commit_and_wait(); return rc; }
         }
@@ -4515,7 +5563,7 @@ int q4_engine_mtp_sync(
                 eng, pass, sb, b_tok, b_hw, b_cos, b_sin,
                 c_kc, c_ks, c_kb, c_vc, c_vs, c_vb, c_qr, c_qc,
                 mtp_cache, kv_idx_mode, args->upd_T, args->mtp_start_pos, rope_off, rope_start,
-                true, use_gpu_tok, args->upd_token_ids
+                true, use_gpu_tok ? 1u : 0u, args->upd_token_ids
             );
         }
 
@@ -5346,7 +6394,7 @@ int q4_engine_profile_stages(
     uint32_t start_pos,
     double *out_ms_16
 ) {
-    if (!eng || !eng->model_bound || eng->n_layers == 0u || !cache || !out_ms_16 || T == 0u || T > 8u) return -1;
+    if (!eng || !eng->model_bound || eng->n_layers == 0u || !cache || !out_ms_16 || T == 0u || T > 16u) return -1;
     const int kv_idx_mode = (cache->kv_bits == 0u) ? 0 : (cache->kv_bits == 8u ? 1 : (cache->kv_bits == 4u ? 2 : -1));
     if (kv_idx_mode < 0) return -2;
     @autoreleasepool {
@@ -5378,16 +6426,21 @@ int q4_engine_profile_stages(
             for (uint32_t li = 0; li < eng->n_layers; ++li) {
                 for (const auto *hc : {&eng->layers[li].attn_hc, &eng->layers[li].mlp_hc}) {
                     Q4Dims cfg{hc->dn.M, hc->use_combine, 0u, 0u};
-                    pass.set_pso(eng->p_hc_upmix_q8[T - 1u]);
-                    pass.set_buf(0, sb, eng->scr.hc_dn);
-                    pass.set_buf(1, hc->up.w0);
-                    pass.set_buf(2, hc->up.w1);
-                    pass.set_buf(3, hc->up.w2);
-                    pass.set_buf(4, sb, eng->scr.h_norm);
-                    pass.set_buf(5, sb, eng->scr.h_in);
-                    pass.set_buf(6, sb, eng->scr.hc_inj);
-                    pass.set_bytes(7, &cfg, sizeof(cfg));
-                    pass.dispatch_tgs(MTLSizeMake(256, 1, 1), MTLSizeMake(128, 1, 1));
+                    const NSUInteger ntg = (hc->up.kind == Q4_LIN_Q6 || hc->up.kind == Q4_LIN_Q4) ? 128u : 256u;
+                    for (uint32_t t0 = 0u; t0 < T; t0 += 8u) {
+                        const uint32_t tc = std::min<uint32_t>(8u, T - t0);
+                        pass.set_pso((hc->up.kind == Q4_LIN_Q4) ? eng->p_hc_upmix_q4[tc - 1u]
+                                    : (hc->up.kind == Q4_LIN_Q6) ? eng->p_hc_upmix_q6[tc - 1u] : eng->p_hc_upmix_q8[tc - 1u]);
+                        pass.set_buf(0, sb, eng->scr.hc_dn + (NSUInteger)t0 * hc->dn.M * 2u);
+                        pass.set_buf(1, hc->up.w0);
+                        pass.set_buf(2, hc->up.w1);
+                        pass.set_buf(3, hc->up.w2);
+                        pass.set_buf(4, sb, eng->scr.h_norm + (NSUInteger)t0 * 8192u * 2u);
+                        pass.set_buf(5, sb, eng->scr.h_in + (NSUInteger)t0 * 2048u * 2u);
+                        pass.set_buf(6, sb, eng->scr.hc_inj + (NSUInteger)t0 * 4u * 2u);
+                        pass.set_bytes(7, &cfg, sizeof(cfg));
+                        pass.dispatch_tgs(MTLSizeMake(ntg, 1, 1), MTLSizeMake(128, 1, 1));
+                    }
                 }
             }
         });
@@ -5426,13 +6479,7 @@ int q4_engine_profile_stages(
                 if (bl.is_full_attn) continue;
                 auto c_gr = eng->ctx->wrap(cache->gdn_rec[li], true);
                 auto c_gc = eng->ctx->wrap(cache->gdn_conv[li], true);
-                Q4Dims d{T, 64u, 2048u, 0u};
-                pass.set_pso(eng->p_bf16[T - 1u]);
-                pass.set_buf(0, sb, eng->scr.h_in);
-                pass.set_buf(1, bl.gdn_in_proj_ab);
-                pass.set_buf(2, sb, eng->scr.ab);
-                pass.set_bytes(3, &d, sizeof(d));
-                pass.dispatch_tgs(MTLSizeMake(8, 1, 1), MTLSizeMake(128, 1, 1));
+                eng->encode_bf16_raw(pass, bl.gdn_in_proj_ab, T, 64u, 2048u, sb, eng->scr.h_in, sb, eng->scr.ab);
                 Q4Dims pc{T, bl.gdn_qkvz.M, 0u, 0u};
                 pass.set_pso(eng->p_gdn_pre);
                 pass.set_buf(0, sb, eng->scr.qkvz);
@@ -5443,7 +6490,7 @@ int q4_engine_profile_stages(
                 pass.set_buf(5, sb, 0);
                 pass.set_bytes(6, &pc, sizeof(pc));
                 pass.dispatch_tgs(MTLSizeMake(64, 1, 1), MTLSizeMake(128, 1, 1));
-                Q4Dims sc{T, 0u, 0u, 0u};
+                Q4GdnCfg sc = q4_make_gdn_cfg(T, 0u, 0u, 0u, nullptr);
                 pass.set_pso(eng->p_gdn_step);
                 pass.set_buf(0, sb, eng->scr.x_gdn);
                 pass.set_buf(1, sb, eng->scr.ab);
@@ -5469,13 +6516,11 @@ int q4_engine_profile_stages(
                 const auto &bl = eng->layers[li];
                 if (!bl.is_full_attn) continue;
                 eng->encode_linear(pass, bl.qsa_q_proj, T, sb, eng->scr.h_in, sb, eng->scr.q_raw);
-                Q4Dims d{T, 1664u, 2048u, 0u};
-                pass.set_pso(eng->p_bf16[T - 1u]);
-                pass.set_buf(0, sb, eng->scr.h_in);
-                pass.set_buf(1, bl.qsa_kv_idx_w);
-                pass.set_buf(2, sb, eng->scr.kv_idx);
-                pass.set_bytes(3, &d, sizeof(d));
-                pass.dispatch_tgs(MTLSizeMake((1664u + 7u) / 8u, 1, 1), MTLSizeMake(128, 1, 1));
+                if (bl.qsa_kv_idx_lin.kind != Q4_LIN_NONE) {
+                    eng->encode_linear(pass, bl.qsa_kv_idx_lin, T, sb, eng->scr.h_in, sb, eng->scr.kv_idx);
+                } else {
+                    eng->encode_bf16_raw(pass, bl.qsa_kv_idx_w, T, 1664u, 2048u, sb, eng->scr.h_in, sb, eng->scr.kv_idx);
+                }
                 eng->encode_linear(pass, bl.qsa_o_proj, T, sb, eng->scr.attn_gated, sb, eng->scr.a_out);
             }
         });
@@ -5508,6 +6553,16 @@ int q4_engine_profile_stages(
             });
         }
         out_ms_16[9] = time_cb([&](LamqMtl4Pass &pass) {
+            id<MTLComputePipelineState> sgm_st = is_sparse
+                ? eng->p_qsa_sparse_sdpa_sgm[kv_idx_mode]
+                : eng->p_qsa_dense_sdpa_sgm[kv_idx_mode];
+            const bool use_sgm = (sgm_st != nil);
+            const bool use_dense_m = (!use_sgm && !is_sparse && T >= 2u && eng->p_qsa_dense_sdpa_m[kv_idx_mode][0] != nil);
+            const uint32_t sdpa_tb = (T <= 4u) ? T : ((T <= 6u) ? 3u : 4u);
+            const uint32_t sdpa_ng = use_dense_m ? ((T + sdpa_tb - 1u) / sdpa_tb) : T;
+            const uint32_t sdpa_splits = use_sgm
+                ? ((T <= 2u) ? 12u : 6u)
+                : (use_dense_m ? ((sdpa_ng == 1u) ? 16u : 12u) : ((T <= 2u) ? 12u : 8u));
             for (uint32_t li = 0; li < eng->n_layers; ++li) {
                 if (!eng->layers[li].is_full_attn) continue;
                 auto c_kc = eng->ctx->wrap(cache->k_cache[li], true);
@@ -5517,16 +6572,22 @@ int q4_engine_profile_stages(
                     c_ks = eng->ctx->wrap(cache->k_scale[li], true); c_kb = eng->ctx->wrap(cache->k_bias[li], true);
                     c_vs = eng->ctx->wrap(cache->v_scale[li], true); c_vb = eng->ctx->wrap(cache->v_bias[li], true);
                 }
-                uint32_t meta[8] = {T, start_pos, cache->cap, 8u, keep, 0u, 0u, 0u};
-                pass.set_pso(is_sparse ? eng->p_qsa_sparse_sdpa[kv_idx_mode] : eng->p_qsa_dense_sdpa[kv_idx_mode]);
+                uint32_t meta[8] = {T, start_pos, cache->cap, sdpa_splits, keep, 0u, 0u, 0u};
+                id<MTLComputePipelineState> sdpa_st = use_sgm
+                    ? sgm_st
+                    : (is_sparse
+                        ? eng->p_qsa_sparse_sdpa[kv_idx_mode]
+                        : (use_dense_m ? eng->p_qsa_dense_sdpa_m[kv_idx_mode][sdpa_tb - 2u]
+                                       : eng->p_qsa_dense_sdpa[kv_idx_mode]));
+                pass.set_pso(sdpa_st);
                 pass.set_buf(0, sb, eng->scr.q_rot);
                 pass.set_buf(1, c_kc); pass.set_buf(2, c_ks); pass.set_buf(3, c_kb);
                 pass.set_buf(4, c_vc); pass.set_buf(5, c_vs); pass.set_buf(6, c_vb);
                 pass.set_buf(7, sb, eng->scr.group_ids); pass.set_buf(8, sb, eng->scr.o_part); pass.set_buf(9, sb, eng->scr.lse_part);
                 pass.set_bytes(10, meta, sizeof(meta));
-                pass.dispatch_tgs(MTLSizeMake(1, T * 2u, 8u), MTLSizeMake(256, 1, 1));
+                pass.dispatch_tgs(MTLSizeMake(1, sdpa_ng * 2u, sdpa_splits), MTLSizeMake(use_sgm ? 128u : 256u, 1, 1));
                 pass.barrier();
-                Q4Dims mcfg{T, 8u, 0u, 0u};
+                Q4Dims mcfg{T, sdpa_splits, 0u, 0u};
                 pass.set_pso(eng->p_qsa_merge_gate);
                 pass.set_buf(0, sb, eng->scr.o_part);
                 pass.set_buf(1, sb, eng->scr.lse_part);
@@ -5541,9 +6602,7 @@ int q4_engine_profile_stages(
                 const auto &bl = eng->layers[li];
                 eng->encode_linear(pass, bl.sh_gu, T, sb, eng->scr.h_in, sb, eng->scr.sh_gu);
                 eng->encode_linear(pass, bl.sh_dn, T, sb, eng->scr.sh_mid, sb, eng->scr.sh_dn);
-                pass.set_pso(bl.router_w_bf16 ? eng->p_router_bf16[T - 1u] : eng->p_router_f32[T - 1u]);
-                pass.set_buf(0, sb, eng->scr.h_in); pass.set_buf(1, bl.router_w); pass.set_buf(2, sb, eng->scr.r_logits);
-                pass.dispatch_tgs(MTLSizeMake(64, 1, 1), MTLSizeMake(128, 1, 1));
+                eng->encode_router(pass, bl.router_w, bl.router_w_bf16 != 0, T, sb, eng->scr.h_in, sb, eng->scr.r_logits);
                 pass.set_pso(eng->p_rht2048);
                 pass.set_buf(0, sb, eng->scr.h_in); pass.set_buf(1, bl.gu_s_in); pass.set_buf(2, sb, eng->scr.xr_gu);
                 pass.dispatch_tgs(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
@@ -5620,9 +6679,10 @@ int q4_engine_profile_stages(
             eng->encode_hc(pass, eng->final_mixer, T, sb, eng->scr.h_norm, eng->scr.h_final, eng->scr.hc_inj);
             pass.barrier();
             if (bh.tail_n_mats > 0u) {
+                const uint32_t sti = std::min<uint32_t>(T, 8u) - 1u;
                 eng->encode_cert4p1_pruned(
                     pass, sb, iob, eng->scr.h_final, T,
-                    bh.n_mats, bh.m1, bh.stage_pso[T - 1u], bh.stage_sg[T - 1u], bh.stage_ntg[T - 1u],
+                    bh.n_mats, bh.m1, bh.stage_pso[sti], bh.stage_sg[sti], bh.stage_ntg[sti],
                     bh.tail_n_mats, bh.tail_m,
                     1u, 0u, 0u, 1u, nullptr, nullptr,
                     iob, eng->io_topk_ids_off, iob, eng->io_topk_probs_off, false

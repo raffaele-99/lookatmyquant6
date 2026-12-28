@@ -13,15 +13,14 @@ from .codec import is_rtr_fmt, qwen4_drafter_format, read_qwen4_mtp_meta
 
 from ..common.dense_stage import build_fast_luts
 from ..common.native_metal import mx_ptr_view
-from ..common.repack import repacked_matmul
+from ..common.repack import RepackedQLinearMLX, repacked_matmul
 from .cache import Qwen4CacheMLX, _Qwen4RotaryMLX, _pad_capacity, _write_ring
 from .drafter import Qwen4DrafterMLX
 from .layers import Qwen4DecoderLayerMLX, Qwen4GatedResidualMLX
 from .ops import _steering_linear, qwen4_rms_norm_mx
 
 
-@mx.compile
-def _mtp_pre_fc_q8_c(
+def _mtp_pre_fc_q_impl(
     tok_emb: mx.array,
     h_wide: mx.array,
     norm_emb: mx.array,
@@ -35,14 +34,51 @@ def _mtp_pre_fc_q8_c(
     eps: float,
     hc_count: int,
     hidden_size: int,
+    bits: int,
 ) -> mx.array:
-    """Fused MTP pre-FC norms + Q8 embedding/hidden projections."""
+    """Fused MTP pre-FC norms + quantized embedding/hidden projections."""
     hidden = h_wide.reshape(h_wide.shape[0], h_wide.shape[1], hc_count, hidden_size)
     hn = qwen4_rms_norm_mx(hidden, norm_hid, eps)
     en = qwen4_rms_norm_mx(tok_emb, norm_emb, eps)
-    pe = repacked_matmul(en, wqe, sce, bie, 8)
-    ph = repacked_matmul(hn, wqh, sch, bih, 8)
+    pe = repacked_matmul(en, wqe, sce, bie, bits)
+    ph = repacked_matmul(hn, wqh, sch, bih, bits)
     return (pe[:, :, None] + ph).reshape(h_wide.shape)
+
+
+@mx.compile
+def _mtp_pre_fc_q8_c(
+    tok_emb: mx.array, h_wide: mx.array, norm_emb: mx.array, norm_hid: mx.array,
+    wqe: mx.array, sce: mx.array, bie: mx.array, wqh: mx.array, sch: mx.array, bih: mx.array,
+    eps: float, hc_count: int, hidden_size: int,
+) -> mx.array:
+    return _mtp_pre_fc_q_impl(tok_emb, h_wide, norm_emb, norm_hid, wqe, sce, bie, wqh, sch, bih, eps, hc_count, hidden_size, 8)
+
+
+@mx.compile
+def _mtp_pre_fc_q4_c(
+    tok_emb: mx.array, h_wide: mx.array, norm_emb: mx.array, norm_hid: mx.array,
+    wqe: mx.array, sce: mx.array, bie: mx.array, wqh: mx.array, sch: mx.array, bih: mx.array,
+    eps: float, hc_count: int, hidden_size: int,
+) -> mx.array:
+    return _mtp_pre_fc_q_impl(tok_emb, h_wide, norm_emb, norm_hid, wqe, sce, bie, wqh, sch, bih, eps, hc_count, hidden_size, 4)
+
+
+@mx.compile
+def _mtp_pre_fc_q5_c(
+    tok_emb: mx.array, h_wide: mx.array, norm_emb: mx.array, norm_hid: mx.array,
+    wqe: mx.array, sce: mx.array, bie: mx.array, wqh: mx.array, sch: mx.array, bih: mx.array,
+    eps: float, hc_count: int, hidden_size: int,
+) -> mx.array:
+    return _mtp_pre_fc_q_impl(tok_emb, h_wide, norm_emb, norm_hid, wqe, sce, bie, wqh, sch, bih, eps, hc_count, hidden_size, 5)
+
+
+@mx.compile
+def _mtp_pre_fc_q6_c(
+    tok_emb: mx.array, h_wide: mx.array, norm_emb: mx.array, norm_hid: mx.array,
+    wqe: mx.array, sce: mx.array, bie: mx.array, wqh: mx.array, sch: mx.array, bih: mx.array,
+    eps: float, hc_count: int, hidden_size: int,
+) -> mx.array:
+    return _mtp_pre_fc_q_impl(tok_emb, h_wide, norm_emb, norm_hid, wqe, sce, bie, wqh, sch, bih, eps, hc_count, hidden_size, 6)
 
 
 def _default_mtp_kv_mode(cfg, kv_mode: str | None = None) -> str:
@@ -215,37 +251,88 @@ class Qwen4NativeMTPMLX:
         self.fc_embedding = steering["mtp.fc_embedding.weight"]
         self.fc_hidden = steering["mtp.fc_hidden.weight"]
         self._fc_q8: tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array] | None = None
+        self._fc_bits: int = 8
+        self._kv_idx_q4: RepackedQLinearMLX | None = None
         self.layer = Qwen4DecoderLayerMLX(0, packed, meta, steering, luts, fast_luts, self.config,
                                           prefix="mtp.layers.0")
         self.final_mixer = Qwen4GatedResidualMLX("mtp.hyper_connection_mixer", None, None, None, steering,
                                                 luts, fast_luts, self.config, use_combine=False)
-        # Repack BF16 drafter-only steering linears to native MLX Q8 (lossless under target verification).
-        hc_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "8"))
+        # Repack drafter-only dense linears to native MLX Q6 by default (preserves Q8 acceptance
+        # length while cutting drafter bandwidth by 25%). Target verification keeps exact P(x) = p(x).
+        raw_mtp_bits = os.environ.get("LAMQ_QWEN4_MTP_BITS", "").strip()
+        raw_mtp_q4 = os.environ.get("LAMQ_QWEN4_MTP_Q4", "").strip().lower()
+        if raw_mtp_bits in ("4", "5", "6", "8"):
+            q_bits = int(raw_mtp_bits)
+        elif raw_mtp_q4 in ("1", "true", "yes", "on"):
+            q_bits = 4
+        elif raw_mtp_q4 in ("0", "false", "no", "off"):
+            q_bits = 8
+        else:
+            q_bits = 6
+        hc_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_HC", "6"))
         if (
-            hc_bits in (6, 8)
+            (q_bits in (4, 5, 6) or hc_bits in (5, 6, 8))
             and mx.default_device() == mx.gpu
             and self.config.hidden_size >= 512
             and (self.config.hidden_size % 64) == 0
         ):
-            wqe, sce, bie = mx.quantize(self.fc_embedding.astype(mx.bfloat16), group_size=64, bits=8)
-            wqh, sch, bih = mx.quantize(self.fc_hidden.astype(mx.bfloat16), group_size=64, bits=8)
+            wqe, sce, bie = mx.quantize(self.fc_embedding.astype(mx.bfloat16), group_size=64, bits=q_bits)
+            wqh, sch, bih = mx.quantize(self.fc_hidden.astype(mx.bfloat16), group_size=64, bits=q_bits)
             mx.eval(wqe, sce, bie, wqh, sch, bih)
             self._fc_q8 = (wqe, sce, bie, wqh, sch, bih)
+            self._fc_bits = q_bits
             self.fc_embedding = None
             self.fc_hidden = None
             fm = self.final_mixer
+            fm_bits = 6 if q_bits == 5 else q_bits
             if fm._down_w.shape[0] >= 256 and fm._down_w.shape[1] >= 256 and (fm._down_w.shape[1] % 64) == 0:
                 fm._down_m = int(fm._down_w.shape[0])
-                fm._dn_q8 = mx.quantize(fm._down_w.astype(mx.bfloat16), group_size=64, bits=8)
-                fm._up_q8 = mx.quantize(fm._up_w.astype(mx.bfloat16), group_size=64, bits=8)
+                fm._dn_q8 = mx.quantize(fm._down_w.astype(mx.bfloat16), group_size=64, bits=fm_bits)
+                fm._up_q8 = mx.quantize(fm._up_w.astype(mx.bfloat16), group_size=64, bits=fm_bits)
                 mx.eval(fm._dn_q8, fm._up_q8)
-                fm._hc_bits = 8
+                fm._hc_bits = fm_bits
                 fm._fast_q8 = True
                 fm._down_w = None
                 fm._up_w = None
+            if q_bits < 8:
+                self._repack_layer_dense_to_bits(q_bits)
         self.kv_mode = _default_mtp_kv_mode(self.config)
         if hasattr(target, "get_draft_embed_cache"):
             target.get_draft_embed_cache()
+
+    def _repack_layer_dense_to_bits(self, q_bits: int) -> None:
+        """Re-quantize MTP-only dense layer weights to Q6_G64/Q4_G64 so the 1-layer drafter stays hot in SLC."""
+        lyr = self.layer
+
+        def _req_lin(obj):
+            if isinstance(obj, RepackedQLinearMLX) and obj.bits > q_bits and (obj.n % 64) == 0:
+                w = mx.dequantize(obj.wq, obj.sc, obj.bi, group_size=64, bits=obj.bits).astype(mx.bfloat16)
+                wq, sc, bi = mx.quantize(w, group_size=64, bits=q_bits)
+                mx.eval(wq, sc, bi)
+                return RepackedQLinearMLX(wq, sc, bi, q_bits, obj.m, obj.n)
+            return obj
+
+        for attr in ("q_proj", "o_proj"):
+            if hasattr(lyr, attr):
+                setattr(lyr, attr, _req_lin(getattr(lyr, attr)))
+        for attr in ("shared_gu_fused", "shared_down"):
+            if hasattr(lyr.mlp, attr):
+                setattr(lyr.mlp, attr, _req_lin(getattr(lyr.mlp, attr)))
+        hc_q = 6 if q_bits == 5 else q_bits
+        for hc in (lyr.attn_hc, lyr.mlp_hc):
+            if getattr(hc, "_fast_q8", False) and getattr(hc, "_hc_bits", 8) > hc_q:
+                b = int(hc._hc_bits)
+                wd = mx.dequantize(*hc._dn_q8, group_size=64, bits=b).astype(mx.bfloat16)
+                wu = mx.dequantize(*hc._up_q8, group_size=64, bits=b).astype(mx.bfloat16)
+                hc._dn_q8 = mx.quantize(wd, group_size=64, bits=hc_q)
+                hc._up_q8 = mx.quantize(wu, group_size=64, bits=hc_q)
+                mx.eval(hc._dn_q8, hc._up_q8)
+                hc._hc_bits = hc_q
+        kvi = getattr(lyr, "_kv_idx_w", None)
+        if kvi is not None and kvi.ndim == 2 and (kvi.shape[1] % 64) == 0:
+            wq, sc, bi = mx.quantize(kvi.astype(mx.bfloat16), group_size=64, bits=q_bits)
+            mx.eval(wq, sc, bi)
+            self._kv_idx_q4 = RepackedQLinearMLX(wq, sc, bi, q_bits, int(kvi.shape[0]), int(kvi.shape[1]))
 
     def make_cache(self, max_seq=2048, kv_mode: str | None = None):
         return Qwen4NativeMTPCacheMLX(self.config, max_seq, kv_mode=kv_mode or self.kv_mode)
@@ -309,7 +396,14 @@ class Qwen4NativeMTPMLX:
         kv_cache.ensure_capacity(start + length, batch_size=batch)
 
         if self._fc_q8 is not None:
-            h_flat = _mtp_pre_fc_q8_c(
+            fn = (
+                _mtp_pre_fc_q4_c if self._fc_bits == 4 else (
+                    _mtp_pre_fc_q5_c if self._fc_bits == 5 else (
+                        _mtp_pre_fc_q6_c if self._fc_bits == 6 else _mtp_pre_fc_q8_c
+                    )
+                )
+            )
+            h_flat = fn(
                 tok_emb, h_wide, self.norm_embedding, self.norm_hidden,
                 *self._fc_q8, cfg.rms_norm_eps, cfg.hc_count, cfg.hidden_size,
             )

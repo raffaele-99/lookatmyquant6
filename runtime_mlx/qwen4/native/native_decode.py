@@ -43,6 +43,7 @@ Q4_LIN_Q8 = 3
 Q4_LIN_Q6 = 4
 Q4_LIN_Q4 = 5
 Q4_LIN_BF12 = 6
+Q4_LIN_Q5 = 7
 
 
 class Q4LinearDesc(ctypes.Structure):
@@ -211,6 +212,7 @@ class Q4LayerDesc(ctypes.Structure):
         ("qsa_q_proj", Q4LinearDesc),
         ("qsa_o_proj", Q4LinearDesc),
         ("qsa_kv_idx_w", LamqPtrView),
+        ("qsa_kv_idx_lin", Q4LinearDesc),
         ("qsa_q_norm", LamqPtrView),
         ("qsa_k_norm", LamqPtrView),
         ("qsa_idx_q_norm", LamqPtrView),
@@ -258,6 +260,7 @@ class Q4LMHeadDesc(ctypes.Structure):
         ("tail_mat_ends", LamqPtrView),
         ("top_to_vocab", LamqPtrView),
         ("tail_to_vocab", LamqPtrView),
+        ("pre_q6", Q4LinearDesc),
     ]
 
 
@@ -310,7 +313,7 @@ class Q4ForwardArgs(ctypes.Structure):
         ("logits_mode", ctypes.c_uint32),
         ("use_x_emb", ctypes.c_uint32),
         ("compute_argmax", ctypes.c_uint32),
-        ("token_ids", ctypes.c_int32 * 8),
+        ("token_ids", ctypes.c_int32 * 16),
         ("x_emb_cpu", ctypes.c_void_p),
         ("ple_emb_cpu", ctypes.c_void_p),
         ("x_emb", LamqPtrView),
@@ -328,22 +331,26 @@ class Q4ForwardArgs(ctypes.Structure):
         ("tree_parents", ctypes.c_int32 * 8),
         ("tree_child_counts", ctypes.c_uint32 * 8),
         ("tree_gdn_anc", ctypes.c_int32 * 24),
-        ("argmax_out", ctypes.c_uint32 * 8),
+        ("argmax_out", ctypes.c_uint32 * 16),
         ("sample_mode", ctypes.c_uint32),
         ("sample_top_k", ctypes.c_uint32),
         ("sample_write_q", ctypes.c_uint32),
         ("sample_temp", ctypes.c_float),
         ("sample_top_p", ctypes.c_float),
         ("sample_min_p", ctypes.c_float),
-        ("sample_u", ctypes.c_float * 8),
-        ("sample_tok_out", ctypes.c_uint32 * 8),
-        ("sample_prob_out", ctypes.c_float * 8),
-        ("sample_q_cnt_out", ctypes.c_uint32 * 8),
+        ("sample_u", ctypes.c_float * 16),
+        ("sample_tok_out", ctypes.c_uint32 * 16),
+        ("sample_prob_out", ctypes.c_float * 16),
+        ("sample_q_cnt_out", ctypes.c_uint32 * 16),
         ("split_io_mode", ctypes.c_uint32),
         ("split_cold_misses_out", ctypes.c_uint32),
         ("split_cold_bytes_out", ctypes.c_uint64),
         ("ple_fill_cb", Q4_PLE_FILL_CB),
         ("ple_fill_user", ctypes.c_void_p),
+        ("gdn_write_off", ctypes.c_uint32),
+        ("gdn_n_pending", ctypes.c_uint32),
+        ("gdn_pend_slots", ctypes.c_uint8 * 16),
+        ("gdn_defer_write", ctypes.c_uint32),
     ]
 
 
@@ -362,6 +369,7 @@ class Q4MTPDesc(ctypes.Structure):
         ("draft_stage_kname", ctypes.c_char_p * 8),
         ("draft_stage_sg", ctypes.c_uint32 * 8),
         ("draft_stage_ntg", ctypes.c_uint32 * 8),
+        ("kv_idx_lin", Q4LinearDesc),
     ]
 
 
@@ -395,7 +403,7 @@ class Q4MTPArgs(ctypes.Structure):
         ("use_gpu_tok", ctypes.c_uint32),
         ("use_io_h_wide", ctypes.c_uint32),
         ("h_wide_row_off", ctypes.c_uint32),
-        ("token_ids", ctypes.c_int32 * 8),
+        ("token_ids", ctypes.c_int32 * 16),
         ("tok_emb_cpu", ctypes.c_void_p),
         ("tok_emb", LamqPtrView),
         ("h_wide", LamqPtrView),
@@ -407,10 +415,16 @@ class Q4MTPArgs(ctypes.Structure):
         ("sample_temp", ctypes.c_float),
         ("sample_top_p", ctypes.c_float),
         ("sample_min_p", ctypes.c_float),
-        ("sample_u", ctypes.c_float * 8),
-        ("sample_tok_out", ctypes.c_uint32 * 8),
-        ("sample_prob_out", ctypes.c_float * 8),
-        ("sample_q_cnt_out", ctypes.c_uint32 * 8),
+        ("sample_u", ctypes.c_float * 16),
+        ("sample_tok_out", ctypes.c_uint32 * 16),
+        ("sample_prob_out", ctypes.c_float * 16),
+        ("sample_q_cnt_out", ctypes.c_uint32 * 16),
+        ("tree_mode", ctypes.c_uint32),
+        ("tree_base_pos", ctypes.c_uint32),
+        ("tree_total_nodes", ctypes.c_uint32),
+        ("tree_depths_packed", ctypes.c_uint32),
+        ("tree_anc_lo", ctypes.c_uint32),
+        ("tree_anc_hi", ctypes.c_uint32),
     ]
 
 
@@ -420,18 +434,20 @@ class Q4MTPSyncArgs(ctypes.Structure):
         ("target_n_keep", ctypes.c_uint32),
         ("target_start_pos", ctypes.c_uint32),
         ("target_is_linear_prefix", ctypes.c_uint32),
-        ("target_path", ctypes.c_uint32 * 8),
+        ("target_path", ctypes.c_uint32 * 16),
         ("upd_T", ctypes.c_uint32),
         ("mtp_start_pos", ctypes.c_uint32),
         ("mtp_rope_delta", ctypes.c_int32),
         ("upd_use_gpu_tok", ctypes.c_uint32),
-        ("upd_token_ids", ctypes.c_int32 * 8),
+        ("upd_token_ids", ctypes.c_int32 * 16),
         ("upd_tok_emb_cpu", ctypes.c_void_p),
         ("upd_h_from_io", ctypes.c_uint32),
         ("upd_has_prev_h", ctypes.c_uint32),
-        ("upd_h_rows", ctypes.c_uint32 * 8),
+        ("upd_h_rows", ctypes.c_uint32 * 16),
         ("upd_prev_h_cpu", ctypes.c_void_p),
         ("upd_h_wide", LamqPtrView),
+        ("defer_gdn", ctypes.c_uint32),
+        ("gdn_write_off", ctypes.c_uint32),
     ]
 
 
@@ -583,8 +599,20 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_io_topk_ids_ptr.restype = ctypes.c_void_p
     lib.q4_engine_io_topk_probs_ptr.argtypes = [vp]
     lib.q4_engine_io_topk_probs_ptr.restype = ctypes.c_void_p
+    lib.q4_engine_io_mtp_anchor_qr_ptr.argtypes = [vp]
+    lib.q4_engine_io_mtp_anchor_qr_ptr.restype = ctypes.c_void_p
     lib.q4_engine_rollback.argtypes = [vp, ctypes.POINTER(Q4CacheDesc), ctypes.c_uint32, ctypes.c_uint32]
     lib.q4_engine_rollback.restype = ctypes.c_int
+    lib.q4_engine_rollback_ex.argtypes = [
+        vp, ctypes.POINTER(Q4CacheDesc), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    lib.q4_engine_rollback_ex.restype = ctypes.c_int
+    lib.q4_engine_flush_gdn.argtypes = [vp, ctypes.POINTER(Q4CacheDesc), ctypes.c_uint32]
+    lib.q4_engine_flush_gdn.restype = ctypes.c_int
+    lib.q4_engine_flush_gdn_path.argtypes = [
+        vp, ctypes.POINTER(Q4CacheDesc), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32,
+    ]
+    lib.q4_engine_flush_gdn_path.restype = ctypes.c_int
     lib.q4_engine_commit_tree.argtypes = [
         vp, ctypes.POINTER(Q4CacheDesc), ctypes.POINTER(ctypes.c_uint32),
         ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
@@ -608,6 +636,25 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
         vp, ctypes.POINTER(Q4CacheDesc), ctypes.POINTER(Q4MTPCacheDesc), ctypes.POINTER(Q4MTPSyncArgs),
     ]
     lib.q4_engine_mtp_sync.restype = ctypes.c_int
+    lib.q4_engine_mtp_sync_and_step.argtypes = [
+        vp,
+        ctypes.POINTER(Q4CacheDesc),
+        ctypes.POINTER(Q4MTPCacheDesc),
+        ctypes.POINTER(Q4MTPSyncArgs),
+        ctypes.POINTER(Q4MTPArgs),
+    ]
+    lib.q4_engine_mtp_sync_and_step.restype = ctypes.c_int
+    lib.q4_engine_mtp_chain_sample.argtypes = [
+        vp,
+        ctypes.POINTER(Q4CacheDesc),
+        ctypes.POINTER(Q4MTPCacheDesc),
+        ctypes.POINTER(Q4MTPSyncArgs),
+        ctypes.POINTER(Q4MTPArgs),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.q4_engine_mtp_chain_sample.restype = ctypes.c_int
     lib.q4_engine_mtp_mixed_ptr.argtypes = [vp]
     lib.q4_engine_mtp_mixed_ptr.restype = vp
     lib.q4_engine_mtp_h_ptr.argtypes = [vp]
@@ -664,7 +711,7 @@ def _describe_linear(obj: Any, keep_alive: list[mx.array]) -> Q4LinearDesc | Non
     """Convert a repacked Q8/Q6/Q4 linear, BF12Matrix, or dense BF16/FP16 linear into `Q4LinearDesc`."""
     if isinstance(obj, (RepackedQLinearMLX, RepackedQFusedMLX)):
         bits = int(obj.bits)
-        kind = {8: Q4_LIN_Q8, 6: Q4_LIN_Q6, 4: Q4_LIN_Q4}.get(bits)
+        kind = {8: Q4_LIN_Q8, 6: Q4_LIN_Q6, 5: Q4_LIN_Q5, 4: Q4_LIN_Q4}.get(bits)
         if kind is None:
             return None
         wq, sc, bi = mx.contiguous(obj.wq), mx.contiguous(obj.sc), mx.contiguous(obj.bi)
@@ -710,7 +757,7 @@ def _describe_hc(hc: Any, keep_alive: list[mx.array]) -> Q4HCDesc | None:
         wq_u, sc_u, bi_u = (mx.contiguous(a) for a in hc._up_q8)
         mx.eval(wq_d, sc_d, bi_d, wq_u, sc_u, bi_u)
         keep_alive.extend([wq_d, sc_d, bi_d, wq_u, sc_u, bi_u])
-        kind = {8: Q4_LIN_Q8, 6: Q4_LIN_Q6, 4: Q4_LIN_Q4}.get(int(hc._hc_bits))
+        kind = {8: Q4_LIN_Q8, 6: Q4_LIN_Q6, 5: Q4_LIN_Q5, 4: Q4_LIN_Q4}.get(int(hc._hc_bits))
         if kind is None:
             return None
         dn = Q4LinearDesc(kind, int(wq_d.shape[0]), int(sc_d.shape[1]) * 64, 0, mx_ptr_view(wq_d), mx_ptr_view(sc_d), mx_ptr_view(bi_d), LamqPtrView(0, 0))
@@ -787,7 +834,7 @@ def can_use_native_qwen4(model: "Qwen4MLXModel") -> bool:
         if model.cold_store is None:
             return False
         for layer in model.layers:
-            if layer.layer_type != "linear_attention" and layer._kv_idx_w is None:
+            if layer.layer_type != "linear_attention" and layer._kv_idx_w is None and getattr(layer, "_kv_idx_q8", None) is None:
                 return False
             sp = getattr(layer.mlp, "_split_experts", None)
             if sp is None or sp.layout is None:
@@ -812,7 +859,7 @@ def can_use_native_qwen4(model: "Qwen4MLXModel") -> bool:
             return False
         if mlp._gu_side.n_rg != 1 or mlp._dn_side.n_rg != 1:
             return False
-        if layer.layer_type != "linear_attention" and layer._kv_idx_w is None:
+        if layer.layer_type != "linear_attention" and layer._kv_idx_w is None and getattr(layer, "_kv_idx_q8", None) is None:
             return False
     return True
 
@@ -897,26 +944,27 @@ class Qwen4NativeEngine:
             v_sz = int(model.lm_head.V)
             self._io_logits_np = np.ctypeslib.as_array(
                 ctypes.cast(self.lib.q4_engine_io_logits_ptr(self._handle), ctypes.POINTER(ctypes.c_float)),
-                shape=(8, v_sz),
+                shape=(16, v_sz),
             )
             self._io_wide_u16 = np.ctypeslib.as_array(
                 ctypes.cast(self.lib.q4_engine_io_wide_ptr(self._handle), ctypes.POINTER(ctypes.c_uint16)),
-                shape=(8, 8192),
+                shape=(16, 8192),
             )
             self._io_final_u16 = np.ctypeslib.as_array(
                 ctypes.cast(self.lib.q4_engine_io_final_ptr(self._handle), ctypes.POINTER(ctypes.c_uint16)),
-                shape=(8, 2048),
+                shape=(16, 2048),
             )
             self._io_topk_ids_u32 = np.ctypeslib.as_array(
                 ctypes.cast(self.lib.q4_engine_io_topk_ids_ptr(self._handle), ctypes.POINTER(ctypes.c_uint32)),
-                shape=(8, 64),
+                shape=(16, 64),
             )
             self._io_topk_probs_f32 = np.ctypeslib.as_array(
                 ctypes.cast(self.lib.q4_engine_io_topk_probs_ptr(self._handle), ctypes.POINTER(ctypes.c_float)),
-                shape=(8, 64),
+                shape=(16, 64),
             )
             self._has_cert4p1 = getattr(model.lm_head, "_cert4p1", None) is not None
             self._cache_desc_cache: dict[tuple, tuple[Q4CacheDesc, list[Any]]] = {}
+            self._gdn_pending_cache: "Qwen4CacheMLX | None" = None
         except Exception:
             self.close()
             raise
@@ -961,6 +1009,54 @@ class Qwen4NativeEngine:
         self._last_mtp_key = None
         self._last_df2_key = None
         self._last_rope_key = None
+
+    def flush_deferred_gdn(self, cache: "Qwen4CacheMLX | None" = None) -> None:
+        """Materialise deferred register-replayed GDN steps (linear or tree) into `gdn_rec`."""
+        target = cache if cache is not None else self._gdn_pending_cache
+        if target is None:
+            return
+        slots = list(getattr(target, "_gdn_pending_slots", ()))
+        if not slots:
+            target._gdn_pending = 0
+            if self._gdn_pending_cache is target:
+                self._gdn_pending_cache = None
+            return
+        s_arr = (ctypes.c_uint32 * 16)()
+        for i, sl in enumerate(slots):
+            s_arr[i] = int(sl)
+        cdesc, keep_c = self._build_cache_desc(target, None, swap_rec=False)
+        rc = self.lib.q4_engine_flush_gdn_path(self._handle, ctypes.byref(cdesc), s_arr, len(slots))
+        del keep_c
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_flush_gdn_path failed (rc={rc})")
+        target._gdn_pending_slots = []
+        target._gdn_pending = 0
+        if self._gdn_pending_cache is target:
+            self._gdn_pending_cache = None
+
+    def _flush_other_pending_gdn(self, cache: "Qwen4CacheMLX") -> None:
+        if self._gdn_pending_cache is not None and self._gdn_pending_cache is not cache:
+            self.flush_deferred_gdn(self._gdn_pending_cache)
+
+    def _pack_gdn_pending(self, cache: "Qwen4CacheMLX", *, for_tree: bool = False) -> tuple[int, int, ctypes.Array]:
+        """Return `(write_off, n_pending, pend_slots_u8_16)` for 2-half ping-pong deferred GDN."""
+        self._flush_other_pending_gdn(cache)
+        slots = list(getattr(cache, "_gdn_pending_slots", ()))
+        if for_tree and (
+            len(slots) > 8
+            or any(int(s) >= 16 for s in slots)
+            or (int(getattr(cache, "_gdn_write_half", 0)) & 1) != 0
+        ):
+            if slots:
+                self.flush_deferred_gdn(cache)
+                slots = []
+            cache._gdn_write_half = 0
+        n_pend = len(slots)
+        pend_arr = (ctypes.c_uint8 * 16)()
+        for i, sl in enumerate(slots):
+            pend_arr[i] = int(sl) & 0xFF
+        write_half = int(getattr(cache, "_gdn_write_half", 0)) & 1
+        return write_half * 16, n_pend, pend_arr
 
     def unbind_dflash2(self) -> None:
         """Release retained Python references to DFlash2 weights and dynamic buffers."""
@@ -1073,7 +1169,7 @@ class Qwen4NativeEngine:
         )
         self._compile_extra(name_g, src_g)
 
-        plan_cap = 256 if side._periodic else 64
+        plan_cap = 256 if side._periodic else 128
         name_p = ""
         if need_plan:
             name_p, src_p = emit_moe_plan_metal_source(side.fids, plan_cap=plan_cap, n_experts=side.n_experts)
@@ -1475,6 +1571,11 @@ class Qwen4NativeEngine:
                 c4.s_in, c4.mat_ends, c4.top_to_vocab, c4.tail_to_vocab,
             ])
 
+        pre_q6_obj = getattr(lm, "_pre_q6", None)
+        pre_q6_desc = _describe_linear(pre_q6_obj, ka) if (c4 is not None and pre_q6_obj is not None) else None
+        if pre_q6_desc is None:
+            pre_q6_desc = Q4LinearDesc()
+
         lm_desc = Q4LMHeadDesc(
             int(lm.V),
             int(b0["m"]),
@@ -1504,6 +1605,7 @@ class Qwen4NativeEngine:
             mx_ptr_view(c4.mat_ends) if c4 is not None else LamqPtrView(0, 0),
             mx_ptr_view(c4.top_to_vocab) if c4 is not None else LamqPtrView(0, 0),
             mx_ptr_view(c4.tail_to_vocab) if c4 is not None else LamqPtrView(0, 0),
+            pre_q6_desc,
         )
 
         # Bind every decoder layer (skipped when drafter_only=True!)
@@ -1576,14 +1678,25 @@ class Qwen4NativeEngine:
                     raise RuntimeError(f"Unsupported QSA projections on layer {li}")
                 ld.qsa_q_proj = qp
                 ld.qsa_o_proj = op
-                kvi = mx.contiguous(lyr._kv_idx_w.astype(mx.bfloat16))
+                kv_q8 = getattr(lyr, "_kv_idx_q8", None)
                 qn = mx.contiguous(lyr.q_norm.astype(mx.bfloat16))
                 kn = mx.contiguous(lyr.k_norm.astype(mx.bfloat16))
                 iqn = mx.contiguous(lyr.idx_q_norm.astype(mx.bfloat16))
                 ikn = mx.contiguous(lyr.idx_k_norm.astype(mx.bfloat16))
-                mx.eval(kvi, qn, kn, iqn, ikn)
-                ka.extend([kvi, qn, kn, iqn, ikn])
-                ld.qsa_kv_idx_w = mx_ptr_view(kvi)
+                if kv_q8 is not None:
+                    kv_lin = _describe_linear(kv_q8, ka)
+                    if kv_lin is None:
+                        raise RuntimeError(f"Unsupported QSA kv_idx_q8 on layer {li}")
+                    ld.qsa_kv_idx_lin = kv_lin
+                    ld.qsa_kv_idx_w = LamqPtrView(0, 0)
+                    mx.eval(qn, kn, iqn, ikn)
+                    ka.extend([qn, kn, iqn, ikn])
+                else:
+                    kvi = mx.contiguous(lyr._kv_idx_w.astype(mx.bfloat16))
+                    mx.eval(kvi, qn, kn, iqn, ikn)
+                    ka.extend([kvi, qn, kn, iqn, ikn])
+                    ld.qsa_kv_idx_w = mx_ptr_view(kvi)
+                    ld.qsa_kv_idx_lin = Q4LinearDesc()
                 ld.qsa_q_norm = mx_ptr_view(qn)
                 ld.qsa_k_norm = mx_ptr_view(kn)
                 ld.qsa_idx_q_norm = mx_ptr_view(iqn)
@@ -1629,20 +1742,43 @@ class Qwen4NativeEngine:
                 ld.dn_side = self._build_moe_side_desc(mlp._dn_side, need_plan=(gu_is_f456 and not dn_is_f456))
             layer_arr[li] = ld
 
-        has_gpu_embed = 1 if model.embed._gpu_dense is not None else 0
-        has_gpu_rows = 1 if (has_gpu_embed and model.embed._gpu_rows is not None) else 0
+        self.has_gpu_embed = False
+        has_gpu_embed = 0
+        has_gpu_rows = 0
         emb_view = LamqPtrView(0, 0)
         rows_view = LamqPtrView(0, 0)
-        if has_gpu_embed:
+        if model.embed._gpu_dense is not None:
+            has_gpu_embed = 1
             ed = mx.contiguous(model.embed._gpu_dense)
             mx.eval(ed)
             ka.append(ed)
             emb_view = mx_ptr_view(ed)
-            if has_gpu_rows:
+            if model.embed._gpu_rows is not None:
+                has_gpu_rows = 1
                 er = mx.contiguous(model.embed._gpu_rows.astype(mx.int32))
                 mx.eval(er)
                 ka.append(er)
                 rows_view = mx_ptr_view(er)
+        elif (
+            os.environ.get("LAMQ_QWEN4_MMAP_GPU_EMBED", "1") != "0"
+            and model.embed._stream is not None
+            and model.embed._stream.dtype == "BF16"
+            and model.embed._stream._mm_u2 is not None
+        ):
+            # Zero-copy MAP_SHARED clean-mmap MTLBuffer (~0 MB dirty RAM, 100% bit-exact BF16 GPU embed!).
+            st_e = model.embed._stream
+            mm_u2 = st_e._mm_u2
+            has_gpu_embed = 1
+            emb_view = LamqPtrView(int(mm_u2.ctypes.data), int(mm_u2.nbytes))
+            ka.append(st_e)
+            ka.append(mm_u2)
+            if st_e.local_rows is not None:
+                has_gpu_rows = 1
+                er = mx.contiguous(mx.array(st_e.local_rows, dtype=mx.int32))
+                mx.eval(er)
+                ka.append(er)
+                rows_view = mx_ptr_view(er)
+        self.has_gpu_embed = bool(has_gpu_embed)
 
         mdesc = Q4ModelDesc(
             n_layers,
@@ -2097,6 +2233,7 @@ class Qwen4NativeEngine:
         prefetched_ple=None,
     ):
         T = int(ids_np.shape[1])
+        self.flush_deferred_gdn()
         start_pos = int(cache.seen_tokens)
         end_pos = start_pos + T
         s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=record_hist)
@@ -2113,7 +2250,7 @@ class Qwen4NativeEngine:
             x_emb_mx = mx.contiguous(inputs_embeds.astype(mx.bfloat16))
             mx.eval(x_emb_mx)
             use_x_emb = 1
-        elif self.model.embed._gpu_dense is None:
+        elif not self.has_gpu_embed:
             stream = self.model.embed._stream
             if stream is not None and stream.dtype == "BF16":
                 x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
@@ -2140,7 +2277,7 @@ class Qwen4NativeEngine:
                     aux_slots += 1
 
         cdesc, keep_c = self._build_cache_desc(cache, s_alt, swap_rec=False)
-        tok_arr = (ctypes.c_int32 * 8)()
+        tok_arr = (ctypes.c_int32 * 16)()
         for t in range(T):
             tok_arr[t] = int(ids_np[0, t])
 
@@ -2206,6 +2343,7 @@ class Qwen4NativeEngine:
         prefetched_ple=None,
     ) -> int:
         """Ultra-fast T=1 greedy decode returning the next token ID directly from unified memory (ZERO MLX ops!)."""
+        self.flush_deferred_gdn()
         ids_np = np.array([[int(tok_id)]], dtype=np.int64)
         start_pos = int(cache.seen_tokens)
         end_pos = start_pos + 1
@@ -2218,7 +2356,7 @@ class Qwen4NativeEngine:
         x_emb_u16: np.ndarray | None = None
         x_emb_mx: mx.array | None = None
         use_x_emb = 0
-        if self.model.embed._gpu_dense is None:
+        if not self.has_gpu_embed:
             stream = self.model.embed._stream
             if stream is not None and stream.dtype == "BF16":
                 x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
@@ -2228,7 +2366,7 @@ class Qwen4NativeEngine:
             use_x_emb = 1
 
         cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
-        tok_arr = (ctypes.c_int32 * 8)()
+        tok_arr = (ctypes.c_int32 * 16)()
         tok_arr[0] = int(tok_id)
         fargs = Q4ForwardArgs(
             1, start_pos, 0, 2, use_x_emb, 1, tok_arr,
@@ -2315,6 +2453,7 @@ class Qwen4NativeEngine:
         prefetched_ple=None,
     ) -> int:
         """Pure Metal 4 T=1 sampled decode: forward + GPU top_k/top_p/min_p draw with ZERO MLX logits copy!"""
+        self.flush_deferred_gdn()
         ids_np = np.array([[int(tok_id)]], dtype=np.int64)
         start_pos = int(cache.seen_tokens)
         end_pos = start_pos + 1
@@ -2327,7 +2466,7 @@ class Qwen4NativeEngine:
         x_emb_u16: np.ndarray | None = None
         x_emb_mx: mx.array | None = None
         use_x_emb = 0
-        if self.model.embed._gpu_dense is None:
+        if not self.has_gpu_embed:
             stream = self.model.embed._stream
             if stream is not None and stream.dtype == "BF16":
                 x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
@@ -2337,7 +2476,7 @@ class Qwen4NativeEngine:
             use_x_emb = 1
 
         cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
-        tok_arr = (ctypes.c_int32 * 8)()
+        tok_arr = (ctypes.c_int32 * 16)()
         tok_arr[0] = int(tok_id)
         use_1cb = bool(self._has_cert4p1 and 1 <= int(top_k) <= 64 and float(temp) > 0.0)
         fargs = Q4ForwardArgs(
@@ -2408,14 +2547,21 @@ class Qwen4NativeEngine:
         skip_wide_copy: bool = False,
         pending_ple=None,
         prefetched_ple=None,
+        defer_gdn_write: bool = False,
     ) -> tuple[list[int], int, mx.array | None]:
         """Pure Metal 4 sampled verification (`T=1..8`): 1-CB target forward + exact GPU Leviathan rejection!"""
         T = int(ids_np.shape[1])
         K = len(proposals)
         assert T == K + 1
+        use_defer_w = bool(defer_gdn_write and record_hist and not self.model.is_split)
+        if record_hist:
+            gdn_woff, gdn_npend, gdn_pend_pk = self._pack_gdn_pending(cache)
+        else:
+            self.flush_deferred_gdn()
+            gdn_woff, gdn_npend, gdn_pend_pk = 0, 0, (ctypes.c_uint8 * 16)()
         start_pos = int(cache.seen_tokens)
         end_pos = start_pos + T
-        s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=record_hist)
+        s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=(record_hist and not use_defer_w))
 
         ple_u16, ple_cb, ple_err = self._prepare_ple(
             ids_np, cache, record_hist=record_hist, pending_ple=pending_ple, prefetched_ple=prefetched_ple,
@@ -2428,7 +2574,7 @@ class Qwen4NativeEngine:
             x_emb_mx = mx.contiguous(inputs_embeds.astype(mx.bfloat16))
             mx.eval(x_emb_mx)
             use_x_emb = 1
-        elif self.model.embed._gpu_dense is None:
+        elif not self.has_gpu_embed:
             stream = self.model.embed._stream
             if stream is not None and stream.dtype == "BF16":
                 x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
@@ -2452,7 +2598,7 @@ class Qwen4NativeEngine:
                     aux_slots += 1
 
         cdesc, keep_c = self._build_cache_desc(cache, s_alt, swap_rec=False)
-        tok_arr = (ctypes.c_int32 * 8)()
+        tok_arr = (ctypes.c_int32 * 16)()
         for t in range(T):
             tok_arr[t] = int(ids_np[0, t])
 
@@ -2481,6 +2627,10 @@ class Qwen4NativeEngine:
                 fargs.sample_u[t] = float(u_final)
         if ple_cb is not None:
             fargs.ple_fill_cb = ple_cb
+        fargs.gdn_write_off = gdn_woff
+        fargs.gdn_n_pending = gdn_npend
+        fargs.gdn_pend_slots = gdn_pend_pk
+        fargs.gdn_defer_write = 1 if use_defer_w else 0
         rc = self._run_forward(cdesc, fargs)
         del keep_c, ple_cb
         if ple_err[0] is not None:
@@ -2489,7 +2639,16 @@ class Qwen4NativeEngine:
             raise RuntimeError(f"q4_engine_forward(verify_sampled) failed (rc={rc})")
 
         cache.seen_tokens = end_pos
-        if record_hist and s_alt is not None:
+        if gdn_npend > 0:
+            cache._gdn_pending_slots = []
+            cache._gdn_pending = 0
+            if self._gdn_pending_cache is cache:
+                self._gdn_pending_cache = None
+        cache._gdn_last_write_off = gdn_woff
+        cache._gdn_last_deferred_write = use_defer_w
+        if record_hist and use_defer_w:
+            cache._native_rollback = (self, start_pos, T)
+        elif record_hist and s_alt is not None:
             for li in list(s_alt.keys()):
                 cache.gdn_rec[li], s_alt[li] = s_alt[li], cache.gdn_rec[li]
             cache._native_rollback = (self, start_pos, T)
@@ -2629,12 +2788,19 @@ class Qwen4NativeEngine:
         skip_wide_copy: bool = False,
         pending_ple=None,
         prefetched_ple=None,
+        defer_gdn_write: bool = False,
     ) -> tuple[list[int], mx.array | None]:
         """Single-CB greedy verification (`T=1..8`): computes argmax on GPU with ZERO 4-8 MB logits copy!"""
         T = int(ids_np.shape[1])
+        use_defer_w = bool(defer_gdn_write and record_hist and not self.model.is_split)
+        if record_hist:
+            gdn_woff, gdn_npend, gdn_pend_pk = self._pack_gdn_pending(cache)
+        else:
+            self.flush_deferred_gdn()
+            gdn_woff, gdn_npend, gdn_pend_pk = 0, 0, (ctypes.c_uint8 * 16)()
         start_pos = int(cache.seen_tokens)
         end_pos = start_pos + T
-        s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=record_hist)
+        s_alt = self._ensure_cache_ready(cache, end_pos, record_hist=(record_hist and not use_defer_w))
 
         ple_u16, ple_cb, ple_err = self._prepare_ple(
             ids_np, cache, record_hist=record_hist, pending_ple=pending_ple, prefetched_ple=prefetched_ple,
@@ -2647,7 +2813,7 @@ class Qwen4NativeEngine:
             x_emb_mx = mx.contiguous(inputs_embeds.astype(mx.bfloat16))
             mx.eval(x_emb_mx)
             use_x_emb = 1
-        elif self.model.embed._gpu_dense is None:
+        elif not self.has_gpu_embed:
             stream = self.model.embed._stream
             if stream is not None and stream.dtype == "BF16":
                 x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
@@ -2671,7 +2837,7 @@ class Qwen4NativeEngine:
                     aux_slots += 1
 
         cdesc, keep_c = self._build_cache_desc(cache, s_alt, swap_rec=False)
-        tok_arr = (ctypes.c_int32 * 8)()
+        tok_arr = (ctypes.c_int32 * 16)()
         for t in range(T):
             tok_arr[t] = int(ids_np[0, t])
 
@@ -2690,6 +2856,10 @@ class Qwen4NativeEngine:
         )
         if ple_cb is not None:
             fargs.ple_fill_cb = ple_cb
+        fargs.gdn_write_off = gdn_woff
+        fargs.gdn_n_pending = gdn_npend
+        fargs.gdn_pend_slots = gdn_pend_pk
+        fargs.gdn_defer_write = 1 if use_defer_w else 0
         rc = self._run_forward(cdesc, fargs)
         del keep_c, ple_cb
         if ple_err[0] is not None:
@@ -2698,7 +2868,16 @@ class Qwen4NativeEngine:
             raise RuntimeError(f"q4_engine_forward(verify_greedy) failed (rc={rc})")
 
         cache.seen_tokens = end_pos
-        if record_hist and s_alt is not None:
+        if gdn_npend > 0:
+            cache._gdn_pending_slots = []
+            cache._gdn_pending = 0
+            if self._gdn_pending_cache is cache:
+                self._gdn_pending_cache = None
+        cache._gdn_last_write_off = gdn_woff
+        cache._gdn_last_deferred_write = use_defer_w
+        if record_hist and use_defer_w:
+            cache._native_rollback = (self, start_pos, T)
+        elif record_hist and s_alt is not None:
             for li in list(s_alt.keys()):
                 cache.gdn_rec[li], s_alt[li] = s_alt[li], cache.gdn_rec[li]
             cache._native_rollback = (self, start_pos, T)
@@ -2735,10 +2914,11 @@ class Qwen4NativeEngine:
         prefetched_ple=None,
     ) -> tuple[list[int], mx.array | None]:
         """Single-CB DFS-preorder SpecTree greedy verification (`T=1..8`, 0 B extra RAM, leaves cache untouched until commit_tree!)."""
+        gdn_woff, gdn_npend, gdn_pend_pk = self._pack_gdn_pending(cache)
         T = int(ids_np.shape[1])
         start_pos = int(cache.seen_tokens)
         end_pos = start_pos + T
-        # Tree verify leaves cache.gdn_rec untouched -> record_hist=False avoids allocating s_alt!
+        # Tree verify leaves cache.gdn_rec untouched (except committing prev pending slots) -> record_hist=False avoids allocating s_alt!
         self._ensure_cache_ready(cache, end_pos, record_hist=False)
 
         parents = list(spec_tree.parents)
@@ -2772,7 +2952,7 @@ class Qwen4NativeEngine:
         x_emb_mx: mx.array | None = None
         x_emb_u16: np.ndarray | None = None
         use_x_emb = 0
-        if self.model.embed._gpu_dense is None:
+        if not self.has_gpu_embed:
             stream = self.model.embed._stream
             if stream is not None and stream.dtype == "BF16":
                 x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
@@ -2782,7 +2962,7 @@ class Qwen4NativeEngine:
             use_x_emb = 1
 
         cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
-        tok_arr = (ctypes.c_int32 * 8)()
+        tok_arr = (ctypes.c_int32 * 16)()
         par_arr = (ctypes.c_int32 * 8)()
         cc_arr = (ctypes.c_uint32 * 8)()
         for u in range(T):
@@ -2804,6 +2984,10 @@ class Qwen4NativeEngine:
         )
         if ple_cb is not None:
             fargs.ple_fill_cb = ple_cb
+        fargs.gdn_write_off = gdn_woff
+        fargs.gdn_n_pending = gdn_npend
+        fargs.gdn_pend_slots = gdn_pend_pk
+        fargs.gdn_defer_write = 1
         rc = self._run_forward(cdesc, fargs)
         del keep_c, ple_cb
         if ple_err[0] is not None:
@@ -2812,6 +2996,13 @@ class Qwen4NativeEngine:
             raise RuntimeError(f"q4_engine_forward(verify_tree_greedy) failed (rc={rc})")
 
         cache.seen_tokens = end_pos
+        if gdn_npend > 0:
+            cache._gdn_pending_slots = []
+            cache._gdn_pending = 0
+            if self._gdn_pending_cache is cache:
+                self._gdn_pending_cache = None
+        cache._gdn_last_write_off = gdn_woff
+        cache._gdn_last_deferred_write = True
         cache._native_rollback = None
         cache._native_tree_commit = (self, start_pos, T)
         toks = [int(fargs.argmax_out[t]) for t in range(T)]
@@ -2819,31 +3010,181 @@ class Qwen4NativeEngine:
             return toks, mx.array(self._io_wide_u16[:T]).view(mx.bfloat16)[None]
         return toks, None
 
+    def forward_verify_tree_sampled(
+        self,
+        ids_np: np.ndarray,
+        cache: "Qwen4CacheMLX",
+        spec_tree: Any,
+        *,
+        temp: float,
+        top_p: float = 1.0,
+        top_k: int = 20,
+        min_p: float = 0.0,
+        u_vals: np.ndarray | None = None,
+        return_wide_hidden: bool = True,
+        skip_wide_copy: bool = False,
+        prefetched_ple=None,
+    ) -> tuple[np.ndarray, np.ndarray, list[int], list[int], mx.array | None]:
+        """Single-CB DFS-preorder SpecTree sampled verification (`T=1..8`, `1 <= top_k <= 64`, Cert4p1!).
+
+        Returns `(p_ids_u32[T, 64], p_probs_f32[T, 64], p_cnts[T], sample_toks[T], wide_hidden_or_None)`.
+        """
+        assert self._has_cert4p1 and 1 <= int(top_k) <= 64 and float(temp) > 0.0
+        gdn_woff, gdn_npend, gdn_pend_pk = self._pack_gdn_pending(cache, for_tree=True)
+        T = int(ids_np.shape[1])
+        start_pos = int(cache.seen_tokens)
+        end_pos = start_pos + T
+        self._ensure_cache_ready(cache, end_pos, record_hist=False)
+
+        parents = list(spec_tree.parents)
+        child_counts = list(spec_tree.child_counts)
+        depths = [0] * T
+        for u in range(1, T):
+            depths[u] = depths[parents[u]] + 1
+        depths_packed = 0
+        for u in range(T):
+            depths_packed |= (depths[u] & 0xF) << (u * 4)
+        anc_lo = 0
+        anc_hi = 0
+        for u, m_bits in enumerate(spec_tree.tree_mask):
+            if u < 4:
+                anc_lo |= (int(m_bits) & 0xFF) << (u * 8)
+            else:
+                anc_hi |= (int(m_bits) & 0xFF) << ((u - 4) * 8)
+        gdn_anc = (ctypes.c_int32 * 24)()
+        for u in range(T):
+            a2 = parents[u]
+            a1 = parents[a2] if a2 >= 0 else a2 - 1
+            a0 = parents[a1] if a1 >= 0 else a1 - 1
+            gdn_anc[u * 3 + 0] = a0
+            gdn_anc[u * 3 + 1] = a1
+            gdn_anc[u * 3 + 2] = a2
+
+        ple_u16, ple_cb, ple_err = self._prepare_ple(
+            ids_np, cache, record_hist=True, prefetched_ple=prefetched_ple, tree_plan={"parents": parents},
+        )
+
+        x_emb_mx: mx.array | None = None
+        x_emb_u16: np.ndarray | None = None
+        use_x_emb = 0
+        if not self.has_gpu_embed:
+            stream = self.model.embed._stream
+            if stream is not None and stream.dtype == "BF16":
+                x_emb_u16 = np.ascontiguousarray(stream.lookup_bits(ids_np), dtype=np.uint16)
+            else:
+                x_emb_mx = mx.contiguous(self.model.embed.lookup_np(ids_np).astype(mx.bfloat16))
+                mx.eval(x_emb_mx)
+            use_x_emb = 1
+
+        cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
+        tok_arr = (ctypes.c_int32 * 16)()
+        par_arr = (ctypes.c_int32 * 8)()
+        cc_arr = (ctypes.c_uint32 * 8)()
+        for u in range(T):
+            tok_arr[u] = int(ids_np[0, u])
+            par_arr[u] = int(parents[u])
+            cc_arr[u] = int(child_counts[u])
+
+        fargs = Q4ForwardArgs(
+            T, start_pos, 1, 2, use_x_emb, 0, tok_arr,
+            ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
+            ctypes.c_void_p(int(ple_u16.ctypes.data)) if ple_u16 is not None else None,
+            mx_ptr_view(x_emb_mx),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            LamqPtrView(0, T * 8192 * 2) if return_wide_hidden else LamqPtrView(0, 0),
+            LamqPtrView(0, 0),
+            0, 0, LamqPtrView(0, 0),
+            1, depths_packed, anc_lo, anc_hi, par_arr, cc_arr, gdn_anc,
+        )
+        fargs.sample_mode = 1
+        fargs.sample_top_k = int(top_k)
+        fargs.sample_write_q = 1
+        fargs.sample_temp = float(temp)
+        fargs.sample_top_p = float(top_p)
+        fargs.sample_min_p = float(min_p)
+        for u in range(T):
+            fargs.sample_u[u] = float(u_vals[u]) if u_vals is not None else 0.5
+        if ple_cb is not None:
+            fargs.ple_fill_cb = ple_cb
+        fargs.gdn_write_off = gdn_woff
+        fargs.gdn_n_pending = gdn_npend
+        fargs.gdn_pend_slots = gdn_pend_pk
+        fargs.gdn_defer_write = 1
+        rc = self._run_forward(cdesc, fargs)
+        del keep_c, ple_cb
+        if ple_err[0] is not None:
+            raise ple_err[0]
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_forward(verify_tree_sampled) failed (rc={rc})")
+
+        cache.seen_tokens = end_pos
+        if gdn_npend > 0:
+            cache._gdn_pending_slots = []
+            cache._gdn_pending = 0
+            if self._gdn_pending_cache is cache:
+                self._gdn_pending_cache = None
+        cache._gdn_last_write_off = gdn_woff
+        cache._gdn_last_deferred_write = True
+        cache._native_rollback = None
+        cache._native_tree_commit = (self, start_pos, T)
+        p_cnts = [int(fargs.sample_q_cnt_out[u]) for u in range(T)]
+        sample_toks = [int(fargs.sample_tok_out[u]) for u in range(T)]
+        v_h = mx.array(self._io_wide_u16[:T]).view(mx.bfloat16)[None] if (return_wide_hidden and not skip_wide_copy) else None
+        return self._io_topk_ids_u32[:T], self._io_topk_probs_f32[:T], p_cnts, sample_toks, v_h
+
     def commit_tree(self, cache: "Qwen4CacheMLX", path_nodes: list[int], start_pos: int) -> None:
         """Commit accepted tree path across PLE, GDN, QSA KV, and QSA indexer in ONE Metal 4 CB."""
         n_keep = len(path_nodes)
         is_lin = 1 if path_nodes == list(range(n_keep)) else 0
-        p_arr = (ctypes.c_uint32 * 8)()
+        p_arr = (ctypes.c_uint32 * 16)()
         for i, u in enumerate(path_nodes):
             p_arr[i] = int(u)
+        woff = int(getattr(cache, "_gdn_last_write_off", 0))
         cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
-        rc = self.lib.q4_engine_commit_tree(
-            self._handle, ctypes.byref(cdesc), p_arr, int(n_keep), int(start_pos), is_lin,
-        )
+        if woff == 0:
+            rc = self.lib.q4_engine_commit_tree(
+                self._handle, ctypes.byref(cdesc), p_arr, int(n_keep), int(start_pos), is_lin,
+            )
+        else:
+            sargs = Q4MTPSyncArgs(
+                2, int(n_keep), int(start_pos), is_lin, p_arr,
+                0, 0, 0, 0, (ctypes.c_int32 * 16)(), None,
+                0, 0, (ctypes.c_uint32 * 16)(), None, LamqPtrView(0, 0),
+                0, int(woff),
+            )
+            rc = self.lib.q4_engine_mtp_sync(self._handle, ctypes.byref(cdesc), None, ctypes.byref(sargs))
         del keep_c
         if rc != 0:
             raise RuntimeError(f"q4_engine_commit_tree failed (rc={rc})")
+        cache._gdn_pending_slots = []
+        cache._gdn_pending = 0
+        cache._gdn_last_deferred_write = False
+        if self._gdn_pending_cache is cache:
+            self._gdn_pending_cache = None
 
     def rollback(self, cache: "Qwen4CacheMLX", n_keep: int, start_pos: int) -> None:
         """Roll back GDN states, GDN convs, PLE conv, and QSA raw rings to `n_keep` in ONE Metal 4 CB."""
-        s_alt = self._s_alt_pool
-        if s_alt is None:
-            raise RuntimeError("Missing native rollback double-buffer state")
-        cdesc, keep_c = self._build_cache_desc(cache, s_alt, swap_rec=True)
-        rc = self.lib.q4_engine_rollback(self._handle, ctypes.byref(cdesc), int(n_keep), int(start_pos))
+        was_def = bool(getattr(cache, "_gdn_last_deferred_write", False))
+        woff = int(getattr(cache, "_gdn_last_write_off", 0)) if was_def else 0
+        if was_def:
+            cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
+        else:
+            s_alt = self._s_alt_pool
+            if s_alt is None:
+                raise RuntimeError("Missing native rollback double-buffer state")
+            cdesc, keep_c = self._build_cache_desc(cache, s_alt, swap_rec=True)
+        rc = self.lib.q4_engine_rollback_ex(
+            self._handle, ctypes.byref(cdesc), int(n_keep), int(woff), int(start_pos),
+        )
         del keep_c
         if rc != 0:
-            raise RuntimeError(f"q4_engine_rollback failed (rc={rc})")
+            raise RuntimeError(f"q4_engine_rollback_ex failed (rc={rc})")
+        cache._gdn_pending_slots = []
+        cache._gdn_pending = 0
+        cache._gdn_last_deferred_write = False
+        if self._gdn_pending_cache is cache:
+            self._gdn_pending_cache = None
 
     # ------------------------------------------------------------------
     # Native Metal 4 Qwen4 MTP Drafter (1-CB step / top2 / update_cache)
@@ -2870,8 +3211,10 @@ class Qwen4NativeEngine:
             wqe, sce, bie, wqh, sch, bih = (mx.contiguous(a) for a in drafter._fc_q8)
             mx.eval(wqe, sce, bie, wqh, sch, bih)
             ka.extend([wqe, sce, bie, wqh, sch, bih])
-            fc_emb = Q4LinearDesc(Q4_LIN_Q8, int(wqe.shape[0]), int(sce.shape[1]) * 64, 0, mx_ptr_view(wqe), mx_ptr_view(sce), mx_ptr_view(bie), LamqPtrView(0, 0))
-            fc_hid = Q4LinearDesc(Q4_LIN_Q8, int(wqh.shape[0]), int(sch.shape[1]) * 64, 0, mx_ptr_view(wqh), mx_ptr_view(sch), mx_ptr_view(bih), LamqPtrView(0, 0))
+            fc_bits = int(getattr(drafter, "_fc_bits", 8))
+            fc_kind = {4: Q4_LIN_Q4, 5: Q4_LIN_Q5, 6: Q4_LIN_Q6, 8: Q4_LIN_Q8}.get(fc_bits, Q4_LIN_Q8)
+            fc_emb = Q4LinearDesc(fc_kind, int(wqe.shape[0]), int(sce.shape[1]) * 64, 0, mx_ptr_view(wqe), mx_ptr_view(sce), mx_ptr_view(bie), LamqPtrView(0, 0))
+            fc_hid = Q4LinearDesc(fc_kind, int(wqh.shape[0]), int(sch.shape[1]) * 64, 0, mx_ptr_view(wqh), mx_ptr_view(sch), mx_ptr_view(bih), LamqPtrView(0, 0))
         else:
             fc_emb = _describe_linear(drafter.fc_embedding, ka)
             fc_hid = _describe_linear(drafter.fc_hidden, ka)
@@ -2969,9 +3312,13 @@ class Qwen4NativeEngine:
         elif not self._full_lm_bound:
             return False
 
+        kv_idx_q4 = getattr(drafter, "_kv_idx_q4", None)
+        kv_idx_lin = _describe_linear(kv_idx_q4, ka) if kv_idx_q4 is not None else None
+        if kv_idx_lin is None:
+            kv_idx_lin = Q4LinearDesc()
         mdesc = Q4MTPDesc(
             mx_ptr_view(ne), mx_ptr_view(nh), fc_emb, fc_hid, ld, fhc,
-            int(d_mats), int(d_rows), int(d_tail_mats), int(d_tail_rows), d_knames, d_sgs, d_ntgs,
+            int(d_mats), int(d_rows), int(d_tail_mats), int(d_tail_rows), d_knames, d_sgs, d_ntgs, kv_idx_lin,
         )
         rc = self.lib.q4_engine_bind_mtp(self._handle, ctypes.byref(mdesc))
         if rc != 0:
@@ -3052,8 +3399,18 @@ class Qwen4NativeEngine:
         )
         kv_cache._native_owned = True
         kv_cache._native_aliased = False
+        mkey = (
+            self._handle,
+            getattr(kv_cache, "_cache_uid", id(kv_cache)),
+            getattr(kv_cache, "_alloc_gen", 0),
+            int(kv_cache.cap),
+            getattr(self._mtp_rotary, "_rope_gen", int(self._mtp_rotary.cos_table.shape[0])),
+        )
+        cached_md = getattr(kv_cache, "_native_mtp_cdesc", None)
+        if cached_md is not None and cached_md[0] == mkey:
+            return cached_md[1]
         raw_w = int(kv_cache.qsa_k_raw[0].shape[-1])
-        return Q4MTPCacheDesc(
+        cdesc = Q4MTPCacheDesc(
             int(bits),
             int(kv_cache.cap),
             int(kv_cache.raw_ring),
@@ -3069,6 +3426,8 @@ class Qwen4NativeEngine:
             mx_ptr_view(kv_cache.qsa_k_raw[0]),
             mx_ptr_view(kv_cache.qsa_k_cmp[0]),
         )
+        kv_cache._native_mtp_cdesc = (mkey, cdesc)
+        return cdesc
 
     def mtp_forward(
         self,
@@ -3117,7 +3476,7 @@ class Qwen4NativeEngine:
             int(logits_mode),
             1 if compute_top2 else 0,
             0, 0, 0,
-            (ctypes.c_int32 * 8)(),
+            (ctypes.c_int32 * 16)(),
             None,
             te_view,
             hw_view,
@@ -3149,10 +3508,10 @@ class Qwen4NativeEngine:
 
     def _mtp_tok_args(self, tok_ids: list[int]) -> tuple[int, ctypes.Array, Any, Any]:
         """Resolve MTP token embeddings with ZERO MLX ops (GPU embed_dense OR BF16 mmap stream)."""
-        t_arr = (ctypes.c_int32 * 8)()
+        t_arr = (ctypes.c_int32 * 16)()
         for i, tid in enumerate(tok_ids):
             t_arr[i] = int(tid)
-        if self.model.embed._gpu_dense is not None:
+        if self.has_gpu_embed:
             return 1, t_arr, None, None
         stream = self.model.embed._stream
         ids_np = np.array([tok_ids], dtype=np.int64)
@@ -3218,6 +3577,7 @@ class Qwen4NativeEngine:
         kv_cache: Any,
         *,
         row_off: int = 0,
+        h_wide_u16: np.ndarray | None = None,
         rope_delta: int = 0,
         logits_mode: int = 2,
         temp: float,
@@ -3232,10 +3592,14 @@ class Qwen4NativeEngine:
         rope_end = end_pos + 1 + max(0, int(rope_delta))
         cdesc = self._ensure_mtp_cache_ready(kv_cache, end_pos, rope_end)
         use_gpu, t_arr, tok_cpu_ptr, keep_tok = self._mtp_tok_args([int(tok_id)])
-        use_io_hw = 1 if h_wide_mx is None else 0
+        use_io_hw = 1 if (h_wide_mx is None and h_wide_u16 is None) else 0
         hw_view = LamqPtrView(0, 0)
-        keep_hw = None
-        if h_wide_mx is not None:
+        keep_hw: Any = None
+        if h_wide_u16 is not None:
+            hw_c = np.ascontiguousarray(h_wide_u16, dtype=np.uint16)
+            hw_view = LamqPtrView(int(hw_c.ctypes.data), int(hw_c.nbytes))
+            keep_hw = hw_c
+        elif h_wide_mx is not None:
             hw = h_wide_mx
             if hw.dtype != mx.bfloat16:
                 hw = hw.astype(mx.bfloat16)
@@ -3275,6 +3639,587 @@ class Qwen4NativeEngine:
             self._io_topk_probs_f32[0, :qc].copy(),
         )
 
+    def mtp_step_tree_batch_sample(
+        self,
+        tok_ids: list[int],
+        h_wide_u16: np.ndarray,
+        kv_cache: Any,
+        *,
+        tree_base_pos: int,
+        tree_n_prev: int,
+        depths: list[int],
+        anc_masks: list[int],
+        rope_delta: int = 0,
+        logits_mode: int = 2,
+        temp: float,
+        top_p: float = 1.0,
+        top_k: int = 20,
+        min_p: float = 0.0,
+        u_vals: list[float],
+    ) -> tuple[list[int], list[float], list[int], np.ndarray, np.ndarray, np.ndarray]:
+        """Batched 1-CB Metal 4 MTP SpecTree step (`B=1..4` children in parallel, skips update_ik!)."""
+        B = len(tok_ids)
+        assert 1 <= B <= 4 and tree_n_prev + B <= 8
+        start_pos = int(tree_base_pos) + int(tree_n_prev)
+        end_pos = start_pos + B
+        max_d = max(int(d) for d in depths)
+        rope_end = int(tree_base_pos) + max_d + 2 + max(0, int(rope_delta))
+        cdesc = self._ensure_mtp_cache_ready(kv_cache, end_pos, rope_end)
+        use_gpu, t_arr, tok_cpu_ptr, keep_tok = self._mtp_tok_args([int(x) for x in tok_ids])
+        hw_c = np.ascontiguousarray(h_wide_u16, dtype=np.uint16)
+        assert hw_c.shape == (B, 8192)
+        hw_view = LamqPtrView(int(hw_c.ctypes.data), int(hw_c.nbytes))
+        depths_pk = 0
+        anc_lo = 0
+        anc_hi = 0
+        for i in range(B):
+            depths_pk |= (int(depths[i]) & 0xF) << (i * 4)
+            if i < 4:
+                anc_lo |= (int(anc_masks[i]) & 0xFF) << (i * 8)
+            else:
+                anc_hi |= (int(anc_masks[i]) & 0xFF) << ((i - 4) * 8)
+        args = Q4MTPArgs(
+            B, start_pos, int(rope_delta), 0, int(logits_mode), 0,
+            use_gpu, 0, 0, t_arr, tok_cpu_ptr,
+            LamqPtrView(0, 0), hw_view,
+        )
+        args.sample_mode = 1
+        args.sample_top_k = int(top_k)
+        args.sample_write_q = 1
+        args.sample_temp = float(temp)
+        args.sample_top_p = float(top_p)
+        args.sample_min_p = float(min_p)
+        for i in range(B):
+            args.sample_u[i] = float(u_vals[i])
+        args.tree_mode = 1
+        args.tree_base_pos = int(tree_base_pos)
+        args.tree_total_nodes = int(tree_n_prev) + B
+        args.tree_depths_packed = depths_pk
+        args.tree_anc_lo = anc_lo
+        args.tree_anc_hi = anc_hi
+        rc = self.lib.q4_engine_mtp_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(args))
+        del keep_tok, hw_c
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_mtp_forward(tree_batch_sample) failed (rc={rc})")
+        kv_cache.seen_tokens = max(int(kv_cache.seen_tokens), end_pos)
+        kv_cache.rope_delta = int(rope_delta)
+        kv_cache.last_hidden = None
+        toks = [int(args.sample_tok_out[i]) for i in range(B)]
+        probs = [float(args.sample_prob_out[i]) for i in range(B)]
+        qcnts = [int(args.sample_q_cnt_out[i]) for i in range(B)]
+        return (
+            toks,
+            probs,
+            qcnts,
+            self._io_topk_ids_u32[:B].copy(),
+            self._io_topk_probs_f32[:B].copy(),
+            self._io_wide_u16[:B].copy(),
+        )
+
+    def _finish_mtp_sync_meta(
+        self,
+        target_cache: "Qwen4CacheMLX",
+        kv_cache: Any,
+        sync_mode: int,
+        n_keep: int,
+        target_start_pos: int,
+        path_nodes: list[int] | None,
+        m_end: int,
+        *,
+        deferred_gdn: bool = False,
+    ) -> None:
+        was_def_w = bool(getattr(target_cache, "_gdn_last_deferred_write", False))
+        woff = int(getattr(target_cache, "_gdn_last_write_off", 0))
+        if sync_mode == 0:
+            if was_def_w:
+                target_cache._gdn_pending_slots = [woff + i for i in range(int(n_keep))]
+                target_cache._gdn_pending = int(n_keep)
+                target_cache._gdn_write_half = 1 - (woff // 8)
+                target_cache._gdn_flush_fn = lambda c=target_cache: self.flush_deferred_gdn(c)
+                self._gdn_pending_cache = target_cache
+            else:
+                target_cache._gdn_pending_slots = []
+                target_cache._gdn_pending = 0
+                if self._gdn_pending_cache is target_cache:
+                    self._gdn_pending_cache = None
+            target_cache._gdn_last_deferred_write = False
+        elif sync_mode == 1:
+            if deferred_gdn:
+                if not was_def_w:
+                    s_alt = self._s_alt_pool
+                    assert s_alt is not None
+                    for li in list(s_alt.keys()):
+                        target_cache.gdn_rec[li], s_alt[li] = s_alt[li], target_cache.gdn_rec[li]
+                target_cache._gdn_pending_slots = [woff + i for i in range(int(n_keep))]
+                target_cache._gdn_pending = int(n_keep)
+                target_cache._gdn_write_half = 1 - (woff // 8)
+                target_cache._gdn_flush_fn = lambda c=target_cache: self.flush_deferred_gdn(c)
+                self._gdn_pending_cache = target_cache
+            else:
+                target_cache._gdn_pending_slots = []
+                target_cache._gdn_pending = 0
+                if self._gdn_pending_cache is target_cache:
+                    self._gdn_pending_cache = None
+            target_cache._gdn_last_deferred_write = False
+            if target_cache.ple_ctx_hist:
+                for li, hist in target_cache.ple_ctx_hist.items():
+                    target_cache.ple_ctx[li] = hist[:, n_keep : n_keep + target_cache.cfg.ngram_size - 1].copy()
+            target_cache.seen_tokens = target_start_pos + n_keep
+        elif sync_mode == 2:
+            assert path_nodes is not None
+            if deferred_gdn:
+                target_cache._gdn_pending_slots = [woff + int(u) for u in path_nodes]
+                target_cache._gdn_pending = len(path_nodes)
+                target_cache._gdn_write_half = 1 - (woff // 8)
+                target_cache._gdn_flush_fn = lambda c=target_cache: self.flush_deferred_gdn(c)
+                self._gdn_pending_cache = target_cache
+            else:
+                target_cache._gdn_pending_slots = []
+                target_cache._gdn_pending = 0
+                if self._gdn_pending_cache is target_cache:
+                    self._gdn_pending_cache = None
+            target_cache._gdn_last_deferred_write = False
+            if target_cache.ple_ctx_hist:
+                ctx_len = target_cache.cfg.ngram_size - 1
+                for li, pch in target_cache.ple_ctx_hist.items():
+                    prev_ctx, ids_np = pch
+                    kept_ids = ids_np[:, path_nodes]
+                    full = np.concatenate([prev_ctx, kept_ids], axis=1)
+                    target_cache.ple_ctx[li] = full[:, -ctx_len:].copy()
+            target_cache.seen_tokens = target_start_pos + n_keep
+        target_cache.clear_verify_history()
+        kv_cache.seen_tokens = m_end
+        kv_cache.last_hidden = None
+
+    def mtp_sync_and_step_sample(
+        self,
+        target_cache: "Qwen4CacheMLX",
+        kv_cache: Any,
+        *,
+        sync_mode: int,
+        n_keep: int,
+        target_start_pos: int,
+        path_nodes: list[int] | None,
+        upd_tok_ids: list[int],
+        upd_h_rows: list[int],
+        prev_h_u16: np.ndarray | None,
+        prev_h_mx: mx.array | None,
+        tok_id: int,
+        row_off: int,
+        rope_delta: int = 0,
+        logits_mode: int = 2,
+        temp: float,
+        top_p: float = 1.0,
+        top_k: int = 20,
+        min_p: float = 0.0,
+        u_val: float = 0.5,
+    ) -> tuple[int, float, int, np.ndarray, np.ndarray]:
+        """FUSED 1-CB target rollback/commit_tree + batched (upd_T+1) MTP prefix + step-0 sampled DraftHead!"""
+        upd_t = len(upd_tok_ids)
+        assert upd_t <= 15
+        t_cdesc = None
+        keep_t = None
+        p_arr = (ctypes.c_uint32 * 16)()
+        is_lin = 1
+        if sync_mode == 1:
+            was_def_w = bool(getattr(target_cache, "_gdn_last_deferred_write", False))
+            if was_def_w:
+                t_cdesc, keep_t = self._build_cache_desc(target_cache, None, swap_rec=False)
+            else:
+                s_alt = self._s_alt_pool
+                if s_alt is None:
+                    raise RuntimeError("Missing native rollback double-buffer state")
+                t_cdesc, keep_t = self._build_cache_desc(target_cache, s_alt, swap_rec=True)
+        elif sync_mode == 2:
+            assert path_nodes is not None
+            is_lin = 1 if path_nodes == list(range(len(path_nodes))) else 0
+            for i, u in enumerate(path_nodes):
+                p_arr[i] = int(u)
+            t_cdesc, keep_t = self._build_cache_desc(target_cache, None, swap_rec=False)
+
+        m_start = int(kv_cache.seen_tokens)
+        m_end = m_start + upd_t + 1
+        m_delta = int(rope_delta)
+        m_cdesc = self._ensure_mtp_cache_ready(kv_cache, m_end, m_end + 1 + max(0, m_delta))
+
+        use_gpu_upd = 0
+        upd_t_arr = (ctypes.c_int32 * 16)()
+        upd_tok_ptr = None
+        keep_upd_tok = None
+        r_arr = (ctypes.c_uint32 * 16)()
+        prev_ptr = None
+        keep_prev = None
+        has_prev = 0
+        if upd_t > 0:
+            use_gpu_upd, upd_t_arr, upd_tok_ptr, keep_upd_tok = self._mtp_tok_args(list(upd_tok_ids))
+            for i, r in enumerate(upd_h_rows):
+                r_arr[i] = int(r)
+            if prev_h_u16 is not None:
+                has_prev = 1
+                prev_ptr = ctypes.c_void_p(int(prev_h_u16.ctypes.data))
+                keep_prev = prev_h_u16
+            elif prev_h_mx is not None:
+                has_prev = 1
+                hw = prev_h_mx
+                if hw.dtype != mx.bfloat16:
+                    hw = hw.astype(mx.bfloat16)
+                    mx.eval(hw)
+                try:
+                    pv = mx_ptr_view(hw)
+                except (TypeError, ValueError):
+                    hw = mx.contiguous(hw)
+                    mx.eval(hw)
+                    pv = mx_ptr_view(hw)
+                prev_ptr = ctypes.c_void_p(int(pv.ptr))
+                keep_prev = hw
+
+        use_gpu_st, st_t_arr, st_tok_ptr, keep_st_tok = self._mtp_tok_args([int(tok_id)])
+        woff = int(getattr(target_cache, "_gdn_last_write_off", 0))
+        defer_gdn = bool(
+            sync_mode in (1, 2)
+            and not self.model.is_split
+            and os.environ.get("LAMQ_Q4_DEFER_GDN", "1") != "0"
+        )
+        sargs = Q4MTPSyncArgs(
+            int(sync_mode), int(n_keep), int(target_start_pos), is_lin, p_arr,
+            int(upd_t), m_start, m_delta, use_gpu_upd, upd_t_arr, upd_tok_ptr,
+            1, has_prev, r_arr, prev_ptr, LamqPtrView(0, 0),
+            1 if defer_gdn else 0, int(woff),
+        )
+        margs = Q4MTPArgs(
+            1, m_start + upd_t, m_delta, 0, int(logits_mode), 0,
+            use_gpu_st, 1, int(row_off), st_t_arr, st_tok_ptr,
+            LamqPtrView(0, 0), LamqPtrView(0, 0),
+        )
+        margs.sample_mode = 1
+        margs.sample_top_k = int(top_k)
+        margs.sample_write_q = 1
+        margs.sample_temp = float(temp)
+        margs.sample_top_p = float(top_p)
+        margs.sample_min_p = float(min_p)
+        margs.sample_u[0] = float(u_val)
+
+        rc = self.lib.q4_engine_mtp_sync_and_step(
+            self._handle,
+            ctypes.byref(t_cdesc) if t_cdesc is not None else None,
+            ctypes.byref(m_cdesc),
+            ctypes.byref(sargs),
+            ctypes.byref(margs),
+        )
+        del keep_t, keep_upd_tok, keep_prev, keep_st_tok
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_mtp_sync_and_step(sample) failed (rc={rc})")
+
+        self._finish_mtp_sync_meta(
+            target_cache, kv_cache, sync_mode, n_keep, target_start_pos, path_nodes, m_end,
+            deferred_gdn=defer_gdn,
+        )
+        kv_cache.rope_delta = m_delta
+        qc = int(margs.sample_q_cnt_out[0])
+        return (
+            int(margs.sample_tok_out[0]),
+            float(margs.sample_prob_out[0]),
+            qc,
+            self._io_topk_ids_u32[0, :qc].copy(),
+            self._io_topk_probs_f32[0, :qc].copy(),
+        )
+
+    def mtp_chain_sample(
+        self,
+        kv_cache: Any,
+        *,
+        tok_id: int,
+        chain_len: int,
+        u_vals: list[float],
+        row_off: int = 0,
+        h_wide_mx: mx.array | None = None,
+        rope_delta: int = 0,
+        logits_mode: int = 2,
+        temp: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int = 20,
+        min_p: float = 0.0,
+        save_anchor_after_0: bool = False,
+        fused_sync: tuple[Any, int, int, int, list[int] | None, list[int], list[int], np.ndarray | None, mx.array | None] | None = None,
+    ) -> tuple[list[int], list[float], list[int], list[np.ndarray], list[np.ndarray]]:
+        """1-CB Zero-Sync Autoregressive Chained MTP (`K=1..15`) + optional concurrent target sync!"""
+        K = int(chain_len)
+        assert 1 <= K <= 15 and len(u_vals) >= K
+        t_cdesc = None
+        keep_t = None
+        sargs = None
+        keep_upd_tok = None
+        keep_prev = None
+        upd_t = 0
+        sync_mode = 0
+        n_keep = 0
+        target_start_pos = 0
+        path_nodes = None
+        target_cache = None
+        defer_gdn = False
+        m_start = int(kv_cache.seen_tokens)
+        m_delta = int(rope_delta)
+
+        if fused_sync is not None:
+            target_cache, sync_mode, n_keep, target_start_pos, path_nodes, upd_tok_ids, upd_h_rows, prev_h_u16, prev_h_mx = fused_sync
+            upd_t = len(upd_tok_ids)
+            assert upd_t <= 15
+            p_arr = (ctypes.c_uint32 * 16)()
+            is_lin = 1
+            if sync_mode == 1:
+                was_def_w = bool(getattr(target_cache, "_gdn_last_deferred_write", False))
+                if was_def_w:
+                    t_cdesc, keep_t = self._build_cache_desc(target_cache, None, swap_rec=False)
+                else:
+                    s_alt = self._s_alt_pool
+                    if s_alt is None:
+                        raise RuntimeError("Missing native rollback double-buffer state")
+                    t_cdesc, keep_t = self._build_cache_desc(target_cache, s_alt, swap_rec=True)
+            elif sync_mode == 2:
+                assert path_nodes is not None
+                is_lin = 1 if path_nodes == list(range(len(path_nodes))) else 0
+                for i, u in enumerate(path_nodes):
+                    p_arr[i] = int(u)
+                t_cdesc, keep_t = self._build_cache_desc(target_cache, None, swap_rec=False)
+
+            use_gpu_upd = 0
+            upd_t_arr = (ctypes.c_int32 * 16)()
+            upd_tok_ptr = None
+            r_arr = (ctypes.c_uint32 * 16)()
+            prev_ptr = None
+            has_prev = 0
+            if upd_t > 0:
+                use_gpu_upd, upd_t_arr, upd_tok_ptr, keep_upd_tok = self._mtp_tok_args(list(upd_tok_ids))
+                for i, r in enumerate(upd_h_rows):
+                    r_arr[i] = int(r)
+                if prev_h_u16 is not None:
+                    has_prev = 1
+                    prev_ptr = ctypes.c_void_p(int(prev_h_u16.ctypes.data))
+                    keep_prev = prev_h_u16
+                elif prev_h_mx is not None:
+                    has_prev = 1
+                    hw = prev_h_mx
+                    if hw.dtype != mx.bfloat16:
+                        hw = hw.astype(mx.bfloat16)
+                        mx.eval(hw)
+                    try:
+                        pv = mx_ptr_view(hw)
+                    except (TypeError, ValueError):
+                        hw = mx.contiguous(hw)
+                        mx.eval(hw)
+                        pv = mx_ptr_view(hw)
+                    prev_ptr = ctypes.c_void_p(int(pv.ptr))
+                    keep_prev = hw
+            woff = int(getattr(target_cache, "_gdn_last_write_off", 0))
+            defer_gdn = bool(
+                sync_mode in (1, 2)
+                and not self.model.is_split
+                and os.environ.get("LAMQ_Q4_DEFER_GDN", "1") != "0"
+            )
+            sargs = Q4MTPSyncArgs(
+                int(sync_mode), int(n_keep), int(target_start_pos), is_lin, p_arr,
+                int(upd_t), m_start, m_delta, use_gpu_upd, upd_t_arr, upd_tok_ptr,
+                1, has_prev, r_arr, prev_ptr, LamqPtrView(0, 0),
+                1 if defer_gdn else 0, int(woff),
+            )
+
+        m_end = m_start + upd_t + K
+        m_cdesc = self._ensure_mtp_cache_ready(kv_cache, m_end, m_end + 1 + max(0, m_delta))
+        use_gpu_st, st_t_arr, st_tok_ptr, keep_st_tok = self._mtp_tok_args([int(tok_id)])
+        use_io_hw = 1 if h_wide_mx is None else 0
+        hw_view = LamqPtrView(0, 0)
+        keep_hw = None
+        if h_wide_mx is not None:
+            hw = h_wide_mx
+            if hw.dtype != mx.bfloat16:
+                hw = hw.astype(mx.bfloat16)
+                mx.eval(hw)
+            try:
+                hw_view = mx_ptr_view(hw)
+            except (TypeError, ValueError):
+                hw = mx.contiguous(hw)
+                mx.eval(hw)
+                hw_view = mx_ptr_view(hw)
+            keep_hw = hw
+
+        margs = Q4MTPArgs(
+            1, m_start + upd_t, m_delta, 0, int(logits_mode), 0,
+            use_gpu_st, use_io_hw, int(row_off), st_t_arr, st_tok_ptr,
+            LamqPtrView(0, 0), hw_view,
+        )
+        margs.sample_mode = 1
+        margs.sample_top_k = int(top_k)
+        margs.sample_write_q = 1
+        margs.sample_temp = float(temp)
+        margs.sample_top_p = float(top_p)
+        margs.sample_min_p = float(min_p)
+        for s_i in range(K):
+            margs.sample_u[s_i] = float(u_vals[s_i])
+        n_ok_c = ctypes.c_uint32(0)
+        rc = self.lib.q4_engine_mtp_chain_sample(
+            self._handle,
+            ctypes.byref(t_cdesc) if t_cdesc is not None else None,
+            ctypes.byref(m_cdesc),
+            ctypes.byref(sargs) if sargs is not None else None,
+            ctypes.byref(margs),
+            int(K),
+            1 if save_anchor_after_0 else 0,
+            ctypes.byref(n_ok_c),
+        )
+        del keep_t, keep_upd_tok, keep_prev, keep_st_tok, keep_hw
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_mtp_chain_sample failed (rc={rc})")
+
+        if fused_sync is not None:
+            assert target_cache is not None
+            self._finish_mtp_sync_meta(
+                target_cache, kv_cache, sync_mode, n_keep, target_start_pos, path_nodes, m_end,
+                deferred_gdn=defer_gdn,
+            )
+        else:
+            kv_cache.seen_tokens = m_end
+            kv_cache.last_hidden = None
+        kv_cache.rope_delta = m_delta
+        if save_anchor_after_0:
+            anchor_pos = m_start + upd_t + 1
+            anchor_ptr = self.lib.q4_engine_io_mtp_anchor_qr_ptr(self._handle)
+            ring_nb = int(kv_cache.qsa_k_raw[0].nbytes)
+            kv_cache._anchor = (anchor_pos, ctypes.string_at(anchor_ptr, ring_nb))
+
+        n_ok = int(n_ok_c.value)
+        if n_ok == 0 and save_anchor_after_0:
+            kv_cache.restore_to_anchor()
+        toks_out: list[int] = []
+        prs_out: list[float] = []
+        qcs_out: list[int] = []
+        qids_out: list[np.ndarray] = []
+        qprs_out: list[np.ndarray] = []
+        for s_i in range(n_ok):
+            qc = int(margs.sample_q_cnt_out[s_i])
+            toks_out.append(int(margs.sample_tok_out[s_i]))
+            prs_out.append(float(margs.sample_prob_out[s_i]))
+            qcs_out.append(qc)
+            qids_out.append(self._io_topk_ids_u32[s_i, :qc].copy())
+            qprs_out.append(self._io_topk_probs_f32[s_i, :qc].copy())
+        return toks_out, prs_out, qcs_out, qids_out, qprs_out
+
+    def mtp_sync_and_step_fast(
+        self,
+        target_cache: "Qwen4CacheMLX",
+        kv_cache: Any,
+        *,
+        sync_mode: int,
+        n_keep: int,
+        target_start_pos: int,
+        path_nodes: list[int] | None,
+        upd_tok_ids: list[int],
+        upd_h_rows: list[int],
+        prev_h_u16: np.ndarray | None,
+        prev_h_mx: mx.array | None,
+        tok_id: int,
+        row_off: int,
+        rope_delta: int = 0,
+        logits_mode: int = 2,
+        compute_top2: bool = True,
+    ) -> tuple[np.ndarray, tuple[int, float, int, float]]:
+        """FUSED 1-CB target rollback/commit_tree + batched (upd_T+1) MTP prefix + step-0 fast/top2 DraftHead!"""
+        upd_t = len(upd_tok_ids)
+        assert upd_t <= 15
+        t_cdesc = None
+        keep_t = None
+        p_arr = (ctypes.c_uint32 * 16)()
+        is_lin = 1
+        if sync_mode == 1:
+            was_def_w = bool(getattr(target_cache, "_gdn_last_deferred_write", False))
+            if was_def_w:
+                t_cdesc, keep_t = self._build_cache_desc(target_cache, None, swap_rec=False)
+            else:
+                s_alt = self._s_alt_pool
+                if s_alt is None:
+                    raise RuntimeError("Missing native rollback double-buffer state")
+                t_cdesc, keep_t = self._build_cache_desc(target_cache, s_alt, swap_rec=True)
+        elif sync_mode == 2:
+            assert path_nodes is not None
+            is_lin = 1 if path_nodes == list(range(len(path_nodes))) else 0
+            for i, u in enumerate(path_nodes):
+                p_arr[i] = int(u)
+            t_cdesc, keep_t = self._build_cache_desc(target_cache, None, swap_rec=False)
+
+        m_start = int(kv_cache.seen_tokens)
+        m_end = m_start + upd_t + 1
+        m_delta = int(rope_delta)
+        m_cdesc = self._ensure_mtp_cache_ready(kv_cache, m_end, m_end + 1 + max(0, m_delta))
+
+        use_gpu_upd = 0
+        upd_t_arr = (ctypes.c_int32 * 16)()
+        upd_tok_ptr = None
+        keep_upd_tok = None
+        r_arr = (ctypes.c_uint32 * 16)()
+        prev_ptr = None
+        keep_prev = None
+        has_prev = 0
+        if upd_t > 0:
+            use_gpu_upd, upd_t_arr, upd_tok_ptr, keep_upd_tok = self._mtp_tok_args(list(upd_tok_ids))
+            for i, r in enumerate(upd_h_rows):
+                r_arr[i] = int(r)
+            if prev_h_u16 is not None:
+                has_prev = 1
+                prev_ptr = ctypes.c_void_p(int(prev_h_u16.ctypes.data))
+                keep_prev = prev_h_u16
+            elif prev_h_mx is not None:
+                has_prev = 1
+                hw = prev_h_mx
+                if hw.dtype != mx.bfloat16:
+                    hw = hw.astype(mx.bfloat16)
+                    mx.eval(hw)
+                try:
+                    pv = mx_ptr_view(hw)
+                except (TypeError, ValueError):
+                    hw = mx.contiguous(hw)
+                    mx.eval(hw)
+                    pv = mx_ptr_view(hw)
+                prev_ptr = ctypes.c_void_p(int(pv.ptr))
+                keep_prev = hw
+
+        use_gpu_st, st_t_arr, st_tok_ptr, keep_st_tok = self._mtp_tok_args([int(tok_id)])
+        woff = int(getattr(target_cache, "_gdn_last_write_off", 0))
+        defer_gdn = bool(
+            sync_mode in (1, 2)
+            and not self.model.is_split
+            and os.environ.get("LAMQ_Q4_DEFER_GDN", "1") != "0"
+        )
+        sargs = Q4MTPSyncArgs(
+            int(sync_mode), int(n_keep), int(target_start_pos), is_lin, p_arr,
+            int(upd_t), m_start, m_delta, use_gpu_upd, upd_t_arr, upd_tok_ptr,
+            1, has_prev, r_arr, prev_ptr, LamqPtrView(0, 0),
+            1 if defer_gdn else 0, int(woff),
+        )
+        margs = Q4MTPArgs(
+            1, m_start + upd_t, m_delta, 0, int(logits_mode), 1 if compute_top2 else 0,
+            use_gpu_st, 1, int(row_off), st_t_arr, st_tok_ptr,
+            LamqPtrView(0, 0), LamqPtrView(0, 0),
+        )
+
+        rc = self.lib.q4_engine_mtp_sync_and_step(
+            self._handle,
+            ctypes.byref(t_cdesc) if t_cdesc is not None else None,
+            ctypes.byref(m_cdesc),
+            ctypes.byref(sargs),
+            ctypes.byref(margs),
+        )
+        del keep_t, keep_upd_tok, keep_prev, keep_st_tok
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_mtp_sync_and_step(fast) failed (rc={rc})")
+
+        self._finish_mtp_sync_meta(
+            target_cache, kv_cache, sync_mode, n_keep, target_start_pos, path_nodes, m_end,
+            deferred_gdn=defer_gdn,
+        )
+        kv_cache.rope_delta = m_delta
+        out_v = self._mtp_draft_v if logits_mode == 2 else int(self.model.lm_head.V)
+        top2 = (int(margs.top2_ids[0]), float(margs.top2_prob[0]), int(margs.top2_ids[1]), float(margs.top2_prob[1]))
+        return self._io_logits_np[:1, :out_v], top2
+
     def mtp_sync_fast(
         self,
         target_cache: "Qwen4CacheMLX",
@@ -3293,13 +4238,18 @@ class Qwen4NativeEngine:
         upd_t = len(upd_tok_ids)
         t_cdesc = None
         keep_t = None
-        p_arr = (ctypes.c_uint32 * 8)()
+        p_arr = (ctypes.c_uint32 * 16)()
         is_lin = 1
+        was_def_w = bool(getattr(target_cache, "_gdn_last_deferred_write", False))
+        woff = int(getattr(target_cache, "_gdn_last_write_off", 0))
         if sync_mode == 1:
-            s_alt = self._s_alt_pool
-            if s_alt is None:
-                raise RuntimeError("Missing native rollback double-buffer state")
-            t_cdesc, keep_t = self._build_cache_desc(target_cache, s_alt, swap_rec=True)
+            if was_def_w:
+                t_cdesc, keep_t = self._build_cache_desc(target_cache, None, swap_rec=False)
+            else:
+                s_alt = self._s_alt_pool
+                if s_alt is None:
+                    raise RuntimeError("Missing native rollback double-buffer state")
+                t_cdesc, keep_t = self._build_cache_desc(target_cache, s_alt, swap_rec=True)
         elif sync_mode == 2:
             assert path_nodes is not None
             is_lin = 1 if path_nodes == list(range(len(path_nodes))) else 0
@@ -3311,10 +4261,10 @@ class Qwen4NativeEngine:
         m_start = int(kv_cache.seen_tokens)
         m_delta = int(getattr(kv_cache, "rope_delta", 0))
         use_gpu_tok = 0
-        t_arr = (ctypes.c_int32 * 8)()
+        t_arr = (ctypes.c_int32 * 16)()
         tok_cpu_ptr = None
         keep_tok = None
-        r_arr = (ctypes.c_uint32 * 8)()
+        r_arr = (ctypes.c_uint32 * 16)()
         prev_ptr = None
         keep_prev = None
         has_prev = 0
@@ -3347,6 +4297,7 @@ class Qwen4NativeEngine:
             int(sync_mode), int(n_keep), int(target_start_pos), is_lin, p_arr,
             int(upd_t), m_start, m_delta, use_gpu_tok, t_arr, tok_cpu_ptr,
             1, has_prev, r_arr, prev_ptr, LamqPtrView(0, 0),
+            0, int(woff),
         )
         rc = self.lib.q4_engine_mtp_sync(
             self._handle,
@@ -3359,7 +4310,25 @@ class Qwen4NativeEngine:
             raise RuntimeError(f"q4_engine_mtp_sync failed (rc={rc})")
 
         # Update target cache metadata
-        if sync_mode == 1:
+        if sync_mode == 0:
+            if was_def_w:
+                target_cache._gdn_pending_slots = [woff + i for i in range(int(n_keep))]
+                target_cache._gdn_pending = int(n_keep)
+                target_cache._gdn_flush_fn = lambda c=target_cache: self.flush_deferred_gdn(c)
+                self._gdn_pending_cache = target_cache
+                self.flush_deferred_gdn(target_cache)
+            else:
+                target_cache._gdn_pending_slots = []
+                target_cache._gdn_pending = 0
+                if self._gdn_pending_cache is target_cache:
+                    self._gdn_pending_cache = None
+            target_cache._gdn_last_deferred_write = False
+        elif sync_mode == 1:
+            target_cache._gdn_pending_slots = []
+            target_cache._gdn_pending = 0
+            target_cache._gdn_last_deferred_write = False
+            if self._gdn_pending_cache is target_cache:
+                self._gdn_pending_cache = None
             if target_cache.ple_ctx_hist:
                 for li, hist in target_cache.ple_ctx_hist.items():
                     target_cache.ple_ctx[li] = hist[:, n_keep : n_keep + target_cache.cfg.ngram_size - 1].copy()
@@ -3386,7 +4355,7 @@ class Qwen4NativeEngine:
     def _describe_df2_tuple(desc: tuple[Any, ...], keep_alive: list[mx.array]) -> Q4LinearDesc | None:
         if len(desc) == 4:
             wq, sc, bi, bits = desc
-            kind = {8: Q4_LIN_Q8, 6: Q4_LIN_Q6, 4: Q4_LIN_Q4}.get(int(bits))
+            kind = {8: Q4_LIN_Q8, 6: Q4_LIN_Q6, 5: Q4_LIN_Q5, 4: Q4_LIN_Q4}.get(int(bits))
             if kind is None:
                 return None
             wq_c, sc_c, bi_c = mx.contiguous(wq), mx.contiguous(sc), mx.contiguous(bi)
@@ -3628,7 +4597,7 @@ class Qwen4NativeEngine:
     def _df2_anchor_args(self, anchor_id: int, anchor_emb: mx.array | None) -> tuple[int, Any, LamqPtrView, Any]:
         """Resolve anchor embedding with ZERO MLX ops when GPU embed or BF16 mmap stream is available."""
         if anchor_emb is None:
-            if self.model.embed._gpu_dense is not None:
+            if self.has_gpu_embed:
                 return 1, None, LamqPtrView(0, 0), None
             stream = self.model.embed._stream
             if stream is not None and stream.dtype == "BF16":
@@ -3676,6 +4645,8 @@ class Qwen4NativeEngine:
         aux_hidden: mx.array | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """FUSED 1-CB target rollback (optional, concurrent!) + df2_append_kv + df2_propose."""
+        if self._gdn_pending_cache is not None:
+            self.flush_deferred_gdn()
         gamma = blk_len - 1
         end_pos = start_pos + n_keep
         df_cdesc = self._build_df2_cache_desc(kv_cache, end_pos)

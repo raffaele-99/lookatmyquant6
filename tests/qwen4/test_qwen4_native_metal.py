@@ -529,7 +529,10 @@ def test_qwen4_native_spec_tree_dense_sparse_and_commit(synth_model: Qwen4MLXMod
         diff = np.abs(np.array(wh_r.astype(mx.float32)) - np.array(wh_n.astype(mx.float32)))[0]
         if prompt_len < m.config.indexer_budget:
             assert float(diff.max()) < 0.06
-            assert nat_toks == ref_toks
+            lg_r_np = np.array(lg_r[0], dtype=np.float32)
+            # Random synthetic Gaussian weights can have <0.02 logit near-ties across bf16 reduction order.
+            gaps = lg_r_np.max(axis=-1) - lg_r_np[np.arange(tree.size), np.array(nat_toks, dtype=np.int64)]
+            assert float(gaps.max()) < 0.03, f"native/MLX top-1 logit gap too large: {gaps}"
         else:
             # Node 0 does not complete an extra group (22 % 4 + 1 = 3 < 4), so it matches exactly;
             # deeper nodes attend to all local tree ancestors + top-keep past groups (tiny delta at budget=2048).
@@ -862,7 +865,10 @@ def test_qwen4_native_dynamic_va_lifecycle_restore_and_growth(synth_model: Qwen4
         assert np.all(np.isfinite(nn)), "NaN/Inf detected after snapshot restore + capacity growth!"
         cos = float(np.dot(rn, nn) / (np.linalg.norm(rn) * np.linalg.norm(nn) + 1e-12))
         assert cos > 0.998, f"post-restore/growth parity dropped: cos={cos}"
-        assert np.array_equal(np.argmax(np.array(lg_r[0]), axis=-1), np.argmax(np.array(lg_n[0]), axis=-1))
+        lg_r_np = np.array(lg_r[0], dtype=np.float32)
+        nat_top1 = np.argmax(np.array(lg_n[0], dtype=np.float32), axis=-1)
+        gaps = lg_r_np.max(axis=-1) - lg_r_np[np.arange(len(blk_toks)), nat_top1]
+        assert float(gaps.max()) < 0.03, f"post-restore/growth top-1 logit gap too large: {gaps}"
 
     # 2. drafter_only=True engine: 4 consecutive DFlash2 cache lifecycles (forcing VA reuse!) + fused 1-CB aux_hidden sync
     df2_dir = _build_synth_df2_dir(tmp_path, seed=5050)
@@ -1500,11 +1506,14 @@ def test_qwen4_nax_chunk_gdn_and_hc_prefill_parity(synth_model: Qwen4MLXModel, m
         s_cos = float(mx.sum(S_ref * S_got) / (mx.linalg.norm(S_ref) * mx.linalg.norm(S_got) + 1e-12))
         assert y_cos > 0.9999 and s_cos > 0.9999, f"GDN T={T}: y_cos={y_cos}, s_cos={s_cos}"
 
-    # Fused NAX HC Q8 parity on real layer weights (128, 137 non-multiple of 64!)
+    # Fused NAX HC Q8 parity (explicitly quantize Q8 test weights regardless of default REPACK_HC=6)
     hc = synth_model.layers[0].attn_hc
-    assert hc._fast_q8 and hc._hc_bits == 8
-    wq_d, sc_d, bi_d = hc._dn_q8
-    wq_u, sc_u, bi_u = hc._up_q8
+    assert hc._fast_q8 and hc._hc_bits in (6, 8)
+    w_dn_ref = mx.dequantize(*hc._dn_q8, group_size=64, bits=hc._hc_bits).astype(mx.bfloat16)
+    w_up_ref = mx.dequantize(*hc._up_q8, group_size=64, bits=hc._hc_bits).astype(mx.bfloat16)
+    wq_d, sc_d, bi_d = mx.quantize(w_dn_ref, group_size=64, bits=8)
+    wq_u, sc_u, bi_u = mx.quantize(w_up_ref, group_size=64, bits=8)
+    mx.eval(wq_d, sc_d, bi_d, wq_u, sc_u, bi_u)
     for T in (128, 137):
         hn = mx.array((rng.standard_normal((1, T, 8192)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
         mx.eval(hn)

@@ -22,6 +22,8 @@ from ..common.speculative import (
     DraftConfidencePolicy as _DEFAULT_DRAFT_CONFIDENCE_POLICY,
     SpecTree,
     build_dfs_tree,
+    calibrated_sampling_accept,
+    calibrated_sampling_step_accept,
     draw_token as _draw_token,
     greedy_top1_and_prob as _greedy_top1_and_prob,
     greedy_top2_and_probs as _greedy_top2_and_probs,
@@ -36,6 +38,7 @@ from ..common.speculative import (
     verify_sampled_sparse_q as _verify_sampled_sparse_q,
     verify_sampled_subset as _verify_sampled_subset,
     verify_tree_greedy as _verify_tree_greedy,
+    verify_tree_sampled_sparse as _verify_tree_sampled_sparse,
 )
 from ..vision_common import IMAGE_TOKEN_ID
 from .prompt_cache import (
@@ -120,6 +123,69 @@ def _draw_uniforms_np(n: int, key: mx.array | None) -> np.ndarray:
     u = mx.random.uniform(shape=(n,), key=key, stream=mx.cpu)
     mx.eval(u)
     return np.asarray(u, dtype=np.float32)
+
+
+class _UniformBuffer:
+    """Batched uniform float32 stream (64 draws per CPU sync -> eliminates per-step mx.eval!)."""
+
+    __slots__ = ("_next_key", "_buf", "_pos")
+
+    def __init__(self, next_key: Callable[[], mx.array | None] | None):
+        self._next_key = next_key
+        self._buf = np.empty((0,), dtype=np.float32)
+        self._pos = 0
+
+    def _refill(self, min_n: int = 64) -> None:
+        n = max(64, int(min_n))
+        key = self._next_key() if self._next_key is not None else None
+        self._buf = _draw_uniforms_np(n, key)
+        self._pos = 0
+
+    def draw_one(self) -> float:
+        if self._pos >= int(self._buf.size):
+            self._refill(64)
+        v = float(self._buf[self._pos])
+        self._pos += 1
+        return v
+
+    def draw_n(self, n: int) -> np.ndarray:
+        if n <= 0:
+            return np.empty((0,), dtype=np.float32)
+        if self._pos + n > int(self._buf.size):
+            self._refill(max(64, n))
+        out = self._buf[self._pos : self._pos + n].copy()
+        self._pos += n
+        return out
+
+
+def _draw_without_repl_sparse(
+    q_ids: np.ndarray,
+    q_prs: np.ndarray,
+    exclude: set[int],
+    draw_u: Callable[[], float],
+) -> tuple[int, float] | None:
+    """Draw one token unconditionally from `norm(q \\ exclude)` and return `(tok_id, orig_q_prob)`."""
+    rem_items: list[tuple[int, float]] = []
+    tot = 0.0
+    for iq in range(int(q_ids.size)):
+        tid = int(q_ids[iq])
+        if tid in exclude:
+            continue
+        pr = float(q_prs[iq])
+        if pr > 0.0:
+            rem_items.append((tid, pr))
+            tot += pr
+    if tot <= 1e-12 or not rem_items:
+        return None
+    u_tgt = min(max(float(draw_u()), 0.0), 0.99999994) * tot
+    acc = 0.0
+    chosen = rem_items[-1]
+    for item in rem_items:
+        acc += item[1]
+        if acc > u_tgt:
+            chosen = item
+            break
+    return chosen
 
 
 def _draft_vocab_id_map(model: "Qwen4MLXModel", draft_cache: tuple[mx.array, dict[int, int]] | None) -> dict[int, int] | None:
@@ -333,6 +399,7 @@ def _draft_block_native_mtp(
     top_p: float = 1.0,
     top_k: int = 0,
     next_key: Callable[[], mx.array | None] | None = None,
+    u_buf: _UniformBuffer | None = None,
     confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None,
     short_cand: list[int] | None,
     short_gate_prob: float,
@@ -343,8 +410,9 @@ def _draft_block_native_mtp(
     allow_tree: bool,
     ple_pref: _PLEPrefetcher | None = None,
     ple_ctx_after_anchor: np.ndarray | None = None,
+    fused_sync: tuple[Any, int, int, int, list[int] | None, list[int], list[int], np.ndarray | None, mx.array | None] | None = None,
 ):
-    """ZERO-MLX single-CB Native Metal 4 MTP drafting (greedy AND temp > 0 GPU sampling)."""
+    """ZERO-MLX single-CB Native Metal 4 MTP drafting (greedy AND temp > 0 GPU sampling + SpecTree)."""
     d_vids_np = model.lm_head.draft_vocab_ids_np
     assert d_vids_np is not None
     d_vids_u32 = getattr(model.lm_head, "_draft_vocab_ids_u32", None)
@@ -354,7 +422,17 @@ def _draft_block_native_mtp(
     draft_cache = model.get_draft_embed_cache() if model.embed._gpu_dense is None else None
     id_map = _draft_vocab_id_map(model, draft_cache)
     rope_delta = int(getattr(d_kv, "rope_delta", 0))
-    want_tree = bool(allow_tree and (not sampling) and remaining >= 2)
+    can_1cb_mtp_samp = bool(sampling and getattr(nat_eng, "_has_cert4p1", False) and 1 <= int(top_k) <= 64 and float(temp) > 0.0)
+    want_greedy_tree = bool(allow_tree and (not sampling) and remaining >= 2)
+    want_sampled_tree = bool(
+        allow_tree
+        and sampling
+        and can_1cb_mtp_samp
+        and remaining >= 2
+        and os.environ.get("LAMQ_QWEN4_SAMPLED_TREE", "0") != "0"
+    )
+    want_tree = want_greedy_tree
+    draw_u = u_buf.draw_one if u_buf is not None else (lambda: float(_draw_uniforms_np(1, next_key() if next_key is not None else None)[0]))
     k_base = min(k_d, remaining)
     k_max = min(confidence_policy.max_steps, remaining) if confidence_policy is not None else k_base
     meta: dict[str, Any] = {
@@ -370,6 +448,8 @@ def _draft_block_native_mtp(
         "tree_kind": None,
         "hedge_lookup_branch": None,
         "native_q": None,
+        "tree_q_by_node": None,
+        "tree_child_order": None,
     }
 
     valid_lookup: list[tuple[int, int, list[int], float, int]] = []
@@ -452,31 +532,181 @@ def _draft_block_native_mtp(
 
     t_d = next_id
     ple_cur_ctx = ple_ctx_after_anchor
+    ple_chain_ctxs: list[np.ndarray] = []
     cum_conf_val = 1.0
     nat_q_sel: list[float] = []
     nat_q_rows: list[tuple[int, np.ndarray, np.ndarray]] = []
+    h_0_u16: np.ndarray | None = None
+    d_anchor_pos: int | None = None
     has_j0_lookup = bool(valid_lookup or (short_cand is not None and short_local_idx is not None))
-    can_1cb_mtp_samp = bool(sampling and getattr(nat_eng, "_has_cert4p1", False) and 1 <= int(top_k) <= 64 and float(temp) > 0.0)
+    # 1-CB Zero-Sync Autoregressive Chained MTP (Stage 1: k_base in 1 CB + optional Stage 2 extension in 1 CB!).
+    # Eliminates 3-6 Metal CB commit/wait roundtrips per round while preserving per-step verify pruning!
+    can_chain_mtp_samp = (
+        can_1cb_mtp_samp
+        and not has_j0_lookup
+        and not want_sampled_tree
+        and nat_eng.has_gpu_embed
+        and k_max >= 2
+        and os.environ.get("LAMQ_QWEN4_MTP_CHAIN", "0") != "0"
+    )
+    if can_chain_mtp_samp:
+        use_cal_samp = isinstance(confidence_policy, DinkelbachStoppingPolicy) and confidence_policy.sampling_mode
+        k_s1 = min(max(2, int(os.environ.get("LAMQ_QWEN4_MTP_CHAIN_BASE", str(k_base)))), k_max)
+        u_s1 = [draw_u() for _ in range(k_s1)]
+        c_toks, c_prs, c_qcs, c_qids, c_qprs = nat_eng.mtp_chain_sample(
+            d_kv,
+            tok_id=t_d,
+            chain_len=k_s1,
+            u_vals=u_s1,
+            row_off=(h_cur_io_row or 0),
+            h_wide_mx=(None if h_cur_io_row is not None else h_cur),
+            rope_delta=rope_delta,
+            logits_mode=2,
+            temp=temp, top_p=top_p, top_k=top_k,
+            save_anchor_after_0=(k_max > 1),
+            fused_sync=fused_sync,
+        )
+        meta["steps_run"] += len(c_toks)
+        hit_eos_ch = False
+        want_ext = (len(c_toks) == k_s1) and (k_s1 < k_max)
+        for ci in range(len(c_toks)):
+            ti = c_toks[ci]
+            pi = c_prs[ci]
+            qci = c_qcs[ci]
+            qidi = c_qids[ci]
+            qpri = c_qprs[ci]
+            draft_ids.append(ti)
+            nat_q_sel.append(pi)
+            nat_q_rows.append((qci, qidi, qpri))
+            q_top1_i = float(qpri[0]) if qci > 0 else float(pi)
+            s_acc = calibrated_sampling_step_accept(pi) if use_cal_samp else q_top1_i
+            cum_conf_val *= s_acc
+            if eos_ids is not None and ti in eos_ids:
+                hit_eos_ch = True
+                want_ext = False
+                break
+            if ci == 0 and hedge_cand is None and q_top1_i >= 0.72:
+                grafted = _try_graft_nat(ti, q_top1_i)
+                if grafted is not None:
+                    if ple_pref is not None and ple_cur_ctx is not None:
+                        ple_pref.submit_span(ple_cur_ctx, grafted)
+                    return grafted, None, [], [], None, meta
+            if confidence_policy is not None:
+                if not confidence_policy.should_continue_step(ci + 1, s_acc, cum_conf_val, remaining):
+                    if ci + 1 < k_s1:
+                        meta["early_exit"] = True
+                    want_ext = False
+                    break
+        if want_ext and confidence_policy is not None and not hit_eos_ch and draft_ids:
+            rem_ext = min(k_max - len(draft_ids), remaining - len(draft_ids))
+            if rem_ext > 0:
+                dink_p = confidence_policy if isinstance(confidence_policy, DinkelbachStoppingPolicy) else None
+                tau_ext = dink_p.tau_chain(len(draft_ids)) if dink_p is not None else 0.34
+                # Predict how many additional steps clear tau_ext in ONE Stage-2 CB (0.38 ms/step),
+                # then trim any trailing dead tokens before expensive target verification!
+                est_step = dink_p._ema_step_acc if dink_p is not None else 0.80
+                est_reach = cum_conf_val
+                k_s2 = 0
+                for _ in range(rem_ext):
+                    est_reach *= est_step
+                    k_s2 += 1
+                    if est_reach < tau_ext * 0.85:
+                        break
+                if k_s2 > 0:
+                    u_s2 = [draw_u() for _ in range(k_s2)]
+                    e_toks, e_prs, e_qcs, e_qids, e_qprs = nat_eng.mtp_chain_sample(
+                        d_kv,
+                        tok_id=draft_ids[-1],
+                        chain_len=k_s2,
+                        u_vals=u_s2,
+                        row_off=0,
+                        h_wide_mx=None,
+                        rope_delta=rope_delta,
+                        logits_mode=2,
+                        temp=temp, top_p=top_p, top_k=top_k,
+                        save_anchor_after_0=False,
+                        fused_sync=None,
+                    )
+                    meta["steps_run"] += len(e_toks)
+                    if e_toks:
+                        meta["extended"] = True
+                    for ei in range(len(e_toks)):
+                        ti = e_toks[ei]
+                        pi = e_prs[ei]
+                        qci = e_qcs[ei]
+                        qidi = e_qids[ei]
+                        qpri = e_qprs[ei]
+                        draft_ids.append(ti)
+                        nat_q_sel.append(pi)
+                        nat_q_rows.append((qci, qidi, qpri))
+                        q_top1_i = float(qpri[0]) if qci > 0 else float(pi)
+                        s_acc = calibrated_sampling_step_accept(pi) if use_cal_samp else q_top1_i
+                        cum_conf_val *= s_acc
+                        if eos_ids is not None and ti in eos_ids:
+                            break
+                        if not confidence_policy.should_continue_step(len(draft_ids), s_acc, cum_conf_val, remaining):
+                            break
+        if ple_pref is not None and ple_cur_ctx is not None and draft_ids:
+            ple_pref.submit_span(ple_cur_ctx, draft_ids)
+        if nat_q_rows:
+            k_act = len(nat_q_rows)
+            q_stride = max(1, max(r[0] for r in nat_q_rows))
+            q_cnt_arr = np.empty(k_act, dtype=np.uint32)
+            q_ids_2d = np.zeros((k_act, q_stride), dtype=np.uint32)
+            q_prs_2d = np.zeros((k_act, q_stride), dtype=np.float32)
+            for idx_q, (qc_i, qid_i, qpr_i) in enumerate(nat_q_rows):
+                q_cnt_arr[idx_q] = qc_i
+                q_ids_2d[idx_q, :qc_i] = qid_i
+                q_prs_2d[idx_q, :qc_i] = qpr_i
+            meta["native_q"] = (
+                np.array(nat_q_sel, dtype=np.float32),
+                q_cnt_arr,
+                q_stride,
+                q_ids_2d,
+                q_prs_2d,
+            )
+        return draft_ids, None, [], [], None, meta
     for j in range(k_max):
         if can_1cb_mtp_samp and not (j == 0 and has_j0_lookup):
-            u_j = float(_draw_uniforms_np(1, next_key() if next_key is not None else None)[0])
-            tok_int, p1, qc, q_full_ids, q_row_prs = nat_eng.mtp_step_sample(
-                t_d,
-                (None if h_cur_io_row is not None else h_cur) if j == 0 else None,
-                d_kv,
-                row_off=(h_cur_io_row or 0) if j == 0 else 0,
-                rope_delta=rope_delta,
-                logits_mode=2,
-                temp=temp,
-                top_p=top_p,
-                top_k=top_k,
-                u_val=u_j,
-            )
+            u_j = draw_u()
+            if j == 0 and fused_sync is not None:
+                fs_cache, fs_mode, fs_nkeep, fs_spos, fs_path, fs_utoks, fs_urows, fs_phu16, fs_phmx = fused_sync
+                tok_int, p1, qc, q_full_ids, q_row_prs = nat_eng.mtp_sync_and_step_sample(
+                    fs_cache, d_kv,
+                    sync_mode=fs_mode, n_keep=fs_nkeep, target_start_pos=fs_spos,
+                    path_nodes=fs_path, upd_tok_ids=fs_utoks, upd_h_rows=fs_urows,
+                    prev_h_u16=fs_phu16, prev_h_mx=fs_phmx,
+                    tok_id=t_d, row_off=(h_cur_io_row or 0), rope_delta=rope_delta,
+                    logits_mode=2, temp=temp, top_p=top_p, top_k=top_k, u_val=u_j,
+                )
+            else:
+                tok_int, p1, qc, q_full_ids, q_row_prs = nat_eng.mtp_step_sample(
+                    t_d,
+                    (None if h_cur_io_row is not None else h_cur) if j == 0 else None,
+                    d_kv,
+                    row_off=(h_cur_io_row or 0) if j == 0 else 0,
+                    rope_delta=rope_delta,
+                    logits_mode=2,
+                    temp=temp,
+                    top_p=top_p,
+                    top_k=top_k,
+                    u_val=u_j,
+                )
             meta["steps_run"] += 1
             l1, l2, p2 = 0, 0, 0.0
             lg_np = None
         else:
-            if j == 0:
+            if j == 0 and fused_sync is not None:
+                fs_cache, fs_mode, fs_nkeep, fs_spos, fs_path, fs_utoks, fs_urows, fs_phu16, fs_phmx = fused_sync
+                lg_np, top2 = nat_eng.mtp_sync_and_step_fast(
+                    fs_cache, d_kv,
+                    sync_mode=fs_mode, n_keep=fs_nkeep, target_start_pos=fs_spos,
+                    path_nodes=fs_path, upd_tok_ids=fs_utoks, upd_h_rows=fs_urows,
+                    prev_h_u16=fs_phu16, prev_h_mx=fs_phmx,
+                    tok_id=t_d, row_off=(h_cur_io_row or 0), rope_delta=rope_delta,
+                    logits_mode=2, compute_top2=(not sampling),
+                )
+            elif j == 0:
                 lg_np, top2 = nat_eng.mtp_step_fast(
                     t_d,
                     None if h_cur_io_row is not None else h_cur,
@@ -494,7 +724,7 @@ def _draft_block_native_mtp(
             meta["steps_run"] += 1
             out_v = int(lg_np.shape[1])
             if sampling:
-                u_j = _draw_uniforms_np(1, next_key() if next_key is not None else None)
+                u_j = np.array([draw_u()], dtype=np.float32)
                 tok_loc, prob_sel, q_cnt, q_ids_loc, q_prs = nat_eng.sample_io_logits(
                     1, out_v, temp=temp, top_p=top_p, top_k=top_k, u_arr=u_j,
                     inclusive_top_p=True, write_sparse_q=True,
@@ -630,11 +860,13 @@ def _draft_block_native_mtp(
             if tok2_p != tok_int and p2_p >= tau_sib_p:
                 ple_pref.submit(ple_cur_ctx, tok2_p)
 
-        if j == 0 and k_max > 1:
+        if j == 0 and (k_max > 1 or want_sampled_tree):
             d_kv.mark_anchor()
+            d_anchor_pos = int(d_kv.seen_tokens)
         t_d = tok_int
         draft_ids.append(t_d)
         if ple_pref is not None and ple_cur_ctx is not None:
+            ple_chain_ctxs.append(ple_cur_ctx)
             ple_cur_ctx = ple_pref.submit(ple_cur_ctx, t_d)
         if sampling:
             nat_q_sel.append(p1)
@@ -642,15 +874,225 @@ def _draft_block_native_mtp(
         if eos_ids is not None and t_d in eos_ids:
             break
         step_done = j + 1
-        cum_conf_val *= float(p1)
-        if step_done == 1 and not sampling and hedge_cand is None:
-            grafted = _try_graft_nat(t_d, float(p1))
+        if sampling:
+            q_top1 = float(q_row_prs[0]) if qc > 0 else float(p1)
+            use_cal_samp = isinstance(confidence_policy, DinkelbachStoppingPolicy) and confidence_policy.sampling_mode
+            step_acc_val = calibrated_sampling_step_accept(p1) if use_cal_samp else q_top1
+            step_conf_val = step_acc_val
+            cum_conf_val *= step_acc_val
+        else:
+            q_top1 = float(p1)
+            step_conf_val = float(p1)
+            cum_conf_val *= float(p1)
+        if step_done == 1 and hedge_cand is None and ((not sampling) or q_top1 >= 0.72):
+            grafted = _try_graft_nat(t_d, q_top1)
             if grafted is not None:
                 if ple_pref is not None and ple_cur_ctx is not None and len(grafted) > 1:
                     ple_pref.submit_span(ple_cur_ctx, grafted[1:])
                 return grafted, None, [], [], None, meta
+
+        # Hybrid Linear-DINK + Generalized Mid-Chain / Multi-Level Surgical WOR Tree:
+        # Confident linear steps run with zero tree overhead. When step j (0 <= j <= max_fork_j)
+        # is uncertain (depending ONLY on reach_parent, q_j, and d_j BEFORE drawing d_{j,2} ->
+        # 100% SpecInfer Theorem 1 exact!), fork into batched WOR branches (`B=2..4`, 1.19-1.38 ms/CB!).
+        if want_sampled_tree and d_anchor_pos is not None and qc >= 2:
+            max_fork_j = int(os.environ.get("LAMQ_QWEN4_STREE_MAX_FORK_J", "3"))
+            max_nodes = min(int(os.environ.get("LAMQ_QWEN4_STREE_MAX_N", "8")), 1 + remaining)
+            n_cur_nodes = j + 2
+            if j <= max_fork_j and n_cur_nodes < max_nodes:
+                rem_j = 1.0 - float(p1)
+                max_other_q = float(q_row_prs[1]) if int(q_full_ids[0]) == t_d else float(q_row_prs[0])
+                reach_parent = (cum_conf_val / max(step_acc_val, 1e-6)) if j > 0 else 1.0
+                if j == 0:
+                    tau_rem = float(os.environ.get("LAMQ_QWEN4_STREE_REM0", "0.30"))
+                    tau_sib = float(os.environ.get("LAMQ_QWEN4_STREE_SIB2", "0.13"))
+                    should_fork = rem_j >= tau_rem and max_other_q >= tau_sib
+                else:
+                    tau_rem = float(os.environ.get("LAMQ_QWEN4_STREE_MID_REM", "0.34"))
+                    tau_sib = float(os.environ.get("LAMQ_QWEN4_STREE_MID_SIB", "0.15"))
+                    tau_ev = float(os.environ.get("LAMQ_QWEN4_STREE_MID_EV", "0.22"))
+                    should_fork = rem_j >= tau_rem and max_other_q >= tau_sib and (reach_parent * rem_j) >= tau_ev
+
+                if should_fork:
+                    tau_rem3 = float(os.environ.get("LAMQ_QWEN4_STREE_REM3", "0.40"))
+                    tau_rem3_ev = float(os.environ.get("LAMQ_QWEN4_STREE_REM3_EV", "0.28"))
+                    max_cbs = int(os.environ.get("LAMQ_QWEN4_STREE_MAX_CBS", "5"))
+                    max_b = min(4, max(1, int(os.environ.get("LAMQ_QWEN4_STREE_MAX_B", "3"))))
+                    allow_inner = os.environ.get("LAMQ_QWEN4_STREE_INNER", "1") != "0"
+                    tau_inner_rem = float(os.environ.get("LAMQ_QWEN4_STREE_INNER_REM", "0.36"))
+                    tau_inner_sib = float(os.environ.get("LAMQ_QWEN4_STREE_INNER_SIB", "0.16"))
+                    tau_inner_ev = float(os.environ.get("LAMQ_QWEN4_STREE_INNER_EV", "0.22"))
+                    dink_p = confidence_policy if isinstance(confidence_policy, DinkelbachStoppingPolicy) else None
+                    exp_step_p = dink_p._ema_step_acc if dink_p is not None else 0.76
+                    tau_exp_scale = float(os.environ.get("LAMQ_QWEN4_STREE_TAU_SCALE", "0.75"))
+
+                    prefix_q: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
+                    prefix_child_order: dict[tuple[int, ...], list[int]] = {}
+                    all_prefixes: list[tuple[int, ...]] = []
+                    for u_i in range(j):
+                        pfx_u = tuple(draft_ids[:u_i])
+                        _, qid_u, qpr_u = nat_q_rows[u_i]
+                        prefix_q[pfx_u] = (qid_u, qpr_u)
+                        prefix_child_order[pfx_u] = [draft_ids[u_i]]
+                        all_prefixes.append(pfx_u + (draft_ids[u_i],))
+                    stem = tuple(draft_ids[:j])
+                    prefix_q[stem] = (q_full_ids, q_row_prs)
+                    prefix_child_order[stem] = [t_d]
+                    all_prefixes.append(stem + (t_d,))
+
+                    h_fork_u16 = nat_eng._io_wide_u16[0].copy()
+                    tree_base_pos = int(d_kv.seen_tokens)
+                    pctx_parent = (
+                        ple_chain_ctxs[j]
+                        if (ple_pref is not None and j < len(ple_chain_ctxs))
+                        else ple_ctx_after_anchor
+                    )
+                    r1 = reach_parent * step_acc_val
+                    frontier: list[tuple[tuple[int, ...], int, int, int, float, np.ndarray, np.ndarray | None]] = [
+                        (stem + (t_d,), t_d, 0, 0, r1, h_fork_u16, ple_cur_ctx),
+                    ]
+                    n_nodes = n_cur_nodes
+
+                    res2 = _draw_without_repl_sparse(q_full_ids, q_row_prs, {t_d}, draw_u)
+                    if res2 is not None and n_nodes < max_nodes:
+                        d2, p2_o = res2
+                        prefix_child_order[stem].append(d2)
+                        all_prefixes.append(stem + (d2,))
+                        n_nodes += 1
+                        pctx2 = (
+                            ple_pref.submit(pctx_parent, d2)
+                            if (ple_pref is not None and pctx_parent is not None)
+                            else None
+                        )
+                        r2 = reach_parent * max(0.0, 1.0 - step_acc_val) * min(0.95, float(p2_o) / max(rem_j, 1e-6)) * 0.88
+                        frontier.append((stem + (d2,), d2, 0, 0, r2, h_fork_u16, pctx2))
+                        rem_j_2 = rem_j - float(p2_o)
+                        if (
+                            tau_rem3 > 0.0
+                            and rem_j_2 >= tau_rem3
+                            and (reach_parent * rem_j_2) >= tau_rem3_ev
+                            and qc >= 3
+                            and n_nodes < max_nodes
+                        ):
+                            res3 = _draw_without_repl_sparse(q_full_ids, q_row_prs, {t_d, d2}, draw_u)
+                            if res3 is not None:
+                                d3, p3_o = res3
+                                prefix_child_order[stem].append(d3)
+                                all_prefixes.append(stem + (d3,))
+                                n_nodes += 1
+                                pctx3 = (
+                                    ple_pref.submit(pctx_parent, d3)
+                                    if (ple_pref is not None and pctx_parent is not None)
+                                    else None
+                                )
+                                r3 = max(0.0, reach_parent - r1 - r2) * min(0.92, float(p3_o) / max(rem_j_2, 1e-6)) * 0.82
+                                frontier.append((stem + (d3,), d3, 0, 0, r3, h_fork_u16, pctx3))
+
+                    kv_written = 0
+                    while frontier and n_nodes < max_nodes and meta["steps_run"] < max_cbs:
+                        tau_cur = (dink_p.tau_chain(min(6, n_nodes - 1)) if dink_p is not None else 0.36) * tau_exp_scale
+                        elig = [
+                            f for f in frontier
+                            if len(f[0]) < remaining
+                            and (eos_ids is None or f[1] not in eos_ids)
+                            and (f[4] * exp_step_p) >= tau_cur
+                        ]
+                        if not elig:
+                            break
+                        elig.sort(key=lambda item: item[4], reverse=True)
+                        b_cap = min(len(elig), max_b, max_nodes - n_nodes, 8 - kv_written)
+                        if b_cap <= 0:
+                            break
+                        batch = elig[:b_cap]
+                        leftover = elig[b_cap:]
+                        b_toks = [item[1] for item in batch]
+                        b_depths = [item[3] for item in batch]
+                        b_ancs = [item[2] | (1 << (kv_written + bi)) for bi, item in enumerate(batch)]
+                        b_h = np.stack([item[5] for item in batch], axis=0)
+                        b_u = [draw_u() for _ in range(b_cap)]
+                        out_toks, out_prs, out_qcs, out_qids, out_qprs, out_h = nat_eng.mtp_step_tree_batch_sample(
+                            b_toks, b_h, d_kv,
+                            tree_base_pos=tree_base_pos,
+                            tree_n_prev=kv_written,
+                            depths=b_depths,
+                            anc_masks=b_ancs,
+                            rope_delta=rope_delta,
+                            logits_mode=2,
+                            temp=temp, top_p=top_p, top_k=top_k,
+                            u_vals=b_u,
+                        )
+                        kv_written += b_cap
+                        meta["steps_run"] += 1
+
+                        next_frontier: list[tuple[tuple[int, ...], int, int, int, float, np.ndarray, np.ndarray | None]] = list(leftover)
+                        for bi, item in enumerate(batch):
+                            pfx_p, _, _, dep_p, reach_p, _, pctx_p = item
+                            c1_t = out_toks[bi]
+                            c1_p = out_prs[bi]
+                            qc_b = out_qcs[bi]
+                            qids_b = out_qids[bi, :qc_b].copy()
+                            qprs_b = out_qprs[bi, :qc_b].copy()
+                            prefix_q[pfx_p] = (qids_b, qprs_b)
+                            prefix_child_order[pfx_p] = [c1_t]
+                            c1_pfx = pfx_p + (c1_t,)
+                            all_prefixes.append(c1_pfx)
+                            n_nodes += 1
+                            c1_pctx = (
+                                ple_pref.submit(pctx_p, c1_t)
+                                if (ple_pref is not None and pctx_p is not None)
+                                else None
+                            )
+                            c1_acc = calibrated_sampling_step_accept(c1_p)
+                            c1_reach = reach_p * c1_acc
+                            next_frontier.append((c1_pfx, c1_t, b_ancs[bi], dep_p + 1, c1_reach, out_h[bi], c1_pctx))
+
+                            if allow_inner and qc_b >= 2 and (n_nodes + (len(batch) - 1 - bi)) < max_nodes:
+                                rem_b = 1.0 - float(c1_p)
+                                max_other_b = float(qprs_b[1]) if int(qids_b[0]) == c1_t else float(qprs_b[0])
+                                if rem_b >= tau_inner_rem and max_other_b >= tau_inner_sib and (reach_p * rem_b) >= tau_inner_ev:
+                                    res_i2 = _draw_without_repl_sparse(qids_b, qprs_b, {c1_t}, draw_u)
+                                    if res_i2 is not None:
+                                        c2_t, c2_po = res_i2
+                                        prefix_child_order[pfx_p].append(c2_t)
+                                        c2_pfx = pfx_p + (c2_t,)
+                                        all_prefixes.append(c2_pfx)
+                                        n_nodes += 1
+                                        c2_pctx = (
+                                            ple_pref.submit(pctx_p, c2_t)
+                                            if (ple_pref is not None and pctx_p is not None)
+                                            else None
+                                        )
+                                        c2_reach = reach_p * max(0.0, 1.0 - c1_acc) * min(0.95, float(c2_po) / max(rem_b, 1e-6)) * 0.85
+                                        next_frontier.append((c2_pfx, c2_t, b_ancs[bi], dep_p + 1, c2_reach, out_h[bi], c2_pctx))
+                        frontier = next_frontier
+
+                    branches_s = [list(pfx) for pfx in all_prefixes if pfx not in prefix_child_order]
+                    if len(branches_s) > 1:
+                        tree = build_dfs_tree(next_id, branches_s)
+                        if tree.size <= 8 and tree.max_stack <= 4:
+                            node_pfx: list[tuple[int, ...]] = [()] * tree.size
+                            for u in range(1, tree.size):
+                                node_pfx[u] = node_pfx[tree.parents[u]] + (int(tree.tokens[u]),)
+                            q_by_node: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+                            ch_order_by_node: dict[int, list[int]] = {}
+                            for u in range(tree.size):
+                                if tree.children[u]:
+                                    pfx_u = node_pfx[u]
+                                    tok_to_c = {int(tree.tokens[c]): int(c) for c in tree.children[u]}
+                                    ch_order_by_node[u] = [tok_to_c[t_c] for t_c in prefix_child_order[pfx_u] if t_c in tok_to_c]
+                                    if pfx_u in prefix_q:
+                                        q_by_node[u] = prefix_q[pfx_u]
+                            meta["spec_tree"] = tree
+                            meta["tree_kind"] = "sampled_fork"
+                            meta["tree_q_by_node"] = q_by_node
+                            meta["tree_child_order"] = ch_order_by_node
+                            return list(tree.tokens[1:]), None, [], [], None, meta
+                    if kv_written > 0:
+                        d_kv.restore_to_anchor()
+                        break
+
         if confidence_policy is not None:
-            if not confidence_policy.should_continue_step(step_done, float(p1), cum_conf_val, remaining):
+            if not confidence_policy.should_continue_step(step_done, step_conf_val, cum_conf_val, remaining):
                 if step_done < k_base:
                     meta["early_exit"] = True
                 elif step_done > k_base:
@@ -715,6 +1157,8 @@ def _draft_block(
     h_cur_io_row: int | None = None,
     ple_pref: _PLEPrefetcher | None = None,
     ple_ctx_after_anchor: np.ndarray | None = None,
+    u_buf: _UniformBuffer | None = None,
+    fused_sync: tuple[Any, int, int, int, list[int] | None, list[int], list[int], np.ndarray | None, mx.array | None] | None = None,
 ):
     """Run learned MTP drafting with multi-branch lookup gating, Mid-Tree SA-IS grafting, Dinkelbach stopping, and compact trees."""
     if (
@@ -731,11 +1175,12 @@ def _draft_block(
             return _draft_block_native_mtp(
                 model, drafter, nat_eng, d_kv, int(next_id), h_cur, h_cur_io_row, k_d,
                 remaining=remaining, sampling=sampling, temp=temp, top_p=top_p, top_k=top_k,
-                next_key=next_key, confidence_policy=confidence_policy,
+                next_key=next_key, u_buf=u_buf, confidence_policy=confidence_policy,
                 short_cand=short_cand, short_gate_prob=short_gate_prob,
                 lookup_cands=lookup_cands, lookup_obj=lookup_obj,
                 graft_limit=graft_limit, eos_ids=eos_ids, allow_tree=allow_tree,
                 ple_pref=ple_pref, ple_ctx_after_anchor=ple_ctx_after_anchor,
+                fused_sync=fused_sync,
             )
     draft_ids: list[int] = []
     draft_probs: list[mx.array] = []
@@ -1203,6 +1648,8 @@ def stream_qwen4(
         rng_key, draw_key = mx.random.split(rng_key)
         return draw_key
 
+    u_buf = _UniformBuffer(next_key)
+
     eos = eos_ids or {model.config.eos_token_id}
     t0 = time.perf_counter()
     n = len(prompt_ids)
@@ -1240,13 +1687,30 @@ def stream_qwen4(
                     prior_tau=float(os.environ.get("LAMQ_QWEN4_SPLIT_PRIOR_TAU", "0.22")),
                     early_exit_scale=float(os.environ.get("LAMQ_QWEN4_SPLIT_EE_SCALE", "0.50")),
                 )
+            elif sampling:
+                # Resident Qwen4 Native MTP under sampling (`temp > 0`): use Rényi-2 purity
+                # `sum(q^2)` mapped to empirical Leviathan step acceptance + flat OOD decay
+                # so high-confidence code streaks extend cleanly to K=11 (T_max=12) while uncertain tokens exit early.
+                samp_max_k = min(15, max(draft_steps, int(os.environ.get("LAMQ_QWEN4_MAX_DRAFT_STEPS", "11"))))
+                confidence_policy = DinkelbachStoppingPolicy(
+                    base_steps=draft_steps,
+                    max_steps=samp_max_k,
+                    ctx_len=n,
+                    tau_floor=float(os.environ.get("LAMQ_QWEN4_SAMP_TAU_FLOOR", "0.34")),
+                    tau_ceil=float(os.environ.get("LAMQ_QWEN4_SAMP_TAU_CEIL", "0.52")),
+                    prior_tau=float(os.environ.get("LAMQ_QWEN4_SAMP_PRIOR_TAU", "0.40")),
+                    early_exit_scale=float(os.environ.get("LAMQ_QWEN4_SAMP_EE_SCALE", "0.85")),
+                    ood_rho=(1.0, 0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92, 0.91, 0.90, 0.89, 0.88, 0.87, 0.86, 0.85),
+                    sampling_mode=True,
+                )
             else:
                 # Resident Qwen4 has ~6:1 fixed-to-marginal verify cost (24.3 ms vs 2.7 ms/tok),
                 # so the optimal renewal threshold tau* = lam * (dC_verify + c_draft) is ~0.24-0.30,
                 # and early exits at K=1..2 should only trigger on very uncertain tokens.
+                greedy_max_k = min(15, max(draft_steps, int(os.environ.get("LAMQ_QWEN4_MAX_DRAFT_STEPS", "11"))))
                 confidence_policy = DinkelbachStoppingPolicy(
                     base_steps=draft_steps,
-                    max_steps=min(7, max(draft_steps, 7)),
+                    max_steps=greedy_max_k,
                     ctx_len=n,
                     tau_floor=float(os.environ.get("LAMQ_QWEN4_TAU_FLOOR", "0.20")),
                     tau_ceil=float(os.environ.get("LAMQ_QWEN4_TAU_CEIL", "0.42")),
@@ -1410,6 +1874,29 @@ def stream_qwen4(
         last_ckpt_len = cur_len
 
     pending_df2_sync: tuple[bool, int, int, list[int], mx.array | None] | None = None
+    pending_mtp_sync: tuple[Any, int, int, int, list[int] | None, list[int], list[int], np.ndarray | None, mx.array | None, list[int]] | None = None
+
+    def _flush_pending_mtp_sync() -> None:
+        nonlocal pending_mtp_sync, cache_sync_ok
+        if pending_mtp_sync is None:
+            return
+        nat_m, smode, nk, spos, pnodes, utoks, urows, phu16, phmx, ctoks = pending_mtp_sync
+        pending_mtp_sync = None
+        nat_m.mtp_sync_fast(
+            cache,
+            d_kv,
+            sync_mode=smode,
+            n_keep=nk,
+            target_start_pos=spos,
+            path_nodes=pnodes,
+            upd_tok_ids=utoks,
+            upd_h_rows=urows,
+            prev_h_u16=phu16,
+            prev_h_mx=phmx,
+        )
+        if cache_active:
+            cached_tokens.extend(ctoks)
+            cache_sync_ok = True
 
     def _flush_pending_df2_sync() -> None:
         nonlocal pending_df2_sync, cache_sync_ok
@@ -1489,10 +1976,23 @@ def stream_qwen4(
     mtp_extended_blocks = 0
     mtp_early_exits = 0
     graft_cap = 3 if n <= 8192 else 2
+    _nat_eng_init = (
+        model._get_native_engine()
+        if (not has_vision_or_3d and getattr(cache, "live_kv_mode", "off") == "off" and hasattr(model, "_get_native_engine"))
+        else None
+    )
+    allow_sampled_tree = bool(
+        sampling
+        and _nat_eng_init is not None
+        and getattr(_nat_eng_init, "_has_cert4p1", False)
+        and 1 <= int(top_k) <= 64
+        and (2.0**-126 <= temp <= 2.0**126)
+        and os.environ.get("LAMQ_QWEN4_SAMPLED_TREE", "0") != "0"
+    )
     allow_tree_verify = (
         os.environ.get("LAMQ_QWEN4_TREE_VERIFY", "1") != "0"
         and wide
-        and (not sampling)
+        and ((not sampling) or allow_sampled_tree)
         and (not model.is_split)
         and not has_vision_or_3d
         and DraftConfidencePolicy is _DEFAULT_DRAFT_CONFIDENCE_POLICY
@@ -1579,7 +2079,7 @@ def stream_qwen4(
                 )
                 if native_eng is not None:
                     if sampling:
-                        u_tok = float(_draw_uniforms_np(1, next_key())[0])
+                        u_tok = u_buf.draw_one()
                         next_id = native_eng.forward_sample_token(
                             prev_tok, cache, temp=temp, top_p=top_p, top_k=top_k, u_val=u_tok,
                         )
@@ -1624,6 +2124,8 @@ def stream_qwen4(
                 spec_tree: SpecTree | None = None
                 tree_kind: str | None = None
                 hedge_lookup_branch: list[int] | None = None
+                tree_q_by_node: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
+                tree_child_order: dict[int, list[int]] | None = None
                 verify_embs: mx.array | None = None
                 draft_vids: mx.array | None = None
                 dflash_q_idxs: mx.array | None = None
@@ -1661,6 +2163,8 @@ def stream_qwen4(
 
                 if from_history:
                     _flush_pending_df2_sync()
+                    _flush_pending_mtp_sync()
+                    d_base = d_kv.seen
                     k_d = len(draft_ids)
                     lookup_checks += 1
                 elif is_dflash2:
@@ -1745,7 +2249,7 @@ def stream_qwen4(
                     _ensure_anchor_ple_prefetch()
                     lookup_steps = draft_steps
                     lookup_k7_streak = 0
-                    lookup_cands = _build_multi_lookup_cands(min_len_floor=(5 if sampling else 3))
+                    lookup_cands = _build_multi_lookup_cands(min_len_floor=(4 if sampling else 3))
                     short_cand = None
                     short_gate_prob = 0.25
                     if lookup_cands is None and lookup is not None and not was_cooling and remaining >= 4:
@@ -1755,11 +2259,19 @@ def stream_qwen4(
                                 short_gate_prob = 0.15
                             else:
                                 short_cand = short_cand[:5]
+                    mtp_fused_arg = None
+                    mtp_fused_ctoks: list[int] | None = None
+                    if pending_mtp_sync is not None:
+                        _, fs_mode, fs_nk, fs_spos, fs_path, fs_utoks, fs_urows, fs_phu16, fs_phmx, fs_ctoks = pending_mtp_sync
+                        pending_mtp_sync = None
+                        mtp_fused_arg = (cache, fs_mode, fs_nk, fs_spos, fs_path, fs_utoks, fs_urows, fs_phu16, fs_phmx)
+                        mtp_fused_ctoks = fs_ctoks
+                        d_base = d_kv.seen + len(fs_utoks)
                     draft_ids, verify_embs, draft_q_idxs, draft_probs, draft_vids, draft_meta = _draft_block(
                         model, drafter, d_kv, next_id, h_cur, k_d,
                         remaining=remaining, wide=wide, sampling=sampling, use_sparse_samp=use_sparse_samp,
                         use_subset_samp=use_subset_samp, temp=temp, top_p=top_p, top_k=top_k,
-                        next_key=next_key, confidence_policy=confidence_policy,
+                        next_key=next_key, u_buf=u_buf, confidence_policy=confidence_policy,
                         short_cand=short_cand, short_gate_prob=short_gate_prob,
                         lookup_cands=lookup_cands,
                         lookup_obj=(lookup if (not was_cooling and not sampling) else None),
@@ -1769,11 +2281,18 @@ def stream_qwen4(
                         h_cur_io_row=h_cur_io_row,
                         ple_pref=active_ple_pref,
                         ple_ctx_after_anchor=active_ple_after_anchor,
+                        fused_sync=mtp_fused_arg,
                     )
+                    if mtp_fused_ctoks is not None and cache_active:
+                        cached_tokens.extend(mtp_fused_ctoks)
+                        cache_sync_ok = True
+                        _maybe_capture_checkpoint()
                     draft_steps_run = int(draft_meta.get("steps_run", 0))
                     spec_tree = draft_meta.get("spec_tree")
                     tree_kind = draft_meta.get("tree_kind")
                     hedge_lookup_branch = draft_meta.get("hedge_lookup_branch")
+                    tree_q_by_node = draft_meta.get("tree_q_by_node")
+                    tree_child_order = draft_meta.get("tree_child_order")
                     k_d = len(draft_ids)
                     if spec_tree is not None:
                         tree_checks += 1
@@ -1811,7 +2330,7 @@ def stream_qwen4(
                     (not sampling)
                     or (
                         (2.0**-126 <= temp <= 2.0**126)
-                        and (is_lookup_proposal or is_dflash2 or native_q_pack is not None)
+                        and (len(verify_ids) == 1 or is_lookup_proposal or is_dflash2 or native_q_pack is not None or spec_tree is not None)
                     )
                 )
                 native_v_eng = (
@@ -1821,7 +2340,7 @@ def stream_qwen4(
                         and not has_vision_or_3d
                         and getattr(cache, "live_kv_mode", "off") == "off"
                         and hasattr(model, "_get_native_engine")
-                        and 1 <= len(verify_ids) <= 8
+                        and 1 <= len(verify_ids) <= (8 if (model.is_split or spec_tree is not None) else 16)
                     )
                     else None
                 )
@@ -1879,29 +2398,44 @@ def stream_qwen4(
                 cache_sync_ok = False
                 verify_t0 = time.perf_counter()
                 if spec_tree is not None:
-                    if native_v_eng is not None:
-                        v_tok_list, v_h = native_v_eng.forward_verify_tree_greedy(
+                    if sampling:
+                        assert native_v_eng is not None and tree_q_by_node is not None and tree_child_order is not None
+                        p_ids_t, p_prs_t, p_cnts_t, sample_toks_t, v_h = native_v_eng.forward_verify_tree_sampled(
                             v_np, cache, spec_tree,
+                            temp=temp, top_p=top_p, top_k=top_k,
                             return_wide_hidden=wide,
                             skip_wide_copy=(native_mtp_eng is not None),
                             prefetched_ple=round_ple_futs,
                         )
-                    else:
-                        v_logits, v_h = model(
-                            v_in,
-                            cache=cache,
-                            return_hidden=True,
-                            ids_np=v_np,
-                            record_hist=True,
-                            return_wide_hidden=wide,
-                            inputs_embeds=verify_embs,
-                            spec_tree=spec_tree,
+                        verify_calls += 1
+                        accepted, path_nodes = _verify_tree_sampled_sparse(
+                            spec_tree, p_ids_t, p_prs_t, p_cnts_t,
+                            tree_q_by_node, tree_child_order, sample_toks_t, u_buf.draw_one,
                         )
-                        v_toks = mx.argmax(v_logits[0], axis=-1)
-                        mx.eval(v_toks, v_h)
-                        v_tok_list = [int(x) for x in v_toks.tolist()]
-                    verify_calls += 1
-                    accepted, path_nodes = _verify_tree_greedy(spec_tree, v_tok_list)
+                    else:
+                        if native_v_eng is not None:
+                            v_tok_list, v_h = native_v_eng.forward_verify_tree_greedy(
+                                v_np, cache, spec_tree,
+                                return_wide_hidden=wide,
+                                skip_wide_copy=(native_mtp_eng is not None),
+                                prefetched_ple=round_ple_futs,
+                            )
+                        else:
+                            v_logits, v_h = model(
+                                v_in,
+                                cache=cache,
+                                return_hidden=True,
+                                ids_np=v_np,
+                                record_hist=True,
+                                return_wide_hidden=wide,
+                                inputs_embeds=verify_embs,
+                                spec_tree=spec_tree,
+                            )
+                            v_toks = mx.argmax(v_logits[0], axis=-1)
+                            mx.eval(v_toks, v_h)
+                            v_tok_list = [int(x) for x in v_toks.tolist()]
+                        verify_calls += 1
+                        accepted, path_nodes = _verify_tree_greedy(spec_tree, v_tok_list)
                     verify_s = time.perf_counter() - verify_t0
                     n_match = len(path_nodes) - 1
                     tree_accepted += n_match
@@ -1945,16 +2479,30 @@ def stream_qwen4(
                                     active_ple_pref = _PLEPrefetcher(ple_layer_0, ple_pool_m)
                                     active_ple_after_anchor = active_ple_pref.submit(next_ctx_t, next_id)
                             d_kv.truncate(d_base + 1)
-                            native_mtp_eng.mtp_sync_fast(
-                                cache,
-                                d_kv,
-                                sync_mode=2,
-                                n_keep=n_keep_tree,
-                                target_start_pos=start_pos,
-                                path_nodes=commit_path,
-                                upd_tok_ids=[verify_ids[u] for u in commit_path[1:]],
-                                upd_h_rows=commit_path[:-1],
-                            )
+                            upd_toks_t = [verify_ids[u] for u in commit_path[1:]]
+                            upd_rows_t = commit_path[:-1]
+                            if not hit_eos and (max_tokens - generated) > 0 and len(upd_toks_t) <= 7:
+                                pending_mtp_sync = (
+                                    native_mtp_eng, 2, n_keep_tree, start_pos, commit_path,
+                                    upd_toks_t, upd_rows_t, None, None,
+                                    [verify_ids[u] for u in commit_path],
+                                )
+                            else:
+                                native_mtp_eng.mtp_sync_fast(
+                                    cache,
+                                    d_kv,
+                                    sync_mode=2,
+                                    n_keep=n_keep_tree,
+                                    target_start_pos=start_pos,
+                                    path_nodes=commit_path,
+                                    upd_tok_ids=upd_toks_t,
+                                    upd_h_rows=upd_rows_t,
+                                )
+                                if cache_active:
+                                    cached_tokens.extend(verify_ids[u] for u in commit_path)
+                                    cache_sync_ok = True
+                                    if not hit_eos:
+                                        _maybe_capture_checkpoint()
                             h_cur = None
                             h_cur_io_row = commit_path[-1]
                         else:
@@ -1979,11 +2527,11 @@ def stream_qwen4(
                                 mx.eval(*pending_d)
                             else:
                                 mx.async_eval(*pending_d)
-                        if cache_active:
-                            cached_tokens.extend(verify_ids[u] for u in commit_path)
-                            cache_sync_ok = True
-                            if not hit_eos:
-                                _maybe_capture_checkpoint()
+                            if cache_active:
+                                cached_tokens.extend(verify_ids[u] for u in commit_path)
+                                cache_sync_ok = True
+                                if not hit_eos:
+                                    _maybe_capture_checkpoint()
                     if hit_eos:
                         yield emit
                         break
@@ -2013,8 +2561,8 @@ def stream_qwen4(
                 if native_v_eng is not None:
                     # Pass ids directly (zero mx.eval on concatenated verify_embs!)
                     if sampling:
-                        u_acc = _draw_uniforms_np(k_d, next_key())
-                        u_fin = float(_draw_uniforms_np(1, next_key())[0])
+                        u_acc = u_buf.draw_n(k_d)
+                        u_fin = u_buf.draw_one()
                         if is_lookup_proposal:
                             d_mode, q_sel, q_cnt, q_stride, q_ids_2d, q_prs_2d = 0, None, None, 0, None, None
                         elif is_dflash2:
@@ -2057,6 +2605,7 @@ def stream_qwen4(
                                 return_wide_hidden=wide,
                                 skip_wide_copy=(native_mtp_eng is not None),
                                 prefetched_ple=round_ple_futs,
+                                defer_gdn_write=(native_mtp_eng is not None and not model.is_split and os.environ.get("LAMQ_Q4_DEFER_GDN", "1") != "0"),
                             )
                         native_sampled_res = (acc_s, n_m_s)
                     elif is_dflash2:
@@ -2073,6 +2622,7 @@ def stream_qwen4(
                             return_wide_hidden=wide,
                             skip_wide_copy=(native_mtp_eng is not None),
                             prefetched_ple=round_ple_futs,
+                            defer_gdn_write=(native_mtp_eng is not None and not model.is_split and os.environ.get("LAMQ_Q4_DEFER_GDN", "1") != "0"),
                         )
                     v_logits = None
                 else:
@@ -2267,7 +2817,7 @@ def stream_qwen4(
                 n_keep = n_match + 1
                 df2_drafter_only_fuse = (
                     is_dflash2
-                    and n_keep <= 8
+                    and n_keep <= (8 if model.is_split else 15)
                     and not native_df2_io_aux
                     and not has_vision_or_3d
                     and getattr(cache, "live_kv_mode", "off") == "off"
@@ -2296,7 +2846,7 @@ def stream_qwen4(
                     pending_df2_sync = (False, n_keep, start_pos, verify_ids, v_h)
                     h_cur = None
                 elif native_mtp_eng is not None:
-                    # Prefetch next anchor token's PLE row concurrently with 1.1 ms mtp_sync_fast!
+                    # Prefetch next anchor token's PLE row concurrently with fused next-cycle mtp_sync_and_step!
                     if ple_prefetch_ok and ple_layer_0 is not None and (max_tokens - generated) > 0:
                         next_ctx_m = _post_rollback_ple_ctx(cache, ple_layer_0, n_keep, n_keep < len(verify_ids))
                         active_ple_pref = _PLEPrefetcher(ple_layer_0, ple_pool_m)
@@ -2308,14 +2858,22 @@ def stream_qwen4(
                     else:
                         upd_toks = verify_ids[:n_keep]
                         upd_rows = [0] + list(range(n_keep - 1))
-                    native_mtp_eng.mtp_sync_fast(
-                        cache, d_kv,
-                        sync_mode=(1 if n_keep < len(verify_ids) else 0),
-                        n_keep=n_keep, target_start_pos=start_pos,
-                        upd_tok_ids=upd_toks, upd_h_rows=upd_rows,
-                        prev_h_u16=prev_h_u16,
-                        prev_h_mx=(h_cur if from_history and prev_h_u16 is None else None),
-                    )
+                    smode_lin = 1 if n_keep < len(verify_ids) else 0
+                    phmx_lin = h_cur if (from_history and prev_h_u16 is None) else None
+                    if (max_tokens - generated) > 0 and len(upd_toks) <= 7:
+                        pending_mtp_sync = (
+                            native_mtp_eng, smode_lin, n_keep, start_pos, None,
+                            upd_toks, upd_rows, prev_h_u16, phmx_lin, verify_ids[:n_keep],
+                        )
+                    else:
+                        native_mtp_eng.mtp_sync_fast(
+                            cache, d_kv,
+                            sync_mode=smode_lin,
+                            n_keep=n_keep, target_start_pos=start_pos,
+                            upd_tok_ids=upd_toks, upd_h_rows=upd_rows,
+                            prev_h_u16=prev_h_u16,
+                            prev_h_mx=phmx_lin,
+                        )
                     h_cur = None
                     h_cur_io_row = n_keep - 1
                 else:
@@ -2332,10 +2890,11 @@ def stream_qwen4(
                         verify_ms=verify_s * 1e3,
                         draft_steps=draft_steps_run,
                         draft_ms=draft_s * 1e3,
+                        accepted=n_match,
                     )
                 if adaptive_depth is not None and not is_lookup_proposal and k_d == cur_draft_steps:
                     adaptive_depth.record(cur_draft_steps, n_match, len(emit), time.perf_counter() - step_t0)
-                if cache_active and pending_df2_sync is None:
+                if cache_active and pending_df2_sync is None and pending_mtp_sync is None:
                     cached_tokens.extend(verify_ids[:n_keep])
                     cache_sync_ok = True
                     _maybe_capture_checkpoint()
@@ -2354,6 +2913,8 @@ def stream_qwen4(
             active_ple_pref.cancel_pending()
         if pending_df2_sync is not None and cache_active:
             _flush_pending_df2_sync()
+        if pending_mtp_sync is not None and cache_active:
+            _flush_pending_mtp_sync()
         if wide and d_kv is not None and d_kv.last_hidden is None and h_cur_io_row is not None and cache_active:
             _materialize_h_cur()
         if prev_cache_limit is not None:

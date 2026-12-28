@@ -16,6 +16,7 @@ enum Q4LinearKind : int32_t {
     Q4_LIN_Q6 = 4,
     Q4_LIN_Q4 = 5,
     Q4_LIN_BF12 = 6,
+    Q4_LIN_Q5 = 7,
 };
 
 typedef struct {
@@ -179,6 +180,7 @@ typedef struct {
     Q4LinearDesc qsa_q_proj;
     Q4LinearDesc qsa_o_proj;
     LamqPtrView qsa_kv_idx_w;   /* [1664, 2048] bf16 */
+    Q4LinearDesc qsa_kv_idx_lin;/* optional Q8/Q6/Q4 kv_idx_proj (kind == 0 -> bf16 qsa_kv_idx_w) */
     LamqPtrView qsa_q_norm;     /* [256] bf16 */
     LamqPtrView qsa_k_norm;     /* [256] bf16 */
     LamqPtrView qsa_idx_q_norm; /* [128] bf16 */
@@ -228,6 +230,7 @@ typedef struct {
     LamqPtrView tail_mat_ends; /* [tail_n_mats] u32 */
     LamqPtrView top_to_vocab;  /* [m0 + m1] i32 */
     LamqPtrView tail_to_vocab; /* [tail_m] i32 */
+    Q4LinearDesc pre_q6;       /* optional Q6_G64 [m0 + m1, 2048] fused prefix (kind == 0 -> b0 + DenseStage) */
 } Q4LMHeadDesc;
 
 typedef struct {
@@ -272,7 +275,7 @@ typedef struct {
     uint32_t logits_mode;       /* 0 = none, 1 = last, 2 = all */
     uint32_t use_x_emb;         /* 1 = read x_emb directly, 0 = GPU embed lookup via token_ids */
     uint32_t compute_argmax;    /* 1 = compute greedy argmax inside same CB into argmax_out */
-    int32_t token_ids[8];
+    int32_t token_ids[16];
     const void *x_emb_cpu;      /* optional [T, 2048] bf16 host ptr (zero mx.eval!) */
     const void *ple_emb_cpu;    /* optional [T, 2048] bf16 host ptr (zero mx.eval!) */
     LamqPtrView x_emb;          /* optional device view when x_emb_cpu == NULL */
@@ -290,7 +293,7 @@ typedef struct {
     int32_t  tree_parents[8];
     uint32_t tree_child_counts[8];
     int32_t  tree_gdn_anc[24];  /* [8, 3] signed ancestor indices for 4-tap GDN conv */
-    uint32_t argmax_out[8];     /* output: top-1 token ID per row when compute_argmax != 0 */
+    uint32_t argmax_out[16];    /* output: top-1 token ID per row when compute_argmax != 0 */
     /* 1-CB Fused Cert4p1 Sampling (`sample_mode == 1` for 1 <= top_k <= 64, ZERO 248K scatter & ZERO 2nd CB!) */
     uint32_t sample_mode;       /* 0 = off, 1 = 1-CB fused Cert4p1 top_k<=64 sample (+ optional sparse q in io_topk) */
     uint32_t sample_top_k;      /* 1..64 */
@@ -298,10 +301,10 @@ typedef struct {
     float    sample_temp;
     float    sample_top_p;
     float    sample_min_p;
-    float    sample_u[8];
-    uint32_t sample_tok_out[8];
-    float    sample_prob_out[8];
-    uint32_t sample_q_cnt_out[8];
+    float    sample_u[16];
+    uint32_t sample_tok_out[16];
+    float    sample_prob_out[16];
+    uint32_t sample_q_cnt_out[16];
     /* Split-pack runtime I/O control & stats (ignored when is_split == 0) */
     uint32_t split_io_mode;          /* 0 = mmap memcpy (fallback pread), 1 = pread (+ dual-FD UBC) */
     uint32_t split_cold_misses_out;  /* output: total unique cold experts fetched across all layers */
@@ -309,6 +312,11 @@ typedef struct {
     /* Optional async PLE fill callback: runs overlapped with Layer 0 GPU execution before CB1 commits */
     int (*ple_fill_cb)(void *user, void *dst_ple_u16);
     void *ple_fill_user;
+    /* Deferred 2-half ping-pong GDN state tracking (0 B extra RAM, linear AND tree!) */
+    uint32_t gdn_write_off;          /* 0 or 16: half of rb_buf[0..31] this round writes x_gdn/ab into */
+    uint32_t gdn_n_pending;          /* 0..16 pending accepted slots from previous round in OTHER half */
+    uint8_t  gdn_pend_slots[16];     /* up to 16 slot indices (0..31) to replay & commit into gdn_rec */
+    uint32_t gdn_defer_write;        /* 1 = skip writing post-round state to s_alt (deferred until next round!) */
 } Q4ForwardArgs;
 
 Q4NativeEngine *q4_engine_create(
@@ -336,6 +344,15 @@ int q4_engine_update_routers(Q4NativeEngine *eng, const LamqPtrView *router_w, c
 int q4_engine_set_split_ubc(Q4NativeEngine *eng, uint32_t layer_idx, int32_t dir_fd, int32_t ubc_fd, const uint64_t ubc_mask[4]);
 int q4_engine_forward(Q4NativeEngine *eng, const Q4CacheDesc *cache, Q4ForwardArgs *args);
 int q4_engine_rollback(Q4NativeEngine *eng, const Q4CacheDesc *cache, uint32_t n_keep, uint32_t start_pos);
+int q4_engine_rollback_ex(
+    Q4NativeEngine *eng,
+    const Q4CacheDesc *cache,
+    uint32_t n_keep,
+    uint32_t gdn_total_keep,
+    uint32_t start_pos
+);
+int q4_engine_flush_gdn(Q4NativeEngine *eng, const Q4CacheDesc *cache, uint32_t n_pending);
+int q4_engine_flush_gdn_path(Q4NativeEngine *eng, const Q4CacheDesc *cache, const uint32_t *slots, uint32_t n_pending);
 int q4_engine_commit_tree(
     Q4NativeEngine *eng,
     const Q4CacheDesc *cache,
@@ -350,6 +367,7 @@ void *q4_engine_io_final_ptr(Q4NativeEngine *eng);
 void *q4_engine_io_aux_ptr(Q4NativeEngine *eng, uint32_t n_slots);
 void *q4_engine_io_topk_ids_ptr(Q4NativeEngine *eng);
 void *q4_engine_io_topk_probs_ptr(Q4NativeEngine *eng);
+void *q4_engine_io_mtp_anchor_qr_ptr(Q4NativeEngine *eng);
 typedef struct {
     LamqPtrView norm_emb;      /* [2048] bf16 */
     LamqPtrView norm_hid;      /* [8192] bf16 */
@@ -364,6 +382,7 @@ typedef struct {
     const char *draft_stage_kname[8];
     uint32_t draft_stage_sg[8];
     uint32_t draft_stage_ntg[8];
+    Q4LinearDesc kv_idx_lin;   /* optional Q4/Q6/Q8 kv_idx_proj (kind == 0 -> use layer.qsa_kv_idx_w bf16) */
 } Q4MTPDesc;
 
 typedef struct {
@@ -393,7 +412,7 @@ typedef struct {
     uint32_t use_gpu_tok;      /* 1 = look up token_ids[0..T-1] directly from GPU embed_dense */
     uint32_t use_io_h_wide;    /* 1 = read h_wide directly from eng->io_buf + io_wide_off + h_wide_row_off */
     uint32_t h_wide_row_off;   /* starting row offset in io_wide_off (0..7) when use_io_h_wide != 0 */
-    int32_t  token_ids[8];     /* token IDs when use_gpu_tok != 0 */
+    int32_t  token_ids[16];     /* token IDs when use_gpu_tok != 0 */
     const void *tok_emb_cpu;   /* optional [T, 2048] bf16 host ptr when use_gpu_tok == 0 */
     LamqPtrView tok_emb;       /* [T, 2048] bf16 device ptr when tok_emb_cpu == NULL */
     LamqPtrView h_wide;        /* [T, 8192] bf16 device ptr when use_io_h_wide == 0 */
@@ -406,10 +425,17 @@ typedef struct {
     float    sample_temp;
     float    sample_top_p;
     float    sample_min_p;
-    float    sample_u[8];
-    uint32_t sample_tok_out[8];
-    float    sample_prob_out[8];
-    uint32_t sample_q_cnt_out[8];
+    float    sample_u[16];
+    uint32_t sample_tok_out[16];
+    float    sample_prob_out[16];
+    uint32_t sample_q_cnt_out[16];
+    /* Batched MTP SpecTree drafting (`tree_mode == 1`, T=1..4 children in ONE CB, skips update_ik!) */
+    uint32_t tree_mode;
+    uint32_t tree_base_pos;
+    uint32_t tree_total_nodes;
+    uint32_t tree_depths_packed;
+    uint32_t tree_anc_lo;
+    uint32_t tree_anc_hi;
 } Q4MTPArgs;
 
 typedef struct {
@@ -417,19 +443,21 @@ typedef struct {
     uint32_t target_n_keep;
     uint32_t target_start_pos;
     uint32_t target_is_linear_prefix;
-    uint32_t target_path[8];
+    uint32_t target_path[16];
 
-    uint32_t upd_T;            /* 0..8 tokens for concurrent mtp_update_cache */
+    uint32_t upd_T;            /* 0..15 tokens for concurrent mtp_update_cache */
     uint32_t mtp_start_pos;
     int32_t  mtp_rope_delta;
     uint32_t upd_use_gpu_tok;
-    int32_t  upd_token_ids[8];
+    int32_t  upd_token_ids[16];
     const void *upd_tok_emb_cpu;
     uint32_t upd_h_from_io;    /* 1 = gather rows upd_h_rows from io_wide_off */
     uint32_t upd_has_prev_h;   /* 1 = row 0 from upd_prev_h_cpu, rows 1..T-1 from io_wide_off */
-    uint32_t upd_h_rows[8];
+    uint32_t upd_h_rows[16];
     const void *upd_prev_h_cpu;
     LamqPtrView upd_h_wide;
+    uint32_t defer_gdn;        /* 1 = skip GDN state replay in rollback/commit_tree (replayed in registers on next verify!) */
+    uint32_t gdn_write_off;    /* 0 or 16: half of rb_buf where current round's GDN x/ab reside (when defer_gdn == 0) */
 } Q4MTPSyncArgs;
 
 int q4_engine_bind_mtp(Q4NativeEngine *eng, const Q4MTPDesc *desc);
@@ -439,6 +467,23 @@ int q4_engine_mtp_sync(
     const Q4CacheDesc *target_cache,
     const Q4MTPCacheDesc *mtp_cache,
     const Q4MTPSyncArgs *args
+);
+int q4_engine_mtp_sync_and_step(
+    Q4NativeEngine *eng,
+    const Q4CacheDesc *target_cache,
+    const Q4MTPCacheDesc *mtp_cache,
+    const Q4MTPSyncArgs *sync_args,
+    Q4MTPArgs *step_args
+);
+int q4_engine_mtp_chain_sample(
+    Q4NativeEngine *eng,
+    const Q4CacheDesc *target_cache,
+    const Q4MTPCacheDesc *mtp_cache,
+    const Q4MTPSyncArgs *sync_args,
+    Q4MTPArgs *step_args,
+    uint32_t chain_len,
+    uint32_t save_anchor_after_0,
+    uint32_t *n_ok_out
 );
 void *q4_engine_mtp_mixed_ptr(Q4NativeEngine *eng);
 void *q4_engine_mtp_h_ptr(Q4NativeEngine *eng);

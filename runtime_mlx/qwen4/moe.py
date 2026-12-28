@@ -170,11 +170,19 @@ class PackedQwen4MoEMLX:
         pref = prefix or f"model.language_model.layers.{layer_idx}"
 
         raw_router = steering[f"{pref}.mlp.gate.weight"]
-        self.router_w = raw_router if raw_router.dtype in (mx.bfloat16, mx.float32) else raw_router.astype(mx.float32)
+        use_rtr_bf16 = (
+            not pref.startswith("mtp.")
+            and raw_router.shape == (256, 2048)
+            and os.environ.get("LAMQ_QWEN4_ROUTER_BF16", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        if use_rtr_bf16:
+            self.router_w = raw_router.astype(mx.bfloat16)
+        else:
+            self.router_w = raw_router if raw_router.dtype in (mx.bfloat16, mx.float32) else raw_router.astype(mx.float32)
         shared_gate_w = steering[f"{pref}.mlp.shared_expert_gate.weight"]
         self.shared_gate_w = shared_gate_w if pref.startswith("mtp.") else shared_gate_w.astype(mx.bfloat16)
 
-        dense_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "6"))
+        dense_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_DENSE", "5"))
         # Skip throwaway per-linear DenseStage builds; FusedDenseStageMLX / repacking build once.
         self.shared_gate = _make_packed_linear(
             layer_idx, "mlp.shared_expert.gate_proj", layer_tensors, layer_meta, steering, luts, fast_luts, build_stage=False,
@@ -184,12 +192,13 @@ class PackedQwen4MoEMLX:
         )
         self.shared_down = _make_packed_linear(
             layer_idx, "mlp.shared_expert.down_proj", layer_tensors, layer_meta, steering, luts, fast_luts,
-            build_stage=(dense_bits not in (6, 8)),
+            build_stage=(dense_bits not in (4, 5, 6, 8)),
         )
-        if dense_bits in (6, 8):
-            # Shared expert is tiny (~3M params/layer -> +32MB total across 40 layers at Q8), keep Q8 for near-zero error.
-            self.shared_gu_fused = _maybe_repack_fused_mlx([self.shared_gate, self.shared_up], bits=8) or FusedDenseStageMLX([self.shared_gate, self.shared_up], fast_luts)
-            rep_dn = _maybe_repack_linear_mlx(self.shared_down, bits=8)
+        if dense_bits in (4, 5, 6, 8):
+            sh_bits = int(os.environ.get("LAMQ_QWEN4_REPACK_SHARED", "5"))
+            sh_bits = sh_bits if sh_bits in (4, 5, 6, 8) else 5
+            self.shared_gu_fused = _maybe_repack_fused_mlx([self.shared_gate, self.shared_up], bits=sh_bits) or FusedDenseStageMLX([self.shared_gate, self.shared_up], fast_luts)
+            rep_dn = _maybe_repack_linear_mlx(self.shared_down, bits=sh_bits)
             if rep_dn is not None:
                 self.shared_down = rep_dn
             else:
