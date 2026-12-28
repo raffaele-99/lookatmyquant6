@@ -80,14 +80,122 @@ def resolve_path(path_or_repo: str | Path) -> Path:
     raise FileNotFoundError(f"model path does not exist: {path_or_repo}")
 
 
+GLIMMER_BUNDLE_FORMAT = "glimmer-lamq-1"
+GLIMMER_HF_FORMAT = "muse_glimmer"
+GLIMMER_MANIFEST_FILE = "lamq_glimmer_manifest.json"
+GLIMMER_FORMATS: tuple[str, ...] = (GLIMMER_BUNDLE_FORMAT, GLIMMER_HF_FORMAT)
+
+
+def _is_hf_glimmer_dir(directory: Path) -> bool:
+    """Return True if `directory` contains a Hugging Face or MLX `muse_glimmer` checkpoint."""
+    cfg_path = directory / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    mtype = str(cfg.get("model_type") or "").strip().lower()
+    text_cfg = cfg.get("text_config")
+    text_mtype = str(text_cfg.get("model_type") or "").strip().lower() if isinstance(text_cfg, dict) else ""
+    if mtype != GLIMMER_HF_FORMAT and text_mtype != GLIMMER_HF_FORMAT:
+        return False
+    return (
+        (directory / "model.safetensors").is_file()
+        or (directory / "model.safetensors.index.json").is_file()
+        or any(directory.glob("*.safetensors"))
+    )
+
+
+def _inspect_glimmer_fallback(directory: Path, fmt: str) -> dict[str, Any]:
+    """Build lightweight Muse Glimmer 1.5 metadata when `runtime_mlx.glimmer` is unavailable."""
+    manifest: dict[str, Any] = {}
+    for fname in (GLIMMER_MANIFEST_FILE, "manifest.json"):
+        mpath = directory / fname
+        if mpath.is_file():
+            try:
+                raw = json.loads(mpath.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    manifest = raw
+                    break
+            except (OSError, ValueError, TypeError):
+                pass
+    cfg: dict[str, Any] = {}
+    cfg_path = directory / "config.json"
+    if cfg_path.is_file():
+        try:
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cfg, dict):
+                cfg = raw_cfg
+        except (OSError, ValueError, TypeError):
+            pass
+    text_cfg = cfg.get("text_config", cfg) if isinstance(cfg.get("text_config"), dict) else cfg
+    packed_bytes = sum(
+        f.stat().st_size
+        for f in directory.iterdir()
+        if f.is_file() and f.name != "README.md"
+    )
+    info: dict[str, Any] = {
+        "path": str(directory),
+        "format": fmt,
+        "architectures": cfg.get("architectures"),
+        "model_type": text_cfg.get("model_type") or cfg.get("model_type") or GLIMMER_HF_FORMAT,
+        "hidden_size": text_cfg.get("hidden_size") or manifest.get("hidden_size"),
+        "num_hidden_layers": text_cfg.get("num_hidden_layers") or manifest.get("num_hidden_layers"),
+        "vocab_size": text_cfg.get("vocab_size") or manifest.get("vocab_size"),
+        "packed_bytes": packed_bytes,
+        "separate_lm_head": text_cfg.get("tie_word_embeddings") is not True,
+    }
+    if manifest:
+        info["manifest_format"] = manifest.get("format", fmt)
+        if "recipe" in manifest:
+            info["recipe"] = manifest["recipe"]
+        if "drafter_path" in manifest:
+            info["drafter_path"] = manifest["drafter_path"]
+    return info
+
+
+def _inspect_glimmer_path(path_or_repo: str | Path, *, local_fmt: str | None = None) -> dict[str, Any] | None:
+    """Lazily call `runtime_mlx.glimmer.bundle.inspect_glimmer_dict` without eager package imports."""
+    try:
+        from .glimmer.bundle import inspect_glimmer_dict
+
+        res = inspect_glimmer_dict(path_or_repo)
+        if isinstance(res, dict):
+            return res
+    except ModuleNotFoundError:
+        pass
+    except ImportError:
+        try:
+            from .glimmer.bundle import inspect_glimmer
+
+            res_obj = inspect_glimmer(path_or_repo)
+            if res_obj is not None:
+                return res_obj.to_dict() if hasattr(res_obj, "to_dict") else dict(res_obj)
+        except ImportError:
+            pass
+    if local_fmt is not None:
+        return _inspect_glimmer_fallback(Path(path_or_repo), local_fmt)
+    return None
+
+
 def detect_format(path: str | Path) -> str:
     """Identify the quantization layout inside a local model directory."""
     directory = Path(path)
+    if (directory / GLIMMER_MANIFEST_FILE).is_file():
+        manifest = json.loads((directory / GLIMMER_MANIFEST_FILE).read_text(encoding="utf-8"))
+        mfmt = str(manifest.get("format", GLIMMER_BUNDLE_FORMAT))
+        if mfmt.startswith("glimmer-lamq"):
+            return GLIMMER_BUNDLE_FORMAT
     if (directory / "artifact.json").exists():
         return "opgraph-packed-1"
     if (directory / "manifest.json").exists():
         manifest = json.loads((directory / "manifest.json").read_text())
         mfmt = str(manifest.get("format", ""))
+        if mfmt.startswith("glimmer-lamq"):
+            return GLIMMER_BUNDLE_FORMAT
         if mfmt.startswith("inkling2-packed"):
             return "inkling2-packed"
         if mfmt.startswith("turbo4-packed"):
@@ -104,17 +212,38 @@ def detect_format(path: str | Path) -> str:
         return "lamq"
     if (directory / "neutrino-2-mac.weights").is_file():
         return "fermion-neutrino2"
+    if _is_hf_glimmer_dir(directory):
+        return GLIMMER_HF_FORMAT
     from .common.mlx_lm_adapter import MLX_LM_FORMAT, is_mlx_lm_checkpoint
 
     if is_mlx_lm_checkpoint(directory):
         return MLX_LM_FORMAT
     raise FileNotFoundError(
-        f"no artifact.json, manifest.json (inkling2-packed, turbo4-packed-1, qwen4-packed-1, or mistral5-nano-lamq-*), lamq.json, or MLX config.json found in {directory}"
+        f"no artifact.json, lamq_glimmer_manifest.json, manifest.json (inkling2-packed, turbo4-packed-1, "
+        f"qwen4-packed-1, mistral5-nano-lamq-*, or glimmer-lamq-1), lamq.json, or MLX config.json found in {directory}"
     )
 
 
 def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
     """Read model metadata without loading weights into GPU memory."""
+    local_candidate = Path(path_or_repo).expanduser()
+    if local_candidate.is_dir():
+        try:
+            local_fmt = detect_format(local_candidate)
+        except (FileNotFoundError, ValueError):
+            local_fmt = None
+        if local_fmt in GLIMMER_FORMATS:
+            info_gl = _inspect_glimmer_path(local_candidate, local_fmt=local_fmt)
+            assert info_gl is not None
+            return info_gl
+
+    from .catalog import is_glimmer_model
+
+    if is_glimmer_model(str(path_or_repo)):
+        remote_gl = _inspect_glimmer_path(path_or_repo)
+        if remote_gl is not None:
+            return remote_gl
+
     from .mistral5 import FORMATS as NANO_FORMATS
     from .mistral5.bundle import inspect_nano
     from .qwen4.inspection import inspect_qwen4
@@ -130,6 +259,10 @@ def inspect_model(path_or_repo: str | Path) -> dict[str, Any]:
         return qwen4
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
+    if fmt in GLIMMER_FORMATS:
+        info_gl = _inspect_glimmer_path(directory, local_fmt=fmt)
+        assert info_gl is not None
+        return info_gl
     if fmt in NANO_FORMATS:
         info_nano = inspect_nano(directory)
         assert info_nano is not None
@@ -251,6 +384,15 @@ def load(
     directory = resolve_path(path_or_repo)
     fmt = detect_format(directory)
     directory = _apply_swift_overlay_if_requested(directory, fmt, swift=swift)
+    if fmt in GLIMMER_FORMATS:
+        from .glimmer import load_glimmer
+
+        kv_mode = global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV")
+        return load_glimmer(
+            directory,
+            kv_mode=kv_mode,
+            language_only=True,
+        )
     if fmt in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1"):
         from .mistral5 import Tekken, load_tier
         from .mistral5.bundle import default_nano_preset
@@ -530,6 +672,76 @@ def _merge_config_eos(eos: set[int], model_path: Path | None, filenames: tuple[s
     return merged
 
 
+def _resolve_glimmer_drafter_path(
+    model_path: Path,
+    drafter: str | Path | bool | None,
+    *,
+    model_spec: str | Path | None = None,
+) -> Path | None:
+    """Resolve an optional DFlash-2 drafter path for a Muse Glimmer 1.5 checkpoint."""
+    if drafter in (False, "none"):
+        return None
+    if drafter == "mtp":
+        raise ValueError("Muse Glimmer 1.5 uses DFlash-2 drafting (--dflash2), not MTP")
+    if drafter in (None, "auto"):
+        for fname in (GLIMMER_MANIFEST_FILE, "manifest.json"):
+            mpath = model_path / fname
+            if not mpath.is_file():
+                continue
+            try:
+                meta = json.loads(mpath.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            raw_d = meta.get("drafter_path") or meta.get("drafter")
+            if isinstance(raw_d, str) and raw_d.strip():
+                cand = Path(raw_d).expanduser()
+                if not cand.is_absolute():
+                    cand = model_path / cand
+                if cand.exists():
+                    return cand
+        sibling = model_path / "drafter"
+        if sibling.is_dir():
+            return sibling
+        return None
+    if drafter == "dflash2":
+        from .catalog import GLIMMER_DEFAULT_DRAFTER, lookup_glimmer_variant
+
+        variant = lookup_glimmer_variant(str(model_spec or model_path))
+        repo_id = variant.default_drafter if variant is not None else GLIMMER_DEFAULT_DRAFTER
+        return resolve_path(repo_id)
+    return resolve_path(drafter)
+
+
+def _load_glimmer_drafter(
+    model_path: Path,
+    model: Any,
+    drafter: str | Path | bool | None,
+    *,
+    model_spec: str | Path | None = None,
+) -> tuple[Any, Path | None]:
+    """Load an optional DFlash-2 drafter for Muse Glimmer 1.5 without eager cross-package imports."""
+    drafter_path = _resolve_glimmer_drafter_path(model_path, drafter, model_spec=model_spec)
+    if drafter_path is None:
+        return None, None
+    try:
+        from . import glimmer as glimmer_mod
+
+        loader_fn = getattr(glimmer_mod, "load_glimmer_drafter", None)
+        if callable(loader_fn):
+            return loader_fn(drafter_path, target_model=model), drafter_path
+    except Exception:
+        pass
+    try:
+        from .common.dflash2 import DFlash2Runner
+
+        from_path = getattr(DFlash2Runner, "from_path", None)
+        if callable(from_path):
+            return from_path(drafter_path), drafter_path
+    except ModuleNotFoundError:
+        pass
+    return drafter_path, drafter_path
+
+
 class Runtime:
     """Stateful LookAtMyQuant inference runtime for plain or speculative generation."""
 
@@ -603,6 +815,39 @@ class Runtime:
         model_path = resolve_path(model)
         fmt = detect_format(model_path)
         model_path = _apply_swift_overlay_if_requested(model_path, fmt, swift=swift)
+
+        if fmt in GLIMMER_FORMATS:
+            if vision not in (None, False, "auto") or vision_mode != "auto":
+                raise ValueError("Muse Glimmer 1.5 runs text-only in lamq6; vision input is not supported")
+            from .glimmer import load_glimmer
+
+            kv_mode = global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV")
+            m, tok = load_glimmer(
+                model_path,
+                kv_mode=kv_mode,
+                language_only=True,
+            )
+            try:
+                draft, drafter_path = _load_glimmer_drafter(
+                    model_path,
+                    m,
+                    drafter,
+                    model_spec=model,
+                )
+            except BaseException:
+                close_fn = getattr(m, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                raise
+            return cls(
+                m,
+                tok,
+                drafter=draft,
+                model_path=model_path,
+                drafter_path=drafter_path,
+                format_name=fmt,
+            )
+
         from .mistral5 import FORMATS as NANO_FORMATS
         from .qwen4.codec import QWEN4_DFLASH2_REPO, QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
 
@@ -834,6 +1079,7 @@ class Runtime:
     ) -> Iterator[Chunk]:
         """Stream generated chunks for pre-encoded prompt token IDs."""
         is_nano = self.format in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1")
+        is_glimmer = self.format in GLIMMER_FORMATS
         load_min_p = getattr(self, "_nano_min_p", None) if min_p is None else min_p
         eff = self.defaults.sampling.resolve(
             temp=temp,
@@ -842,8 +1088,8 @@ class Runtime:
             min_p=load_min_p,
         )
         temp, top_p, top_k, eff_min_p = eff.temp, eff.top_p, eff.top_k, eff.min_p
-        if self.format != "qwen4-packed-1" and not is_nano and (top_k or seed is not None):
-            raise ValueError("--top-k and --seed in this MLX runtime require a Qwen4 or Mistral 5 Nano packed model")
+        if self.format != "qwen4-packed-1" and not is_nano and not is_glimmer and (top_k or seed is not None):
+            raise ValueError("--top-k and --seed in this MLX runtime require a Qwen4, Mistral 5 Nano, or Muse Glimmer 1.5 model")
         if type(top_k) is not int or top_k < 0 or not 0 <= top_p <= 1:
             raise ValueError("top_k must be a nonnegative integer and top_p must be in [0, 1]")
         if not 0 <= temp <= 2:
@@ -851,11 +1097,11 @@ class Runtime:
         if seed is not None and (type(seed) is not int or not -(1 << 63) <= seed < (1 << 64)):
             raise ValueError("seed must be a 64-bit integer")
         if draft_steps is not None and (
-            (self.format != "qwen4-packed-1" and not is_nano)
+            (self.format != "qwen4-packed-1" and not is_nano and not is_glimmer)
             or type(draft_steps) is not int
             or draft_steps < 1
         ):
-            raise ValueError("--draft-steps on MLX requires a packed Qwen4 or Mistral 5 Nano model and a positive integer")
+            raise ValueError("--draft-steps on MLX requires a Qwen4, Mistral 5 Nano, or Muse Glimmer 1.5 model and a positive integer")
         ids = _unwrap_ids(prompt_ids)
         if not ids:
             raise ValueError("prompt must contain at least one token")
@@ -931,6 +1177,39 @@ class Runtime:
             return
 
         eos = _eos_ids(self.tokenizer)
+        if is_glimmer:
+            from .glimmer import stream_glimmer
+
+            eos = _merge_config_eos(eos, self.model_path, ("config.json", "generation_config.json"))
+            stats: dict[str, Any] = {}
+            t_start = time.perf_counter()
+            chunk_sz = prefill_chunk if (prefill_chunk is not None and prefill_chunk > 0) else 512
+            gen_gl = stream_glimmer(
+                self.model,
+                ids,
+                max_tokens=max_tokens,
+                temp=temp,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=eff_min_p,
+                seed=seed,
+                eos_ids=eos,
+                drafter=self.drafter if use_drafter else None,
+                prefill_chunk=chunk_sz,
+                draft_steps=draft_steps,
+                stats_out=stats,
+            )
+            yield from _consume_token_stream(
+                gen_gl,
+                self.tokenizer,
+                ids,
+                eos,
+                stats,
+                t_start=t_start,
+                use_decode_tokens_stat=True,
+            )
+            return
+
         if self.format == "turbo4-packed-1":
             from .legacy.turbo4 import stream_turbo4
 

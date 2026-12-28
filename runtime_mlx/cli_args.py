@@ -47,7 +47,7 @@ def add_drafter_args(parser: argparse.ArgumentParser) -> None:
         dest="drafter",
         action="store_const",
         const="dflash2",
-        help="use the DFlash2 parallel block-diffusion drafter on Qwen4",
+        help="use the DFlash2 parallel block-diffusion drafter on Qwen4 or Muse Glimmer 1.5",
     )
     source.add_argument(
         "--no-mtp",
@@ -315,8 +315,66 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
                 "proposed": st.proposed,
                 "blocks": st.blocks,
             }
+    if fmt in ("glimmer-lamq-1", "muse_glimmer"):
+        from .glimmer import stream_glimmer
+
+        rt = Runtime.load(path, drafter=args.drafter, global_kv=args.global_kv)
+        with closing(rt.model) as model:
+            load_seconds = time.perf_counter() - started
+            inputs = _benchmark_prompt_ids(args, rt.tokenizer)
+            if not inputs or len(inputs) + args.max_tokens - 1 > model.config.max_position_embeddings:
+                raise ValueError("prompt is empty or prompt and generation exceed the model context")
+            if any(t < 0 or t >= model.config.vocab_size for t in inputs):
+                raise ValueError("Token ID outside the model vocabulary")
+            eos = _eos_ids(rt.tokenizer)
+            for name in ("config.json", "generation_config.json"):
+                if (path / name).is_file():
+                    cfg = json.loads((path / name).read_text())
+                    stops = cfg.get("text_config", cfg).get("eos_token_id")
+                    eos.update([stops] if isinstance(stops, int) else stops or [])
+
+            chunk_sz = args.prefill_chunk if (args.prefill_chunk is not None and args.prefill_chunk > 0) else 512
+            stats: dict = {}
+            output: list[int] = []
+            first = last = None
+            start = time.perf_counter()
+            with closing(
+                stream_glimmer(
+                    model,
+                    inputs,
+                    max_tokens=args.max_tokens,
+                    temp=eff_sampling.temp,
+                    top_p=eff_sampling.top_p,
+                    top_k=eff_sampling.top_k,
+                    min_p=eff_sampling.min_p,
+                    seed=args.seed,
+                    eos_ids=eos,
+                    drafter=rt.drafter,
+                    prefill_chunk=chunk_sz,
+                    draft_steps=args.draft_block_size,
+                    stats_out=stats,
+                )
+            ) as chunks:
+                for chunk in chunks:
+                    last = time.perf_counter()
+                    if first is None:
+                        first = last
+                    output.extend(chunk)
+            ttft = first - start if first is not None else None
+            return {
+                **stats,
+                "engine": "mlx",
+                "format": fmt,
+                "prompt_tokens": inputs,
+                "generated_tokens": output,
+                "text": rt.tokenizer.decode(output, skip_special_tokens=True),
+                "load_seconds": load_seconds,
+                "prefill_seconds": stats.get("prompt_s", ttft),
+                "time_to_first_token_seconds": ttft,
+                "decode_tokens_per_second": (len(output) - 1) / (last - first) if len(output) > 1 and last > first else None,
+            }
     if fmt != "qwen4-packed-1":
-        raise ValueError("MLX benchmarking requires a packed Qwen4 or Mistral 5 Nano model")
+        raise ValueError("MLX benchmarking requires a packed Qwen4, Mistral 5 Nano, or Muse Glimmer 1.5 model")
     from .qwen4 import stream_qwen4
 
     rt = Runtime.load(path, drafter=args.drafter, global_kv=args.global_kv, **qwen4_load_kwargs(args))
@@ -412,9 +470,92 @@ def add_benchmark_command(sub: argparse._SubParsersAction) -> None:
     bench.add_argument("--seed", type=int, help="random seed for Qwen4 sampling")
     add_drafter_args(bench)
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
-    bench.add_argument("--global-kv", default=None, help="Qwen4 KV cache dtype (bf16, q8_0, q4_0)")
+    bench.add_argument("--global-kv", default=None, help="Qwen4 or Muse Glimmer 1.5 KV cache dtype (bf16, q8_0, q4_0)")
     bench.add_argument("--prefill-chunk", type=int, default=None, help=QWEN4_PREFILL_HELP)
     add_qwen4_args(bench)
     add_mistral5_args(bench)
     bench.add_argument("--json", type=Path, help="optional path to write benchmark JSON")
     bench.set_defaults(func=benchmark)
+
+
+def _cmd_repack_glimmer(args: argparse.Namespace) -> int:
+    """Repack a Muse Glimmer 1.5 checkpoint into a `glimmer-lamq-1` bundle."""
+    if args.shortlist_size < 0:
+        raise ValueError("--shortlist-size must be nonnegative")
+    from .glimmer.repack import repack_glimmer
+    from .runtime import resolve_path
+
+    src_path = resolve_path(args.source)
+    dst_path = Path(args.output).expanduser()
+    drafter_src = resolve_path(args.drafter_src) if args.drafter_src else None
+
+    out_path = repack_glimmer(
+        src_path,
+        dst_path,
+        recipe=args.recipe,
+        fuse_qkvg=not args.no_fuse_qkvg,
+        fuse_gate_up=not args.no_fuse_gate_up,
+        mlp_bits=args.mlp_bits,
+        attn_bits=args.attn_bits,
+        group_size=args.group_size,
+        use_zp16=not args.no_zp16,
+        use_bf12_attn=bool(args.bf12_attn),
+        lm_head_mode=args.lm_head_mode,
+        hot_embed=not args.no_hot_embed,
+        language_only=not args.keep_vision,
+        drafter_src=drafter_src,
+        shortlist_size=int(args.shortlist_size),
+        overwrite=bool(args.overwrite),
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "source": str(src_path),
+                    "output": str(out_path),
+                    "recipe": args.recipe,
+                    "language_only": not args.keep_vision,
+                    "drafter_src": str(drafter_src) if drafter_src is not None else None,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(str(out_path))
+    return 0
+
+
+def add_repack_glimmer_command(sub: argparse._SubParsersAction) -> None:
+    """Attach the `repack-glimmer` subcommand to the `lamq6` CLI parser."""
+    rp = sub.add_parser(
+        "repack-glimmer",
+        help="repack a Muse Glimmer 1.5 checkpoint into a glimmer-lamq-1 bundle",
+    )
+    rp.add_argument("source", help="local Muse Glimmer 1.5 directory or Hugging Face repo ID")
+    rp.add_argument("output", help="explicit destination directory for the glimmer-lamq-1 bundle")
+    rp.add_argument(
+        "--recipe",
+        choices=("auto", "affine", "stq", "bf12-attn"),
+        default="auto",
+        help="repack recipe (default: auto)",
+    )
+    rp.add_argument("--mlp-bits", type=int, choices=(3, 4, 5, 6, 8), default=None, help="override MLP affine bit width")
+    rp.add_argument("--attn-bits", type=int, choices=(4, 5, 6, 8, 16), default=None, help="override attention bit width")
+    rp.add_argument("--group-size", type=int, choices=(32, 64, 128), default=64, help="quantisation group size (default: 64)")
+    rp.add_argument("--no-fuse-qkvg", action="store_true", help="keep Q, K, V, and Gate projections separate")
+    rp.add_argument("--no-fuse-gate-up", action="store_true", help="keep MLP gate and up projections separate")
+    rp.add_argument("--no-zp16", action="store_true", help="disable ZP16 palette compression on Q4 layers")
+    rp.add_argument("--bf12-attn", action="store_true", help="pack BF16 attention projections with lossless BF12-Exact")
+    rp.add_argument(
+        "--lm-head-mode",
+        choices=("auto", "cert4p1", "cert5p1", "affine", "bf16"),
+        default="auto",
+        help="output head packing mode (default: auto)",
+    )
+    rp.add_argument("--no-hot-embed", action="store_true", help="keep input embeddings in safetensors instead of mmap hot_embed.bf16")
+    rp.add_argument("--keep-vision", action="store_true", help="retain vision tower weights instead of text-only stripping")
+    rp.add_argument("--drafter-src", metavar="PATH_OR_REPO", default=None, help="optional DFlash-2 drafter directory or HF repo to repack")
+    rp.add_argument("--shortlist-size", type=int, default=65536, help="draft vocabulary shortlist size (0 disables shortlist)")
+    rp.add_argument("--overwrite", action="store_true", help="overwrite an existing destination directory")
+    rp.add_argument("--json", action="store_true", help="emit JSON summary")
+    rp.set_defaults(func=_cmd_repack_glimmer)

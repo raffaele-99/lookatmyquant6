@@ -20,7 +20,7 @@
 
 **LamQ6** is a specialised fork of [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant).
 
-It runs Qwen4-35B-A3B and Mistral 5 Nano on Apple Silicon with MLX.
+It runs Qwen4-35B-A3B, Mistral 5 Nano, and Muse Glimmer 1.5 on Apple Silicon with MLX.
 Use the `lamq6` CLI for local generation and HTTP inference.
 The native macOS menu bar app manages the server.
 
@@ -62,7 +62,7 @@ You can also use `python -m pip install -e .` in an active virtual environment.
 
 ## Usage
 
-Choose a [Qwen4](docs/qwen4-35b-a3b.md#checkpoints) or [Mistral 5 Nano](docs/mistral5-nano.md#checkpoints) checkpoint.
+Choose a [Qwen4](docs/qwen4-35b-a3b.md#checkpoints), [Mistral 5 Nano](docs/mistral5-nano.md#checkpoints), or [Muse Glimmer 1.5](docs/muse-glimmer-1.5.md#checkpoints) checkpoint.
 `lamq6` selects [defaults](docs/cli.md#hardware-aware-defaults) for your Mac.
 
 ### Local generation
@@ -103,6 +103,7 @@ Copy the API URL from the menu bar to connect a client.
 | [macOS App & Service](docs/macos-app.md) | Onboarding, API clients, login options, `lamq6 service` |
 | [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md) | Checkpoints, companion packages, KV memory budgets, and usage |
 | [Mistral 5 Nano (95B-A7B)](docs/mistral5-nano.md) | NemoChonk-Nano checkpoints, streaming presets, MTP, vision, and KV budgets |
+| [Muse Glimmer 1.5 (30B)](docs/muse-glimmer-1.5.md) | Checkpoints, repacking, DFlash-2 drafting, and hybrid KV budgets |
 | [Benchmarks](docs/benchmarks.md) | Apple M6 `lamq6` speed, Alibaba API accuracy, and peak RAM across 4K to 256K |
 | [Architecture & Tests](docs/architecture.md) | Repository layout, MLX engine internals, test commands, and upstream credits |
 

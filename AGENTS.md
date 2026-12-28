@@ -4,7 +4,7 @@
 
 This repository is `LookAtMyQuant-6` (`lamq6`), an Apple Silicon MLX fork of `ShinMegamiBoson/lookatmyquant`.
 
-- Optimise Apple Silicon MLX performance and memory use for `Qwen4-35B-A3B` and `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B`).
+- Optimise Apple Silicon MLX performance and memory use for `Qwen4-35B-A3B`, `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B`), and `Muse Glimmer 1.5` (`Muse-Glimmer-1.5-30B`).
 - Keep the CLI, inference server, and native macOS menu bar app easy to use.
 - Keep HTTP endpoints limited to inference, tokenisation, telemetry, and server management.
 - Keep browser clients, conversation storage, agent runs, and tool execution in separate repositories.
@@ -26,12 +26,13 @@ Each documentation topic has one canonical file under `docs/`. Link to the canon
 - `docs/macos-app.md`: Native macOS menu bar app (`LookAtMyQuant-6.app`), `lamq6 service` LaunchAgent CLI, onboarding, storage safety, and telemetry endpoints.
 - `docs/qwen4-35b-a3b.md`: Qwen4 model specifications, checkpoints, companion packages, and KV cache memory budgets.
 - `docs/mistral5-nano.md`: Mistral 5 Nano (`NemoChonk-Nano-95B-A7B`) specifications, checkpoints, streaming presets, companions, and KV budgets.
+- `docs/muse-glimmer-1.5.md`: Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B`) specifications, checkpoints, repacking, DFlash-2, and hybrid KV budgets.
 - `docs/benchmarks.md`: Measured throughput, numerical parity, and upstream accuracy baselines (always include exact commit hashes).
 - `docs/architecture.md`: Repository layout, MLX engine internals, test commands, and upstream credits.
 
 ### Scope Boundaries
 
-- Document Apple Silicon MLX, `Qwen4-35B-A3B`, `Mistral 5 Nano`, and native macOS tooling only.
+- Document Apple Silicon MLX, `Qwen4-35B-A3B`, `Mistral 5 Nano`, `Muse Glimmer 1.5`, and native macOS tooling only.
 - Do not add documentation for CUDA, NVIDIA GPUs, Modal jobs, GGUF, or legacy upstream models.
 - Preserve user-edited prose and `[!NOTE]` callouts unless asked to modify them.
 
@@ -71,9 +72,9 @@ Write all technical documentation in ASD-STE100 style.
 
 ### Modularity and Reusability
 
-- Maintain a strict package DAG: `runtime_mlx/common/` -> `qwen4/`, `mistral5/`, `server/`, and `legacy/`.
+- Maintain a strict package DAG: `runtime_mlx/common/` -> `qwen4/`, `mistral5/`, `glimmer/`, `server/`, and `legacy/`.
 - Place model-agnostic Apple Silicon MLX primitives in `runtime_mlx/common/`.
-- Keep `runtime_mlx/qwen4/` and `runtime_mlx/mistral5/` independent of each other and of `runtime_mlx/legacy/`. Importing either must load zero legacy modules.
+- Keep `runtime_mlx/qwen4/`, `runtime_mlx/mistral5/`, and `runtime_mlx/glimmer/` independent of each other and of `runtime_mlx/legacy/`. Importing any model package must load zero legacy or sibling model modules.
 - Keep `runtime_mlx/server/` split into focused modules with flat control flow.
 - Keep `macos/` Swift sources split into small, focused views and extensions with zero third-party packages.
 

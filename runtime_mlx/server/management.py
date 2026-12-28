@@ -12,22 +12,31 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..catalog import (
+    GLIMMER_CATALOG,
+    GLIMMER_MANIFEST_FILE,
+    GLIMMER_MANIFEST_FORMATS,
     MISTRAL5_AUTO_PRESETS,
     MISTRAL5_CATALOG,
     QWEN4_CATALOG,
     SMALL_MLX_CATALOG,
+    GlimmerVariant,
     Mistral5Variant,
     MlxLmVariant,
     Qwen4Variant,
     detect_hardware,
     fit_rating,
+    glimmer_fit_rating,
     hf_home_dir,
+    is_glimmer_model,
     is_mistral5_model,
+    lookup_glimmer_variant,
     lookup_mistral5_variant,
     lookup_mlx_lm_variant,
     lookup_variant,
     mistral5_fit_rating,
     mlx_lm_fit_rating,
+    recommend_glimmer,
+    recommend_glimmer_kv_mode,
     recommend_mistral5,
     recommend_mistral5_preset,
     recommend_qwen4,
@@ -44,7 +53,14 @@ from ..service import ServiceConfig, check_external_volumes
 from .protocols import EFFORTS, RequestError, _qwen4_effort, server_log
 
 SUPPORTED_SERVE_FORMATS: frozenset[str] = frozenset(
-    {"inkling2-packed", "qwen4-packed-1", MLX_LM_FORMAT, "fermion-neutrino2", *NANO_FORMATS}
+    {
+        "inkling2-packed",
+        "qwen4-packed-1",
+        MLX_LM_FORMAT,
+        "fermion-neutrino2",
+        *NANO_FORMATS,
+        *GLIMMER_MANIFEST_FORMATS,
+    }
 )
 TRANSITION_PHASES: frozenset[str] = frozenset({"starting", "downloading", "loading", "warming_up", "unloading"})
 
@@ -128,6 +144,8 @@ def _engine_drafter_name(engine: Any, args: Any, is_nano: bool) -> str | None:
     explicit_name = getattr(eng_drafter, "name", None)
     if isinstance(explicit_name, str) and explicit_name:
         return explicit_name
+    if getattr(engine, "fmt", None) in GLIMMER_MANIFEST_FORMATS:
+        return "dflash2"
     if is_nano:
         raw_d = getattr(args, "drafter", None) if args is not None else None
         if raw_d in ("mtp_rtr2", "mtp_stock"):
@@ -160,6 +178,8 @@ def _available_efforts_for_engine(engine: Any) -> list[str]:
         return list(dict.fromkeys(map(_qwen4_effort, EFFORTS)))
     if fmt in NANO_FORMATS:
         return ["low", "high", "max"]
+    if fmt in GLIMMER_MANIFEST_FORMATS:
+        return ["off", "low", "medium", "high"]
     if fmt == MLX_LM_FORMAT:
         if getattr(engine, "model_type", None) == "lfm3":
             return ["off", "high"]
@@ -181,6 +201,15 @@ def _normalize_effort_for_engine(effort: str, engine: Any) -> str:
             return normalize_effort(effort)
         except ValueError:
             return "high"
+    if fmt in GLIMMER_MANIFEST_FORMATS:
+        norm = effort.strip().lower()
+        if norm in ("none", "off"):
+            return "off"
+        if norm in ("minimal", "low"):
+            return "low"
+        if norm == "medium":
+            return "medium"
+        return "high"
     if fmt == MLX_LM_FORMAT:
         if getattr(engine, "model_type", None) == "lfm3":
             return "off" if effort in ("off", "none") else "high"
@@ -334,6 +363,8 @@ class RuntimeSettings:
                 return mlx_var.defaults
             if is_mistral5_model(model_spec):
                 return model_defaults_for_family("mistral5")
+            if is_glimmer_model(model_spec):
+                return model_defaults_for_family("glimmer")
             if lookup_variant(model_spec) is not None or "qwen4" in model_spec.lower():
                 return model_defaults_for_family("qwen4")
             if "lfm3" in model_spec.lower():
@@ -373,9 +404,15 @@ class RuntimeSettings:
 
         fmt = getattr(engine, "fmt", None) if engine is not None else None
         is_nano = fmt in NANO_FORMATS
+        is_glimmer = fmt in GLIMMER_MANIFEST_FORMATS
         kv_mode = getattr(model_obj, "kv_mode", None)
         if kv_mode is None and model_obj is not None:
-            kv_mode = "fp8" if is_nano else getattr(getattr(model_obj, "cfg", None), "global_kv_mode", None)
+            if is_nano:
+                kv_mode = "fp8"
+            elif is_glimmer:
+                kv_mode = getattr(args, "global_kv", None) or recommend_glimmer_kv_mode()
+            else:
+                kv_mode = getattr(getattr(model_obj, "cfg", None), "global_kv_mode", None)
         preset = getattr(engine, "effective_preset", None) if is_nano else None
         if preset is None and is_nano and args is not None:
             preset = getattr(args, "preset", None)
@@ -569,14 +606,17 @@ def _matches_active_variant(
 
 
 def _read_local_manifest(path: Path) -> dict[str, Any] | None:
-    manifest = path / "manifest.json"
-    if not manifest.is_file():
-        return None
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError, TypeError):
-        return None
+    for fname in (GLIMMER_MANIFEST_FILE, "manifest.json"):
+        manifest = path / fname
+        if not manifest.is_file():
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
 
 
 def _is_servable_local_dir(path: Path) -> bool:
@@ -588,6 +628,12 @@ def _is_servable_local_dir(path: Path) -> bool:
         mfmt = str(manifest.get("format") or "")
         return mfmt in SUPPORTED_SERVE_FORMATS or mfmt == "qwen4-packed-1-split"
     if (path / "neutrino-2-mac.weights").is_file():
+        return True
+    if is_glimmer_model(str(path)) and (path / "config.json").is_file() and (
+        (path / "model.safetensors").exists()
+        or (path / "model.safetensors.index.json").exists()
+        or any(path.glob("*.safetensors"))
+    ):
         return True
     if detect_mlx_lm_model_type(path) is not None and (
         (path / "model.safetensors").exists()
@@ -677,10 +723,14 @@ def _detect_local_family(path: Path) -> str:
         fmt = str(manifest.get("format") or "")
         if fmt in NANO_FORMATS:
             return "mistral5"
+        if fmt.startswith("glimmer-lamq"):
+            return "glimmer"
         if fmt.startswith("qwen4"):
             return "qwen4"
     if (path / "neutrino-2-mac.weights").is_file():
         return "neutrino2"
+    if is_glimmer_model(str(path)):
+        return "glimmer"
     mtype = detect_mlx_lm_model_type(path)
     if mtype == "lfm3":
         return "lfm3"
@@ -717,6 +767,7 @@ def build_catalog_payload(
     local_scan = scan_local_models(resolved_hf_home)
     rec_q4, _ = recommend_qwen4(hw.total_ram_gb)
     rec_m5, _ = recommend_mistral5(hw.total_ram_gb)
+    rec_gl, rec_gl_kv = recommend_glimmer(hw.total_ram_gb)
 
     meta_fn = getattr(state, "catalog_meta", None)
     if callable(meta_fn):
@@ -822,6 +873,49 @@ def build_catalog_payload(
             "recommended_router_mode": None,
             "hardware_fit": mistral5_fit_rating(variant, hw.total_ram_gb),
             "recommended": variant.repo_id == rec_m5.repo_id,
+            "active": is_active,
+            "defaults": variant.defaults.to_dict(),
+        })
+
+    for variant in GLIMMER_CATALOG:
+        info = local_scan.get(variant.repo_id, {})
+        downloaded = bool(info.get("downloaded"))
+        is_active = _matches_active_variant(
+            active_ref,
+            active_path,
+            (variant.repo_id,),
+            (info.get("snapshot_path"),),
+        )
+        matched_active = matched_active or is_active
+        models.append({
+            "id": variant.repo_id,
+            "load_ref": variant.repo_id,
+            "family": variant.family,
+            "source": "catalog",
+            "short_name": variant.short_name,
+            "display_name": variant.display_name,
+            "summary": variant.summary,
+            "is_split": False,
+            "downloaded": downloaded,
+            "compact_downloaded": downloaded,
+            "full_table_repo_id": None,
+            "full_table_downloaded": False,
+            "disk_bytes": int(info.get("size_bytes", 0) or 0),
+            "estimated_disk_gb": variant.disk_gb,
+            "estimated_ram_gb": variant.peak_memory_gb,
+            "resident_ram_gb": variant.peak_memory_gb,
+            "swift_ram_gb": None,
+            "supports_swift": False,
+            "swift_overlay_ready": False,
+            "recommended_preset": None,
+            "available_presets": [],
+            "preset_memory_gb": {},
+            "recommended_router_mode": None,
+            "default_global_kv": rec_gl_kv,
+            "default_drafter": variant.default_drafter,
+            "text_only_default": variant.text_only_default,
+            "hardware_fit": glimmer_fit_rating(variant, hw.total_ram_gb),
+            "recommended": variant.repo_id == rec_gl.repo_id,
             "active": is_active,
             "defaults": variant.defaults.to_dict(),
         })
@@ -1093,6 +1187,7 @@ class ModelLifecycleManager:
             if (
                 lookup_variant(init_model) is None
                 and lookup_mistral5_variant(init_model) is None
+                and lookup_glimmer_variant(init_model) is None
                 and lookup_mlx_lm_variant(init_model) is None
             ):
                 self.known_local_paths.append(str(Path(init_model).expanduser()))
@@ -1198,7 +1293,7 @@ class ModelLifecycleManager:
                 raise RequestError(400, "cache_gb must be a finite number >= 0 or null")
             cache_gb = float(cache_gb)
 
-        variant: Qwen4Variant | Mistral5Variant | MlxLmVariant | None = resolve_variant_shorthand(cleaned)
+        variant: Qwen4Variant | Mistral5Variant | GlimmerVariant | MlxLmVariant | None = resolve_variant_shorthand(cleaned)
         if variant is not None:
             if isinstance(variant, Qwen4Variant) and cleaned == variant.full_table_repo_id:
                 target_spec = variant.full_table_repo_id
@@ -1236,6 +1331,7 @@ class ModelLifecycleManager:
             if (
                 lookup_variant(key) is None
                 and lookup_mistral5_variant(key) is None
+                and lookup_glimmer_variant(key) is None
                 and lookup_mlx_lm_variant(key) is None
                 and key not in self.known_local_paths
             ):
@@ -1272,11 +1368,20 @@ class ModelLifecycleManager:
                     )
 
         is_nano = (detected_fmt in NANO_FORMATS) if detected_fmt is not None else is_mistral5_model(target_spec)
+        is_glimmer = (
+            (detected_fmt in GLIMMER_MANIFEST_FORMATS)
+            if detected_fmt is not None
+            else (isinstance(variant, GlimmerVariant) or is_glimmer_model(target_spec))
+        )
         is_mlx_lm = (detected_fmt in (MLX_LM_FORMAT, "fermion-neutrino2")) or isinstance(variant, MlxLmVariant)
         if is_nano and swift:
             raise RequestError(400, "Swift BF16 attention overlay is not supported on Mistral 5 Nano")
         if is_nano and global_kv is not None:
             raise RequestError(400, "Mistral 5 Nano uses native FP8 KV cache and does not support global_kv")
+        if is_glimmer and swift:
+            raise RequestError(400, "Swift BF16 attention overlay is not supported on Muse Glimmer 1.5")
+        if is_glimmer and global_kv is not None and global_kv not in ("bf16", "q8_0", "q4_0"):
+            raise RequestError(400, "Muse Glimmer 1.5 global_kv must be one of: bf16, q8_0, q4_0")
         if is_mlx_lm and swift:
             raise RequestError(400, "Swift BF16 attention overlay is only supported on whole Qwen4 models")
         if is_mlx_lm and global_kv is not None:
@@ -1287,6 +1392,7 @@ class ModelLifecycleManager:
             "model_id_override": model_id_override,
             "variant": variant,
             "is_nano": is_nano,
+            "is_glimmer": is_glimmer,
             "is_mlx_lm": is_mlx_lm,
             "swift": swift,
             "preset": preset,
@@ -1306,7 +1412,7 @@ class ModelLifecycleManager:
         args.swift = bool(plan["swift"])
         args.capacity = self.state.capacity
 
-        # Reset family-specific load parameters so Qwen4 <-> Mistral 5 <-> MLX-LM switches never leak incompatible flags.
+        # Reset family-specific load parameters so Qwen4 <-> Mistral 5 <-> Glimmer <-> MLX-LM switches never leak incompatible flags.
         if plan["is_nano"]:
             args.global_kv = None
             args.swift = False
@@ -1316,6 +1422,22 @@ class ModelLifecycleManager:
             args.ple_ram_mb = 0.0
             args.preset = plan["preset"] or "auto"
             args.cache_gb = plan.get("cache_gb")
+            raw_drafter = plan["drafter"]
+            if raw_drafter == "none":
+                args.drafter = False
+            elif raw_drafter in (None, "auto"):
+                args.drafter = None
+            else:
+                args.drafter = raw_drafter
+        elif plan.get("is_glimmer"):
+            args.global_kv = plan["global_kv"]
+            args.swift = False
+            args.router_mode = None
+            args.gpu_expert_cache_mb = None
+            args.ple_table = None
+            args.ple_ram_mb = 0.0
+            args.preset = "auto"
+            args.cache_gb = None
             raw_drafter = plan["drafter"]
             if raw_drafter == "none":
                 args.drafter = False
@@ -1366,6 +1488,9 @@ class ModelLifecycleManager:
             if plan["is_nano"]:
                 nano_default = model_defaults_for_family("mistral5").default_context
                 ctx_override = min(self.state.settings.context_override, nano_default)
+            elif plan.get("is_glimmer"):
+                glimmer_default = model_defaults_for_family("glimmer").default_context
+                ctx_override = min(self.state.settings.context_override, glimmer_default)
             elif plan.get("is_mlx_lm"):
                 var = plan.get("variant")
                 fam = var.family if isinstance(var, MlxLmVariant) else "mlx_lm"
