@@ -42,7 +42,7 @@ from .kernels import (
     _qsa_live_kv_attention,
     _qsa_tree_attention,
     _run_q4_gdn_chunk_nax,
-    run_q4_hc_nax_q8,
+    run_q4_hc_nax,
 )
 from ..common.weight_codecs import bf12_exact_matmul
 from .linear import (
@@ -152,19 +152,21 @@ class Qwen4GatedResidualMLX:
             wq_u, sc_u, bi_u = self._up_q8
             b = self._hc_bits
             if self.use_combine:
+                # MLX uses a different Q6 reduction order on small batches.
+                # Fuse only the large prefill tiles that use the same K traversal.
+                rows = h_norm.size // 8192
                 if (
-                    b == 8
+                    ((b == 8 and rows >= 128) or (b == 6 and rows >= 1024))
                     and self._down_m == 256
                     and self.hc_count == 4
                     and self.hidden_size == 2048
                     and h_norm.dtype == mx.bfloat16
-                    and (h_norm.size // 8192) >= 128
                     and qmm_tile_rows.get() == 0
                     and mx.default_device() == mx.gpu
                     and _has_mpp()
                     and os.environ.get("LAMQ_QWEN4_NAX_HC", "1") != "0"
                 ):
-                    mixed, inj = run_q4_hc_nax_q8(h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u)
+                    mixed, inj = run_q4_hc_nax(h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u, bits=b)
                     return mixed, hyper_input, inj
                 mixed, inj = _hc_q_body_c(
                     h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u,

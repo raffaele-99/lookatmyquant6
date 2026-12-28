@@ -157,12 +157,7 @@ class Qwen4CacheMLX:
         self.ple_conv: dict[int, mx.array | None] = {}
 
         # Per-step state for speculative verification.
-        self._gdn_pending: int = 0
-        self._gdn_pending_slots: list[int] = []
-        self._gdn_write_half: int = 0
-        self._gdn_last_write_off: int = 0
-        self._gdn_last_deferred_write: bool = False
-        self._gdn_flush_fn: Any = None
+        self._reset_gdn_history()
         self.gdn_conv_hist: dict[int, list[mx.array] | mx.array | tuple[mx.array, mx.array]] = {}
         self.gdn_rec_hist: dict[int, list[mx.array]] = {}
         self.gdn_rec_rollback: dict[int, tuple] = {}
@@ -170,6 +165,14 @@ class Qwen4CacheMLX:
         self.qsa_raw_hist: dict[int, tuple[mx.array, mx.array]] = {}
         self.qsa_tree_hist: dict[int, tuple] = {}
         self.ple_ctx_hist: dict[int, np.ndarray | tuple[np.ndarray, np.ndarray]] = {}
+
+    def _reset_gdn_history(self) -> None:
+        self._gdn_pending: int = 0
+        self._gdn_pending_slots: list[int] = []
+        self._gdn_write_half: int = 0
+        self._gdn_last_write_off: int = 0
+        self._gdn_last_deferred_write: bool = False
+        self._gdn_flush_fn: Any = None
 
     def flush_deferred_gdn(self) -> None:
         """Materialise any deferred native GDN rollback steps into `self.gdn_rec`."""
@@ -491,8 +494,8 @@ class Qwen4CacheMLX:
         }
 
     def restore_state(self, snap: dict[str, Any]) -> None:
-        self._gdn_pending = 0
-        self._gdn_flush_fn = None
+        # A restored snapshot has no connection to the previous verification slots.
+        self._reset_gdn_history()
         self._native_owned = False
         self._native_aliased = True
         self._alloc_gen += 1

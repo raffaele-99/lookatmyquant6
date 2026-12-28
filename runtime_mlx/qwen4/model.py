@@ -101,6 +101,10 @@ def _prefill_ranges(length: int, step: int, block: int, dense_left: int):
     """Group complete blocks without crossing the dense-to-sparse attention transition."""
     full = length - length % block
     dense = min(full, max(0, dense_left // block * block))
+    # Large resident batches can process the last short projection block
+    # with its sparse neighbours. Keep the dense boundary and first PLE cap.
+    if step > 1024 and full > dense and dense >= dense_left:
+        full = length
     first = True
     for start, stop in ((0, dense), (dense, full)):
         i = start
@@ -665,11 +669,17 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             if spec_tree is not None
             else None
         )
-        # Pure Objective-C++ / Metal 4 single-CB decode path (T=1..8, zero extra weight RAM).
+        # A resident MTP prefill can return wide states for all 16 rows.
+        # Only the last row needs logits. Keep the split and full-logit limits.
+        wide_prefill = (
+            return_wide_hidden and not record_hist and aux_layer_ids is None
+            and logits_mode != "all" and not self.is_split
+        )
+        native_rows = 16 if wide_prefill else 8
         if (
             cache is not None
             and B == 1
-            and 1 <= T <= 8
+            and 1 <= T <= native_rows
             and tree_plan is None
             and position_ids_3d is None
             and delta == 0
@@ -1157,6 +1167,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         position_ids_3d: np.ndarray | None = None,
         rope_delta: int = 0,
         cancel_check: Callable[[], bool] | None = None,
+        _suffix_length: int = 0,
     ):
         """Append a prompt or suffix, returning its last-token logits and hidden state."""
         ids = np.asarray(prompt_ids, dtype=np.int64)
@@ -1220,6 +1231,20 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             wide = drafter is not None and drafter.needs_wide_hidden
             dflash_window_start = max(0, end - d_kv.ring_cap) if (is_dflash2 and d_kv is not None) else 0
             logits = h_cur = None
+            # Below the 64-row GDN prefill threshold, a cached MTP request can
+            # reuse the active decode queue. Keep the prefix chunk size for later turns.
+            native_mtp = (
+                eng is not None and wide and not is_dflash2 and ids.shape[0] == 1
+                and position_ids_3d is None and getattr(d_kv, "_streaming", False)
+                and getattr(d_kv, "live_kv_mode", "off") == "off"
+            )
+            native_suffix = (
+                native_mtp and not self.is_split and cache.live_kv_mode == "off"
+                and cache.seen_tokens > 0 and ids.shape[1] <= _suffix_length < 64
+                and image_embeds is None and inputs_embeds is None and not rope_delta and not cache.rope_delta
+            )
+            if native_suffix:
+                step = block = min(16, step)
             dense_left = self.config.indexer_budget - cache.seen_tokens
             ranges_list = list(_prefill_ranges(ids.shape[1], step, block, dense_left))
             active_cancel = cancel_check if cancel_check is not None else current_cancel_check()
@@ -1277,7 +1302,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     return_hidden=need_hidden,
                     ids_np=part,
                     logits_mode="last" if last and output_head else "none",
-                    final_norm_rows=block,
+                    final_norm_rows=0 if native_suffix else block,
                     pending_ple=pending_ple,
                     inputs_embeds=embeddings,
                     position_ids_3d=positions,
@@ -1311,6 +1336,10 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     if d_kv is not None:
                         if wide:
                             d_kv.rope_delta = cache.rope_delta
+                            # Finish the MLX head and KV writes before the single-row
+                            # MTP update switches to the native command queue.
+                            if native_mtp and not native_suffix and last and output_head and part.shape[1] == 1:
+                                cache.materialize(logits, h)
                         _prefill_drafter(drafter, d_kv, embeddings, h, block, positions)
                         d_kv.last_hidden = h_cur
                 pending = d_kv.pending_arrays() if d_kv is not None else ()

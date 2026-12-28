@@ -470,7 +470,8 @@ def _get_cert4p1_repack_kernel():
                 threadgroup float tg_mid[16];
                 if (g < 32u) tg_lut[g] = (float)lut32_f16[g];
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (g < 16u) tg_mid[g] = 0.5f * (tg_lut[g * 2u] + tg_lut[g * 2u + 1u]);
+                // Bound the actual FP16 midpoint used by both native tail filters.
+                if (g < 16u) tg_mid[g] = (float)(half)(0.5f * (tg_lut[g * 2u] + tg_lut[g * 2u + 1u]));
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 const device uint* p = codes_u32 + (ulong)row * 320ul + (ulong)g * 5ul;
@@ -486,7 +487,7 @@ def _get_cert4p1_repack_kernel():
                     (w4 >> 12u) & 31u, (w4 >> 17u) & 31u, (w4 >> 22u) & 31u, (w4 >> 27u) & 31u
                 };
                 uint lo = 0u;
-                float sq = 0.0f;
+                float2 sq = float2(0.0f);
                 device uint* dst_hi = hi4_u32 + (ulong)row * 256ul + (ulong)g * 4ul;
                 #pragma unroll
                 for (uint q = 0u; q < 4u; ++q) {
@@ -498,19 +499,26 @@ def _get_cert4p1_repack_kernel():
                         uint h4 = v >> 1u;
                         h_word |= (h4 << (i * 4u));
                         lo |= ((v & 1u) << idx);
-                        float diff = tg_lut[v] - tg_mid[h4];
-                        sq = fma(diff, diff, sq);
+                        const float2 terms(tg_lut[v] - tg_mid[h4], tg_mid[h4]);
+                        sq = fma(terms, terms, sq);
                     }
                     dst_hi[q] = h_word;
                 }
                 lo1_u32[(ulong)row * 64ul + g] = lo;
-                float s_sg = simd_sum(sq);
-                threadgroup float red[2];
+                float2 s_sg = simd_sum(sq);
+                threadgroup float2 red[2];
                 if ((g & 31u) == 0u) red[g >> 5u] = s_sg;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (g == 0u) {
-                    float r2 = sqrt(red[0] + red[1]) * abs((float)scales_f16[row]) * 1.002f;
-                    r2_f16[row] = (half)r2;
+                    // Bound the difference between two FP32 dot products.
+                    // Each 2048-term sum has relative error below 0.00013
+                    // times the sum of absolute products. Allow for both
+                    // sums even when the midpoint residual is zero.
+                    const float2 norms = sqrt(red[0] + red[1]);
+                    const float radius = (1.002f * norms.x + 0.00026f * norms.y) * abs((float)scales_f16[row]);
+                    half bound = half(radius);
+                    if (float(bound) < radius) bound = as_type<half>(ushort(as_type<ushort>(bound) + 1u));
+                    r2_f16[row] = bound;
                 }
             """,
         )
@@ -573,7 +581,7 @@ def _get_cert4p1_full_kernel():
 
 
 class Cert4p1TailMLX:
-    """In-place 4+1 bitplane split of Qwen4 `lm5` tail buckets (`b8..b11`, 231,660 rows, 0 B extra weight RAM)."""
+    """In-place 4+1 bitplane split of Qwen4 `lm5` tail buckets (`b7..b11`, 239,852 rows, 0 B extra weight RAM)."""
 
     def __init__(
         self,
@@ -619,7 +627,63 @@ class Cert4p1TailMLX:
         self.mat_ends = mx.array(ends, dtype=mx.uint32)
         self.top_to_vocab = mx.array(full_order[:prefix_rows].astype(np.int32), dtype=mx.int32)
         self.tail_to_vocab = mx.array(full_order[prefix_rows:].astype(np.int32), dtype=mx.int32)
+
+        # O(1) CPU-only vocab_id -> (tail_row, mat_idx) tables (0 B GPU weight RAM) for prompt-active MTP DraftHead.
+        v_tot = int(full_order.size)
+        self.vocab_to_tail_row = np.full(v_tot, -1, dtype=np.int32)
+        self.vocab_to_tail_mat = np.full(v_tot, 0xFF, dtype=np.uint8)
+        tail_order = full_order[prefix_rows:]
+        if tail_order.size > 0:
+            self.vocab_to_tail_row[tail_order] = np.arange(self.total_rows, dtype=np.int32)
+            row_off = 0
+            for mi, m_b in enumerate(self.mat_rows):
+                self.vocab_to_tail_mat[tail_order[row_off : row_off + m_b]] = np.uint8(mi)
+                row_off += m_b
+
         mx.eval(self.lut32, self.s_in, self.scales, self.hi4, self.lo1, self.r2_norm, self.mat_ends, self.top_to_vocab, self.tail_to_vocab)
+
+    def lookup_tail_entry(self, tok_id: int, *, min_mat: int = 0) -> tuple[int, int] | None:
+        """O(1) lookup returning `(tail_row, mat_idx)` if `tok_id` is in tail buckets `>= min_mat`, else `None`."""
+        tid = int(tok_id)
+        if tid < 0 or tid >= int(self.vocab_to_tail_mat.size):
+            return None
+        mi = int(self.vocab_to_tail_mat[tid])
+        if mi == 0xFF or mi < int(min_mat):
+            return None
+        return int(self.vocab_to_tail_row[tid]), mi
+
+    def build_prompt_tail_cands(
+        self,
+        token_ids: list[int] | np.ndarray,
+        *,
+        min_mat: int = 1,
+        max_cands: int = 2048,
+    ) -> tuple[np.ndarray, set[int]]:
+        """Build sorted `uint32[N, 2]` `(tail_row, 1u | (mi << 16))` candidates for unique tail tokens (`< 0.1 ms`)."""
+        if max_cands <= 0 or len(token_ids) == 0:
+            return np.empty((0, 2), dtype=np.uint32), set()
+        arr = np.asarray(token_ids, dtype=np.int64)
+        v_tot = int(self.vocab_to_tail_mat.size)
+        valid = arr[(arr >= 0) & (arr < v_tot)]
+        if valid.size == 0:
+            return np.empty((0, 2), dtype=np.uint32), set()
+        mats = self.vocab_to_tail_mat[valid]
+        keep = (mats != 0xFF) & (mats >= int(min_mat))
+        if not np.any(keep):
+            return np.empty((0, 2), dtype=np.uint32), set()
+        uniq_ids = np.unique(valid[keep])
+        rows = self.vocab_to_tail_row[uniq_ids].astype(np.uint32)
+        u_mats = self.vocab_to_tail_mat[uniq_ids].astype(np.uint32)
+        order = np.argsort(rows, kind="mergesort")
+        if order.size > max_cands:
+            order = order[:max_cands]
+        rows = rows[order]
+        u_mats = u_mats[order]
+        kept_ids = uniq_ids[order]
+        cands = np.empty((int(rows.size), 2), dtype=np.uint32)
+        cands[:, 0] = rows
+        cands[:, 1] = np.uint32(1) | (u_mats << np.uint32(16))
+        return cands, set(int(x) for x in kept_ids.tolist())
 
     def matmul_rotated_f16(self, x_rot_f16: mx.array, T: int, n_mats: int | None = None) -> mx.array:
         """Exact 5-bit FP32 logits for the first `n_mats` tail buckets (`x_rot_f16: [n_mats, T, 2048]`)."""
@@ -648,6 +712,7 @@ class PackedQwen4LMHeadMLX:
         self._repacked_q: tuple[mx.array, mx.array, mx.array, int] | None = None
         self._pre_q6: Any = None
         self._cert4p1: Cert4p1TailMLX | None = None
+        self._cert4p1_start_bucket: int | None = None
         st = mx.load(str(packed_dir / "head_packed.safetensors"))
         self.buckets: list[dict[str, Any]] = []
         order_parts = []
@@ -705,9 +770,9 @@ class PackedQwen4LMHeadMLX:
             self._fast_groups = []
             return
 
-        # Certified 4+1 in-place bitplane split on `lm5` tail buckets (`b8..b11`, 0 B extra weight RAM!):
-        # Keeps buckets `b0..b7` (top 16,660 tokens, 25.6 MB) in exact `DenseStage` and splits tail `lm5`
-        # buckets into coalesced 4-bit `hi4` + 1-bit `lo1` + FP16 `r2_norm` (+0.44 MB).
+        # Certified 4+1 in-place bitplane split on `lm5` tail buckets (`b7..b11`, 0 B extra weight RAM!):
+        # Keeps buckets `b0..b6` (top 8,468 tokens, 14.1 MB Q6 prefix) in exact `DenseStage`/`pre_q6` and splits
+        # tail `lm5` buckets into coalesced 4-bit `hi4` + 1-bit `lo1` + FP16 `r2_norm` (+0.46 MB, -13.6 MB net RAM).
         # Pure MLX runs unpruned `T=1`-per-TG tail passes, so default ON only when native Metal 4 is enabled.
         _cert_env = os.environ.get("LAMQ_QWEN4_CERT4P1")
         if _cert_env is None:
@@ -716,18 +781,31 @@ class PackedQwen4LMHeadMLX:
             _cert_want = native_metal_enabled()
         else:
             _cert_want = _cert_env.strip().lower() not in ("0", "false", "no", "off")
+        _cert_start_env = os.environ.get("LAMQ_QWEN4_CERT4P1_START_BUCKET")
+        if _cert_start_env is not None and _cert_start_env.strip() != "":
+            cert_start = int(_cert_start_env)
+        elif (
+            len(self.buckets) > 8
+            and self.buckets[7]["fmt"] == "lm5"
+            and "lut" not in self.buckets[7]
+        ):
+            cert_start = 7
+        else:
+            cert_start = 8
         use_cert4p1 = (
             _cert_want
             and mx.default_device() == mx.gpu
             and self.D == 2048
-            and len(self.buckets) >= 9
+            and 2 <= cert_start < len(self.buckets)
+            and (len(self.buckets) - cert_start) <= 8
             and self.buckets[0]["fmt"] == "fp16"
             and all(_can_use_dense_stage_mx(b["fmt"], self.D) for b in self.buckets[1:])
-            and all(b["fmt"] == "lm5" and "lut" not in b for b in self.buckets[8:])
+            and all(b["fmt"] == "lm5" and "lut" not in b for b in self.buckets[cert_start:])
             and "lm5" in luts
         )
-        prefix_buckets = self.buckets[:8] if use_cert4p1 else self.buckets
-        tail_buckets = self.buckets[8:] if use_cert4p1 else []
+        self._cert4p1_start_bucket = cert_start if use_cert4p1 else None
+        prefix_buckets = self.buckets[:cert_start] if use_cert4p1 else self.buckets
+        tail_buckets = self.buckets[cert_start:] if use_cert4p1 else []
 
         # Fuse ALL contiguous eligible quantized prefix buckets into ONE Metal 4 DenseStage launch!
         self._fast_groups: list[dict[str, Any]] = []
@@ -842,6 +920,24 @@ class PackedQwen4LMHeadMLX:
     @property
     def draft_vocab_ids_np(self) -> np.ndarray | None:
         return self._draft_ids_np if self.can_draft_vocab else None
+
+    def lookup_cert4p1_tail(self, tok_id: int, *, min_mat: int = 0) -> tuple[int, int] | None:
+        """O(1) vocab ID -> `(tail_row, mat_idx)` lookup when `Cert4p1` tail is active."""
+        if self._cert4p1 is None:
+            return None
+        return self._cert4p1.lookup_tail_entry(tok_id, min_mat=min_mat)
+
+    def build_prompt_tail_cands(
+        self,
+        token_ids: list[int] | np.ndarray,
+        *,
+        min_mat: int = 1,
+        max_cands: int = 2048,
+    ) -> tuple[np.ndarray, set[int]]:
+        """Build sorted `uint32[N, 2]` prompt-active `Cert4p1` tail candidates (empty if `Cert4p1` inactive)."""
+        if self._cert4p1 is None:
+            return np.empty((0, 2), dtype=np.uint32), set()
+        return self._cert4p1.build_prompt_tail_cands(token_ids, min_mat=min_mat, max_cands=max_cands)
 
     def _rht2048_multi(self, x2: mx.array, s_mat: mx.array, T: int) -> mx.array:
         nm = int(s_mat.shape[0])

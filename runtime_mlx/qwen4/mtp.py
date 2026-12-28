@@ -297,8 +297,6 @@ class Qwen4NativeMTPMLX:
             if q_bits < 8:
                 self._repack_layer_dense_to_bits(q_bits)
         self.kv_mode = _default_mtp_kv_mode(self.config)
-        if hasattr(target, "get_draft_embed_cache"):
-            target.get_draft_embed_cache()
 
     def _repack_layer_dense_to_bits(self, q_bits: int) -> None:
         """Re-quantize MTP-only dense layer weights to Q6_G64/Q4_G64 so the 1-layer drafter stays hot in SLC."""

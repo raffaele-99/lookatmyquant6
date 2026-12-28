@@ -411,6 +411,15 @@ DEF_Q6_SPLITK_KERNEL(5)
 DEF_Q6_SPLITK_KERNEL(6)
 DEF_Q6_SPLITK_KERNEL(7)
 DEF_Q6_SPLITK_KERNEL(8)
+// Narrow outputs with long input vectors reuse one weight pass for a full verification batch.
+DEF_Q6_SPLITK_KERNEL(9)
+DEF_Q6_SPLITK_KERNEL(10)
+DEF_Q6_SPLITK_KERNEL(11)
+DEF_Q6_SPLITK_KERNEL(12)
+DEF_Q6_SPLITK_KERNEL(13)
+DEF_Q6_SPLITK_KERNEL(14)
+DEF_Q6_SPLITK_KERNEL(15)
+DEF_Q6_SPLITK_KERNEL(16)
 
 // Q6_G64 LM-Head Prefix GEMV/GEMM writing FP32 logits [T, M] directly (eliminates 7x RHT + DenseStage + barrier!).
 template <uint TT>
@@ -527,13 +536,11 @@ inline void unpack_q5_16h(
     const device uint* wp, uint half_idx,
     thread half4 &h0, thread half4 &h1, thread half4 &h2, thread half4 &h3
 ) {
-    const uint wi = (half_idx >> 1u) * 5u + ((half_idx & 1u) * 2u);
-    uint v0 = wp[wi], v1 = wp[wi + 1u], v2 = wp[wi + 2u];
-    if (half_idx & 1u) {
-        v0 = (v0 >> 16u) | (v1 << 16u);
-        v1 = (v1 >> 16u) | (v2 << 16u);
-        v2 = v2 >> 16u;
-    }
+    // Sixteen Q5 weights span five aligned halfwords. Read only this lane's block.
+    const device ushort* w16 = ((const device ushort*)wp) + 5u * half_idx;
+    const uint v0 = uint(w16[0]) | (uint(w16[1]) << 16u);
+    const uint v1 = uint(w16[2]) | (uint(w16[3]) << 16u);
+    const uint v2 = uint(w16[4]);
     h0 = half4((half)(v0 & 31u), (half)((v0 >> 5u) & 31u), (half)((v0 >> 10u) & 31u), (half)((v0 >> 15u) & 31u));
     h1 = half4((half)((v0 >> 20u) & 31u), (half)((v0 >> 25u) & 31u), (half)((v0 >> 30u) | ((v1 & 7u) << 2u)), (half)((v1 >> 3u) & 31u));
     h2 = half4((half)((v1 >> 8u) & 31u), (half)((v1 >> 13u) & 31u), (half)((v1 >> 18u) & 31u), (half)((v1 >> 23u) & 31u));
@@ -3490,8 +3497,17 @@ inline void impl_nax_quant_bn32_gemm(
                 : bfloat4(0.0bf);
         }
         threadgroup bfloat4* dst = (threadgroup bfloat4*)(tg_w[0] + local_row * 64u + q_c * 16u);
+        uint w0_0 = valid_r ? row_wq[0] : 0u;
+        uint w1_0 = valid_r ? row_wq[1] : 0u;
+        uint w2_0 = 0u;
+        if constexpr (BITS == 5u) {
+            const uint sh0 = simd_shuffle_down(w0_0, 1u);
+            w2_0 = (valid_r && (q_c & 1u) != 0u) ? row_wq[2] : sh0;
+        } else {
+            w2_0 = valid_r ? row_wq[2] : 0u;
+        }
         if (valid_r) {
-            unpack_w(row_wq[0], row_wq[1], row_wq[2], (float)row_sc[0], (float)row_bi[0], dst);
+            unpack_w(w0_0, w1_0, w2_0, (float)row_sc[0], (float)row_bi[0], dst);
         } else {
             dst[0] = bfloat4(0.0bf); dst[1] = bfloat4(0.0bf); dst[2] = bfloat4(0.0bf); dst[3] = bfloat4(0.0bf);
         }
@@ -3512,7 +3528,16 @@ inline void impl_nax_quant_bn32_gemm(
         uint w0 = 0u, w1 = 0u, w2 = 0u;
         if (valid_r) {
             const device uint* wp = row_wq + g * g_stride;
-            w0 = wp[0]; w1 = wp[1]; w2 = wp[2];
+            w0 = wp[0]; w1 = wp[1];
+            if constexpr (BITS == 6u) {
+                w2 = wp[2];
+            } else if ((q_c & 1u) != 0u) {
+                w2 = wp[2];
+            }
+        }
+        if constexpr (BITS == 5u) {
+            const uint sh = simd_shuffle_down(w0, 1u);
+            if ((q_c & 1u) == 0u) w2 = sh;
         }
         x_t_t tX0(tg_x[cur], x_ext_t(), str_t{1, 64}), tX1(tg_x[cur] + 32, x_ext_t(), str_t{1, 64});
         w_t_t tW0(tg_w[cur], w_ext_t(), str_t{1, 64}), tW1(tg_w[cur] + 32, w_ext_t(), str_t{1, 64});

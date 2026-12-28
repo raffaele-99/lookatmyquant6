@@ -21,6 +21,7 @@ from ..common.speculative import (
     DraftConfidencePolicy,
     DraftConfidencePolicy as _DEFAULT_DRAFT_CONFIDENCE_POLICY,
     SpecTree,
+    VerifyCostProfile,
     build_dfs_tree,
     calibrated_sampling_accept,
     calibrated_sampling_step_accept,
@@ -128,18 +129,40 @@ def _draw_uniforms_np(n: int, key: mx.array | None) -> np.ndarray:
 class _UniformBuffer:
     """Batched uniform float32 stream (64 draws per CPU sync -> eliminates per-step mx.eval!)."""
 
-    __slots__ = ("_next_key", "_buf", "_pos")
+    __slots__ = ("_next_key", "_buf", "_pos", "_pending")
 
     def __init__(self, next_key: Callable[[], mx.array | None] | None):
         self._next_key = next_key
         self._buf = np.empty((0,), dtype=np.float32)
         self._pos = 0
+        self._pending: np.ndarray | None = None
+
+    def _block(self, n: int) -> np.ndarray:
+        key = self._next_key() if self._next_key is not None else None
+        return _draw_uniforms_np(n, key)
 
     def _refill(self, min_n: int = 64) -> None:
-        n = max(64, int(min_n))
-        key = self._next_key() if self._next_key is not None else None
-        self._buf = _draw_uniforms_np(n, key)
+        if self._pending is None:
+            self._buf = self._block(max(64, min_n))
+        elif min_n <= self._pending.size:
+            self._buf = self._pending
+        else:
+            self._buf = np.concatenate((self._pending, self._block(min_n - self._pending.size)))
+        self._pending = None
         self._pos = 0
+
+    def peek_n(self, n: int) -> np.ndarray:
+        """Read the next n individual draws. Only consume proposals that reach the policy."""
+        if not 0 <= n <= 64:
+            raise ValueError("A speculative batch must fit in one uniform block")
+        if self._pos == self._buf.size:
+            self._refill()
+        end = self._pos + n
+        if end <= self._buf.size:
+            return self._buf[self._pos:end]
+        if self._pending is None:
+            self._pending = self._block(64)
+        return np.concatenate((self._buf[self._pos:], self._pending[:end - self._buf.size]))
 
     def draw_one(self) -> float:
         if self._pos >= int(self._buf.size):
@@ -186,6 +209,149 @@ def _draw_without_repl_sparse(
             chosen = item
             break
     return chosen
+
+
+def _build_sampled_graft_native_q(
+    p0_sel: float,
+    q0_row: tuple[int, np.ndarray, np.ndarray],
+    grafted: list[int],
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray, np.ndarray]:
+    """Build exact Leviathan `native_q` for sampled graft: step 0 uses MTP's sparse `q_0`, steps 1..m use singleton `1.0`."""
+    k_g = len(grafted)
+    qc0, qid0, qpr0 = q0_row
+    qc0_i = int(qc0)
+    q_stride = max(1, qc0_i)
+    q_sel = np.ones(k_g, dtype=np.float32)
+    q_sel[0] = float(p0_sel)
+    q_cnt = np.ones(k_g, dtype=np.uint32)
+    q_cnt[0] = qc0_i
+    q_ids_2d = np.zeros((k_g, q_stride), dtype=np.uint32)
+    q_prs_2d = np.zeros((k_g, q_stride), dtype=np.float32)
+    if qc0_i > 0:
+        q_ids_2d[0, :qc0_i] = qid0[:qc0_i]
+        q_prs_2d[0, :qc0_i] = qpr0[:qc0_i]
+    for idx_g in range(1, k_g):
+        q_ids_2d[idx_g, 0] = int(grafted[idx_g])
+        q_prs_2d[idx_g, 0] = 1.0
+    return q_sel, q_cnt, q_stride, q_ids_2d, q_prs_2d
+
+
+class _PromptTailCandTracker:
+    """Per-request O(1) tracker of unique prompt + output tokens in `Cert4p1` tail buckets (`<= 2048` rows, 16 KB)."""
+
+    _NEXT_ID = 0
+    __slots__ = ("_tail", "min_mat", "max_cands", "_buf", "_count", "_seen", "version", "tracker_id")
+
+    def __init__(self, cert4p1_tail: Any, prompt_ids: list[int], *, min_mat: int = 1, max_cands: int = 2048):
+        _PromptTailCandTracker._NEXT_ID += 1
+        self.tracker_id = _PromptTailCandTracker._NEXT_ID
+        self._tail = cert4p1_tail
+        self.min_mat = int(min_mat)
+        self.max_cands = int(max_cands)
+        self._buf = np.empty((self.max_cands, 2), dtype=np.uint32)
+        cands, seen = cert4p1_tail.build_prompt_tail_cands(prompt_ids, min_mat=self.min_mat, max_cands=self.max_cands)
+        n = int(cands.shape[0])
+        if n > 0:
+            self._buf[:n] = cands
+        self._count = n
+        self._seen = seen
+        self.version = 1
+
+    def push(self, token_ids: list[int]) -> None:
+        if self._count >= self.max_cands:
+            return
+        added = False
+        for tid in token_ids:
+            t_int = int(tid)
+            if t_int in self._seen:
+                continue
+            hit = self._tail.lookup_tail_entry(t_int, min_mat=self.min_mat)
+            if hit is None:
+                continue
+            row, mi = hit
+            self._buf[self._count, 0] = np.uint32(row)
+            self._buf[self._count, 1] = np.uint32(1 | (mi << 16))
+            self._count += 1
+            self._seen.add(t_int)
+            added = True
+            if self._count >= self.max_cands:
+                break
+        if added:
+            self.version += 1
+
+    def active_view(self) -> np.ndarray:
+        return self._buf[: self._count]
+
+
+# Marginal M6 verification costs for widths 2 through 10 at 4K context.
+# Kernel tile changes make the fourth row cheaper than the fifth.
+_MTP_COST = VerifyCostProfile(
+    draft_ms=1.0,
+    marginal_ms=3.2,
+    increments_ms=(3.1, 2.6, 2.5, 3.7, 3.6, 3.2, 3.4, 2.9, 2.7),
+)
+
+
+class _SampledMTPPolicy(DinkelbachStoppingPolicy):
+    """Estimate survival of a resident MTP prefix separately from its exact proposal probabilities."""
+
+    @staticmethod
+    def step_accept(p_selected: float, depth: int) -> float:
+        # Near-point masses survive deeper drafts more often than ambiguous choices.
+        # Keep this estimate and expected_next_accept in sync with q4_mtp_chain_gate_f32.
+        if p_selected >= 0.999:
+            return 0.96 - 0.015 * min(depth, 5)
+        return 0.40 + 0.40 * p_selected - 0.06 * min(depth, 4)
+
+    def expected_next_accept(self, step_done: int, q_cur: float) -> float:
+        return (0.80 if q_cur > 0.85 else 0.66) - 0.02 * min(step_done - 1, 4)
+
+    def verify_width(self, probabilities: np.ndarray, uniforms: np.ndarray) -> int:
+        """Stop before a costly successor row while still verifying the current proposal."""
+        reach = 1.0
+        for j, (q, u) in enumerate(zip(probabilities, uniforms)):
+            p = float(q)
+            # Smaller acceptance draws favour a match. This estimate only controls
+            # *later* rows. Never omit the proposal whose draw we just inspected.
+            adjustment = (0.10 if p >= 0.999 else 0.30) * (0.5 - float(u))
+            reach *= min(1.0, max(0.05, self.step_accept(p, j) + adjustment))
+            if reach < self.tau_bonus(j + 1):
+                return j + 1
+        return len(probabilities) + 1
+
+
+def _build_mtp_chain_gate_cfg(
+    confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None,
+    eos_ids: set[int] | None,
+    k_max: int,
+) -> dict[str, Any] | None:
+    """Precompute exact GPU-side Dinkelbach + EOS early-exit parameters for single-CB `mtp_chain_sample`."""
+    if not isinstance(confidence_policy, DinkelbachStoppingPolicy):
+        return None
+    n_steps = min(16, max(1, int(k_max)))
+    tau_step = [0.0] * 16
+    rho_next = [1.0] * 16
+    ood = confidence_policy._ood_rho
+    for s in range(n_steps):
+        step_done = s + 1
+        tau_s = float(confidence_policy.tau_chain(step_done))
+        if step_done < confidence_policy.base_steps and confidence_policy.early_exit_scale != 1.0:
+            tau_s *= float(confidence_policy.early_exit_scale)
+        tau_step[s] = tau_s
+        rho_next[s] = float(ood[min(step_done, len(ood) - 1)])
+    eos_list = [int(t) for t in sorted(eos_ids) if int(t) >= 0] if eos_ids else []
+    if len(eos_list) > 8:
+        return None
+    return {
+        "enabled": True,
+        "use_cal_samp": bool(confidence_policy.sampling_mode),
+        "resident_sampling": isinstance(confidence_policy, _SampledMTPPolicy),
+        "eos_ids": eos_list,
+        "ema_step_acc": float(confidence_policy._ema_step_acc),
+        "cal": float(confidence_policy.acceptance_cal if confidence_policy._in_cold_low_al_storm else 1.0),
+        "tau_step": tau_step,
+        "rho_next": rho_next,
+    }
 
 
 def _draft_vocab_id_map(model: "Qwen4MLXModel", draft_cache: tuple[mx.array, dict[int, int]] | None) -> dict[int, int] | None:
@@ -411,16 +577,27 @@ def _draft_block_native_mtp(
     ple_pref: _PLEPrefetcher | None = None,
     ple_ctx_after_anchor: np.ndarray | None = None,
     fused_sync: tuple[Any, int, int, int, list[int] | None, list[int], list[int], np.ndarray | None, mx.array | None] | None = None,
+    prompt_tail_tracker: _PromptTailCandTracker | None = None,
 ):
     """ZERO-MLX single-CB Native Metal 4 MTP drafting (greedy AND temp > 0 GPU sampling + SpecTree)."""
+    _set_pt = getattr(nat_eng, "set_mtp_prompt_tail_cands", None)
+    if _set_pt is not None:
+        if prompt_tail_tracker is not None:
+            _set_pt(
+                prompt_tail_tracker.active_view(),
+                version=prompt_tail_tracker.version,
+                owner_id=prompt_tail_tracker.tracker_id,
+            )
+        else:
+            _set_pt(None, version=0, owner_id=0)
     d_vids_np = model.lm_head.draft_vocab_ids_np
     assert d_vids_np is not None
     d_vids_u32 = getattr(model.lm_head, "_draft_vocab_ids_u32", None)
     if d_vids_u32 is None or len(d_vids_u32) != len(d_vids_np):
         d_vids_u32 = np.ascontiguousarray(d_vids_np, dtype=np.uint32)
         model.lm_head._draft_vocab_ids_u32 = d_vids_u32
-    draft_cache = model.get_draft_embed_cache() if model.embed._gpu_dense is None else None
-    id_map = _draft_vocab_id_map(model, draft_cache)
+    # Native MTP reads embeddings from the target. Lookups only need the ID map.
+    id_map = _draft_vocab_id_map(model, None) if lookup_cands or short_cand is not None else None
     rope_delta = int(getattr(d_kv, "rope_delta", 0))
     can_1cb_mtp_samp = bool(sampling and getattr(nat_eng, "_has_cert4p1", False) and 1 <= int(top_k) <= 64 and float(temp) > 0.0)
     want_greedy_tree = bool(allow_tree and (not sampling) and remaining >= 2)
@@ -450,6 +627,7 @@ def _draft_block_native_mtp(
         "native_q": None,
         "tree_q_by_node": None,
         "tree_child_order": None,
+        "tree_det_nodes": None,
     }
 
     valid_lookup: list[tuple[int, int, list[int], float, int]] = []
@@ -473,25 +651,37 @@ def _draft_block_native_mtp(
     draft_ids: list[int] = []
     step0_top2: tuple[int, float] | None = None
     hedge_cand: tuple[int, int, list[int]] | None = None
+    samp_graft_p0 = float(os.environ.get("LAMQ_QWEN4_SAMP_GRAFT_P0", "0.80"))
+    samp_graft_min_len = int(os.environ.get("LAMQ_QWEN4_SAMP_GRAFT_MIN_LEN", "7"))
 
     def _try_graft_nat(tok0_int: int, p0: float) -> list[int] | None:
         if (
             lookup_obj is None
             or graft_limit <= 0
             or remaining < 2
-            or p0 < 0.55
             or (eos_ids is not None and tok0_int in eos_ids)
         ):
             return None
-        g_lim = min(graft_limit, remaining - 1)
-        g_len, g_ep, g_span = lookup_obj.propose_graft(tok0_int, g_lim, min_len=5)
-        if g_len < 5 or not g_span:
+        min_p0 = samp_graft_p0 if sampling else 0.55
+        if p0 < min_p0:
             return None
+        g_min_len = samp_graft_min_len if sampling else 5
+        g_lim = min(6 if sampling else graft_limit, remaining - 1)
+        if g_lim < 1:
+            return None
+        g_len, g_ep, g_span = lookup_obj.propose_graft(tok0_int, g_lim, min_len=g_min_len)
+        if g_len < g_min_len or not g_span:
+            return None
+        if sampling:
+            g_cap = 6 if g_len >= 10 else 5
+            g_span = g_span[: min(len(g_span), g_cap, remaining - 1)]
         if eos_ids is not None:
             for idx_e, gt in enumerate(g_span):
                 if gt in eos_ids:
                     g_span = g_span[: idx_e + 1]
                     break
+        if not g_span:
+            return None
         meta["graft_accepted"] = True
         meta["chosen_ep"] = g_ep
         meta["chosen_mlen"] = g_len
@@ -502,6 +692,53 @@ def _draft_block_native_mtp(
             return None
         if hedge_cand is not None:
             h_mlen, h_ep, h_span = hedge_cand
+            if sampling:
+                if len(nat_q_rows) != len(cur_draft_ids):
+                    return None
+                tree_cap = (
+                    8
+                    if model.is_split
+                    else min(16, max(4, int(os.environ.get("LAMQ_QWEN4_STREE_MAX_N", "12"))))
+                )
+                lu_cap = min(len(h_span), max(1, tree_cap - 1 - len(cur_draft_ids)), remaining)
+                lu_br = h_span[:lu_cap]
+                if lu_br and lu_br[0] != cur_draft_ids[0]:
+                    tree = build_dfs_tree(next_id, [cur_draft_ids, lu_br])
+                    if tree.size <= tree_cap and tree.max_stack <= 4:
+                        node_pfx: list[tuple[int, ...]] = [()] * tree.size
+                        for u in range(1, tree.size):
+                            node_pfx[u] = node_pfx[tree.parents[u]] + (int(tree.tokens[u]),)
+                        mtp_pfx_q: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
+                        for step_u in range(len(cur_draft_ids)):
+                            _, qid_u, qpr_u = nat_q_rows[step_u]
+                            mtp_pfx_q[tuple(cur_draft_ids[:step_u])] = (qid_u, qpr_u)
+                        mtp_root_tok = int(cur_draft_ids[0])
+                        lu_root_tok = int(lu_br[0])
+                        det_nodes = {u for u in range(1, tree.size) if node_pfx[u][0] == lu_root_tok}
+                        q_by_node: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+                        ch_order_by_node: dict[int, list[int]] = {}
+                        for u in range(tree.size):
+                            if not tree.children[u]:
+                                continue
+                            pfx_u = node_pfx[u]
+                            if u == 0:
+                                tok_to_c = {int(tree.tokens[c]): int(c) for c in tree.children[0]}
+                                ch_order_by_node[0] = [tok_to_c[mtp_root_tok], tok_to_c[lu_root_tok]]
+                                q_by_node[0] = mtp_pfx_q[()]
+                            else:
+                                ch_order_by_node[u] = [int(c) for c in tree.children[u]]
+                                if pfx_u in mtp_pfx_q:
+                                    q_by_node[u] = mtp_pfx_q[pfx_u]
+                        meta["spec_tree"] = tree
+                        meta["tree_kind"] = "hedge"
+                        meta["chosen_mlen"] = h_mlen
+                        meta["chosen_ep"] = h_ep
+                        meta["hedge_lookup_branch"] = lu_br
+                        meta["tree_q_by_node"] = q_by_node
+                        meta["tree_child_order"] = ch_order_by_node
+                        meta["tree_det_nodes"] = det_nodes
+                        return list(tree.tokens[1:])
+                return None
             lu_cap = min(len(h_span), max(1, 7 - 1 - len(cur_draft_ids)), remaining)
             lu_br = h_span[:lu_cap]
             if lu_br and lu_br[0] != cur_draft_ids[0]:
@@ -539,135 +776,59 @@ def _draft_block_native_mtp(
     h_0_u16: np.ndarray | None = None
     d_anchor_pos: int | None = None
     has_j0_lookup = bool(valid_lookup or (short_cand is not None and short_local_idx is not None))
-    # 1-CB Zero-Sync Autoregressive Chained MTP (Stage 1: k_base in 1 CB + optional Stage 2 extension in 1 CB!).
-    # Eliminates 3-6 Metal CB commit/wait roundtrips per round while preserving per-step verify pruning!
-    can_chain_mtp_samp = (
+    # A chain supplies rows to the same policy as individual steps. A chunk
+    # boundary cannot decide K. Never condition a graft on a later random draw.
+    chain = (
         can_1cb_mtp_samp
         and not has_j0_lookup
         and not want_sampled_tree
         and nat_eng.has_gpu_embed
-        and k_max >= 2
+        and 2 <= k_max <= 15
         and os.environ.get("LAMQ_QWEN4_MTP_CHAIN", "0") != "0"
     )
-    if can_chain_mtp_samp:
-        use_cal_samp = isinstance(confidence_policy, DinkelbachStoppingPolicy) and confidence_policy.sampling_mode
-        k_s1 = min(max(2, int(os.environ.get("LAMQ_QWEN4_MTP_CHAIN_BASE", str(k_base)))), k_max)
-        u_s1 = [draw_u() for _ in range(k_s1)]
-        c_toks, c_prs, c_qcs, c_qids, c_qprs = nat_eng.mtp_chain_sample(
-            d_kv,
-            tok_id=t_d,
-            chain_len=k_s1,
-            u_vals=u_s1,
-            row_off=(h_cur_io_row or 0),
-            h_wide_mx=(None if h_cur_io_row is not None else h_cur),
-            rope_delta=rope_delta,
-            logits_mode=2,
-            temp=temp, top_p=top_p, top_k=top_k,
-            save_anchor_after_0=(k_max > 1),
-            fused_sync=fused_sync,
+    if chain:
+        if u_buf is None:
+            u_buf = _UniformBuffer(next_key)
+        gate = (
+            _build_mtp_chain_gate_cfg(confidence_policy, eos_ids, k_max)
+            if getattr(nat_eng, "has_mtp_chain_gate", False)
+            else None
         )
-        meta["steps_run"] += len(c_toks)
-        hit_eos_ch = False
-        want_ext = (len(c_toks) == k_s1) and (k_s1 < k_max)
-        for ci in range(len(c_toks)):
-            ti = c_toks[ci]
-            pi = c_prs[ci]
-            qci = c_qcs[ci]
-            qidi = c_qids[ci]
-            qpri = c_qprs[ci]
-            draft_ids.append(ti)
-            nat_q_sel.append(pi)
-            nat_q_rows.append((qci, qidi, qpri))
-            q_top1_i = float(qpri[0]) if qci > 0 else float(pi)
-            s_acc = calibrated_sampling_step_accept(pi) if use_cal_samp else q_top1_i
-            cum_conf_val *= s_acc
-            if eos_ids is not None and ti in eos_ids:
-                hit_eos_ch = True
-                want_ext = False
-                break
-            if ci == 0 and hedge_cand is None and q_top1_i >= 0.72:
-                grafted = _try_graft_nat(ti, q_top1_i)
-                if grafted is not None:
-                    if ple_pref is not None and ple_cur_ctx is not None:
-                        ple_pref.submit_span(ple_cur_ctx, grafted)
-                    return grafted, None, [], [], None, meta
-            if confidence_policy is not None:
-                if not confidence_policy.should_continue_step(ci + 1, s_acc, cum_conf_val, remaining):
-                    if ci + 1 < k_s1:
-                        meta["early_exit"] = True
-                    want_ext = False
-                    break
-        if want_ext and confidence_policy is not None and not hit_eos_ch and draft_ids:
-            rem_ext = min(k_max - len(draft_ids), remaining - len(draft_ids))
-            if rem_ext > 0:
-                dink_p = confidence_policy if isinstance(confidence_policy, DinkelbachStoppingPolicy) else None
-                tau_ext = dink_p.tau_chain(len(draft_ids)) if dink_p is not None else 0.34
-                # Predict how many additional steps clear tau_ext in ONE Stage-2 CB (0.38 ms/step),
-                # then trim any trailing dead tokens before expensive target verification!
-                est_step = dink_p._ema_step_acc if dink_p is not None else 0.80
-                est_reach = cum_conf_val
-                k_s2 = 0
-                for _ in range(rem_ext):
-                    est_reach *= est_step
-                    k_s2 += 1
-                    if est_reach < tau_ext * 0.85:
-                        break
-                if k_s2 > 0:
-                    u_s2 = [draw_u() for _ in range(k_s2)]
-                    e_toks, e_prs, e_qcs, e_qids, e_qprs = nat_eng.mtp_chain_sample(
-                        d_kv,
-                        tok_id=draft_ids[-1],
-                        chain_len=k_s2,
-                        u_vals=u_s2,
-                        row_off=0,
-                        h_wide_mx=None,
-                        rope_delta=rope_delta,
-                        logits_mode=2,
-                        temp=temp, top_p=top_p, top_k=top_k,
-                        save_anchor_after_0=False,
-                        fused_sync=None,
-                    )
-                    meta["steps_run"] += len(e_toks)
-                    if e_toks:
-                        meta["extended"] = True
-                    for ei in range(len(e_toks)):
-                        ti = e_toks[ei]
-                        pi = e_prs[ei]
-                        qci = e_qcs[ei]
-                        qidi = e_qids[ei]
-                        qpri = e_qprs[ei]
-                        draft_ids.append(ti)
-                        nat_q_sel.append(pi)
-                        nat_q_rows.append((qci, qidi, qpri))
-                        q_top1_i = float(qpri[0]) if qci > 0 else float(pi)
-                        s_acc = calibrated_sampling_step_accept(pi) if use_cal_samp else q_top1_i
-                        cum_conf_val *= s_acc
-                        if eos_ids is not None and ti in eos_ids:
-                            break
-                        if not confidence_policy.should_continue_step(len(draft_ids), s_acc, cum_conf_val, remaining):
-                            break
-        if ple_pref is not None and ple_cur_ctx is not None and draft_ids:
-            ple_pref.submit_span(ple_cur_ctx, draft_ids)
-        if nat_q_rows:
-            k_act = len(nat_q_rows)
-            q_stride = max(1, max(r[0] for r in nat_q_rows))
-            q_cnt_arr = np.empty(k_act, dtype=np.uint32)
-            q_ids_2d = np.zeros((k_act, q_stride), dtype=np.uint32)
-            q_prs_2d = np.zeros((k_act, q_stride), dtype=np.float32)
-            for idx_q, (qc_i, qid_i, qpr_i) in enumerate(nat_q_rows):
-                q_cnt_arr[idx_q] = qc_i
-                q_ids_2d[idx_q, :qc_i] = qid_i
-                q_prs_2d[idx_q, :qc_i] = qpr_i
-            meta["native_q"] = (
-                np.array(nat_q_sel, dtype=np.float32),
-                q_cnt_arr,
-                q_stride,
-                q_ids_2d,
-                q_prs_2d,
-            )
-        return draft_ids, None, [], [], None, meta
+        chunk = k_max if gate is not None else max(2, int(os.environ.get("LAMQ_QWEN4_MTP_CHAIN_BASE", k_base)))
+        chain_end = 0
+        chain_stopped = False
     for j in range(k_max):
-        if can_1cb_mtp_samp and not (j == 0 and has_j0_lookup):
+        if chain:
+            assert u_buf is not None
+            if j == chain_end:
+                if chain_stopped:
+                    break
+                n = min(chunk, k_max - j)
+                chain_toks, chain_prs, chain_qcs, chain_ids, chain_q = nat_eng.mtp_chain_sample(
+                    d_kv, tok_id=t_d, chain_len=n, u_vals=u_buf.peek_n(n),
+                    row_off=(h_cur_io_row or 0) if j == 0 else 0,
+                    h_wide_mx=h_cur if j == 0 and h_cur_io_row is None else None,
+                    rope_delta=rope_delta, logits_mode=2,
+                    temp=temp, top_p=top_p, top_k=top_k,
+                    save_anchor_after_0=(j == 0),
+                    fused_sync=fused_sync if j == 0 else None,
+                    gate_cfg=gate,
+                )
+                # A certificate overflow yields a strict prefix, possibly empty.
+                # Its unsampled successor is supplied by the target bonus row.
+                chain_begin = j
+                chain_end = j + len(chain_toks)
+                chain_stopped = len(chain_toks) < n
+                meta["steps_run"] += len(chain_toks)
+                if chain_stopped and chain_end < k_base:
+                    meta["early_exit"] = True
+                if chain_end == j:
+                    break
+            ci = j - chain_begin
+            u_buf.draw_one()
+            tok_int, p1, qc = chain_toks[ci], chain_prs[ci], chain_qcs[ci]
+            q_full_ids, q_row_prs = chain_ids[ci], chain_q[ci]
+        elif can_1cb_mtp_samp:
             u_j = draw_u()
             if j == 0 and fused_sync is not None:
                 fs_cache, fs_mode, fs_nkeep, fs_spos, fs_path, fs_utoks, fs_urows, fs_phu16, fs_phmx = fused_sync
@@ -782,57 +943,98 @@ def _draft_block_native_mtp(
             step0_top2 = (int(d_vids_np[l2]), float(p2))
 
         if j == 0 and (valid_lookup or (short_cand is not None and short_local_idx is not None)):
-            row = lg_np[0]
-            inv_t_g = (1.0 / float(temp)) if sampling else 1.0
             chosen_span: list[int] | None = None
-            if valid_lookup:
-                scaled_row = row.astype(np.float64) * inv_t_g if inv_t_g != 1.0 else row.astype(np.float64)
-                m_val = float(scaled_row.max()) if sampling else float(scaled_row[l1])
-                c_vals = [float(scaled_row[item[4]]) for item in valid_lookup]
-                lse = m_val + float(np.log(np.sum(np.exp(scaled_row - m_val))))
-                best_score = -1.0
-                best_item: tuple[int, int, list[int]] | None = None
-                best_hedge_score = -1.0
-                best_hedge_item: tuple[int, int, list[int]] | None = None
-                for b_idx, (mlen, ep, span, p_th, _) in enumerate(valid_lookup):
-                    cv = c_vals[b_idx]
-                    pr = float(np.exp(cv - lse))
-                    rk = int(np.sum(scaled_row > cv))
-                    if sampling:
-                        passes_direct = pr >= p_th
-                    else:
-                        passes_direct = (rk == 0) or (
-                            rk < 3 and pr >= p_th and (not want_tree or pr >= 0.65)
+            if lg_np is None:
+                # Zero-fallback 1-CB sampled lookup check over sparse top-K (`qc <= 64`, < 1 us!).
+                q0_prob_rank: dict[int, tuple[float, int]] = {}
+                for iq in range(qc):
+                    tid_q = int(q_full_ids[iq])
+                    if tid_q not in q0_prob_rank:
+                        q0_prob_rank[tid_q] = (float(q_row_prs[iq]), iq)
+                if valid_lookup:
+                    best_score = -1.0
+                    best_item: tuple[int, int, list[int]] | None = None
+                    best_hedge_score = -1.0
+                    best_hedge_item: tuple[int, int, list[int]] | None = None
+                    for mlen, ep, span, p_th, _ in valid_lookup:
+                        hit = q0_prob_rank.get(int(span[0]))
+                        if hit is None:
+                            continue
+                        pr, _rk = hit
+                        passes_direct = (
+                            (pr >= max(p_th, 0.65)) if (want_sampled_tree and mlen >= 6) else (pr >= p_th)
                         )
-                    if passes_direct and pr > best_score:
-                        best_score = pr
-                        best_item = (mlen, ep, span)
-                    elif (
-                        want_tree
-                        and int(span[0]) != tok_int
-                        and ((rk < 3 and pr >= p_th) or (pr >= 0.16 and p1 < 0.82))
-                        and pr > best_hedge_score
-                    ):
-                        best_hedge_score = pr
-                        best_hedge_item = (mlen, ep, span)
-                if best_item is not None:
-                    meta["chosen_mlen"], meta["chosen_ep"], chosen_span = best_item
-                elif best_hedge_item is not None:
-                    hedge_cand = best_hedge_item
-            elif short_cand is not None and short_local_idx is not None:
-                scaled_row = row.astype(np.float64) * inv_t_g if inv_t_g != 1.0 else row.astype(np.float64)
-                cv = float(scaled_row[short_local_idx])
-                rk = int(np.sum(scaled_row > cv))
-                if rk == 0 and not sampling:
-                    ok = True
-                elif rk < 3:
+                        if passes_direct and pr > best_score:
+                            best_score = pr
+                            best_item = (mlen, ep, span)
+                        elif (
+                            want_sampled_tree
+                            and mlen >= 6
+                            and int(span[0]) != tok_int
+                            and pr >= 0.15
+                            and pr > best_hedge_score
+                        ):
+                            best_hedge_score = pr
+                            best_hedge_item = (mlen, ep, span)
+                    if best_item is not None:
+                        meta["chosen_mlen"], meta["chosen_ep"], chosen_span = best_item
+                    elif best_hedge_item is not None:
+                        hedge_cand = best_hedge_item
+                elif short_cand is not None and short_local_idx is not None:
+                    hit = q0_prob_rank.get(int(short_cand[0]))
+                    if hit is not None and hit[1] < 3 and hit[0] >= short_gate_prob:
+                        chosen_span = list(short_cand)
+            else:
+                row = lg_np[0]
+                inv_t_g = (1.0 / float(temp)) if sampling else 1.0
+                if valid_lookup:
+                    scaled_row = row.astype(np.float64) * inv_t_g if inv_t_g != 1.0 else row.astype(np.float64)
                     m_val = float(scaled_row.max()) if sampling else float(scaled_row[l1])
+                    c_vals = [float(scaled_row[item[4]]) for item in valid_lookup]
                     lse = m_val + float(np.log(np.sum(np.exp(scaled_row - m_val))))
-                    ok = float(np.exp(cv - lse)) >= short_gate_prob
-                else:
-                    ok = False
-                if ok:
-                    chosen_span = list(short_cand)
+                    best_score = -1.0
+                    best_item = None
+                    best_hedge_score = -1.0
+                    best_hedge_item = None
+                    for b_idx, (mlen, ep, span, p_th, _) in enumerate(valid_lookup):
+                        cv = c_vals[b_idx]
+                        pr = float(np.exp(cv - lse))
+                        rk = int(np.sum(scaled_row > cv))
+                        if sampling:
+                            passes_direct = pr >= p_th
+                        else:
+                            passes_direct = (rk == 0) or (
+                                rk < 3 and pr >= p_th and (not want_tree or pr >= 0.65)
+                            )
+                        if passes_direct and pr > best_score:
+                            best_score = pr
+                            best_item = (mlen, ep, span)
+                        elif (
+                            want_tree
+                            and int(span[0]) != tok_int
+                            and ((rk < 3 and pr >= p_th) or (pr >= 0.16 and p1 < 0.82))
+                            and pr > best_hedge_score
+                        ):
+                            best_hedge_score = pr
+                            best_hedge_item = (mlen, ep, span)
+                    if best_item is not None:
+                        meta["chosen_mlen"], meta["chosen_ep"], chosen_span = best_item
+                    elif best_hedge_item is not None:
+                        hedge_cand = best_hedge_item
+                elif short_cand is not None and short_local_idx is not None:
+                    scaled_row = row.astype(np.float64) * inv_t_g if inv_t_g != 1.0 else row.astype(np.float64)
+                    cv = float(scaled_row[short_local_idx])
+                    rk = int(np.sum(scaled_row > cv))
+                    if rk == 0 and not sampling:
+                        ok = True
+                    elif rk < 3:
+                        m_val = float(scaled_row.max()) if sampling else float(scaled_row[l1])
+                        lse = m_val + float(np.log(np.sum(np.exp(scaled_row - m_val))))
+                        ok = float(np.exp(cv - lse)) >= short_gate_prob
+                    else:
+                        ok = False
+                    if ok:
+                        chosen_span = list(short_cand)
             if chosen_span is not None:
                 meta["short_accepted"] = True
                 if ple_pref is not None and ple_cur_ctx is not None:
@@ -841,9 +1043,17 @@ def _draft_block_native_mtp(
             if hedge_cand is None:
                 meta["short_rejected"] = True
             else:
-                k_max = min(k_max, 3)
+                if sampling:
+                    h_tree_cap = (
+                        8
+                        if model.is_split
+                        else min(16, max(4, int(os.environ.get("LAMQ_QWEN4_STREE_MAX_N", "12"))))
+                    )
+                    k_max = min(k_max, max(2, h_tree_cap - 1 - min(len(hedge_cand[2]), 7)))
+                else:
+                    k_max = min(k_max, 3)
                 if ple_pref is not None and ple_cur_ctx is not None:
-                    h_cap = min(len(hedge_cand[2]), 5, remaining)
+                    h_cap = min(len(hedge_cand[2]), 7 if sampling else 5, remaining)
                     ple_pref.submit_span(ple_cur_ctx, list(hedge_cand[2][:h_cap]))
 
         if j == 0 and want_tree and step0_top2 is not None and ple_pref is not None and ple_cur_ctx is not None:
@@ -860,7 +1070,7 @@ def _draft_block_native_mtp(
             if tok2_p != tok_int and p2_p >= tau_sib_p:
                 ple_pref.submit(ple_cur_ctx, tok2_p)
 
-        if j == 0 and (k_max > 1 or want_sampled_tree):
+        if j == 0 and not chain and (k_max > 1 or want_sampled_tree):
             d_kv.mark_anchor()
             d_anchor_pos = int(d_kv.seen_tokens)
         t_d = tok_int
@@ -877,16 +1087,21 @@ def _draft_block_native_mtp(
         if sampling:
             q_top1 = float(q_row_prs[0]) if qc > 0 else float(p1)
             use_cal_samp = isinstance(confidence_policy, DinkelbachStoppingPolicy) and confidence_policy.sampling_mode
-            step_acc_val = calibrated_sampling_step_accept(p1) if use_cal_samp else q_top1
+            if isinstance(confidence_policy, _SampledMTPPolicy):
+                step_acc_val = confidence_policy.step_accept(p1, j)
+            else:
+                step_acc_val = calibrated_sampling_step_accept(p1) if use_cal_samp else q_top1
             step_conf_val = step_acc_val
             cum_conf_val *= step_acc_val
         else:
             q_top1 = float(p1)
             step_conf_val = float(p1)
             cum_conf_val *= float(p1)
-        if step_done == 1 and hedge_cand is None and ((not sampling) or q_top1 >= 0.72):
+        if step_done == 1 and hedge_cand is None and ((not sampling) or q_top1 >= samp_graft_p0):
             grafted = _try_graft_nat(t_d, q_top1)
             if grafted is not None:
+                if sampling:
+                    meta["native_q"] = _build_sampled_graft_native_q(p1, (qc, q_full_ids, q_row_prs), grafted)
                 if ple_pref is not None and ple_cur_ctx is not None and len(grafted) > 1:
                     ple_pref.submit_span(ple_cur_ctx, grafted[1:])
                 return grafted, None, [], [], None, meta
@@ -895,9 +1110,10 @@ def _draft_block_native_mtp(
         # Confident linear steps run with zero tree overhead. When step j (0 <= j <= max_fork_j)
         # is uncertain (depending ONLY on reach_parent, q_j, and d_j BEFORE drawing d_{j,2} ->
         # 100% SpecInfer Theorem 1 exact!), fork into batched WOR branches (`B=2..4`, 1.19-1.38 ms/CB!).
-        if want_sampled_tree and d_anchor_pos is not None and qc >= 2:
+        if want_sampled_tree and hedge_cand is None and d_anchor_pos is not None and qc >= 2:
+            tree_n_hard_cap = 8 if model.is_split else 16
             max_fork_j = int(os.environ.get("LAMQ_QWEN4_STREE_MAX_FORK_J", "3"))
-            max_nodes = min(int(os.environ.get("LAMQ_QWEN4_STREE_MAX_N", "8")), 1 + remaining)
+            max_nodes = min(tree_n_hard_cap, int(os.environ.get("LAMQ_QWEN4_STREE_MAX_N", "12")), 1 + remaining)
             n_cur_nodes = j + 2
             if j <= max_fork_j and n_cur_nodes < max_nodes:
                 rem_j = 1.0 - float(p1)
@@ -916,7 +1132,7 @@ def _draft_block_native_mtp(
                 if should_fork:
                     tau_rem3 = float(os.environ.get("LAMQ_QWEN4_STREE_REM3", "0.40"))
                     tau_rem3_ev = float(os.environ.get("LAMQ_QWEN4_STREE_REM3_EV", "0.28"))
-                    max_cbs = int(os.environ.get("LAMQ_QWEN4_STREE_MAX_CBS", "5"))
+                    max_cbs = int(os.environ.get("LAMQ_QWEN4_STREE_MAX_CBS", "9"))
                     max_b = min(4, max(1, int(os.environ.get("LAMQ_QWEN4_STREE_MAX_B", "3"))))
                     allow_inner = os.environ.get("LAMQ_QWEN4_STREE_INNER", "1") != "0"
                     tau_inner_rem = float(os.environ.get("LAMQ_QWEN4_STREE_INNER_REM", "0.36"))
@@ -1000,7 +1216,7 @@ def _draft_block_native_mtp(
                         if not elig:
                             break
                         elig.sort(key=lambda item: item[4], reverse=True)
-                        b_cap = min(len(elig), max_b, max_nodes - n_nodes, 8 - kv_written)
+                        b_cap = min(len(elig), max_b, max_nodes - n_nodes, tree_n_hard_cap - kv_written)
                         if b_cap <= 0:
                             break
                         batch = elig[:b_cap]
@@ -1069,7 +1285,7 @@ def _draft_block_native_mtp(
                     branches_s = [list(pfx) for pfx in all_prefixes if pfx not in prefix_child_order]
                     if len(branches_s) > 1:
                         tree = build_dfs_tree(next_id, branches_s)
-                        if tree.size <= 8 and tree.max_stack <= 4:
+                        if tree.size <= tree_n_hard_cap and tree.max_stack <= 4:
                             node_pfx: list[tuple[int, ...]] = [()] * tree.size
                             for u in range(1, tree.size):
                                 node_pfx[u] = node_pfx[tree.parents[u]] + (int(tree.tokens[u]),)
@@ -1122,7 +1338,7 @@ def _draft_block_native_mtp(
             q_prs_2d,
         )
 
-    if want_tree and (hedge_cand is not None or step0_top2 is not None):
+    if (want_tree and (hedge_cand is not None or step0_top2 is not None)) or (want_sampled_tree and hedge_cand is not None):
         built = _try_build_tree_nat(draft_ids)
         if built is not None:
             return built, None, [], [], None, meta
@@ -1159,6 +1375,7 @@ def _draft_block(
     ple_ctx_after_anchor: np.ndarray | None = None,
     u_buf: _UniformBuffer | None = None,
     fused_sync: tuple[Any, int, int, int, list[int] | None, list[int], list[int], np.ndarray | None, mx.array | None] | None = None,
+    prompt_tail_tracker: _PromptTailCandTracker | None = None,
 ):
     """Run learned MTP drafting with multi-branch lookup gating, Mid-Tree SA-IS grafting, Dinkelbach stopping, and compact trees."""
     if (
@@ -1180,7 +1397,7 @@ def _draft_block(
                 lookup_cands=lookup_cands, lookup_obj=lookup_obj,
                 graft_limit=graft_limit, eos_ids=eos_ids, allow_tree=allow_tree,
                 ple_pref=ple_pref, ple_ctx_after_anchor=ple_ctx_after_anchor,
-                fused_sync=fused_sync,
+                fused_sync=fused_sync, prompt_tail_tracker=prompt_tail_tracker,
             )
     draft_ids: list[int] = []
     draft_probs: list[mx.array] = []
@@ -1672,63 +1889,6 @@ def stream_qwen4(
         os.environ.get("LAMQ_QWEN4_DINKELBACH", "1") != "0"
         and DraftConfidencePolicy is _DEFAULT_DRAFT_CONFIDENCE_POLICY
     )
-    confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None
-    if auto_depth and wide and draft_steps >= 2:
-        if use_dinkelbach:
-            if model.is_split:
-                # Split Qwen4 pays high fixed cold-I/O latency per verify round vs ~3 ms per resident
-                # MTP draft step, so keep a generous renewal threshold to avoid cutting AL short.
-                confidence_policy = DinkelbachStoppingPolicy(
-                    base_steps=draft_steps,
-                    max_steps=min(6, max(draft_steps, 6)),
-                    ctx_len=n,
-                    tau_floor=float(os.environ.get("LAMQ_QWEN4_SPLIT_TAU_FLOOR", "0.18")),
-                    tau_ceil=float(os.environ.get("LAMQ_QWEN4_SPLIT_TAU_CEIL", "0.38")),
-                    prior_tau=float(os.environ.get("LAMQ_QWEN4_SPLIT_PRIOR_TAU", "0.22")),
-                    early_exit_scale=float(os.environ.get("LAMQ_QWEN4_SPLIT_EE_SCALE", "0.50")),
-                )
-            elif sampling:
-                # Resident Qwen4 Native MTP under sampling (`temp > 0`): use Rényi-2 purity
-                # `sum(q^2)` mapped to empirical Leviathan step acceptance + flat OOD decay
-                # so high-confidence code streaks extend cleanly to K=11 (T_max=12) while uncertain tokens exit early.
-                samp_max_k = min(15, max(draft_steps, int(os.environ.get("LAMQ_QWEN4_MAX_DRAFT_STEPS", "11"))))
-                confidence_policy = DinkelbachStoppingPolicy(
-                    base_steps=draft_steps,
-                    max_steps=samp_max_k,
-                    ctx_len=n,
-                    tau_floor=float(os.environ.get("LAMQ_QWEN4_SAMP_TAU_FLOOR", "0.34")),
-                    tau_ceil=float(os.environ.get("LAMQ_QWEN4_SAMP_TAU_CEIL", "0.52")),
-                    prior_tau=float(os.environ.get("LAMQ_QWEN4_SAMP_PRIOR_TAU", "0.40")),
-                    early_exit_scale=float(os.environ.get("LAMQ_QWEN4_SAMP_EE_SCALE", "0.85")),
-                    ood_rho=(1.0, 0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92, 0.91, 0.90, 0.89, 0.88, 0.87, 0.86, 0.85),
-                    sampling_mode=True,
-                )
-            else:
-                # Resident Qwen4 has ~6:1 fixed-to-marginal verify cost (24.3 ms vs 2.7 ms/tok),
-                # so the optimal renewal threshold tau* = lam * (dC_verify + c_draft) is ~0.24-0.30,
-                # and early exits at K=1..2 should only trigger on very uncertain tokens.
-                greedy_max_k = min(15, max(draft_steps, int(os.environ.get("LAMQ_QWEN4_MAX_DRAFT_STEPS", "11"))))
-                confidence_policy = DinkelbachStoppingPolicy(
-                    base_steps=draft_steps,
-                    max_steps=greedy_max_k,
-                    ctx_len=n,
-                    tau_floor=float(os.environ.get("LAMQ_QWEN4_TAU_FLOOR", "0.20")),
-                    tau_ceil=float(os.environ.get("LAMQ_QWEN4_TAU_CEIL", "0.42")),
-                    prior_tau=float(os.environ.get("LAMQ_QWEN4_PRIOR_TAU", "0.24")),
-                    early_exit_scale=float(os.environ.get("LAMQ_QWEN4_EE_SCALE", "0.55")),
-                )
-        else:
-            confidence_policy = DraftConfidencePolicy(
-                base_steps=draft_steps,
-                max_steps=6,
-                extend_cum_threshold=0.78 if model.is_split else 0.72,
-                extend_high_threshold=0.88 if model.is_split else 0.85,
-                extend_step_threshold=0.80 if model.is_split else 0.75,
-                early_exit_step_threshold=0.30 if model.is_split else 0.25,
-                early_exit_cum_threshold=0.25 if model.is_split else 0.20,
-            )
-    else:
-        confidence_policy = None
     adaptive_depth = None
     reused = 0
     hot_lookup: PromptLookup | None = None
@@ -1744,6 +1904,7 @@ def stream_qwen4(
     cache = None
     d_kv = None
     rollback = None
+    suffix_length = 0
     retained_checkpoints: list[tuple[list[int], dict[str, Any], dict[str, Any] | None]] = []
     if cache_active:
         assert prompt_cache is not None
@@ -1784,9 +1945,12 @@ def stream_qwen4(
                     reused = len(tokens)
             if wide and d_kv is not None:
                 d_kv.start_streaming()
+        # Schedule the suffix and its single-token checkpoint tail together.
+        suffix_length = n - reused if reused else 0
         if reused < n - 1:
             model.prefill(
                 prompt_ids[reused:-1], cache, chunk=prefill_chunk, drafter=drafter, d_kv=d_kv, output_head=False,
+                _suffix_length=suffix_length,
             )
         rollback = (list(prompt_ids[:-1]), cache.clone_state(), _capture_drafter_state(d_kv))
     else:
@@ -1802,6 +1966,7 @@ def stream_qwen4(
         cache,
         # Keep the prefix chunk size when processing the last token after a cache checkpoint.
         chunk=cache.prefill_chunk or prefill_chunk,
+        _suffix_length=suffix_length,
         drafter=drafter,
         d_kv=d_kv,
         image_embeds=image_embeds,
@@ -1964,6 +2129,17 @@ def stream_qwen4(
     t_dec: float | None = None
     decode_tokens = 0
     verify_calls = 0
+    verify_t_histogram: dict[int, int] = {}
+    verify_total_ms: dict[int, float] = {}
+
+    def _record_verification(width: int, seconds: float) -> None:
+        # Lookup, grafts and chain stops decouple target width from the number of MTP calls.
+        nonlocal verify_calls
+        verify_calls += 1
+        if stats_out is not None:
+            verify_t_histogram[width] = verify_t_histogram.get(width, 0) + 1
+            verify_total_ms[width] = verify_total_ms.get(width, 0.0) + seconds * 1e3
+
     lookup_checks = 0
     lookup_matches = 0
     short_lookup_checks = 0
@@ -1981,6 +2157,9 @@ def stream_qwen4(
         if (not has_vision_or_3d and getattr(cache, "live_kv_mode", "off") == "off" and hasattr(model, "_get_native_engine"))
         else None
     )
+    # The first draft can precede the first native target forward.
+    if hasattr(_nat_eng_init, "prepare_embeddings"):
+        _nat_eng_init.prepare_embeddings(cache.cap)
     allow_sampled_tree = bool(
         sampling
         and _nat_eng_init is not None
@@ -1997,6 +2176,72 @@ def stream_qwen4(
         and not has_vision_or_3d
         and DraftConfidencePolicy is _DEFAULT_DRAFT_CONFIDENCE_POLICY
     )
+    confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None
+    if auto_depth and wide and draft_steps >= 2:
+        if use_dinkelbach:
+            if model.is_split:
+                # Split Qwen4 pays high fixed cold-I/O latency per verify round vs ~3 ms per resident
+                # MTP draft step, so keep a generous renewal threshold to avoid cutting AL short.
+                confidence_policy = DinkelbachStoppingPolicy(
+                    base_steps=draft_steps,
+                    max_steps=min(6, max(draft_steps, 6)),
+                    ctx_len=n,
+                    tau_floor=float(os.environ.get("LAMQ_QWEN4_SPLIT_TAU_FLOOR", "0.18")),
+                    tau_ceil=float(os.environ.get("LAMQ_QWEN4_SPLIT_TAU_CEIL", "0.38")),
+                    prior_tau=float(os.environ.get("LAMQ_QWEN4_SPLIT_PRIOR_TAU", "0.22")),
+                    early_exit_scale=float(os.environ.get("LAMQ_QWEN4_SPLIT_EE_SCALE", "0.50")),
+                )
+            elif sampling:
+                # Estimate acceptance from the sampled token probability and observed MTP trials.
+                samp_max_k = min(15, max(draft_steps, int(os.environ.get("LAMQ_QWEN4_MAX_DRAFT_STEPS", "11"))))
+                use_cost_profile = (
+                    not allow_tree_verify and not is_dflash2 and 1 <= top_k <= 64
+                    and 2.0**-126 <= temp <= 2.0**126
+                    and getattr(_nat_eng_init, "_has_cert4p1", False)
+                    and getattr(d_kv, "_streaming", False)
+                    and getattr(d_kv, "live_kv_mode", "off") == "off"
+                )
+                policy_cls = _SampledMTPPolicy if use_cost_profile else DinkelbachStoppingPolicy
+                confidence_policy = policy_cls(
+                    base_steps=draft_steps,
+                    max_steps=samp_max_k,
+                    ctx_len=n,
+                    tau_floor=float(os.environ.get("LAMQ_QWEN4_SAMP_TAU_FLOOR", "0.34")),
+                    tau_ceil=float(os.environ.get("LAMQ_QWEN4_SAMP_TAU_CEIL", "0.52")),
+                    prior_tau=float(os.environ.get("LAMQ_QWEN4_SAMP_PRIOR_TAU", "0.40")),
+                    early_exit_scale=float(os.environ.get(
+                        "LAMQ_QWEN4_SAMP_EE_SCALE", "1.0" if use_cost_profile else "0.85",
+                    )),
+                    ood_rho=tuple(1.0 - 0.01 * j for j in range(16)),
+                    sampling_mode=True,
+                    cost_profile=_MTP_COST if use_cost_profile else None,
+                )
+            else:
+                # Resident Qwen4 has ~6:1 fixed-to-marginal verify cost (24.3 ms vs 2.7 ms/tok),
+                # so the optimal renewal threshold tau* = lam * (dC_verify + c_draft) is ~0.24-0.30,
+                # and early exits at K=1..2 should only trigger on very uncertain tokens.
+                greedy_max_k = min(15, max(draft_steps, int(os.environ.get("LAMQ_QWEN4_MAX_DRAFT_STEPS", "11"))))
+                confidence_policy = DinkelbachStoppingPolicy(
+                    base_steps=draft_steps,
+                    max_steps=greedy_max_k,
+                    ctx_len=n,
+                    tau_floor=float(os.environ.get("LAMQ_QWEN4_TAU_FLOOR", "0.20")),
+                    tau_ceil=float(os.environ.get("LAMQ_QWEN4_TAU_CEIL", "0.42")),
+                    prior_tau=float(os.environ.get("LAMQ_QWEN4_PRIOR_TAU", "0.24")),
+                    early_exit_scale=float(os.environ.get("LAMQ_QWEN4_EE_SCALE", "0.55")),
+                )
+        else:
+            confidence_policy = DraftConfidencePolicy(
+                base_steps=draft_steps,
+                max_steps=6,
+                extend_cum_threshold=0.78 if model.is_split else 0.72,
+                extend_high_threshold=0.88 if model.is_split else 0.85,
+                extend_step_threshold=0.80 if model.is_split else 0.75,
+                early_exit_step_threshold=0.30 if model.is_split else 0.25,
+                early_exit_cum_threshold=0.25 if model.is_split else 0.20,
+            )
+    else:
+        confidence_policy = None
     lookup: PromptLookup | None = None
     prev_cache_limit: int | None = None
     low_ram = 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES
@@ -2007,7 +2252,7 @@ def stream_qwen4(
         nonlocal prev_cache_limit
         if not low_ram or prev_cache_limit is not None or cache.cap < 65536:
             return
-        limit = 256 << 20
+        limit = (64 if cache.cap >= 131072 else 256) << 20
         old = mx.set_cache_limit(limit)
         if old < limit:
             mx.set_cache_limit(old)
@@ -2033,9 +2278,18 @@ def stream_qwen4(
                 lookup = PromptLookup(prompt_ids, max_tokens)
         lookup_steps = draft_steps
         lookup_k7_streak = 0
+        graft_cooldown = 0
         max_lookup_steps = 15
         if lookup:
             lookup.push([next_id])
+        prompt_tail_tracker: _PromptTailCandTracker | None = None
+        _cert4p1_tail = getattr(getattr(model, "lm_head", None), "_cert4p1", None)
+        mtp_tail_min_mat = int(os.environ.get("LAMQ_QWEN4_MTP_TAIL_BUCKETS", "-1"))
+        if sampling and wide and drafter is not None and _cert4p1_tail is not None and mtp_tail_min_mat >= 0:
+            prompt_tail_tracker = _PromptTailCandTracker(
+                _cert4p1_tail, prompt_ids, min_mat=mtp_tail_min_mat, max_cands=2048,
+            )
+            prompt_tail_tracker.push([next_id])
         ple_layers_m = getattr(model, "_ple_layers", ())
         ple_pool_m = getattr(model, "_ple_pool", None)
         ple_prefetch_ok = (
@@ -2058,10 +2312,24 @@ def stream_qwen4(
             active_ple_pref = _PLEPrefetcher(ple_layer_0, ple_pool_m)
             active_ple_after_anchor = active_ple_pref.submit(base_ctx, next_id)
 
+        # A linear verification of K proposals already returns up to K+1 tokens.
+        # Share this budget across lookup, grafting and the adaptive MTP policy.
+        reserve_bonus = (
+            wide and not is_dflash2 and not allow_tree_verify and use_sparse_samp
+            and top_k <= 64 and getattr(_nat_eng_init, "_has_cert4p1", False)
+        )
         while generated < max_tokens:
             _cap_long_ctx_buffer_cache()
             step_t0 = time.perf_counter()
             remaining = max_tokens - generated
+            if reserve_bonus:
+                if remaining > 1:
+                    remaining -= 1
+                elif not cache_active:
+                    # A persistent prompt cache also needs the final MTP KV update.
+                    _flush_pending_mtp_sync()
+                    remaining = 0
+                    verify_t0 = time.perf_counter()
             cur_draft_steps = adaptive_depth.depth if adaptive_depth is not None else draft_steps
             k_d = min(cur_draft_steps, remaining) if drafter is not None else 0
             if k_d <= 0:
@@ -2096,6 +2364,8 @@ def stream_qwen4(
                         cached_tokens.append(prev_tok)
                         _maybe_capture_checkpoint()
                     next_id = _sample_next_mx(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k, key=next_key())
+                if remaining == 0:
+                    _record_verification(1, time.perf_counter() - verify_t0)
                 generated += 1
                 decode_tokens += 1
                 yield [next_id]
@@ -2121,11 +2391,13 @@ def stream_qwen4(
                 from_history = bool(draft_ids)
                 from_short_history = False
                 from_graft = False
+                graft_chosen_ep = 0
                 spec_tree: SpecTree | None = None
                 tree_kind: str | None = None
                 hedge_lookup_branch: list[int] | None = None
                 tree_q_by_node: dict[int, tuple[np.ndarray, np.ndarray]] | None = None
                 tree_child_order: dict[int, list[int]] | None = None
+                tree_det_nodes: set[int] | None = None
                 verify_embs: mx.array | None = None
                 draft_vids: mx.array | None = None
                 dflash_q_idxs: mx.array | None = None
@@ -2267,6 +2539,16 @@ def stream_qwen4(
                         mtp_fused_arg = (cache, fs_mode, fs_nk, fs_spos, fs_path, fs_utoks, fs_urows, fs_phu16, fs_phmx)
                         mtp_fused_ctoks = fs_ctoks
                         d_base = d_kv.seen + len(fs_utoks)
+                    allow_samp_graft = os.environ.get("LAMQ_QWEN4_SAMP_GRAFT", "1") != "0"
+                    graft_cooling = graft_cooldown > 0
+                    if graft_cooldown > 0:
+                        graft_cooldown -= 1
+                    can_graft_now = (
+                        (not was_cooling)
+                        and (not graft_cooling)
+                        and (lookup is not None)
+                        and ((not sampling) or allow_samp_graft)
+                    )
                     draft_ids, verify_embs, draft_q_idxs, draft_probs, draft_vids, draft_meta = _draft_block(
                         model, drafter, d_kv, next_id, h_cur, k_d,
                         remaining=remaining, wide=wide, sampling=sampling, use_sparse_samp=use_sparse_samp,
@@ -2274,14 +2556,15 @@ def stream_qwen4(
                         next_key=next_key, u_buf=u_buf, confidence_policy=confidence_policy,
                         short_cand=short_cand, short_gate_prob=short_gate_prob,
                         lookup_cands=lookup_cands,
-                        lookup_obj=(lookup if (not was_cooling and not sampling) else None),
-                        graft_limit=(graft_cap if (not was_cooling and not sampling and lookup is not None) else 0),
+                        lookup_obj=(lookup if can_graft_now else None),
+                        graft_limit=(graft_cap if can_graft_now else 0),
                         eos_ids=eos,
                         allow_tree=allow_tree_verify,
                         h_cur_io_row=h_cur_io_row,
                         ple_pref=active_ple_pref,
                         ple_ctx_after_anchor=active_ple_after_anchor,
                         fused_sync=mtp_fused_arg,
+                        prompt_tail_tracker=prompt_tail_tracker,
                     )
                     if mtp_fused_ctoks is not None and cache_active:
                         cached_tokens.extend(mtp_fused_ctoks)
@@ -2293,6 +2576,7 @@ def stream_qwen4(
                     hedge_lookup_branch = draft_meta.get("hedge_lookup_branch")
                     tree_q_by_node = draft_meta.get("tree_q_by_node")
                     tree_child_order = draft_meta.get("tree_child_order")
+                    tree_det_nodes = draft_meta.get("tree_det_nodes")
                     k_d = len(draft_ids)
                     if spec_tree is not None:
                         tree_checks += 1
@@ -2308,8 +2592,7 @@ def stream_qwen4(
                         lookup_checks += 1
                     elif draft_meta.get("graft_accepted"):
                         assert lookup is not None
-                        if draft_meta.get("chosen_ep"):
-                            lookup.set_cursor(int(draft_meta["chosen_ep"]))
+                        graft_chosen_ep = int(draft_meta.get("chosen_ep", 0))
                         from_graft = True
                         graft_checks += 1
                         lookup_checks += 1
@@ -2340,7 +2623,7 @@ def stream_qwen4(
                         and not has_vision_or_3d
                         and getattr(cache, "live_kv_mode", "off") == "off"
                         and hasattr(model, "_get_native_engine")
-                        and 1 <= len(verify_ids) <= (8 if (model.is_split or spec_tree is not None) else 16)
+                        and 1 <= len(verify_ids) <= (8 if model.is_split else 16)
                     )
                     else None
                 )
@@ -2407,10 +2690,10 @@ def stream_qwen4(
                             skip_wide_copy=(native_mtp_eng is not None),
                             prefetched_ple=round_ple_futs,
                         )
-                        verify_calls += 1
                         accepted, path_nodes = _verify_tree_sampled_sparse(
                             spec_tree, p_ids_t, p_prs_t, p_cnts_t,
                             tree_q_by_node, tree_child_order, sample_toks_t, u_buf.draw_one,
+                            det_nodes=tree_det_nodes,
                         )
                     else:
                         if native_v_eng is not None:
@@ -2434,9 +2717,9 @@ def stream_qwen4(
                             v_toks = mx.argmax(v_logits[0], axis=-1)
                             mx.eval(v_toks, v_h)
                             v_tok_list = [int(x) for x in v_toks.tolist()]
-                        verify_calls += 1
                         accepted, path_nodes = _verify_tree_greedy(spec_tree, v_tok_list)
                     verify_s = time.perf_counter() - verify_t0
+                    _record_verification(len(verify_ids), verify_s)
                     n_match = len(path_nodes) - 1
                     tree_accepted += n_match
                     if len(path_nodes) >= 2 and path_nodes != list(range(len(path_nodes))):
@@ -2481,7 +2764,7 @@ def stream_qwen4(
                             d_kv.truncate(d_base + 1)
                             upd_toks_t = [verify_ids[u] for u in commit_path[1:]]
                             upd_rows_t = commit_path[:-1]
-                            if not hit_eos and (max_tokens - generated) > 0 and len(upd_toks_t) <= 7:
+                            if not hit_eos and (max_tokens - generated) > 0 and len(upd_toks_t) <= 15:
                                 pending_mtp_sync = (
                                     native_mtp_eng, 2, n_keep_tree, start_pos, commit_path,
                                     upd_toks_t, upd_rows_t, None, None,
@@ -2546,6 +2829,8 @@ def stream_qwen4(
                         )
                     if lookup:
                         lookup.push(emit)
+                    if prompt_tail_tracker is not None:
+                        prompt_tail_tracker.push(emit)
                     yield emit
                     cap_ctrl = current_capacity_controller()
                     if cap_ctrl is not None and generated < max_tokens:
@@ -2563,7 +2848,7 @@ def stream_qwen4(
                     if sampling:
                         u_acc = u_buf.draw_n(k_d)
                         u_fin = u_buf.draw_one()
-                        if is_lookup_proposal:
+                        if k_d == 0 or (is_lookup_proposal and native_q_pack is None):
                             d_mode, q_sel, q_cnt, q_stride, q_ids_2d, q_prs_2d = 0, None, None, 0, None, None
                         elif is_dflash2:
                             assert dflash_q_idxs is not None and dflash_q_probs is not None
@@ -2580,6 +2865,24 @@ def stream_qwen4(
                             assert native_q_pack is not None
                             d_mode = 1
                             q_sel, q_cnt, q_stride, q_ids_2d, q_prs_2d = native_q_pack
+                            if (
+                                isinstance(confidence_policy, _SampledMTPPolicy)
+                                and native_mtp_eng is not None
+                                and not is_lookup_proposal
+                            ):
+                                width = confidence_policy.verify_width(q_sel, u_acc)
+                                # Neither a matched EOS nor a rejection needs a following row.
+                                if draft_ids[-1] in eos or k_d == max_tokens - generated:
+                                    width = min(width, k_d)
+                                if width <= k_d:
+                                    # The final row tests proposal K using the input at K-1.
+                                    # A full match emits K tokens and leaves proposal K as the next anchor.
+                                    k_d = width
+                                    verify_ids = verify_ids[:width]
+                                    v_np = v_np[:, :width]
+                                    draft_ids = draft_ids[:width]
+                                    q_sel, q_cnt, u_acc = q_sel[:width], q_cnt[:width], u_acc[:width]
+                                    q_ids_2d, q_prs_2d = q_ids_2d[:width], q_prs_2d[:width]
                         if is_dflash2:
                             native_df2_io_aux = drafter._get_native_engine(model) is not None
                             acc_s, n_m_s, v_h = native_v_eng.forward_verify_sampled(
@@ -2646,12 +2949,11 @@ def stream_qwen4(
                                 return_wide_hidden=wide,
                                 inputs_embeds=verify_embs,
                             )
-                verify_calls += 1
                 if native_sampled_res is not None:
                     accepted, n_match = native_sampled_res
                     if generated + len(accepted) > max_tokens:
                         accepted = accepted[: max(1, max_tokens - generated)]
-                elif is_lookup_proposal and sampling:
+                elif is_lookup_proposal and native_q_pack is None and sampling:
                     if use_sparse_samp:
                         pi, pp = _sparse_topk_probs(v_logits[0], temp, top_p, top_k)
                         accepted, n_match = _verify_deterministic_sparse(v_in[0, 1:], pi, pp, key=next_key())
@@ -2727,6 +3029,7 @@ def stream_qwen4(
                             accepted.append(v_tok_list[k_d])
 
                 verify_s = time.perf_counter() - verify_t0
+                _record_verification(len(verify_ids), verify_s)
 
                 if from_history:
                     assert lookup is not None
@@ -2762,6 +3065,11 @@ def stream_qwen4(
                     assert lookup is not None
                     graft_matches += max(0, n_match - 1)
                     lookup_matches += max(0, n_match - 1)
+                    if n_match >= 2 and graft_chosen_ep:
+                        lookup.set_cursor(graft_chosen_ep)
+                    elif n_match <= 1:
+                        lookup.reject_short()
+                        graft_cooldown = 2
                     if n_match == k_d and k_d >= 3:
                         lookup_k7_streak = 1
                         lookup_steps = 7
@@ -2814,7 +3122,8 @@ def stream_qwen4(
                             cache_sync_ok = True
                     yield emit
                     break
-                n_keep = n_match + 1
+                # A verified final proposal can end the block without a bonus.
+                n_keep = len(emit)
                 df2_drafter_only_fuse = (
                     is_dflash2
                     and n_keep <= (8 if model.is_split else 15)
@@ -2860,7 +3169,7 @@ def stream_qwen4(
                         upd_rows = [0] + list(range(n_keep - 1))
                     smode_lin = 1 if n_keep < len(verify_ids) else 0
                     phmx_lin = h_cur if (from_history and prev_h_u16 is None) else None
-                    if (max_tokens - generated) > 0 and len(upd_toks) <= 7:
+                    if (max_tokens - generated) > 0 and len(upd_toks) <= 15:
                         pending_mtp_sync = (
                             native_mtp_eng, smode_lin, n_keep, start_pos, None,
                             upd_toks, upd_rows, prev_h_u16, phmx_lin, verify_ids[:n_keep],
@@ -2890,7 +3199,9 @@ def stream_qwen4(
                         verify_ms=verify_s * 1e3,
                         draft_steps=draft_steps_run,
                         draft_ms=draft_s * 1e3,
-                        accepted=n_match,
+                        # A lookup or graft can emit more matches than MTP proposed.
+                        accepted=None if is_lookup_proposal else n_match,
+                        tested_steps=min(k_d, n_match + 1) if confidence_policy.sampling_mode else None,
                     )
                 if adaptive_depth is not None and not is_lookup_proposal and k_d == cur_draft_steps:
                     adaptive_depth.record(cur_draft_steps, n_match, len(emit), time.perf_counter() - step_t0)
@@ -2900,6 +3211,8 @@ def stream_qwen4(
                     _maybe_capture_checkpoint()
                 if lookup:
                     lookup.push(emit)
+                if prompt_tail_tracker is not None:
+                    prompt_tail_tracker.push(emit)
 
                 yield emit
                 cap_ctrl = current_capacity_controller()
@@ -2936,6 +3249,9 @@ def stream_qwen4(
                 "mtp_early_exits": mtp_early_exits,
                 "decode_tokens": decode_tokens,
                 "tokens_per_check": (decode_tokens / verify_calls) if verify_calls > 0 else 1.0,
+                "verify_t_histogram": verify_t_histogram,
+                "mean_verify_t": sum(t * n for t, n in verify_t_histogram.items()) / max(verify_calls, 1),
+                "mean_verify_ms_by_t": {t: verify_total_ms[t] / n for t, n in verify_t_histogram.items()},
                 "draft_steps": adaptive_depth.depth if adaptive_depth is not None else draft_steps,
             })
         if cache_active and cache_sync_ok and prompt_cache is not None:
