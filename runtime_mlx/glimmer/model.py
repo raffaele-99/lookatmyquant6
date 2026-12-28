@@ -13,8 +13,6 @@ from __future__ import annotations
 
 import json
 import math
-import mmap
-import os
 from pathlib import Path
 from typing import Any, Protocol, Sequence, runtime_checkable
 
@@ -22,6 +20,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..common.dflash2 import DFlash2Runner, DraftShortlist
+from ..common.hot_embed import HotEmbedTable
 from ..common.safetensors_stream import open_safetensors_header, read_safetensors_tensor
 from ..common.weight_codecs import (
     BF12Matrix,
@@ -42,11 +42,7 @@ from .bundle import (
 )
 from .cache import GlimmerKVCache, create_causal_mask
 from .config import GlimmerConfig
-
-try:
-    from ..common.hot_embed import HotEmbedTable as _CommonHotEmbedTable  # type: ignore[import-not-found]
-except ImportError:
-    _CommonHotEmbedTable = None  # type: ignore[assignment]
+from .native.native_decode import create_glimmer_native_engine
 
 _VISION_KEY_PREFIXES = (
     "vision_tower",
@@ -105,73 +101,9 @@ class GlimmerNativeDecodeEngineProtocol(Protocol):
     def close(self) -> None: ...
 
 
-class _MmapHotEmbedFallback:
-    """Zero-GPU-RAM clean-`mmap` BF16 embedding reader fallback when `common.hot_embed` is absent."""
-
-    def __init__(self, path: str | Path, vocab_size: int, hidden_size: int, byte_offset: int = 0) -> None:
-        self.path = Path(path)
-        self.vocab_size = int(vocab_size)
-        self.hidden_size = int(hidden_size)
-        self.dim = self.hidden_size
-        self.byte_offset = int(byte_offset)
-        self._fd = os.open(str(self.path), os.O_RDONLY)
-        self._mm = mmap.mmap(self._fd, 0, access=mmap.ACCESS_READ)
-        self._arr = np.frombuffer(
-            self._mm,
-            dtype=np.uint16,
-            offset=self.byte_offset,
-            count=self.vocab_size * self.hidden_size,
-        ).reshape(self.vocab_size, self.hidden_size)
-
-    def lookup_mlx(self, token_ids: mx.array) -> mx.array:
-        shape = tuple(int(d) for d in token_ids.shape)
-        ids_np = np.asarray(token_ids.reshape(-1), dtype=np.int64)
-        rows = np.ascontiguousarray(self._arr[ids_np])
-        return mx.array(rows).view(mx.bfloat16).reshape(*shape, self.hidden_size)
-
-    def __call__(self, token_ids: mx.array) -> mx.array:
-        return self.lookup_mlx(token_ids)
-
-    def as_linear(self, x: mx.array) -> mx.array:
-        """Chunked tied `lm_head` fallback directly from `mmap` BF16 rows."""
-        chunk_rows = 16384
-        parts: list[mx.array] = []
-        for start in range(0, self.vocab_size, chunk_rows):
-            end = min(start + chunk_rows, self.vocab_size)
-            w = mx.array(np.ascontiguousarray(self._arr[start:end])).view(mx.bfloat16)
-            parts.append(mx.matmul(x, w.T))
-        return mx.concatenate(parts, axis=-1)
-
-    def close(self) -> None:
-        self._arr = None  # type: ignore[assignment]
-        if self._mm is not None:
-            try:
-                self._mm.close()
-            except Exception:
-                pass
-            self._mm = None  # type: ignore[assignment]
-        if self._fd >= 0:
-            try:
-                os.close(self._fd)
-            except Exception:
-                pass
-            self._fd = -1
-
-    def __del__(self) -> None:
-        self.close()
-
-
-def open_hot_embed(path: str | Path, vocab_size: int, hidden_size: int, byte_offset: int = 0) -> Any:
-    """Open a clean-`mmap` BF16 `HotEmbed` file using `common.hot_embed.HotEmbedTable` when available."""
-    if _CommonHotEmbedTable is not None:
-        try:
-            return _CommonHotEmbedTable(path, int(vocab_size), int(hidden_size), byte_offset=int(byte_offset))
-        except TypeError:
-            try:
-                return _CommonHotEmbedTable(path, vocab_size=int(vocab_size), dim=int(hidden_size), byte_offset=int(byte_offset))
-            except Exception:
-                pass
-    return _MmapHotEmbedFallback(path, vocab_size=vocab_size, hidden_size=hidden_size, byte_offset=byte_offset)
+def open_hot_embed(path: str | Path, vocab_size: int, hidden_size: int, byte_offset: int = 0) -> HotEmbedTable:
+    """Open a clean-`mmap` BF16 `HotEmbed` file directly via `runtime_mlx.common.hot_embed.HotEmbedTable`."""
+    return HotEmbedTable(path, int(vocab_size), int(hidden_size), byte_offset=int(byte_offset))
 
 
 # =============================================================================
@@ -820,6 +752,85 @@ class GlimmerLinear(nn.Module):
             )
             return mx.matmul(x_rot, w_rot.T)
         raise ValueError(f"Unsupported GlimmerLinear mode {self.mode!r}")
+
+    def shortlist_logits(self, x: mx.array, shortlist: DraftShortlist) -> mx.array:
+        """Project `x` against only the rows selected by `shortlist` for fast DFlash-2 draft scoring."""
+        if shortlist.shortlist_size >= self.out_features and shortlist.is_contiguous_prefix:
+            return self(x)
+        if shortlist.is_contiguous_prefix:
+            n = int(shortlist.shortlist_size)
+            if self.mode == "bf16":
+                assert self.weight is not None
+                w = self.weight[:n]
+                w = w if w.dtype == x.dtype else w.astype(x.dtype)
+                return mx.matmul(x, w.T)
+            if self.mode == "affine":
+                assert self.weight is not None and self.scales is not None and self.biases is not None
+                x_in = x if x.dtype == self.scales.dtype else x.astype(self.scales.dtype)
+                y = mx.quantized_matmul(
+                    x_in,
+                    self.weight[:n],
+                    scales=self.scales[:n],
+                    biases=self.biases[:n],
+                    transpose=True,
+                    group_size=self.group_size,
+                    bits=self.bits,
+                )
+                return y if y.dtype == x.dtype else y.astype(x.dtype)
+            if self.mode == "zp16":
+                assert self.weight is not None and self.zp is not None
+                x_in = x if x.dtype == mx.bfloat16 else x.astype(mx.bfloat16)
+                sub_zp = ZP16Scales(packed_sb=self.zp.packed_sb[:n], zp_lut=self.zp.zp_lut)
+                y = q4_zp16_matmul(x_in, self.weight[:n], sub_zp)
+                return y if y.dtype == x.dtype else y.astype(x.dtype)
+            if self.mode in ("cert4p1", "cert5p1") and self.cert5p1 is None:
+                assert self.hi_codes is not None and self.lo1_u32 is not None
+                assert self.scales is not None and self.biases is not None
+                return cert_affine_matmul(
+                    x,
+                    self.hi_codes[:n],
+                    self.lo1_u32[:n],
+                    self.scales[:n],
+                    self.biases[:n],
+                    bits=self.bits,
+                    group_size=self.group_size,
+                    row_r2=None if self.row_r2 is None else self.row_r2[:n],
+                )
+            return self(x)[..., :n]
+
+        ids = shortlist.token_ids
+        if self.mode == "bf16":
+            assert self.weight is not None
+            w = self.weight[ids]
+            w = w if w.dtype == x.dtype else w.astype(x.dtype)
+            return mx.matmul(x, w.T)
+        if self.mode == "affine":
+            assert self.weight is not None and self.scales is not None and self.biases is not None
+            x_in = x if x.dtype == self.scales.dtype else x.astype(self.scales.dtype)
+            y = mx.quantized_matmul(
+                x_in,
+                self.weight[ids],
+                scales=self.scales[ids],
+                biases=self.biases[ids],
+                transpose=True,
+                group_size=self.group_size,
+                bits=self.bits,
+            )
+            return y if y.dtype == x.dtype else y.astype(x.dtype)
+        if self.mode in ("cert4p1", "cert5p1") and self.cert5p1 is None:
+            assert self.hi_codes is not None and self.lo1_u32 is not None
+            assert self.scales is not None and self.biases is not None
+            return cert_affine_matmul(
+                x,
+                self.hi_codes[ids],
+                self.lo1_u32[ids],
+                self.scales[ids],
+                self.biases[ids],
+                bits=self.bits,
+                group_size=self.group_size,
+                row_r2=None if self.row_r2 is None else self.row_r2[ids],
+            )
+        return self(x)[..., ids]
 
 
 def _quantized_sdpa(
@@ -1514,16 +1525,12 @@ def load_glimmer_model(
                 byte_offset=int(he.get("byte_offset", 0)),
             )
 
-    # Optional lazy attachment of native Metal 4 decode engine (owned by `glimmer/native/`).
+    # Attach native Metal 4 decode engine when available (unless explicitly disabled).
     if use_native_metal is not False:
         try:
-            from .native.native_decode import create_glimmer_native_engine  # type: ignore[import-not-found]
-
             eng = create_glimmer_native_engine(model)
             if eng is not None:
                 model.attach_native_engine(eng)
-        except ImportError:
-            pass
         except Exception:
             if use_native_metal is True:
                 raise
@@ -1562,8 +1569,10 @@ def load_glimmer_drafter(
     path_or_repo: str | Path,
     *,
     target_model: GlimmerModel | None = None,
-) -> Any | None:
-    """Lazily load a DFlash-2 drafter via `runtime_mlx.common.dflash2.DFlash2Runner` when available."""
+    linear_bits: int = 6,
+    codebook_bits: int | None = None,
+) -> DFlash2Runner:
+    """Load a DFlash-2 drafter directly via `runtime_mlx.common.dflash2.DFlash2Runner`."""
     path = Path(path_or_repo).expanduser()
     if not path.exists():
         spec = str(path_or_repo)
@@ -1573,21 +1582,17 @@ def load_glimmer_drafter(
             path = Path(snapshot_download(repo_id=spec))
         else:
             raise FileNotFoundError(f"Glimmer drafter path does not exist: {path_or_repo}")
-    try:
-        from ..common.dflash2 import DFlash2Runner  # type: ignore[import-not-found]
-    except ImportError:
-        return None
-    for ctor_name in ("from_pretrained", "from_path", "load"):
-        ctor = getattr(DFlash2Runner, ctor_name, None)
-        if callable(ctor):
-            try:
-                return ctor(path, target=target_model)
-            except TypeError:
-                try:
-                    return ctor(path, target_model=target_model)
-                except TypeError:
-                    return ctor(path)
-    return None
+    # Accept either a direct DFlash-2 directory or a `glimmer-lamq-1` bundle containing `dflash2/`.
+    if not (path / "config.json").is_file() and (path / "dflash2" / "config.json").is_file():
+        path = path / "dflash2"
+    elif (path / GLIMMER_MANIFEST_FILE).is_file() and (path / "dflash2" / "config.json").is_file():
+        path = path / "dflash2"
+    return DFlash2Runner.from_pretrained(
+        path,
+        target=target_model,
+        linear_bits=linear_bits,
+        codebook_bits=codebook_bits,
+    )
 
 
 __all__ = [

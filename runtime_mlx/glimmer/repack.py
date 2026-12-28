@@ -12,14 +12,14 @@ Streams one decoder layer at a time (`< 4 GiB` RAM peak).
 from __future__ import annotations
 
 import json
-import os
 import shutil
 from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
-import numpy as np
 
+from ..common.dflash2 import build_shortlist
+from ..common.hot_embed import write_hot_embed
 from ..common.safetensors_stream import (
     atomic_save_mlx,
     atomic_write_json,
@@ -30,16 +30,6 @@ from ..common.weight_codecs import encode_bf12_exact, try_encode_zp16
 from .bundle import GLIMMER_BUNDLE_FORMAT, GLIMMER_MANIFEST_FILE
 from .config import GlimmerConfig
 from .model import _VISION_KEY_PREFIXES, encode_cert_affine_bitplanes
-
-try:
-    from ..common.hot_embed import write_hot_embed as _common_write_hot_embed  # type: ignore[import-not-found]
-except ImportError:
-    _common_write_hot_embed = None  # type: ignore[assignment]
-
-try:
-    from ..common.dflash2 import build_shortlist as _common_build_shortlist  # type: ignore[import-not-found]
-except ImportError:
-    _common_build_shortlist = None  # type: ignore[assignment]
 
 _TOKENIZER_FILES = (
     "tokenizer.json",
@@ -141,43 +131,17 @@ class _StreamingCheckpointReader:
 
 
 def _write_hot_embed_bf16(path: Path, weight: mx.array, *, chunk_rows: int = 16384) -> dict[str, Any]:
-    """Write a raw contiguous little-endian BF16 `hot_embed.bf16` table in bounded row chunks."""
+    """Write a raw contiguous little-endian BF16 `hot_embed.bf16` table via `common.hot_embed.write_hot_embed`."""
     vocab_size, hidden_size = int(weight.shape[0]), int(weight.shape[1])
-    if _common_write_hot_embed is not None:
-        try:
-            _common_write_hot_embed(path, weight, vocab_size=vocab_size, dim=hidden_size)
-            return {
-                "file": path.name,
-                "vocab_size": vocab_size,
-                "hidden_size": hidden_size,
-                "dtype": "bfloat16",
-                "byte_offset": 0,
-            }
-        except Exception:
-            pass
-
-    tmp = path.with_name(f".{path.name}.tmp")
-    try:
-        with open(tmp, "wb", buffering=4 * 1024 * 1024) as f:
-            for start in range(0, vocab_size, chunk_rows):
-                end = min(start + chunk_rows, vocab_size)
-                sub = weight[start:end]
-                if sub.dtype != mx.bfloat16:
-                    sub = sub.astype(mx.bfloat16)
-                u16 = mx.contiguous(sub).view(mx.uint16)
-                mx.eval(u16)
-                f.write(memoryview(np.asarray(u16, dtype=np.uint16)))
-        os.replace(tmp, path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
-
+    spec = write_hot_embed(path, weight, vocab_size=vocab_size, dim=hidden_size, chunk_rows=chunk_rows)
     return {
-        "file": path.name,
-        "vocab_size": vocab_size,
-        "hidden_size": hidden_size,
-        "dtype": "bfloat16",
-        "byte_offset": 0,
+        "file": spec.path.name,
+        "vocab_size": spec.vocab_size,
+        "hidden_size": spec.dim,
+        "dim": spec.dim,
+        "nbytes": spec.nbytes,
+        "dtype": spec.dtype,
+        "byte_offset": spec.byte_offset,
     }
 
 
@@ -418,21 +382,13 @@ def _repack_dflash2_companion(
         atomic_save_mlx(d_out / "model.safetensors", d_tensors)
         del d_tensors
 
-    # Build frequency/prefix shortlist (`min(shortlist_size, vocab_size)` token IDs).
+    # Build frequency/prefix shortlist (`min(shortlist_size, vocab_size)` token IDs) via `common.dflash2`.
     eff_short = max(0, min(int(shortlist_size), int(vocab_size)))
     shortlist_file: str | None = None
     if eff_short > 0:
-        if _common_build_shortlist is not None:
-            try:
-                sl_obj = _common_build_shortlist(vocab_size, shortlist_size=eff_short)
-                sl_ids = sl_obj.token_ids if hasattr(sl_obj, "token_ids") else sl_obj
-            except Exception:
-                sl_ids = mx.arange(eff_short, dtype=mx.int32)
-        else:
-            sl_ids = mx.arange(eff_short, dtype=mx.int32)
-        if not isinstance(sl_ids, mx.array):
-            sl_ids = mx.array(sl_ids, dtype=mx.int32)
-        atomic_save_mlx(d_out / "shortlist.safetensors", {"shortlist_ids": sl_ids.astype(mx.int32)})
+        sl_obj = build_shortlist(vocab_size, shortlist_size=eff_short)
+        sl_ids = sl_obj.token_ids.astype(mx.int32)
+        atomic_save_mlx(d_out / "shortlist.safetensors", {"shortlist_ids": sl_ids})
         shortlist_file = "dflash2/shortlist.safetensors"
 
     return {
@@ -802,6 +758,8 @@ def repack_glimmer(
         "dflash2": dflash_meta,
         "config": cfg.to_dict(),
     }
+    if dflash_meta.get("enabled") and dflash_meta.get("dir"):
+        manifest["drafter_path"] = str(dflash_meta["dir"])
     atomic_write_json(dst / GLIMMER_MANIFEST_FILE, manifest)
     return dst
 

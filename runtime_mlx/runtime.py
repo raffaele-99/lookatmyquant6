@@ -579,6 +579,8 @@ class _IncrementalDecoder:
                 return ""
             self._tokens.clear()
             return text
+        if self._tokenizer is None:
+            return ""
         full = self._tokenizer.decode(self._tokens, skip_special_tokens=True)
         delta = full[len(self._printed) :]
         self._printed = full
@@ -693,15 +695,20 @@ def _resolve_glimmer_drafter_path(
             except (OSError, ValueError, TypeError):
                 continue
             raw_d = meta.get("drafter_path") or meta.get("drafter")
+            if not raw_d and isinstance(meta.get("dflash2"), dict):
+                df_meta = meta["dflash2"]
+                if df_meta.get("enabled") and isinstance(df_meta.get("dir"), str):
+                    raw_d = df_meta["dir"]
             if isinstance(raw_d, str) and raw_d.strip():
                 cand = Path(raw_d).expanduser()
                 if not cand.is_absolute():
                     cand = model_path / cand
                 if cand.exists():
                     return cand
-        sibling = model_path / "drafter"
-        if sibling.is_dir():
-            return sibling
+        for sibling_name in ("dflash2", "drafter"):
+            sibling = model_path / sibling_name
+            if sibling.is_dir():
+                return sibling
         return None
     if drafter == "dflash2":
         from .catalog import GLIMMER_DEFAULT_DRAFTER, lookup_glimmer_variant
@@ -723,23 +730,14 @@ def _load_glimmer_drafter(
     drafter_path = _resolve_glimmer_drafter_path(model_path, drafter, model_spec=model_spec)
     if drafter_path is None:
         return None, None
-    try:
-        from . import glimmer as glimmer_mod
+    from . import glimmer as glimmer_mod
 
-        loader_fn = getattr(glimmer_mod, "load_glimmer_drafter", None)
-        if callable(loader_fn):
-            return loader_fn(drafter_path, target_model=model), drafter_path
-    except Exception:
-        pass
-    try:
-        from .common.dflash2 import DFlash2Runner
+    loader_fn = getattr(glimmer_mod, "load_glimmer_drafter", None)
+    if callable(loader_fn):
+        return loader_fn(drafter_path, target_model=model), drafter_path
+    from .common.dflash2 import DFlash2Runner
 
-        from_path = getattr(DFlash2Runner, "from_path", None)
-        if callable(from_path):
-            return from_path(drafter_path), drafter_path
-    except ModuleNotFoundError:
-        pass
-    return drafter_path, drafter_path
+    return DFlash2Runner.from_pretrained(drafter_path, target=model), drafter_path
 
 
 class Runtime:

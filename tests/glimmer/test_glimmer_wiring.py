@@ -244,7 +244,15 @@ def _install_fake_glimmer_modules(monkeypatch: pytest.MonkeyPatch, calls: dict) 
         def close(self):
             pass
 
+    def fake_load_glimmer_drafter(path_or_repo, *, target_model=None):
+        calls["load_glimmer_drafter"] = {
+            "path": Path(path_or_repo),
+            "target_model": target_model,
+        }
+        return SimpleNamespace(is_dflash2=True, path=Path(path_or_repo), close=lambda: None)
+
     pkg.load_glimmer = fake_load_glimmer  # type: ignore[attr-defined]
+    pkg.load_glimmer_drafter = fake_load_glimmer_drafter  # type: ignore[attr-defined]
     pkg.stream_glimmer = fake_stream_glimmer  # type: ignore[attr-defined]
     pkg.bundle = bundle_mod  # type: ignore[attr-defined]
     pkg.repack = repack_mod  # type: ignore[attr-defined]

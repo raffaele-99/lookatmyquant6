@@ -16,6 +16,7 @@ from ..common.capacity import (
     current_cancel_check,
     current_capacity_controller,
 )
+from ..common.dflash2 import DFlash2Cache, DFlash2Runner
 from ..common.native_metal import mlx_prefill_wired_scope
 from ..common.prompt_lookup import PromptLookup
 from ..common.speculative import (
@@ -24,6 +25,7 @@ from ..common.speculative import (
     sampling_probs,
     verify_deterministic,
     verify_sampled,
+    verify_sampled_sparse_q,
 )
 from .cache import GlimmerKVCache
 from .model import GlimmerModel
@@ -53,6 +55,7 @@ class GlimmerGenerationStats:
         return {
             "prompt_tokens": self.prompt_tokens,
             "cached_tokens": self.cached_tokens,
+            "prompt_cached_tokens": self.cached_tokens,
             "generation_tokens": self.generation_tokens,
             "decode_tokens": max(0, self.generation_tokens - 1),
             "prompt_s": self.prompt_s,
@@ -212,6 +215,7 @@ def _drafter_feed_context(
     draft_cache: Any | None = None,
     tap_layers: Sequence[int] | None = None,
     start_pos: int = 0,
+    draft_pos_offset: int = 0,
 ) -> None:
     """Push newly committed target `LayerInputs` into a `DFlash2Runner` or duck-typed drafter."""
     if drafter is None or not tapped:
@@ -219,10 +223,14 @@ def _drafter_feed_context(
     if hasattr(drafter, "append_target_hidden") and draft_cache is not None:
         cat_h = _concat_tapped_hidden(tapped, tap_layers)
         if cat_h is not None:
-            try:
-                drafter.append_target_hidden(draft_cache, cat_h, start_pos=int(start_pos))
-            except TypeError:
-                drafter.append_target_hidden(draft_cache, cat_h)
+            rel_start = max(0, int(start_pos) - int(draft_pos_offset))
+            if isinstance(drafter, DFlash2Runner) or getattr(drafter, "is_dflash2", False):
+                drafter.append_target_hidden(cat_h, draft_cache, start_pos=rel_start)
+            else:
+                try:
+                    drafter.append_target_hidden(cat_h, draft_cache, start_pos=rel_start)
+                except TypeError:
+                    drafter.append_target_hidden(draft_cache, cat_h)
             return
     for method_name in ("observe_target", "update_context", "ingest_hidden"):
         fn = getattr(drafter, method_name, None)
@@ -239,17 +247,43 @@ def _drafter_propose(
     cur_token: int,
     tapped: dict[int, mx.array] | None,
     *,
+    target: GlimmerModel,
     max_steps: int,
     temp: float,
     top_p: float,
     top_k: int,
     policy: DinkelbachStoppingPolicy | None,
     draft_cache: Any | None = None,
-) -> tuple[list[int], mx.array | None, float]:
-    """Query a `DFlash2Runner` or duck-typed drafter for `(proposals, optional_draft_probs, draft_ms)`."""
+    key: mx.array | None = None,
+) -> tuple[list[int], mx.array | None, mx.array | None, float]:
+    """Query `DFlash2Runner` or a duck-typed drafter.
+
+    Returns `(proposals, sparse_cand_ids_or_None, draft_probs_or_sparse_q_or_None, draft_ms)`.
+    When `sparse_cand_ids` is non-None, `draft_probs` is sparse `[K, top_k]` paired with `sparse_cand_ids`;
+    otherwise `draft_probs` (if present) is dense `[K, V]`.
+    """
     if drafter is None or max_steps < 1:
-        return [], None, 0.0
+        return [], None, None, 0.0
     t0 = time.perf_counter()
+    if (isinstance(drafter, DFlash2Runner) or getattr(drafter, "is_dflash2", False)) and draft_cache is not None:
+        draft_ids, cand_ids_mx, q_rows_mx = drafter.propose_block(
+            int(cur_token),
+            None,
+            draft_cache,
+            target,
+            sampling=(temp > 0.0),
+            temp=float(temp),
+            top_p=float(top_p),
+            top_k=int(top_k),
+            key=key,
+            max_draft=int(max_steps),
+        )
+        draft_ms = (time.perf_counter() - t0) * 1000.0
+        props = [int(t) for t in draft_ids][:max_steps]
+        if cand_ids_mx is not None and q_rows_mx is not None:
+            cand_ids_mx = cand_ids_mx[: len(props)]
+            q_rows_mx = q_rows_mx[: len(props)]
+        return props, cand_ids_mx, q_rows_mx, draft_ms
     if hasattr(drafter, "propose_block") and draft_cache is not None:
         try:
             res = drafter.propose_block(
@@ -264,12 +298,14 @@ def _drafter_propose(
             res = drafter.propose_block(draft_cache, int(cur_token))
         draft_ms = (time.perf_counter() - t0) * 1000.0
         if res is None:
-            return [], None, draft_ms
+            return [], None, None, draft_ms
         if isinstance(res, tuple):
-            props = [int(t) for t in res[0]]
+            props = [int(t) for t in res[0]][:max_steps]
+            if len(res) >= 3 and isinstance(res[1], mx.array) and isinstance(res[2], mx.array):
+                return props, res[1][: len(props)], res[2][: len(props)], draft_ms
             d_probs = res[1] if len(res) > 1 and isinstance(res[1], mx.array) else None
-            return props[:max_steps], d_probs, draft_ms
-        return [int(t) for t in res][:max_steps], None, draft_ms
+            return props, None, d_probs, draft_ms
+        return [int(t) for t in res][:max_steps], None, None, draft_ms
     for method_name in ("propose", "draft_block", "draft"):
         fn = getattr(drafter, method_name, None)
         if not callable(fn):
@@ -288,22 +324,37 @@ def _drafter_propose(
             res = fn(int(cur_token), tapped, int(max_steps))
         draft_ms = (time.perf_counter() - t0) * 1000.0
         if res is None:
-            return [], None, draft_ms
+            return [], None, None, draft_ms
         if isinstance(res, tuple):
-            props = [int(t) for t in res[0]]
+            props = [int(t) for t in res[0]][:max_steps]
             d_probs = res[1] if len(res) > 1 and isinstance(res[1], mx.array) else None
-            return props[:max_steps], d_probs, draft_ms
-        return [int(t) for t in res][:max_steps], None, draft_ms
-    return [], None, 0.0
+            return props, None, d_probs, draft_ms
+        return [int(t) for t in res][:max_steps], None, None, draft_ms
+    return [], None, None, 0.0
 
 
-def _drafter_rewind(drafter: Any | None, n_keep: int, start_pos: int, *, draft_cache: Any | None = None) -> None:
+def _drafter_rewind(
+    drafter: Any | None,
+    n_keep: int,
+    start_pos: int,
+    *,
+    draft_cache: Any | None = None,
+    draft_pos_offset: int = 0,
+) -> None:
     if draft_cache is not None:
+        rel_target = max(0, int(start_pos) + int(n_keep) - int(draft_pos_offset))
+        if isinstance(draft_cache, DFlash2Cache):
+            if draft_cache.seen > rel_target:
+                draft_cache.truncate(rel_target)
+            return
         for method_name in ("rollback", "truncate", "trim"):
             fn = getattr(draft_cache, method_name, None)
             if callable(fn):
+                seen = getattr(draft_cache, "seen", None)
+                if seen is not None and int(seen) <= rel_target:
+                    return
                 try:
-                    fn(int(start_pos) + int(n_keep))
+                    fn(rel_target)
                 except TypeError:
                     fn(int(n_keep), int(start_pos))
                 return
@@ -417,6 +468,7 @@ class GlimmerGenerator:
         last_tapped: dict[int, mx.array] | None = None
 
         draft_cache: Any | None = None
+        draft_pos_offset: int | None = None
         if eff_drafter is not None:
             if hasattr(eff_drafter, "make_cache"):
                 draft_cache = eff_drafter.make_cache()
@@ -447,6 +499,10 @@ class GlimmerGenerator:
                     last_logits = lg[:, -1, :]
                     last_tapped = {li: arr[:, -1:, :] for li, arr in tapped.items()} if tapped else None
                 if want_taps and tapped:
+                    if draft_pos_offset is None:
+                        draft_pos_offset = chunk_start_abs
+                        if draft_cache is not None and hasattr(draft_cache, "rope_delta"):
+                            draft_cache.rope_delta = chunk_start_abs
                     _drafter_feed_context(
                         eff_drafter,
                         tapped,
@@ -455,6 +511,7 @@ class GlimmerGenerator:
                         draft_cache=draft_cache,
                         tap_layers=tap_layers,
                         start_pos=chunk_start_abs,
+                        draft_pos_offset=draft_pos_offset,
                     )
                 mx.eval(lg)
                 cache.materialize()
@@ -468,6 +525,10 @@ class GlimmerGenerator:
         # Persist completed prompt prefix into explicit prompt cache if configured.
         if eff_pc is not None and len(remaining_ids) > 0:
             eff_pc.store(ids, cache, disk_key=disk_key)
+
+        # Synchronize MLX prefill KV tensors before native Metal 4 decode begins.
+        if self.model.native_engine is not None and hasattr(self.model.native_engine, "sync_from_mlx_cache"):
+            self.model.native_engine.sync_from_mlx_cache(cache)
 
         assert last_logits is not None
         first_tok = _sample_from_logits(
@@ -516,6 +577,7 @@ class GlimmerGenerator:
             t_step_start = time.perf_counter()
             remaining_gen = max_tokens - emitted
             proposals: list[int] = []
+            draft_cand_ids: mx.array | None = None
             draft_probs: mx.array | None = None
             from_lookup = False
             draft_ms = 0.0
@@ -532,16 +594,18 @@ class GlimmerGenerator:
             if not proposals and eff_drafter is not None and remaining_gen > 1:
                 prop_lim = min(max_draft_k, remaining_gen - 1)
                 if prop_lim >= 1:
-                    proposals, draft_probs, draft_ms = _drafter_propose(
+                    proposals, draft_cand_ids, draft_probs, draft_ms = _drafter_propose(
                         eff_drafter,
                         cur_tok,
                         last_tapped,
+                        target=self.model,
                         max_steps=prop_lim,
                         temp=temp,
                         top_p=top_p,
                         top_k=top_k,
                         policy=policy,
                         draft_cache=draft_cache,
+                        key=_next_key(),
                     )
                     if proposals:
                         stats.used_dflash2 = True
@@ -577,7 +641,11 @@ class GlimmerGenerator:
                     filtered_blk = _apply_min_p_logits(rows_lg, temp, min_p)
                     target_probs = sampling_probs(filtered_blk, temp=temp, top_p=top_p, top_k=top_k)
                     prop_mx = mx.array(proposals, dtype=mx.int32)
-                    if draft_probs is not None and not from_lookup:
+                    if draft_cand_ids is not None and draft_probs is not None and not from_lookup:
+                        produced, n_acc = verify_sampled_sparse_q(
+                            prop_mx, draft_cand_ids, draft_probs, target_probs, key=_next_key()
+                        )
+                    elif draft_probs is not None and not from_lookup:
                         produced, n_acc = verify_sampled(
                             prop_mx, draft_probs, target_probs, key=_next_key()
                         )
@@ -590,11 +658,21 @@ class GlimmerGenerator:
                 n_keep = 1 + n_acc
                 if n_keep < len(verify_tokens):
                     _rollback_cache(self.model, cache, n_keep=n_keep, start_pos=start_pos)
-                    _drafter_rewind(eff_drafter, n_keep=n_keep, start_pos=start_pos, draft_cache=draft_cache)
+                    _drafter_rewind(
+                        eff_drafter,
+                        n_keep=n_keep,
+                        start_pos=start_pos,
+                        draft_cache=draft_cache,
+                        draft_pos_offset=draft_pos_offset or 0,
+                    )
 
                 if tap_layers and tapped_blk:
                     kept_tapped = {li: arr[:, :n_keep, :] for li, arr in tapped_blk.items()}
                     last_tapped = {li: arr[:, n_keep - 1 : n_keep, :] for li, arr in tapped_blk.items()}
+                    if draft_pos_offset is None:
+                        draft_pos_offset = start_pos
+                        if draft_cache is not None and hasattr(draft_cache, "rope_delta"):
+                            draft_cache.rope_delta = start_pos
                     _drafter_feed_context(
                         eff_drafter,
                         kept_tapped,
@@ -603,6 +681,7 @@ class GlimmerGenerator:
                         draft_cache=draft_cache,
                         tap_layers=tap_layers,
                         start_pos=start_pos,
+                        draft_pos_offset=draft_pos_offset,
                     )
 
                 stats.proposed += k_prop
@@ -659,6 +738,10 @@ class GlimmerGenerator:
                     stats.used_native_metal = True
                 if tap_layers and tapped_step:
                     last_tapped = tapped_step
+                    if draft_pos_offset is None:
+                        draft_pos_offset = step_start_pos
+                        if draft_cache is not None and hasattr(draft_cache, "rope_delta"):
+                            draft_cache.rope_delta = step_start_pos
                     _drafter_feed_context(
                         eff_drafter,
                         tapped_step,
@@ -667,6 +750,7 @@ class GlimmerGenerator:
                         draft_cache=draft_cache,
                         tap_layers=tap_layers,
                         start_pos=step_start_pos,
+                        draft_pos_offset=draft_pos_offset,
                     )
                 nxt = _sample_from_logits(
                     lg_step[0, 0],

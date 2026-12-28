@@ -1409,7 +1409,7 @@ class Engine:
                 if gen is not None:
                     gen.close()
                 active_elapsed = max(0.0, time.perf_counter() - t0 - slept_s)
-                reused = int(stats.get("prompt_cached_tokens", 0) or 0)
+                reused = int(stats.get("prompt_cached_tokens", stats.get("cached_tokens", 0)) or 0)
                 prompt_s = float(stats.get("prompt_s", 0.0) or 0.0)
                 decode_s = float(stats.get("decode_s", 0.0) or 0.0)
                 if n_gen > 1 and decode_s > 0.0:
@@ -1503,7 +1503,7 @@ class Engine:
                 elapsed = time.perf_counter() - t0
                 if gen is not None:
                     gen.close()
-                reused = int(stats.get("prompt_cached_tokens", 0) or 0)
+                reused = int(stats.get("prompt_cached_tokens", stats.get("cached_tokens", 0)) or 0)
                 prompt_s = float(stats.get("prompt_s", 0.0) or 0.0)
                 rounds_s = float(stats.get("rounds_s", 0.0) or 0.0)
                 decode_s = rounds_s if rounds_s > 0.0 else max(elapsed - prompt_s, 1e-9)
@@ -1629,7 +1629,7 @@ class Engine:
                 gen.close()
                 if "prefill_chunk" in stats:
                     self.effective_prefill_chunk = int(stats["prefill_chunk"])
-                reused = int(stats.get("prompt_cached_tokens", 0) or 0)
+                reused = int(stats.get("prompt_cached_tokens", stats.get("cached_tokens", 0)) or 0)
                 prompt_s = float(stats.get("prompt_s", 0.0) or 0.0)
                 gen_tps = n_gen / max(elapsed - prompt_s, 1e-9)
                 if n_gen > 0:

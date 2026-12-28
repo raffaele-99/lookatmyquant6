@@ -150,8 +150,27 @@ class GlimmerForwardArgs(ctypes.Structure):
 _GLIMMER_LIB: ctypes.CDLL | None = None
 
 
+def _linear_is_native_supported(lin: Any | None) -> bool:
+    if lin is None:
+        return True
+    mode = getattr(lin, "mode", None)
+    if mode is None:
+        return True
+    if mode in ("bf16", "zp16", "bf12", "cert4p1", "cert5p1"):
+        return True
+    if mode == "affine":
+        return int(getattr(lin, "bits", 0)) in _BITS_TO_LIN_KIND
+    if mode == "stq":
+        # Native Metal 4 `lamq_stq_gemv_*` expects 4D tiled Sushi `[OP, IT, 2, N/2]` trellis layout.
+        trellis = getattr(lin, "trellis", None)
+        if trellis is None:
+            trellis = getattr(lin, "stq_codes", None)
+        return trellis is not None and int(getattr(trellis, "ndim", 0)) == 4
+    return False
+
+
 def can_use_native_glimmer(model: Any | None = None) -> bool:
-    """Return True if Apple Silicon Metal 4 native Glimmer decode is available."""
+    """Return True if Apple Silicon Metal 4 native Glimmer decode is available for `model`."""
     if not native_metal_enabled() or mx.default_device() != mx.gpu:
         return False
     if model is not None:
@@ -165,7 +184,48 @@ def can_use_native_glimmer(model: Any | None = None) -> bool:
         hd = int(getattr(cfg, "head_dim", 128))
         if hd not in (64, 128, 256):
             return False
+        inner = getattr(model, "model", model)
+        layers = getattr(model, "layers", None)
+        if layers is None:
+            layers = getattr(inner, "layers", None)
+        if not layers:
+            return False
+        for layer in layers:
+            attn = layer.self_attn
+            mlp = layer.mlp
+            qkvg = getattr(attn, "qkvg_proj", None)
+            attn_lins = (qkvg, attn.o_proj) if qkvg is not None else (
+                attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj, attn.o_proj
+            )
+            gu = getattr(mlp, "gate_up_proj", None)
+            mlp_lins = (gu, mlp.down_proj) if gu is not None else (
+                mlp.gate_proj, mlp.up_proj, mlp.down_proj
+            )
+            for lin in (*attn_lins, *mlp_lins):
+                if not _linear_is_native_supported(lin):
+                    return False
+        tie_emb = bool(getattr(cfg, "tie_word_embeddings", False))
+        lm_mod = getattr(model, "lm_head", None)
+        if lm_mod is None and tie_emb:
+            embed_mod = getattr(model, "embed_tokens", None) or getattr(inner, "embed_tokens", None)
+            if embed_mod is None or not hasattr(embed_mod, "weight"):
+                return False
+        elif not _linear_is_native_supported(lm_mod):
+            return False
     return True
+
+
+def create_glimmer_native_engine(
+    model: Any,
+    *,
+    auto_load_common_extras: bool = True,
+) -> GlimmerNativeDecodeEngine | None:
+    """Create and bind a `GlimmerNativeDecodeEngine` for `model`, or return `None` when unsupported."""
+    if not can_use_native_glimmer(model):
+        return None
+    if load_glimmer_metal_lib() is None:
+        return None
+    return GlimmerNativeDecodeEngine(model, auto_load_common_extras=auto_load_common_extras)
 
 
 def load_glimmer_metal_lib() -> ctypes.CDLL | None:
@@ -508,14 +568,11 @@ class GlimmerNativeDecodeEngine:
             for tag, fname in (
                 ("cert_head", "lamq_cert_head_kernels.metal"),
                 ("stq", "lamq_stq_kernels.metal"),
+                ("dflash2", "lamq_dflash2_kernels.metal"),
             ):
                 p = NATIVE_METAL_DIR / fname
                 if p.is_file():
-                    try:
-                        self.compile_extra(tag, p.read_text(encoding="utf-8"))
-                    except RuntimeError:
-                        # Optional common extras must not break core Glimmer kernels if still evolving.
-                        pass
+                    self.compile_extra(tag, p.read_text(encoding="utf-8"))
 
         if extra_metal_sources:
             for tag, src in extra_metal_sources.items():

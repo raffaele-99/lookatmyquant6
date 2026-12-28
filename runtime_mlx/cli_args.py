@@ -367,7 +367,7 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
                 "format": fmt,
                 "prompt_tokens": inputs,
                 "generated_tokens": output,
-                "text": rt.tokenizer.decode(output, skip_special_tokens=True),
+                "text": rt.tokenizer.decode(output, skip_special_tokens=True) if rt.tokenizer is not None else "",
                 "load_seconds": load_seconds,
                 "prefill_seconds": stats.get("prompt_s", ttft),
                 "time_to_first_token_seconds": ttft,

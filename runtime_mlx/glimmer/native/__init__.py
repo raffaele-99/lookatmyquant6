@@ -22,6 +22,7 @@ from .native_decode import (
     GlimmerNativeDecodeEngine,
     build_linear_desc,
     can_use_native_glimmer,
+    create_glimmer_native_engine,
     load_glimmer_metal_lib,
 )
 
@@ -46,5 +47,6 @@ __all__ = [
     "GlimmerNativeDecodeEngine",
     "build_linear_desc",
     "can_use_native_glimmer",
+    "create_glimmer_native_engine",
     "load_glimmer_metal_lib",
 ]

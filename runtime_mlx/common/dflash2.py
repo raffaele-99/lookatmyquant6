@@ -23,6 +23,7 @@ import numpy as np
 from .metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from .native_metal import LamqPtrView, mx_ptr_view
 from .topk import block_topk_indices
+from .weight_codecs import ZP16Scales, decode_zp16
 
 _DF2_CACHE_UID_GEN = itertools.count(1)
 _DEFAULT_ROLLBACK_SLACK = 32
@@ -1214,7 +1215,33 @@ class DFlash2Runner:
             raise KeyError(f"Missing DFlash2 weight tensor {name!r}")
 
         def _w(name: str) -> mx.array:
-            return weights[_resolve_key(name)].astype(mx.bfloat16)
+            key = _resolve_key(name)
+            arr = weights[key]
+            if key.endswith(".weight") and arr.dtype == mx.uint32:
+                base = key[: -len(".weight")]
+                if f"{base}.packed_sb" in weights and f"{base}.zp_lut" in weights:
+                    zp = ZP16Scales(
+                        packed_sb=weights[f"{base}.packed_sb"],
+                        zp_lut=weights[f"{base}.zp_lut"],
+                    )
+                    sc, bi = decode_zp16(zp)
+                    return mx.dequantize(arr, sc, bi, group_size=64, bits=4).astype(mx.bfloat16)
+                if f"{base}.scales" in weights and f"{base}.biases" in weights:
+                    sc = weights[f"{base}.scales"]
+                    bi = weights[f"{base}.biases"]
+                    # Infer `(bits, group_size)` from packed uint32 width vs scale group count.
+                    n_groups = max(1, int(sc.shape[1]))
+                    in_f_64 = n_groups * 64
+                    bits_64 = (int(arr.shape[1]) * 32) // in_f_64 if in_f_64 > 0 else 4
+                    if bits_64 in (2, 3, 4, 5, 6, 8) and (in_f_64 * bits_64) == int(arr.shape[1]) * 32:
+                        return mx.dequantize(arr, sc, bi, group_size=64, bits=bits_64).astype(mx.bfloat16)
+                    for gs in (32, 128):
+                        in_f = n_groups * gs
+                        if in_f > 0 and (int(arr.shape[1]) * 32) % in_f == 0:
+                            b_inf = (int(arr.shape[1]) * 32) // in_f
+                            if b_inf in (2, 3, 4, 5, 6, 8):
+                                return mx.dequantize(arr, sc, bi, group_size=gs, bits=b_inf).astype(mx.bfloat16)
+            return arr.astype(mx.bfloat16)
 
         self.fc = _quantize_linear(_w("fc.weight"), self.bits)
         self.hidden_norm = _w("hidden_norm.weight")
@@ -1333,6 +1360,26 @@ class DFlash2Runner:
             raw_cfg.update(config_overrides)
         cfg = DFlash2Config.from_dict(raw_cfg)
         weights, st_path = _load_safetensors_weights(p)
+        if shortlist is None:
+            sl_path = p / "shortlist.safetensors"
+            if sl_path.is_file():
+                sl_tensors = mx.load(str(sl_path))
+                sl_ids = sl_tensors.get("shortlist_ids")
+                if sl_ids is not None:
+                    sl_np = np.asarray(sl_ids, dtype=np.int32).reshape(-1)
+                    if sl_np.size > 0:
+                        is_prefix = bool(
+                            sl_np.size <= cfg.vocab_size
+                            and np.array_equal(sl_np, np.arange(sl_np.size, dtype=np.int32))
+                        )
+                        shortlist = DraftShortlist(
+                            token_ids=mx.array(sl_np, dtype=mx.int32),
+                            bucket_offsets=(0, int(sl_np.size)),
+                            bucket_counts=(int(sl_np.size),),
+                            vocab_size=cfg.vocab_size,
+                            shortlist_size=int(sl_np.size),
+                            is_contiguous_prefix=is_prefix,
+                        )
         return cls(
             cfg,
             weights,
@@ -1568,11 +1615,25 @@ class DFlash2Runner:
         """Score `[1, gamma, H]` through target `lm_head` -> `(cand_ids [gamma, K], unary_vals [gamma, K])`."""
         cfg = self.config
         k = cfg.selector_top_k
-        head = target.lm_head
+        head = getattr(target, "lm_head", None)
         sl = self.shortlist if shortlist is None else shortlist
 
         d_ids: mx.array | None = None
-        if sl is not None and hasattr(head, "shortlist_logits"):
+        if head is None:
+            emb = getattr(target, "embed_tokens", None) or getattr(target, "embed", None)
+            if emb is None and hasattr(target, "model"):
+                emb = getattr(target.model, "embed_tokens", None)
+            if emb is None:
+                raise ValueError("Target model exposes neither lm_head nor tied embed_tokens")
+            if hasattr(emb, "as_linear"):
+                raw_logits = emb.as_linear(pred_hidden)
+            else:
+                raw_logits = mx.matmul(pred_hidden, emb.weight.T)
+            logits = raw_logits[0] if raw_logits.ndim == 3 else raw_logits
+            if sl is not None and sl.shortlist_size < int(logits.shape[-1]):
+                logits = logits[:, : sl.shortlist_size] if sl.is_contiguous_prefix else logits[:, sl.token_ids]
+                d_ids = None if sl.is_contiguous_prefix else sl.token_ids
+        elif sl is not None and hasattr(head, "shortlist_logits"):
             logits_3d = head.shortlist_logits(pred_hidden, sl)
             logits = logits_3d[0] if logits_3d.ndim == 3 else logits_3d
             d_ids = None if sl.is_contiguous_prefix else sl.token_ids

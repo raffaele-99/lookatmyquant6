@@ -417,6 +417,10 @@ class HotEmbedTable:
         return mx.bfloat16
 
     @property
+    def hidden_size(self) -> int:
+        return self.dim
+
+    @property
     def shape(self) -> tuple[int, int]:
         return (self.vocab_size, self.dim)
 
@@ -549,6 +553,24 @@ class HotEmbedTable:
 
     def __call__(self, token_ids: Any) -> mx.array:
         return self.lookup_mlx(token_ids)
+
+    def as_linear(self, x: mx.array, *, chunk_rows: int = 16384) -> mx.array:
+        """Project `x` against this embedding table as a tied `lm_head` without materialising full GPU weights."""
+        if not self.is_active:
+            raise RuntimeError("HotEmbedTable is closed")
+        if self.table is not None and int(self.table.shape[0]) == self.vocab_size:
+            w = self.table if self.table.dtype == x.dtype else self.table.astype(x.dtype)
+            return mx.matmul(x, w.T)
+        if self._mm_u16 is None:
+            raise RuntimeError("HotEmbedTable cannot run tied as_linear on a partial non-mmap GPU prefix")
+        parts: list[mx.array] = []
+        for start in range(0, self.vocab_size, int(chunk_rows)):
+            end = min(start + int(chunk_rows), self.vocab_size)
+            w = mx.array(np.ascontiguousarray(self._mm_u16[start:end])).view(mx.bfloat16)
+            if w.dtype != x.dtype:
+                w = w.astype(x.dtype)
+            parts.append(mx.matmul(x, w.T))
+        return mx.concatenate(parts, axis=-1)
 
     def close(self) -> None:
         self._mm_u16 = None
