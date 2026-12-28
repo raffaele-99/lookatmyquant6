@@ -13,9 +13,55 @@ static inline double lamq_now_ms() {
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
+LamqMetalContext::~LamqMetalContext() {
+    if (!res_file_requested) return;
+    if (@available(macOS 26.0, *)) {
+        id<MTLResidencySet> files = (id<MTLResidencySet>)res_file_obj;
+        [(id<MTL4CommandQueue>)queue4_obj removeResidencySet:files];
+        [files endResidency];
+    }
+}
+
+void LamqMetalContext::ensure_resident_file(id<MTLBuffer> buf) {
+    if (!buf || !supports_metal4) return;
+    const void *key = (__bridge const void *)buf;
+    if (res_file_seen.contains(key)) return;
+    if (@available(macOS 26.0, *)) {
+        if (!res_file_obj) {
+            MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+            desc.initialCapacity = 16;
+            res_file_obj = [device newResidencySetWithDescriptor:desc error:nullptr];
+            if (!res_file_obj) {
+                ensure_resident_static(buf);
+                return;
+            }
+        }
+        remove_resident_static(buf);
+        [(id<MTLResidencySet>)res_file_obj addAllocation:buf];
+        res_file_seen.insert(key);
+        res_file_dirty = true;
+    }
+}
+
+void LamqMetalContext::flush_file_residency() {
+    if (!res_file_dirty) return;
+    if (@available(macOS 26.0, *)) {
+        id<MTLResidencySet> files = (id<MTLResidencySet>)res_file_obj;
+        [files commit];
+        // Later commits update the same request, including shared engine bindings.
+        if (!res_file_requested) {
+            [(id<MTL4CommandQueue>)queue4_obj addResidencySet:files];
+            [files requestResidency];
+            res_file_requested = true;
+        }
+        res_file_dirty = false;
+    }
+}
+
 void LamqMetalContext::ensure_resident_static(id<MTLBuffer> buf) {
     if (!buf || !supports_metal4 || !res_static_obj) return;
     const void *key = (__bridge const void *)buf;
+    if (res_file_seen.contains(key)) return;
     if (res_static_seen.find(key) != res_static_seen.end()) return;
     if (@available(macOS 26.0, *)) {
         id<MTLResidencySet> rset = (id<MTLResidencySet>)res_static_obj;
@@ -48,6 +94,7 @@ void LamqMetalContext::flush_static_residency() {
 void LamqMetalContext::ensure_resident_dynamic(id<MTLBuffer> buf) {
     if (!buf || !supports_metal4 || !res_dynamic_obj) return;
     const void *key = (__bridge const void *)buf;
+    if (res_file_seen.contains(key)) return;
     if (res_static_seen.find(key) != res_static_seen.end()) return;
     if (res_dynamic_seen.find(key) != res_dynamic_seen.end()) return;
     if (@available(macOS 26.0, *)) {
@@ -72,6 +119,7 @@ void LamqMetalContext::remove_resident_dynamic(id<MTLBuffer> buf) {
 
 void LamqMetalContext::commit_residency_sets() {
     if (!supports_metal4) return;
+    flush_file_residency();
     if (@available(macOS 26.0, *)) {
         if (res_static_dirty && res_static_obj) {
             [(id<MTLResidencySet>)res_static_obj commit];
@@ -93,6 +141,7 @@ void LamqMetalContext::commit_residency_sets() {
 void LamqMetalContext::suspend_residency() {
     clear_dynamic_maps();
     if (!supports_metal4) return;
+    flush_file_residency();
     if (@available(macOS 26.0, *)) {
         if (queue4_obj && residency_attached) {
             id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)queue4_obj;
@@ -105,9 +154,15 @@ void LamqMetalContext::suspend_residency() {
 }
 
 LamqBufRef LamqMetalContext::wrap(uint64_t ptr_u64, uint64_t nbytes, bool is_dynamic) {
+    return wrap(ptr_u64, nbytes, is_dynamic, false);
+}
+
+LamqBufRef LamqMetalContext::wrap(uint64_t ptr_u64, uint64_t nbytes, bool is_dynamic, bool is_file_backed) {
     if (ptr_u64 == 0 || nbytes == 0) {
         return {nil, 0, 0};
     }
+    // File mappings must outlive the dynamic cache, including during suspension.
+    if (is_file_backed) is_dynamic = false;
     const uintptr_t addr = (uintptr_t)ptr_u64;
     const uintptr_t base = addr & ~(kApplePageSize - 1u);
     const size_t off = (size_t)(addr - base);
@@ -118,10 +173,12 @@ LamqBufRef LamqMetalContext::wrap(uint64_t ptr_u64, uint64_t nbytes, bool is_dyn
     if (!is_dynamic) {
         auto it = mapped_static_cache.find((uint64_t)base);
         if (it != mapped_static_cache.end() && it->second.length >= map_len) {
+            if (is_file_backed) ensure_resident_file(it->second.buf);
             return {it->second.buf, (NSUInteger)off, (NSUInteger)nbytes};
         }
         for (const auto &r : mapped_static) {
             if (addr >= r.base && end <= r.base + r.length) {
+                if (is_file_backed) ensure_resident_file(r.buf);
                 return {r.buf, (NSUInteger)(addr - r.base), (NSUInteger)nbytes};
             }
         }
@@ -145,7 +202,8 @@ LamqBufRef LamqMetalContext::wrap(uint64_t ptr_u64, uint64_t nbytes, bool is_dyn
     if (!is_dynamic) {
         mapped_static.push_back(entry);
         mapped_static_cache[(uint64_t)base] = entry;
-        ensure_resident_static(buf);
+        if (is_file_backed) ensure_resident_file(buf);
+        else ensure_resident_static(buf);
     } else {
         if (mapped_dynamic_cache.size() >= 512u) {
             clear_dynamic_maps();
@@ -191,6 +249,9 @@ id<MTLBuffer> LamqMetalContext::ensure_scratch(size_t needed_bytes) {
     if (scratch_buf != nil && scratch_cap >= aligned) {
         return scratch_buf;
     }
+    if (scratch_buf != nil) {
+        remove_resident_static(scratch_buf);
+    }
     scratch_buf = [device newBufferWithLength:aligned options:MTLResourceStorageModeShared];
     scratch_cap = scratch_buf ? aligned : 0;
     if (scratch_buf) ensure_resident_static(scratch_buf);
@@ -201,6 +262,9 @@ id<MTLBuffer> LamqMetalContext::ensure_sample_scratch(size_t needed_bytes) {
     const size_t aligned = lamq_align_up(std::max<size_t>(needed_bytes, kApplePageSize), kApplePageSize);
     if (sample_scratch_buf != nil && sample_scratch_cap >= aligned) {
         return sample_scratch_buf;
+    }
+    if (sample_scratch_buf != nil) {
+        remove_resident_static(sample_scratch_buf);
     }
     sample_scratch_buf = [device newBufferWithLength:aligned options:MTLResourceStorageModeShared];
     sample_scratch_cap = sample_scratch_buf ? aligned : 0;

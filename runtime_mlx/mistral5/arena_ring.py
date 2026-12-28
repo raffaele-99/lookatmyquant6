@@ -348,8 +348,10 @@ class FastArenaRing:
         if arena.transient:
             arena._unpin()
 
-        # Map actual model layer indices (e.g. 5,7,9,...,66) to dense C slots 0..L-1
-        layer_ids = sorted(bank.fds.keys())
+        # Map actual model layer indices (e.g. 5,7,9,...,66) to dense C slots 0..L-1,
+        # excluding any clean-mmap target layers that bypass the arena completely.
+        mmap_slabs = getattr(bank, "mmap_slabs", None) or {}
+        layer_ids = sorted(lyr for lyr in bank.fds.keys() if lyr not in mmap_slabs)
         if len(layer_ids) > 32:
             raise ValueError(f"FastArenaRing supports at most 32 layers, got {len(layer_ids)}")
         self._layer_ids = layer_ids
@@ -599,8 +601,14 @@ class FastArenaRing:
             return
         if not hasattr(pred, "biases") or not hasattr(pred, "wn_ratio"):
             return
-        if len(getattr(pred, "moe_layers", ())) != len(self._layer_ids):
+        pred_layers = list(getattr(pred, "moe_layers", ()))
+        pred_to_li = getattr(pred, "layer_to_li", None) or {
+            lyr: li for li, lyr in enumerate(pred_layers)
+        }
+        if not self._layer_ids or any(lyr not in pred_to_li for lyr in self._layer_ids):
             return
+        sel_idx = [int(pred_to_li[lyr]) for lyr in self._layer_ids]
+        self._pred_sel_idx = sel_idx
         # Upload predictor parameters & FP16 SVD tables into C11 once (0 MB extra RAM!)
         n_l = len(self._layer_ids)
         n_exp = int(pred.n_experts)
@@ -610,15 +618,15 @@ class FastArenaRing:
         if bilin_u_f16:
             first_u = next(iter(bilin_u_f16.values()))
             rank = int(first_u.shape[1])
-        biases = np.ascontiguousarray(pred.biases, dtype=np.float32)
-        wn_ratio = np.ascontiguousarray(pred.wn_ratio, dtype=np.float32)
+        biases = np.ascontiguousarray(pred.biases[sel_idx], dtype=np.float32)
+        wn_ratio = np.ascontiguousarray(pred.wn_ratio[sel_idx], dtype=np.float32)
         w_init = np.ascontiguousarray(pred.w_init, dtype=np.float64)
         w = np.ascontiguousarray(pred.w, dtype=np.float64)
         g2 = np.ascontiguousarray(pred.g2, dtype=np.float64)
-        b_layer = np.ascontiguousarray(pred.b_layer, dtype=np.float64)
-        g2_layer = np.ascontiguousarray(pred.g2_layer, dtype=np.float64)
-        rec_dec = np.ascontiguousarray(pred.rec_dec, dtype=np.float32)
-        online_freq = np.ascontiguousarray(pred.online_freq, dtype=np.float32)
+        b_layer = np.ascontiguousarray(pred.b_layer[sel_idx], dtype=np.float64)
+        g2_layer = np.ascontiguousarray(pred.g2_layer[sel_idx], dtype=np.float64)
+        rec_dec = np.ascontiguousarray(pred.rec_dec[sel_idx], dtype=np.float32)
+        online_freq = np.ascontiguousarray(pred.online_freq[sel_idx], dtype=np.float32)
         rc = self._lib.arena_pred_init(
             self._ptr,
             int(rank),
@@ -638,13 +646,18 @@ class FastArenaRing:
             return
         if rank > 0 and bilin_u_f16 and bilin_v_f16:
             for li in range(n_l):
-                u16 = bilin_u_f16.get(li)
-                v16 = bilin_v_f16.get(li)
+                orig_li = sel_idx[li]
+                # Bilinear alignment multiplies against arena slot `li - 1`; only upload when
+                # slot `li - 1` matches the original preceding MoE layer `orig_li - 1`.
+                if li == 0 or orig_li == 0 or sel_idx[li - 1] != orig_li - 1:
+                    continue
+                u16 = bilin_u_f16.get(orig_li)
+                v16 = bilin_v_f16.get(orig_li)
                 if u16 is None or v16 is None:
                     continue
                 u_arr = np.ascontiguousarray(u16, dtype=np.float16).view(np.uint16)
                 v_arr = np.ascontiguousarray(v16, dtype=np.float16).view(np.uint16)
-                sc = float(pred.bilin_scale.get(li, 1e-4))
+                sc = float(pred.bilin_scale.get(orig_li, 1e-4))
                 self._lib.arena_pred_set_bilin(
                     self._ptr,
                     int(li),
@@ -1031,10 +1044,17 @@ class FastArenaRing:
                 )
                 pred.w[:] = w
                 pred.g2[:] = g2
-                pred.b_layer[:] = bl
-                pred.g2_layer[:] = g2l
-                pred.rec_dec[:] = rec
-                pred.online_freq[:] = frq
+                sel = getattr(self, "_pred_sel_idx", None)
+                if sel is not None and len(sel) == len(bl):
+                    pred.b_layer[sel] = bl
+                    pred.g2_layer[sel] = g2l
+                    pred.rec_dec[sel] = rec
+                    pred.online_freq[sel] = frq
+                else:
+                    pred.b_layer[:] = bl
+                    pred.g2_layer[:] = g2l
+                    pred.rec_dec[:] = rec
+                    pred.online_freq[:] = frq
 
             # Export exact updated hot set, tiers, free pages, and free slots back to `_Arena`
             max_hot = len(self._layer_ids) * 512

@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import sys
 import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -208,19 +209,82 @@ def expert_window(chunk_size, cache, *, prompt_len=0):
     if env_w.isdigit() and int(env_w) >= 512:
         return prefill_window(chunk_size, max_window=int(env_w))
     if cache is not None:
-        # On Apple Silicon MPP Macs with >=9 GB arena, W=32K halves SSD sweeps at 32K-128K
-        # while PERM_HYB + budget=8 MiB + wired prefill keeps peak RAM swap-free.
-        if cache.capacity >= 9_000_000_000 and 24576 <= prompt_len <= 131072:
-            from .metal_kernels import mpp_enabled
+        from ..common.metal_ops import apple_silicon_memory_bytes
 
-            limit = 32768 if mpp_enabled() else 16384
-        elif cache.capacity >= 6_000_000_000 and (prompt_len <= 524288):
-            limit = 16384
+        total_ram = apple_silicon_memory_bytes()
+        # Decouple W=32K/16K from 9 GB/6 GB arena thresholds so 4.1-4.6 GB arenas on
+        # >18 GiB Macs keep W=32K at 24K-96K (MPP) and W=16K through 512K.
+        if total_ram > (18 << 30) and cache.capacity >= 3_500_000_000:
+            if 24576 <= prompt_len <= 98304:
+                from .mpp_kernels import mpp_enabled
+
+                limit = 32768 if mpp_enabled() else 16384
+            elif prompt_len <= 524288:
+                limit = 16384
+            else:
+                limit = 8192
         else:
             limit = 8192
     else:
         limit = PREFILL_WINDOW
     return prefill_window(chunk_size, max_window=limit)
+
+
+def prefill_packing(
+    n_tokens, top, dim, inter, norm_eps, *, bf16: bool, mpp: bool, total_ram: int
+) -> tuple[bool, bool]:
+    """Select permutation and direct packing for normalised MoE prefill slabs."""
+    perm_hyb = (
+        dim == 768
+        and top <= 16
+        and bf16
+        and abs(norm_eps - 1e-5) < 1e-12
+        and total_ram > (18 << 30)
+        and n_tokens * top * dim * 2 <= (520 << 20)
+        and os.environ.get("LAMQ_M5_PERM_HYB", "1" if mpp else "0") == "1"
+    )
+    direct = (
+        perm_hyb
+        and mpp
+        and inter == 4096
+        and os.environ.get("LAMQ_M5_SRAM512", "0") != "1"
+        and os.environ.get("LAMQ_M5_DIRECT_PACKED", "1") != "0"
+    )
+    return perm_hyb, direct
+
+
+def prefill_buffer_runs(pages, pages_per_buf: int, n_bufs: int) -> list[tuple[int, int]]:
+    """Find disjoint staging ranges without consuming a partial double buffer."""
+    if n_bufs < 2 or len(pages) < 2 * pages_per_buf:
+        return []
+    runs = []
+    length = 0
+    previous = -1
+    for page in sorted(pages):
+        length = length + 1 if page == previous + 1 else 1
+        previous = page
+        if length == pages_per_buf:
+            runs.append((page + 1 - length, page + 1))
+            if len(runs) == n_bufs:
+                break
+            length = 0
+    return runs if len(runs) >= 2 else []
+
+
+def prefill_wired_min_seq(arena) -> int:
+    """Return sequence length threshold for MLX prefill wiring (`MS_INVALIDATE` protects UBC)."""
+    if arena is None or getattr(arena, "_mmap_target_bytes", 0) <= 0:
+        return 8192
+    override = os.environ.get("LAMQ_M5_PREFILL_WIRED_MIN_SEQ", "").strip()
+    return int(override) if override.isdecimal() else 8192
+
+
+def prefill_wired_headroom_bytes(*, ram_bytes: int | None = None) -> int:
+    """Return wired headroom reserved for clean-mmap layers and Exclusive UBC L2 during MLX prefill."""
+    from ..common.metal_ops import apple_silicon_memory_bytes
+
+    ram = apple_silicon_memory_bytes() if ram_bytes is None else int(ram_bytes)
+    return 7_500_000_000 if ram <= (28 << 30) else 2_800_000_000
 
 
 def recommend_arena_bytes(
@@ -232,20 +296,19 @@ def recommend_arena_bytes(
 ) -> int:
     """Return a safe MoE expert arena byte cap that keeps peak unified RAM inside working set.
 
-    Calibrated on 24 GiB Apple Silicon (19.07 GB Metal working set, 18.0 GB target peak):
-    fixed spine + pinned MTP + HotEmbed + runtime = 4.37 GB, pebble_v3 transient W=16K
-    prefill = 0.67 GB (+0.21 GB headroom -> 5.25 GiB combined), and 9-layer FP8 KV+indexer
-    = 5,805 B/tok raw, ~4,335 B/tok bit-exact (`LiveSchurChol4KV` + raw FP8 idx <=256K),
-    or ~3,135 B/tok zero-drift (`LiveSympQE8KV` + raw FP8 idx <=256K).
+    Calibrated on 24 GiB Apple Silicon (<=10.0 GB peak_mlx, <=10.9 GB peak_phys across 4K-256K):
+    fixed spine (3.46 GB) + clean-mmap MTP/HotEmbed (0 GB) + W=16K pebble_v3 transient (0.86 GB)
+    = 4.05 GiB, and 9-layer FP8 KV+indexer = 5,805 B/tok raw, ~4,335 B/tok bit-exact
+    (`LiveSchurChol4KV` + raw FP8 idx <=256K), or ~3,135 B/tok zero-drift (`LiveSympQE8KV`).
     """
     if base_capacity <= 0 or prompt_len <= 65536:
         return int(base_capacity)
     # Only enforce tight headroom trimming on <= 28 GiB unified-memory machines.
     if total_ram_bytes > (28 << 30):
         return int(base_capacity)
-    # Keep 11.0 GB arena warm through 64K, then trim at 128K/256K so long context stays swap-free.
-    target_peak = int(total_ram_bytes * (0.55 if prompt_len > 196608 else 0.585))
-    fixed_and_trans = int(5.40 * (1 << 30))    # 4.51 GB fixed (Q6_G64 spine + pinned MTP) + 0.67 GB pebble_v3 + safety
+    # Keep 4.60 GB arena through 128K and trim to 4.13 GB at 256K so peak_phys stays <=10.9 GB.
+    target_peak = int(total_ram_bytes * 0.388)
+    fixed_and_trans = int(4.05 * (1 << 30))
     if isinstance(kv_compressed, str):
         mode = kv_compressed.lower()
         if mode.startswith("e8"):
@@ -257,7 +320,7 @@ def recommend_arena_bytes(
     else:
         kv_bpt = (4200 if prompt_len >= 393216 else 4335) if kv_compressed else 5805
     kv_bytes = int(prompt_len) * kv_bpt
-    safe_cap = max(int(4.5 * (1 << 30)), target_peak - fixed_and_trans - kv_bytes)
+    safe_cap = max(2_600_000_000, target_peak - fixed_and_trans - kv_bytes)
     return min(int(base_capacity), safe_cap)
 
 

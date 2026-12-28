@@ -14,6 +14,7 @@ import numpy as np
 from ..common.topk import block_topk_indices, block_topk_width
 from . import MIXED_RATES
 from . import PERIODS as _PERIODS
+from .cache import prefill_packing
 from .mpp_kernels import (
     fp8_round_bf16,
     mpp_chunk_delta,
@@ -1991,6 +1992,7 @@ def _prefill(
     norm_w=None,
     norm_eps=1e-5,
     latent_box=None,
+    packed_workspace=None,
 ):
     """Bucket whole experts by occupancy, then restore token and router order.
 
@@ -2039,22 +2041,13 @@ def _prefill(
 
     total_ram = apple_silicon_memory_bytes()
     n_routes = n_tokens * top
-    perm_bytes = n_routes * dim * 2
-    # Single-pass PERM_HYB: default ON on >18 GiB Apple Silicon MPP Macs where SLC-pinned
-    # budget=8 MiB + depth-2 async eval avoids acc.at.add serialization and DRAM roundtrips.
-    perm_hyb_default = "1" if (mpp and total_ram > (18 << 30)) else "0"
-    use_perm_hyb = (
-        fused_sum
-        and slab_sizes is not None
-        and norm_w is not None
-        and dim == 768
-        and top <= 16
-        and out_dtype == mx.bfloat16
-        and abs(norm_eps - 1e-5) < 1e-12
-        and total_ram > (18 << 30)
-        and perm_bytes <= (520 << 20)
-        and os.environ.get("LAMQ_M5_PERM_HYB", perm_hyb_default) == "1"
-    )
+    use_perm_hyb = use_direct_packed = False
+    if fused_sum and slab_sizes is not None and norm_w is not None:
+        use_perm_hyb, direct = prefill_packing(
+            n_tokens, top, dim, inter, norm_eps,
+            bf16=out_dtype == mx.bfloat16, mpp=mpp, total_ram=total_ram,
+        )
+        use_direct_packed = direct and can_trellis_global and rate == "mixed" and not offsets
     hot_unpack_default = "1" if n_tokens >= 24576 else "0"
     use_hot_unpack = (
         mpp
@@ -2075,15 +2068,6 @@ def _prefill(
         and rate != "mxfp4"
         and os.environ.get("LAMQ_M5_SRAM512", "0") == "1"
     )
-    use_direct_packed = (
-        use_perm_hyb
-        and mpp
-        and can_trellis_global
-        and rate == "mixed"
-        and not offsets
-        and not use_sram512
-        and os.environ.get("LAMQ_M5_DIRECT_PACKED", "1") != "0"
-    )
     packed_all_direct = None
     out_cursor = 0
     if use_direct_packed:
@@ -2092,7 +2076,11 @@ def _prefill(
             mpp_expert_tile_packed,
         )
 
-        packed_all_direct = mx.empty((n_routes, dim), mx.bfloat16)
+        packed_all_direct = packed_workspace
+        if packed_all_direct is None:
+            packed_all_direct = mx.empty((n_routes, dim), mx.bfloat16)
+        elif packed_all_direct.shape != (n_routes, dim) or packed_all_direct.dtype != mx.bfloat16:
+            raise ValueError("expected a BF16 packed workspace with one row per route")
         mx.eval(packed_all_direct)
     acc = mx.zeros((n_tokens, dim), mx.float32) if (fused_sum and not use_perm_hyb) else None
     w_flat = (
@@ -2439,13 +2427,18 @@ def _prefill(
             z_full = weighted_sum_rmsnorm_perm(
                 packed_all, inv_perm, weights.reshape(n_tokens, top), norm_w
             ).reshape(n_tokens, dim)
+            if packed_workspace is None:
+                # Drop transient packed_all early to avoid overlapping with z_slabs.
+                mx.eval(z_full)
+                del packed_all, inv_perm
             z_slabs = []
             pos0 = 0
             for m_len in slab_sizes:
                 z_slabs.append(mx.contiguous(z_full[pos0 : pos0 + m_len][None]))
                 pos0 += m_len
+            # Single completion boundary: finishes every gather before workspace reuse.
             mx.eval(*z_slabs)
-            del z_full, packed_all, inv_perm
+            del z_full
             return z_slabs
         res = weighted_sum_rmsnorm_perm(packed_all, inv_perm, weights, None)
         mx.eval(res)

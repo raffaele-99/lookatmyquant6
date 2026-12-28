@@ -5,9 +5,11 @@ from __future__ import annotations
 import ctypes
 import errno
 import fcntl
+import gc
 import io
 import json
 import math
+import mmap
 import os
 import pickle
 import resource
@@ -42,6 +44,10 @@ from .cache import (
     GenerationStats,
     Prefix,
     expert_window,
+    prefill_buffer_runs,
+    prefill_packing,
+    prefill_wired_headroom_bytes,
+    prefill_wired_min_seq,
     prompt_spans,
     recommend_arena_bytes,
 )
@@ -113,6 +119,15 @@ def _config(params):
 
 _lib = ctypes.CDLL(None, use_errno=True)
 _pread = _lib.pread
+_mincore = getattr(_lib, "mincore", None)
+if _mincore is not None:
+    _mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    _mincore.restype = ctypes.c_int
+_msync = getattr(_lib, "msync", None)
+if _msync is not None:
+    _msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    _msync.restype = ctypes.c_int
+_MS_INVALIDATE = 2
 
 
 @mx.compile
@@ -139,6 +154,141 @@ def _read_into(fd, offset, buf):
         if not n:
             raise EOFError(f"short read at {offset + pos}")
         pos += n
+
+
+def _mmap_is_warm(mm, threshold: float = 0.90, limit_bytes: int | None = None) -> bool:
+    """Return True when >= `threshold` of `mm`'s pages are already resident in XNU UBC."""
+    if sys.platform != "darwin" or mm is None or _mincore is None:
+        return False
+    n = len(mm) if limit_bytes is None else min(len(mm), int(limit_bytes))
+    if n < 65536:
+        return False
+    pg = max(16384, mmap.PAGESIZE)
+    npages = (n + pg - 1) // pg
+    vec = (ctypes.c_ubyte * npages)()
+    arr = np.frombuffer(mm, dtype=np.uint8, count=n)
+    try:
+        rc = _mincore(
+            ctypes.c_void_p(int(arr.ctypes.data)),
+            ctypes.c_size_t(n),
+            ctypes.cast(vec, ctypes.c_char_p),
+        )
+    finally:
+        del arr
+    if rc != 0:
+        return False
+    res = int(np.count_nonzero(np.frombuffer(vec, dtype=np.uint8) & 1))
+    return (res / npages) >= threshold
+
+
+def _evict_ubc_file(mm) -> None:
+    """Reclaim APFS-leaked F_NOCACHE=1 UBC pages for a streamed layer back to XNU free list."""
+    if sys.platform != "darwin" or mm is None or _msync is None:
+        return
+    n = len(mm)
+    if n < 16384:
+        return
+    arr = np.frombuffer(mm, dtype=np.uint8, count=n)
+    try:
+        _msync(ctypes.c_void_p(int(arr.ctypes.data)), ctypes.c_size_t(n), _MS_INVALIDATE)
+    finally:
+        del arr
+
+
+def _promote_mmap_active(mm, limit_bytes: int | None = None) -> None:
+    """Touch 1 byte per 16 KB page of a read-only clean-mmap to promote pages to XNU ACTIVE queue."""
+    if sys.platform != "darwin" or mm is None:
+        return
+    n = len(mm) if limit_bytes is None else min(len(mm), int(limit_bytes))
+    pg = max(16384, mmap.PAGESIZE)
+    if n < pg:
+        return
+    arr = np.frombuffer(mm, dtype=np.uint8, count=n)
+    try:
+        int(arr[::pg].sum())
+    finally:
+        del arr
+
+
+def _warm_mmap_active(fd: int, mm, limit_bytes: int | None = None) -> None:
+    """Warm a clean-mmap file into XNU UBC sequentially (0 MB phys_footprint) and promote ACTIVE."""
+    if sys.platform != "darwin" or mm is None:
+        return
+    n = len(mm) if limit_bytes is None else min(len(mm), int(limit_bytes))
+    pg = max(16384, mmap.PAGESIZE)
+    if n < pg:
+        return
+    if not _mmap_is_warm(mm, threshold=0.95, limit_bytes=n):
+        chunk = 4 << 20
+        pos = 0
+        while pos < n:
+            data = os.pread(fd, min(chunk, n - pos), pos)
+            if not data:
+                break
+            pos += len(data)
+    _promote_mmap_active(mm, limit_bytes=n)
+
+
+def _advise_mmap_warm(mtp, hot_embed) -> None:
+    """Restore the draft experts and hot embedding rows sequentially before decode."""
+    for owner in (getattr(mtp, "bank", None), hot_embed):
+        if hasattr(owner, "advise_mmap_warm"):
+            owner.advise_mmap_warm()
+
+
+def _want_mmap_prefill_copy(mm) -> bool:
+    """Use zero-syscall parallel mmap copy when UBC-warm (58 GB/s), else pread (full SSD speed)."""
+    raw = os.environ.get("LAMQ_M5_MMAP_PREFILL_COPY", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("force", "always"):
+        return True
+    return _mmap_is_warm(mm)
+
+
+_MMAP_COPY_CHUNK_WORDS = 1 << 20  # 4 MiB uint32 slice per worker for parallel NVMe/UBC copy
+
+
+def _copy_mmap_range(src_u32: np.ndarray, w0: int, dst_view: np.ndarray) -> None:
+    """Copy contiguous uint32 words from clean-mmap into a Metal staging view (GIL-free)."""
+    np.copyto(dst_view, src_u32[w0 : w0 + dst_view.size])
+
+
+def _submit_mmap_run(
+    pool,
+    mm,
+    src_u32: np.ndarray,
+    origin: int,
+    view: np.ndarray,
+    *,
+    advise: bool = True,
+) -> list:
+    """Advise XNU UBC for a contiguous mmap run and fan out parallel GIL-free copies."""
+    nbytes = int(view.nbytes)
+    if (
+        advise
+        and mm is not None
+        and nbytes >= 65536
+        and hasattr(mm, "madvise")
+        and hasattr(mmap, "MADV_WILLNEED")
+    ):
+        pg = max(16384, mmap.PAGESIZE)
+        a0 = origin & ~(pg - 1)
+        a1 = min(len(mm), (origin + nbytes + pg - 1) & ~(pg - 1))
+        if a1 > a0:
+            try:
+                mm.madvise(mmap.MADV_WILLNEED, a0, a1 - a0)
+            except OSError:
+                pass
+    w0 = origin >> 2
+    n_words = int(view.size)
+    if n_words <= _MMAP_COPY_CHUNK_WORDS:
+        return [pool.submit(_copy_mmap_range, src_u32, w0, view)]
+    jobs = []
+    for off in range(0, n_words, _MMAP_COPY_CHUNK_WORDS):
+        end = min(n_words, off + _MMAP_COPY_CHUNK_WORDS)
+        jobs.append(pool.submit(_copy_mmap_range, src_u32, w0 + off, view[off:end]))
+    return jobs
 
 
 _F_RDAHEAD = 45  # Darwin fcntl flag to disable speculative read-ahead on random reads
@@ -406,6 +556,8 @@ class _Arena:
         self._reserve_spec = None
         self._lookahead_ring = None
         self._borrowed_bytes = 0
+        self._last_prompt_len = 0
+        self._mmap_target_bytes = 0
 
     def get_lookahead_ring(self, n_slots: int = 56, *, bank=None):
         """Lazily attach C11 zero-copy `FastArenaRing` (or fallback `_LookaheadRing`) over `self.slab`."""
@@ -455,6 +607,7 @@ class _Arena:
         self, prompt_len: int, *, kv_compressed: bool | str = False
     ) -> bool:
         """Trim the MoE slab on long contexts (`> 64K` on `<= 28 GiB` Macs) to prevent swap."""
+        self._last_prompt_len = max(0, int(prompt_len))
         if (
             self.slots is not None
             or self._reserve_spec is None
@@ -470,7 +623,8 @@ class _Arena:
             self._base_capacity,
             kv_compressed=kv_compressed,
         )
-        if target >= self.capacity - (256 << 20):
+        cur_bytes = int(self.slab.nbytes) if self.slab is not None else int(self.capacity)
+        if target >= cur_bytes - (256 << 20):
             return False
         self.release_lookahead()
         if self.jobs:
@@ -624,7 +778,7 @@ class _Arena:
         """Return Empirical-Bayes Fractional-Knapsack byte quota for target layer `akey`."""
         if akey < 0 or self.num_layers <= 1 or self.slots is not None:
             return None
-        hot_cap = max(0, self.capacity - self._bypass_headroom - self._borrowed_bytes)
+        hot_cap = max(0, self._prefill_capacity())
         shares = self.num_layers + (1 if self.has_draft else 0)
         target_budget = (hot_cap * self.num_layers) // max(1, shares)
         if all(l in _KNAPSACK_LAYER_WEIGHTS for l in self._target_layers):
@@ -653,8 +807,17 @@ class _Arena:
             # Keep Exclusive UBC L2 balanced with the MLX expert arena so total RAM + UBC
             # stays inside working set without inducing macOS memory compressor pressure.
             if ram <= (28 << 30):
+                if int(getattr(self, "_mmap_target_bytes", 0) or 0) > 0:
+                    return 0
                 cap = int(getattr(self, "capacity", 0) or 0)
-                total_ubc = min(3_500_000_000, max(1_500_000_000, int(ram * 0.52) - cap))
+                total_ubc = min(
+                    1_500_000_000, max(1_000_000_000, int(ram * 0.56) - cap)
+                )
+                if (
+                    int(getattr(self, "_last_prompt_len", 0) or 0) > 196608
+                    or cap <= 4_100_000_000
+                ):
+                    total_ubc = min(total_ubc, 1_200_000_000)
             else:
                 total_ubc = min(3_500_000_000, max(0, int(ram * 0.14)))
         if total_ubc <= 0:
@@ -869,60 +1032,51 @@ class _Arena:
         self.owners[pos] = key
         return self.host[pos : pos + words]
 
-    def borrow_prefill_bufs(self, prefill_limit, n_bufs: int = 2, *, allow_borrow: bool = True):
-        """Borrow `n_bufs` contiguous staging views from unused pages in `self.slab` (or allocate).
+    def _prefill_capacity(self):
+        """Limit admission to the record space left after borrowing staging pages."""
+        limit = self.capacity - self._bypass_headroom
+        if self._borrowed_bytes:
+            # A small bank can have a slab smaller than the configured cache.
+            limit = min(limit, self.working_bytes) - self._borrowed_bytes
+        return limit
 
-        While borrowed during prefill, `_borrowed_bytes` trims `try_admit`'s ceiling
-        so admission never exhausts pages. Releasing restores the pages for decode.
-        """
+    def borrow_prefill_bufs(
+        self,
+        prefill_limit,
+        n_bufs: int = 2,
+        *,
+        allow_borrow: bool = True,
+        fallback_bufs: int = 2,
+    ):
+        """Borrow up to `n_bufs` contiguous views, or allocate bounded standalone staging buffers."""
         n_bufs = max(2, int(n_bufs))
+        fb_bufs = max(2, min(n_bufs, int(fallback_bufs)))
         self.release_lookahead()
         if allow_borrow and self.slab is not None and self.slots is None and self.width > 0:
             page_bytes = self.width * 4
             pages_per_buf = (prefill_limit + page_bytes - 1) // page_bytes
-            need = n_bufs * pages_per_buf
-            total_pages = int(self.slab.shape[0])
-            borrowed_bytes = need * page_bytes
-            min_used_headroom = self.used + max(0, len(self.free) - 1) * page_bytes
-            if (
-                len(self.pages) >= need + 1
-                and (total_pages - need) * page_bytes >= min_used_headroom
-                and self.capacity - self._bypass_headroom > borrowed_bytes
-            ):
-                free_set = set(self.pages)
-                runs = []
-                p = 0
-                while p + pages_per_buf <= total_pages and len(runs) < n_bufs:
-                    if all((p + k) in free_set for k in range(pages_per_buf)):
-                        runs.append((p, p + pages_per_buf))
-                        p += pages_per_buf
-                    else:
-                        p += 1
-                if len(runs) == n_bufs:
-                    borrowed = []
-                    bufs = []
-                    for a, b in runs:
-                        for pg in range(a, b):
-                            self.pages.remove(pg)
-                            borrowed.append(pg)
-                        bufs.append(self.slab[a:b].reshape(-1)[: prefill_limit // 4])
-                    self._borrowed_bytes += borrowed_bytes
-                    mx.eval(bufs)
-                    released = False
+            # Account for partial pages at different rates. Admission honours the loan.
+            padding = max(0, len(self.free) - 1) * page_bytes
+            budget = min(
+                self.slab.nbytes - self._borrowed_bytes - self.used - padding,
+                self._prefill_capacity(),
+            )
+            n_bufs = min(n_bufs, budget // (pages_per_buf * page_bytes))
+            runs = prefill_buffer_runs(self.pages, pages_per_buf, n_bufs)
+            if len(runs) >= fb_bufs:
+                bufs = [self.slab[a:b].reshape(-1)[: prefill_limit // 4] for a, b in runs]
+                mx.eval(bufs)
+                borrowed = {pg for a, b in runs for pg in range(a, b)}
+                self.pages[:] = [pg for pg in self.pages if pg not in borrowed]
+                self._borrowed_bytes += len(borrowed) * page_bytes
 
-                    def release():
-                        nonlocal released
-                        if released:
-                            return
-                        released = True
-                        self._borrowed_bytes = max(
-                            0, self._borrowed_bytes - borrowed_bytes
-                        )
-                        for pg in borrowed:
-                            self.pages.append(pg)
+                def release():
+                    self._borrowed_bytes -= len(borrowed) * page_bytes
+                    self.pages.extend(sorted(borrowed))
+                    borrowed.clear()
 
-                    return bufs, release
-        bufs = [mx.empty(prefill_limit // 4, mx.uint32) for _ in range(n_bufs)]
+                return bufs, release
+        bufs = [mx.empty(prefill_limit // 4, mx.uint32) for _ in range(fb_bufs)]
         mx.eval(bufs)
         return bufs, (lambda: None)
 
@@ -930,14 +1084,14 @@ class _Arena:
         if not miss_sizes:
             return False
         total = sum(miss_sizes)
-        if self.used + total > self.capacity - self._bypass_headroom - self._borrowed_bytes:
+        if self.used + total > self._prefill_capacity():
             return False
         if self.slots is not None and len(self.hot) + len(miss_sizes) > self.slots:
             return False
         return True
 
     def try_admit(self, key, size, src_words, *, quota=None):
-        if self.used + size > self.capacity - self._bypass_headroom - self._borrowed_bytes or (
+        if self.used + size > self._prefill_capacity() or (
             self.slots is not None and len(self.hot) >= self.slots
         ):
             return False
@@ -1437,6 +1591,36 @@ def _blocks(words):
     return words // 4
 
 
+def _default_mmap_target_layers(cache, *, draft: bool, mixed: bool) -> int:
+    """Resolve how many top-utility MoE target layers to clean-mmap (`LAMQ_M5_MMAP_TARGET_LAYERS`)."""
+    if (
+        sys.platform != "darwin"
+        or cache is None
+        or draft
+        or not mixed
+        or cache.slots is not None
+    ):
+        return 0
+    raw = os.environ.get("LAMQ_M5_MMAP_TARGET_LAYERS")
+    if raw is not None and raw.strip():
+        val = raw.strip().lower()
+        if val in ("0", "false", "no", "off"):
+            return 0
+        return max(0, int(val))
+    from ..common.metal_ops import apple_silicon_memory_bytes
+
+    ram = apple_silicon_memory_bytes()
+    # On <= 28 GiB Macs with a byte-bounded arena, clean-mmap the top 7 highest-utility
+    # early MoE layers (L05..L16 + L23, ~4.98 GB clean XNU ACTIVE UBC, 0 MB MLX, 0 MB
+    # phys_footprint). Promoting each mmap'd layer to XNU ACTIVE queue (~1 ms page touch)
+    # protects all 7 layers + mtp_rtr2 + hot_embed (~6.0 GB) from F_NOCACHE=1 streaming
+    # of L18..L66 during prefill, eliminating decode step-0 residency stalls while pinning
+    # the highest-entropy early layers at 100% hit rate.
+    if ram <= (28 << 30) and int(getattr(cache, "capacity", 0) or 0) >= 3_000_000_000:
+        return 7
+    return 0
+
+
 class _Bank:
     def __init__(
         self,
@@ -1452,6 +1636,8 @@ class _Bank:
         defer_reserve=False,
     ):
         self.rates, self.sizes, self.slabs, self.fds, self.ubc_fds = {}, {}, {}, {}, {}
+        self.mmap_slabs, self.mmap_meta = {}, {}
+        self._evict_mmaps = {}
         self.file_offsets = {}
         self._rate_np = {}
         self.experts = c.experts
@@ -1467,6 +1653,15 @@ class _Bank:
             and os.environ.get("LAMQ_M5_UBC_L2", "1").strip().lower()
             not in ("0", "false", "no", "off")
         )
+        use_mmap_mtp = (
+            draft
+            and cache is None
+            and sys.platform == "darwin"
+            and os.environ.get("LAMQ_M5_MMAP_MTP", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        # First parse & validate all layer specs so top-K clean-mmap selection can rank by utility/byte.
+        parsed_layers = []
         for key, layer in info.items():
             i = int(key)
             if self.mixed:
@@ -1482,20 +1677,104 @@ class _Bank:
                 )
                 if size % 4 or layer.get("record_bytes", size) != size:
                     raise ValueError("invalid expert record size")
+                offsets = None
+                ids = None
                 length = c.experts * size
             path = root / ("experts.bin" if draft else f"experts_layer_{i:02d}.bin")
             if path.stat().st_size != length:
                 raise ValueError(f"invalid expert bank {path.name}")
-            fd = _open(stack, path, nocache, rdahead=(cache is None))
+            parsed_layers.append((i, length, path, offsets, ids))
+
+        mmap_target_set: set[int] = set()
+        mmap_k = _default_mmap_target_layers(cache, draft=draft, mixed=self.mixed)
+        used_mm = 0
+        if mmap_k > 0 and len(parsed_layers) > 1:
+            max_mmap_bytes = int(
+                os.environ.get("LAMQ_M5_MMAP_TARGET_MAX_BYTES", str(5_200_000_000))
+            )
+            max_k = min(mmap_k, len(parsed_layers) - 1)
+            eligible = [item for item in parsed_layers if item[1] >= 16384]
+            # Rank by knapsack utility per byte (tie-break by earliest layer) so the
+            # highest-entropy early layers are pinned at 100% hit rate in XNU ACTIVE UBC.
+            eligible.sort(
+                key=lambda item: (
+                    -_KNAPSACK_LAYER_WEIGHTS.get(item[0], 1.0) / max(1, item[1]),
+                    item[0],
+                )
+            )
+            for i, length, _, _, _ in eligible:
+                if len(mmap_target_set) >= max_k:
+                    break
+                if used_mm + length <= max_mmap_bytes:
+                    mmap_target_set.add(i)
+                    used_mm += length
+        for i, length, path, offsets, ids in parsed_layers:
             if cache is not None:
+                if i in mmap_target_set:
+                    fd_mm = _open(stack, path, nocache=False, rdahead=True)
+                    try:
+                        mm = mmap.mmap(fd_mm, length, access=mmap.ACCESS_READ)
+                        arr_u32 = np.frombuffer(mm, dtype=np.uint32)
+                        blocks_u32 = mx.array([off // 16 for off in offsets], mx.uint32)
+                        rates_u8 = mx.array(ids, mx.uint8)
+                        mx.eval(blocks_u32, rates_u8)
+                        self.mmap_slabs[i] = (mm, arr_u32)
+                        self.mmap_meta[i] = (blocks_u32, rates_u8)
+                        self.ubc_fds[i] = fd_mm
+                        continue
+                    except OSError:
+                        pass
+                fd = _open(stack, path, nocache, rdahead=False)
                 self.fds[i] = fd
                 self.ubc_fds[i] = (
                     _open(stack, path, nocache=False, rdahead=False)
                     if use_ubc_l2
                     else fd
                 )
+                if (
+                    sys.platform == "darwin"
+                    and mmap_target_set
+                    and not draft
+                    and length >= 16384
+                ):
+                    try:
+                        self._evict_mmaps[i] = mmap.mmap(
+                            fd, length, access=mmap.ACCESS_READ
+                        )
+                    except OSError:
+                        pass
                 cache.register_layer(self.layer_base + i, c.experts)
                 continue
+            fd = _open(
+                stack,
+                path,
+                nocache=False if (use_mmap_mtp and length >= 16384) else nocache,
+                rdahead=True,
+            )
+            if use_mmap_mtp and length >= 16384:
+                try:
+                    mm = mmap.mmap(fd, length, access=mmap.ACCESS_READ)
+                    arr_u32 = np.frombuffer(mm, dtype=np.uint32)
+                    self.mmap_slabs[i] = (mm, arr_u32)
+                    self.ubc_fds[i] = fd
+                    if self.mixed:
+                        blocks_u32 = mx.array([off // 16 for off in offsets], mx.uint32)
+                        rates_u8 = mx.array(ids, mx.uint8)
+                        mx.eval(blocks_u32, rates_u8)
+                        self.mmap_meta[i] = (blocks_u32, rates_u8)
+                    else:
+                        self.mmap_meta[i] = None
+                    if (
+                        length >= 1_000_000
+                        and os.environ.get("LAMQ_M5_WARM_MMAP_MTP", "1")
+                        .strip()
+                        .lower()
+                        not in ("0", "false", "no", "off")
+                    ):
+                        _warm_mmap_active(fd, mm)
+                    continue
+                except OSError:
+                    pass
             slab = mx.empty(length // 4, mx.uint32)
             mx.eval(slab)
             _read_into(fd, 0, slab)
@@ -1505,8 +1784,108 @@ class _Bank:
                 mx.eval(self.slabs[i])
             else:
                 self.slabs[i] = slab.reshape(c.experts, -1)
+        if self.mmap_slabs or self._evict_mmaps:
+            if cache is not None and self.mmap_slabs:
+                cache._mmap_target_bytes = sum(len(mm) for mm, _ in self.mmap_slabs.values())
+            if (
+                self.mmap_slabs
+                and self._evict_mmaps
+                and os.environ.get("LAMQ_M5_EVICT_STREAMED_UBC", "1")
+                .strip()
+                .lower()
+                not in ("0", "false", "no", "off")
+            ):
+                for mm_ev in self._evict_mmaps.values():
+                    if len(mm_ev) >= 1_000_000:
+                        _evict_ubc_file(mm_ev)
+            stack.callback(self.close_mmaps)
         if cache is not None and not defer_reserve:
             self.reserve_cache()
+
+    def close_mmaps(self):
+        """Release clean-mmap views and unmap read-only expert banks."""
+        mmaps = [mm for mm, _ in self.mmap_slabs.values()]
+        mmaps.extend(self._evict_mmaps.values())
+        self.mmap_slabs.clear()
+        self.mmap_meta.clear()
+        self._evict_mmaps.clear()
+        if self.cache is not None and self.layer_base == 0:
+            self.cache._mmap_target_bytes = 0
+        for mm in mmaps:
+            try:
+                mm.close()
+            except BufferError:
+                gc.collect()
+                try:
+                    mm.close()
+                except BufferError:
+                    pass
+
+    def evict_streamed_ubc(self, layer: int) -> None:
+        """Drop APFS-leaked F_NOCACHE=1 UBC pages for streamed arena `layer`."""
+        if (
+            not self._evict_mmaps
+            or os.environ.get("LAMQ_M5_EVICT_STREAMED_UBC", "1")
+            .strip()
+            .lower()
+            in ("0", "false", "no", "off")
+        ):
+            return
+        _evict_ubc_file(self._evict_mmaps.get(layer))
+
+    def advise_mmap_warm(self) -> None:
+        """Read cold slabs sequentially and promote their pages before decode."""
+        for layer, (mm, _) in self.mmap_slabs.items():
+            _warm_mmap_active(self.ubc_fds[layer], mm)
+
+    def _ensure_mlx_slab(self, i):
+        """Materialise an MLX slab lazily from clean-mmap only for non-native fallback paths."""
+        if i in self.slabs:
+            return self.slabs[i]
+        entry = self.mmap_slabs.get(i)
+        if entry is None:
+            return None
+        _, arr_u32 = entry
+        slab = mx.array(arr_u32, mx.uint32)
+        if self.mixed:
+            blocks_u32, rates_u8 = self.mmap_meta[i]
+            self.slabs[i] = (slab, blocks_u32, rates_u8)
+            mx.eval(self.slabs[i])
+        else:
+            self.slabs[i] = slab.reshape(self.experts, -1)
+            mx.eval(self.slabs[i])
+        return self.slabs[i]
+
+    def get_mlx_slab(self, i):
+        """Return an MLX slab if resident or clean-mmap backed, else None for streaming."""
+        if i in self.slabs:
+            return self.slabs[i]
+        if i in self.mmap_slabs:
+            return self._ensure_mlx_slab(i)
+        return None
+
+    def gather_mmap_mixed(self, i, ids_np):
+        """Gather only routed experts for a small decode batch from a clean-mmap target layer."""
+        _, arr_u32 = self.mmap_slabs[i]
+        flat = np.asarray(ids_np, dtype=np.int64).reshape(-1)
+        unique, inv = np.unique(flat, return_inverse=True)
+        offsets = self.file_offsets[i]
+        sizes = self.sizes[i]
+        rates = self._rate_np[i]
+        total_words = sum(sizes[int(e)] // 4 for e in unique.tolist())
+        buf = np.empty(total_words, dtype=np.uint32)
+        u_blocks = np.empty(len(unique), dtype=np.uint32)
+        pos = 0
+        for idx, e in enumerate(unique.tolist()):
+            w_off = offsets[e] // 4
+            w_len = sizes[e] // 4
+            buf[pos : pos + w_len] = arr_u32[w_off : w_off + w_len]
+            u_blocks[idx] = pos >> 2
+            pos += w_len
+        slab_tmp = mx.array(buf, mx.uint32)
+        blocks_mx = mx.array(u_blocks[inv].reshape(ids_np.shape), mx.uint32)
+        rates_mx = mx.array(rates[flat].reshape(ids_np.shape), mx.uint8)
+        return slab_tmp, blocks_mx, rates_mx
 
     def reserve_cache(self, extra_banks=()):
         cache = self.cache
@@ -1518,15 +1897,20 @@ class _Bank:
         max_per_layer = Counter()
         scratch = 0
         for b in banks:
+            mmap_set = getattr(b, "mmap_slabs", ())
             if b.mixed:
-                for layer_sizes in b.sizes.values():
+                for lyr, layer_sizes in b.sizes.items():
+                    if lyr in mmap_set:
+                        continue
                     lc = Counter(layer_sizes)
                     size_counts.update(lc)
                     for s, cnt in lc.items():
                         max_per_layer[s] = max(max_per_layer[s], min(cnt, 8 * b.top_k))
                     scratch = max(scratch, sum(layer_sizes))
             else:
-                for s in b.sizes.values():
+                for lyr, s in b.sizes.items():
+                    if lyr in mmap_set:
+                        continue
                     size_counts[s] += b.experts
                     if b.layer_base < 0:
                         priority_counts[s] += b.experts
@@ -1571,17 +1955,22 @@ class _Bank:
             rate_ids = mx.array([rates[experts[j]] for j in subset], mx.uint8)
             return subset, (slab, blocks, rate_ids), np.arange(len(subset))
 
+        is_mmap = layer in self.mmap_slabs
         hits, misses = [], []
-        for j, e in enumerate(experts.tolist()):
-            if (akey, e) in cache.hot:
-                hits.append(j)
-            else:
-                misses.append(j)
+        if is_mmap:
+            misses = list(range(len(experts)))
+        else:
+            for j, e in enumerate(experts.tolist()):
+                if (akey, e) in cache.hot:
+                    hits.append(j)
+                else:
+                    misses.append(j)
         # For sparse reads that fit, the four reader threads can fill the
         # final slots directly. No staging copy or eviction is needed.
         miss_sizes = [sizes[experts[j]] if self.mixed else sizes for j in misses]
         if (
-            misses
+            not is_mmap
+            and misses
             and len(misses) < 0.6 * self.experts
             and cache.can_fit_prefill(miss_sizes)
         ):
@@ -1624,43 +2013,57 @@ class _Bank:
         # all MoE layers: Rank-1 (top layer_quota) -> L1 Metal Arena via fd_dir (0% UBC);
         # disjoint Rank-2 (next ubc_quota) -> Exclusive XNU UBC L2 via fd_ubc (0 MB phys_footprint);
         # Rank-3 tail -> fd_dir (never evicts Rank-2 from UBC).
-        layer_quota = cache.layer_quota(akey)
-        ubc_quota = cache.ubc_layer_quota(akey)
-        fd_dir = self.fds[layer]
-        fd_ubc = self.ubc_fds.get(layer, fd_dir)
-        cache.layer_routes[akey] += float(counts.sum())
-        admit_set = None
-        ubc_set: set[int] = set()
-        if (layer_quota is not None and cache.layer_used[akey] < layer_quota) or (
-            ubc_quota > 0 and fd_ubc != fd_dir
-        ):
-            order_idx = sorted(
-                range(len(experts)),
-                key=lambda j: -(
-                    (float(counts[j]) + 0.5)
-                    * (1.0 + _KNAPSACK_LATENCY_BYTES / (sizes[int(experts[j])] if self.mixed else sizes))
-                ),
-            )
-            want_admit = layer_quota is not None and cache.layer_used[akey] < layer_quota
-            admit_set = set() if want_admit else None
-            q_used = cache.layer_used[akey]
-            u_used = 0
-            for j in order_idx:
-                e = int(experts[j])
-                cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
-                if (akey, e) in cache.hot:
-                    continue
-                sz = sizes[e] if self.mixed else sizes
-                if want_admit and q_used + sz <= layer_quota:
-                    admit_set.add(e)
-                    q_used += sz
-                elif fd_ubc != fd_dir and u_used + sz <= ubc_quota:
-                    ubc_set.add(e)
-                    u_used += sz
+        if is_mmap:
+            layer_quota = None
+            ubc_quota = 0
+            fd_dir = fd_ubc = self.ubc_fds[layer]
+            admit_set: set[int] | None = set()
+            ubc_set: set[int] = set()
         else:
-            for j in range(len(experts)):
-                e = int(experts[j])
-                cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+            layer_quota = cache.layer_quota(akey)
+            ubc_quota = cache.ubc_layer_quota(akey)
+            fd_dir = self.fds[layer]
+            fd_ubc = self.ubc_fds.get(layer, fd_dir)
+            cache.layer_routes[akey] += float(counts.sum())
+            admit_set = None
+            ubc_set = set()
+            if (layer_quota is not None and cache.layer_used[akey] < layer_quota) or (
+                ubc_quota > 0 and fd_ubc != fd_dir
+            ):
+                order_idx = sorted(
+                    range(len(experts)),
+                    key=lambda j: -(
+                        (float(counts[j]) + 0.5)
+                        * (1.0 + _KNAPSACK_LATENCY_BYTES / (sizes[int(experts[j])] if self.mixed else sizes))
+                    ),
+                )
+                want_admit = layer_quota is not None and cache.layer_used[akey] < layer_quota
+                admit_set = set() if want_admit else None
+                q_used = cache.layer_used[akey]
+                u_used = 0
+                for j in order_idx:
+                    e = int(experts[j])
+                    cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+                    if (akey, e) in cache.hot:
+                        continue
+                    sz = sizes[e] if self.mixed else sizes
+                    if want_admit and q_used + sz <= layer_quota:
+                        admit_set.add(e)
+                        q_used += sz
+                    elif fd_ubc != fd_dir and u_used + sz <= ubc_quota:
+                        ubc_set.add(e)
+                        u_used += sz
+            else:
+                for j in range(len(experts)):
+                    e = int(experts[j])
+                    cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+
+        use_mmap_copy = is_mmap and _want_mmap_prefill_copy(self.mmap_slabs[layer][0])
+        use_mmap_advise = (
+            os.environ.get("LAMQ_M5_MMAP_PREFILL_ADVISE", "0").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        mm_entry = self.mmap_slabs[layer] if use_mmap_copy else None
 
         def submit(batch, buf):
             host = np.asarray(buf)
@@ -1676,7 +2079,19 @@ class _Bank:
                 if not nxt_same:
                     _, origin, first, _ = batch[start]
                     view = host[first // 4 : (dst + n) // 4]
-                    jobs.append(cache.pool.submit(_read_into, cur_fd, origin, view))
+                    if mm_entry is not None:
+                        jobs.extend(
+                            _submit_mmap_run(
+                                cache.pool,
+                                mm_entry[0],
+                                mm_entry[1],
+                                origin,
+                                view,
+                                advise=use_mmap_advise,
+                            )
+                        )
+                    else:
+                        jobs.append(cache.pool.submit(_read_into, cur_fd, origin, view))
                     start = k + 1
             return jobs
 
@@ -1705,6 +2120,10 @@ class _Bank:
                     )
                 subset = np.asarray([row[0] for row in batch])
                 yield describe(subset, buf, [row[2] // 4 for row in batch])
+            if is_mmap:
+                _promote_mmap_active(self.mmap_slabs[layer][0])
+            elif ubc_quota == 0:
+                self.evict_streamed_ubc(layer)
         finally:
             wait([job for batch in pending for job in batch])
 
@@ -1731,16 +2150,21 @@ class _Bank:
         starts = self.file_offsets.get(layer)
         rates = self.rates[layer]
 
+        is_mmap = layer in self.mmap_slabs
         hits, misses = [], []
-        for j, e in enumerate(experts.tolist()):
-            if (akey, e) in cache.hot:
-                hits.append(j)
-            else:
-                misses.append(j)
+        if is_mmap:
+            misses = list(range(len(experts)))
+        else:
+            for j, e in enumerate(experts.tolist()):
+                if (akey, e) in cache.hot:
+                    hits.append(j)
+                else:
+                    misses.append(j)
 
         miss_sizes = [sizes[experts[j]] if self.mixed else sizes for j in misses]
         sparse_fit = (
-            bool(misses)
+            not is_mmap
+            and bool(misses)
             and len(misses) < 0.6 * self.experts
             and cache.can_fit_prefill(miss_sizes)
         )
@@ -1779,76 +2203,88 @@ class _Bank:
                 used += n
             batches.append((batch, used))
 
-        layer_quota = cache.layer_quota(akey)
-        ubc_default = "final" if sys.platform == "darwin" else "0"
-        ubc_env = os.environ.get("LAMQ_M5_PREFILL_UBC", ubc_default).strip().lower()
-        use_ubc = (ubc_env == "1") or (ubc_env == "final" and is_final_window)
-        ubc_quota = cache.ubc_layer_quota(akey) if use_ubc else 0
-        fd_dir = self.fds[layer]
-        fd_ubc = self.ubc_fds.get(layer, fd_dir) if use_ubc else fd_dir
-        cache.layer_routes[akey] += float(counts.sum())
         admit_set: set[int] = set()
         replace_map: dict[int, int] = {}
         ubc_set: set[int] = set()
+        if is_mmap:
+            layer_quota = None
+            ubc_quota = 0
+            fd_dir = fd_ubc = self.ubc_fds[layer]
+        else:
+            layer_quota = cache.layer_quota(akey)
+            ubc_default = "final" if sys.platform == "darwin" else "0"
+            ubc_env = os.environ.get("LAMQ_M5_PREFILL_UBC", ubc_default).strip().lower()
+            use_ubc = (ubc_env == "1") or (ubc_env == "final" and is_final_window)
+            ubc_quota = cache.ubc_layer_quota(akey) if use_ubc else 0
+            fd_dir = self.fds[layer]
+            fd_ubc = self.ubc_fds.get(layer, fd_dir) if use_ubc else fd_dir
+            cache.layer_routes[akey] += float(counts.sum())
 
-        for j in range(len(experts)):
-            e = int(experts[j])
-            cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
-        if is_final_window:
-            ids_2d = flat.reshape(-1, self.top_k)
-            n_tok = int(ids_2d.shape[0])
-            if n_tok >= 512:
-                t_near = np.bincount(ids_2d[-min(n_tok, 512) :].reshape(-1), minlength=self.experts)
-                t_mid = np.bincount(ids_2d[-min(n_tok, 2048) :].reshape(-1), minlength=self.experts)
-                for e_id in np.flatnonzero(t_mid):
-                    ei = int(e_id)
-                    cache.freq[(akey, ei)] = cache.freq.get((akey, ei), 0.0) + 2.0 * float(t_mid[ei]) + 8.0 * float(t_near[ei])
+            for j in range(len(experts)):
+                e = int(experts[j])
+                cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+            if is_final_window:
+                ids_2d = flat.reshape(-1, self.top_k)
+                n_tok = int(ids_2d.shape[0])
+                if n_tok >= 512:
+                    t_near = np.bincount(ids_2d[-min(n_tok, 512) :].reshape(-1), minlength=self.experts)
+                    t_mid = np.bincount(ids_2d[-min(n_tok, 2048) :].reshape(-1), minlength=self.experts)
+                    for e_id in np.flatnonzero(t_mid):
+                        ei = int(e_id)
+                        cache.freq[(akey, ei)] = cache.freq.get((akey, ei), 0.0) + 2.0 * float(t_mid[ei]) + 8.0 * float(t_near[ei])
 
-        def _dens(e_id: int) -> float:
-            sz = sizes[e_id] if self.mixed else sizes
-            return (cache.freq.get((akey, e_id), 0.0) + 0.5) * (1.0 + _KNAPSACK_LATENCY_BYTES / sz)
+            def _dens(e_id: int) -> float:
+                sz = sizes[e_id] if self.mixed else sizes
+                return (cache.freq.get((akey, e_id), 0.0) + 0.5) * (1.0 + _KNAPSACK_LATENCY_BYTES / sz)
 
-        miss_e_sorted = sorted(
-            (int(experts[j]) for j in misses),
-            key=lambda e_id: -_dens(e_id),
-        )
-        want_admit = layer_quota is not None and cache.layer_used[akey] < layer_quota
-        q_used = cache.layer_used[akey]
-        remaining_misses: list[int] = []
-        for e in miss_e_sorted:
-            sz = sizes[e] if self.mixed else sizes
-            if want_admit and q_used + sz <= layer_quota:
-                admit_set.add(e)
-                q_used += sz
-            else:
-                remaining_misses.append(e)
-
-        # Late-window same-size replacement: evict stale Window-1 tier-0 L1 experts when incoming experts are hotter!
-        if layer_quota is not None and remaining_misses and cache.layer_used[akey] > 0:
-            res_by_sz: dict[int, list[tuple[float, int]]] = {}
-            for k_hot, buf_hot in cache.hot.items():
-                if k_hot[0] == akey and cache.tier_of.get(k_hot, 0) == 0:
-                    res_by_sz.setdefault(buf_hot.nbytes, []).append((_dens(k_hot[1]), k_hot[1]))
-            for lst in res_by_sz.values():
-                lst.sort()  # coldest first
-            still_rem: list[int] = []
-            for e in remaining_misses:
+            miss_e_sorted = sorted(
+                (int(experts[j]) for j in misses),
+                key=lambda e_id: -_dens(e_id),
+            )
+            want_admit = layer_quota is not None and cache.layer_used[akey] < layer_quota
+            q_used = cache.layer_used[akey]
+            remaining_misses: list[int] = []
+            for e in miss_e_sorted:
                 sz = sizes[e] if self.mixed else sizes
-                cand = res_by_sz.get(sz)
-                if cand and _dens(e) > cand[0][0] * 1.02:
-                    _, vic = cand.pop(0)
-                    replace_map[e] = vic
+                if want_admit and q_used + sz <= layer_quota:
+                    admit_set.add(e)
+                    q_used += sz
                 else:
-                    still_rem.append(e)
-            remaining_misses = still_rem
+                    remaining_misses.append(e)
 
-        if ubc_quota > 0 and fd_ubc != fd_dir:
-            u_used = 0
-            for e in remaining_misses:
-                sz = sizes[e] if self.mixed else sizes
-                if u_used + sz <= ubc_quota:
-                    ubc_set.add(e)
-                    u_used += sz
+            # Late-window same-size replacement: evict stale Window-1 tier-0 L1 experts when incoming experts are hotter!
+            if layer_quota is not None and remaining_misses and cache.layer_used[akey] > 0:
+                res_by_sz: dict[int, list[tuple[float, int]]] = {}
+                for k_hot, buf_hot in cache.hot.items():
+                    if k_hot[0] == akey and cache.tier_of.get(k_hot, 0) == 0:
+                        res_by_sz.setdefault(buf_hot.nbytes, []).append((_dens(k_hot[1]), k_hot[1]))
+                for lst in res_by_sz.values():
+                    lst.sort()  # coldest first
+                still_rem: list[int] = []
+                for e in remaining_misses:
+                    sz = sizes[e] if self.mixed else sizes
+                    cand = res_by_sz.get(sz)
+                    if cand and _dens(e) > cand[0][0] * 1.02:
+                        _, vic = cand.pop(0)
+                        replace_map[e] = vic
+                    else:
+                        still_rem.append(e)
+                remaining_misses = still_rem
+
+            if ubc_quota > 0 and fd_ubc != fd_dir:
+                u_used = 0
+                for e in remaining_misses:
+                    sz = sizes[e] if self.mixed else sizes
+                    if u_used + sz <= ubc_quota:
+                        ubc_set.add(e)
+                        u_used += sz
+
+        use_mmap_copy = is_mmap and _want_mmap_prefill_copy(self.mmap_slabs[layer][0])
+        use_mmap_advise = (
+            os.environ.get("LAMQ_M5_MMAP_PREFILL_ADVISE", "0").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        mm_entry = self.mmap_slabs[layer] if use_mmap_copy else None
 
         def submit(batch, buf):
             host = np.asarray(buf)
@@ -1864,7 +2300,19 @@ class _Bank:
                 if not nxt_same:
                     _, origin, first, _ = batch[start]
                     view = host[first // 4 : (dst + n) // 4]
-                    jobs.append(cache.pool.submit(_read_into, cur_fd, origin, view))
+                    if mm_entry is not None:
+                        jobs.extend(
+                            _submit_mmap_run(
+                                cache.pool,
+                                mm_entry[0],
+                                mm_entry[1],
+                                origin,
+                                view,
+                                advise=use_mmap_advise,
+                            )
+                        )
+                    else:
+                        jobs.append(cache.pool.submit(_read_into, cur_fd, origin, view))
                     start = k + 1
             return jobs
 
@@ -1927,6 +2375,10 @@ class _Bank:
                     yield describe(subset, buf, [row[2] // 4 for row in batch])
                     if k + nb < len(batches):
                         pending.append(submit(batches[k + nb][0], buf))
+                if is_mmap and is_final_window:
+                    _promote_mmap_active(self.mmap_slabs[layer][0])
+                elif not is_mmap and ubc_quota == 0:
+                    self.evict_streamed_ubc(layer)
             finally:
                 cleanup()
 
@@ -1944,32 +2396,39 @@ class _Bank:
         sizes = self.sizes[layer]
         starts = self.file_offsets.get(layer)
         rates = self.rates[layer]
-        fd_dir = self.fds[layer]
-        ubc_default = "final" if sys.platform == "darwin" else "0"
-        ubc_env = os.environ.get("LAMQ_M5_PREFILL_UBC", ubc_default).strip().lower()
-        use_ubc = (ubc_env == "1") or (ubc_env == "final" and is_final_window)
-        ubc_quota = cache.ubc_layer_quota(akey) if use_ubc else 0
-        fd_ubc = self.ubc_fds.get(layer, fd_dir) if use_ubc else fd_dir
+        is_mmap = layer in self.mmap_slabs
+        if is_mmap:
+            fd_dir = fd_ubc = self.ubc_fds[layer]
+            ubc_quota = 0
+            misses = list(range(self.experts))
+            ubc_set: set[int] = set()
+        else:
+            fd_dir = self.fds[layer]
+            ubc_default = "final" if sys.platform == "darwin" else "0"
+            ubc_env = os.environ.get("LAMQ_M5_PREFILL_UBC", ubc_default).strip().lower()
+            use_ubc = (ubc_env == "1") or (ubc_env == "final" and is_final_window)
+            ubc_quota = cache.ubc_layer_quota(akey) if use_ubc else 0
+            fd_ubc = self.ubc_fds.get(layer, fd_dir) if use_ubc else fd_dir
 
-        misses = [e for e in range(self.experts) if (akey, e) not in cache.hot]
-        # On final window, seed top-density non-hot experts into exclusive Rank-2 UBC L2 at 0 extra I/O!
-        ubc_set: set[int] = set()
-        if ubc_quota > 0 and fd_ubc != fd_dir and misses:
-            ranked_m = sorted(
-                misses,
-                key=lambda e_id: -(
-                    (cache.freq.get((akey, e_id), 0.0) + 0.5)
-                    * (1.0 + _KNAPSACK_LATENCY_BYTES / (sizes[e_id] if self.mixed else sizes))
-                ),
-            )
-            u_used = 0
-            for e in ranked_m:
-                sz = sizes[e] if self.mixed else sizes
-                if u_used + sz <= ubc_quota:
-                    ubc_set.add(e)
-                    u_used += sz
-                else:
-                    break
+            misses = [e for e in range(self.experts) if (akey, e) not in cache.hot]
+            # On final window, seed top-density non-hot experts into exclusive Rank-2 UBC L2 at 0 extra I/O!
+            ubc_set = set()
+            if ubc_quota > 0 and fd_ubc != fd_dir and misses:
+                ranked_m = sorted(
+                    misses,
+                    key=lambda e_id: -(
+                        (cache.freq.get((akey, e_id), 0.0) + 0.5)
+                        * (1.0 + _KNAPSACK_LATENCY_BYTES / (sizes[e_id] if self.mixed else sizes))
+                    ),
+                )
+                u_used = 0
+                for e in ranked_m:
+                    sz = sizes[e] if self.mixed else sizes
+                    if u_used + sz <= ubc_quota:
+                        ubc_set.add(e)
+                        u_used += sz
+                    else:
+                        break
 
         batches = []
         if misses:
@@ -1983,6 +2442,13 @@ class _Bank:
                 batch.append((e, pos, used, n))
                 used += n
             batches.append((batch, used))
+
+        use_mmap_copy = is_mmap and _want_mmap_prefill_copy(self.mmap_slabs[layer][0])
+        use_mmap_advise = (
+            os.environ.get("LAMQ_M5_MMAP_PREFILL_ADVISE", "0").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        mm_entry = self.mmap_slabs[layer] if use_mmap_copy else None
 
         def submit(batch, buf):
             host = np.asarray(buf)
@@ -1998,7 +2464,19 @@ class _Bank:
                 if not nxt_same:
                     _, origin, first, _ = batch[start]
                     view = host[first // 4 : (dst + n) // 4]
-                    jobs.append(cache.pool.submit(_read_into, cur_fd, origin, view))
+                    if mm_entry is not None:
+                        jobs.extend(
+                            _submit_mmap_run(
+                                cache.pool,
+                                mm_entry[0],
+                                mm_entry[1],
+                                origin,
+                                view,
+                                advise=use_mmap_advise,
+                            )
+                        )
+                    else:
+                        jobs.append(cache.pool.submit(_read_into, cur_fd, origin, view))
                     start = k + 1
             return jobs
 
@@ -2026,75 +2504,81 @@ class _Bank:
             experts, counts = np.unique(flat, return_counts=True)
             exp_list = experts.tolist()
             exp_to_j = {int(e): j for j, e in enumerate(exp_list)}
-            hits = [j for j, e in enumerate(exp_list) if (akey, int(e)) in cache.hot]
+            hits = [] if is_mmap else [j for j, e in enumerate(exp_list) if (akey, int(e)) in cache.hot]
             n_misses_routed = len(exp_list) - len(hits)
 
-            layer_quota = cache.layer_quota(akey)
-            cache.layer_routes[akey] += float(counts.sum())
-            for j in range(len(experts)):
-                e = int(experts[j])
-                cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
-            if is_final_window:
-                ids_2d = flat.reshape(-1, self.top_k)
-                n_tok = int(ids_2d.shape[0])
-                if n_tok >= 512:
-                    t_near = np.bincount(ids_2d[-min(n_tok, 512) :].reshape(-1), minlength=self.experts)
-                    t_mid = np.bincount(ids_2d[-min(n_tok, 2048) :].reshape(-1), minlength=self.experts)
-                    for e_id in np.flatnonzero(t_mid):
-                        ei = int(e_id)
-                        cache.freq[(akey, ei)] = cache.freq.get((akey, ei), 0.0) + 2.0 * float(t_mid[ei]) + 8.0 * float(t_near[ei])
-
-            def _dens(e_id: int) -> float:
-                sz = sizes[e_id] if self.mixed else sizes
-                return (cache.freq.get((akey, e_id), 0.0) + 0.5) * (1.0 + _KNAPSACK_LATENCY_BYTES / sz)
-
-            routed_misses = sorted(
-                (int(e) for e in exp_list if (akey, int(e)) not in cache.hot),
-                key=lambda e_id: -_dens(e_id),
-            )
             admit_set: set[int] = set()
             replace_map: dict[int, int] = {}
-            want_admit = layer_quota is not None and cache.layer_used[akey] < layer_quota
-            q_used = cache.layer_used[akey]
-            rem_misses: list[int] = []
-            for e in routed_misses:
-                sz = sizes[e] if self.mixed else sizes
-                if want_admit and q_used + sz <= layer_quota:
-                    admit_set.add(e)
-                    q_used += sz
-                else:
-                    rem_misses.append(e)
+            if is_mmap:
+                layer_quota = None
+            else:
+                layer_quota = cache.layer_quota(akey)
+                cache.layer_routes[akey] += float(counts.sum())
+                for j in range(len(experts)):
+                    e = int(experts[j])
+                    cache.freq[(akey, e)] = cache.freq.get((akey, e), 0.0) + float(counts[j])
+                if is_final_window:
+                    ids_2d = flat.reshape(-1, self.top_k)
+                    n_tok = int(ids_2d.shape[0])
+                    if n_tok >= 512:
+                        t_near = np.bincount(ids_2d[-min(n_tok, 512) :].reshape(-1), minlength=self.experts)
+                        t_mid = np.bincount(ids_2d[-min(n_tok, 2048) :].reshape(-1), minlength=self.experts)
+                        for e_id in np.flatnonzero(t_mid):
+                            ei = int(e_id)
+                            cache.freq[(akey, ei)] = cache.freq.get((akey, ei), 0.0) + 2.0 * float(t_mid[ei]) + 8.0 * float(t_near[ei])
 
-            # Late-window same-size replacement: evict stale Window-1 tier-0 L1 experts when late-prompt experts are hotter!
-            if layer_quota is not None and rem_misses and cache.layer_used[akey] > 0:
-                res_by_sz: dict[int, list[tuple[float, int]]] = {}
-                for k_hot, buf_hot in cache.hot.items():
-                    if k_hot[0] == akey and cache.tier_of.get(k_hot, 0) == 0:
-                        res_by_sz.setdefault(buf_hot.nbytes, []).append((_dens(k_hot[1]), k_hot[1]))
-                for lst in res_by_sz.values():
-                    lst.sort()
-                for e in rem_misses:
-                    sz = sizes[e] if self.mixed else sizes
-                    cand = res_by_sz.get(sz)
-                    if cand and _dens(e) > cand[0][0] * 1.02:
-                        _, vic = cand.pop(0)
-                        replace_map[e] = vic
+                def _dens(e_id: int) -> float:
+                    sz = sizes[e_id] if self.mixed else sizes
+                    return (cache.freq.get((akey, e_id), 0.0) + 0.5) * (1.0 + _KNAPSACK_LATENCY_BYTES / sz)
 
-            # Update ubc_set for remaining unsubmitted batches using real routed counts!
-            if ubc_quota > 0 and fd_ubc != fd_dir:
-                ubc_set.clear()
-                u_used = 0
-                for e in rem_misses:
-                    if e in replace_map:
-                        continue
+                routed_misses = sorted(
+                    (int(e) for e in exp_list if (akey, int(e)) not in cache.hot),
+                    key=lambda e_id: -_dens(e_id),
+                )
+                want_admit = layer_quota is not None and cache.layer_used[akey] < layer_quota
+                q_used = cache.layer_used[akey]
+                rem_misses: list[int] = []
+                for e in routed_misses:
                     sz = sizes[e] if self.mixed else sizes
-                    if u_used + sz <= ubc_quota:
-                        ubc_set.add(e)
-                        u_used += sz
+                    if want_admit and q_used + sz <= layer_quota:
+                        admit_set.add(e)
+                        q_used += sz
+                    else:
+                        rem_misses.append(e)
+
+                # Late-window same-size replacement: evict stale Window-1 tier-0 L1 experts when late-prompt experts are hotter!
+                if layer_quota is not None and rem_misses and cache.layer_used[akey] > 0:
+                    res_by_sz: dict[int, list[tuple[float, int]]] = {}
+                    for k_hot, buf_hot in cache.hot.items():
+                        if k_hot[0] == akey and cache.tier_of.get(k_hot, 0) == 0:
+                            res_by_sz.setdefault(buf_hot.nbytes, []).append((_dens(k_hot[1]), k_hot[1]))
+                    for lst in res_by_sz.values():
+                        lst.sort()
+                    for e in rem_misses:
+                        sz = sizes[e] if self.mixed else sizes
+                        cand = res_by_sz.get(sz)
+                        if cand and _dens(e) > cand[0][0] * 1.02:
+                            _, vic = cand.pop(0)
+                            replace_map[e] = vic
+
+                # Update ubc_set for remaining unsubmitted batches using real routed counts!
+                if ubc_quota > 0 and fd_ubc != fd_dir:
+                    ubc_set.clear()
+                    u_used = 0
+                    for e in rem_misses:
+                        if e in replace_map:
+                            continue
+                        sz = sizes[e] if self.mixed else sizes
+                        if u_used + sz <= ubc_quota:
+                            ubc_set.add(e)
+                            u_used += sz
 
             # Prune dead unrouted experts from unsubmitted batches before SSD reads are issued.
+            # On final window for clean-mmap layers, keep the full sequential scan so all 512
+            # experts land 100% resident in XNU UBC with zero 16 KB hole faults on decode step 0.
+            prune_unrouted = not (is_mmap and is_final_window)
             if rstream is not None:
-                if rstream.to_submit:
+                if prune_unrouted and rstream.to_submit:
                     pruned = deque()
                     p_batch, p_used = [], 0
                     for old_batch, _ in rstream.to_submit:
@@ -2111,7 +2595,7 @@ class _Bank:
                     rstream.to_submit = pruned
                 rstream.bound = True
                 ring.pump()
-            elif rstream is None and len(batches) > nb:
+            elif prune_unrouted and rstream is None and len(batches) > nb:
                 pruned_tail = []
                 p_batch, p_used = [], 0
                 for old_batch, _ in batches[nb:]:
@@ -2180,6 +2664,10 @@ class _Bank:
                                     yield describe(subset, buf, [r[2] // 4 for r in routed_rows])
                             finally:
                                 ring.release(buf)
+                        if is_mmap and is_final_window:
+                            _promote_mmap_active(self.mmap_slabs[layer][0])
+                        elif not is_mmap and ubc_quota == 0:
+                            self.evict_streamed_ubc(layer)
                     finally:
                         cleanup()
                     return
@@ -2220,6 +2708,10 @@ class _Bank:
                             yield describe(subset, buf, [r[2] // 4 for r in routed_rows])
                         if k + nb < len(batches):
                             pending.append(submit(batches[k + nb][0], buf))
+                    if is_mmap and is_final_window:
+                        _promote_mmap_active(self.mmap_slabs[layer][0])
+                    elif not is_mmap and ubc_quota == 0:
+                        self.evict_streamed_ubc(layer)
                 finally:
                     cleanup()
 
@@ -2245,6 +2737,8 @@ class _Bank:
         _F_RDADVISE = 44
         _MAX_CHUNK = 16 << 20
         for layer, sizes in self.sizes.items():
+            if layer in self.mmap_slabs:
+                continue
             akey = self.layer_base + layer
             ubc_quota = cache.ubc_layer_quota(akey)
             fd_ubc = self.ubc_fds.get(layer)
@@ -2295,7 +2789,9 @@ class _Bank:
 
     def prefetch(self, i, ids, *, offsets=False):
         if self.cache is None:
-            return self.slabs[i], []
+            return self._ensure_mlx_slab(i), []
+        if i in self.mmap_slabs and self.mixed:
+            return self.gather_mmap_mixed(i, np.asarray(ids)), ()
         cache = self.cache
         akey = self.layer_base + i
         if self.mixed and not cache.jobs and not cache.transient and not cache.staged:
@@ -3501,7 +3997,12 @@ class _Decoder(_Linears):
             # The shortcut is independent of the mixer. Start the small
             # route readback now; consume it after submitting the mixer.
             mx.async_eval(ids, weights)
-            records, jobs = self.bank.slabs.get(i), None
+            records = (
+                self.bank.get_mlx_slab(i)
+                if (hasattr(self.bank, "get_mlx_slab") and self.bank.cache is None)
+                else self.bank.slabs.get(i)
+            )
+            jobs = None
         else:
             records, jobs = self.bank.prefetch(i, ids)
         latent = self.linear(x, p + "routed_expert_down_proj")
@@ -3541,8 +4042,12 @@ class _Decoder(_Linears):
             return self.norm(value, p + "routed_expert_norm")
         if self.bank.mixed:
             if self.bank.cache is not None:
-                blocks, rates = ids if offsets else records
-                records, ids = (self.bank.cache.slab, blocks, rates), None
+                src = ids if offsets else records
+                if isinstance(src, tuple) and len(src) == 3:
+                    records, ids = src, None
+                else:
+                    blocks, rates = src
+                    records, ids = (self.bank.cache.slab, blocks, rates), None
             outputs = metal.mixed_moe(
                 latent,
                 records,
@@ -3580,7 +4085,7 @@ class _Decoder(_Linears):
         return self.norm(value, p + "routed_expert_norm")
 
     def _routed_normed_slabs(
-        self, p, i, latent_box, ids, weights, records, slab_sizes, *, load=None
+        self, p, i, latent_box, ids, weights, records, slab_sizes, *, load=None, packed_workspace=None
     ):
         """Run routed MoE prefill releasing `latent` early and returning slab-wise normalized outputs."""
         if records is None:
@@ -3606,6 +4111,7 @@ class _Decoder(_Linears):
                 norm_w=self.weights[p + "routed_expert_norm.weight"],
                 norm_eps=self.c.norm_eps,
                 latent_box=latent_box,
+                packed_workspace=packed_workspace,
             )
         latent = latent_box[0]
         latent_box[0] = None
@@ -4150,18 +4656,24 @@ class _Decoder(_Linears):
         if gkey not in self.graphs:
             blocks = c.blocks
             n_blocks = len(blocks)
+            mmap_set = getattr(self.bank, "mmap_slabs", ())
             next_moes = [
                 blocks[idx + 1][0] if (idx + 1 < n_blocks and blocks[idx + 1][2] == "E") else None
                 for idx in range(n_blocks)
             ]
             next2_moes = [
                 blocks[idx + 2][0]
-                if (idx + 2 < n_blocks and blocks[idx + 1][2] == "E" and blocks[idx + 2][2] == "E")
+                if (
+                    idx + 2 < n_blocks
+                    and blocks[idx + 1][2] == "E"
+                    and blocks[idx + 2][2] == "E"
+                    and blocks[idx + 2][0] not in mmap_set
+                )
                 else None
                 for idx in range(n_blocks)
             ]
-            # Unblind ALL 8 `*E` DSA+MoE layers (L5,12,21,30,39,48,57,64) by emitting k=+1
-            # lookahead scores across the preceding GDP-only `M*` block (0% -> calibrated LA!).
+            # Unblind ALL arena-backed `*E` DSA+MoE layers by emitting k=+1
+            # lookahead scores across the preceding GDP-only `M*` block.
             la_only_moes = [
                 blocks[idx + 2][0]
                 if (
@@ -4169,6 +4681,7 @@ class _Decoder(_Linears):
                     and idx + 2 < n_blocks
                     and blocks[idx + 1][2] == "*"
                     and blocks[idx + 2][2] == "E"
+                    and blocks[idx + 2][0] not in mmap_set
                 )
                 else None
                 for idx in range(n_blocks)
@@ -4267,10 +4780,11 @@ class _Decoder(_Linears):
                         shortcut, ids, weights = g_out
                         mx.async_eval(ids)
             pre_resolved = None
+            mmap_set = getattr(self.bank, "mmap_slabs", ())
             if tag == "dsa_live":
                 # Pre-mixer NVMe dispatch: `ids` are already ready, so overlap MoE SSD pread
-                # with the 8 DSA+MoE layers' live-KV + indexer compute!
-                if ffn == "E" and ring is not None:
+                # with the arena-backed DSA+MoE layers' live-KV + indexer compute!
+                if ffn == "E" and ring is not None and i not in mmap_set:
                     ids_np = np.asarray(ids)
                     if cur_mrsp is not None and i in (5, 7, 9) and ids_np.shape[1] >= 3:
                         prev_set = set(ids_np[0, :-1].reshape(-1).tolist())
@@ -4329,7 +4843,53 @@ class _Decoder(_Linears):
                     state.journal.update(history)
                     del history
             if ffn == "E":
-                if use_split:
+                if i in mmap_set:
+                    if use_split:
+                        shared, latent = values
+                        mx.async_eval(streams, shared, weights, latent)
+                        ids_np = np.asarray(ids)
+                        slab_tmp, blk_mx, rt_mx = self.bank.gather_mmap_mixed(i, ids_np)
+                        out_all = metal.mixed_moe(
+                            latent,
+                            (slab_tmp, blk_mx, rt_mx),
+                            None,
+                            self.books,
+                            c.expert_hidden,
+                            pairs=self.mixed_pairs,
+                            fiber128=self.mixed_fiber128,
+                        ).reshape(-1, c.latent)
+                        inv_perm_mx = mx.arange(out_all.shape[0], dtype=mx.uint32)
+                        if (
+                            la_scores is not None
+                            and ring is not None
+                            and next_moe_i is not None
+                            and next_moe_i not in mmap_set
+                            and not getattr(ring, "la_throttled", False)
+                        ):
+                            ring.submit_lookahead(
+                                next_moe_i,
+                                self.bank,
+                                np.asarray(la_scores).reshape(-1, c.experts),
+                            )
+                        streams, pg = finish(streams, shared, out_all, inv_perm_mx, weights)
+                    else:
+                        mx.async_eval(streams, values, weights)
+                        ids_np = np.asarray(ids)
+                        offsets = self.bank.gather_mmap_mixed(i, ids_np)
+                        if (
+                            la_scores is not None
+                            and ring is not None
+                            and next_moe_i is not None
+                            and next_moe_i not in mmap_set
+                            and not getattr(ring, "la_throttled", False)
+                        ):
+                            ring.submit_lookahead(
+                                next_moe_i,
+                                self.bank,
+                                np.asarray(la_scores).reshape(-1, c.experts),
+                            )
+                        streams, pg = finish(streams, *values, weights, offsets)
+                elif use_split:
                     shared, latent = values
                     z1 = metal.mixed_moe_rotate_input(latent)
                     mx.async_eval(streams, shared, weights, z1)
@@ -4600,12 +5160,14 @@ class _Decoder(_Linears):
 
         pipe_depth = 2 if os.environ.get("LAMQ_M5_PEBBLE_DEPTH", "2") == "2" else 1
         stream_prefill = t > 8 and self.bank.cache is not None
-        # On 24 GiB Macs, 256 MiB at <=128K avoids VM compressor churn while preserving UBC L2;
-        # 128 MiB at >128K leaves extra headroom for long-context KV buffers.
+        # On 24 GiB Macs, 256 MiB at <=32K avoids MLX recycler churn for >=1,000 tok/s prefill;
+        # 128 MiB at 64K-128K and 64 MiB at >128K keep peak_phys <=10.9 GB as KV grows.
         if low_ram and mx.default_device() == mx.gpu:
             if total_ram <= (18 << 30):
                 cl_bytes = 64 << 20
             elif (base + t) > 131072:
+                cl_bytes = 64 << 20
+            elif (base + t) > 32768:
                 cl_bytes = 128 << 20
             else:
                 cl_bytes = 256 << 20
@@ -4629,22 +5191,21 @@ class _Decoder(_Linears):
                 n_bufs = int(nb_env)
             elif total_ram <= (18 << 30):
                 n_bufs = 2
-            elif t <= 4096:
-                n_bufs = 8
             elif (base + t) <= 131072:
                 n_bufs = 12
             else:
                 n_bufs = 10
-            # On single-window <=16K cold prefills, keep the full arena free so L64/L66 fill to 100% quota!
-            allow_borrow = not (
-                is_final_window
-                and base == 0
-                and t <= 16384
-                and total_ram > (18 << 30)
-                and self.bank.cache.used < self.bank.cache.capacity * 0.5
+            fb_bufs = (
+                2
+                if total_ram <= (18 << 30)
+                else (
+                    10
+                    if (base + t) <= 32768
+                    else (6 if (base + t) <= 65536 else (4 if (base + t) <= 131072 else 2))
+                )
             )
             prefill_bufs, release_bufs = self.bank.cache.borrow_prefill_bufs(
-                prefill_limit, n_bufs=n_bufs, allow_borrow=allow_borrow
+                prefill_limit, n_bufs=n_bufs, allow_borrow=True, fallback_bufs=fb_bufs
             )
             prefill_ring = _PrefillRing(prefill_bufs)
 
@@ -4667,6 +5228,7 @@ class _Decoder(_Linears):
                 _nxt_m = blocks[_bi][0]
         first_moe_layer = _nxt_m
         next_route = None
+        packed_workspace = None
 
         def get_slab(j: int) -> mx.array:
             if slabs[j] is None:
@@ -4873,10 +5435,20 @@ class _Decoder(_Linears):
                         route = None
                         if r_jobs:
                             self.bank.cache.join()
+                        if packed_workspace is None and r_rec is None and self.bank.mixed:
+                            _, direct = prefill_packing(
+                                t, c.top_k, c.latent, c.expert_hidden, c.norm_eps,
+                                bf16=latent.dtype == mx.bfloat16,
+                                mpp=metal.mpp_enabled(),
+                                total_ram=total_ram,
+                            )
+                            if direct:
+                                packed_workspace = mx.empty((t * c.top_k, c.latent), mx.bfloat16)
                         lbox = [latent]
                         del latent
                         z_slabs = self._routed_normed_slabs(
-                            p, i, lbox, r_ids, r_wts, r_rec, slab_sizes, load=load_gen
+                            p, i, lbox, r_ids, r_wts, r_rec, slab_sizes,
+                            load=load_gen, packed_workspace=packed_workspace,
                         )
                         del r_ids, r_wts
                     finally:
@@ -5046,6 +5618,7 @@ class _Decoder(_Linears):
                 out_slabs.append(hj)
             return out_slabs[0] if len(out_slabs) == 1 else mx.concatenate(out_slabs, 1)
         finally:
+            del packed_workspace
             self._bf12_hoisted = None
             state.mixer_chunk = prev_mixer_chunk
             if active_cleanup is not None:
@@ -5627,8 +6200,8 @@ class M5RuntimeMLX:
         limit = cache_bytes
         if limit is None:
             if preset == MAC_PRESET:
-                # Use MAC_CACHE_BYTES on 24 GiB Apple Silicon Macs so <=64K keeps hot experts
-                # warm in unified memory while recommend_arena_bytes trims safely at 128K/256K.
+                # Use MAC_CACHE_BYTES on 24 GiB Apple Silicon Macs so <=128K keeps a 5.0 GB
+                # arena warm while recommend_arena_bytes trims gently to 4.5 GB at 256K.
                 manifest_limit = (
                     (meta.get("presets") or {})
                     .get(preset, {})
@@ -5684,11 +6257,20 @@ class M5RuntimeMLX:
                 sizes=sizes,
                 defer_reserve=True,
             )
-            # Pin 810 MB `mtp_rtr2` permanently when the target arena is >= 6 GB (24 GB+ Macs)
-            # so serial zero-lookahead draft misses never stall or evict hot target experts.
+            # Keep MTP off the target arena on macOS when clean-mmap MTP is enabled (0 MB MLX)
+            # or when target capacity >= 6 GB so has_draft stays False and FastArenaRing +
+            # Mistral5NativeMtpEngine remain active.
+            mmap_mtp = (
+                sys.platform == "darwin"
+                and os.environ.get("LAMQ_M5_MMAP_MTP", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+            )
             default_stream_mtp = (
                 "0"
-                if (self.cache is not None and self.cache.capacity >= 6_000_000_000)
+                if (
+                    mmap_mtp
+                    or (self.cache is not None and self.cache.capacity >= 6_000_000_000)
+                )
                 else "1"
             )
             stream_mtp = (
@@ -5732,6 +6314,8 @@ class M5RuntimeMLX:
             self.target.bank.reserve_cache(extra_banks=extra_banks)
             self.draft_head = DraftHead.from_runtime(self)
             self.hot_embed = HotEmbedCache.from_runtime(self)
+            if self.hot_embed is not None:
+                stack.callback(self.hot_embed.close)
             self.target._native_draft_head = self.draft_head
             self.target._native_hot_embed = self.hot_embed
             if self.mtp is not None:
@@ -5790,25 +6374,31 @@ class M5RuntimeMLX:
     def embed(self, ids):
         ids = np.asarray(ids, dtype=np.int64)
         hot = getattr(self, "hot_embed", None)
-        if hot is not None and hot.num_rows > 0 and ids.size > 0:
-            if ids.size == 1:
-                token = int(ids.item())
-                if 0 <= token < hot.num_rows:
-                    return hot.table[token].reshape(*ids.shape, self.config.dim)
-            else:
-                id_min, id_max = int(ids.min()), int(ids.max())
-                if id_min >= 0 and id_max < hot.num_rows:
-                    return hot.lookup_gpu(mx.array(ids, mx.int32))
-                if id_min >= 0 and id_max < self.config.vocab_size:
-                    flat = ids.reshape(-1)
-                    cold_mask = flat >= hot.num_rows
-                    cold_pos = np.flatnonzero(cold_mask)
-                    safe = np.where(cold_mask, 0, flat).astype(np.int32)
-                    out = hot.table[mx.array(safe, mx.int32)]
-                    if cold_pos.size:
-                        cold_rows = self._embed_cold_rows(flat[cold_pos])
-                        out[mx.array(cold_pos, mx.int32)] = cold_rows
-                    return out.reshape(*ids.shape, self.config.dim)
+        if hot is not None and ids.size > 0:
+            mm_u16 = getattr(hot, "_mm_u16", None)
+            if mm_u16 is not None:
+                if int(ids.min()) < 0 or int(ids.max()) >= self.config.vocab_size:
+                    raise ValueError("invalid token IDs")
+                return mx.array(np.ascontiguousarray(mm_u16[ids])).view(mx.bfloat16)
+            if hot.num_rows > 0 and hot.table is not None:
+                if ids.size == 1:
+                    token = int(ids.item())
+                    if 0 <= token < hot.num_rows:
+                        return hot.table[token].reshape(*ids.shape, self.config.dim)
+                else:
+                    id_min, id_max = int(ids.min()), int(ids.max())
+                    if id_min >= 0 and id_max < hot.num_rows:
+                        return hot.lookup_gpu(mx.array(ids, mx.int32))
+                    if id_min >= 0 and id_max < self.config.vocab_size:
+                        flat = ids.reshape(-1)
+                        cold_mask = flat >= hot.num_rows
+                        cold_pos = np.flatnonzero(cold_mask)
+                        safe = np.where(cold_mask, 0, flat).astype(np.int32)
+                        out = hot.table[mx.array(safe, mx.int32)]
+                        if cold_pos.size:
+                            cold_rows = self._embed_cold_rows(flat[cold_pos])
+                            out[mx.array(cold_pos, mx.int32)] = cold_rows
+                        return out.reshape(*ids.shape, self.config.dim)
         cache = self._embeddings
         if ids.size == 1 and 0 <= int(ids.item()) < self.config.vocab_size:
             token = int(ids.item())
@@ -5874,18 +6464,20 @@ class M5RuntimeMLX:
         use_pebble = os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
         from ..common.native_metal import mlx_prefill_wired_scope
 
-        if self.cache is not None and state.position == 0 and ids.shape[1] >= 4096:
-            self.cache.decay_prefill_freq(0.25)
-            self.cache.demote_all_tiers()
+        if self.cache is not None:
+            self.cache._last_prompt_len = int(state.position) + int(ids.shape[1])
+            if state.position == 0 and ids.shape[1] >= 4096:
+                self.cache.decay_prefill_freq(0.25)
+                self.cache.demote_all_tiers()
         with mlx_prefill_wired_scope(
             int(ids.shape[1]),
             total_seq=int(state.position) + int(ids.shape[1]),
             native_engines=(
                 getattr(self.target, "_native_target", None),
-                getattr(self.target, "_native_mtp", None),
+                getattr(getattr(self, "mtp", None), "_native_mtp", None),
             ),
-            min_wired_seq=8192,
-            wired_headroom_bytes=2_800_000_000,
+            min_wired_seq=prefill_wired_min_seq(self.cache),
+            wired_headroom_bytes=prefill_wired_headroom_bytes(),
         ):
             for start, end in spans:
                 if start > 0 and self.cache is not None:
@@ -5914,6 +6506,8 @@ class M5RuntimeMLX:
                 chunks.append(out)
         if self.cache is not None and ids.shape[1] >= 64:
             self.cache.rebalance_hot()
+        if ids.shape[1] >= 256:
+            _advise_mmap_warm(getattr(self, "mtp", None), getattr(self, "hot_embed", None))
         return (
             chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=1)
         ), state
@@ -6025,13 +6619,15 @@ class M5RuntimeMLX:
             prompt_cache = None
         use_live_kv, live_kv_mode = _resolve_live_kv_policy(len(prompt), prompt_cache)
         use_live_idx = _resolve_live_idx_policy(len(prompt), use_live_kv, live_kv_mode)
-        if self.cache is not None and len(prompt) > 65536:
-            nat_tgt = getattr(self.target, "_native_target", None)
-            if nat_tgt is not None and hasattr(nat_tgt, "suspend_residency"):
-                nat_tgt.suspend_residency()
-            self.cache.resize_for_context(
-                len(prompt), kv_compressed=(live_kv_mode if use_live_kv else False)
-            )
+        if self.cache is not None:
+            self.cache._last_prompt_len = len(prompt)
+            if len(prompt) > 65536:
+                nat_tgt = getattr(self.target, "_native_target", None)
+                if nat_tgt is not None and hasattr(nat_tgt, "suspend_residency"):
+                    nat_tgt.suspend_residency()
+                self.cache.resize_for_context(
+                    len(prompt), kv_compressed=(live_kv_mode if use_live_kv else False)
+                )
         cached, snapshot = 0, None
         if prompt_cache is not None:
             cached, snapshot = prompt_cache.match(prompt, (self, use_mtp, chunk_size))
@@ -6070,8 +6666,8 @@ class M5RuntimeMLX:
                 getattr(self.target, "_native_target", None),
                 getattr(self.mtp, "_native_mtp", None) if self.mtp is not None else None,
             ),
-            min_wired_seq=8192,
-            wired_headroom_bytes=2_800_000_000,
+            min_wired_seq=prefill_wired_min_seq(self.cache),
+            wired_headroom_bytes=prefill_wired_headroom_bytes(),
         ):
             for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
                 if start > cached and self.cache is not None:
@@ -6139,6 +6735,7 @@ class M5RuntimeMLX:
             self.cache.rebalance_hot()
             if hasattr(self.target, "bank") and self.target.bank is not None:
                 self.target.bank.advise_ubc_l2()
+        _advise_mmap_warm(self.mtp if use_mtp else None, getattr(self, "hot_embed", None))
         return last, state, draft, cached
 
     def generate(
@@ -6304,6 +6901,8 @@ class M5RuntimeMLX:
             self.mtp.close_native()
         if getattr(self, "target", None) is not None:
             self.target.close_native()
+        if getattr(self, "hot_embed", None) is not None:
+            self.hot_embed.close()
         if self.cache is not None:
             self.cache.release_lookahead()
             self.cache.slab = None

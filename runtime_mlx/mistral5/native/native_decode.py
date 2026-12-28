@@ -103,11 +103,13 @@ class M5MtpDesc(ctypes.Structure):
         ("sh_w1", M5LinearDesc),
         ("sh_w2", M5LinearDesc),
         ("expert_is_mxfp4", ctypes.c_int32),
+        ("expert_bank_file_backed", ctypes.c_uint32),
         ("expert_bank", LamqPtrView),
         ("fiber128_rtr2", LamqPtrView),
         ("signs_768", LamqPtrView),
         ("signs_4096", LamqPtrView),
         ("hot_embed_rows", ctypes.c_uint32),
+        ("hot_embed_file_backed", ctypes.c_uint32),
         ("hot_embed_table", LamqPtrView),
         ("draft_vocab_size", ctypes.c_uint32),
         ("draft_head", M5LinearDesc),
@@ -183,6 +185,7 @@ class M5TargetBlockDesc(ctypes.Structure):
         ("ffn_keep_w", LamqPtrView),
         ("sh_w1", M5LinearDesc),
         ("sh_w2", M5LinearDesc),
+        ("res_slab_file_backed", ctypes.c_uint32),
         ("res_slab", LamqPtrView),
         ("res_blocks", LamqPtrView),
         ("res_rates", LamqPtrView),
@@ -220,6 +223,7 @@ class M5TargetDesc(ctypes.Structure):
         ("signs_4096", LamqPtrView),
         ("lm_head", M5LinearDesc),
         ("hot_embed_rows", ctypes.c_uint32),
+        ("hot_embed_file_backed", ctypes.c_uint32),
         ("hot_embed_table", LamqPtrView),
     ]
 
@@ -446,6 +450,17 @@ def _view(arr: mx.array, owned: list[Any], *, dtype: Any | None = None) -> LamqP
     mx.eval(a)
     owned.append(a)
     return mx_ptr_view(a)
+
+
+def _hot_embed_view(hot_embed: Any, owned: list[Any]) -> tuple[int, LamqPtrView, bool]:
+    """Keep the embedding storage alive and identify its backing for both engines."""
+    if hot_embed is not None and hot_embed.num_rows > 0:
+        if getattr(hot_embed, "_mm_u16", None) is not None and hasattr(hot_embed, "gpu_ptr_view"):
+            owned.extend((hot_embed, hot_embed._mm_u16))
+            return int(hot_embed.num_rows), hot_embed.gpu_ptr_view(), True
+        if hot_embed.table is not None:
+            return int(hot_embed.num_rows), _view(hot_embed.table, owned, dtype=mx.bfloat16), False
+    return 0, LamqPtrView(0, 0), False
 
 
 def _pack_linear_from_decoder(decoder: Any, name: str, owned: list[Any]) -> M5LinearDesc | None:
@@ -825,6 +840,11 @@ class Mistral5NativeMtpEngine:
         c = mtp_decoder.c
         expert_rate = mtp_decoder.bank.rates.get(0) if getattr(mtp_decoder, "bank", None) is not None else None
         is_mxfp4 = expert_rate == "mxfp4"
+        mmap_slabs = getattr(mtp_decoder.bank, "mmap_slabs", None) if getattr(mtp_decoder, "bank", None) is not None else None
+        has_expert_bank = (
+            getattr(mtp_decoder, "bank", None) is not None
+            and (0 in mtp_decoder.bank.slabs or (mmap_slabs is not None and 0 in mmap_slabs))
+        )
         if (
             int(c.mtp_layers) != 1
             or int(c.heads) != 16
@@ -840,7 +860,7 @@ class Mistral5NativeMtpEngine:
             or mtp_decoder.bank.mixed
             or expert_rate not in ("rtr2", "mxfp4")
             or (not is_mxfp4 and mtp_decoder.fiber128_rtr2 is None)
-            or 0 not in mtp_decoder.bank.slabs
+            or not has_expert_bank
         ):
             return
 
@@ -873,11 +893,15 @@ class Mistral5NativeMtpEngine:
 
         dh_desc, dh_vocab = _pack_draft_head_linear(draft_head, owned, shortlist=True)
         full_dh_desc, full_dh_vocab = _pack_draft_head_linear(draft_head, owned, shortlist=False)
-        hot_rows = 0
-        hot_view = LamqPtrView(0, 0)
-        if hot_embed is not None and hot_embed.table is not None and hot_embed.num_rows > 0:
-            hot_rows = int(hot_embed.num_rows)
-            hot_view = _view(hot_embed.table, owned, dtype=mx.bfloat16)
+        hot_rows, hot_view, hot_file_backed = _hot_embed_view(hot_embed, owned)
+        expert_file_backed = mmap_slabs is not None and 0 in mmap_slabs
+        if expert_file_backed:
+            mm_obj, arr_u32 = mmap_slabs[0]
+            owned.append(mm_obj)
+            owned.append(arr_u32)
+            expert_bank_view = LamqPtrView(int(arr_u32.ctypes.data), int(arr_u32.nbytes))
+        else:
+            expert_bank_view = _view(mtp_decoder.bank.slabs[0], owned)
 
         w = mtp_decoder.weights
         desc = M5MtpDesc(
@@ -922,7 +946,8 @@ class Mistral5NativeMtpEngine:
             sh_w1=sh_w1,
             sh_w2=sh_w2,
             expert_is_mxfp4=1 if is_mxfp4 else 0,
-            expert_bank=_view(mtp_decoder.bank.slabs[0], owned),
+            expert_bank_file_backed=expert_file_backed,
+            expert_bank=expert_bank_view,
             fiber128_rtr2=(
                 LamqPtrView(0, 0)
                 if is_mxfp4
@@ -939,6 +964,7 @@ class Mistral5NativeMtpEngine:
                 else _view(metal._signs(4096, 0), owned, dtype=mx.float32)
             ),
             hot_embed_rows=hot_rows,
+            hot_embed_file_backed=hot_file_backed,
             hot_embed_table=hot_view,
             draft_vocab_size=dh_vocab,
             draft_head=dh_desc if dh_desc is not None else M5LinearDesc(),
@@ -958,6 +984,12 @@ class Mistral5NativeMtpEngine:
         if not ptr:
             self._shared_target = None
             return
+        # The shared context retains no-copy buffers until the target closes.
+        if self._shared_target is not None:
+            if expert_file_backed:
+                shared_target._owned.append(arr_u32)
+            if hot_file_backed:
+                shared_target._owned.append(hot_embed._mm_u16)
         self._ptr = ptr
         self._c = c
         self.draft_vocab_size = dh_vocab
@@ -1012,7 +1044,7 @@ class Mistral5NativeMtpEngine:
         return cview
 
     def suspend_residency(self) -> None:
-        """Detach Metal 4 residency sets and release dynamic wrappers before MLX prefill."""
+        """Detach MLX allocations and keep file mappings resident during prefill."""
         if self._ptr is not None:
             self._lib.m5_mtp_suspend_residency(self._ptr)
         self._cache_sig = None
@@ -1509,8 +1541,11 @@ class Mistral5NativeTargetEngine:
         owned = self._owned
         blocks = list(c.blocks)
         n_blocks = len(blocks)
-        # Map actual MoE layer numbers (e.g. 5, 7, ..., 66) -> dense 0..27 arena layer idx
-        moe_layer_ids = sorted(i for i, _, f in blocks if f == "E")
+        bank = target_decoder.bank
+        mmap_slabs = getattr(bank, "mmap_slabs", None) or {}
+        mmap_meta = getattr(bank, "mmap_meta", None) or {}
+        # Map ONLY arena-registered MoE layers (excluding clean-mmap layers) -> dense 0..L_arena-1
+        moe_layer_ids = sorted(i for i, _, f in blocks if f == "E" and i not in mmap_slabs)
         moe_to_arena = {lyr: idx for idx, lyr in enumerate(moe_layer_ids)}
 
         next_moe_blk = [
@@ -1519,7 +1554,12 @@ class Mistral5NativeTargetEngine:
         ]
         la_only_blk = [
             (bi + 2)
-            if (bi + 2 < n_blocks and blocks[bi + 1][2] == "*" and blocks[bi + 2][2] == "E")
+            if (
+                bi + 2 < n_blocks
+                and blocks[bi + 1][2] == "*"
+                and blocks[bi + 2][2] == "E"
+                and blocks[bi + 2][0] in moe_to_arena
+            )
             else -1
             for bi in range(n_blocks)
         ]
@@ -1642,8 +1682,17 @@ class Mistral5NativeTargetEngine:
                 b.sh_w1 = sw1
                 b.sh_w2 = sw2
 
-                if i in target_decoder.bank.slabs:
-                    slab_mx, blks_mx, rts_mx = target_decoder.bank.slabs[i]
+                if i in mmap_slabs:
+                    mm_obj, arr_u32 = mmap_slabs[i]
+                    blks_mx, rts_mx = mmap_meta[i]
+                    owned.append(mm_obj)
+                    owned.append(arr_u32)
+                    b.res_slab_file_backed = 1
+                    b.res_slab = LamqPtrView(int(arr_u32.ctypes.data), int(arr_u32.nbytes))
+                    b.res_blocks = _view(blks_mx, owned, dtype=mx.uint32)
+                    b.res_rates = _view(rts_mx, owned, dtype=mx.uint8)
+                elif i in bank.slabs:
+                    slab_mx, blks_mx, rts_mx = bank.slabs[i]
                     b.res_slab = _view(slab_mx, owned)
                     b.res_blocks = _view(blks_mx, owned, dtype=mx.uint32)
                     b.res_rates = _view(rts_mx, owned, dtype=mx.uint8)
@@ -1652,12 +1701,7 @@ class Mistral5NativeTargetEngine:
         if lm_desc is None:
             lm_desc = _pack_linear_from_decoder(target_decoder, "output", owned)
 
-        hot_rows = 0
-        hot_view = LamqPtrView(0, 0)
-        if hot_embed is not None and hot_embed.table is not None and hot_embed.num_rows > 0:
-            hot_rows = int(hot_embed.num_rows)
-            hot_view = _view(hot_embed.table, owned, dtype=mx.bfloat16)
-
+        hot_rows, hot_view, hot_file_backed = _hot_embed_view(hot_embed, owned)
         f128_sh, f128_r1 = target_decoder.mixed_fiber128
         desc = M5TargetDesc(
             dim=int(c.dim),
@@ -1689,6 +1733,7 @@ class Mistral5NativeTargetEngine:
             signs_4096=_view(metal._signs(4096, 0), owned, dtype=mx.float32),
             lm_head=lm_desc if lm_desc is not None else M5LinearDesc(),
             hot_embed_rows=hot_rows,
+            hot_embed_file_backed=hot_file_backed,
             hot_embed_table=hot_view,
         )
 
@@ -1742,11 +1787,12 @@ class Mistral5NativeTargetEngine:
                 return False
         if state.live_kv or state.live_idx or state.tree_meta is not None:
             return False
-        # Require either FastArenaRing (streaming) or all MoE slabs resident
+        # Require either FastArenaRing (streaming, with optional clean-mmap layers) or all MoE slabs resident
         bank = self._decoder.bank
         if bank.cache is not None:
             return bank.mixed and bank.cache.slots is None
-        return all(i in bank.slabs for i, _, f in self._blocks if f == "E")
+        mmap_slabs = getattr(bank, "mmap_slabs", None) or {}
+        return all((i in bank.slabs or i in mmap_slabs) for i, _, f in self._blocks if f == "E")
 
     def _prepare_caches(self, state: Any, end: int) -> bool:
         cow_gdp = bool(getattr(state, "_needs_cow_gdp", False))
@@ -1833,7 +1879,7 @@ class Mistral5NativeTargetEngine:
         return grew
 
     def suspend_residency(self) -> None:
-        """Detach Metal 4 residency sets and release dynamic wrappers before MLX prefill."""
+        """Detach MLX allocations and keep file mappings resident during prefill."""
         if self._ptr is not None:
             self._lib.m5_target_suspend_residency(self._ptr)
         self._cache_sig = None

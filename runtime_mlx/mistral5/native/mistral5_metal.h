@@ -90,6 +90,7 @@ typedef struct {
 
     /* Pinned 512-expert rtr2 or mxfp4 bank + Fiber128 LUT + RHT signs */
     int32_t     expert_is_mxfp4;  /* 0 = rtr2 (Fiber128), 1 = mxfp4 (mtp_stock) */
+    uint32_t    expert_bank_file_backed;
     LamqPtrView expert_bank;      /* uint32 [512, 395648] (rtr2) or [512, 835584] (mxfp4) */
     LamqPtrView fiber128_rtr2;    /* half [8192, 8] (unused when expert_is_mxfp4=1) */
     LamqPtrView signs_768;        /* float [768] */
@@ -97,6 +98,7 @@ typedef struct {
 
     /* Optional HotEmbedCache + DraftHead (shortlist + full Cert5p1LM6 LM head for 1-pass hi5 adaptive vocab) */
     uint32_t hot_embed_rows;
+    uint32_t hot_embed_file_backed;
     LamqPtrView hot_embed_table;  /* BF16 [hot_embed_rows, 3072] */
     uint32_t draft_vocab_size;
     M5LinearDesc draft_head;      /* Cert5p1LM6 / LM6_RAW / Q6 / Q8 / BF16 */
@@ -180,7 +182,8 @@ typedef struct {
     M5LinearDesc sh_w1;
     M5LinearDesc sh_w2;
 
-    /* Optional resident mixed-rate bank (used when run->arena_ring_ptr == NULL) */
+    /* Resident mixed-rate bank for this block, including mappings alongside arena blocks. */
+    uint32_t    res_slab_file_backed;
     LamqPtrView res_slab;         /* uint32 [...] */
     LamqPtrView res_blocks;       /* uint32 [experts] (host-readable) */
     LamqPtrView res_rates;        /* uint8 [experts] (host-readable) */
@@ -225,6 +228,7 @@ typedef struct {
 
     /* Optional HotEmbedCache for zero-MLX-eval GPU embedding gather */
     uint32_t    hot_embed_rows;
+    uint32_t    hot_embed_file_backed;
     LamqPtrView hot_embed_table;  /* BF16 [hot_embed_rows, dim] */
 } M5TargetDesc;
 

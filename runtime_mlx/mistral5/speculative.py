@@ -38,8 +38,16 @@ from ..common.speculative import (
 )
 from ..common.topk import block_topk_indices
 from . import metal_kernels as metal
-from .cache import MIXER_CHUNK, GenerationStats, Prefix, expert_window, prompt_spans
-from .model import ModelState, compact_dsa_tree_path
+from .cache import (
+    MIXER_CHUNK,
+    GenerationStats,
+    Prefix,
+    expert_window,
+    prefill_wired_headroom_bytes,
+    prefill_wired_min_seq,
+    prompt_spans,
+)
+from .model import ModelState, _advise_mmap_warm, compact_dsa_tree_path
 from .repack import DraftHead, HotEmbedCache
 
 _MIN_P_FAST_CAP = 1024
@@ -354,13 +362,15 @@ def _prefill_prompt_optimized(
     use_live_kv, live_kv_mode = _resolve_live_kv_policy(len(prompt), prompt_cache)
     use_live_idx = _resolve_live_idx_policy(len(prompt), use_live_kv, live_kv_mode)
     arena = getattr(runtime, "cache", None)
-    if arena is not None and len(prompt) > 65536 and hasattr(arena, "resize_for_context"):
-        nat_tgt = getattr(runtime.target, "_native_target", None)
-        if nat_tgt is not None and hasattr(nat_tgt, "suspend_residency"):
-            nat_tgt.suspend_residency()
-        arena.resize_for_context(
-            len(prompt), kv_compressed=(live_kv_mode if use_live_kv else False)
-        )
+    if arena is not None:
+        arena._last_prompt_len = len(prompt)
+        if len(prompt) > 65536 and hasattr(arena, "resize_for_context"):
+            nat_tgt = getattr(runtime.target, "_native_target", None)
+            if nat_tgt is not None and hasattr(nat_tgt, "suspend_residency"):
+                nat_tgt.suspend_residency()
+            arena.resize_for_context(
+                len(prompt), kv_compressed=(live_kv_mode if use_live_kv else False)
+            )
 
     cached, snapshot = 0, None
     if prompt_cache is not None:
@@ -407,8 +417,8 @@ def _prefill_prompt_optimized(
             getattr(runtime.target, "_native_target", None),
             getattr(runtime.mtp, "_native_mtp", None) if runtime.mtp is not None else None,
         ),
-        min_wired_seq=8192,
-        wired_headroom_bytes=2_800_000_000,
+        min_wired_seq=prefill_wired_min_seq(arena),
+        wired_headroom_bytes=prefill_wired_headroom_bytes(),
     ):
         for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
             if start > cached and arena is not None and hasattr(arena, "decay_prefill_freq"):
@@ -484,6 +494,7 @@ def _prefill_prompt_optimized(
         bank = getattr(runtime.target, "bank", None)
         if bank is not None and hasattr(bank, "advise_ubc_l2"):
             bank.advise_ubc_l2()
+    _advise_mmap_warm(runtime.mtp if use_mtp else None, hot_embed)
     return last, state, draft, cached
 
 
