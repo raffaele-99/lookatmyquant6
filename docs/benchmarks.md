@@ -86,11 +86,11 @@ These runs measure `Mistral-5-Nano-LookAtMyQuant-24GB` with `mtp_rtr2`.
 
 ### Upstream Baseline (`2de6663`)
 
-Upstream commit `2de6663dd2d704337b6eecae820d210734825814` runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac`. At 16K, `lamq6` cuts peak unified memory by `2.46 GB`. It decodes `30.23×` faster without MTP and prefills `5.71×` faster.
+Upstream commit `2de6663dd2d704337b6eecae820d210734825814` runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac`. At 16K, `lamq6` cuts peak unified memory by `2.46 GB`. It decodes `61.20×` faster with MTP and prefills `5.71×` faster.
 
-| Context | Runtime | Avg Prefill | Avg Decode | Peak RAM |
-|---|---|---:|---:|---:|
-| 4K | Upstream `2de6663` | 118.1 tok/s | 1.26 tok/s | 18.61 GB |
-| 4K | `lamq6` (`c80aaf8`) | 451.4 tok/s | 20.29 tok/s | 15.96 GB |
-| 16K | Upstream `2de6663` | 177.5 tok/s | 0.98 tok/s | 18.94 GB |
-| 16K | `lamq6` (`c80aaf8`) | 1013.0 tok/s | 29.63 tok/s | 16.48 GB |
+| Context | Runtime | Avg Prefill | Avg Decode | Avg Decode (MTP) | Peak RAM |
+|---|---|---:|---:|---:|---:|
+| 4K | Upstream `2de6663` | 118.1 tok/s | 1.26 tok/s | — | 18.61 GB |
+| 4K | `lamq6` (`c80aaf8`) | 451.4 tok/s | 20.29 tok/s | 56.21 tok/s | 15.96 GB |
+| 16K | Upstream `2de6663` | 177.5 tok/s | 0.98 tok/s | — | 18.94 GB |
+| 16K | `lamq6` (`c80aaf8`) | 1013.0 tok/s | 29.63 tok/s | 59.98 tok/s | 16.48 GB |
