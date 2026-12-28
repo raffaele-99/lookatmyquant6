@@ -1260,6 +1260,47 @@ def test_mistral5_native_shared_metal4_context_with_async_commit():
         tmp.cleanup()
 
 
+def test_mistral5_native_mtp_coarse_hi5_draft_head():
+    """Verify 2-stage Hybrid K=1024->K=3072 MTP hi5 DraftHead matches 1-pass hi5 top-1/top-2/probs."""
+    script = r"""
+import os, sys
+import mlx.core as mx
+import numpy as np
+from tests.mistral5.test_mistral5_native_metal import _build_synthetic_mtp, _rand_bf16
+from runtime_mlx.mistral5.model import ModelState
+from runtime_mlx.mistral5.native import Mistral5NativeMtpEngine
+
+rng = np.random.default_rng(7711)
+dec, dh, hot, tmp = _build_synthetic_mtp(rng, index_topk=12, fp8_kv=True, rate="rtr2")
+try:
+    eng = Mistral5NativeMtpEngine(dec, draft_head=dh, hot_embed=hot)
+    assert eng.active and eng.has_full_hi5
+    arows = np.arange(0, eng.full_vocab_size, dtype=np.uint32)
+    assert eng.set_active_rows(arows) == arows.size
+    st = ModelState()
+    hid = _rand_bf16(rng, (1, 1, 3072), 0.25)
+    mx.eval(hid)
+    _, (ids, prs, lu) = eng.draft_step(
+        None, hid, st, token_id=3, score_mode=1, lookup_cand_ids=[1, 7, 130], return_hidden=False
+    )
+    print(f"{int(ids[0,0])} {int(ids[0,1])} {float(prs[0,0]):.6f} {float(prs[0,1]):.6f} {float(lu[0,0]):.6f} {int(lu[0,1])}")
+    eng.close()
+finally:
+    tmp.cleanup()
+"""
+    env_ref = {**os.environ, "LAMQ_M5_MTP_HI5_COARSE": "0"}
+    env_crs = {**os.environ, "LAMQ_M5_MTP_HI5_COARSE": "1", "LAMQ_M5_MTP_HI5_FULL_ROWS": "64"}
+    r_ref = subprocess.run([sys.executable, "-c", script], env=env_ref, capture_output=True, text=True, check=True)
+    r_crs = subprocess.run([sys.executable, "-c", script], env=env_crs, capture_output=True, text=True, check=True)
+    toks_ref = r_ref.stdout.strip().splitlines()[-1].split()
+    toks_crs = r_crs.stdout.strip().splitlines()[-1].split()
+    assert int(toks_crs[0]) == int(toks_ref[0]), f"top1 mismatch: {toks_crs} vs {toks_ref}"
+    assert int(toks_crs[1]) == int(toks_ref[1]), f"top2 mismatch: {toks_crs} vs {toks_ref}"
+    assert abs(float(toks_crs[2]) - float(toks_ref[2])) < 0.10
+    assert 0.0 < float(toks_crs[2]) <= 1.0
+    assert int(toks_crs[5]) == int(toks_ref[5])
+
+
 def test_mistral5_native_dag_isolation():
     code = (
         "import sys; import runtime_mlx.mistral5.native; "

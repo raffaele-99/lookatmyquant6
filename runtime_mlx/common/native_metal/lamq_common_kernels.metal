@@ -465,18 +465,18 @@ inline void impl_q4_g64_widek(
         const uint wi = c >> 4u;
         const uint2 p0 = w0[wi];
         const float s0 = (float)sc0[g], b0 = (float)bi0[g];
-        const float4 q0a = float4(ushort4(p0.x, p0.x >> 4u, p0.x >> 8u, p0.x >> 12u) & ushort(15u));
-        const float4 q0b = float4(ushort4(p0.x >> 16u, p0.x >> 20u, p0.x >> 24u, p0.x >> 28u) & ushort(15u));
-        const float4 q0c = float4(ushort4(p0.y, p0.y >> 4u, p0.y >> 8u, p0.y >> 12u) & ushort(15u));
-        const float4 q0d = float4(ushort4(p0.y >> 16u, p0.y >> 20u, p0.y >> 24u, p0.y >> 28u) & ushort(15u));
+        const half4 q0a = half4(ushort4(p0.x, p0.x >> 4u, p0.x >> 8u, p0.x >> 12u) & ushort(15u));
+        const half4 q0b = half4(ushort4(p0.x >> 16u, p0.x >> 20u, p0.x >> 24u, p0.x >> 28u) & ushort(15u));
+        const half4 q0c = half4(ushort4(p0.y, p0.y >> 4u, p0.y >> 8u, p0.y >> 12u) & ushort(15u));
+        const half4 q0d = half4(ushort4(p0.y >> 16u, p0.y >> 20u, p0.y >> 24u, p0.y >> 28u) & ushort(15u));
 
         uint2 p1 = uint2(0u);
         float s1 = 0.0f, b1 = 0.0f;
         if (has1) { p1 = w1[wi]; s1 = (float)sc1[g]; b1 = (float)bi1[g]; }
-        const float4 q1a = float4(ushort4(p1.x, p1.x >> 4u, p1.x >> 8u, p1.x >> 12u) & ushort(15u));
-        const float4 q1b = float4(ushort4(p1.x >> 16u, p1.x >> 20u, p1.x >> 24u, p1.x >> 28u) & ushort(15u));
-        const float4 q1c = float4(ushort4(p1.y, p1.y >> 4u, p1.y >> 8u, p1.y >> 12u) & ushort(15u));
-        const float4 q1d = float4(ushort4(p1.y >> 16u, p1.y >> 20u, p1.y >> 24u, p1.y >> 28u) & ushort(15u));
+        const half4 q1a = half4(ushort4(p1.x, p1.x >> 4u, p1.x >> 8u, p1.x >> 12u) & ushort(15u));
+        const half4 q1b = half4(ushort4(p1.x >> 16u, p1.x >> 20u, p1.x >> 24u, p1.x >> 28u) & ushort(15u));
+        const half4 q1c = half4(ushort4(p1.y, p1.y >> 4u, p1.y >> 8u, p1.y >> 12u) & ushort(15u));
+        const half4 q1d = half4(ushort4(p1.y >> 16u, p1.y >> 20u, p1.y >> 24u, p1.y >> 28u) & ushort(15u));
 
         #pragma unroll
         for (uint t = 0u; t < TT; ++t) {
@@ -484,8 +484,8 @@ inline void impl_q4_g64_widek(
             const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
             const float4 xs = (x0 + x1) + (x2 + x3);
             const float xsum = (xs.x + xs.y) + (xs.z + xs.w);
-            a0[t] += fma(dot(q0a, x0) + dot(q0b, x1) + dot(q0c, x2) + dot(q0d, x3), s0, xsum * b0);
-            if (has1) a1[t] += fma(dot(q1a, x0) + dot(q1b, x1) + dot(q1c, x2) + dot(q1d, x3), s1, xsum * b1);
+            a0[t] += fma(dot(float4(q0a), x0) + dot(float4(q0b), x1) + dot(float4(q0c), x2) + dot(float4(q0d), x3), s0, xsum * b0);
+            if (has1) a1[t] += fma(dot(float4(q1a), x0) + dot(float4(q1b), x1) + dot(float4(q1c), x2) + dot(float4(q1d), x3), s1, xsum * b1);
         }
     }
     #pragma unroll

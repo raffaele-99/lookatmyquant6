@@ -985,8 +985,8 @@ def _draft_mtp_block(
                     else (0.24 if len(draft_ids) == 1 else 0.30)
                 )
             )
-            tau_ext0 = float(os.environ.get("LAMQ_M5_TREE_EXT0", "0.26"))
-            tau_deep = float(os.environ.get("LAMQ_M5_TREE_DEEP", "0.24"))
+            tau_ext0 = float(os.environ.get("LAMQ_M5_TREE_EXT0", "0.22"))
+            tau_deep = float(os.environ.get("LAMQ_M5_TREE_DEEP", "0.20"))
             if tok2_0 != draft_ids[0] and p2_0 >= tau_sib0 and cur_nodes + 1 <= 8:
                 alt_br = [tok2_0]
                 cur_nodes += 1
@@ -1925,9 +1925,9 @@ def generate_optimized(
     confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None
     if auto_depth and use_mtp and base_steps >= 2:
         if use_dinkelbach:
-            _tf = float(os.environ.get("LAMQ_M5_DINK_FLOOR", "0.26"))
-            _tc = float(os.environ.get("LAMQ_M5_DINK_CEIL", "0.46"))
-            _tp = float(os.environ.get("LAMQ_M5_DINK_PRIOR", "0.36"))
+            _tf = float(os.environ.get("LAMQ_M5_DINK_FLOOR", "0.32"))
+            _tc = float(os.environ.get("LAMQ_M5_DINK_CEIL", "0.54"))
+            _tp = float(os.environ.get("LAMQ_M5_DINK_PRIOR", "0.42"))
             confidence_policy = DinkelbachStoppingPolicy(
                 base_steps=base_steps,
                 max_steps=min(7, max(base_steps, 7)),

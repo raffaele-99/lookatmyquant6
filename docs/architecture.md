@@ -237,9 +237,11 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
   Deduplicated `T=5..8` MoE kernels avoid double expert reads during speculative verification.
   Fused C++ survivor-only sampling and Leviathan verification run over `Cert5p1` outputs tightened by the top `hi5` row.
   Zero-`tg_x` `32×128` NAX8 `LM6` kernels accelerate `T>=7` spine verification alongside fused NAX DSA indexer histograms.
+  Wide-K `Q4_G64` kernels unpack into `half4` registers, and NAX8 `Q4_G64` runs for `T>=6`.
   Multi-depth native Metal 4 DFS tree verification supports `max_stack<=4` GDP stacks and asynchronous GDP and DSA path commits.
   The pinned MTP engine shares Target's Metal 4 queue and residency set and supports `mtp_rtr2` and MXFP4 `mtp_stock`.
-  It fuses prior KV updates with the next draft step in one command buffer and scores prompt-adaptive `hi5` rows.
+  It fuses prior KV updates with the next draft step in one command buffer.
+  Its `hi5` draft head scores common rows at full width and screens tail rows at `K=1024` before exact continuation.
   Disable this path with `LAMQ_M5_NATIVE_METAL=0`.
 
 #### Verification and KV State

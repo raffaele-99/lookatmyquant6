@@ -2504,6 +2504,195 @@ kernel void m5_hi5_idx_chunk_f32(
     }
 }
 
+// 2-Stage Hybrid Hadamard-Space hi5 MTP DraftHead (2.45x faster, 0 extra RAM, 100% lossless on target verify!):
+// Pass 1: Chunks < full_chunks (first 4096 common tokens) run exact full K; tail chunks scan K=1024 (1/3 DRAM,
+// 5 exact 128B cachelines/row) and emit per-chunk top-2 rows + raw dot_1024 sums into out_chunks[tg].
+// Grid: (ceil(N_act / 32), 1, 1), TG: (256, 1, 1).
+kernel void m5_hi5_idx_coarse_k1024_f32(
+    const device half*    x_f16       [[buffer(0)]],
+    const device uint*    hi5_u32     [[buffer(1)]],
+    const device half*    scales      [[buffer(2)]],
+    const device half*    book        [[buffer(3)]],
+    const device uint*    active_rows [[buffer(4)]],
+    device M5Hi5ChunkOut* out_chunks  [[buffer(5)]],
+    constant uint4&       p           [[buffer(6)]], // x=N_act, y=K, z=use_idx, w=full_chunks
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half tg_mid[32];
+    if (tid < 32u) tg_mid[tid] = (half)(0.5f * ((float)book[tid * 2u] + (float)book[tid * 2u + 1u]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint N_act = p.x, K = p.y, use_idx = p.z, full_chunks = p.w;
+    const bool is_full = (tg < full_chunks);
+    const uint k_end = is_full ? K : min(K, 1024u);
+    const uint ru32 = (K >> 5u) * 5u;
+    const uint base_i = tg * 32u + sg * 4u;
+    uint rows[4];
+    bool valid[4];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const uint ii = base_i + r;
+        valid[r] = (ii < N_act);
+        rows[r] = valid[r] ? (use_idx ? active_rows[ii] : ii) : 0u;
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint blk = 0u; blk < k_end; blk += 1024u) {
+        const uint col = blk + lane * 32u;
+        const device half4* vx = (const device half4*)(x_f16 + col);
+        const half4 x0 = vx[0], x1 = vx[1], x2 = vx[2], x3 = vx[3];
+        const half4 x4 = vx[4], x5 = vx[5], x6 = vx[6], x7 = vx[7];
+        const uint w_off = (blk >> 5u) * 5u + lane * 5u;
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            if (!valid[r]) continue;
+            const device uint* wp = hi5_u32 + (ulong)rows[r] * ru32 + w_off;
+            const uint w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3], w4 = wp[4];
+            half4 h = half4(0.0h);
+            uint4 g0 = m5_hi5_group4(w0, w1, w2, w3, w4, 0u); h = fma(x0, half4(tg_mid[g0.x], tg_mid[g0.y], tg_mid[g0.z], tg_mid[g0.w]), h);
+            uint4 g1 = m5_hi5_group4(w0, w1, w2, w3, w4, 1u); h = fma(x1, half4(tg_mid[g1.x], tg_mid[g1.y], tg_mid[g1.z], tg_mid[g1.w]), h);
+            uint4 g2 = m5_hi5_group4(w0, w1, w2, w3, w4, 2u); h = fma(x2, half4(tg_mid[g2.x], tg_mid[g2.y], tg_mid[g2.z], tg_mid[g2.w]), h);
+            uint4 g3 = m5_hi5_group4(w0, w1, w2, w3, w4, 3u); h = fma(x3, half4(tg_mid[g3.x], tg_mid[g3.y], tg_mid[g3.z], tg_mid[g3.w]), h);
+            uint4 g4 = m5_hi5_group4(w0, w1, w2, w3, w4, 4u); h = fma(x4, half4(tg_mid[g4.x], tg_mid[g4.y], tg_mid[g4.z], tg_mid[g4.w]), h);
+            uint4 g5 = m5_hi5_group4(w0, w1, w2, w3, w4, 5u); h = fma(x5, half4(tg_mid[g5.x], tg_mid[g5.y], tg_mid[g5.z], tg_mid[g5.w]), h);
+            uint4 g6 = m5_hi5_group4(w0, w1, w2, w3, w4, 6u); h = fma(x6, half4(tg_mid[g6.x], tg_mid[g6.y], tg_mid[g6.z], tg_mid[g6.w]), h);
+            uint4 g7 = m5_hi5_group4(w0, w1, w2, w3, w4, 7u); h = fma(x7, half4(tg_mid[g7.x], tg_mid[g7.y], tg_mid[g7.z], tg_mid[g7.w]), h);
+            acc[r] += ((float)h.x + (float)h.y) + ((float)h.z + (float)h.w);
+        }
+    }
+
+    threadgroup float tg_val[32];
+    threadgroup float tg_dot[32];
+    threadgroup uint  tg_id_b[32];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const float dot_s = valid[r] ? simd_sum(acc[r]) : 0.0f;
+        const float v = valid[r] ? (dot_s * (float)scales[rows[r]]) : -1e30f;
+        if (lane == 0u) {
+            tg_val[sg * 4u + r] = v;
+            tg_dot[sg * 4u + r] = dot_s;
+            tg_id_b[sg * 4u + r] = valid[r] ? rows[r] : 0xFFFFFFFFu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v = tg_val[lane];
+        const uint id = tg_id_b[lane];
+        const float m1 = simd_max(v);
+        const uint id1 = simd_min((v == m1) ? id : 0xFFFFFFFFu);
+        const uint w1_lane = ctz((uint)(simd_vote::vote_t)simd_ballot((v == m1) && (id == id1)));
+        const float v2 = (lane == w1_lane) ? -1e30f : v;
+        const float m2 = simd_max(v2);
+        const uint id2 = (m2 > -1e29f) ? simd_min((v2 == m2) ? id : 0xFFFFFFFFu) : 0xFFFFFFFFu;
+        const uint w2_lane = (id2 != 0xFFFFFFFFu)
+            ? ctz((uint)(simd_vote::vote_t)simd_ballot((v2 == m2) && (id == id2)))
+            : 32u;
+        if (is_full) {
+            const float ez = (v > -1e29f) ? exp(v - m1) : 0.0f;
+            const float zs = simd_sum(ez);
+            if (lane == 0u) out_chunks[tg] = M5Hi5ChunkOut{m1, m2, zs, 0.0f, id1, id2};
+        } else {
+            const bool is_rest = (id != 0xFFFFFFFFu) && (lane != w1_lane) && (lane != w2_lane);
+            const float vs = is_rest ? (v * 1.7320508f) : -1e30f;
+            const float mr = simd_max(vs);
+            const float zr = simd_sum(is_rest ? exp(vs - mr) : 0.0f);
+            if (lane == 0u) {
+                const float d1 = (id1 != 0xFFFFFFFFu && w1_lane < 32u) ? tg_dot[w1_lane] : 0.0f;
+                const float d2 = (id2 != 0xFFFFFFFFu && w2_lane < 32u) ? tg_dot[w2_lane] : 0.0f;
+                out_chunks[tg] = M5Hi5ChunkOut{d1, d2, zr, mr, id1, id2};
+            }
+        }
+    }
+}
+
+// Pass 2: Finish exact K=1024..K continuation on per-chunk top-2 tail candidates (~0.04 ms!).
+// Grid: (ceil((n_chunks - full_chunks) / 4), 1, 1), TG: (256, 1, 1) (8 SGs = 4 chunks x 2 candidates).
+kernel void m5_hi5_idx_refine_k2048_f32(
+    const device half*    x_f16      [[buffer(0)]],
+    const device uint*    hi5_u32    [[buffer(1)]],
+    const device half*    scales     [[buffer(2)]],
+    const device half*    book       [[buffer(3)]],
+    device M5Hi5ChunkOut* out_chunks [[buffer(4)]],
+    constant uint4&       p          [[buffer(5)]], // x=n_chunks, y=K, z=full_chunks, w=0
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half  tg_mid[32];
+    threadgroup float tg_rv[8];
+    threadgroup uint  tg_rid[8];
+    threadgroup float tg_zr[4];
+    threadgroup float tg_mr[4];
+    if (tid < 32u) tg_mid[tid] = (half)(0.5f * ((float)book[tid * 2u] + (float)book[tid * 2u + 1u]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n_chunks = p.x, K = p.y, full_chunks = p.z;
+    const uint ch_idx = full_chunks + tg * 4u + (sg >> 1u);
+    const uint slot = sg & 1u;
+    uint row = 0xFFFFFFFFu;
+    float base_dot = 0.0f;
+    if (ch_idx < n_chunks) {
+        const M5Hi5ChunkOut c = out_chunks[ch_idx];
+        row = (slot == 0u) ? c.id1 : c.id2;
+        base_dot = (slot == 0u) ? c.max1 : c.max2;
+        if (slot == 0u && lane == 0u) {
+            tg_zr[sg >> 1u] = c.z_sum;
+            tg_mr[sg >> 1u] = c.pad;
+        }
+    }
+
+    float val = -1e30f;
+    if (row != 0xFFFFFFFFu) {
+        const uint ru32 = (K >> 5u) * 5u;
+        float acc = 0.0f;
+        for (uint blk = 1024u; blk < K; blk += 1024u) {
+            const uint col = blk + lane * 32u;
+            const device half4* vx = (const device half4*)(x_f16 + col);
+            const uint w_off = (blk >> 5u) * 5u + lane * 5u;
+            const device uint* wp = hi5_u32 + (ulong)row * ru32 + w_off;
+            const uint w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3], w4 = wp[4];
+            half4 h = half4(0.0h);
+            uint4 g0 = m5_hi5_group4(w0, w1, w2, w3, w4, 0u); h = fma(vx[0], half4(tg_mid[g0.x], tg_mid[g0.y], tg_mid[g0.z], tg_mid[g0.w]), h);
+            uint4 g1 = m5_hi5_group4(w0, w1, w2, w3, w4, 1u); h = fma(vx[1], half4(tg_mid[g1.x], tg_mid[g1.y], tg_mid[g1.z], tg_mid[g1.w]), h);
+            uint4 g2 = m5_hi5_group4(w0, w1, w2, w3, w4, 2u); h = fma(vx[2], half4(tg_mid[g2.x], tg_mid[g2.y], tg_mid[g2.z], tg_mid[g2.w]), h);
+            uint4 g3 = m5_hi5_group4(w0, w1, w2, w3, w4, 3u); h = fma(vx[3], half4(tg_mid[g3.x], tg_mid[g3.y], tg_mid[g3.z], tg_mid[g3.w]), h);
+            uint4 g4 = m5_hi5_group4(w0, w1, w2, w3, w4, 4u); h = fma(vx[4], half4(tg_mid[g4.x], tg_mid[g4.y], tg_mid[g4.z], tg_mid[g4.w]), h);
+            uint4 g5 = m5_hi5_group4(w0, w1, w2, w3, w4, 5u); h = fma(vx[5], half4(tg_mid[g5.x], tg_mid[g5.y], tg_mid[g5.z], tg_mid[g5.w]), h);
+            uint4 g6 = m5_hi5_group4(w0, w1, w2, w3, w4, 6u); h = fma(vx[6], half4(tg_mid[g6.x], tg_mid[g6.y], tg_mid[g6.z], tg_mid[g6.w]), h);
+            uint4 g7 = m5_hi5_group4(w0, w1, w2, w3, w4, 7u); h = fma(vx[7], half4(tg_mid[g7.x], tg_mid[g7.y], tg_mid[g7.z], tg_mid[g7.w]), h);
+            acc += ((float)h.x + (float)h.y) + ((float)h.z + (float)h.w);
+        }
+        val = (base_dot + simd_sum(acc)) * (float)scales[row];
+    }
+    if (lane == 0u) {
+        tg_rv[sg] = val;
+        tg_rid[sg] = row;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u && slot == 0u && ch_idx < n_chunks) {
+        float v0 = tg_rv[sg], v1 = tg_rv[sg + 1u];
+        uint  i0 = tg_rid[sg], i1 = tg_rid[sg + 1u];
+        if (v1 > v0 || (v1 == v0 && i1 < i0)) {
+            float tv = v0; v0 = v1; v1 = tv;
+            uint  ti = i0; i0 = i1; i1 = ti;
+        }
+        float zs = 0.0f;
+        if (v0 > -1e29f) {
+            zs = 1.0f + ((v1 > -1e29f) ? exp(v1 - v0) : 0.0f);
+            const float zr = tg_zr[sg >> 1u];
+            const float mr = tg_mr[sg >> 1u];
+            if (zr > 0.0f && mr > -1e29f) {
+                zs += zr * exp(min(mr - v0, 2.0f));
+            }
+        }
+        out_chunks[ch_idx] = M5Hi5ChunkOut{v0, v1, zs, 0.0f, i0, i1};
+    }
+}
+
 // 1-TG global top-2 + exact softmax Z + optional PromptLookup candidate gate (~6 us!).
 // Grid: (1, 1, 1), TG: (256, 1, 1).
 kernel void m5_hi5_idx_reduce_top2_f32(

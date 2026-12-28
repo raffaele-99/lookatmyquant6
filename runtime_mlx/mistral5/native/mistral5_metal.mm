@@ -269,6 +269,8 @@ struct M5PsoTable {
     id<MTLComputePipelineState> p_cert5p1_top2_z_surv = nil;
     id<MTLComputePipelineState> p_cert5p1_lookup_gate = nil;
     id<MTLComputePipelineState> p_hi5_idx_chunk = nil;
+    id<MTLComputePipelineState> p_hi5_idx_coarse_k1024 = nil;
+    id<MTLComputePipelineState> p_hi5_idx_refine_k2048 = nil;
     id<MTLComputePipelineState> p_hi5_idx_reduce_top2 = nil;
     id<MTLComputePipelineState> p_cert5p1_f16_norm = nil;
     id<MTLComputePipelineState> p_cert5p1_seed_thresh = nil;
@@ -409,6 +411,8 @@ struct M5PsoTable {
         p_cert5p1_top2_z_surv = ctx->pso("m5_cert5p1_top2_z_surv");
         p_cert5p1_lookup_gate = ctx->pso("m5_cert5p1_lookup_gate");
         p_hi5_idx_chunk = ctx->pso("m5_hi5_idx_chunk_f32");
+        p_hi5_idx_coarse_k1024 = ctx->pso("m5_hi5_idx_coarse_k1024_f32");
+        p_hi5_idx_refine_k2048 = ctx->pso("m5_hi5_idx_refine_k2048_f32");
         p_hi5_idx_reduce_top2 = ctx->pso("m5_hi5_idx_reduce_top2_f32");
         p_rot12_h128 = ctx->pso("m5_multi_rotate12_h128_bf16");
         p_rot12_h256 = ctx->pso("m5_multi_rotate12_h256_bf16");
@@ -667,8 +671,9 @@ static inline uint32_t m5_nax8_min_t() {
 
 static inline uint32_t m5_nax8_q4_min_t() {
     static const uint32_t v = []() -> uint32_t {
-        const char *e = getenv("LAMQ_M5_NAX8_MIN_T");
-        if (!e || !e[0]) return 8u;
+        const char *e = getenv("LAMQ_M5_NAX8_Q4_MIN_T");
+        if (!e || !e[0]) e = getenv("LAMQ_M5_NAX8_MIN_T");
+        if (!e || !e[0]) return 6u;
         int x = atoi(e);
         return (x <= 0) ? 99u : (uint32_t)x;
     }();
@@ -2701,17 +2706,59 @@ static int m5_mtp_step_impl(
 
                 const uint32_t n_chunks = (hi5_n_act + 31u) / 32u;
                 struct U4 { uint32_t x, y, z, w; };
-                U4 cp{hi5_n_act, dh_hi5.K, has_active_hi5 ? 1u : 0u, 0u};
-                enc.set_pso(eng->ps.p_hi5_idx_chunk);
-                enc.set_buf(0, scratch, c5_f16_off);
-                enc.set_buf(1, dh_hi5.b0);
-                enc.set_buf(2, dh_hi5.b2);
-                enc.set_buf(3, dh_hi5.b3);
-                enc.set_buf(4, has_active_hi5 ? eng->active_rows_buf : eng->host_io_buf, 0);
-                enc.set_buf(5, scratch, hi5_chunks_off);
-                enc.set_bytes(6, &cp, sizeof(cp));
-                enc.dispatch(MTLSizeMake(n_chunks, 1, 1), MTLSizeMake(256, 1, 1));
-                enc.barrier();
+                static const bool allow_hi5_coarse = []() {
+                    const char *e = getenv("LAMQ_M5_MTP_HI5_COARSE");
+                    return !(e && e[0] == '0');
+                }();
+                static const uint32_t hi5_full_chunks = []() -> uint32_t {
+                    const char *e = getenv("LAMQ_M5_MTP_HI5_FULL_ROWS");
+                    uint32_t rows = (e && e[0]) ? (uint32_t)std::max(0, atoi(e)) : 8192u;
+                    return (rows + 31u) / 32u;
+                }();
+                const bool use_hi5_coarse = (
+                    allow_hi5_coarse
+                    && dh_hi5.K >= 2048u
+                    && n_chunks > hi5_full_chunks
+                    && eng->ps.p_hi5_idx_coarse_k1024 != nil
+                    && eng->ps.p_hi5_idx_refine_k2048 != nil
+                );
+                if (use_hi5_coarse) {
+                    U4 cp{hi5_n_act, dh_hi5.K, has_active_hi5 ? 1u : 0u, hi5_full_chunks};
+                    enc.set_pso(eng->ps.p_hi5_idx_coarse_k1024);
+                    enc.set_buf(0, scratch, c5_f16_off);
+                    enc.set_buf(1, dh_hi5.b0);
+                    enc.set_buf(2, dh_hi5.b2);
+                    enc.set_buf(3, dh_hi5.b3);
+                    enc.set_buf(4, has_active_hi5 ? eng->active_rows_buf : eng->host_io_buf, 0);
+                    enc.set_buf(5, scratch, hi5_chunks_off);
+                    enc.set_bytes(6, &cp, sizeof(cp));
+                    enc.dispatch(MTLSizeMake(n_chunks, 1, 1), MTLSizeMake(256, 1, 1));
+                    enc.barrier();
+
+                    const uint32_t n_tail = n_chunks - hi5_full_chunks;
+                    U4 rf{n_chunks, dh_hi5.K, hi5_full_chunks, 0u};
+                    enc.set_pso(eng->ps.p_hi5_idx_refine_k2048);
+                    enc.set_buf(0, scratch, c5_f16_off);
+                    enc.set_buf(1, dh_hi5.b0);
+                    enc.set_buf(2, dh_hi5.b2);
+                    enc.set_buf(3, dh_hi5.b3);
+                    enc.set_buf(4, scratch, hi5_chunks_off);
+                    enc.set_bytes(5, &rf, sizeof(rf));
+                    enc.dispatch(MTLSizeMake((n_tail + 3u) / 4u, 1, 1), MTLSizeMake(256, 1, 1));
+                    enc.barrier();
+                } else {
+                    U4 cp{hi5_n_act, dh_hi5.K, has_active_hi5 ? 1u : 0u, 0u};
+                    enc.set_pso(eng->ps.p_hi5_idx_chunk);
+                    enc.set_buf(0, scratch, c5_f16_off);
+                    enc.set_buf(1, dh_hi5.b0);
+                    enc.set_buf(2, dh_hi5.b2);
+                    enc.set_buf(3, dh_hi5.b3);
+                    enc.set_buf(4, has_active_hi5 ? eng->active_rows_buf : eng->host_io_buf, 0);
+                    enc.set_buf(5, scratch, hi5_chunks_off);
+                    enc.set_bytes(6, &cp, sizeof(cp));
+                    enc.dispatch(MTLSizeMake(n_chunks, 1, 1), MTLSizeMake(256, 1, 1));
+                    enc.barrier();
+                }
 
                 U4 rp{n_chunks, dh_hi5.K, n_lu, dh_hi5.M};
                 enc.set_pso(eng->ps.p_hi5_idx_reduce_top2);
