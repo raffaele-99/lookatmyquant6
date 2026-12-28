@@ -44,10 +44,10 @@ class Run:
 
 
 # The raw runs in benchmarks/results/ are gitignored. Retain the verified rates for clean checkouts.
-# lamq6 9d54a1e7c0b433b848dbf7bf5bbd1c42ab704139
+# lamq6 11612f5b9fb98b572c7c571c5b20e032e1a46b7e
 LAMQ6 = Run(
-    decode=(74.35, 80.17, 83.19, 67.30, 66.44, 52.73),
-    prefill=(789.8, 819.0, 787.9, 777.5, 724.3, 633.3),
+    decode=(78.14, 74.69, 76.94, 71.39, 71.38, 68.66),
+    prefill=(867.1, 1126.7, 1104.6, 1110.1, 1033.9, 937.1),
 )
 # Upstream v0.8.4 aa7247bad105d4e4c97624fc9c8fba9004060bc7 crashed during 256K decode.
 UPSTREAM = Run(
@@ -56,10 +56,10 @@ UPSTREAM = Run(
 )
 
 # Mistral 5 Nano 24 GB (default 24gb_mac, plain decode vs upstream 2de6663 plain decode).
-# lamq6 95f3ecbc15c6e4da6564052b1c05633c14440646
+# lamq6 c80aaf88ab078f972d009bd4905a5e30524ca5b0
 MISTRAL5_LAMQ6 = Run(
-    decode=(16.27, 27.55, 29.87, 28.66, 17.79, 15.26),
-    prefill=(250.1, 711.2, 722.0, 727.7, 692.7, 564.8),
+    decode=(20.29, 29.63, 28.41, 29.04, 16.96, 15.02),
+    prefill=(451.4, 1013.0, 1006.7, 956.6, 817.4, 711.4),
 )
 # Upstream 2de6663 measured at 4K and 16K in docs/benchmarks.md (18.61-18.94 GB peak RAM).
 MISTRAL5_UPSTREAM = Run(

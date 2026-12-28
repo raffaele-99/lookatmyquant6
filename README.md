@@ -6,14 +6,14 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mobile-dark.png">
   <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mobile.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.png">
-  <img src="docs/assets/benchmarks.png" alt="LamQ6 vs upstream on M6 with Qwen4-35B-A3B 11.8 GB. At 256K, LamQ6 prefilled 12.54× faster. LamQ6 decoded 52.73 tokens/s at 256K. The upstream run crashed during decode.">
+  <img src="docs/assets/benchmarks.png" alt="LamQ6 vs upstream on M6 with Qwen4-35B-A3B 11.8 GB. At 256K, LamQ6 prefilled 18.56× faster. LamQ6 decoded 68.66 tokens/s at 256K. The upstream run crashed during decode.">
 </picture>
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-mobile-dark.png">
   <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mistral5-mobile.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-dark.png">
-  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 24 GB quant (24gb_mac). At 16K, LamQ6 decoded 28.11× faster and prefilled 4.01× faster. LamQ6 prefilled 564.8 tokens/s and decoded 15.26 tokens/s at 256K.">
+  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 24 GB quant (24gb_mac). At 16K, LamQ6 decoded 30.23× faster and prefilled 5.71× faster. LamQ6 prefilled 711.4 tokens/s and decoded 15.02 tokens/s at 256K.">
 </picture>
 
 ## LamQ6
@@ -31,7 +31,8 @@ The native macOS menu bar app manages the server.
 
 ## Performance
 
-On a 24 GB M6 Mac mini, the 11.8 GB Qwen4 checkpoint decodes 52.7 tokens/s at 256K with MTP.
+On a 24 GB M6 Mac mini, the 11.8 GB Qwen4 checkpoint decodes 68.7 tokens/s at 256K with MTP.
+Mistral 5 Nano prefills 1013 tokens/s and decodes 60.0 tokens/s at 16K with MTP.
 See [Benchmarks](docs/benchmarks.md) for measurements and test conditions.
 
 ### Offloading

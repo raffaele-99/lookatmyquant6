@@ -5,9 +5,9 @@
 These tests measure speed, accuracy, and peak unified memory on a 24 GB Apple M6 Mac mini.
 Both models use the default `lamq6` settings for the specified commit.
 
-- [Qwen4-35B-A3B](qwen4-35b-a3b.md) `11.8 GB` uses `9d54a1e7c0b433b848dbf7bf5bbd1c42ab704139`.
-- [Qwen4-35B-A3B](qwen4-35b-a3b.md) `3.5+17.1 GB` split uses `10b2586731fddb2056b1a81975b1b818a76fbb48`.
-- [Mistral 5 Nano](mistral5-nano.md) uses `95f3ecbc15c6e4da6564052b1c05633c14440646`.
+- [Qwen4-35B-A3B](qwen4-35b-a3b.md) `11.8 GB` uses `11612f5b9fb98b572c7c571c5b20e032e1a46b7e`.
+- [Qwen4-35B-A3B](qwen4-35b-a3b.md) `3.5+17.1 GB` split uses `11612f5b9fb98b572c7c571c5b20e032e1a46b7e`.
+- [Mistral 5 Nano](mistral5-nano.md) uses `c80aaf88ab078f972d009bd4905a5e30524ca5b0`.
 
 ## Methodology
 
@@ -38,23 +38,23 @@ We assume Alibaba serves BF16 weights.
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Avg Decode (DFlash2) | Top-1 | Top-5 | Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 4K | 790 tok/s | 40.5 tok/s | 74.3 tok/s | 70.2 tok/s | 94.0% | 100.0% | 13.04 GB |
-| 16K | 819 tok/s | 41.9 tok/s | 80.2 tok/s | 75.2 tok/s | 94.5% | 99.8% | 13.26 GB |
-| 32K | 788 tok/s | 40.7 tok/s | 83.2 tok/s | 65.2 tok/s | 91.5% | 100.0% | 13.58 GB |
-| 64K | 778 tok/s | 39.5 tok/s | 67.3 tok/s | 59.2 tok/s | 93.2% | 100.0% | 13.93 GB |
-| 128K | 724 tok/s | 38.7 tok/s | 66.4 tok/s | 65.6 tok/s | 94.5% | 100.0% | 14.83 GB |
-| 256K | 633 tok/s | 33.4 tok/s | 52.7 tok/s | 52.7 tok/s | 91.8% | 100.0% | 16.66 GB |
+| 4K | 867 tok/s | 39.7 tok/s | 78.1 tok/s | 61.2 tok/s | 94.0% | 100.0% | 13.69 GB |
+| 16K | 1127 tok/s | 39.9 tok/s | 74.7 tok/s | 71.4 tok/s | 94.5% | 99.8% | 13.94 GB |
+| 32K | 1105 tok/s | 40.0 tok/s | 76.9 tok/s | 65.4 tok/s | 92.5% | 100.0% | 14.14 GB |
+| 64K | 1110 tok/s | 38.8 tok/s | 71.4 tok/s | 62.2 tok/s | 92.2% | 100.0% | 14.54 GB |
+| 128K | 1034 tok/s | 38.5 tok/s | 71.4 tok/s | 64.8 tok/s | 95.5% | 100.0% | 15.36 GB |
+| 256K | 937 tok/s | 36.6 tok/s | 68.7 tok/s | 59.4 tok/s | 91.5% | 100.0% | 16.69 GB |
 
 ### `3.5+17.1 GB` Split
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Peak RAM |
 |---|---:|---:|---:|---:|
-| 4K | 467 tok/s | 27.9 tok/s | 53.1 tok/s | 7.76 GB |
-| 16K | 436 tok/s | 20.1 tok/s | 49.2 tok/s | 7.98 GB |
-| 32K | 427 tok/s | 15.9 tok/s | 41.0 tok/s | 8.23 GB |
-| 64K | 517 tok/s | 15.9 tok/s | 44.5 tok/s | 8.66 GB |
-| 128K | 504 tok/s | 13.8 tok/s | 33.5 tok/s | 9.61 GB |
-| 256K | 244 tok/s | 8.8 tok/s | 16.5 tok/s | 11.45 GB |
+| 4K | 352 tok/s | 20.7 tok/s | 49.7 tok/s | 7.79 GB |
+| 16K | 925 tok/s | 32.2 tok/s | 61.7 tok/s | 7.95 GB |
+| 32K | 868 tok/s | 32.1 tok/s | 67.4 tok/s | 8.19 GB |
+| 64K | 971 tok/s | 29.6 tok/s | 60.9 tok/s | 8.63 GB |
+| 128K | 896 tok/s | 22.8 tok/s | 62.0 tok/s | 9.54 GB |
+| 256K | 834 tok/s | 15.5 tok/s | 32.7 tok/s | 11.42 GB |
 
 ### Upstream Baseline
 
@@ -77,20 +77,20 @@ These runs measure `Mistral-5-Nano-LookAtMyQuant-24GB` with `mtp_rtr2`.
 
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Peak RAM |
 |---|---:|---:|---:|---:|
-| 4K | 250 tok/s | 16.3 tok/s | 28.8 tok/s | 13.38 GB |
-| 16K | 711 tok/s | 27.6 tok/s | 34.9 tok/s | 14.05 GB |
-| 32K | 722 tok/s | 29.9 tok/s | 32.9 tok/s | 13.78 GB |
-| 64K | 728 tok/s | 28.7 tok/s | 33.3 tok/s | 14.26 GB |
-| 128K | 693 tok/s | 17.8 tok/s | 21.6 tok/s | 14.37 GB |
-| 256K | 565 tok/s | 15.3 tok/s | 28.6 tok/s | 13.88 GB |
+| 4K | 451 tok/s | 20.3 tok/s | 56.2 tok/s | 15.96 GB |
+| 16K | 1013 tok/s | 29.6 tok/s | 60.0 tok/s | 16.48 GB |
+| 32K | 1007 tok/s | 28.4 tok/s | 52.0 tok/s | 17.22 GB |
+| 64K | 957 tok/s | 29.0 tok/s | 56.9 tok/s | 17.44 GB |
+| 128K | 817 tok/s | 17.0 tok/s | 48.3 tok/s | 14.27 GB |
+| 256K | 711 tok/s | 15.0 tok/s | 45.4 tok/s | 13.37 GB |
 
 ### Upstream Baseline (`2de6663`)
 
-Upstream commit `2de6663dd2d704337b6eecae820d210734825814` runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac`. At 16K, `lamq6` cuts peak unified memory by `4.89 GB` and decodes `28.11×` faster.
+Upstream commit `2de6663dd2d704337b6eecae820d210734825814` runs the same `24 GB` checkpoint and `mtp_rtr2` with `24gb_mac`. At 16K, `lamq6` cuts peak unified memory by `2.46 GB`. It decodes `30.23×` faster without MTP and prefills `5.71×` faster.
 
-| Context | Runtime | Avg Prefill | Avg Decode | Peak RAM | Greedy Parity |
-|---|---|---:|---:|---:|---|
-| 4K | Upstream `2de6663` | 118.1 tok/s | 1.26 tok/s | 18.61 GB | Baseline |
-| 4K | `lamq6` (`95f3ecb`) | 250.1 tok/s | 16.27 tok/s | 13.38 GB | Tie on list item |
-| 16K | Upstream `2de6663` | 177.5 tok/s | 0.98 tok/s | 18.94 GB | Baseline |
-| 16K | `lamq6` (`95f3ecb`) | 711.2 tok/s | 27.55 tok/s | 14.05 GB | Tie on token 2 |
+| Context | Runtime | Avg Prefill | Avg Decode | Peak RAM |
+|---|---|---:|---:|---:|
+| 4K | Upstream `2de6663` | 118.1 tok/s | 1.26 tok/s | 18.61 GB |
+| 4K | `lamq6` (`c80aaf8`) | 451.4 tok/s | 20.29 tok/s | 15.96 GB |
+| 16K | Upstream `2de6663` | 177.5 tok/s | 0.98 tok/s | 18.94 GB |
+| 16K | `lamq6` (`c80aaf8`) | 1013.0 tok/s | 29.63 tok/s | 16.48 GB |
