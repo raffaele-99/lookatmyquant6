@@ -74,15 +74,15 @@ The `Qwen4-35B-A3B` engine in `runtime_mlx/qwen4/` imports only shared primitive
 
 #### Native MLX Q8 Dense Repacking and Exact BF16 Fusions
 
-At load time, the runtime repacks `rtr5`, `lm5`, and `lm6` matrices into native MLX 6-bit linear layers.
-`lm8` matrices, shared experts, `ple.key_proj`, hyper-connections, and native MTP steering projections repack into MLX 8-bit layers.
+At load time, the runtime repacks dense projections into native MLX 5-bit `Q5_G64` layers by default.
+Hyper-connection projections and native MTP steering layers repack into native MLX 6-bit `Q6_G64` layers.
 
 ##### Repacked Layers
 
-- Hyper-connection projections and native MTP layers (`Q8`)
-- Shared experts and `ple.key_proj` (`Q8`)
-- Gated DeltaNet `qkv+z` and `out_proj` (`Q6` on `lm6`)
-- Full-attention `q_proj` and `o_proj` (`Q6` on `lm6`)
+- Hyper-connection projections and native MTP layers (`Q6`)
+- Shared experts and `ple.key_proj` (`Q5`)
+- Gated DeltaNet `qkv+z` and `out_proj` (`Q5`)
+- Full-attention `q_proj` and `o_proj` (`Q5`)
 
 ##### Exact BF16 Fusions
 
@@ -115,6 +115,9 @@ The `qwen4/native/` package compiles a cached Objective-C++ library and Metal 4 
 It wraps MLX weight and KV buffers zero-copy with zero extra weight memory.
 `LamqMtl4Pass` uses concurrent Metal 4 encoding with explicit barriers across all 40 layers.
 Whole checkpoints encode all layers, `Cert4p1`-pruned `lm_head`, and GPU top-K or Leviathan sampling into one command buffer.
+Verification supports up to 16 tokens per batch with full-head fallback and zero-copy clean-mmap GPU embeddings.
+Double-buffered Metal 4 NAX `BN=32` kernels accelerate dense linear projections and `Cert4p1` tail filtering.
+Deferred GDN history replay and four-row recurrence reduce repeated accepted-prefix work during speculative verification.
 Split checkpoints use an adaptive 41-command-buffer or 81-command-buffer schedule across both uncached and GPU-LRU modes.
 Cold expert reads dispatch through `mmap` or the C11 `pread` pool directly from C++.
 Sparse QSA attention, native MTP, and `DFlash2` drafting execute natively inside the same engine.
@@ -136,7 +139,10 @@ Whole checkpoints cache draft-vocabulary BF16 embeddings on GPU (`257 MiB` at `N
 
 `PromptLookup` indexes exact 12-token suffixes and bounded 8-token and 5-token tables within 3 MiB. Long matches propose directly with zero MTP compute. After two full 7-token matches, copy streaks ramp proposal lengths to 11 and 15 tokens. Multi-branch lookup (`propose_multi`) and mid-tree grafting (`propose_graft`) verify candidate spans on step-zero MTP probabilities. Sampled runs gate deterministic lookup proposals strictly on probability thresholds and verify with exact Leviathan rejection sampling.
 
-In automatic mode (`--draft-steps` omitted), `DinkelbachStoppingPolicy` adapts MTP draft depth from step timings and drafter confidence. Depth spans `1` to `7` tokens on whole packs and `1` to `6` on splits. On whole greedy runs, `LAMQ_QWEN4_TREE_VERIFY=1` enables DFS tree verification across all 30 GDN, 1 PLE, and 10 QSA layers. It supports 2-branch Lookup-MTP hedge trees and depth-1 sibling forks with zero extra DRAM state.
+In automatic mode (`--draft-steps` omitted), `DinkelbachStoppingPolicy` accounts for per-token marginal verification costs and drafter confidence.
+This trims low-yield verification rows while preserving exact Leviathan acceptance.
+Depth adapts dynamically on whole packs and splits.
+On whole greedy runs, `LAMQ_QWEN4_TREE_VERIFY=1` enables DFS tree verification across all 30 GDN, 1 PLE, and 10 QSA layers. It supports 2-branch Lookup-MTP hedge trees and depth-1 sibling forks with zero extra DRAM state.
 
 #### DFlash2 Parallel Block-Diffusion Drafting
 
@@ -212,11 +218,15 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
 #### Compiled Decode and Prefill
 
 - Past 2K, sparse decode keeps GDP, MoE, DSA, and pinned MTP layers compiled through 256K tokens.
-- `_layers_pebble` streams 512-token activation slabs across 16,384-token windows, or 32,768-token windows at 32K to 128K on MPP.
+- Under `24gb_mac`, the top seven high-entropy MoE layers, `mtp_rtr2`, and 32,768 hot embeddings map via read-only `mmap`.
+  Metal 4 wraps those clean file pages zero-copy in a dedicated file residency set without adding dirty memory.
+  The remaining 21 MoE layers share a 4.45 GB L1 arena that trims smoothly to 3.69 GB at 256K.
+  After each streamed non-mmap layer read, `msync(..., MS_INVALIDATE)` reclaims APFS page-cache leaks immediately.
+  Long prefill releases native file residency and caps MLX wired memory at 10.0 GB to prevent swap-outs at 256K.
+- `_layers_pebble` streams 512-token activation slabs across 16,384-token windows, or 32,768-token windows at 32K to 64K on MPP.
+  A persistent per-window packed workspace avoids transient buffer churn across all 28 MoE layers.
   A FIFO staging ring (`_PrefillRing`) caps unbound eager reads at three batches and prunes unrouted experts upon binding.
-  Final-window prefill seeds high-density non-resident experts into the bounded macOS page cache at zero extra SSD bandwidth.
   Prefill hoists `BF12-Exact` dequantisation once per layer, compiles GDP decay and beta ops, and scopes `mx.eval`.
-  Prefill wraps prompt loops in `mlx_prefill_wired_scope` from 8K upward with 2.8 GB headroom for OS file cache.
 - On M5 and M6 MPP, `repack.py` repacks `lm6` spine and MTP matrices to native MLX `Q6_G64`.
   This removes four-seed Hadamard rotations during prefill and reduces native `kv_only_step` latency to 0.3 ms.
   Non-MPP Macs retain zero-bloat fused FP32 `LM6`, and router GEMV uses 4-simdgroup `BF12-Exact` blocks.

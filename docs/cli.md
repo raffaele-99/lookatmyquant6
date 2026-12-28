@@ -36,11 +36,11 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 
 | Parameter | <= 28 GiB RAM (24 GB Mac) | > 28 GiB RAM (32 GB+ Mac) | Override |
 |---|---|---|---|
-| Expert residency preset | `24gb_mac` (11.0 GB cap) / `16gb` (16 GB Mac) | `all` (36 GB+) / `24gb_mac` | `--preset`, `--cache-gb` |
-| GPU hot-embed cache | `16,384` rows (`96 MiB`) | `65,536` rows (`384 MiB`) | `LAMQ_M5_GPU_EMBED_ROWS` |
-| Prefill expert window | `16,384` tokens (`32,768` at 32K–128K on MPP) | `16,384` tokens (`32,768` at 32K–128K on MPP) | `--prefill-chunk N`, `LAMQ_M5_EXPERT_WINDOW` |
+| Expert residency preset | `24gb_mac` (4.45 GB arena + clean-mmap) / `16gb` | `all` (36 GB+) / `24gb_mac` | `--preset`, `--cache-gb` |
+| GPU hot-embed cache | `32,768` rows (clean-mmap) | `65,536` rows (`384 MiB`) | `LAMQ_M5_GPU_EMBED_ROWS` |
+| Prefill expert window | `16,384` tokens (`32,768` at 32K–64K on MPP) | `16,384` tokens (`32,768` at 32K–64K on MPP) | `--prefill-chunk N`, `LAMQ_M5_EXPERT_WINDOW` |
 | KV cache format | Native `fp8` (`exact` >= 320K, `e8_tight` >= 384K) | Native `fp8` (`exact` >= 320K <= 40 GiB) | `LAMQ_M5_LIVE_KV_COMPRESS` |
-| Native MTP (`mtp_rtr2`) | Auto-loaded and GPU-pinned (`0.88 GB`) | Auto-loaded and GPU-pinned (`0.88 GB`) | `--no-mtp`, `--mtp-variant`, `LAMQ_M5_STREAM_MTP` |
+| Native MTP (`mtp_rtr2`) | Auto-loaded via clean-mmap (`0.88 GB`) | Auto-loaded and GPU-pinned (`0.88 GB`) | `--no-mtp`, `--mtp-variant`, `LAMQ_M5_STREAM_MTP` |
 | Draft vocabulary shortlist | `65,536` Tekken rows | `65,536` Tekken rows | `LAMQ_M5_DRAFT_VOCAB` |
 | Sampling defaults | `temp=1.0`, `top_p=1.0`, `min_p=0.005` | `temp=1.0`, `top_p=1.0`, `min_p=0.005` | `--temp`, `--top-p`, `--min-p` |
 | Server context limit | `131072` tokens | `131072` tokens | `--context N` |
@@ -143,9 +143,10 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 ### Kernels and Repacking
 
 - Set `LAMQ_QWEN4_REPACK_DENSE=0` to disable the default [dense layer repacking](architecture.md#native-mlx-q8-dense-repacking-and-exact-bf16-fusions).
+  The default value is `5`.
+- Set `LAMQ_QWEN4_REPACK_HC=0` to disable Q6 repacking for hyper-connection projections, including MTP.
   The default value is `6`.
-- Set `LAMQ_QWEN4_REPACK_HC=0` to disable Q8 repacking for hyper-connection projections, including MTP.
-  The default value is `8`.
+- `LAMQ_QWEN4_MMAP_GPU_EMBED` (default: `1`): Set `0` to disable zero-copy clean-mmap GPU embeddings on whole Qwen4 checkpoints.
 - `LAMQ_QWEN4_REPACK_HEAD` (default: `0`): Keep `0` to leave `lm_head` in unpadded `DenseStage`.
 - Set `LAMQ_QWEN4_FAST_T4=0` to restore padding for [small batches](architecture.md#unpadded-small-batch-matmuls).
 - `LAMQ_QWEN4_BF12` (default: `1`): Set `0` to disable lossless `BF12-Exact` packing on `--swift` BF16 projections.

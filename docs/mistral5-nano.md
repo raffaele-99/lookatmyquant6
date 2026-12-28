@@ -27,9 +27,9 @@ Three published builds run on Apple Silicon MLX with resident weights or SSD exp
 
 | Checkpoint | Resident RAM (GB) | Disk Size (GB) | `24gb_mac` Peak RAM (GB) | Format |
 |---|---:|---:|---:|---|
-| [38 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB) | 38.4 | 40.0 | 13.4 | `mistral5-nano-lamq-v1` |
-| [32 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB) | 32.5 | 34.1 | 13.4 | `mistral5-nano-lamq-v1` |
-| [24 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB) | 24.0 | 25.7 | 13.4 | `mistral5-nano-lamq-mixed-v1` |
+| [38 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-38GB) | 38.4 | 40.0 | 9.9 | `mistral5-nano-lamq-v1` |
+| [32 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB) | 32.5 | 34.1 | 9.9 | `mistral5-nano-lamq-v1` |
+| [24 GB](https://huggingface.co/shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-24GB) | 24.0 | 25.7 | 9.9 | `mistral5-nano-lamq-mixed-v1` |
 
 ## Streaming Presets and Companion Packages
 
@@ -45,7 +45,7 @@ Choose a [residency preset](cli.md#model-and-memory) for the available unified m
 |---|---|---|
 | `auto` (default) | Selected from Mac RAM | All Macs |
 | `all` | Full model resident | 36 GB or more |
-| `24gb_mac` | 11.0 GB cap (trimmed above 64K) | 24 GB |
+| `24gb_mac` | 4.45 GB arena + 7 clean-mmap layers (trimmed at 256K) | 24 GB |
 | `16gb` | 9.5 GB | 16 GB |
 | `12gb` | 6.5 GB | 12 GB or less |
 
@@ -56,7 +56,7 @@ Repository: [`Mistral-5-Nano-LookAtMyQuant-mtp`](https://huggingface.co/shinmega
 - `mtp_rtr2` (default): 0.88 GB compressed 2-bit trellis drafter.
 - `mtp_stock`: 1.80 GB native MXFP4 drafter.
 - Auto-loads when available. Pass `--no-mtp` to disable or `--mtp-variant mtp_stock` to switch variants.
-- `lamq6` pins `mtp_rtr2` on GPU when the expert slab budget reaches 6 GB or more.
+- `lamq6` maps `mtp_rtr2` zero-copy via clean `mmap` on `24gb_mac` without consuming dirty unified memory.
 - See [Hardware-Aware Defaults](cli.md#hardware-aware-defaults) for shortlist and embedding cache sizes.
 - Adaptive stopping sets draft depth from 1 to 7 steps per cycle.
 
@@ -85,8 +85,8 @@ These KV and FP8 indexer estimates cover all eight target layers and one MTP lay
 | 262,144 (256K) | 1.58 GB | ~1.12 GB | 0.89 GB |
 | 524,288 (512K) | 3.04 GB | ~2.16 GB | ~1.68 GB |
 
-With `24gb_mac`, peak unified memory stays near 14.4 GB at 128K and 13.9 GB during 256K decode.
-Cold 256K prefill peaks near 13.2 GB.
+With `24gb_mac`, peak unified memory stays between 8.5 GB and 9.9 GB across 4K to 256K.
+Process physical footprint stays at or below 11.0 GB across all depths with zero swap-outs.
 
 See [Hardware-Aware Defaults](cli.md#hardware-aware-defaults) for automatic KV compression thresholds.
 Set `LAMQ_M5_LIVE_KV_COMPRESS=e8` to minimise unified memory at 128K to 256K context.

@@ -58,7 +58,6 @@ Repository: [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4
 
 Use `--dflash2` or `--drafter dflash2` to select the [parallel drafter](architecture.md#dflash2-parallel-block-diffusion-drafting).
 Its 2,048-token sliding-window KV cache uses at most 10.6 MB at 256K.
-DFlash2 exceeds native MTP throughput on short whole-checkpoint contexts at 4K and 16K.
 
 ### Vision Encoder
 
