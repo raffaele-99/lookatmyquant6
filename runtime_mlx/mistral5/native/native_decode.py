@@ -29,6 +29,7 @@ from ...common.native_metal import (
     native_metal_enabled,
 )
 from .. import metal_kernels as metal
+from ..cache import next_cache_capacity
 
 M5_NATIVE_DIR = Path(__file__).resolve().parent
 
@@ -371,6 +372,8 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     lib.m5_mtp_invalidate_cache.restype = None
     lib.m5_mtp_suspend_residency.argtypes = [vp]
     lib.m5_mtp_suspend_residency.restype = None
+    lib.m5_mtp_release_file_residency.argtypes = [vp]
+    lib.m5_mtp_release_file_residency.restype = None
     lib.m5_mtp_last_gpu_ms.argtypes = [vp]
     lib.m5_mtp_last_gpu_ms.restype = ctypes.c_double
     lib.m5_mtp_sample_scratch.argtypes = [
@@ -404,6 +407,8 @@ def load_m5_metal_lib() -> ctypes.CDLL | None:
     lib.m5_target_invalidate_cache.restype = None
     lib.m5_target_suspend_residency.argtypes = [vp]
     lib.m5_target_suspend_residency.restype = None
+    lib.m5_target_release_file_residency.argtypes = [vp]
+    lib.m5_target_release_file_residency.restype = None
     lib.m5_target_sync.argtypes = [vp]
     lib.m5_target_sync.restype = None
     lib.m5_target_last_gpu_ms.argtypes = [vp]
@@ -761,10 +766,8 @@ def _ensure_dsa_cache_buffers(
     fp8_kv: bool,
 ) -> tuple[M5DsaCacheViews, bool]:
     """Ensure contiguous evaluated DSA K/V/indexer cache buffers in `state.cache` for `end`."""
-    from ..model import _next_cache_capacity
-
     grew = False
-    cap_req = max(_next_cache_capacity(end), int(getattr(state, "min_capacity", 0)))
+    cap_req = max(next_cache_capacity(end), int(getattr(state, "min_capacity", 0)))
 
     def ensure_buf(key: str, d: int, dtype: Any) -> mx.array:
         nonlocal grew
@@ -776,8 +779,7 @@ def _ensure_dsa_cache_buffers(
             grew = True
             return arr
         if arr.shape[1] < end:
-            new_cap = max(cap_req, _next_cache_capacity(end))
-            arr = mx.pad(arr, [(0, 0), (0, new_cap - arr.shape[1]), (0, 0)])
+            arr = mx.pad(arr, [(0, 0), (0, cap_req - arr.shape[1]), (0, 0)])
             mx.eval(arr)
             state.cache[key] = arr
             grew = True
@@ -1051,6 +1053,11 @@ class Mistral5NativeMtpEngine:
         self._dsa_view = None
         self._dsa_cap = 0
         self._last_dsa_k_id = 0
+
+    def release_file_residency(self) -> None:
+        """Let macOS reclaim clean file pages until the next native decode."""
+        if self._ptr is not None:
+            self._lib.m5_mtp_release_file_residency(self._ptr)
 
     def can_run(self, state: Any, t: int) -> bool:
         return (
@@ -1886,6 +1893,11 @@ class Mistral5NativeTargetEngine:
         self._min_dsa_cap = 0
         self._last_gdp0_id = 0
         self._last_dsa0_id = 0
+
+    def release_file_residency(self) -> None:
+        """Let macOS reclaim clean file pages until the next native decode."""
+        if self._ptr is not None:
+            self._lib.m5_target_release_file_residency(self._ptr)
 
     def step(
         self,

@@ -1,4 +1,4 @@
-#import "lamq_metal_core.h"
+#import "../../runtime_mlx/mistral5/native/mistral5_metal.h"
 #include <memory>
 
 // Observe the Metal calls even when the test process has no GPU access.
@@ -36,7 +36,7 @@
 
 using TestContext = std::unique_ptr<LamqMetalContext, decltype(&lamq_metal_destroy)>;
 
-extern "C" int test_file_residency() {
+static int check_file_residency(bool release_before_destroy) {
     @autoreleasepool {
         TestContext ctx(new LamqMetalContext(), lamq_metal_destroy);
         MetalSpy *metal = [MetalSpy new];
@@ -88,14 +88,40 @@ extern "C" int test_file_residency() {
         ctx->commit_residency_sets();
         CHECK(weights.attachments == 1 && dynamic.attachments == 1);
         CHECK(files.attachments == 1 && files.requests == 1);
+
+        // The target and MTP share this context. Release exactly once for a
+        // long prefill, without discarding the buffers or reattaching on suspend.
+        ctx->suspend_residency();
+        m5_set_file_residency(ctx.get(), false);
+        m5_set_file_residency(ctx.get(), false);
+        ctx->suspend_residency();
+        CHECK(!files.attachments && files.ends == 1 && files.requests == 1);
+        CHECK(files.allocations == 3 && !ctx->res_file_requested);
+        CHECK(ctx->wrap(0xc000, 32768, false, true).buf == file.buf);
+        CHECK(!weights.attachments && !dynamic.attachments);
+        m5_set_file_residency(ctx.get(), true);
+        m5_set_file_residency(ctx.get(), true);
+        ctx->commit_residency_sets();
+        CHECK(files.attachments == 1 && files.requests == 2 && files.ends == 1);
+        CHECK(files.allocations == 3 && ctx->res_file_requested);
+        CHECK(weights.attachments == 1 && dynamic.attachments == 1);
+        if (release_before_destroy) {
+            ctx->suspend_residency();
+            m5_set_file_residency(ctx.get(), false);
+        }
         ctx.reset();
         CHECK(!weights.attachments && !dynamic.attachments);
-        CHECK(!files.attachments && files.ends == 1);
+        CHECK(!files.attachments && files.ends == 2 && files.requests == 2);
         __weak ResidencySpy *weak_files = files;
         files = nil;
         CHECK(!weak_files);
         return 0;
     }
+}
+
+extern "C" int test_file_residency() {
+    int rc = check_file_residency(false);
+    return rc ? rc : check_file_residency(true);
 }
 
 extern "C" int test_mapped_file_residency(uint64_t ptr, uint64_t size) {

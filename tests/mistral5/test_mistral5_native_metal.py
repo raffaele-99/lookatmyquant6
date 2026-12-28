@@ -1457,6 +1457,7 @@ def test_mistral5_clean_mmap_mtp_bank_and_native_binding(tmp_path, monkeypatch):
         st_nat = ModelState()
         h_nat, (ids_nat, prs_nat, _) = eng.draft_step(None, hid, st_nat, token_id=7, score_mode=1)
         eng.suspend_residency()
+        eng.release_file_residency()
         st_again = ModelState()
         h_again, (ids_again, prs_again, _) = eng.draft_step(
             None, hid, st_again, token_id=7, score_mode=1
@@ -1671,8 +1672,9 @@ def test_mistral5_native_target_mixed_clean_mmap_and_arena(tmp_path, monkeypatch
         assert _cos(lg_nat1, lg_ar1) > 0.999999
         assert _cos(h_nat1, h_ref1) > 0.9998
 
-        # Drop the arena wrapper during prefill and retain the mapped layer for the next step.
+        # A long prefill releases both the arena wrapper and the file residency request.
         eng.suspend_residency()
+        eng.release_file_residency()
         h_nat4, lg_nat4 = eng.step(None, st_nat, token_ids=[4, 5, 6, 7], save_delta=True, score_mode=2)
         h_ref4 = dec._stream_layers(x4, st_ref)
         lg_ref4 = dh.full_logits(h_ref4)

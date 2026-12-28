@@ -21,7 +21,7 @@ import zipfile
 from collections import Counter, OrderedDict, deque
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,11 +40,15 @@ from ..common.weight_codecs import (
 )
 from . import metal_kernels as metal
 from .cache import (
+    LONG_PREFILL_THRESHOLD,
     MIXER_CHUNK,
     GenerationStats,
     Prefix,
     expert_window,
+    next_cache_capacity as _next_cache_capacity,
+    prefill_buffer_limits,
     prefill_buffer_runs,
+    prefill_cache_capacity,
     prefill_packing,
     prefill_wired_headroom_bytes,
     prefill_wired_min_seq,
@@ -553,6 +557,7 @@ class _Arena:
         self.num_layers = 0
         self.has_draft = False
         self._base_capacity = capacity
+        self._reserve_budget = capacity
         self._reserve_spec = None
         self._lookahead_ring = None
         self._borrowed_bytes = 0
@@ -604,14 +609,14 @@ class _Arena:
             ring.close()
 
     def resize_for_context(
-        self, prompt_len: int, *, kv_compressed: bool | str = False
+        self, prompt_len: int, *, kv_compressed: bool | str = False, before_resize=None
     ) -> bool:
-        """Trim the MoE slab on long contexts (`> 64K` on `<= 28 GiB` Macs) to prevent swap."""
+        """Rebind the slab after native suspension. Restore the full budget for shorter prompts."""
         self._last_prompt_len = max(0, int(prompt_len))
         if (
             self.slots is not None
             or self._reserve_spec is None
-            or prompt_len <= 65536
+            or (prompt_len <= 65536 and self._reserve_budget == self._base_capacity)
             or os.environ.get("LAMQ_M5_AUTO_ARENA", "1") == "0"
         ):
             return False
@@ -624,11 +629,18 @@ class _Arena:
             kv_compressed=kv_compressed,
         )
         cur_bytes = int(self.slab.nbytes) if self.slab is not None else int(self.capacity)
-        if target >= cur_bytes - (256 << 20):
+        # Compare the requested budget separately from the usable record space.
+        # Page padding can reduce the latter by more than 100 MB.
+        if target == self._reserve_budget or cur_bytes <= target <= self._reserve_budget:
             return False
+        if self._borrowed_bytes:
+            raise RuntimeError("cannot resize the expert arena with borrowed prefill buffers")
+        if before_resize is not None:
+            before_resize()
         self.release_lookahead()
         if self.jobs:
             self.join()
+        mx.synchronize()
         self._unpin()
         self.hot.clear()
         self.staged.clear()
@@ -648,8 +660,6 @@ class _Arena:
         self._bypass_headroom = 0
         self.slab = None
         self.host = None
-        import gc
-
         gc.collect()
         mx.clear_cache()
         self.capacity = target
@@ -665,6 +675,7 @@ class _Arena:
             max_per_layer=max_per_layer,
             priority_counts=priority_counts,
         )
+        self._reserve_budget = target
         return True
 
     def reserve(
@@ -2851,11 +2862,72 @@ _GROWABLE_CACHE_SUFFIXES = (
 )
 
 
-def _next_cache_capacity(end: int) -> int:
-    """Grow KV/indexer caches by powers of 2 up to 16K, then in 4096-token steps."""
-    if end <= 16384:
-        return max(64, 1 << (end - 1).bit_length())
-    return ((end + 4095) // 4096) * 4096
+def _suspend_native_prefill(runtime, *, release_files):
+    engines = (
+        getattr(runtime.target, "_native_target", None),
+        getattr(getattr(runtime, "mtp", None), "_native_mtp", None),
+    )
+    # Fence pending native work and drop the no-copy arena wrapper before
+    # replacing its backing allocation. Both engines can share one context.
+    for engine in engines:
+        if hasattr(engine, "suspend_residency"):
+            engine.suspend_residency()
+    if release_files:
+        for engine in engines:
+            if hasattr(engine, "release_file_residency"):
+                engine.release_file_residency()
+
+
+def _prepare_prefill_arena(runtime, total_seq, *, kv_compressed=False):
+    """Rebind before a disk cache lookup can allocate a full set of KV buffers."""
+    arena = getattr(runtime, "cache", None)
+    if not hasattr(arena, "resize_for_context"):
+        return False
+    return arena.resize_for_context(
+        total_seq,
+        kv_compressed=kv_compressed,
+        before_resize=lambda: _suspend_native_prefill(
+            runtime, release_files=total_seq > LONG_PREFILL_THRESHOLD
+        ),
+    )
+
+
+@contextmanager
+def _prefill_scope(runtime, length, total_seq, chunk_size, *, rebound):
+    """Hand native storage to MLX only when the request needs prefill work."""
+    from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
+    from ..common.native_metal import mlx_prefill_wired_scope
+
+    arena = getattr(runtime, "cache", None)
+    if arena is not None:
+        arena._last_prompt_len = total_seq
+    window = expert_window(chunk_size, arena, prompt_len=total_seq)
+    if length < 256:
+        yield window
+        return
+
+    ram = apple_silicon_memory_bytes()
+    long_prefill = total_seq > LONG_PREFILL_THRESHOLD and 0 < ram <= HIGH_RAM_BYTES
+    if not rebound:
+        _suspend_native_prefill(runtime, release_files=long_prefill)
+    ws = (mx.device_info() or {}).get("max_recommended_working_set_size", 0) if long_prefill else 0
+    with ExitStack() as stack:
+        if long_prefill and window > 8:
+            # A short final slab or checkpoint can otherwise start a native
+            # step and request file residency while MLX is still wired.
+            for decoder in (runtime.target, getattr(runtime, "mtp", None)):
+                if isinstance(decoder, _Decoder):
+                    stack.callback(setattr, decoder, "_native_suspended", decoder._native_suspended)
+                    decoder._native_suspended = True
+        with mlx_prefill_wired_scope(
+            length,
+            total_seq=total_seq,
+            min_wired_seq=prefill_wired_min_seq(arena),
+            wired_headroom_bytes=prefill_wired_headroom_bytes(
+                ram_bytes=ram, prompt_len=total_seq, working_set_bytes=int(ws or 0)
+            ),
+        ):
+            yield window
 
 
 def _resolve_live_kv_policy(prompt_len: int, prompt_cache) -> tuple[bool, str]:
@@ -3132,9 +3204,11 @@ class ModelState:
             return False
         grew = False
         target = max(_next_cache_capacity(end), self.min_capacity)
-        for k, arr in list(self.cache.items()):
+        # Snapshotting items here would keep every old allocation alive until the last pad.
+        for k in self.cache:
             if not k.endswith(_GROWABLE_CACHE_SUFFIXES):
                 continue
+            arr = self.cache[k]
             n_comp = self._live_offset_for_key(k)
             if n_comp is not None:
                 local_end = end - n_comp
@@ -3148,8 +3222,7 @@ class ModelState:
                     grew = True
                 continue
             if arr.shape[1] < end:
-                cap = max(target, _next_cache_capacity(end))
-                new_arr = mx.pad(arr, [(0, 0), (0, cap - arr.shape[1]), (0, 0)])
+                new_arr = mx.pad(arr, [(0, 0), (0, target - arr.shape[1]), (0, 0)])
                 self.cache[k] = new_arr
                 # Evaluate each tensor immediately so the replaced buffer is freed before padding the next.
                 mx.eval(new_arr)
@@ -3301,6 +3374,7 @@ def _silu(x):
 
 class _Decoder(_Linears):
     supports_tree_verify: bool = True
+    _native_suspended = False
 
     def __init__(
         self,
@@ -3396,7 +3470,7 @@ class _Decoder(_Linears):
         self._native_shared_target_owner = None
 
     def _get_native_mtp(self):
-        if not self.draft:
+        if not self.draft or self._native_suspended:
             return None
         if not self._native_mtp_checked:
             self._native_mtp_checked = True
@@ -3423,7 +3497,7 @@ class _Decoder(_Linears):
         return self._native_mtp
 
     def _get_native_target(self):
-        if self.draft:
+        if self.draft or self._native_suspended:
             return None
         if not self._native_target_checked:
             self._native_target_checked = True
@@ -4047,7 +4121,8 @@ class _Decoder(_Linears):
                     records, ids = src, None
                 else:
                     blocks, rates = src
-                    records, ids = (self.bank.cache.slab, blocks, rates), None
+                    slab = records if offsets else self.bank.cache.slab
+                    records, ids = (slab, blocks, rates), None
             outputs = metal.mixed_moe(
                 latent,
                 records,
@@ -4379,9 +4454,11 @@ class _Decoder(_Linears):
                     return decoder._read_norm(streams, "wide_residual_readout", "norm"), ()
                 return streams, ()
         else:
-            def finish(streams, shared, latent, weights, offsets):
+            # A compiled closure over the slab would keep the old arena alive
+            # and reuse stale records after a context resize.
+            def finish(streams, shared, latent, weights, offsets, slab):
                 routed = decoder._routed(
-                    p, i, latent, offsets, weights, decoder.bank.cache.slab, offsets=True
+                    p, i, latent, offsets, weights, slab, offsets=True
                 )
                 streams = decoder._combine(streams, routed, shared, p)
                 if p_next is not None:
@@ -4888,7 +4965,7 @@ class _Decoder(_Linears):
                                 self.bank,
                                 np.asarray(la_scores).reshape(-1, c.experts),
                             )
-                        streams, pg = finish(streams, *values, weights, offsets)
+                        streams, pg = finish(streams, *values, weights, offsets, cache_arena.slab)
                 elif use_split:
                     shared, latent = values
                     z1 = metal.mixed_moe_rotate_input(latent)
@@ -5051,12 +5128,11 @@ class _Decoder(_Linears):
                                 self.bank,
                                 np.asarray(la_scores).reshape(-1, c.experts),
                             )
-                        streams, pg = finish(streams, *values, weights, offsets)
                     else:
                         offsets, jobs = self.bank.prefetch(i, ids, offsets=True)
                         if jobs:
                             self.bank.cache.join()
-                        streams, pg = finish(streams, *values, weights, offsets)
+                    streams, pg = finish(streams, *values, weights, offsets, cache_arena.slab)
                 if pg:
                     if len(pg) == 1:
                         pending_la_only = (la_only_i, pg[0])
@@ -5160,24 +5236,13 @@ class _Decoder(_Linears):
 
         pipe_depth = 2 if os.environ.get("LAMQ_M5_PEBBLE_DEPTH", "2") == "2" else 1
         stream_prefill = t > 8 and self.bank.cache is not None
-        # On 24 GiB Macs, 256 MiB at <=32K avoids MLX recycler churn for >=1,000 tok/s prefill;
-        # 128 MiB at 64K-128K and 64 MiB at >128K keep peak_phys <=10.9 GB as KV grows.
-        if low_ram and mx.default_device() == mx.gpu:
-            if total_ram <= (18 << 30):
-                cl_bytes = 64 << 20
-            elif (base + t) > 131072:
-                cl_bytes = 64 << 20
-            elif (base + t) > 32768:
-                cl_bytes = 128 << 20
-            else:
-                cl_bytes = 256 << 20
-            prev_cache_limit = mx.set_cache_limit(cl_bytes)
-        else:
-            prev_cache_limit = None
+        cl_bytes, n_bufs, fb_bufs = prefill_buffer_limits(
+            base + t, getattr(self.bank.cache, "_last_prompt_len", 0), total_ram
+        )
         prefill_limit = (32 << 20) if low_ram else (64 << 20)
         prefill_bufs = None
         prefill_ring = None
-        release_bufs = lambda: None
+        release_bufs = None
         if stream_prefill:
             max_rec = max(
                 max(s) if isinstance(s, tuple) else s for s in self.bank.sizes.values()
@@ -5189,25 +5254,6 @@ class _Decoder(_Linears):
             nb_env = os.environ.get("LAMQ_M5_PREFILL_BUFS", "").strip()
             if nb_env.isdigit() and int(nb_env) >= 2:
                 n_bufs = int(nb_env)
-            elif total_ram <= (18 << 30):
-                n_bufs = 2
-            elif (base + t) <= 131072:
-                n_bufs = 12
-            else:
-                n_bufs = 10
-            fb_bufs = (
-                2
-                if total_ram <= (18 << 30)
-                else (
-                    10
-                    if (base + t) <= 32768
-                    else (6 if (base + t) <= 65536 else (4 if (base + t) <= 131072 else 2))
-                )
-            )
-            prefill_bufs, release_bufs = self.bank.cache.borrow_prefill_bufs(
-                prefill_limit, n_bufs=n_bufs, allow_borrow=True, fallback_bufs=fb_bufs
-            )
-            prefill_ring = _PrefillRing(prefill_bufs)
 
         has_shared_idx = any(s == "share" for s in c.sharing)
         indices = [None] * n_slabs
@@ -5241,8 +5287,16 @@ class _Decoder(_Linears):
             slabs[j] = None
             return arr
 
+        prev_cache_limit = None
         self._bf12_hoisted = {}
         try:
+            if low_ram and mx.default_device() == mx.gpu:
+                prev_cache_limit = mx.set_cache_limit(cl_bytes)
+            if stream_prefill:
+                prefill_bufs, release_bufs = self.bank.cache.borrow_prefill_bufs(
+                    prefill_limit, n_bufs=n_bufs, allow_borrow=True, fallback_bufs=fb_bufs
+                )
+                prefill_ring = _PrefillRing(prefill_bufs)
             if use_eager and first_moe_layer is not None and self.bank.slabs.get(first_moe_layer) is None:
                 ebind, eclean = self.bank.start_prefill_eager(
                     first_moe_layer,
@@ -5450,6 +5504,10 @@ class _Decoder(_Linears):
                             p, i, lbox, r_ids, r_wts, r_rec, slab_sizes,
                             load=load_gen, packed_workspace=packed_workspace,
                         )
+                        # The last gather has completed. Release its workspace
+                        # before the readout allocates the MTP KV and indexer.
+                        if nm_i is None:
+                            packed_workspace = None
                         del r_ids, r_wts
                     finally:
                         if active_cleanup is not None:
@@ -5627,7 +5685,8 @@ class _Decoder(_Linears):
                 eager_next[2]()
                 eager_next = None
             del prefill_ring, prefill_bufs
-            release_bufs()
+            if release_bufs is not None:
+                release_bufs()
             if prev_cache_limit is not None:
                 mx.set_cache_limit(prev_cache_limit)
 
@@ -5920,15 +5979,9 @@ class _Decoder(_Linears):
                         latent = decoder.linear(shortcut, p + "routed_expert_down_proj")
                         return x, work.cache, shared, latent
 
-                    def finish(x, shared, latent, weights, offsets):
+                    def finish(x, shared, latent, weights, offsets, slab):
                         routed = decoder._routed(
-                            p,
-                            i,
-                            latent,
-                            offsets,
-                            weights,
-                            decoder.bank.cache.slab,
-                            offsets=True,
+                            p, i, latent, offsets, weights, slab, offsets=True
                         )
                         x = x + (routed + shared)
                         return decoder.norm(x, "mtp_norm") if is_last else x
@@ -5956,7 +6009,7 @@ class _Decoder(_Linears):
             offsets, jobs = self.bank.prefetch(i, ids, offsets=True)
             if jobs:
                 self.bank.cache.join()
-            x = finish_fn(x, shared, latent, weights, offsets)
+            x = finish_fn(x, shared, latent, weights, offsets, self.bank.cache.slab)
         state.position += t
         return x
 
@@ -6163,6 +6216,135 @@ def verify_proposals(target, proposal, drafts, uniforms):
     return count, mx.random.categorical(mx.log(weights))
 
 
+def _prefill_prompt(
+    runtime, prompt, *, use_mtp, chunk_size, prompt_cache, image, checkpoint_prefix,
+    embed, hot_embed, check_capacity=None,
+):
+    """Prefill target and draft together, with one memory policy for both generation APIs."""
+    length = len(prompt)
+    if not length or length > runtime.config.max_position_embeddings:
+        raise ValueError("invalid prompt length")
+    if use_mtp and runtime.mtp is None:
+        raise ValueError("no MTP companion loaded")
+    # Image token IDs alone do not identify their projected embeddings.
+    if image is not None:
+        prompt_cache = None
+
+    use_live_kv, mode = _resolve_live_kv_policy(length, prompt_cache)
+    use_live_idx = _resolve_live_idx_policy(length, use_live_kv, mode)
+    arena = getattr(runtime, "cache", None)
+    rebound = _prepare_prefill_arena(runtime, length, kv_compressed=mode if use_live_kv else False)
+    cached, snapshot = 0, None
+    if prompt_cache is not None:
+        cached, snapshot = prompt_cache.match(prompt, (runtime, use_mtp, chunk_size))
+    if snapshot is None:
+        state, draft, last = ModelState(), ModelState(), None
+    else:
+        state, draft = snapshot.target.snapshot(), snapshot.draft.snapshot()
+        last = snapshot.hidden
+        del snapshot
+
+    reserve = getattr(prompt_cache, "reserve_for_prefill", None)
+    if reserve is not None and not use_live_kv and length > LONG_PREFILL_THRESHOLD and cached < length:
+        from ..common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
+
+        if 0 < apple_silicon_memory_bytes() <= HIGH_RAM_BYTES:
+            reserve(length, use_mtp=use_mtp)
+
+    checkpoint = checkpoint_prefix if prompt_cache is not None else None
+    can_store = getattr(prompt_cache, "can_store", None)
+    use_pebble = hasattr(runtime.target, "run_pebble") and os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
+    with _prefill_scope(runtime, length - cached, length, chunk_size, rebound=rebound) as window:
+        features = runtime.image_prompt(prompt, image) if image is not None else None
+        state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
+        target_cap = prefill_cache_capacity(length, live_window=window if use_live_kv else 0)
+        for cursor in (state, draft) if use_mtp else (state,):
+            cursor.live_kv_enabled = use_live_kv
+            cursor.live_kv_mode = mode
+            cursor.live_idx_enabled = use_live_idx
+            cursor.min_capacity = max(cursor.min_capacity, target_cap)
+        if use_mtp:
+            kv_step = getattr(runtime.mtp, "kv_only_step", None) or runtime.mtp.draft_step
+        if arena is not None and cached == 0 and length >= 4096:
+            if hasattr(arena, "decay_prefill_freq"):
+                arena.decay_prefill_freq(0.25)
+            if hasattr(arena, "demote_all_tiers"):
+                arena.demote_all_tiers()
+        for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
+            if start > cached and arena is not None and hasattr(arena, "decay_prefill_freq"):
+                arena.decay_prefill_freq()
+            if check_capacity is not None:
+                chunk_t0 = time.perf_counter()
+            span_len = end - start
+            if span_len > 8 and use_pebble:
+                last_box = [last]
+
+                def _emb_slab(s0, s1, st=start):
+                    if features is not None:
+                        return features[:, st + s0 : st + s1]
+                    return embed([prompt[st + s0 : st + s1]])
+
+                def _on_readout(s0, s1, hj):
+                    if use_mtp:
+                        prev_h = last_box[0]
+                        if prev_h is not None:
+                            ej = _emb_slab(s0, s1)
+                            h_in = mx.concatenate([prev_h, hj[:, :-1]], axis=1)
+                            kv_step(ej, h_in, draft)
+                            del ej, h_in
+                        elif (s1 - s0) > 1:
+                            ej = _emb_slab(s0 + 1, s1)
+                            kv_step(ej, hj[:, :-1], draft)
+                            del ej
+                    last_box[0] = mx.array(hj[:, -1:])
+                    return (last_box[0], draft.cache)
+
+                runtime.target.run_pebble(
+                    span_len,
+                    state,
+                    embed_slab=_emb_slab,
+                    on_readout_slab=_on_readout,
+                    last_only=True,
+                    is_final_window=(end >= length),
+                )
+                last = last_box[0]
+                mx.eval(last, state.cache, draft.cache)
+            else:
+                x = (
+                    embed([prompt[start:end]])
+                    if features is None
+                    else features[:, start:end]
+                )
+                h = runtime.target.run(x, state)
+                if use_mtp:
+                    if last is not None:
+                        kv_step(x, mx.concatenate([last, h[:, :-1]], axis=1), draft)
+                    elif end > 1:
+                        kv_step(x[:, 1:], h[:, :-1], draft)
+                last = mx.array(h[:, -1:])
+                mx.eval(last, state.cache, draft.cache)
+            if use_live_kv:
+                state.compress_cold_kv()
+                if use_mtp:
+                    draft.compress_cold_kv()
+            if prompt_cache is not None and end in (checkpoint, length):
+                if can_store is None or can_store(end, Prefix(state, last, draft)):
+                    prompt_cache.store(
+                        prompt[:end], Prefix(state.snapshot(), last, draft.snapshot())
+                    )
+            if check_capacity is not None:
+                check_capacity(time.perf_counter() - chunk_t0)
+
+    assert last is not None
+    if arena is not None and length >= 64 and hasattr(arena, "rebalance_hot"):
+        arena.rebalance_hot()
+        bank = getattr(runtime.target, "bank", None)
+        if bank is not None and hasattr(bank, "advise_ubc_l2"):
+            bank.advise_ubc_l2()
+    _advise_mmap_warm(runtime.mtp if use_mtp else None, hot_embed)
+    return last, state, draft, cached
+
+
 class M5RuntimeMLX:
     """One inference stream per runtime. Resident decode stays on the device."""
 
@@ -6200,8 +6382,7 @@ class M5RuntimeMLX:
         limit = cache_bytes
         if limit is None:
             if preset == MAC_PRESET:
-                # Use MAC_CACHE_BYTES on 24 GiB Apple Silicon Macs so <=128K keeps a 5.0 GB
-                # arena warm while recommend_arena_bytes trims gently to 4.5 GB at 256K.
+                # The runtime adjusts this initial budget for the requested context.
                 manifest_limit = (
                     (meta.get("presets") or {})
                     .get(preset, {})
@@ -6443,43 +6624,21 @@ class M5RuntimeMLX:
             ids = ids[None]
         if ids.ndim != 2 or not ids.size or chunk_size <= 0:
             raise ValueError("expected nonempty batch of token sequences")
-        micro = min(chunk_size, MIXER_CHUNK)
-        chunk_size = expert_window(chunk_size, self.cache, prompt_len=int(ids.shape[1]))
-        spans = (
-            prompt_spans(ids[0], chunk_size=chunk_size)
-            if len(ids) == 1
-            else (
-                (j, min(ids.shape[1], j + chunk_size))
-                for j in range(0, ids.shape[1], chunk_size)
-            )
-        )
         state = state or ModelState()
         state.check_batch(len(ids))
-        state.mixer_chunk = micro
-        if state.position + ids.shape[1] > self.config.max_position_embeddings:
+        state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
+        total_seq = int(state.position) + int(ids.shape[1])
+        if total_seq > self.config.max_position_embeddings:
             raise ValueError("context capacity exceeded")
-        target_cap = _next_cache_capacity(state.position + ids.shape[1] + 256)
-        state.min_capacity = max(state.min_capacity, target_cap)
+        state.min_capacity = max(state.min_capacity, prefill_cache_capacity(total_seq))
         chunks = []
         use_pebble = os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
-        from ..common.native_metal import mlx_prefill_wired_scope
-
-        if self.cache is not None:
-            self.cache._last_prompt_len = int(state.position) + int(ids.shape[1])
-            if state.position == 0 and ids.shape[1] >= 4096:
+        rebound = ids.shape[1] >= 256 and _prepare_prefill_arena(self, total_seq)
+        with _prefill_scope(self, ids.shape[1], total_seq, chunk_size, rebound=rebound) as window:
+            if self.cache is not None and state.position == 0 and ids.shape[1] >= 4096:
                 self.cache.decay_prefill_freq(0.25)
                 self.cache.demote_all_tiers()
-        with mlx_prefill_wired_scope(
-            int(ids.shape[1]),
-            total_seq=int(state.position) + int(ids.shape[1]),
-            native_engines=(
-                getattr(self.target, "_native_target", None),
-                getattr(getattr(self, "mtp", None), "_native_mtp", None),
-            ),
-            min_wired_seq=prefill_wired_min_seq(self.cache),
-            wired_headroom_bytes=prefill_wired_headroom_bytes(),
-        ):
-            for start, end in spans:
+            for start, end in prompt_spans(ids[0], chunk_size=window):
                 if start > 0 and self.cache is not None:
                     self.cache.decay_prefill_freq()
                 span_len = end - start
@@ -6610,133 +6769,11 @@ class M5RuntimeMLX:
     ):
         """Return the last hidden row and independent target and draft cursors."""
         use_mtp = self.mtp is not None if speculative is None else speculative
-        if not len(prompt) or len(prompt) > self.config.max_position_embeddings:
-            raise ValueError("invalid prompt length")
-        if use_mtp and self.mtp is None:
-            raise ValueError("no MTP companion loaded")
-        # Image token IDs alone do not identify their projected embeddings.
-        if image is not None:
-            prompt_cache = None
-        use_live_kv, live_kv_mode = _resolve_live_kv_policy(len(prompt), prompt_cache)
-        use_live_idx = _resolve_live_idx_policy(len(prompt), use_live_kv, live_kv_mode)
-        if self.cache is not None:
-            self.cache._last_prompt_len = len(prompt)
-            if len(prompt) > 65536:
-                nat_tgt = getattr(self.target, "_native_target", None)
-                if nat_tgt is not None and hasattr(nat_tgt, "suspend_residency"):
-                    nat_tgt.suspend_residency()
-                self.cache.resize_for_context(
-                    len(prompt), kv_compressed=(live_kv_mode if use_live_kv else False)
-                )
-        cached, snapshot = 0, None
-        if prompt_cache is not None:
-            cached, snapshot = prompt_cache.match(prompt, (self, use_mtp, chunk_size))
-        if snapshot is None:
-            state, draft, last = ModelState(), ModelState(), None
-        else:
-            state, draft = snapshot.target.snapshot(), snapshot.draft.snapshot()
-            last = snapshot.hidden
-        features = self.image_prompt(prompt, image) if image is not None else None
-        state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
-        state.live_kv_enabled = use_live_kv
-        state.live_kv_mode = live_kv_mode
-        state.live_idx_enabled = use_live_idx
-        window = expert_window(chunk_size, self.cache, prompt_len=len(prompt))
-        # When live KV compression is active, only pre-allocate one prefill window + keep_tail
-        # instead of the full uncompressed prompt length (prevents multi-GB prefill peak spike!).
-        raw_cap_len = min(len(prompt), window + 4096) if use_live_kv else len(prompt)
-        target_cap = _next_cache_capacity(raw_cap_len + 256)
-        state.min_capacity = max(state.min_capacity, target_cap)
-        if use_mtp:
-            draft.live_kv_enabled = use_live_kv
-            draft.live_kv_mode = live_kv_mode
-            draft.live_idx_enabled = use_live_idx
-            draft.min_capacity = max(draft.min_capacity, target_cap)
-        checkpoint = checkpoint_prefix if prompt_cache is not None else None
-        use_pebble = os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
-        from ..common.native_metal import mlx_prefill_wired_scope
-
-        if self.cache is not None and cached == 0 and len(prompt) >= 4096:
-            self.cache.decay_prefill_freq(0.25)
-            self.cache.demote_all_tiers()
-        with mlx_prefill_wired_scope(
-            len(prompt) - cached,
-            total_seq=len(prompt),
-            native_engines=(
-                getattr(self.target, "_native_target", None),
-                getattr(self.mtp, "_native_mtp", None) if self.mtp is not None else None,
-            ),
-            min_wired_seq=prefill_wired_min_seq(self.cache),
-            wired_headroom_bytes=prefill_wired_headroom_bytes(),
-        ):
-            for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
-                if start > cached and self.cache is not None:
-                    self.cache.decay_prefill_freq()
-                span_len = end - start
-                if span_len > 8 and use_pebble:
-                    last_box = [last]
-
-                    def _emb_slab(s0, s1, st=start):
-                        if features is not None:
-                            return features[:, st + s0 : st + s1]
-                        return self.embed([prompt[st + s0 : st + s1]])
-
-                    def _on_readout(s0, s1, hj):
-                        if use_mtp:
-                            prev_h = last_box[0]
-                            if prev_h is not None:
-                                ej = _emb_slab(s0, s1)
-                                h_in = mx.concatenate([prev_h, hj[:, :-1]], axis=1)
-                                self.mtp.kv_only_step(ej, h_in, draft)
-                                del ej, h_in
-                            elif (s1 - s0) > 1:
-                                ej = _emb_slab(s0 + 1, s1)
-                                self.mtp.kv_only_step(ej, hj[:, :-1], draft)
-                                del ej
-                        last_box[0] = mx.array(hj[:, -1:])
-                        return (last_box[0], draft.cache)
-
-                    self.target.run_pebble(
-                        span_len,
-                        state,
-                        embed_slab=_emb_slab,
-                        on_readout_slab=_on_readout,
-                        last_only=True,
-                        is_final_window=(end >= len(prompt)),
-                    )
-                    last = last_box[0]
-                    mx.eval(last, state.cache, draft.cache)
-                else:
-                    x = (
-                        self.embed([prompt[start:end]])
-                        if features is None
-                        else features[:, start:end]
-                    )
-                    h = self.target.run(x, state)
-                    if use_mtp:
-                        # The first unseen token follows the final *cached* target row.
-                        if last is not None:
-                            self.mtp.kv_only_step(
-                                x, mx.concatenate([last, h[:, :-1]], axis=1), draft
-                            )
-                        elif end > 1:
-                            self.mtp.kv_only_step(x[:, 1:], h[:, :-1], draft)
-                    last = mx.array(h[:, -1:])
-                    mx.eval(last, state.cache, draft.cache)
-                if use_live_kv:
-                    state.compress_cold_kv()
-                    if use_mtp:
-                        draft.compress_cold_kv()
-                if prompt_cache is not None and end in (checkpoint, len(prompt)):
-                    prompt_cache.store(
-                        prompt[:end], Prefix(state.snapshot(), last, draft.snapshot())
-                    )
-        if self.cache is not None and len(prompt) >= 64:
-            self.cache.rebalance_hot()
-            if hasattr(self.target, "bank") and self.target.bank is not None:
-                self.target.bank.advise_ubc_l2()
-        _advise_mmap_warm(self.mtp if use_mtp else None, getattr(self, "hot_embed", None))
-        return last, state, draft, cached
+        return _prefill_prompt(
+            self, prompt, use_mtp=use_mtp, chunk_size=chunk_size,
+            prompt_cache=prompt_cache, image=image, checkpoint_prefix=checkpoint_prefix,
+            embed=self.embed, hot_embed=getattr(self, "hot_embed", None),
+        )
 
     def generate(
         self,

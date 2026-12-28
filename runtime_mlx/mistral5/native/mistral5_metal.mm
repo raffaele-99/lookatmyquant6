@@ -1730,6 +1730,29 @@ extern "C" void m5_mtp_suspend_residency(M5MtpEngine *eng) {
     @autoreleasepool { eng->ctx->suspend_residency(); }
 }
 
+void m5_set_file_residency(LamqMetalContext *ctx, bool resident) {
+    if (!ctx || ctx->res_file_requested == resident || !ctx->res_file_obj) return;
+    if (@available(macOS 26.0, *)) {
+        if (resident) {
+            ctx->res_file_dirty = true;
+            ctx->flush_file_residency();
+        } else {
+            // Keep the no-copy buffers and allocation list. Only release the wire
+            // request. A second suspension or destruction must not request it again.
+            id<MTLResidencySet> files = (id<MTLResidencySet>)ctx->res_file_obj;
+            [(id<MTL4CommandQueue>)ctx->queue4_obj removeResidencySet:files];
+            [files endResidency];
+            ctx->res_file_requested = false;
+        }
+    }
+}
+
+extern "C" void m5_mtp_release_file_residency(M5MtpEngine *eng) {
+    if (!eng) return;
+    if (eng->shared_target) m5_target_wait_pending_commit(eng->shared_target);
+    m5_set_file_residency(eng->ctx, false);
+}
+
 extern "C" double m5_mtp_last_gpu_ms(const M5MtpEngine *eng) {
     return eng ? eng->last_gpu_ms : 0.0;
 }
@@ -1893,6 +1916,7 @@ extern "C" int m5_mtp_kv_only_step(
         }
         LamqBufRef b_emb{nil, 0, 0};
         if (gather_hot) {
+            m5_set_file_residency(ctx, true);
             memcpy(io_base + 320u, token_ids, (size_t)T * sizeof(uint32_t));
         } else {
             if (!emb_bf16.ptr) return -2;
@@ -2015,6 +2039,7 @@ static int m5_mtp_step_impl(
     if (!eng || T < 1u || T > 8u || !cache || !eng->host_io_buf) return -1;
     @autoreleasepool {
         LamqMetalContext *ctx = eng->ctx;
+        m5_set_file_residency(ctx, true);
         const bool is_last_only = (last_only != 0 && T > 1u);
         const uint32_t T_q = is_last_only ? 1u : T;
         const uint32_t pos_q = is_last_only ? (pos + T - 1u) : pos;
@@ -3854,6 +3879,12 @@ extern "C" void m5_target_suspend_residency(M5TargetEngine *eng) {
     }
 }
 
+extern "C" void m5_target_release_file_residency(M5TargetEngine *eng) {
+    if (!eng) return;
+    eng->wait_pending_commit();
+    m5_set_file_residency(eng->ctx, false);
+}
+
 extern "C" double m5_target_last_gpu_ms(const M5TargetEngine *eng) {
     return eng ? eng->last_gpu_ms : 0.0;
 }
@@ -4046,6 +4077,7 @@ extern "C" int m5_target_step(
     @autoreleasepool {
         eng->wait_pending_commit();
         LamqMetalContext *ctx = eng->ctx;
+        m5_set_file_residency(ctx, true);
         const size_t x_nbytes = (size_t)T_init * (size_t)eng->dim * 2u;
         if (x_nbytes > eng->io_slot_bytes) return -2;
         uint8_t *meta_base = (uint8_t *)[eng->meta_buf contents];

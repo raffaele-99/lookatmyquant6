@@ -38,16 +38,8 @@ from ..common.speculative import (
 )
 from ..common.topk import block_topk_indices
 from . import metal_kernels as metal
-from .cache import (
-    MIXER_CHUNK,
-    GenerationStats,
-    Prefix,
-    expert_window,
-    prefill_wired_headroom_bytes,
-    prefill_wired_min_seq,
-    prompt_spans,
-)
-from .model import ModelState, _advise_mmap_warm, compact_dsa_tree_path
+from .cache import GenerationStats
+from .model import ModelState, _prefill_prompt, compact_dsa_tree_path
 from .repack import DraftHead, HotEmbedCache
 
 _MIN_P_FAST_CAP = 1024
@@ -348,154 +340,13 @@ def _prefill_prompt_optimized(
     hot_embed: HotEmbedCache | None = None,
 ) -> tuple[mx.array, ModelState, ModelState, int]:
     """Chunked prompt prefill with exact `PromptCache` parity, GPU hot-embed hits, and per-chunk capacity checks."""
-    if not len(prompt) or len(prompt) > runtime.config.max_position_embeddings:
-        raise ValueError("invalid prompt length")
-    if use_mtp and runtime.mtp is None:
-        raise ValueError("no MTP companion loaded")
-    if image is not None:
-        prompt_cache = None
-
     _check_cancelled()
-
-    from .model import _next_cache_capacity, _resolve_live_idx_policy, _resolve_live_kv_policy
-
-    use_live_kv, live_kv_mode = _resolve_live_kv_policy(len(prompt), prompt_cache)
-    use_live_idx = _resolve_live_idx_policy(len(prompt), use_live_kv, live_kv_mode)
-    arena = getattr(runtime, "cache", None)
-    if arena is not None:
-        arena._last_prompt_len = len(prompt)
-        if len(prompt) > 65536 and hasattr(arena, "resize_for_context"):
-            nat_tgt = getattr(runtime.target, "_native_target", None)
-            if nat_tgt is not None and hasattr(nat_tgt, "suspend_residency"):
-                nat_tgt.suspend_residency()
-            arena.resize_for_context(
-                len(prompt), kv_compressed=(live_kv_mode if use_live_kv else False)
-            )
-
-    cached, snapshot = 0, None
-    if prompt_cache is not None:
-        cached, snapshot = prompt_cache.match(prompt, (runtime, use_mtp, chunk_size))
-    if snapshot is None:
-        state, draft, last = ModelState(), ModelState(), None
-    else:
-        state, draft = snapshot.target.snapshot(), snapshot.draft.snapshot()
-        last = snapshot.hidden
-
-    features = runtime.image_prompt(prompt, image) if image is not None else None
-    state.mixer_chunk = min(chunk_size, MIXER_CHUNK)
-    state.live_kv_enabled = use_live_kv
-    state.live_kv_mode = live_kv_mode
-    state.live_idx_enabled = use_live_idx
-    window = expert_window(
-        chunk_size, getattr(runtime, "cache", None), prompt_len=len(prompt)
+    return _prefill_prompt(
+        runtime, prompt, use_mtp=use_mtp, chunk_size=chunk_size,
+        prompt_cache=prompt_cache, image=image, checkpoint_prefix=checkpoint_prefix,
+        embed=lambda ids: _embed_ids(runtime, hot_embed, ids), hot_embed=hot_embed,
+        check_capacity=_check_capacity_step,
     )
-    raw_cap_len = min(len(prompt), window + 4096) if use_live_kv else len(prompt)
-    target_cap = _next_cache_capacity(raw_cap_len + 256)
-    state.min_capacity = max(state.min_capacity, target_cap)
-    if use_mtp:
-        draft.live_kv_enabled = use_live_kv
-        draft.live_kv_mode = live_kv_mode
-        draft.live_idx_enabled = use_live_idx
-        draft.min_capacity = max(draft.min_capacity, target_cap)
-    checkpoint = checkpoint_prefix if prompt_cache is not None else None
-
-    use_pebble = (
-        hasattr(runtime.target, "run_pebble")
-        and os.environ.get("LAMQ_M5_PEBBLE_PREFILL", "1") != "0"
-    )
-    from ..common.native_metal import mlx_prefill_wired_scope
-
-    if arena is not None and cached == 0 and len(prompt) >= 4096:
-        if hasattr(arena, "decay_prefill_freq"):
-            arena.decay_prefill_freq(0.25)
-        if hasattr(arena, "demote_all_tiers"):
-            arena.demote_all_tiers()
-    with mlx_prefill_wired_scope(
-        len(prompt) - cached,
-        total_seq=len(prompt),
-        native_engines=(
-            getattr(runtime.target, "_native_target", None),
-            getattr(runtime.mtp, "_native_mtp", None) if runtime.mtp is not None else None,
-        ),
-        min_wired_seq=prefill_wired_min_seq(arena),
-        wired_headroom_bytes=prefill_wired_headroom_bytes(),
-    ):
-        for start, end in prompt_spans(prompt, cached, window, checkpoint=checkpoint):
-            if start > cached and arena is not None and hasattr(arena, "decay_prefill_freq"):
-                arena.decay_prefill_freq()
-            chunk_t0 = time.perf_counter()
-            span_len = end - start
-            if span_len > 8 and use_pebble:
-                last_box = [last]
-                kv_step = (
-                    getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
-                    if use_mtp
-                    else None
-                )
-
-                def _emb_slab(s0, s1, st=start):
-                    if features is not None:
-                        return features[:, st + s0 : st + s1]
-                    return _embed_ids(runtime, hot_embed, [prompt[st + s0 : st + s1]])
-
-                def _on_readout(s0, s1, hj):
-                    if use_mtp:
-                        prev_h = last_box[0]
-                        if prev_h is not None:
-                            ej = _emb_slab(s0, s1)
-                            h_in = mx.concatenate([prev_h, hj[:, :-1]], axis=1)
-                            kv_step(ej, h_in, draft)
-                            del ej, h_in
-                        elif (s1 - s0) > 1:
-                            ej = _emb_slab(s0 + 1, s1)
-                            kv_step(ej, hj[:, :-1], draft)
-                            del ej
-                    last_box[0] = mx.array(hj[:, -1:])
-                    return (last_box[0], draft.cache)
-
-                runtime.target.run_pebble(
-                    span_len,
-                    state,
-                    embed_slab=_emb_slab,
-                    on_readout_slab=_on_readout,
-                    last_only=True,
-                    is_final_window=(end >= len(prompt)),
-                )
-                last = last_box[0]
-                mx.eval(last, state.cache, draft.cache)
-            else:
-                x = (
-                    _embed_ids(runtime, hot_embed, [prompt[start:end]])
-                    if features is None
-                    else features[:, start:end]
-                )
-                h = runtime.target.run(x, state)
-                if use_mtp:
-                    kv_step = getattr(runtime.mtp, "kv_only_step", runtime.mtp.draft_step)
-                    if last is not None:
-                        kv_step(x, mx.concatenate([last, h[:, :-1]], axis=1), draft)
-                    elif end > 1:
-                        kv_step(x[:, 1:], h[:, :-1], draft)
-                last = mx.array(h[:, -1:])
-                mx.eval(last, state.cache, draft.cache)
-            if use_live_kv:
-                state.compress_cold_kv()
-                if use_mtp:
-                    draft.compress_cold_kv()
-            if prompt_cache is not None and end in (checkpoint, len(prompt)):
-                prompt_cache.store(
-                    prompt[:end], Prefix(state.snapshot(), last, draft.snapshot())
-                )
-            _check_capacity_step(time.perf_counter() - chunk_t0)
-
-    assert last is not None
-    if arena is not None and len(prompt) >= 64 and hasattr(arena, "rebalance_hot"):
-        arena.rebalance_hot()
-        bank = getattr(runtime.target, "bank", None)
-        if bank is not None and hasattr(bank, "advise_ubc_l2"):
-            bank.advise_ubc_l2()
-    _advise_mmap_warm(runtime.mtp if use_mtp else None, hot_embed)
-    return last, state, draft, cached
 
 
 def _score_draft_logits(

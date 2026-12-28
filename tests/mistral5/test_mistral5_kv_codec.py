@@ -226,14 +226,14 @@ def test_context_aware_arena_and_expert_window(monkeypatch):
     import sys
     from contextlib import ExitStack
     from runtime_mlx.mistral5 import MAC_CACHE_BYTES
-    from runtime_mlx.mistral5.cache import prefill_wired_headroom_bytes
+    from runtime_mlx.mistral5.cache import prefill_cache_capacity, prefill_wired_headroom_bytes
     from runtime_mlx.mistral5.model import _Arena, _KNAPSACK_LAYER_WEIGHTS
 
     assert MAC_CACHE_BYTES == 4_450_000_000
 
     ram_24g = 24 << 30
     base = MAC_CACHE_BYTES
-    # <= 128K keeps full 4.60 GB arena; 256K trims to ~4.13 GB so peak_mlx <= 10.0 GB & peak_phys <= 10.9 GB.
+    # Keep the combined slab and raw KV allocation within the 128K budget.
     assert recommend_arena_bytes(32768, ram_24g, base) == base
     assert recommend_arena_bytes(65536, ram_24g, base) == base
     assert recommend_arena_bytes(131072, ram_24g, base) == base
@@ -242,8 +242,8 @@ def test_context_aware_arena_and_expert_window(monkeypatch):
     c512_c = recommend_arena_bytes(524288, ram_24g, base, kv_compressed=True)
     c512_e8 = recommend_arena_bytes(524288, ram_24g, base, kv_compressed="e8")
     c1m = recommend_arena_bytes(1048576, ram_24g, base, kv_compressed="e8")
-    assert 4_000_000_000 <= c256 < base
-    assert int(4.05 * (1 << 30)) + 262144 * 5805 + c256 <= 10_000_000_000
+    assert 3_500_000_000 <= c256 < base
+    assert prefill_cache_capacity(262144) * 5805 + c256 <= prefill_cache_capacity(131072) * 5805 + base
     assert c256 > c512 >= 2_600_000_000
     assert c512_e8 > c512_c > c512  # live KV compression reclaims arena capacity!
     assert c1m >= 2_600_000_000
@@ -255,7 +255,7 @@ def test_context_aware_arena_and_expert_window(monkeypatch):
     assert prefill_wired_headroom_bytes(ram_bytes=28 << 30) == 7_500_000_000
     assert prefill_wired_headroom_bytes(ram_bytes=64 << 30) == 2_800_000_000
 
-    # expert_window decouples W=32K/16K from 9GB/6GB arenas on >18 GiB Macs (including 256K trimmed eff_cap ~3.90 GB).
+    # The long-context slab must retain 16K expert windows.
     class _DummyCache:
         def __init__(self, cap):
             self.capacity = cap
@@ -274,7 +274,7 @@ def test_context_aware_arena_and_expert_window(monkeypatch):
     assert expert_window(512, c4p6g, prompt_len=262144) == 16384
     assert expert_window(512, c4p6g, prompt_len=524288) == 16384
     assert expert_window(512, c4p6g, prompt_len=1048576) == 8192
-    assert expert_window(512, _DummyCache(3_890_000_000), prompt_len=262144) == 16384
+    assert expert_window(512, _DummyCache(c256), prompt_len=262144) == 16384
     assert expert_window(512, _DummyCache(3_000_000_000), prompt_len=65536) == 8192
 
     # Exclusive XNU UBC L2 stays at 1.5 GB at 4.60 GB arena (eff_cap ~4.34 GB <=128K)
