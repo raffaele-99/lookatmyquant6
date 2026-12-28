@@ -1,4 +1,4 @@
-"""Hardware-aware Qwen4-35B-A3B and Mistral 5 Nano model catalog and macOS storage inspection."""
+"""Hardware-aware Qwen4-35B-A3B, Mistral 5 Nano, and Muse Glimmer 1.5 catalog and macOS storage inspection."""
 
 from __future__ import annotations
 
@@ -24,6 +24,15 @@ MISTRAL5_MANIFEST_FORMATS: frozenset[str] = frozenset({
 })
 MISTRAL5_PRESETS: tuple[str, ...] = ("all", "32gb_5090", "24gb", "24gb_mac", "16gb", "12gb")
 MISTRAL5_AUTO_PRESETS: tuple[str, ...] = ("auto", *MISTRAL5_PRESETS)
+
+GLIMMER_BUNDLE_FORMAT = "glimmer-lamq-1"
+GLIMMER_HF_FORMAT = "muse_glimmer"
+GLIMMER_MANIFEST_FILE = "lamq_glimmer_manifest.json"
+GLIMMER_MANIFEST_FORMATS: frozenset[str] = frozenset({
+    GLIMMER_BUNDLE_FORMAT,
+    GLIMMER_HF_FORMAT,
+})
+GLIMMER_DEFAULT_DRAFTER = "netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
 
 
 @dataclass(frozen=True)
@@ -243,6 +252,97 @@ _MISTRAL5_BY_LEAF = {v.repo_id.rsplit("/", 1)[-1]: v for v in MISTRAL5_CATALOG}
 
 
 @dataclass(frozen=True)
+class GlimmerVariant:
+    """One curated Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B`) checkpoint edition."""
+
+    repo_id: str
+    short_name: str
+    display_name: str
+    peak_memory_gb: float
+    disk_gb: float
+    default_global_kv: str
+    default_drafter: str
+    quant_recipe: str
+    summary: str
+    text_only_default: bool = True
+    family: str = "glimmer"
+
+    @property
+    def defaults(self) -> ModelDefaults:
+        return model_defaults_for_family(self.family)
+
+    @property
+    def is_split(self) -> bool:
+        return False
+
+    @property
+    def supports_swift(self) -> bool:
+        return False
+
+    @property
+    def full_table_repo_id(self) -> str:
+        return self.repo_id
+
+    @property
+    def default_router_mode(self) -> str | None:
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+GLIMMER_CATALOG: tuple[GlimmerVariant, ...] = (
+    GlimmerVariant(
+        repo_id="netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-4bit",
+        short_name="Glimmer TCQ 4-bit",
+        display_name="Muse Glimmer 1.5 (LayerFit TCQ 4-bit)",
+        peak_memory_gb=13.5,
+        disk_gb=16.15,
+        default_global_kv="q4_0",
+        default_drafter="netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
+        quant_recipe="stq-4bit",
+        summary="MIT STQ trellis 4-bit build. Text-only repack fits 24 GB Macs with DFlash-2.",
+    ),
+    GlimmerVariant(
+        repo_id="netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-3bit",
+        short_name="Glimmer TCQ 3-bit",
+        display_name="Muse Glimmer 1.5 (LayerFit TCQ 3-bit)",
+        peak_memory_gb=10.2,
+        disk_gb=12.68,
+        default_global_kv="q8_0",
+        default_drafter="netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit",
+        quant_recipe="stq-3bit",
+        summary="Compact MIT STQ trellis 3-bit build. Leaves wide KV headroom on 24 GB Macs.",
+    ),
+    GlimmerVariant(
+        repo_id="precisit/Muse-Glimmer-1.5-30B-MLX-Mixed-4.67bpw",
+        short_name="Glimmer Mixed 4.67bpw",
+        display_name="Muse Glimmer 1.5 (Mixed 4.67 bpw)",
+        peak_memory_gb=15.3,
+        disk_gb=17.39,
+        default_global_kv="q4_0",
+        default_drafter="precisit/Muse-Glimmer-1.5-30B-assistant-MLX-4bit",
+        quant_recipe="affine-mixed-4.67bpw",
+        summary="Calibrated mixed-precision affine build. Repacks text-only with DFlash-2 for 24 GB Macs.",
+    ),
+    GlimmerVariant(
+        repo_id="smartypantsnet/Muse-Glimmer-1.5-30B-INT4-MLX-4bit",
+        short_name="Glimmer QAD INT4",
+        display_name="Muse Glimmer 1.5 (Text QAD INT4)",
+        peak_memory_gb=15.7,
+        disk_gb=15.67,
+        default_global_kv="q4_0",
+        default_drafter="seudonym/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit",
+        quant_recipe="affine-qad-4bit",
+        summary="Text-only lossless Meta QAD INT4 repack with FP16 norms and QAT DFlash-2 pairing.",
+    ),
+)
+
+_GLIMMER_BY_REPO = {v.repo_id: v for v in GLIMMER_CATALOG}
+_GLIMMER_BY_LEAF = {v.repo_id.rsplit("/", 1)[-1]: v for v in GLIMMER_CATALOG}
+
+
+@dataclass(frozen=True)
 class MlxLmVariant:
     """One curated compact `mlx-lm` checkpoint edition for fast everyday assistant chat."""
 
@@ -439,6 +539,84 @@ def lookup_mistral5_variant(repo_id: str) -> Mistral5Variant | None:
     return _MISTRAL5_BY_LEAF.get(leaf)
 
 
+def lookup_glimmer_variant(repo_id: str) -> GlimmerVariant | None:
+    """Look up a curated Muse Glimmer 1.5 edition by HF repo ID or directory basename."""
+    cleaned = repo_id.strip().rstrip("/")
+    if not cleaned:
+        return None
+    direct = _GLIMMER_BY_REPO.get(cleaned)
+    if direct is not None:
+        return direct
+    leaf = cleaned.rsplit("/", 1)[-1]
+    return _GLIMMER_BY_LEAF.get(leaf)
+
+
+def is_glimmer_model(model_ref: str) -> bool:
+    """Return True if `model_ref` refers to a Muse Glimmer 1.5 bundle or HF checkpoint."""
+    cleaned = str(model_ref or "").strip()
+    if not cleaned:
+        return False
+    if lookup_glimmer_variant(cleaned) is not None:
+        return True
+    p = Path(cleaned).expanduser()
+    if (cleaned.startswith(("/", "~", ".")) or p.is_dir()) and p.is_dir():
+        for fname in (GLIMMER_MANIFEST_FILE, "manifest.json"):
+            mpath = p / fname
+            if mpath.is_file():
+                try:
+                    data = json.loads(mpath.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and str(data.get("format", "")).startswith("glimmer-lamq"):
+                        return True
+                except (OSError, ValueError, TypeError):
+                    pass
+        cfg_path = p / "config.json"
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(cfg, dict):
+                    mtype = str(cfg.get("model_type") or "").strip().lower()
+                    tcfg = cfg.get("text_config")
+                    tmtype = str(tcfg.get("model_type") or "").strip().lower() if isinstance(tcfg, dict) else ""
+                    if mtype == GLIMMER_HF_FORMAT or tmtype == GLIMMER_HF_FORMAT:
+                        return True
+            except (OSError, ValueError, TypeError):
+                pass
+    lowered = cleaned.lower()
+    return any(token in lowered for token in ("muse-glimmer", "muse_glimmer", "glimmer-1.5", "glimmer-lamq"))
+
+
+def recommend_glimmer_kv_mode(ram_gb: float | None = None) -> str:
+    """Return the hardware-aware global KV cache mode (`q4_0` <= 28 GiB, `q8_0` > 28 GiB)."""
+    if ram_gb is None:
+        ram_gb = detect_hardware().total_ram_gb
+    return "q8_0" if ram_gb > 28.0 else "q4_0"
+
+
+def glimmer_fit_rating(variant: GlimmerVariant, ram_gb: float) -> str:
+    """Rate how comfortably a Muse Glimmer 1.5 `variant` fits in `ram_gb` GiB of unified memory."""
+    if ram_gb >= 32.0:
+        return "ideal" if variant.quant_recipe != "stq-3bit" else "fits"
+    if ram_gb >= 22.0:
+        if variant.quant_recipe in ("stq-4bit", "stq-3bit"):
+            return "ideal"
+        return "fits"
+    if ram_gb >= 15.0:
+        return "tight" if variant.quant_recipe == "stq-3bit" else "too_large"
+    return "too_large"
+
+
+def recommend_glimmer(ram_gb: float | None = None) -> tuple[GlimmerVariant, str]:
+    """Return `(recommended_variant, default_global_kv)` for Muse Glimmer 1.5 on a Mac's unified memory."""
+    if ram_gb is None:
+        ram_gb = detect_hardware().total_ram_gb
+    kv_mode = recommend_glimmer_kv_mode(ram_gb)
+    if ram_gb >= 22.0:
+        variant = _GLIMMER_BY_REPO["netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-4bit"]
+    else:
+        variant = _GLIMMER_BY_REPO["netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-3bit"]
+    return variant, kv_mode
+
+
 def lookup_mlx_lm_variant(repo_id: str) -> MlxLmVariant | None:
     """Look up a curated compact `mlx-lm` edition by HF repo ID or directory basename."""
     cleaned = repo_id.strip().rstrip("/")
@@ -522,14 +700,17 @@ def recommend_mistral5(ram_gb: float | None = None) -> tuple[Mistral5Variant, st
     return variant, recommend_mistral5_preset(variant, ram_gb)
 
 
-def resolve_variant_shorthand(spec: str) -> Qwen4Variant | Mistral5Variant | MlxLmVariant | None:
-    """Resolve a friendly checkpoint shorthand (`18.6gb`, `14gb`, `nano-24gb`, `lfm3`, etc.) or repo ID."""
+def resolve_variant_shorthand(spec: str) -> Qwen4Variant | Mistral5Variant | GlimmerVariant | MlxLmVariant | None:
+    """Resolve a friendly checkpoint shorthand (`18.6gb`, `14gb`, `nano-24gb`, `glimmer`, `lfm3`, etc.) or repo ID."""
     direct = lookup_variant(spec)
     if direct is not None:
         return direct
     direct_m5 = lookup_mistral5_variant(spec)
     if direct_m5 is not None:
         return direct_m5
+    direct_gl = lookup_glimmer_variant(spec)
+    if direct_gl is not None:
+        return direct_gl
     direct_mlx = lookup_mlx_lm_variant(spec)
     if direct_mlx is not None:
         return direct_mlx
@@ -586,6 +767,24 @@ def resolve_variant_shorthand(spec: str) -> Qwen4Variant | Mistral5Variant | Mlx
     mistral5_repo = mistral5_aliases.get(key)
     if mistral5_repo:
         return _MISTRAL5_BY_REPO.get(mistral5_repo)
+    glimmer_aliases: dict[str, str] = {
+        "glimmer": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-4bit",
+        "glimmer-1.5": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-4bit",
+        "glimmer1.5": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-4bit",
+        "muse-glimmer": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-4bit",
+        "muse-glimmer-1.5": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-4bit",
+        "glimmer-4bit": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-4bit",
+        "glimmer-tcq-4bit": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-4bit",
+        "glimmer-3bit": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-3bit",
+        "glimmer-tcq-3bit": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-3bit",
+        "glimmer-mixed": "precisit/Muse-Glimmer-1.5-30B-MLX-Mixed-4.67bpw",
+        "glimmer-4.67bpw": "precisit/Muse-Glimmer-1.5-30B-MLX-Mixed-4.67bpw",
+        "glimmer-qad": "smartypantsnet/Muse-Glimmer-1.5-30B-INT4-MLX-4bit",
+        "glimmer-int4": "smartypantsnet/Muse-Glimmer-1.5-30B-INT4-MLX-4bit",
+    }
+    glimmer_repo = glimmer_aliases.get(key)
+    if glimmer_repo:
+        return _GLIMMER_BY_REPO.get(glimmer_repo)
     mlx_aliases: dict[str, str] = {
         "lfm3": "LiquidAI/LFM3-1.7B-MLX-8bit",
         "lfm3-1.7b": "LiquidAI/LFM3-1.7B-MLX-8bit",
@@ -715,8 +914,42 @@ def _scan_mlx_repo_cache(hub: Path, repo_id: str) -> tuple[Path | None, int]:
     return snapshot_path, size_bytes
 
 
+def _scan_glimmer_repo_cache(hub: Path, repo_id: str) -> tuple[Path | None, int]:
+    """Return `(latest_snapshot_path, total_blob_bytes)` for a cached Muse Glimmer 1.5 repo."""
+    repo_dir = hub / _repo_cache_dir_name(repo_id)
+    snaps_dir = repo_dir / "snapshots"
+    snapshot_path: Path | None = None
+    if snaps_dir.is_dir():
+        for child in sorted(snaps_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if not child.is_dir():
+                continue
+            if (child / GLIMMER_MANIFEST_FILE).is_file() or (child / "manifest.json").is_file():
+                snapshot_path = child
+                break
+            if (
+                (child / "config.json").is_file()
+                and (
+                    (child / "model.safetensors").exists()
+                    or (child / "model.safetensors.index.json").exists()
+                    or any(child.glob("*.safetensors"))
+                )
+            ):
+                snapshot_path = child
+                break
+    size_bytes = 0
+    blobs_dir = repo_dir / "blobs"
+    if blobs_dir.is_dir():
+        for bf in blobs_dir.iterdir():
+            if bf.is_file() and not bf.name.endswith(".incomplete"):
+                try:
+                    size_bytes += bf.stat().st_size
+                except OSError:
+                    pass
+    return snapshot_path, size_bytes
+
+
 def scan_local_models(hf_home: str | Path | None = None) -> dict[str, dict[str, Any]]:
-    """Inspect local Hugging Face cache for downloaded Qwen4, Mistral 5 Nano, and compact MLX editions."""
+    """Inspect local Hugging Face cache for downloaded Qwen4, Mistral 5 Nano, Muse Glimmer 1.5, and compact MLX editions."""
     hub = hf_hub_dir(hf_home)
     overlays_root = swift_overlays_dir(hf_home)
     results: dict[str, dict[str, Any]] = {}
@@ -738,6 +971,17 @@ def scan_local_models(hf_home: str | Path | None = None) -> dict[str, dict[str, 
     for variant in MISTRAL5_CATALOG:
         rid = variant.repo_id
         snapshot_path, size_bytes = _scan_repo_cache(hub, rid)
+        results[rid] = {
+            "downloaded": snapshot_path is not None,
+            "size_bytes": size_bytes,
+            "snapshot_path": str(snapshot_path) if snapshot_path is not None else None,
+            "swift_overlay_ready": False,
+            "swift_overlay_bytes": 0,
+            "swift_overlay_path": None,
+        }
+    for variant in GLIMMER_CATALOG:
+        rid = variant.repo_id
+        snapshot_path, size_bytes = _scan_glimmer_repo_cache(hub, rid)
         results[rid] = {
             "downloaded": snapshot_path is not None,
             "size_bytes": size_bytes,

@@ -34,8 +34,10 @@
 - `runtime_mlx/mistral5/` implements Mistral 5 Nano layers, Metal kernels, the Tekken tokeniser, speculative drafting, and vision.
   It also handles spine repacking and KV codecs.
   Its `native/` subpackage runs pure Metal 4 target and MTP decode.
+- `runtime_mlx/glimmer/` implements [Muse Glimmer 1.5](muse-glimmer-1.5.md) text layers, hybrid KV cache, repacking, and disk prompt cache.
+  Its `native/` subpackage runs Metal 4 decode and block verification.
 - `runtime_mlx/server/` provides HTTP inference, telemetry, and model management.
-- `runtime_mlx/legacy/` isolates compatibility backends from the two model packages.
+- `runtime_mlx/legacy/` isolates compatibility backends from the three model packages.
 
 ### HTTP Server
 
@@ -57,6 +59,7 @@ The modules in `runtime_mlx/server/` implement the [HTTP endpoints](server.md#en
 - `tests/server/` covers management requests, model lifecycle, Tailscale forwarding, and host and origin checks.
 - `tests/qwen4/` covers synthetic MLX Qwen4 checkpoints, MTP, n-gram table selection, vision, and periodic MoE.
 - `tests/mistral5/` covers kernels, MPP prefill, compiled decode, repacking, speculative decoding, and server integration.
+- `tests/glimmer/` covers Muse Glimmer 1.5 parity, Metal 4 kernels, repacking, CLI wiring, and server routing.
 - `tests/legacy/` checks compatibility with earlier MLX backends.
 
 ## Engine Internals

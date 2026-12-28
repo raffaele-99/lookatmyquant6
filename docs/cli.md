@@ -13,6 +13,7 @@ Use `lamq6` for local generation, HTTP inference, and native macOS server manage
 - Use `lamq6 service <action>` to control the [background service](macos-app.md#subcommands).
 - Use `lamq6 app` to build, install, or launch the [macOS menu bar app](macos-app.md#installation).
 - Run `lamq6 benchmark <model>` to measure prefill and decode throughput.
+- Run `lamq6 repack-glimmer <source> <output>` to build a [`glimmer-lamq-1` bundle](muse-glimmer-1.5.md#repacking-lamq6-repack-glimmer).
 - Run `lamq6 info <model>` to inspect checkpoint metadata without loading weights.
 
 ## Hardware-Aware Defaults
@@ -43,6 +44,19 @@ At model load, the runtime reads unified memory via `mlx.core.device_info()["mem
 | Native MTP (`mtp_rtr2`) | Auto-loaded and GPU-pinned (`0.88 GB`) | Auto-loaded and GPU-pinned (`0.88 GB`) | `--no-mtp`, `--mtp-variant`, `LAMQ_M5_STREAM_MTP` |
 | Draft vocabulary shortlist | `65,536` Tekken rows | `65,536` Tekken rows | `LAMQ_M5_DRAFT_VOCAB` |
 | Sampling defaults | `temp=1.0`, `top_p=1.0`, `min_p=0.005` | `temp=1.0`, `top_p=1.0`, `min_p=0.005` | `--temp`, `--top-p`, `--min-p` |
+| Server context limit | `131072` tokens | `131072` tokens | `--context N` |
+
+### Muse Glimmer 1.5
+
+See [Muse Glimmer 1.5](muse-glimmer-1.5.md) for architecture details, checkpoints, and KV budgets.
+
+| Parameter | <= 28 GiB RAM (24 GB Mac) | > 28 GiB RAM (32 GB+ Mac) | Override |
+|---|---|---|---|
+| Modality | Text-only (vision skipped) | Text-only (vision skipped) | `--keep-vision` on repack |
+| Global KV format | `q4_0` (group 32) | `q8_0` (group 32) | `--global-kv`, `LAMQ_GLOBAL_KV` |
+| Sliding-window KV | Fixed `78 MiB` BF16 ring | Fixed `78 MiB` BF16 ring | — |
+| Speculative drafter | Optional `DFlash-2` | Optional `DFlash-2` | `--dflash2`, `--drafter` |
+| Sampling defaults | `temp=0.7`, `top_p=0.95` | `temp=0.7`, `top_p=0.95` | `--temp`, `--top-p`, `--top-k` |
 | Server context limit | `131072` tokens | `131072` tokens | `--context N` |
 
 ## CLI Examples
@@ -98,7 +112,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 ### Speculative Decoding
 
-- `--dflash2`: Enable the `DFlash2` parallel block-diffusion drafter (`incoai/Qwen4-35B-A3B-DFlash2`).
+- `--dflash2`: Enable the `DFlash2` parallel block-diffusion drafter on Qwen4 or [Muse Glimmer 1.5](muse-glimmer-1.5.md#dflash-2-speculative-drafting).
 - `--drafter PATH_OR_REPO`: Select a drafter (`auto`, `mtp`, `dflash2`, `none`, local directory, or Hugging Face repo).
 - `--draft-steps N` (default: auto): Lock a fixed draft length instead of adaptive confidence-gated MTP (`1` to `6`).
 - `--no-mtp`: Disable the native MTP drafter.

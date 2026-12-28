@@ -68,6 +68,14 @@ MISTRAL5_DEFAULTS = ModelDefaults(
     default_reasoning_effort="medium",
 )
 
+# Muse Glimmer 1.5 (meta-models/Muse-Glimmer-1.5-30B) Apple Silicon defaults (128K default server context).
+GLIMMER_DEFAULTS = ModelDefaults(
+    family="glimmer",
+    default_context=131072,
+    sampling=SamplingDefaults(temp=0.7, top_p=0.95, top_k=0, min_p=0.0),
+    default_reasoning_effort="medium",
+)
+
 # Liquid AI LFM3-1.7B official general/assistant sampling defaults (temp=0.1, top_p=1.0, top_k=50).
 LFM3_DEFAULTS = ModelDefaults(
     family="lfm3",
@@ -105,6 +113,8 @@ MODEL_DEFAULTS_BY_FORMAT: dict[str, ModelDefaults] = {
     "qwen4-packed-1-split": QWEN4_DEFAULTS,
     "mistral5-nano-lamq-v1": MISTRAL5_DEFAULTS,
     "mistral5-nano-lamq-mixed-v1": MISTRAL5_DEFAULTS,
+    "glimmer-lamq-1": GLIMMER_DEFAULTS,
+    "muse_glimmer": GLIMMER_DEFAULTS,
     "mlx-lm": MLX_LM_DEFAULTS,
     "fermion-neutrino2": NEUTRINO2_DEFAULTS,
 }
@@ -112,6 +122,8 @@ MODEL_DEFAULTS_BY_FORMAT: dict[str, ModelDefaults] = {
 MODEL_DEFAULTS_BY_FAMILY: dict[str, ModelDefaults] = {
     "qwen4": QWEN4_DEFAULTS,
     "mistral5": MISTRAL5_DEFAULTS,
+    "glimmer": GLIMMER_DEFAULTS,
+    "muse_glimmer": GLIMMER_DEFAULTS,
     "lfm3": LFM3_DEFAULTS,
     "neutrino2": NEUTRINO2_DEFAULTS,
     "mlx_lm": MLX_LM_DEFAULTS,
@@ -131,7 +143,7 @@ def model_defaults_for_format(fmt: str | None, *, model_type: str | None = None)
 
 
 def model_defaults_for_family(family: str | None) -> ModelDefaults:
-    """Return canonical `ModelDefaults` for a model family (`qwen4`, `mistral5`, `lfm3`, `mlx_lm`, `legacy`)."""
+    """Return canonical `ModelDefaults` for a model family (`qwen4`, `mistral5`, `glimmer`, `lfm3`, `mlx_lm`, `legacy`)."""
     if not family:
         return LEGACY_DEFAULTS
     return MODEL_DEFAULTS_BY_FAMILY.get(family.strip().lower(), LEGACY_DEFAULTS)

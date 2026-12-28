@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
+from ..catalog import GLIMMER_MANIFEST_FORMATS as GLIMMER_FORMATS, recommend_glimmer_kv_mode
 from ..cli_args import mistral5_load_kwargs, qwen4_load_kwargs
 from ..common.capacity import (
     DEFAULT_CAPACITY,
@@ -86,6 +87,19 @@ def _collect_qwen4_eos_ids(path: Path, tok: Any, hf: Any) -> set[int]:
     unk = getattr(hf, "unk_token_id", None)
     if convert_fn is not None:
         for special_eos in ("<|im_end|>", "<|endoftext|>"):
+            tid = convert_fn(special_eos)
+            if isinstance(tid, int) and tid >= 0 and (unk is None or tid != unk):
+                eos.add(tid)
+    return eos
+
+
+def _collect_glimmer_eos_ids(path: Path, tok: Any, hf: Any) -> set[int]:
+    """Gather all EOS token IDs from tokenizer, config JSONs, and Glimmer special tokens."""
+    eos = _collect_qwen4_eos_ids(path, tok, hf)
+    convert_fn = getattr(hf, "convert_tokens_to_ids", None)
+    unk = getattr(hf, "unk_token_id", None)
+    if convert_fn is not None:
+        for special_eos in ("<|eot_id|>", "<|end_of_text|>"):
             tid = convert_fn(special_eos)
             if isinstance(tid, int) and tid >= 0 and (unk is None or tid != unk):
                 eos.add(tid)
@@ -252,11 +266,12 @@ class Engine:
         self.args = args
         path = resolve_path(args.model)
         fmt = detect_format(path)
-        if fmt not in ("inkling2-packed", "qwen4-packed-1", MLX_LM_FORMAT, *NANO_FORMATS):
+        if fmt not in ("inkling2-packed", "qwen4-packed-1", MLX_LM_FORMAT, *NANO_FORMATS, *GLIMMER_FORMATS):
             raise SystemExit(
                 f"lamq6 serve supports packed Inkling-2-Mini (inkling2-packed), Qwen4 "
                 f"(qwen4-packed-1 / qwen4-packed-1-split), Mistral 5 Nano "
-                f"({', '.join(NANO_FORMATS)}), and compact MLX-LM ({MLX_LM_FORMAT}) models; "
+                f"({', '.join(NANO_FORMATS)}), Muse Glimmer 1.5 ({', '.join(sorted(GLIMMER_FORMATS))}), "
+                f"and compact MLX-LM ({MLX_LM_FORMAT}) models; "
                 f"{args.model} is {fmt}"
             )
         from ..model_config import model_defaults_for_format
@@ -272,6 +287,21 @@ class Engine:
                 params_path = path / "params.json"
                 if params_path.is_file():
                     max_pos = int(json.loads(params_path.read_bytes()).get("max_position_embeddings", defaults.default_context))
+                args.context = min(defaults.default_context, max_pos)
+            elif fmt in GLIMMER_FORMATS:
+                max_pos = defaults.default_context
+                for cfg_name in ("lamq_glimmer_manifest.json", "config.json"):
+                    cfg_path = path / cfg_name
+                    if cfg_path.is_file():
+                        try:
+                            cfg_raw = json.loads(cfg_path.read_bytes())
+                            tc = cfg_raw.get("text_config", cfg_raw) if isinstance(cfg_raw, dict) else {}
+                            raw_pos = tc.get("max_position_embeddings") if isinstance(tc, dict) else None
+                            if isinstance(raw_pos, int) and raw_pos >= 2:
+                                max_pos = raw_pos
+                                break
+                        except (OSError, ValueError, TypeError):
+                            pass
                 args.context = min(defaults.default_context, max_pos)
             elif fmt == MLX_LM_FORMAT:
                 max_pos = defaults.default_context
@@ -295,6 +325,9 @@ class Engine:
         args.min_p = eff_sampling.min_p
         if fmt in NANO_FORMATS:
             self._load_mistral5(args, path)
+            return
+        if fmt in GLIMMER_FORMATS:
+            self._load_glimmer(args, path)
             return
         if fmt == "qwen4-packed-1":
             self._load_qwen4(args, path)
@@ -401,6 +434,82 @@ class Engine:
         disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
         server_log(
             f"loaded {args.model} ({draft_label}{residency_note}, kv=fp8, embed=stream, "
+            f"prefill_chunk={chunk_eff}{disk_note}, single-stream) in "
+            f"{time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB"
+        )
+
+    def _load_glimmer(self, args: argparse.Namespace, path: Path) -> None:
+        import mlx.core as mx
+
+        from ..runtime import Runtime
+
+        if getattr(args, "swift", False):
+            raise ValueError("--swift requires a whole packed Qwen4 model")
+        if getattr(args, "codec", "full") != "full":
+            raise ValueError("Muse Glimmer 1.5 does not support --codec latin")
+        raw_kv = getattr(args, "global_kv", None)
+        if raw_kv is not None and raw_kv not in ("bf16", "q8_0", "q4_0"):
+            raise ValueError(f"Muse Glimmer 1.5 --global-kv must be bf16, q8_0, or q4_0 (got {raw_kv!r})")
+        raw_chunk = getattr(args, "prefill_chunk", None)
+        if raw_chunk is not None and raw_chunk < -1:
+            raise ValueError("Muse Glimmer 1.5 --prefill-chunk must be -1, zero, or positive")
+
+        t0 = time.perf_counter()
+        self.rt = Runtime.load(
+            path,
+            drafter=args.drafter,
+            global_kv=raw_kv,
+        )
+        self.m = self.rt.model
+        self.tok = self.rt.tokenizer
+        inner = getattr(self.tok, "_tokenizer", None)
+        self.hf = inner if (inner is not None and hasattr(inner, "convert_tokens_to_ids")) else self.tok
+        self.drafter = self.rt.drafter
+        self.ids = {}
+        model_root = getattr(self.rt, "model_path", None) or path
+        self.eos_ids = _collect_glimmer_eos_ids(Path(model_root), self.tok, self.hf)
+        self.scheduler = None
+        self.max_concurrent = 1
+        self.vision_supported = False
+
+        kv_effective = getattr(self.m, "kv_mode", None) or raw_kv or recommend_glimmer_kv_mode()
+        try:
+            if getattr(self.m, "packed_dir", None) is None:
+                self.m.packed_dir = Path(model_root)
+            if getattr(self.m, "kv_mode", None) is None:
+                self.m.kv_mode = kv_effective
+        except Exception:
+            pass
+
+        cfg_obj = getattr(self.m, "config", None) or getattr(self.m, "cfg", None)
+        max_pos = getattr(cfg_obj, "max_position_embeddings", None)
+        if isinstance(max_pos, int) and max_pos >= 2 and args.context > max_pos:
+            raise ValueError(f"--context ({args.context}) exceeds model max_position_embeddings ({max_pos})")
+
+        cache_dir = getattr(args, "prompt_cache_dir", None)
+        if cache_dir or args.prompt_cache:
+            from ..glimmer.prompt_cache import GlimmerPromptCache
+
+            self.prompt_cache = GlimmerPromptCache(
+                cache_dir=cache_dir,
+                max_entries=int(args.prompt_cache or 0),
+                max_disk_gb=float(getattr(args, "prompt_cache_gb", 20.0)),
+            )
+        else:
+            self.prompt_cache = None
+
+        try:
+            ws = int((mx.device_info() or {}).get("max_recommended_working_set_size", 0) or 0)
+            self._working_set_bytes = ws
+        except Exception:
+            pass
+
+        chunk_eff = int(raw_chunk) if (isinstance(raw_chunk, int) and raw_chunk > 0) else 512
+        self.effective_prefill_chunk = chunk_eff
+        draft_label = "with dflash2" if self.drafter is not None else "serial"
+        disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
+        server_log(
+            f"loaded {args.model} ({draft_label}, kv={kv_effective}, "
             f"prefill_chunk={chunk_eff}{disk_note}, single-stream) in "
             f"{time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB"
         )
@@ -771,7 +880,13 @@ class Engine:
                     rendered = self.tok.apply_chat_template(messages, **{**kw, "tokenize": False})
                     if isinstance(rendered, str):
                         return self._tokenize_rendered_incremental(rendered, (*tpl_id, delim), delim), effort, tool_names
-            return self.tok.apply_chat_template(messages, **kw), effort, tool_names
+            try:
+                return self.tok.apply_chat_template(messages, **kw), effort, tool_names
+            except TypeError:
+                if "reasoning_effort" in kw and getattr(self, "fmt", None) in GLIMMER_FORMATS:
+                    kw_plain = {k: v for k, v in kw.items() if k != "reasoning_effort"}
+                    return self.tok.apply_chat_template(messages, **kw_plain), effort, tool_names
+                raise
         except Exception as e:
             raise RequestError(400, "chat template could not render messages and tools") from e
 
@@ -951,7 +1066,7 @@ class Engine:
             max_tokens = remaining
         vocab_size = (
             int(self.m.config.vocab_size)
-            if getattr(self, "fmt", "inkling2-packed") in ("qwen4-packed-1", MLX_LM_FORMAT)
+            if getattr(self, "fmt", "inkling2-packed") in ("qwen4-packed-1", MLX_LM_FORMAT, *GLIMMER_FORMATS)
             else self.m.lm_head.order_mx.size
         )
         from ..model_config import model_defaults_for_format
@@ -1319,9 +1434,117 @@ class Engine:
         }
         return usage, finish
 
+    def _run_glimmer(
+        self,
+        job: dict,
+        emit: Callable[[str, Any], None],
+        gone: Callable[[], bool],
+    ) -> tuple[dict, str]:
+        import mlx.core as mx
+
+        from ..glimmer import stream_glimmer
+
+        ids = job["ids"]
+        if gone():
+            raise ClientGone()
+        stats: dict[str, Any] = {}
+        mx.reset_peak_memory()
+        t0 = time.perf_counter()
+        cap_ctrl = None if job.get("bypass_capacity") else getattr(self, "capacity_controller", None)
+        cap_ctx = cap_ctrl.scope(cancel_check=gone) if cap_ctrl is not None else cancel_scope(gone)
+
+        chunk_sz = int(getattr(self, "effective_prefill_chunk", None) or 512)
+        parser = Qwen4OutputParser(
+            self.hf,
+            self.eos_ids,
+            job["tool_names"],
+            starts_in_think=False,
+            tool_schemas=job.get("tool_schemas"),
+        )
+        n_gen, finish, last_check = 0, None, time.perf_counter()
+        gen = None
+        with cap_ctx:
+            try:
+                gen = stream_glimmer(
+                    self.m,
+                    ids,
+                    max_tokens=job["max_tokens"],
+                    temp=job["temp"],
+                    top_p=job["top_p"],
+                    top_k=job["top_k"],
+                    min_p=job.get("min_p", 0.0),
+                    seed=job.get("seed"),
+                    eos_ids=self.eos_ids,
+                    drafter=self.drafter,
+                    prompt_cache=self.prompt_cache if job["use_cache"] else None,
+                    prefill_chunk=chunk_sz,
+                    draft_steps=getattr(self.args, "draft_block_size", None),
+                    stats_out=stats,
+                )
+                for chunk in gen:
+                    for tok_id in chunk:
+                        n_gen += 1
+                        for ev in parser.feed(int(tok_id)):
+                            emit(*ev)
+                        if parser.done or n_gen >= job["max_tokens"]:
+                            break
+                    if parser.done or n_gen >= job["max_tokens"]:
+                        break
+                    if time.perf_counter() - last_check > 0.25:
+                        last_check = time.perf_counter()
+                        if gone():
+                            raise ClientGone()
+                for ev in parser.close():
+                    emit(*ev)
+                finish = parser.finish if parser.done else "length"
+            except InferenceCancelled:
+                raise ClientGone()
+            finally:
+                elapsed = time.perf_counter() - t0
+                if gen is not None:
+                    gen.close()
+                reused = int(stats.get("prompt_cached_tokens", 0) or 0)
+                prompt_s = float(stats.get("prompt_s", 0.0) or 0.0)
+                rounds_s = float(stats.get("rounds_s", 0.0) or 0.0)
+                decode_s = rounds_s if rounds_s > 0.0 else max(elapsed - prompt_s, 1e-9)
+                gen_tps = n_gen / decode_s if decode_s > 0.0 else 0.0
+                if n_gen > 0:
+                    self.last_generation_tps = gen_tps
+                server_log(
+                    f"prompt {len(ids)} tok (cached {reused}, prefill {prompt_s:.1f}s) | gen {n_gen} tok "
+                    f"({gen_tps:.1f} tok/s) | effort {job['effort']} temp {job['temp']} | "
+                    f"{finish or 'aborted'} | peak {mx.get_peak_memory() / 1e9:.2f} GB"
+                )
+                uncached_prefill = max(0, len(ids) - reused)
+                cache_bytes = int(mx.get_cache_memory())
+                active_bytes = int(mx.get_active_memory())
+                ws_bytes = int(getattr(self, "_working_set_bytes", 0) or 0)
+                high_pressure = (
+                    ws_bytes > 0
+                    and cache_bytes >= (128 << 20)
+                    and (active_bytes + cache_bytes) >= int(ws_bytes * 0.85)
+                )
+                if uncached_prefill >= 8192 or high_pressure:
+                    import gc
+
+                    gc.collect()
+                    mx.clear_cache()
+                elif cache_bytes >= (512 << 20):
+                    mx.clear_cache()
+
+        usage = {
+            "prompt_tokens": len(ids),
+            "completion_tokens": n_gen,
+            "total_tokens": len(ids) + n_gen,
+            "prompt_tokens_details": {"cached_tokens": reused},
+        }
+        return usage, finish
+
     def _run(self, job: dict, emit: Callable[[str, Any], None], gone: Callable[[], bool]) -> tuple[dict, str]:
         if getattr(self, "fmt", "inkling2-packed") in NANO_FORMATS:
             return self._run_mistral5(job, emit, gone)
+        if getattr(self, "fmt", None) in GLIMMER_FORMATS:
+            return self._run_glimmer(job, emit, gone)
         if getattr(self, "fmt", None) == MLX_LM_FORMAT:
             return self._run_mlx_lm(job, emit, gone)
         import mlx.core as mx
@@ -1443,7 +1666,7 @@ class Engine:
     def warmup(self) -> None:
         """Compile Metal kernels for prefill, greedy, and sampled paths before the first real request."""
         t0 = time.perf_counter()
-        if getattr(self, "fmt", "inkling2-packed") in ("qwen4-packed-1", *NANO_FORMATS):
+        if getattr(self, "fmt", "inkling2-packed") in ("qwen4-packed-1", *NANO_FORMATS, *GLIMMER_FORMATS):
             ctx = int(getattr(self.args, "context", 0) or 0)
             prefill_text = ("Warmup. " * 64 + "Say OK.") if ctx >= 512 else "Say OK."
             passes = (

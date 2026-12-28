@@ -21,6 +21,7 @@ from .cli_args import (
     add_drafter_args,
     add_mistral5_args,
     add_qwen4_args,
+    add_repack_glimmer_command,
     add_vision_args,
     mistral5_load_kwargs,
     qwen4_load_kwargs,
@@ -76,6 +77,7 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         default=None,
         help=(
             "Qwen4 MLX defaults to q8_0 (supports bf16, q8_0, q4_0). "
+            "Muse Glimmer 1.5 defaults to q4_0 on <= 28 GiB RAM and q8_0 above 28 GiB (supports bf16, q8_0, q4_0). "
             "Inkling MLX defaults to fp16 and supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, "
             "k2v1, or k2v1_disk (NVMe-offloaded Q8 + 4K RAM LRU)"
         ),
@@ -433,6 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_service_command(sub)
     add_app_command(sub)
     add_benchmark_command(sub)
+    add_repack_glimmer_command(sub)
     return ap
 
 
