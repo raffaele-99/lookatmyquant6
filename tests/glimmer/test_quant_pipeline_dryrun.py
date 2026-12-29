@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -506,6 +507,15 @@ else:
     mock.chmod(0o700)
     log = tmp_path / "calls"
     destination = tmp_path / "not created"
+    if shutil.disk_usage(tmp_path).free < 30 * (1 << 30):
+        for vol in sorted(Path("/Volumes").glob("*")):
+            if vol.is_mount() and "time machine" not in vol.name.casefold() and not vol.name.casefold().startswith("macintosh hd"):
+                try:
+                    if os.access(vol, os.W_OK | os.X_OK) and shutil.disk_usage(vol).free >= 30 * (1 << 30):
+                        destination = vol / f".glimmer-dryrun-probe-{os.getpid()}-not-created"
+                        break
+                except OSError:
+                    continue
 
     def invoke(offers, *flags, allow=True, credit="21.50"):
         # Always pin the mock first. Do not consult the actual CLI during tests.
@@ -535,7 +545,8 @@ def test_launch_syntax_storage_and_cleanup():
     assert text.index("trap cleanup EXIT") < text.index("create instance")
     assert "trap 'exit 130' INT" in text and "trap 'exit 143' TERM" in text
     assert "nohup" in text and "DEADLINE + 180" in text and 'kill "$WATCHDOG_PID"' in text
-    assert 'call("destroy", "instance"' in text and 'call("show", "instances"' in text
+    assert 'call("destroy", "instance", ident, "-y", "--raw")' in text and 'call("show", "instances"' in text
+    assert "--ssh-key" in text and "IdentitiesOnly=yes" in text
     assert "timeout --kill-after" in text
     assert "rsync -a --partial --inplace" in text and "fetch_file" in text and "RSH_WRAPPER" in text
     assert "SHA256SUMS" in text and "lamq6 repack-glimmer" in text

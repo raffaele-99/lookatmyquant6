@@ -7,15 +7,17 @@ die() { printf 'glimmer: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
 Usage: vast_glimmer_launch.sh [--dry-run | --execute] [--offer-id ID]
-       [--max-budget-usd USD] [--out-dir DIR] [--allow-internal-ssd]
+       [--max-budget-usd USD] [--out-dir DIR] [--ssh-key PATH] [--allow-internal-ssd]
 The default plan queries credit and offers without renting anything.
 Use GLIMMER_OUT_DIR or --out-dir to select a destination with 30 GiB free.
+Use VAST_SSH_KEY or --ssh-key to select a non-interactive private key file.
 The maximum planned cost is $18.00, including transfer and a $0.50 reserve.
 HELP
 }
 
 MODE=plan
 OUT=${GLIMMER_OUT_DIR:-}
+SSH_KEY=${VAST_SSH_KEY:-}
 OFFER=
 BUDGET=18.00
 INTERNAL=0
@@ -29,6 +31,7 @@ while (($#)); do
         --offer-id) OFFER=${2:?Missing offer ID}; [[ $OFFER =~ ^[1-9][0-9]*$ ]] || die "Invalid offer ID"; shift ;;
         --max-budget-usd) BUDGET=${2:?Missing budget}; shift ;;
         --out-dir) OUT=${2:?Missing output directory}; shift ;;
+        --ssh-key) SSH_KEY=${2:?Missing SSH key path}; shift ;;
         --help|-h) usage; exit 0 ;;
         *) die "Unknown option: $1" ;;
     esac
@@ -237,7 +240,7 @@ for attempt in range(12):
         for ident in ids:
             if ident.isdecimal():
                 try:
-                    call("destroy", "instance", ident)
+                    call("destroy", "instance", ident, "-y", "--raw")
                 except subprocess.SubprocessError:
                     pass
         rows = instances()
@@ -314,6 +317,10 @@ printf 'Instance %s. Local watchdog armed.\n' "$INSTANCE_ID"
 SSH_OPTS=(-F /dev/null -o BatchMode=yes -o ForwardAgent=no -o ClearAllForwardings=yes
     -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3
     -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=\"$RUN/.known_hosts\"")
+if [[ -n $SSH_KEY ]]; then
+    [[ -r $SSH_KEY ]] || die "SSH key is not readable"
+    SSH_OPTS+=(-o IdentitiesOnly=yes -i "$SSH_KEY")
+fi
 while :; do
     (( $(date +%s) < DEADLINE - 900 )) || die "No time left for setup and transfer"
     ENDPOINT=$(bounded "$VAST" ssh-url "$INSTANCE_ID" 2>/dev/null | python3 -c '
