@@ -697,6 +697,16 @@ def test_glimmer_output_parser_effort_and_bundled_drafter(tmp_path: Path) -> Non
 def test_global_sparse_k_runtime_policy_and_model_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify --global-sparse-k wiring across Runtime.load, server Engine, GlimmerModel, and DFlash-2 policy."""
     from runtime_mlx.common.dflash2 import GlimmerDFlash2Policy, glimmer_context_marginal_ms
+    from runtime_mlx.glimmer.model import DEFAULT_GLIMMER_GLOBAL_SPARSE_K, _normalize_global_sparse_k
+
+    # Hybrid QSA defaults to 8192 tokens above 16K context; 0 explicitly selects exact dense.
+    monkeypatch.delenv("LAMQ_GLIMMER_GLOBAL_SPARSE_K", raising=False)
+    assert DEFAULT_GLIMMER_GLOBAL_SPARSE_K == 8192
+    assert _normalize_global_sparse_k(None) == 8192
+    assert _normalize_global_sparse_k(0) == 0
+    monkeypatch.setenv("LAMQ_GLIMMER_GLOBAL_SPARSE_K", "0")
+    assert _normalize_global_sparse_k(None) == 0
+    monkeypatch.delenv("LAMQ_GLIMMER_GLOBAL_SPARSE_K", raising=False)
 
     # Policy caps 256K prior slope when global_sparse_k > 0 while preserving exact dense slope at 0.
     dense_ms = glimmer_context_marginal_ms(262144, "q4_0", global_sparse_k=0)

@@ -1510,7 +1510,8 @@ inline void prefill_bound(const device void *kc, const device T *ks, const devic
     using V = vec<T, 4>;
     float best = -INFINITY;
     for (uint h = 0; h < p.n_kv; ++h) {
-        float4 lo(INFINITY), hi(-INFINITY);
+        // Score two 32-token centroids per 64-token block to avoid min/max box inflation.
+        float4 m0(0.0f), m1(0.0f);
         for (uint i = 0; i < 64; ++i) {
             const uint row = h * p.stride + (block + 1) * 64 + i;
             float4 x;
@@ -1523,14 +1524,17 @@ inline void prefill_bound(const device void *kc, const device T *ks, const devic
                 const uint4 code = (uint4(word) >> (uint4(0, 1, 2, 3) * p.bits)) & ((1u << p.bits) - 1);
                 x = float4(code) * float(ks[g]) + float(kb[g]);
             }
-            lo = min(lo, x);
-            hi = max(hi, x);
+            if (i < 32) m0 += x;
+            else m1 += x;
         }
+        m0 *= (1.0f / 32.0f);
+        m1 *= (1.0f / 32.0f);
         // Use only the first query to avoid conditioning earlier outputs on later tokens.
         for (uint j = 0; j < 16; ++j) {
             const float4 a = float4(((const device V *)q)[(h * p.padded_q * 16 + j) * 32 + lane]);
-            const float bound = simd_sum(dot(a, select(lo, hi, a >= 0)));
-            best = max(best, bound);
+            const float s0 = simd_sum(dot(a, m0));
+            const float s1 = simd_sum(dot(a, m1));
+            best = max(best, max(s0, s1));
         }
     }
     if (!lane) scores[block] = best;

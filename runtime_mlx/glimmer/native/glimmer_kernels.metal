@@ -1651,12 +1651,14 @@ struct GlimmerEnvParams {
     uint sink, recent, k_mid;                // All three budgets count blocks
 };
 
-// One SIMD group writes the extrema of 32 dimensions in six bit planes.
+// One SIMD group writes 32-dim min/max bitplanes plus two 32-token INT8 centroids.
 struct GlimmerEnvGroup {
     half2 base_step;
     uint lower[3], upper[3];
+    half2 mean_scale;
+    char mean0[32], mean1[32];
 };
-static_assert(sizeof(GlimmerEnvGroup) == 28, "Unexpected envelope padding");
+static_assert(sizeof(GlimmerEnvGroup) == 96, "Unexpected envelope padding");
 
 template <uint Bits>
 inline void glimmer_build_env(
@@ -1665,10 +1667,14 @@ inline void glimmer_build_env(
 ) {
     const uint groups = p.head_dim / 32u;
     const uint block = p.from_blk + tg.x;
-    const uint end = min((block + 1u) * 64u, p.valid_len);
+    const uint base_t = block * 64u;
+    const uint end = min(base_t + 64u, p.valid_len);
+    const uint c0 = min(32u, end - base_t);
+    const uint c1 = end > base_t + 32u ? (end - base_t - 32u) : 0u;
     for (uint g = sg; g < groups; g += 4u) {
         float mn = INFINITY, mx = -INFINITY;
-        for (uint t = block * 64u; t < end; ++t) {
+        float s0 = 0.0f, s1 = 0.0f;
+        for (uint t = base_t; t < end; ++t) {
             const uint i = (tg.y * p.kv_cap + t) * groups + g;
             float x;
             if constexpr (Bits == 0u) {
@@ -1680,7 +1686,15 @@ inline void glimmer_build_env(
             }
             mn = min(mn, x);
             mx = max(mx, x);
+            if (t - base_t < 32u) s0 += x;
+            else s1 += x;
         }
+        const float m0 = s0 / float(max(c0, 1u));
+        const float m1 = c1 ? (s1 / float(c1)) : m0;
+        const half sc0 = half(max(simd_max(abs(m0)) / 127.0f, 0x1p-14f));
+        const half sc1 = half(max(simd_max(abs(m1)) / 127.0f, 0x1p-14f));
+        const char q0 = char(int(clamp(rint(m0 / float(sc0)), -127.0f, 127.0f)));
+        const char q1 = char(int(clamp(rint(m1 / float(sc1)), -127.0f, 127.0f)));
         // Enclose both the affine reconstruction and its BF16 value in the SDPA tile.
         if constexpr (Bits != 0u) {
             mn = min(mn, float(bfloat(mn)));
@@ -1700,7 +1714,12 @@ inline void glimmer_build_env(
         if (l && fma(float(l), s, a) >= mn) --l;
         if (h < 7u && mx > a && fma(float(h), s, a) <= mx) ++h;
         device GlimmerEnvGroup& dst = env[(tg.y * p.env_stride + block) * groups + g];
-        if (lane == 0u) dst.base_step = half2(base, step);
+        if (lane == 0u) {
+            dst.base_step = half2(base, step);
+            dst.mean_scale = half2(sc0, sc1);
+        }
+        dst.mean0[lane] = q0;
+        dst.mean1[lane] = q1;
         #pragma unroll
         for (uint bit = 0; bit < 3; ++bit) {
             const uint low = (uint)(simd_vote::vote_t)simd_ballot((l & (1u << bit)) != 0u);
@@ -1739,8 +1758,8 @@ inline float4 glimmer_env_codes(const device uint* planes, uint offset) {
     return float4(as_type<uchar4>(codes));
 }
 
-// Each 64x64 product adds one group of [Q, |Q|] x [centre, radius]^T.
-// Keep the accumulator on chip until every group has contributed.
+// Score both [Q, |Q|] x [centre, radius]^T and max(Q x mean0^T, Q x mean1^T) in one pass.
+// Plane 2*h holds box upper bounds; plane 2*h+1 holds 32-token centroid scores.
 template <uint HD>
 inline void glimmer_score_env_tiles(
     const device bfloat* q, const device GlimmerEnvGroup* env, device float* upper,
@@ -1749,14 +1768,24 @@ inline void glimmer_score_env_tiles(
 ) {
     using namespace mpp::tensor_ops;
     using tile = extents<int, 64, 64>;
+    using tile32 = extents<int, 32, 64>;
     using Q = tensor<threadgroup bfloat, tile, tensor_inline>;
     using K = tensor<threadgroup half, tile, tensor_inline>;
+    using Q32 = tensor<threadgroup bfloat, tile32, tensor_inline>;
+    using K32 = tensor<threadgroup half, tile32, tensor_inline>;
     constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc32 = matmul2d_descriptor(64, 64, 32, false, true, false,
+                                                matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<8>> mm;
+    matmul2d<desc32, execution_simdgroups<8>> mm32;
     auto acc = mm.template get_destination_cooperative_tensor<Q, K, float>();
+    auto acc_m0 = mm32.template get_destination_cooperative_tensor<Q32, K32, float>();
+    auto acc_m1 = mm32.template get_destination_cooperative_tensor<Q32, K32, float>();
     #pragma unroll
     for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < acc_m0.get_capacity(); ++i) { acc_m0[i] = 0.0f; acc_m1[i] = 0.0f; }
 
     const uint dim = HD == 0u ? p.head_dim : HD;
     const uint row = tg.y * 64u, col = tg.x * 64u;
@@ -1767,6 +1796,7 @@ inline void glimmer_score_env_tiles(
     for (uint g = 0; g < dim / 32u; ++g) {
         const device GlimmerEnvGroup& e = env[b * (dim / 32u) + g];
         const float2 a = float2(e.base_step);
+        const float2 ms = float2(e.mean_scale);
         const ushort4 signless(0x7fffu);
         #pragma unroll
         for (uint j = 0; j < 8u; j += 4u) {
@@ -1789,12 +1819,36 @@ inline void glimmer_score_env_tiles(
         K y(kt, tile(), array<int64_t, 2>{1, 64});
         mm.run(x, y, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint j = 0; j < 8u; j += 4u) {
+            const char4 m0c = *(const device char4*)(e.mean0 + d + j);
+            const char4 m1c = *(const device char4*)(e.mean1 + d + j);
+            *(threadgroup half4*)(kt + dst + j) = half4(float4(m0c) * ms.x);
+            *(threadgroup half4*)(kt + dst + j + 32u) = half4(float4(m1c) * ms.y);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        Q32 x32(qt, tile32(), array<int64_t, 2>{1, 64});
+        K32 k0(kt, tile32(), array<int64_t, 2>{1, 64});
+        K32 k1(kt + 32u, tile32(), array<int64_t, 2>{1, 64});
+        mm32.run(x32, k0, acc_m0);
+        mm32.run(x32, k1, acc_m1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    #pragma unroll
+    for (uint i = 0; i < acc_m0.get_capacity(); ++i) acc_m0[i] = max(acc_m0[i], acc_m1[i]);
     const uint nr = min(64u, p.rows - row), nc = min(64u, p.n_blocks - col);
-    auto out = tensor(upper + (tg.z * p.rows + row) * p.n_blocks + col,
-                      dextents<int, 2>{int(nc), int(nr)}, array<int, 2>{1, int(p.n_blocks)});
-    if (nr == 64u && nc == 64u) acc.store(out.slice<64, 64>(0, 0));
-    else acc.store(out);
+    auto out_box = tensor(upper + ((2u * tg.z) * p.rows + row) * p.n_blocks + col,
+                          dextents<int, 2>{int(nc), int(nr)}, array<int, 2>{1, int(p.n_blocks)});
+    auto out_mean = tensor(upper + ((2u * tg.z + 1u) * p.rows + row) * p.n_blocks + col,
+                           dextents<int, 2>{int(nc), int(nr)}, array<int, 2>{1, int(p.n_blocks)});
+    if (nr == 64u && nc == 64u) {
+        acc.store(out_box.slice<64, 64>(0, 0));
+        acc_m0.store(out_mean.slice<64, 64>(0, 0));
+    } else {
+        acc.store(out_box);
+        acc_m0.store(out_mean);
+    }
 }
 
 #define GLIMMER_ENV_SCORE(NAME, HD) \
@@ -1851,9 +1905,13 @@ kernel void glimmer_global_env_reduce(
     float best = -INFINITY;
     if (middle) {
         for (uint i = sg; i < p.rows; i += 8u) {
-            const uint r = tg.y * p.rows + i;
-            const float2 s = stats[r];
-            best = max(best, (upper[r * p.n_blocks + b] - s.x) * s.y);
+            const uint rb = (2u * tg.y) * p.rows + i;
+            const uint rm = (2u * tg.y + 1u) * p.rows + i;
+            const float2 sb = stats[rb];
+            const float2 sm = stats[rm];
+            const float zb = (upper[rb * p.n_blocks + b] - sb.x) * sb.y;
+            const float zm = (upper[rm * p.n_blocks + b] - sm.x) * sm.y;
+            best = max(best, max(zm, 0.7f * zb));
         }
     }
     threadgroup float maxima[8][32];

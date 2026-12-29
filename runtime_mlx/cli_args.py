@@ -489,7 +489,7 @@ def add_benchmark_command(sub: argparse._SubParsersAction) -> None:
         type=int,
         default=None,
         metavar="N",
-        help="Muse Glimmer 1.5 global sparse token budget above 16K context (default: 0 for exact dense)",
+        help="Muse Glimmer 1.5 global sparse token budget above 16K context (default: 8192; set 0 for exact dense)",
     )
     bench.add_argument(
         "--ane-prefill",

@@ -2181,8 +2181,8 @@ def _global_sparse_needle_metrics(
 @pytest.mark.parametrize("bits", [4, 8])
 def test_glimmer_global_sparse_needle_256k(shared_engine, bits: int) -> None:
     metrics = _global_sparse_needle_metrics(shared_engine, bits)
-    assert metrics["envelope_bytes"] == 2 * 4096 * 4 * 28
-    assert 13 * metrics["envelope_bytes"] < 12 * 1024**2
+    assert metrics["envelope_bytes"] == 2 * 4096 * 4 * 96
+    assert 13 * metrics["envelope_bytes"] < 42 * 1024**2
     assert metrics["selected_count"] == 98
     assert metrics["recall"] == 1.0 and metrics["cosine"] > 0.995, metrics
     assert metrics["top1"] and metrics["top5"], metrics

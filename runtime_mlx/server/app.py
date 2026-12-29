@@ -805,7 +805,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         metavar="N",
-        help="Muse Glimmer 1.5 global sparse token budget above 16K context (default: 0 for exact dense)",
+        help="Muse Glimmer 1.5 global sparse token budget above 16K context (default: 8192; set 0 for exact dense)",
     )
     p.add_argument(
         "--ane-prefill",

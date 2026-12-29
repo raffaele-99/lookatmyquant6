@@ -996,12 +996,15 @@ class GlimmerDecoderLayer(nn.Module):
         return residual + h
 
 
+DEFAULT_GLIMMER_GLOBAL_SPARSE_K = 8192
+
+
 def _normalize_global_sparse_k(value: int | None) -> int:
-    """Resolve optional global sparse token budget (`0` keeps exact dense attention)."""
+    """Resolve optional global sparse token budget (default `8192`; `0` keeps exact dense attention)."""
     if value is None:
         raw = os.environ.get("LAMQ_GLIMMER_GLOBAL_SPARSE_K", "").strip()
         if not raw:
-            return 0
+            return DEFAULT_GLIMMER_GLOBAL_SPARSE_K
         try:
             value = int(raw)
         except ValueError as exc:

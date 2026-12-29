@@ -350,15 +350,16 @@ struct GlimmerEnvPlan {
         recent = std::min(blocks - sink, env_blocks(recent ? recent : 2048u));
         const uint32_t mid = std::min(blocks - sink - recent, env_blocks(k));
         p = {heads / kv_heads * T, hd, cap, ctx, 0u, blocks, env_blocks(cap), sink, recent, mid};
-        layer_bytes = (size_t)kv_heads * p.env_stride * (hd / 32u) * 28u;
+        layer_bytes = (size_t)kv_heads * p.env_stride * (hd / 32u) * 96u;
         if (!force && (ctx <= threshold || blocks == sink + recent + mid)) return;
         n_selected = sink + recent + mid;
 
         // Reuse the not-yet-live partial output and MLP arenas. Only the selected
-        // IDs need to survive the first SDPA dispatch.
+        // IDs need to survive the first SDPA dispatch. Two planes per KV head hold
+        // box upper bounds and 32-token centroid scores.
         upper = base;
-        stats = lamq_align_up(upper + (size_t)heads * T * blocks * sizeof(float), 256u);
-        scores = lamq_align_up(stats + (size_t)heads * T * 2u * sizeof(float), 256u);
+        stats = lamq_align_up(upper + 2u * (size_t)heads * T * blocks * sizeof(float), 256u);
+        scores = lamq_align_up(stats + 2u * (size_t)heads * T * 2u * sizeof(float), 256u);
         ids = lamq_align_up(std::max(required, scores + (size_t)kv_heads * blocks * sizeof(float)), 256u);
         count = ids + (size_t)kv_heads * n_selected * sizeof(uint32_t);
         scratch_bytes = count + sizeof(uint32_t);
@@ -1065,7 +1066,7 @@ struct GlimmerNativeEngine {
         pass.set_buf(0, sc, plan.upper);
         pass.set_buf(1, sc, plan.stats);
         pass.set_bytes(2, &p, sizeof(p));
-        pass.dispatch_tgs(MTLSizeMake(p.rows, plan.n_kv, 1), threads);
+        pass.dispatch_tgs(MTLSizeMake(p.rows, 2u * plan.n_kv, 1), threads);
         pass.barrier();
 
         pass.set_pso(p_env_reduce);
