@@ -585,6 +585,16 @@ class GlimmerKVCache:
             self._pending_backup = {}
             self._pending_backup_span = (self.offset, int(num_tokens))
 
+    def prefill_buffers(self, layer_idx: int) -> tuple[tuple[int, mx.array], ...]:
+        """Return live storage in native KV slot order. Never retain these views across cache growth."""
+        if self.cfg.is_sliding_layer(layer_idx):
+            return ((0, self.swa_k[layer_idx]), (3, self.swa_v[layer_idx]))
+        if not self.global_bits:
+            return ((0, self.global_k[layer_idx]), (3, self.global_v[layer_idx]))
+        stores = (self.global_k, self.global_k_scale, self.global_k_bias,
+                  self.global_v, self.global_v_scale, self.global_v_bias)
+        return tuple((i, store[layer_idx]) for i, store in enumerate(stores))
+
     def finish_step(self, num_tokens: int) -> None:
         """Advance `offset` by `num_tokens` and record SWA wraparound backup if captured."""
         if self._pending_backup and self._pending_backup_span is not None:
