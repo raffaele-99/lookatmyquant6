@@ -1087,7 +1087,7 @@ def _repack_dflash2_companion(
 
         # 4. Copy any remaining unconsumed tensors (conv base_kernel, bare codebooks, norms, etc.).
         for k in keys:
-            if k not in consumed:
+            if k not in consumed and k != "shortlist_ids":
                 out_k = k
                 if out_k in (
                     "model.candidate_selector.predecessor_codebook",
@@ -1123,9 +1123,10 @@ def _repack_dflash2_companion(
         del d_tensors
         mx.clear_cache()
 
-    # Build frequency/BPE-ordered shortlist explicitly guaranteeing EOS (200001, 200008), PAD, MASK & >=200000!
+    # Build or preserve empirical 65K shortlist guaranteeing EOS (200001, 200008), PAD, MASK & >=200000.
     eff_short = max(0, min(int(shortlist_size), int(vocab_size)))
     shortlist_file: str | None = None
+    preserved_shortlist = False
     freq_arr = _load_shortlist_frequencies(shortlist_frequencies, int(vocab_size))
     special_ids = _collect_guaranteed_special_token_ids(
         vocab_size=int(vocab_size),
@@ -1134,13 +1135,34 @@ def _repack_dflash2_companion(
         draft_cfg=draft_cfg,
     )
     if eff_short > 0:
-        sl_obj = build_shortlist(
-            int(vocab_size),
-            shortlist_size=eff_short,
-            token_frequencies=freq_arr,
-            special_token_ids=special_ids,
-        )
-        sl_ids = sl_obj.token_ids.astype(mx.int32)
+        existing_sl = drafter_src / "shortlist.safetensors"
+        sl_ids: mx.array | None = None
+        if freq_arr is None and existing_sl.is_file():
+            loaded_sl = mx.load(str(existing_sl))
+            cand = loaded_sl.get("shortlist_ids")
+            if cand is not None:
+                mx.eval(cand)
+                arr = np.asarray(cand, dtype=np.int64).reshape(-1)
+                must_have = {
+                    tid for tid in (200000, 200001, 200007, 200008, 200018, 201818) if tid < int(vocab_size)
+                }
+                if (
+                    arr.shape == (eff_short,)
+                    and arr.min() >= 0
+                    and arr.max() < int(vocab_size)
+                    and len(np.unique(arr)) == eff_short
+                    and must_have.issubset(set(arr.tolist()))
+                ):
+                    sl_ids = mx.array(arr.astype(np.int32))
+                    preserved_shortlist = True
+        if sl_ids is None:
+            sl_obj = build_shortlist(
+                int(vocab_size),
+                shortlist_size=eff_short,
+                token_frequencies=freq_arr,
+                special_token_ids=special_ids,
+            )
+            sl_ids = sl_obj.token_ids.astype(mx.int32)
         _atomic_save_aligned_safetensors(
             d_out / "shortlist.safetensors",
             {"shortlist_ids": sl_ids},
@@ -1171,7 +1193,8 @@ def _repack_dflash2_companion(
         "config_file": cfg_out_rel,
         "shortlist_file": shortlist_file,
         "shortlist_size": eff_short,
-        "shortlist_has_frequencies": freq_arr is not None,
+        "shortlist_has_frequencies": bool(freq_arr is not None or preserved_shortlist),
+        "shortlist_preserved_from_drafter": preserved_shortlist,
         "shortlist_guaranteed_specials": min(len(special_ids), eff_short),
         "zp16_linears": zp16_hits,
         "affine_linears": affine_hits,
@@ -1564,11 +1587,20 @@ def repack_glimmer(
             header_align_bytes=header_align_bytes,
         )
 
-    # 4. Copy tokenizer & config files + write atomic `lamq_glimmer_manifest.json`.
+    # 4. Copy tokenizer & config files (falling back to BF16 splice dirs when target omits them).
+    tok_search_dirs: list[Path] = [src]
+    for extra in (bf16_embed_src, bf16_head_src):
+        if extra is not None:
+            ep = Path(extra).expanduser()
+            for cand in (ep if ep.is_dir() else ep.parent, ep.resolve() if ep.resolve().is_dir() else ep.resolve().parent):
+                if cand.is_dir() and cand not in tok_search_dirs:
+                    tok_search_dirs.append(cand)
     for fname in _TOKENIZER_FILES:
-        src_f = src / fname
-        if src_f.is_file():
-            shutil.copy2(src_f, dst / fname)
+        for tdir in tok_search_dirs:
+            src_f = tdir / fname
+            if src_f.is_file():
+                shutil.copy2(src_f, dst / fname)
+                break
 
     cfg_dict = cfg.to_dict()
     if language_only and cfg.quantization:

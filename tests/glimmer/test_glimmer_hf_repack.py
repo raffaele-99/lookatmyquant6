@@ -768,6 +768,37 @@ def test_preencoded_cert5p1_head_passthrough_auto(tmp_path, rng):
     _exact(weights["lm_head.lo1_u32"], planes["lo1_u32"])
 
 
+def test_repack_preserves_drafter_shortlist_and_copies_splice_tokenizer(tmp_path, rng):
+    """Repack preserves prebuilt drafter shortlist.safetensors and copies tokenizer files from splice dir."""
+    vocab_size, size = 202048, 65536
+    src = _draft_target(tmp_path, rng, vocab_size)
+    # Remove any tokenizer files from src and put tokenizer_config.json next to a symlinked splice shard.
+    blob_dir = tmp_path / "blobs"
+    snap_dir = tmp_path / "snap"
+    blob_dir.mkdir()
+    snap_dir.mkdir()
+    real_shard = blob_dir / "embed_blob.safetensors"
+    mx.save_safetensors(str(real_shard), {"model.language_model.embed_tokens.weight": _dense(rng, (vocab_size, H))})
+    link_shard = snap_dir / "model-00002-of-00012.safetensors"
+    link_shard.symlink_to(real_shard)
+    (snap_dir / "tokenizer_config.json").write_text('{"eos_token": "<|end_of_text|>"}', encoding="utf-8")
+
+    draft = _checkpoint(tmp_path / "draft", {"dflash_config": {"mask_token_id": 201818}},
+                        {"norm.weight": _dense(rng, (H,))})
+    # Write a prebuilt empirical shortlist containing all critical specials and custom ordering.
+    specials = np.arange(200000, vocab_size, dtype=np.int32)
+    rest = np.arange(size - len(specials), 0, -1, dtype=np.int32)
+    prebuilt = np.concatenate([specials, rest])
+    mx.save_safetensors(str(draft / "shortlist.safetensors"), {"shortlist_ids": mx.array(prebuilt)})
+
+    dst = tmp_path / "packed"
+    info, _, files = _repack(src, dst, bf16_embed_src=link_shard, drafter_src=draft, shortlist_size=size)
+    assert info.manifest["dflash2"]["shortlist_preserved_from_drafter"] is True
+    assert "shortlist_ids" not in files["dflash2/model.safetensors"]
+    np.testing.assert_array_equal(np.asarray(files["dflash2/shortlist.safetensors"]["shortlist_ids"]), prebuilt)
+    assert (dst / "tokenizer_config.json").is_file()
+
+
 def test_hf_repack_import_dag():
     code = """
 import sys
