@@ -448,8 +448,8 @@ class Engine:
         if getattr(args, "codec", "full") != "full":
             raise ValueError("Muse Glimmer 1.5 does not support --codec latin")
         raw_kv = getattr(args, "global_kv", None)
-        if raw_kv is not None and raw_kv not in ("bf16", "q8_0", "q4_0"):
-            raise ValueError(f"Muse Glimmer 1.5 --global-kv must be bf16, q8_0, or q4_0 (got {raw_kv!r})")
+        if raw_kv is not None and raw_kv not in ("bf16", "q8_0", "q4_0", "sympq_e8"):
+            raise ValueError(f"Muse Glimmer 1.5 --global-kv must be bf16, q8_0, q4_0, or sympq_e8 (got {raw_kv!r})")
         raw_chunk = getattr(args, "prefill_chunk", None)
         if raw_chunk is not None and raw_chunk < -1:
             raise ValueError("Muse Glimmer 1.5 --prefill-chunk must be -1, zero, or positive")

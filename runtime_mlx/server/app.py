@@ -798,7 +798,7 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--global-kv",
         default=None,
-        help="Qwen4 MLX defaults to q8_0 (supports bf16, q8_0, q4_0). Inkling MLX defaults to fp16 and supports fp16, q8, fp8, q4, lm4, lm4_3, lm2_1, k2v1, k2v1_disk, or nested",
+        help="Qwen4 MLX defaults to q8_0 (bf16, q8_0, q4_0). Muse Glimmer 1.5 supports bf16, q8_0, q4_0, sympq_e8. Inkling MLX defaults to fp16",
     )
     p.add_argument("--max-batch", type=int, default=32, help="max concurrent batched Inkling MLX requests (default 32; 1 = single-stream)")
     p.add_argument("--prefill-step", type=int, default=512, help="tokens per interleaved prefill quantum in batched mode (default 512)")

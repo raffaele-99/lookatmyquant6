@@ -923,7 +923,7 @@ def _capture_mlx_reference(
     tokens: list[int],
     tap_layers: list[int],
 ) -> tuple[mx.array, dict[int, mx.array]]:
-    """Run ground-truth `mlx_lm.models.muse_glimmer.Model` while capturing exact `LayerInputs`."""
+    """Run ground-truth `mlx_lm.models.muse_glimmer.Model` while capturing exact `LayerOutputs`."""
     inp = mx.array([tokens], dtype=mx.int32)
     h = model.model.embed_tokens(inp)
     h = mx.fast.rms_norm(h, None, model.model.embed_eps)
@@ -931,9 +931,9 @@ def _capture_mlx_reference(
     masks = model.model._masks(h, cache)
     tapped: dict[int, mx.array] = {}
     for li, (layer, c, mask) in enumerate(zip(model.model.layers, cache, masks)):
+        h = layer(h, mask, c)
         if li in tap_layers:
             tapped[li] = h
-        h = layer(h, mask, c)
     h = model.model.norm(h)
     out = model.lm_head(h) * model.args.output_multiplier
     cap = model.args.final_logit_softcapping
@@ -947,7 +947,7 @@ def test_e2e_synthetic_glimmer_t1_and_t4_and_taps(kv_mode: str) -> None:
     """End-to-end 4-layer 16:1 GQA (32Q/2KV hd=128) parity vs `mlx_lm.models.muse_glimmer.Model`:
     - T=1 decode across SWA wraparound (`sliding_window=12`, 18 tokens total)
     - T=4 causal block verify BEFORE & AFTER SWA wraparound
-    - DFlash-2 `LayerInputs` tapped hidden state check
+    - DFlash-2 `LayerOutputs` tapped hidden state check
     - Speculative rollback after SWA wraparound
     """
     model = _make_tiny_glimmer(
@@ -1055,9 +1055,10 @@ def test_e2e_synthetic_glimmer_t1_and_t4_and_taps(kv_mode: str) -> None:
             ref_top1 = np.argmax(np.asarray(ref_logits[0].astype(mx.float32)), axis=-1)
             assert np.array_equal(got_top1, ref_top1), f"Top-1 mismatch ({kv_mode}): {got_top1} vs {ref_top1}"
 
-        # Verify DFlash-2 LayerInputs tapped hidden states match exact FP32 reference!
-        tap_max_tol = {"bf16": 0.25, "q8_0": 0.25, "q4_0": 0.28}[kv_mode]
-        tap_mean_tol = {"bf16": 0.05, "q8_0": 0.05, "q4_0": 0.06}[kv_mode]
+        # Verify DFlash-2 LayerOutputs tapped hidden states match exact FP32 reference!
+        # Layer 3 is the global NoPE layer (q4_0 quantised in q4_0 mode).
+        tap_max_tol = {"bf16": 0.40, "q8_0": 0.40, "q4_0": 0.85}[kv_mode]
+        tap_mean_tol = {"bf16": 0.06, "q8_0": 0.06, "q4_0": 0.15}[kv_mode]
         for li in tap_layers:
             got_tap = mx.concatenate(got_taps[li], axis=1)
             mx.eval(got_tap)
@@ -1657,14 +1658,15 @@ def test_glimmer_gpu_embedding_cache_and_io(tmp_path, monkeypatch):
     np.asarray(w.view(mx.uint16)).tofile(path)
     table = HotEmbedTable.open(path, cfg.vocab_size, cfg.hidden_size, use_mmap=True)
     assert table.is_mmap and not table.gpu_nbytes
-    model.model.embed_tokens = table
-    monkeypatch.setattr(table, "lookup_np", lambda *_: pytest.fail("Unexpected CPU embedding gather"))
     # The same layer can use all three norm types.
     for layer in model.layers:
         layer.input_layernorm.weight = layer.input_layernorm.weight.astype(mx.float16)
         layer.pre_feedforward_layernorm.weight = layer.pre_feedforward_layernorm.weight.astype(mx.float32)
         layer.post_feedforward_layernorm.weight = layer.post_feedforward_layernorm.weight.astype(mx.float16)
     model.model.norm.weight = model.model.norm.weight.astype(mx.float16)
+    ref_logits, ref_taps = _capture_mlx_reference(model, [9, 11, 13], [0, 3])
+    model.model.embed_tokens = table
+    monkeypatch.setattr(table, "lookup_np", lambda *_: pytest.fail("Unexpected CPU embedding gather"))
     assert can_use_native_glimmer(model)
     eng = GlimmerNativeDecodeEngine(model)
     try:
@@ -1682,8 +1684,9 @@ def test_glimmer_gpu_embedding_cache_and_io(tmp_path, monkeypatch):
         assert logits == tap and size == 16 * cfg.vocab_size * 4 and logits_off + size <= tap_off
         assert eng.tap_buffer_info()[0] == tap
         dense, taps = eng.verify_block([9, 11, 13], cache, capture_layers=[0, 3])
-        ref = mx.fast.rms_norm(w[mx.array([9, 11, 13])], None, model.model.embed_eps)
-        assert mx.max(mx.abs(taps[0][0] - ref)).item() <= 0.02
+        assert mx.max(mx.abs(taps[0].astype(mx.float32) - ref_taps[0].astype(mx.float32))).item() <= 0.1
+        assert mx.max(mx.abs(taps[3].astype(mx.float32) - ref_taps[3].astype(mx.float32))).item() <= 0.25
+        assert mx.max(mx.abs(dense.astype(mx.float32) - ref_logits.astype(mx.float32))).item() <= 0.25
         ids = mx.argmax(dense[0], axis=1).tolist()
         eng.rollback(cache, 0, 0)  # The public rollback composes encode_rollback and commit_cb.
         assert eng._lib.glimmer_engine_encode_rollback(eng.handle, None, eng._cache_desc, 0, 0) < 0

@@ -414,13 +414,19 @@ def test_cli_repack_glimmer_and_generate_parsing(tmp_path: Path, monkeypatch: py
     dst = tmp_path / "dst-glimmer"
     drafter = tmp_path / "draft-glimmer"
     drafter.mkdir()
+    embed_shard = tmp_path / "embed.safetensors"
+    head_shard = tmp_path / "head.safetensors"
+    freq_file = tmp_path / "freq.npy"
+    embed_shard.write_bytes(b"0" * 16)
+    head_shard.write_bytes(b"0" * 16)
+    freq_file.write_bytes(b"0" * 16)
     calls: dict = {}
     _install_fake_glimmer_modules(monkeypatch, calls)
 
     parser = build_parser()
-    gen_args = parser.parse_args(["generate", str(src), "--dflash2", "--global-kv", "q4_0", "-p", "hi"])
+    gen_args = parser.parse_args(["generate", str(src), "--dflash2", "--global-kv", "sympq_e8", "-p", "hi"])
     assert gen_args.drafter == "dflash2"
-    assert gen_args.global_kv == "q4_0"
+    assert gen_args.global_kv == "sympq_e8"
 
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -440,10 +446,19 @@ def test_cli_repack_glimmer_and_generate_parsing(tmp_path: Path, monkeypatch: py
                 "--bf12-attn",
                 "--lm-head-mode",
                 "cert5p1",
+                "--bf16-embed-src",
+                str(embed_shard),
+                "--bf16-head-src",
+                str(head_shard),
                 "--drafter-src",
                 str(drafter),
                 "--shortlist-size",
                 "32768",
+                "--shortlist-frequencies",
+                str(freq_file),
+                "--stq-scale-dtype",
+                "float32",
+                "--no-preserve-f16",
                 "--overwrite",
                 "--json",
             ]
@@ -452,6 +467,9 @@ def test_cli_repack_glimmer_and_generate_parsing(tmp_path: Path, monkeypatch: py
     payload = json.loads(out.getvalue())
     assert payload["output"] == str(dst)
     assert payload["language_only"] is True
+    assert payload["bf16_embed_src"] == str(embed_shard)
+    assert payload["bf16_head_src"] == str(head_shard)
+    assert payload["shortlist_frequencies"] == str(freq_file)
     rp = calls["repack_glimmer"]
     assert rp["src_path"] == src
     assert rp["dst_path"] == dst
@@ -463,7 +481,12 @@ def test_cli_repack_glimmer_and_generate_parsing(tmp_path: Path, monkeypatch: py
     assert rp["hot_embed"] is True
     assert rp["language_only"] is True
     assert rp["drafter_src"] == drafter
+    assert rp["bf16_embed_src"] == embed_shard
+    assert rp["bf16_head_src"] == head_shard
     assert rp["shortlist_size"] == 32768
+    assert rp["shortlist_frequencies"] == freq_file
+    assert rp["stq_scale_dtype"] == "float32"
+    assert rp["preserve_f16"] is False
     assert rp["overwrite"] is True
 
     # Negative shortlist size is rejected cleanly.
@@ -563,6 +586,10 @@ def test_server_engine_and_management_glimmer_routing(tmp_path: Path, monkeypatc
     assert built.drafter == "dflash2"
     assert built.swift is False
     assert built.router_mode is None
+
+    plan_e8 = mgr._preflight_load({"model": str(local_glimmer), "global_kv": "sympq_e8"})
+    assert plan_e8["is_glimmer"] is True
+    assert mgr._build_load_args(plan_e8, "Muse-Glimmer-Local").global_kv == "sympq_e8"
 
     with pytest.raises(RequestError):
         mgr._preflight_load({"model": str(local_glimmer), "swift": True})

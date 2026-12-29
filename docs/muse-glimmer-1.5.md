@@ -30,8 +30,8 @@ Attention layers apply scaleless QK normalisation, multiply queries by 3.87, and
 The output head multiplies logits by 0.196116 and applies tanh softcapping at 20.0.
 
 `runtime_mlx/glimmer/` implements the text model, hybrid KV cache, repacker, and disk prompt cache.
-`runtime_mlx/glimmer/native/` provides single-command-buffer Metal 4 decode and multi-token block verification.
-The text-only loader skips vision weights by default to save 1.7 GiB to 3.6 GiB of unified memory.
+`runtime_mlx/glimmer/native/` provides Metal 4 decode, INT8 NAX prefill, and single-command-buffer DFlash-2 drafting.
+The loader maps 16 KiB-aligned weight shards read-only and skips vision weights by default.
 
 ## Checkpoints
 
@@ -56,13 +56,15 @@ Repack any supported Muse Glimmer 1.5 checkpoint into a `glimmer-lamq-1` bundle 
 The repacker streams one layer at a time to keep peak RAM below 4 GiB.
 Specify an explicit destination path on external storage when repacking large checkpoints.
 
-- Fuses `q_proj`, `k_proj`, `v_proj`, and `gate_proj` into one `qkvg_proj` projection.
-- Fuses MLP `gate_proj` and `up_proj` into one `gate_up_proj` projection.
+- Fuses `q_proj`, `k_proj`, `v_proj`, and `gate_proj` when input scales match.
+- Fuses MLP `gate_proj` and `up_proj` when input scales match.
 - Strips vision weights by default. Pass `--keep-vision` to retain them.
-- Writes `hot_embed.bf16` for zero-GPU-RAM `mmap` token embedding lookups.
+- Writes 16 KiB-aligned clean-`mmap` shards and `hot_embed.bf16` for zero-GPU-RAM embedding lookups.
 - Applies `ZP16` scale packing on Q4 projections and `Cert4p1` or `Cert5p1` on `lm_head`.
-- Preserves MIT `STQ PAIR1` trellis layers from `LayerFit TCQ` checkpoints without calibration.
-- Optionally repacks a DFlash-2 drafter and 65,536-token frequency shortlist with `--drafter-src`.
+- Splices separate BF16 embeddings and heads with `--bf16-embed-src` and `--bf16-head-src`.
+- Preserves MIT `STQ PAIR1` trellis layers and pre-encoded `Cert4p1` or `Cert5p1` heads automatically.
+- Repacks 4-bit MLX, Meta `INT4-assistant`, and 3-bit `STQ` DFlash-2 drafters with `--drafter-src`.
+- Builds a 65,536-token shortlist pinning special tokens and optional `--shortlist-frequencies` counts.
 
 ```sh
 lamq6 repack-glimmer \
@@ -76,33 +78,34 @@ lamq6 repack-glimmer \
 Muse Glimmer 1.5 does not include native MTP heads.
 Instead, it pairs with a 5-layer DFlash-2 parallel block-diffusion drafter.
 The drafter has 2.77B parameters and block size 16.
-The drafter reads hidden states before target layers 1, 13, 25, 37, and 49.
+The drafter reads hidden states after target layers 1, 13, 25, 37, and 49.
 It shares the target model's token embeddings and output head.
 
 | Drafter Checkpoint | Size (GB) | Format |
 |---|---:|---|
 | [`netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit`](https://huggingface.co/netprojects/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit) | 1.71 | 4-bit MLX |
+| [`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) | 1.75 | 4-bit fractional |
 | [`precisit/Muse-Glimmer-1.5-30B-assistant-MLX-4bit`](https://huggingface.co/precisit/Muse-Glimmer-1.5-30B-assistant-MLX-4bit) | 1.71 | 4-bit MLX |
 | [`seudonym/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit`](https://huggingface.co/seudonym/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit) | 1.87 | 4-bit QAT MLX |
 
 Pass `--dflash2` or `--drafter PATH_OR_REPO` to enable speculative decoding.
 Pass `--no-mtp` or `--drafter none` to run serial decoding without a drafter.
-The loop combines DFlash-2 verification with prompt lookup copy streaks and adaptive stopping.
+The loop combines Metal 4 DFlash-2 drafting, width-16 tree verification, prompt lookup, and adaptive stopping.
 
 ## Hybrid KV Cache Budgets (24 GB Mac)
 
 The 39 sliding-window layers keep a fixed 78.00 MiB (`0.08 GiB`) BF16 ring buffer.
 Only the 13 global NoPE layers grow with sequence length.
-Global layers support `q4_0`, `q8_0`, and `bf16` with group size 32.
+Global layers support `q4_0`, `q8_0`, `bf16`, and `sympq_e8` compressed KV storage.
 
-| Context Length | `--global-kv q4_0` (24 GB Default) | `--global-kv q8_0` (32 GB+ Default) | `--global-kv bf16` |
-|---|---:|---:|---:|
-| 8,192 (8K) | 0.11 GiB | 0.13 GiB | 0.18 GiB |
-| 32,768 (32K) | 0.20 GiB | 0.30 GiB | 0.48 GiB |
-| 65,536 (64K) | 0.33 GiB | 0.53 GiB | 0.89 GiB |
-| 131,072 (128K) | 0.58 GiB | 0.99 GiB | 1.70 GiB |
-| 262,144 (256K) | 1.09 GiB | 1.90 GiB | 3.33 GiB |
-| 1,048,576 (1M) | 4.14 GiB | 7.39 GiB | 13.08 GiB |
+| Context Length | `--global-kv sympq_e8` | `--global-kv q4_0` (24 GB Default) | `--global-kv q8_0` (32 GB+ Default) | `--global-kv bf16` |
+|---|---:|---:|---:|---:|
+| 8,192 (8K) | 0.11 GiB | 0.11 GiB | 0.13 GiB | 0.18 GiB |
+| 32,768 (32K) | 0.21 GiB | 0.20 GiB | 0.30 GiB | 0.48 GiB |
+| 65,536 (64K) | 0.34 GiB | 0.33 GiB | 0.53 GiB | 0.89 GiB |
+| 131,072 (128K) | 0.61 GiB | 0.58 GiB | 0.99 GiB | 1.70 GiB |
+| 262,144 (256K) | 1.15 GiB | 1.09 GiB | 1.90 GiB | 3.33 GiB |
+| 1,048,576 (1M) | 4.35 GiB | 4.14 GiB | 7.39 GiB | 13.08 GiB |
 
 A 24 GB Mac provides a 17.76 GiB (`19.07 GB`) default Metal working set.
 A repacked `LayerFit TCQ 4-bit` text bundle with a 4-bit DFlash-2 drafter fits inside that default cap.

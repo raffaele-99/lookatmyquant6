@@ -470,7 +470,11 @@ def add_benchmark_command(sub: argparse._SubParsersAction) -> None:
     bench.add_argument("--seed", type=int, help="random seed for Qwen4 sampling")
     add_drafter_args(bench)
     bench.add_argument("--codec", choices=("full", "latin"), default="full")
-    bench.add_argument("--global-kv", default=None, help="Qwen4 or Muse Glimmer 1.5 KV cache dtype (bf16, q8_0, q4_0)")
+    bench.add_argument(
+        "--global-kv",
+        default=None,
+        help="Qwen4 or Muse Glimmer 1.5 KV cache dtype (bf16, q8_0, q4_0, or sympq_e8 on Glimmer)",
+    )
     bench.add_argument("--prefill-chunk", type=int, default=None, help=QWEN4_PREFILL_HELP)
     add_qwen4_args(bench)
     add_mistral5_args(bench)
@@ -488,6 +492,11 @@ def _cmd_repack_glimmer(args: argparse.Namespace) -> int:
     src_path = resolve_path(args.source)
     dst_path = Path(args.output).expanduser()
     drafter_src = resolve_path(args.drafter_src) if args.drafter_src else None
+    bf16_embed_src = resolve_path(args.bf16_embed_src) if args.bf16_embed_src else None
+    bf16_head_src = resolve_path(args.bf16_head_src) if args.bf16_head_src else None
+    shortlist_frequencies = (
+        Path(args.shortlist_frequencies).expanduser() if args.shortlist_frequencies else None
+    )
 
     out_path = repack_glimmer(
         src_path,
@@ -506,6 +515,11 @@ def _cmd_repack_glimmer(args: argparse.Namespace) -> int:
         drafter_src=drafter_src,
         shortlist_size=int(args.shortlist_size),
         overwrite=bool(args.overwrite),
+        bf16_embed_src=bf16_embed_src,
+        bf16_head_src=bf16_head_src,
+        shortlist_frequencies=shortlist_frequencies,
+        stq_scale_dtype=args.stq_scale_dtype,
+        preserve_f16=not args.no_preserve_f16,
     )
     if args.json:
         print(
@@ -516,6 +530,9 @@ def _cmd_repack_glimmer(args: argparse.Namespace) -> int:
                     "recipe": args.recipe,
                     "language_only": not args.keep_vision,
                     "drafter_src": str(drafter_src) if drafter_src is not None else None,
+                    "bf16_embed_src": str(bf16_embed_src) if bf16_embed_src is not None else None,
+                    "bf16_head_src": str(bf16_head_src) if bf16_head_src is not None else None,
+                    "shortlist_frequencies": str(shortlist_frequencies) if shortlist_frequencies is not None else None,
                 },
                 indent=2,
             )
@@ -548,14 +565,24 @@ def add_repack_glimmer_command(sub: argparse._SubParsersAction) -> None:
     rp.add_argument("--bf12-attn", action="store_true", help="pack BF16 attention projections with lossless BF12-Exact")
     rp.add_argument(
         "--lm-head-mode",
-        choices=("auto", "cert4p1", "cert5p1", "affine", "bf16"),
+        choices=("auto", "cert4p1", "cert5p1", "affine", "q4", "q5", "q6", "q8", "bf16", "keep"),
         default="auto",
         help="output head packing mode (default: auto)",
     )
     rp.add_argument("--no-hot-embed", action="store_true", help="keep input embeddings in safetensors instead of mmap hot_embed.bf16")
     rp.add_argument("--keep-vision", action="store_true", help="retain vision tower weights instead of text-only stripping")
+    rp.add_argument("--bf16-embed-src", metavar="PATH_OR_REPO", default=None, help="optional Meta BF16 shard or dir for embed_tokens")
+    rp.add_argument("--bf16-head-src", metavar="PATH_OR_REPO", default=None, help="optional Meta BF16 shard or dir for lm_head")
     rp.add_argument("--drafter-src", metavar="PATH_OR_REPO", default=None, help="optional DFlash-2 drafter directory or HF repo to repack")
     rp.add_argument("--shortlist-size", type=int, default=65536, help="draft vocabulary shortlist size (0 disables shortlist)")
+    rp.add_argument("--shortlist-frequencies", metavar="PATH", default=None, help="optional .npy/.safetensors/.json token frequency vector")
+    rp.add_argument(
+        "--stq-scale-dtype",
+        choices=("float16", "float32", "keep"),
+        default="float16",
+        help="storage dtype for STQ suh/svh scales (default: float16)",
+    )
+    rp.add_argument("--no-preserve-f16", action="store_true", help="allow casting F16 scales/norms to BF16 during repack")
     rp.add_argument("--overwrite", action="store_true", help="overwrite an existing destination directory")
     rp.add_argument("--json", action="store_true", help="emit JSON summary")
     rp.set_defaults(func=_cmd_repack_glimmer)

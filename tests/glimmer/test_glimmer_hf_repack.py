@@ -748,6 +748,26 @@ def test_clean_mmap_checks_payload_not_just_manifest(tmp_path, rng):
     assert not is_clean_mmap_safetensors(tmp_path / "missing")
 
 
+def test_preencoded_cert5p1_head_passthrough_auto(tmp_path, rng):
+    """Pre-encoded Cert5p1 heads (`lm_head.hi_codes` without `lm_head.weight`) pass through under `auto`."""
+    head_bf16 = _dense(rng, (V, H))
+    planes = encode_cert_affine_bitplanes(head_bf16, bits=6, group_size=64)
+    tensors = {
+        "language_model.model.embed_tokens.weight": _dense(rng, (V, H)),
+        "language_model.model.norm.weight": _dense(rng, (H,)),
+        **{f"language_model.lm_head.{k}": v for k, v in planes.items()},
+    }
+    cfg = _config()
+    cfg["text_config"]["num_hidden_layers"] = 0
+    src = _checkpoint(tmp_path / "src", cfg, tensors)
+    info, weights, _ = _repack(src, tmp_path / "packed", lm_head_mode="auto")
+    assert info.manifest["lm_head"]["mode"] == "keep"
+    assert "lm_head.hi_codes" in weights and "lm_head.lo1_u32" in weights
+    assert "lm_head.weight" not in weights
+    _exact(weights["lm_head.hi_codes"], planes["hi_codes"])
+    _exact(weights["lm_head.lo1_u32"], planes["lo1_u32"])
+
+
 def test_hf_repack_import_dag():
     code = """
 import sys

@@ -97,7 +97,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 ### Model and Memory
 
-- `--global-kv MODE` (default: `q8_0`): Set the KV cache format to `q8_0`, `bf16`, or `q4_0`.
+- `--global-kv MODE` (default: `q8_0`): Set the KV cache format (`q8_0`, `bf16`, `q4_0`, or `sympq_e8` on Glimmer).
 - `--prefill-chunk N` (default: auto): Set prompt tokens processed per chunk (`256` to `2048` automatically).
 - `--router-mode MODE`: Select `stock`, `balanced`, or `fast` routing for disk-streaming splits.
 - `--gpu-expert-cache-mb MB` (default: `0`): Set the dynamic GPU LRU expert cache budget in MiB for split checkpoints. Values above `0` also enable native MTP automatically.
@@ -137,7 +137,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 
 - `LAMQ_QWEN4_GPU_EMBED` (default: auto): Set `1` for GPU-resident embeddings (+1.02 GB). Set `0` to stream via `mmap`.
 - `LAMQ_QWEN4_GPU_EXPERT_CACHE_MB` (default: `0`): Set the default dynamic GPU LRU expert cache budget in MiB for split checkpoints. Whole checkpoints ignore this variable.
-- `LAMQ_GLOBAL_KV` (default: `q8_0`): Set the default KV format when `--global-kv` is omitted (`q8_0`, `bf16`, or `q4_0`).
+- `LAMQ_GLOBAL_KV` (default: `q8_0`): Set the default KV format when `--global-kv` is omitted (`q8_0`, `bf16`, `q4_0`, or `sympq_e8`).
 - `LAMQ_QWEN4_MTP_KV` (default: `q8_0`): Set native MTP drafter KV quantisation (`q8_0`, `q4_0`, or `bf16`).
 - `LAMQ_QWEN4_LIVE_KV` (default: `auto`): Set Qwen4 `SympQ-E8` live KV compression (`auto`, `e8`, or `off`).
 - `LAMQ_QWEN4_PEBBLE_PREFILL` (default: `1`): Set `0` to disable pebbled split prefill on Qwen4.

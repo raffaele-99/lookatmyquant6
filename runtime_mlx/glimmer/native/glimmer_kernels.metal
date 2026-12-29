@@ -1257,7 +1257,7 @@ kernel void glimmer_logit_topk_merge_f32(
 }
 
 // ============================================================================
-// 6. Zero-Copy Target Layer Tap Capture (`LayerInputs` for DFlash-2)
+// 6. Zero-Copy Target Layer Tap Capture (`LayerOutputs` for DFlash-2)
 // ============================================================================
 
 // Grid: (ceil(H / 1024), T, 1), TG: (256, 1, 1)

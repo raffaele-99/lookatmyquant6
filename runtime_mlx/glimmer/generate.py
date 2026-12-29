@@ -412,7 +412,7 @@ def _concat_tapped_hidden(
     tapped: dict[int, mx.array] | None,
     tap_layers: Sequence[int] | None,
 ) -> mx.array | None:
-    """Concatenate ordered `LayerInputs` `[B, L, H]` along the last axis into `[B, L, num_taps * H]`."""
+    """Concatenate ordered `LayerOutputs` `[B, L, H]` along the last axis into `[B, L, num_taps * H]`."""
     if not tapped:
         return None
     order = tuple(tap_layers) if tap_layers else tuple(sorted(tapped.keys()))

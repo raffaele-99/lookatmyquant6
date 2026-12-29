@@ -1380,8 +1380,8 @@ class ModelLifecycleManager:
             raise RequestError(400, "Mistral 5 Nano uses native FP8 KV cache and does not support global_kv")
         if is_glimmer and swift:
             raise RequestError(400, "Swift BF16 attention overlay is not supported on Muse Glimmer 1.5")
-        if is_glimmer and global_kv is not None and global_kv not in ("bf16", "q8_0", "q4_0"):
-            raise RequestError(400, "Muse Glimmer 1.5 global_kv must be one of: bf16, q8_0, q4_0")
+        if is_glimmer and global_kv is not None and global_kv not in ("bf16", "q8_0", "q4_0", "sympq_e8"):
+            raise RequestError(400, "Muse Glimmer 1.5 global_kv must be one of: bf16, q8_0, q4_0, sympq_e8")
         if is_mlx_lm and swift:
             raise RequestError(400, "Swift BF16 attention overlay is only supported on whole Qwen4 models")
         if is_mlx_lm and global_kv is not None:

@@ -129,7 +129,7 @@ typedef struct {
     uint32_t    compute_argmax;     /* 1 = compute greedy argmax inside same CB into argmax_out */
     uint32_t    save_rollback;      /* 1 = save overwritten SWA ring slots for rollback (when T > 1) */
     uint32_t    tap_layout;         /* 0 = [n_taps, T, H], 1 = [T, n_taps, H] */
-    uint64_t    tap_layer_mask;     /* bit li set -> capture LayerInputs before layer li's input_layernorm */
+    uint64_t    tap_layer_mask;     /* bit li set -> capture LayerOutputs after layer li's post_feedforward_layernorm */
     uint32_t    token_ids[16];      /* input token IDs when use_x_emb == 0 */
     const void *x_emb_cpu;          /* optional host [T, H] BF16 pointer (copied into io_buf, 0 mx.eval) */
     LamqPtrView x_emb;              /* optional device [T, H] BF16 view when x_emb_cpu == NULL */

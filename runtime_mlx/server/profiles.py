@@ -147,8 +147,8 @@ def _validate_and_build_profile(payload: dict[str, Any], state: Any, cfg: Servic
         base.context = v
     if "global_kv" in payload:
         v = payload["global_kv"]
-        if not isinstance(v, str) or v.strip() not in ("q8_0", "q4_0", "bf16"):
-            raise RequestError(400, "global_kv must be one of: q8_0, q4_0, bf16")
+        if not isinstance(v, str) or v.strip() not in ("q8_0", "q4_0", "bf16", "sympq_e8"):
+            raise RequestError(400, "global_kv must be one of: q8_0, q4_0, bf16, sympq_e8")
         base.global_kv = v.strip()
     if "reasoning_effort" in payload:
         v = payload["reasoning_effort"]

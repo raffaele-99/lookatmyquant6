@@ -1604,16 +1604,6 @@ int glimmer_engine_forward(
         for (uint32_t li = 0u; li < eng->num_layers; ++li) {
             const auto &L = eng->layers[li];
 
-            // Capture LayerInputs BEFORE input_layernorm for DFlash-2!
-            if (li < 64u && tap_slots[li] != 0xFFFFFFFFu) {
-                GlimmerTapCopyParams tp{T, H, n_taps, tap_slots[li], args->tap_layout, 0u, 0u, 0u};
-                pass.set_pso(eng->p_copy_tap);
-                pass.set_buf(0, sc, eng->scr.h_cur);
-                pass.set_buf(1, b_tapped);
-                pass.set_bytes(2, &tp, sizeof(tp));
-                pass.dispatch_tgs(MTLSizeMake((H + 1023u) / 1024u, T, 1), MTLSizeMake(256, 1, 1));
-            }
-
             // 1a. input_layernorm (CenteredRMSNorm, eps = rms_norm_eps)
             {
                 GlimmerNormParams np{T, H, eng->rms_norm_eps, 1.0f, L.norm_type[0], 0u, 0u, 0u};
@@ -1813,6 +1803,16 @@ int glimmer_engine_forward(
                 pass.set_bytes(4, &np, sizeof(np));
                 pass.dispatch_tgs(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
                 pass.barrier();
+            }
+
+            // Capture LayerOutputs AFTER post_feedforward_layernorm residual add for DFlash-2.
+            if (li < 64u && tap_slots[li] != 0xFFFFFFFFu) {
+                GlimmerTapCopyParams tp{T, H, n_taps, tap_slots[li], args->tap_layout, 0u, 0u, 0u};
+                pass.set_pso(eng->p_copy_tap);
+                pass.set_buf(0, sc, eng->scr.h_cur);
+                pass.set_buf(1, b_tapped);
+                pass.set_bytes(2, &tp, sizeof(tp));
+                pass.dispatch_tgs(MTLSizeMake((H + 1023u) / 1024u, T, 1), MTLSizeMake(256, 1, 1));
             }
         }
 

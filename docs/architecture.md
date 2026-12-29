@@ -35,7 +35,7 @@
   It also handles spine repacking and KV codecs.
   Its `native/` subpackage runs pure Metal 4 target and MTP decode.
 - `runtime_mlx/glimmer/` implements [Muse Glimmer 1.5](muse-glimmer-1.5.md) text layers, hybrid KV cache, repacking, and disk prompt cache.
-  Its `native/` subpackage runs Metal 4 decode and block verification.
+  Its `native/` subpackage runs Metal 4 decode, INT8 NAX prefill, and DFlash-2 drafting.
 - `runtime_mlx/server/` provides HTTP inference, telemetry, and model management.
 - `runtime_mlx/legacy/` isolates compatibility backends from the three model packages.
 

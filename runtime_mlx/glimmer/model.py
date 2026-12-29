@@ -6,7 +6,7 @@ Matches `mlx_lm.models.muse_glimmer.Model` numerically while supporting:
   certified progressive `Cert4p1`/`Cert5p1` `lm_head`, clean-`mmap` `HotEmbed`, and
   MIT Sushi `STQ PAIR1` trellis weights.
 - INT8 NAX prefill and tiled global attention over affine or SympQ-E8 KV.
-- Capturing `LayerInputs` before `target_layer_ids=[1, 13, 25, 37, 49]` for DFlash-2.
+- Capturing `LayerOutputs` after `target_layer_ids=[1, 13, 25, 37, 49]` for DFlash-2.
 - Zero-copy native Metal 4 decode dispatch via duck-typed `GlimmerNativeDecodeEngineProtocol`.
 - Vision tower stripping (`language_only=True` default).
 """
@@ -124,192 +124,14 @@ def open_hot_embed(path: str | Path, vocab_size: int, hidden_size: int, byte_off
 # =============================================================================
 
 
-try:
-    from .stq_reference import (
-        STQLinear,
-        derive_stq_dims,
-        encode_stq_pair1 as _encode_stq_pair1,
-        fwht128_mlx,
-        stq_pair1_dequant,
-        stq_pair1_matmul,
-    )
-except ImportError:
-    # Sushi STQ PAIR1 (c) 2026 Theinruj Toranavikrai (MIT).
-    # MULT, ROT, M0, M1 match the cyclic PAIR1 windows in glimmer_prefill_int8.metal.
-    _PAIR1 = {
-        32: (0x3B22BE15, 3, 0x8ED78C13, 0x8ECE8C03),
-        40: (0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE),
-        48: (0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE),
-        56: (0x82439F67, 19, 0x8E6E8F9A, 0x8E258FAE),
-        64: (0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9),
-    }
-
-    def fwht128_mlx(x: mx.array) -> mx.array:
-        """Apply an orthonormal Walsh-Hadamard transform to each 128-element block."""
-        if x.shape[-1] % 128:
-            raise ValueError("fwht128 requires a multiple of 128 columns")
-        return mx.hadamard_transform(x.astype(mx.float32).reshape(-1, 128)).reshape(x.shape).astype(x.dtype)
-
-    def derive_stq_dims(
-        trellis, suh=None, svh=None, *, in_features=None, out_features=None, n=None
-    ) -> tuple[int, int, int, int, int]:
-        if trellis.dtype != mx.uint32 or trellis.ndim != 4 or trellis.shape[2] != 2:
-            raise ValueError("STQ requires uint32 trellis [OP, IT, 2, N/2]")
-        op, it, _, words = trellis.shape
-        if words * 2 not in _PAIR1 or (n is not None and n != words * 2):
-            raise ValueError("Unsupported or inconsistent STQ rate")
-        k_pad, m_pad = it * 16, op * 32
-        if k_pad % 128 or m_pad % 128:
-            raise ValueError("STQ padded extents must be multiples of 128")
-        for d, extent in ((suh, k_pad), (svh, m_pad)):
-            if d is not None and (d.shape != (extent,) or d.dtype not in (mx.float16, mx.float32)):
-                raise ValueError(f"Expected a padded F16 or F32 STQ diagonal of length {extent}")
-        din = k_pad if in_features is None else int(in_features)
-        dout = m_pad if out_features is None else int(out_features)
-        if not (0 < din <= k_pad and 0 < dout <= m_pad):
-            raise ValueError("STQ dimensions exceed the padded trellis")
-        return din, dout, op, it, words * 2
-
-    def _pair1(windows: mx.array, n: int) -> mx.array:
-        mult, rot, m0, m1 = _PAIR1[n]
-        p = windows * mult
-        r = (p << rot) | (p >> (32 - rot))
-
-        def half_sum(words):
-            halves = words.view(mx.float16).reshape(*words.shape, 2)
-            return halves[..., 0] + halves[..., 1]
-
-        return mx.stack([half_sum(p & m0), half_sum(r & m1)], axis=-1).astype(mx.float32) * 4096.0
-
-    def _stq_slabs(trellis: mx.array, n: int):
-        # Each 16x16 half-tile holds 128 pairs in a cyclic MSB-first stream.
-        end = mx.arange(1, 129, dtype=mx.uint32) * (n // 8)
-        last = (end - 1) // 32
-        prev = (last + n // 2 - 1) % (n // 2)
-        shift = (32 - (end & 31)) & 31
-        # Bound temporary ALU storage even for the full down projection.
-        for start in range(0, trellis.shape[0], 8):
-            t = trellis[start:start + 8]
-            bits = (t[..., last] >> shift) | ((t[..., prev] << 1) << (31 - shift))
-            pairs = _pair1(bits & 0xFFFF, n)
-            # Lane order: 8 rows, 4 columns, 2 row banks, 2 column banks, 2 values.
-            tiles = pairs.reshape(*t.shape[:3], 8, 4, 2, 2, 2)
-            yield tiles.transpose(0, 2, 5, 3, 1, 6, 4, 7).reshape(t.shape[0] * 32, t.shape[1] * 16)
-
-    def stq_pair1_dequant(
-        trellis, suh, svh, *, in_features=None, out_features=None, n=None, dtype: mx.Dtype = mx.float32
-    ) -> mx.array:
-        """Recover the unpadded effective weight matrix."""
-        din, dout, _, _, rate = derive_stq_dims(
-            trellis, suh, svh, in_features=in_features, out_features=out_features, n=n
-        )
-        rows = []
-        for w in _stq_slabs(trellis, rate):
-            slab = fwht128_mlx(fwht128_mlx(w).T).T * suh
-            mx.eval(slab)
-            rows.append(slab)
-        out = mx.concatenate(rows)[:dout, :din] * svh[:dout, None]
-        return out if out.dtype == dtype else out.astype(dtype)
-
-    def stq_pair1_matmul(
-        x, trellis, suh, svh, *, in_features=None, out_features=None, n=None
-    ) -> mx.array:
-        """Apply PAIR1 in the rotated basis without expanding the full matrix."""
-        din, dout, _, _, rate = derive_stq_dims(
-            trellis, suh, svh, in_features=x.shape[-1] if in_features is None else in_features,
-            out_features=out_features, n=n
-        )
-        x2 = x.reshape(-1, din).astype(mx.float32)
-        x_rot = fwht128_mlx(mx.pad(x2, [(0, 0), (0, suh.size - din)]) * suh)
-        cols = []
-        for w in _stq_slabs(trellis, rate):
-            slab = fwht128_mlx(x_rot @ w.T)
-            mx.eval(slab)
-            cols.append(slab)
-        y = mx.concatenate(cols, axis=-1)[:, :dout] * svh[:dout]
-        return y.reshape(*x.shape[:-1], dout).astype(x.dtype)
-
-    class STQLinear(nn.Module):
-        """Sushi projection with logical dimensions independent of the trellis padding."""
-
-        def __init__(
-            self, trellis, suh, svh, *, in_features=None, out_features=None, n=None, cast_scales_f16: bool = False
-        ):
-            super().__init__()
-            self.in_features, self.out_features, self.op, self.it, self.n = derive_stq_dims(
-                trellis, suh, svh, in_features=in_features, out_features=out_features, n=n
-            )
-            self.trellis = trellis
-            self.suh = suh.astype(mx.float16) if cast_scales_f16 else suh
-            self.svh = svh.astype(mx.float16) if cast_scales_f16 else svh
-            self.mode = "stq"
-            self.bits = self.bpw = self.n / 16.0
-
-        @property
-        def suh_f16(self) -> mx.array:
-            return self.suh if self.suh.dtype == mx.float16 else self.suh.astype(mx.float16)
-
-        @property
-        def svh_f16(self) -> mx.array:
-            return self.svh if self.svh.dtype == mx.float16 else self.svh.astype(mx.float16)
-
-        def __call__(self, x: mx.array) -> mx.array:
-            if x.shape[-1] != self.in_features:
-                raise ValueError("STQ input width does not match the projection")
-            return stq_pair1_matmul(
-                x, self.trellis, self.suh, self.svh, in_features=self.in_features, out_features=self.out_features
-            )
-
-        def dequantize_weight(self, dtype: mx.Dtype = mx.float32) -> mx.array:
-            return stq_pair1_dequant(
-                self.trellis, self.suh, self.svh,
-                in_features=self.in_features, out_features=self.out_features, dtype=dtype,
-            )
-
-        def dequantize_bf16(self) -> mx.array:
-            return self.dequantize_weight(mx.bfloat16)
-
-    def _encode_stq_pair1(weight, *, n, suh, svh):
-        """Greedily fit valid, tail-biting PAIR1 streams for reference checkpoints."""
-        m, k = weight.shape
-        mp, kp = (m + 127) // 128 * 128, (k + 127) // 128 * 128
-        w = weight.astype(mx.float32)
-        if suh is None:
-            suh = mx.ones((kp,))
-        if svh is None:
-            svh = mx.sqrt(mx.mean(w * w, axis=1))
-        if suh.size == k and k != kp:
-            suh = mx.pad(suh, (0, kp - k))
-        if svh.size == m and m != mp:
-            svh = mx.pad(svh, (0, mp - m))
-        for d, extent in ((suh, kp), (svh, mp)):
-            if d.shape != (extent,) or d.dtype not in (mx.float16, mx.float32):
-                raise ValueError("Invalid STQ encoder diagonal length or dtype")
-        w = mx.pad(w, [(0, mp - m), (0, kp - k)])
-        w = w / mx.where(suh == 0, 1, suh) / mx.where(svh == 0, 1, svh)[:, None]
-        rot = fwht128_mlx(fwht128_mlx(w).T).T
-        tiles = rot.reshape(mp // 32, 2, 2, 8, kp // 16, 2, 4, 2)
-        targets = np.asarray(tiles.transpose(0, 4, 1, 3, 6, 2, 5, 7).reshape(-1, 128, 2))
-        pairs = np.asarray(_pair1(mx.arange(65536, dtype=mx.uint32), n))
-        step = n // 8
-        choices = np.arange(1 << step, dtype=np.uint32)
-        packed = np.empty((len(targets), n // 2), dtype=np.uint32)
-        for start in range(0, len(targets), 512):
-            batch = targets[start:start + 512]
-            state = np.zeros((len(batch), 1), dtype=np.uint32)
-            symbols = np.empty((len(batch), 128), dtype=np.uint8)
-            for i in range(128):
-                # Fix the last (16 - step) bits to match the initial zero history.
-                fixed = min(step, max(0, 16 - step - (127 - i) * step))
-                candidates = ((state << step) & 0xFFFF) | choices[::1 << fixed]
-                delta = pairs[candidates] - batch[:, i:i + 1]
-                best = np.argmin(delta[..., 0] ** 2 + delta[..., 1] ** 2, axis=1)
-                state = candidates[np.arange(len(batch)), best, None]
-                symbols[:, i] = state[:, 0] & (len(choices) - 1)
-            bits = np.unpackbits(symbols[:, :, None], axis=-1)[..., -step:]
-            packed[start:start + len(batch)] = np.packbits(bits.reshape(len(batch), -1), axis=1).view(">u4")
-        trellis = mx.array(packed.reshape(mp // 32, kp // 16, 2, n // 2))
-        return {"trellis": trellis, "suh": suh, "svh": svh}
+from .stq_reference import (
+    STQLinear,
+    derive_stq_dims,
+    encode_stq_pair1 as _encode_stq_pair1,
+    fwht128_mlx,
+    stq_pair1_dequant,
+    stq_pair1_matmul,
+)
 
 
 def encode_stq_pair1(
@@ -1249,8 +1071,8 @@ class GlimmerModel(nn.Module):
     ) -> tuple[mx.array, dict[int, mx.array], mx.array]:
         """Run forward pass and return `(logits, tapped_layer_inputs, final_norm_hidden)`.
 
-        `tapped_layer_inputs[li]` captures the exact `LayerInputs` hidden tensor entering
-        `layers[li]` BEFORE `input_layernorm` (for DFlash-2 context conditioning).
+        `tapped[li]` captures the exact `LayerOutputs` hidden tensor emitted by
+        `layers[li]` AFTER `post_feedforward_layernorm` residual add (for DFlash-2 context conditioning).
         """
         if inputs.ndim == 1:
             inputs = inputs[None, :]
@@ -1268,9 +1090,9 @@ class GlimmerModel(nn.Module):
         tapped: dict[int, mx.array] = {}
 
         for li, layer in enumerate(self.layers):
+            h = layer(h, cache=cache, start_pos=start_pos)
             if li in capture_set:
                 tapped[li] = h
-            h = layer(h, cache=cache, start_pos=start_pos)
 
         norm_w = self.norm.weight
         if norm_w.dtype != h.dtype:

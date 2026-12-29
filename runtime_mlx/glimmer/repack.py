@@ -771,7 +771,9 @@ def _emit_head(
     """Use one conversion path for the original head and a separate BF16 shard."""
     if mode == "auto":
         mode = "cert5p1" if cfg.hidden_size % 64 == 0 else "keep"
-        if splice is None and preserve_f16 and reader.has_key("lm_head.scales"):
+        if splice is None and reader.has_key("lm_head.hi_codes"):
+            mode = "keep"
+        elif splice is None and preserve_f16 and reader.has_key("lm_head.scales"):
             if reader.tensor_meta("lm_head.scales")[0] == "F16":
                 mode = "keep"
     if mode == "keep" and splice is None:
