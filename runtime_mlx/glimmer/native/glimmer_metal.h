@@ -140,6 +140,10 @@ typedef struct {
     uint16_t    tree_mask[16];        /* Intra-block visibility, including self. */
     uint16_t    tree_pos_offsets[16]; /* RoPE positions relative to start_pos. */
     float       cert_log_margin;      /* temp * log(min_p) for compact sampling, otherwise zero. */
+    uint32_t    global_sparse_k;      /* Middle token budget. Zero selects exact dense attention. */
+    uint32_t    global_sparse_thresh; /* Activate above this length. Zero selects 16384. */
+    uint32_t    global_sparse_sink;   /* Always keep the first tokens. Zero selects 128. */
+    uint32_t    global_sparse_recent; /* Always keep the last tokens. Zero selects 2048. */
 } GlimmerForwardArgs;
 
 /* =========================================================================
@@ -168,8 +172,10 @@ int glimmer_engine_compile_extra(
 
 int glimmer_engine_save_archive(GlimmerNativeEngine *eng);
 int glimmer_engine_supports_metal4(const GlimmerNativeEngine *eng);
+int glimmer_engine_metal_language_version(const GlimmerNativeEngine *eng);
 int glimmer_engine_has_kernel(const GlimmerNativeEngine *eng, const char *fn_name);
 double glimmer_engine_last_gpu_ms(const GlimmerNativeEngine *eng);
+uint64_t glimmer_engine_envelope_bytes(const GlimmerNativeEngine *eng);
 void glimmer_engine_invalidate_cache(GlimmerNativeEngine *eng);
 void glimmer_engine_suspend_residency(GlimmerNativeEngine *eng);
 
@@ -247,6 +253,15 @@ int glimmer_test_centered_rmsnorm_res_add(
     LamqPtrView x_bf16, LamqPtrView residual_bf16, LamqPtrView w, LamqPtrView out_bf16
 );
 
+int glimmer_test_add_rms_res_rms(
+    GlimmerNativeEngine *eng,
+    uint32_t T, uint32_t D, float eps1, float eps2,
+    uint32_t w1_type, uint32_t w2_type, uint32_t centered2,
+    uint32_t n_taps, uint32_t tap_slot, uint32_t tap_layout,
+    LamqPtrView x_bf16, LamqPtrView residual_bf16, LamqPtrView w1, LamqPtrView w2,
+    LamqPtrView res_out_bf16, LamqPtrView y_norm_bf16, LamqPtrView tap_out_bf16
+);
+
 int glimmer_test_prep_qkvg(
     GlimmerNativeEngine *eng,
     uint32_t T, uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
@@ -270,6 +285,21 @@ int glimmer_test_sdpa_splitk_gate(
     LamqPtrView v_cache, LamqPtrView v_scale, LamqPtrView v_bias,
     LamqPtrView gate_bf16,
     LamqPtrView out_bf16
+);
+
+/* Stage 0 runs the complete path. Stage 1 builds envelopes. Stage 2 scores and selects.
+ * skip_env_build reuses complete blocks and refreshes the tail from start_pos.
+ * Optional outputs: compact [n_kv_heads, count] block IDs and a scalar count. */
+int glimmer_test_sdpa_sparse_gate(
+    GlimmerNativeEngine *eng,
+    uint32_t T, uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+    uint32_t start_pos, uint32_t kv_cap, uint32_t kv_bits,
+    uint32_t k, uint32_t sink, uint32_t recent, uint32_t skip_env_build,
+    LamqPtrView q_bf16,
+    LamqPtrView k_cache, LamqPtrView k_scale, LamqPtrView k_bias,
+    LamqPtrView v_cache, LamqPtrView v_scale, LamqPtrView v_bias,
+    LamqPtrView gate_bf16, LamqPtrView out_bf16,
+    LamqPtrView out_selected_blocks, uint32_t *out_selected_count, uint32_t stage
 );
 
 int glimmer_test_swiglu(
@@ -303,6 +333,12 @@ int glimmer_test_linear(
     int32_t out_f32,
     LamqPtrView x_bf16,
     LamqPtrView y_out
+);
+
+/* Write two STQ projections in consecutive [T, M] planes. */
+int glimmer_test_stq_split(
+    GlimmerNativeEngine *eng, const GlimmerLinearDesc *first, const GlimmerLinearDesc *second,
+    uint32_t T, LamqPtrView x_bf16, LamqPtrView y_bf16
 );
 
 /* Time the bound first layer's fused PAIR1 MLP in a single command buffer. */

@@ -179,7 +179,7 @@ kernel void lamq_cert_argmax_surv(
     const device float*  surv_vals [[buffer(0)]],
     const device uint*   surv_ids  [[buffer(1)]],
     const device uint*   surv_meta [[buffer(2)]], // [8+t] = count
-    const device int*    seed_best [[buffer(3)]], // [24+t] = seed_best_id fallback
+    const device int*    seed_best [[buffer(3)]], // [24+t] or [56+t] for T > 8
     device uint*         out_ids   [[buffer(4)]],
     device float*        out_vals  [[buffer(5)]],
     constant LamqCertCfg& cfg      [[buffer(6)]], // T=T, aux=per_t_cap
@@ -1351,14 +1351,14 @@ inline void impl_lamq_nax_cert(
         count = cfg.aux == 0u ? min(64u, cfg.M) : cfg.aux == 1u ? cfg.T :
                 atomic_load_explicit(meta + 2u, memory_order_relaxed);
     }
-    const uint index = min(base + col, count - 1u);
-    uint row;
-    if constexpr (Gather) {
-        row = cfg.aux == 1u ? (atomic_load_explicit(meta + 24u + index, memory_order_relaxed) & 0x3ffffu)
-                            : uint(shortlist[index]);
-    } else {
-        row = lamq_cert_map_row(index, cfg.flags, shortlist);
-    }
+    auto row_id = [&](uint index) {
+        if constexpr (Gather) {
+            return cfg.aux == 1u ? (atomic_load_explicit(meta + 24u + index, memory_order_relaxed) & 0x3ffffu)
+                                 : uint(shortlist[index]);
+        }
+        return lamq_cert_map_row(index, cfg.flags, shortlist);
+    };
+    const uint row = row_id(min(base + col, count - 1u));
     if constexpr (Filter && !Affine) {
         if (tid < (1u << BITS))
             lut[tid] = half(0.5f * (float(book[tid * 2u]) + float(book[tid * 2u + 1u])));
@@ -1396,10 +1396,7 @@ inline void impl_lamq_nax_cert(
     };
     float envelope = 0.f;
     uint slot = 0u;
-    for (uint k = 0; k < K; k += 64u) {
-        const device uint* p = hptr + (k >> 5u) * BITS;
-        const uint4 h = (BITS == 4u) ? *(const device uint4*)p : uint4(p[0], p[1], p[2], p[3]);
-        const uint h4 = BITS == 5u ? p[4] : 0u;
+    auto stage = [&](uint k, uint4 h, uint h4) {
         const uint i = i0 + (k >> 5u);
         const uint l = Filter ? 0u : lo[i];
         const XV a = xp[(k >> 6u) * stride];
@@ -1444,6 +1441,28 @@ inline void impl_lamq_nax_cert(
             multiply(0u);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+    };
+    uint k = 0u;
+    if constexpr (Affine && BITS == 5u && !Gather) {
+        // A lane pair reads 40 bytes per tile. Issue four consecutive
+        // reads per row before the first barrier, then unpack in K order.
+        for (; k + 256u <= K; k += 256u) {
+            uint4 words[4];
+            uint last[4];
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                const device uint* p = hptr + ((k >> 5u) + 2u * j) * BITS;
+                words[j] = uint4(p[0], p[1], p[2], p[3]);
+                last[j] = p[4];
+            }
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) stage(k + 64u * j, words[j], last[j]);
+        }
+    }
+    for (; k < K; k += 64u) {
+        const device uint* p = hptr + (k >> 5u) * BITS;
+        if constexpr (BITS == 4u) stage(k, *(const device uint4*)p, 0u);
+        else stage(k, uint4(p[0], p[1], p[2], p[3]), p[4]);
     }
     if constexpr (Affine) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1462,10 +1481,12 @@ inline void impl_lamq_nax_cert(
             auto idx = D.get_multidimensional_index(i);
             const uint c = idx[0], t = idx[1];
             if constexpr (Gather) {
+                if (base + c >= count || t >= cfg.T) continue;
+                const float z = Affine ? D[i] : D[i] * float(scales[row_id(base + c)]);
                 if (cfg.aux < 2u) {
-                    coarse[c * BM + t] = D[i];
-                } else if (base + c < count && t < cfg.T) {
-                    const float v = lamq_cert_postprocess(D[i], cfg.out_mult, cfg.softcap);
+                    coarse[c * BM + t] = z;
+                } else {
+                    const float v = lamq_cert_postprocess(z, cfg.out_mult, cfg.softcap);
                     if (v >= thresh[t]) {
                         const uint j = atomic_fetch_add_explicit(meta + 8u + t, 1u, memory_order_relaxed);
                         out[t * cfg.M + j] = v;
@@ -1475,7 +1496,7 @@ inline void impl_lamq_nax_cert(
             } else if constexpr (Filter) {
                 coarse[c * BM + t] = D[i];
             } else if (t < cfg.T && base + c < cfg.M) {
-                const float s = Affine ? 1.0f : float(scales[lamq_cert_map_row(base + c, cfg.flags, shortlist)]);
+                const float s = Affine ? 1.0f : float(scales[row_id(base + c)]);
                 out[t * cfg.M + base + c] = lamq_cert_postprocess(D[i] * s, cfg.out_mult, cfg.softcap);
             }
         }
@@ -1491,9 +1512,7 @@ inline void impl_lamq_nax_cert(
         const float lower = lamq_cert_threshold(score, cfg.log_margin);
         if (cfg.aux == 0u || lower > thresh[tid]) {
             thresh[tid] = lower;
-            const uint best = cfg.aux ? atomic_load_explicit(meta + 24u + winner, memory_order_relaxed) & 0x3ffffu
-                                      : uint(shortlist[winner]);
-            atomic_store_explicit(meta + (BM == 16 ? 40u : 16u) + tid, best, memory_order_relaxed);
+            atomic_store_explicit(meta + (BM == 16 ? 40u : 16u) + tid, row_id(winner), memory_order_relaxed);
         }
     } else if constexpr (Filter && Affine) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1588,24 +1607,28 @@ kernel void lamq_cert_affine_compact(
     }
 }
 
-#define DEF_CERT_NAX(BITS, BM) \
-DEF_CERT_NAX_FULL(BITS, BM, full, false) \
-DEF_CERT_NAX_FULL(BITS, BM, affine, true) \
-DEF_CERT_NAX_FILTER(BITS, BM, filter, false) \
-DEF_CERT_NAX_FILTER(BITS, BM, affine_filter, true) \
-kernel void lamq_nax##BM##_cert##BITS##p1_affine_gather_f32( \
+#define DEF_CERT_NAX_GATHER(BITS, BM, MODE, AFF) \
+kernel void lamq_nax##BM##_cert##BITS##p1_##MODE##_f32( \
     const device half* x [[buffer(0)]], const device uint* hi [[buffer(1)]], \
     const device uint* lo [[buffer(2)]], const device half* scales [[buffer(3)]], \
-    const device half* biases [[buffer(4)]], const device int* rows [[buffer(5)]], \
+    const device half* book [[buffer(4)]], const device int* rows [[buffer(5)]], \
     device float* out [[buffer(6)]], constant LamqCertCfg& cfg [[buffer(7)]], \
     device float* thresh [[buffer(8)]], device atomic_uint* meta [[buffer(9)]], \
     device uint* ids [[buffer(10)]], uint tg [[threadgroup_position_in_grid]], \
     uint tid [[thread_position_in_threadgroup]] \
 ) { \
-    threadgroup half w[2u * 64u * 64u], xt[2u * BM * 64u]; \
-    impl_lamq_nax_cert<BITS, BM, false, true, true>(x, hi, lo, scales, biases, rows, out, \
-        thresh, nullptr, nullptr, nullptr, meta, cfg, tg, tid, nullptr, w, xt, ids); \
+    threadgroup half lut[2u << BITS], w[(AFF ? 2u : 1u) * 64u * 64u], xt[(AFF ? 2u : 1u) * BM * 64u]; \
+    impl_lamq_nax_cert<BITS, BM, false, AFF, true>(x, hi, lo, scales, book, rows, out, \
+        thresh, nullptr, nullptr, nullptr, meta, cfg, tg, tid, lut, w, xt, ids); \
 }
+
+#define DEF_CERT_NAX(BITS, BM) \
+DEF_CERT_NAX_FULL(BITS, BM, full, false) \
+DEF_CERT_NAX_FULL(BITS, BM, affine, true) \
+DEF_CERT_NAX_FILTER(BITS, BM, filter, false) \
+DEF_CERT_NAX_FILTER(BITS, BM, affine_filter, true) \
+DEF_CERT_NAX_GATHER(BITS, BM, gather, false) \
+DEF_CERT_NAX_GATHER(BITS, BM, affine_gather, true)
 
 DEF_CERT_NAX(4, 8)
 DEF_CERT_NAX(5, 8)

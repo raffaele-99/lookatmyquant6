@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import math
+import operator
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -155,6 +156,10 @@ class GlimmerForwardArgs(ctypes.Structure):
         ("tree_mask", ctypes.c_uint16 * 16),
         ("tree_pos_offsets", ctypes.c_uint16 * 16),
         ("cert_log_margin", ctypes.c_float),
+        ("global_sparse_k", ctypes.c_uint32),
+        ("global_sparse_thresh", ctypes.c_uint32),
+        ("global_sparse_sink", ctypes.c_uint32),
+        ("global_sparse_recent", ctypes.c_uint32),
     ]
 
 
@@ -306,10 +311,14 @@ def load_glimmer_metal_lib() -> ctypes.CDLL | None:
     lib.glimmer_engine_save_archive.restype = i32
     lib.glimmer_engine_supports_metal4.argtypes = [vp]
     lib.glimmer_engine_supports_metal4.restype = i32
+    lib.glimmer_engine_metal_language_version.argtypes = [vp]
+    lib.glimmer_engine_metal_language_version.restype = i32
     lib.glimmer_engine_has_kernel.argtypes = [vp, cp]
     lib.glimmer_engine_has_kernel.restype = i32
     lib.glimmer_engine_last_gpu_ms.argtypes = [vp]
     lib.glimmer_engine_last_gpu_ms.restype = ctypes.c_double
+    lib.glimmer_engine_envelope_bytes.argtypes = [vp]
+    lib.glimmer_engine_envelope_bytes.restype = ctypes.c_uint64
     lib.glimmer_engine_invalidate_cache.argtypes = [vp]
     lib.glimmer_engine_invalidate_cache.restype = None
     lib.glimmer_engine_suspend_residency.argtypes = [vp]
@@ -369,6 +378,11 @@ def load_glimmer_metal_lib() -> ctypes.CDLL | None:
         pv, pv, pv, pv, pv, pv, pv, pv, pv,
     ]
     lib.glimmer_test_sdpa_splitk_gate.restype = i32
+    lib.glimmer_test_sdpa_sparse_gate.argtypes = [
+        vp, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32,
+        pv, pv, pv, pv, pv, pv, pv, pv, pv, pv, ctypes.POINTER(u32), u32,
+    ]
+    lib.glimmer_test_sdpa_sparse_gate.restype = i32
     lib.glimmer_test_swiglu.argtypes = [vp, u32, u32, pv, pv]
     lib.glimmer_test_swiglu.restype = i32
     lib.glimmer_test_logit_softcap.argtypes = [
@@ -645,7 +659,12 @@ class GlimmerNativeDecodeEngine:
         *,
         extra_metal_sources: dict[str, str] | None = None,
         auto_load_common_extras: bool = True,
+        global_sparse_k: int = 0,
+        global_sparse_threshold: int = 16384,
+        global_sparse_sink: int = 128,
+        global_sparse_recent: int = 2048,
     ) -> None:
+        self.configure_global_sparse(global_sparse_k, global_sparse_threshold, global_sparse_sink, global_sparse_recent)
         lib = load_glimmer_metal_lib()
         if lib is None:
             raise RuntimeError("Native Metal 4 Glimmer library unavailable on this platform")
@@ -675,7 +694,7 @@ class GlimmerNativeDecodeEngine:
 
         common_src = (NATIVE_METAL_DIR / "lamq_common_kernels.metal").read_bytes()
         glimmer_src = (GLIMMER_NATIVE_DIR / "glimmer_kernels.metal").read_bytes()
-        h = hashlib.sha256()
+        h = hashlib.sha256(b"v41")
         h.update(common_src)
         h.update(glimmer_src)
         arch_path = cache_dir() / f"metal_glimmer_{h.hexdigest()[:12]}.metallib"
@@ -745,8 +764,31 @@ class GlimmerNativeDecodeEngine:
         return bool(self._lib.glimmer_engine_supports_metal4(self.handle))
 
     @property
+    def metal_language_version(self) -> int:
+        """Lowest Metal language version across loaded libraries, e.g. 410 for Metal 4.1."""
+        return int(self._lib.glimmer_engine_metal_language_version(self.handle))
+
+    @property
     def last_gpu_ms(self) -> float:
         return float(self._lib.glimmer_engine_last_gpu_ms(self.handle))
+
+    @property
+    def global_envelope_bytes(self) -> int:
+        """Return the persistent global key index size across all layers."""
+        return int(self._lib.glimmer_engine_envelope_bytes(self.handle))
+
+    def configure_global_sparse(
+        self, k: int = 0, threshold: int = 16384, sink: int = 128, recent: int = 2048,
+    ) -> None:
+        """Set the global attention budget in tokens. Zero K restores exact dense attention.
+
+        Nonzero K selects middle blocks by score. Omitted blocks can change the output.
+        Zero threshold, sink or recent counts select their respective defaults.
+        """
+        options = tuple(map(operator.index, (k, threshold, sink, recent)))
+        if not all(0 <= value <= 0xFFFFFFFF for value in options):
+            raise ValueError("Global sparse token counts must fit in uint32")
+        self.global_sparse_k, self.global_sparse_threshold, self.global_sparse_sink, self.global_sparse_recent = options
 
     def has_kernel(self, fn_name: str) -> bool:
         return bool(self._lib.glimmer_engine_has_kernel(self.handle, fn_name.encode("utf-8")))
@@ -1153,6 +1195,10 @@ class GlimmerNativeDecodeEngine:
         args = GlimmerForwardArgs()
         args.T = T
         args.cert_log_margin = cert_log_margin
+        args.global_sparse_k = self.global_sparse_k
+        args.global_sparse_thresh = self.global_sparse_threshold
+        args.global_sparse_sink = self.global_sparse_sink
+        args.global_sparse_recent = self.global_sparse_recent
         if tree_mask is not None:
             if len(tree_mask) != T or (tree_pos_offsets is not None and len(tree_pos_offsets) != T):
                 raise ValueError("Expected one tree mask and position offset per input token")
