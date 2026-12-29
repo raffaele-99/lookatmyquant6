@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import platform
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -192,19 +193,26 @@ def shared_engine() -> GlimmerNativeDecodeEngine:
 def test_metal4_compile_and_required_kernels(shared_engine: GlimmerNativeDecodeEngine) -> None:
     assert can_use_native_glimmer()
     assert shared_engine.supports_metal4
+    macos_major = int(platform.mac_ver()[0].split(".")[0])
+    assert shared_engine.metal_language_version == (410 if macos_major >= 27 else 400)
     required = [
         "glimmer_embed_gather_scaleless_rmsnorm_bf16",
         "glimmer_scaleless_rmsnorm_bf16",
         "glimmer_centered_rmsnorm_bf16",
         "glimmer_centered_rmsnorm_res_add_bf16",
+        "glimmer_add_rms_res_rms_bf16",
         "glimmer_rmsnorm_bf16",
         "glimmer_prep_qkvg_bf16",
         "glimmer_prep_qkvg_q8",
         "glimmer_prep_qkvg_q4",
         "glimmer_swa_commit_ring_bf16",
         "glimmer_swa_restore_ring_bf16",
-        *(f"glimmer_sdpa_nax_splitk_gate{hd}_{kind}"
-          for hd in ("_hd64", "", "_hd256") for kind in ("bf16", "q4", "q8")),
+        *(f"glimmer_sdpa_nax_splitk_gate{tile}{mode}_{kind}"
+          for tile in ("_hd64", "", "_hd256", "_m64")
+          for mode in ("", "_sparse") for kind in ("bf16", "q4", "q8")),
+        *(f"glimmer_global_env_build_{kind}" for kind in ("bf16", "q4", "q8")),
+        "glimmer_global_env_score_nax",
+        "glimmer_global_block_topk_select",
         "glimmer_sdpa_merge_gate_bf16",
         "glimmer_swiglu_bf16",
         "glimmer_logit_softcap_f32",
@@ -213,12 +221,29 @@ def test_metal4_compile_and_required_kernels(shared_engine: GlimmerNativeDecodeE
         *(f"glimmer_nax{bm}_{kind}" for bm in (8, 16) for kind in ("q3", "q4", "zp16", "bf12")),
         "lamq_cert_prep_bf16_x",
         *(f"lamq_nax{bm}_cert{bits}p1_{op}_f32"
-          for bm in (8, 16) for bits in (4, 5) for op in ("full", "filter", "affine")),
+          for bm in (8, 16) for bits in (4, 5)
+          for op in ("full", "filter", "gather", "affine", "affine_filter", "affine_gather")),
         "glimmer_cert4p1_full_t1_f32",
         "glimmer_cert5p1_full_t1_f32",
     ]
     for kname in required:
         assert shared_engine.has_kernel(kname), f"Missing Metal kernel: {kname}"
+
+
+def test_metal4_compile_extra_fallback() -> None:
+    eng = GlimmerNativeDecodeEngine(auto_load_common_extras=False)
+    try:
+        eng.compile_extra("fallback", """
+            #include <metal_stdlib>
+            #if __METAL_VERSION__ != 400
+            #error This test kernel requires Metal 4.0
+            #endif
+            kernel void glimmer_test_msl400(device uint* out [[buffer(0)]]) { out[0] = 400; }
+        """)
+        assert eng.has_kernel("glimmer_test_msl400")
+        assert eng.metal_language_version == 400
+    finally:
+        eng.close()
 
 
 def test_strict_dag_isolation() -> None:
@@ -307,6 +332,57 @@ def test_kernel_centered_rmsnorm_and_res_add(
     mx.eval(ref_res)
     diff_res = float(mx.max(mx.abs(out_res.astype(mx.float32) - ref_res.astype(mx.float32))).item())
     assert diff_res <= 2e-2, f"centered_rmsnorm_res_add diff={diff_res}"
+
+
+@pytest.mark.parametrize("D", [6656, 8448])
+@pytest.mark.parametrize("centered2", [False, True])
+@pytest.mark.parametrize("w1_type", [0, 1, 2])
+@pytest.mark.parametrize("w2_type", [0, 1, 2])
+def test_kernel_add_rms_res_rms(shared_engine, D, centered2, w1_type, w2_type):
+    lib = shared_engine._lib
+    fn = lib.glimmer_test_add_rms_res_rms
+    u32, f32 = ctypes.c_uint32, ctypes.c_float
+    fn.argtypes = [ctypes.c_void_p, u32, u32, f32, f32] + [u32] * 6 + [LamqPtrView] * 7
+    fn.restype = ctypes.c_int
+    T, eps1, eps2 = 4, 1e-8, 1e-5
+    dtypes = [mx.bfloat16, mx.float32, mx.float16]
+    rng = np.random.default_rng(103)
+    x = rng.standard_normal((T, D)).astype(np.float32)
+    x[0] *= 1e-4
+    x = mx.array(x, dtype=mx.bfloat16)
+    residual = mx.array(rng.standard_normal((T, D)), dtype=mx.bfloat16)
+    w1 = mx.array(rng.uniform(-0.5, 0.5, D), dtype=dtypes[w1_type])
+    w2 = mx.array(rng.uniform(-0.5, 0.5, D) + (0 if centered2 else 1), dtype=dtypes[w2_type])
+    # Subtracting one from [0.5, 1.5] is exact in FP32. Use the standalone centred kernel for both references.
+    ref_w2 = w2 if centered2 else w2.astype(mx.float32) - 1.0
+    ref_res, ref_norm = mx.zeros_like(x), mx.zeros_like(x)
+    mx.eval(x, residual, w1, w2, ref_w2, ref_res, ref_norm)
+    assert lib.glimmer_test_centered_rmsnorm_res_add(
+        shared_engine.handle, T, D, eps1, w1_type,
+        mx_ptr_view(x), mx_ptr_view(residual), mx_ptr_view(w1), mx_ptr_view(ref_res),
+    ) == 0
+    assert lib.glimmer_test_centered_rmsnorm(
+        shared_engine.handle, T, D, eps2, w2_type if centered2 else 1,
+        mx_ptr_view(ref_res), mx_ptr_view(ref_w2), mx_ptr_view(ref_norm),
+    ) == 0
+
+    for n_taps, slot, layout in [(0, 0, 0), (3, 1, 0), (3, 1, 1)]:
+        # Exercise in-place residual updates last.
+        res_out = residual if layout else mx.zeros_like(x)
+        y_norm = mx.zeros_like(x)
+        taps = mx.zeros((T, n_taps, D) if layout else (n_taps, T, D), dtype=mx.bfloat16)
+        mx.eval(res_out, y_norm, taps)
+        assert fn(
+            shared_engine.handle, T, D, eps1, eps2, w1_type, w2_type, centered2, n_taps, slot, layout,
+            mx_ptr_view(x), mx_ptr_view(residual), mx_ptr_view(w1), mx_ptr_view(w2),
+            mx_ptr_view(res_out), mx_ptr_view(y_norm), mx_ptr_view(taps) if n_taps else LamqPtrView(),
+        ) == 0
+        assert mx.array_equal(res_out.view(mx.uint16), ref_res.view(mx.uint16)).item()
+        assert mx.array_equal(y_norm.view(mx.uint16), ref_norm.view(mx.uint16)).item()
+        if n_taps:
+            planes = taps.transpose(1, 0, 2) if layout else taps
+            assert mx.array_equal(planes[slot].view(mx.uint16), ref_res.view(mx.uint16)).item()
+            assert not mx.any(planes[0]).item() and not mx.any(planes[2]).item()
 
 
 @pytest.mark.parametrize("is_sliding,use_rope,kv_bits,start_pos,T", [
@@ -539,6 +615,8 @@ def test_kernel_sdpa_splitk_gate_16to1_gqa(
 
     max_diff = float(mx.max(mx.abs(out.astype(mx.float32) - ref.astype(mx.float32))).item())
     assert max_diff <= 2e-2, f"sdpa_splitk_gate(T={T}, sliding={is_sliding}, bits={kv_bits}, sp={n_splits}) max_diff={max_diff}"
+    a, b = out.astype(mx.float32), ref.astype(mx.float32)
+    assert (mx.sum(a * b) / mx.sqrt(mx.sum(a * a) * mx.sum(b * b))).item() > 0.9999
 
 
 @pytest.mark.parametrize("T,I", [(1, 19968), (4, 19968), (8, 512)])
@@ -1093,6 +1171,21 @@ def test_e2e_synthetic_glimmer_t1_and_t4_and_taps(kv_mode: str) -> None:
         )
         arg_id = eng.step_argmax(tokens[0], cache_a)
         assert arg_id == int(mx.argmax(got_logits[0, 0]).item())
+
+        # The final layer skips the full-block norm in both modes. Check external token-major taps too.
+        for mode in (0, 1):
+            cache_a.offset = 0
+            out = mx.zeros((4, len(tap_layers), args.hidden_size), dtype=mx.bfloat16)
+            logits, taps, _ = eng._run_chunk(
+                tokens[:4], cache_a, logits_mode=mode, capture_layers=tap_layers,
+                tapped_out=out, tap_layout=1,
+            )
+            for li in tap_layers:
+                assert mx.array_equal(taps[li], got_taps[li][0]).item()
+            if mode == 1:
+                assert mx.array_equal(logits, got_logits[:, 3:4, :]).item()
+            else:
+                assert logits is None
     finally:
         eng.close()
 
@@ -1297,7 +1390,7 @@ def test_e2e_cache_growth_suspend_residency_and_hot_embed_lookup_np() -> None:
 
 
 
-@pytest.mark.parametrize("T", [2, 8, 9, 15, 16])
+@pytest.mark.parametrize("T", [2, 5, 8, 9, 15, 16])
 @pytest.mark.parametrize("is_sliding,kv_bits", [(1, 0), (0, 0), (0, 4), (0, 8)])
 def test_glimmer_nax_sdpa(
     shared_engine: GlimmerNativeDecodeEngine, T: int, is_sliding: int, kv_bits: int,
@@ -1306,14 +1399,16 @@ def test_glimmer_nax_sdpa(
     assert shared_engine.has_kernel(f"glimmer_sdpa_nax_splitk_gate_{suffix}")
     # Use the same FP32 reference as single-token decode. Include ragged and empty splits.
     test_kernel_sdpa_splitk_gate_16to1_gqa(
-        shared_engine, T, is_sliding, kv_bits, {2: 32, 8: 1, 9: 47, 15: 64, 16: 4}[T],
+        shared_engine, T, is_sliding, kv_bits, {2: 32, 5: 1, 8: 1, 9: 47, 15: 64, 16: 4}[T],
     )
 
 
 @pytest.mark.parametrize("mode", ["bf16", "q8_0", "q4_0"])
-def test_glimmer_tree_sdpa_and_wrapped_rollback(mode: str) -> None:
+@pytest.mark.parametrize("heads", [4, 10])
+def test_glimmer_tree_sdpa_and_wrapped_rollback(mode: str, heads: int) -> None:
     """Compare a width-16 tree with independent causal paths through SWA and global layers."""
-    model = _make_tiny_glimmer(seed=184, num_heads=4, sliding_window=12)
+    # Cover both the 16-row path and the 64-row path with a partial final tile.
+    model = _make_tiny_glimmer(seed=184, num_heads=heads, sliding_window=12)
     eng = GlimmerNativeDecodeEngine(model)
     prefix = list(range(1, 17))
     tokens = list(range(91, 107))
@@ -1410,7 +1505,7 @@ def _cert_fixture(bits: int, m: int, k: int, rng) -> tuple[SimpleNamespace, np.n
 
 
 @pytest.mark.parametrize("bits", [4, 5])
-@pytest.mark.parametrize("T", [1, 4, 8, 16])
+@pytest.mark.parametrize("T", [1, 2, 3, 4, 8, 16])
 def test_cert_dense_lut_and_affine(shared_engine, bits: int, T: int) -> None:
     """Exercise partial vocabulary tiles, both bitplanes and native half parameters."""
     rng = np.random.default_rng(601 + bits)
@@ -1520,7 +1615,7 @@ def test_cert_compact_argmax_sample_verify(bits: int, dtype) -> None:
     """Compare the compact greedy, sampling and sparse rejection paths with dense logits."""
     rng = np.random.default_rng(122 + bits)
     model = _make_tiny_glimmer(
-        seed=91, num_layers=1, num_heads=4, num_kv_heads=1, head_dim=64, sliding_window=32
+        seed=91, num_layers=1, num_heads=4, num_kv_heads=1, head_dim=64, sliding_window=32, vocab_size=513
     )
     args = model.args
     head, codes = _cert_fixture(bits, args.vocab_size, args.hidden_size, rng)
@@ -1557,7 +1652,7 @@ def test_cert_compact_argmax_sample_verify(bits: int, dtype) -> None:
         return int(np.searchsorted(p.cumsum(), u * p.sum(), side="right"))
 
     try:
-        for T in (1, 4, 8, 16):
+        for T in (1, 2, 3, 4, 8, 16):
             tokens = list(range(31, 31 + T))
             cache.offset = 0
             logits, _ = eng.verify_block(tokens, cache)
@@ -1854,6 +1949,7 @@ def test_glimmer_dense_sampling_all_panels(monkeypatch):
     (1, 128, 4, 6, 3), (3, 64, 0, 6, 3), (8, 128, 8, 6, 3),
     (15, 256, 0, 6, 3), (16, 128, 4, 6, 3), (16, 64, 4, 32, 6),
     (16, 256, 8, 32, 6), (1, 128, 8, 32, 36), (9, 128, 4, 32, 64),
+    (5, 128, 0, 32, 1), (9, 128, 8, 18, 3), (16, 128, 4, 32, 1),
 ])
 def test_glimmer_sdpa_online_rescaling(
     shared_engine: GlimmerNativeDecodeEngine, T: int, hd: int, bits: int, heads: int, splits: int,
@@ -1891,6 +1987,241 @@ def test_glimmer_sdpa_online_rescaling(
     assert mx.max(mx.abs(native - ref)).item() <= 0.02
     cosine = mx.sum(native * ref) / mx.sqrt(mx.sum(native * native) * mx.sum(ref * ref))
     assert cosine.item() > 0.9999
+
+
+# ---------------------------------------------------------------------------
+# Global block selection and attention
+# ---------------------------------------------------------------------------
+
+
+def _global_kv(x: mx.array, bits: int):
+    return mx.quantize(x, group_size=32, bits=bits) if bits else (x, None, None)
+
+
+def _global_sdpa(
+    eng: GlimmerNativeDecodeEngine, q, kv, gate, bits: int, *, ctx=None, k=0,
+    sink=64, recent=64, incremental=False,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Return gated attention and the compact, per-head block selection."""
+    heads, T, hd = q.shape
+    kv_heads, cap = kv[0].shape[:2]
+    ctx = cap if ctx is None else ctx
+    out = mx.zeros_like(gate)
+    buffers = (q, *kv, gate, out)
+    mx.eval(*(a for a in buffers if a is not None))
+    views = [mx_ptr_view(a) for a in buffers]
+    args = (eng.handle, T, heads, kv_heads, hd, ctx - T)
+    blocks = None
+    if not k:
+        assert eng._lib.glimmer_test_sdpa_splitk_gate(*args, 0, cap, 0, bits, 0, *views) == 0
+    else:
+        n = (ctx + 63) // 64
+        first, last, middle = ((tokens + 63) // 64 for tokens in (sink, recent, k))
+        num = min(n, first + last + middle)
+        selected = mx.zeros((kv_heads, num), dtype=mx.uint32)
+        count = ctypes.c_uint32()
+        mx.eval(selected)
+        assert eng._lib.glimmer_test_sdpa_sparse_gate(
+            *args, cap, bits, k, sink, recent, incremental, *views,
+            mx_ptr_view(selected), ctypes.byref(count), 0,
+        ) == 0
+        assert count.value == num
+        blocks = np.asarray(selected)
+        assert np.all(blocks[:, 1:] > blocks[:, :-1])
+        assert np.all(blocks[:, :first] == np.arange(first))
+        assert np.all(blocks[:, -last:] == np.arange(n - last, n))
+    return np.asarray(out.astype(mx.float32)).reshape(T, heads, hd), blocks
+
+
+def _check_sparse_attention(actual: np.ndarray, expected: np.ndarray) -> None:
+    assert np.max(np.abs(actual - expected)) < 0.02
+    assert np.sum(actual * expected) / (np.linalg.norm(actual) * np.linalg.norm(expected)) > 0.9999
+
+
+@pytest.mark.parametrize("T,hd", [(1, 128), (5, 128), (16, 128), (4, 64), (9, 256)])
+@pytest.mark.parametrize("bits", [0, 4, 8])
+def test_glimmer_sparse_all_blocks(shared_engine, T: int, hd: int, bits: int) -> None:
+    """Use a partial last block that crosses the causal boundary."""
+    mx.random.seed(2301 + bits)
+    ctx, heads = 10 * 64 + 7, 32
+    q = (3.87 * mx.random.normal((heads, T, hd))).astype(mx.bfloat16)
+    gate = mx.random.normal((T, heads * hd)).astype(mx.bfloat16)
+    keys = mx.random.normal((2, ctx, hd)).astype(mx.bfloat16)
+    values = mx.random.normal(keys.shape).astype(mx.bfloat16)
+    kv = (*_global_kv(keys, bits), *_global_kv(values, bits))
+    dense, _ = _global_sdpa(shared_engine, q, kv, gate, bits)
+    sparse, blocks = _global_sdpa(shared_engine, q, kv, gate, bits, k=9 * 64 - 1)
+    assert np.all(blocks == np.arange(11))
+    _check_sparse_attention(sparse, dense)
+
+
+@pytest.mark.parametrize("T,hd", [(1, 64), (4, 128), (5, 256)])
+def test_glimmer_sparse_zscore_and_tied_cutoff(shared_engine, T: int, hd: int) -> None:
+    """The rare low-amplitude spike beats two tied high-amplitude blocks after row normalisation."""
+    ctx = 12 * 64 + 23
+    q = mx.zeros((16, T, hd), dtype=mx.bfloat16)
+    q[:-1, :, 32] = 1
+    q[-1, :, 0] = 1
+    keys = mx.zeros((1, ctx, hd), dtype=mx.bfloat16)
+    keys[0, 2 * 64 + 9, 0] = 1
+    keys[0, 8 * 64 + 11, 32] = 12
+    keys[0, 9 * 64 + 40, 32] = 12
+    mx.random.seed(3201)
+    values = mx.random.normal(keys.shape).astype(mx.bfloat16)
+    gate = mx.random.normal((T, 16 * hd)).astype(mx.bfloat16)
+    kv = (*_global_kv(keys, 0), *_global_kv(values, 0))
+    sparse, blocks = _global_sdpa(shared_engine, q, kv, gate, 0, k=65, sink=1, recent=10)
+    expected = [0, 2, 8, 12]
+    np.testing.assert_array_equal(blocks[0], expected)
+
+    # The compact reference includes only the selected tokens in physical order.
+    def compact(a):
+        return mx.concatenate([a[:, b * 64:(b + 1) * 64] for b in expected], axis=1)
+
+    trimmed = (*_global_kv(compact(keys), 0), *_global_kv(compact(values), 0))
+    dense, _ = _global_sdpa(shared_engine, q, trimmed, gate, 0)
+    _check_sparse_attention(sparse, dense)
+
+
+def test_glimmer_sparse_negative_cutoff(shared_engine) -> None:
+    """Select through ties at a negative cutoff with more than 4096 middle blocks."""
+    n, hd, keep = 4101, 64, 3072
+    scores = np.arange(n) * 17 % 7 - 3
+    scores[[0, -1]] = 10
+    keys = mx.array(scores, dtype=mx.bfloat16).reshape(1, n, 1)
+    keys = mx.contiguous(mx.broadcast_to(keys, (1, n, 64 * hd))).reshape(1, -1, hd)
+    kv = _global_kv(keys, 0) * 2
+    q = mx.ones((1, 1, hd), dtype=mx.bfloat16)
+    gate = mx.zeros((1, hd), dtype=mx.bfloat16)
+    _, blocks = _global_sdpa(shared_engine, q, kv, gate, 0, k=keep * 64)
+    ranked = np.argsort(-scores[1:-1], kind="stable")[:keep] + 1
+    np.testing.assert_array_equal(blocks[0, 1:-1], np.sort(ranked))
+
+
+@pytest.mark.parametrize("bits", [0, 4, 8])
+def test_glimmer_sparse_incremental_and_trim(shared_engine, bits: int) -> None:
+    """A rejected key must stop affecting the row statistics after a partial block rollback."""
+    ctx, T = 12 * 64 + 24, 5
+    q = mx.zeros((16, T, 128), dtype=mx.bfloat16)
+    q[0, :, 0] = 1
+    q[1:, :, 32] = 1
+    keys = mx.zeros((1, ctx + T, 128), dtype=mx.bfloat16)
+    keys[0, 2 * 64 + 3, 0] = 1
+    keys[0, 8 * 64 + 1, 32] = 3
+    keys[0, 9 * 64 + 2, 32] = 2
+    keys[0, -1, 0] = 16
+    mx.random.seed(611)
+    values = mx.random.normal(keys.shape).astype(mx.bfloat16)
+    kv = (*_global_kv(keys, bits), *_global_kv(values, bits))
+    gate = mx.zeros((T, 16 * 128), dtype=mx.bfloat16)
+
+    def run(length, incremental):
+        return _global_sdpa(shared_engine, q, kv, gate, bits, ctx=length, k=64, incremental=incremental)
+
+    _, initial = run(ctx, False)
+    _, extended = run(ctx + T, True)
+    trimmed, blocks = run(ctx + 2, True)
+    rebuilt, fresh = run(ctx + 2, False)
+    np.testing.assert_array_equal(initial[0], [0, 2, 12])
+    np.testing.assert_array_equal(extended[0], [0, 8, 12])
+    np.testing.assert_array_equal(blocks, initial)
+    np.testing.assert_array_equal(blocks, fresh)
+    np.testing.assert_array_equal(trimmed, rebuilt)
+
+
+def _global_sparse_needle_metrics(
+    eng: GlimmerNativeDecodeEngine, bits: int, k: int = 4096,
+) -> dict[str, float | int | bool]:
+    """Plant four keys per KV head and probe one query row per 64-row tile."""
+    ctx, heads, T, hd = 262144, 32, 16, 128
+    mx.random.seed(821)
+    rng = np.random.default_rng(823)
+    targets = np.array([[43, 987, 2049, 3995], [101, 1489, 2301, 3822]])
+    positions = targets * 64 + [1, 37, 18, 55]
+    h = np.repeat([0, 1], 4)
+    t = np.tile([0, 15, 1, 15], 2)
+    query_heads = h * 16 + np.tile([0, 4, 10, 15], 2)
+    idx = (mx.array(h), mx.array(positions.ravel()))
+
+    # Match the background key norm on alternate needles. Double it on the others.
+    directions = np.zeros((8, hd), dtype=np.float32)
+    for i, row in enumerate(directions):
+        row[32 * (i % 4) + np.array([0, 10, 21, 31])] = [0.5, -0.5, -0.5, 0.5]
+    keys = mx.random.normal((2, ctx, hd))
+    keys = (keys * mx.rsqrt(mx.sum(keys * keys, axis=-1, keepdims=True))).astype(mx.bfloat16)
+    keys[idx] = mx.array(directions * np.tile([1, 2], 4)[:, None], dtype=mx.bfloat16)
+    # Compensate for unit-length keys to keep ordinary attention scores near standard deviation four.
+    q = rng.standard_normal((heads, T, hd), dtype=np.float32) * (4 * hd**0.5)
+    q[query_heads, t] = directions * (4 * hd)
+    q = mx.array(q, dtype=mx.bfloat16)
+    gate = mx.random.normal((T, heads * hd)).astype(mx.bfloat16)
+    values = mx.random.normal(keys.shape).astype(mx.bfloat16)
+    kv = (*_global_kv(keys, bits), *_global_kv(values, bits))
+    mx.eval(*kv)
+    del keys, values
+    dense, _ = _global_sdpa(eng, q, kv, gate, bits)
+    sparse, blocks = _global_sdpa(eng, q, kv, gate, bits, k=k, sink=128, recent=2048)
+    hits = np.any(targets[:, :, None] == blocks[:, None, :], axis=-1)
+    a, b = dense[t, query_heads], sparse[t, query_heads]
+    cosine = np.sum(a * b, axis=1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
+
+    # Decode the planted values as synthetic vocabulary rows. Check the actual retrieved IDs, not just agreement.
+    planted = mx.dequantize(*(c[idx] for c in kv[3:]), group_size=32, bits=bits)
+    distractors = rng.standard_normal((64, hd), dtype=np.float32)
+    projection = np.concatenate((np.asarray(planted.astype(mx.float32)), distractors))
+    expected, actual = (np.argsort(-(x @ projection.T), axis=1)[:, :5] for x in (a, b))
+    np.testing.assert_array_equal(expected[:, 0], np.arange(len(h)))
+    return {
+        "recall": float(hits.mean()), "cosine": float(cosine.min()),
+        "top1": np.array_equal(actual[:, 0], expected[:, 0]), "top5": np.array_equal(actual, expected),
+        "envelope_bytes": eng.global_envelope_bytes, "selected_count": blocks.shape[1],
+    }
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_glimmer_global_sparse_needle_256k(shared_engine, bits: int) -> None:
+    metrics = _global_sparse_needle_metrics(shared_engine, bits)
+    assert metrics["envelope_bytes"] == 2 * 4096 * 4 * 28
+    assert 13 * metrics["envelope_bytes"] < 12 * 1024**2
+    assert metrics["selected_count"] == 98
+    assert metrics["recall"] == 1.0 and metrics["cosine"] > 0.995, metrics
+    assert metrics["top1"] and metrics["top5"], metrics
+
+
+def test_glimmer_sparse_threshold_and_rebind() -> None:
+    """The exact path must remain active through the threshold, even when the block budget fits earlier."""
+    model = _make_tiny_glimmer(seed=285, num_heads=10)
+    eng = GlimmerNativeDecodeEngine(
+        model, global_sparse_k=64, global_sparse_threshold=256, global_sparse_sink=64, global_sparse_recent=64,
+    )
+
+    def fresh_cache():
+        return _SyntheticHybridCache(
+            num_layers=4, layer_types=model.args.layer_types, n_kv_heads=2,
+            head_dim=128, swa_window=12, kv_mode="q4_0", max_seq=256,
+        )
+
+    prefix, suffix = list(range(256)), list(range(400, 416))
+    try:
+        cache = fresh_cache()
+        assert eng.global_envelope_bytes == 0
+        before, _ = eng.verify_block(prefix, cache)
+        assert eng.global_envelope_bytes > 0
+        gen = cache.alloc_gen
+        sparse, _ = eng.verify_block(suffix, cache)
+        assert cache.alloc_gen > gen
+        eng.rollback(cache, n_keep=0, start_pos=len(prefix))
+        eng.suspend_residency()
+        eng.sync_from_mlx_cache(cache)
+        replay, _ = eng.verify_block(suffix, cache)
+        assert mx.array_equal(sparse, replay).item()
+
+        eng.configure_global_sparse()
+        dense, _ = eng.verify_block(prefix + suffix, fresh_cache())
+        assert mx.array_equal(before, dense[:, :256]).item()
+        assert mx.max(mx.abs(sparse - dense[:, 256:])).item() > 1e-5
+    finally:
+        eng.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1981,6 +2312,40 @@ def test_stq_pair1_all_rates(shared_engine, n, dtype):
             assert rc == 0
             error = mx.max(mx.abs(y.astype(mx.float32) - expected)).item()
             assert error < (1e-3 if fp32 else 1e-2), (n, dtype, t, fp32, error)
+
+
+@pytest.mark.parametrize("t", [32, 33, 64])
+def test_stq_tm2_split_matches_single(shared_engine, t):
+    """Keep both packed inputs intact while two TM2 products reuse one FP32 output."""
+    rng = np.random.default_rng(404 + t)
+    k = 255
+    first = _random_stq(rng, 40, 248, k)
+    second = _random_stq(rng, 56, 377 + 128, k + 128, np.float32)
+    # Give the second trellis extra padding in both dimensions.
+    second.in_features, second.out_features = k, 377
+    x = mx.array(rng.normal(0, 0.45, (t, k)).astype(np.float32), dtype=mx.bfloat16)
+    pinned, descs, singles = [], [], []
+    for lin in (first, second):
+        desc = build_linear_desc(lin, pinned)
+        descs.append(ctypes.byref(desc))
+        y = mx.zeros((t, lin.out_features), dtype=mx.bfloat16)
+        expected = _stq_reference(lin)(x)
+        mx.eval(x, y, expected)
+        assert shared_engine._lib.glimmer_test_linear(
+            shared_engine.handle, descs[-1], t, 0, mx_ptr_view(x), mx_ptr_view(y)
+        ) == 0
+        assert mx.max(mx.abs(y.astype(mx.float32) - expected)).item() < 1e-2
+        singles.append(y.reshape(-1))
+
+    split = shared_engine._lib.glimmer_test_stq_split
+    ptr = ctypes.POINTER(GlimmerLinearDesc)
+    split.argtypes = [ctypes.c_void_p, ptr, ptr, ctypes.c_uint32, LamqPtrView, LamqPtrView]
+    split.restype = ctypes.c_int
+    expected = mx.concatenate(singles)
+    out = mx.zeros_like(expected)
+    mx.eval(expected, out)
+    assert split(shared_engine.handle, *descs, t, mx_ptr_view(x), mx_ptr_view(out)) == 0
+    assert mx.all(out.view(mx.uint16) == expected.view(mx.uint16)).item()
 
 
 @pytest.mark.parametrize("layout", ["fused", "split", "mixed"])

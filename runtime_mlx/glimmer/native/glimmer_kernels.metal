@@ -36,6 +36,12 @@ struct GlimmerNormParams {
     uint  _pad2;
 };
 
+struct GlimmerAddRmsResRmsParams {
+    uint D, w1_type, w2_type, flags; // bit 0: centred second norm, bit 1: capture residual
+    float eps1, eps2;
+    uint tap_start, tap_stride;     // rows, for either tap layout
+};
+
 struct GlimmerEmbedParams {
     uint  T;
     uint  H;
@@ -82,6 +88,7 @@ struct GlimmerSdpaParams {
     uint  gate_stride;
     uint  gate_off;
     float scale_log2;
+    uint  n_selected; // Selected 64-token blocks per KV head, or zero for dense.
     ushort tree_mask[16];
     ushort tree_pos_offsets[16];
 };
@@ -119,16 +126,28 @@ struct GlimmerTapCopyParams {
 // 1. Embedding Gather + Scaleless RMSNorm, CenteredRMSNorm, Final RMSNorm
 // ============================================================================
 
-// A thread owns eight vectors for D <= 8192. Larger rows reload only the tail.
-// The reduction uses FP32. Keep original BF16 values in registers across the barrier.
-template <bool Weighted, bool Centered, bool Residual>
-inline void glimmer_norm_row(
-    const device bfloat* x, const device void* w, const device bfloat* residual, device bfloat* y,
-    uint D, float eps, float scale, uint w_dtype, threadgroup float* red,
-    uint tid, uint sg, uint lane
+inline float4 glimmer_norm_weight(const device void* w, uint dtype, uint i) {
+    return dtype == 1u ? ((const device float4*)w)[i]
+         : dtype == 2u ? float4(((const device half4*)w)[i])
+                       : float4(((const device bfloat4*)w)[i]);
+}
+
+inline float glimmer_inv_rms(
+    float ss, uint D, float eps, threadgroup float* red, uint sg, uint lane
 ) {
-    const device bfloat4* xr = (const device bfloat4*)x;
-    bfloat4 reg[8];
+    ss = simd_sum(ss);
+    if (!lane) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) total += red[i];
+    return metal::precise::rsqrt(total / float(D) + eps);
+}
+
+// A thread owns eight vectors for D <= 8192. Larger rows reload only the tail.
+inline float glimmer_norm_load(
+    const device bfloat4* xr, thread bfloat4* reg, uint D, uint tid
+) {
     float ss = 0.0f;
     #pragma unroll
     for (uint j = 0; j < 8; ++j) {
@@ -142,23 +161,23 @@ inline void glimmer_norm_row(
         float4 v = float4(xr[i]);
         ss += dot(v, v);
     }
-    ss = simd_sum(ss);
-    if (!lane) red[sg] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float total = 0.0f;
-    #pragma unroll
-    for (uint i = 0; i < 8; ++i) total += red[i];
-    const float inv = metal::precise::rsqrt(total / float(D) + eps) * scale;
+    return ss;
+}
+
+template <bool Weighted, bool Residual>
+inline void glimmer_norm_store(
+    const device bfloat4* xr, thread const bfloat4* reg, const device void* w,
+    const device bfloat4* residual, device bfloat4* y, uint D, float inv,
+    uint w_dtype, bool centered, uint tid
+) {
     auto store = [&](uint i, bfloat4 v) {
         float4 out = float4(v) * inv;
         if constexpr (Weighted) {
-            const float4 weight = w_dtype == 1u ? ((const device float4*)w)[i]
-                : w_dtype == 2u ? float4(((const device half4*)w)[i])
-                                : float4(((const device bfloat4*)w)[i]);
-            out *= Centered ? weight + 1.0f : weight;
+            const float4 weight = glimmer_norm_weight(w, w_dtype, i);
+            out *= centered ? weight + 1.0f : weight;
         }
-        if constexpr (Residual) out += float4(((const device bfloat4*)residual)[i]);
-        ((device bfloat4*)y)[i] = bfloat4(out);
+        if constexpr (Residual) out += float4(residual[i]);
+        y[i] = bfloat4(out);
     };
     #pragma unroll
     for (uint j = 0; j < 8; ++j) {
@@ -166,6 +185,68 @@ inline void glimmer_norm_row(
         if (4u * i < D) store(i, reg[j]);
     }
     for (uint i = 2048u + tid; 4u * i < D; i += 256u) store(i, xr[i]);
+}
+
+template <bool Weighted, bool Centered, bool Residual>
+inline void glimmer_norm_row(
+    const device bfloat* x, const device void* w, const device bfloat* residual, device bfloat* y,
+    uint D, float eps, float scale, uint w_dtype, threadgroup float* red,
+    uint tid, uint sg, uint lane
+) {
+    const device bfloat4* xr = (const device bfloat4*)x;
+    bfloat4 reg[8];
+    const float ss = glimmer_norm_load(xr, reg, D, tid);
+    const float inv = glimmer_inv_rms(ss, D, eps, red, sg, lane) * scale;
+    glimmer_norm_store<Weighted, Residual>(
+        xr, reg, w, (const device bfloat4*)residual, (device bfloat4*)y, D, inv, w_dtype, Centered, tid);
+}
+
+kernel void glimmer_add_rms_res_rms_bf16(
+    const device bfloat4* x        [[buffer(0)]],
+    const device bfloat4* residual [[buffer(1)]],
+    const device void*    w1       [[buffer(2)]],
+    const device void*    w2       [[buffer(3)]],
+    device bfloat4*       res_out  [[buffer(4)]],
+    device bfloat4*       y_norm   [[buffer(5)]],
+    device bfloat4*       tap_out  [[buffer(6)]],
+    constant GlimmerAddRmsResRmsParams& p [[buffer(7)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const ulong off = (ulong)row * (p.D / 4u);
+    const ulong tap_off = (ulong)(p.tap_start + row * p.tap_stride) * (p.D / 4u);
+    // Separate reduction buffers avoid a barrier between reading red1 and writing red2.
+    threadgroup float red1[8], red2[8];
+    bfloat4 reg[8];
+    const float ss1 = glimmer_norm_load(x + off, reg, p.D, tid);
+    const float inv1 = glimmer_inv_rms(ss1, p.D, p.eps1, red1, sg, lane);
+    auto add_res = [&](uint i, bfloat4 v) {
+        float4 out = float4(v) * inv1;
+        out *= glimmer_norm_weight(w1, p.w1_type, i) + 1.0f;
+        // Match the BF16 store between the two standalone normalisations.
+        const bfloat4 r = bfloat4(out + float4(residual[off + i]));
+        res_out[off + i] = r;
+        if (p.flags & 2u) tap_out[tap_off + i] = r;
+        return r;
+    };
+    float ss2 = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        const uint i = tid + 256u * j;
+        if (4u * i < p.D) {
+            reg[j] = add_res(i, reg[j]);
+            ss2 += dot(float4(reg[j]), float4(reg[j]));
+        }
+    }
+    for (uint i = 2048u + tid; 4u * i < p.D; i += 256u) {
+        const float4 r = float4(add_res(i, x[off + i]));
+        ss2 += dot(r, r);
+    }
+    const float inv2 = glimmer_inv_rms(ss2, p.D, p.eps2, red2, sg, lane);
+    glimmer_norm_store<true, false>(res_out + off, reg, w2, nullptr, y_norm + off,
+                                    p.D, inv2, p.w2_type, p.flags & 1u, tid);
 }
 
 kernel void glimmer_embed_gather_scaleless_rmsnorm_bf16(
@@ -552,67 +633,86 @@ kernel void glimmer_swa_restore_ring_bf16(
 // 3. 16:1 GQA Split-K Online-Softmax SDPA + Fused `* sigmoid(gate)`
 // ============================================================================
 #if __METAL_VERSION__ >= 400
-// Share both panels across the SIMD groups. For HD=128 and eight groups,
-// 128 threads unpack K and the other 128 unpack V, one group of 32 per thread.
-template <uint BITS, uint HD>
-inline void glimmer_stage_kv(
-    const device void* k_cache, const device bfloat* k_scale, const device bfloat* k_bias,
-    const device void* v_cache, const device bfloat* v_scale, const device bfloat* v_bias,
-    const device bfloat* blk_k, const device bfloat* blk_v,
-    constant GlimmerSdpaParams& p, uint head, uint base, uint end,
-    uint tid, uint nsg, threadgroup bfloat* tg_k, threadgroup bfloat* tg_v
+// Dense spans use token offsets. Sparse spans use offsets into the compact block list.
+// Keep the physical end separate so an incomplete final block cannot read stale KV.
+struct GlimmerKeySpan {
+    uint begin, stop, end;
+};
+
+template <bool Sparse>
+inline GlimmerKeySpan glimmer_key_span(constant GlimmerSdpaParams& p, uint split) {
+    const uint total = p.start_pos + p.T;
+    if constexpr (Sparse) {
+        const uint first = (split * p.n_selected) / p.n_splits;
+        const uint last = ((split + 1u) * p.n_selected) / p.n_splits;
+        const uint tail = last == p.n_selected ? ((0u - total) & 63u) : 0u;
+        return {first * 64u, last * 64u - tail, total};
+    }
+    const uint lo = (p.flags & 1u) && p.start_pos >= p.swa_window
+        ? p.start_pos + 1u - p.swa_window : 0u;
+    const uint keys = total - lo;
+    // Keep short SWA reductions on the same absolute boundaries during verification and decode.
+    if (keys <= 32u + p.T - 1u && p.n_splits == 4u) {
+        const uint begin = (lo & ~15u) + split * 16u;
+        const uint end = min(begin + 16u, total);
+        return {begin, end, end};
+    }
+    const uint end = lo + ((split + 1u) * keys) / p.n_splits;
+    return {lo + (split * keys) / p.n_splits, end, end};
+}
+
+template <bool Sparse>
+inline uint glimmer_panel_base(const device uint* selected, uint head, uint count, uint pos) {
+    if constexpr (Sparse) return selected[head * count + pos / 64u] * 64u + (pos & 63u);
+    return pos;
+}
+
+// A lane loads sixteen contiguous dimensions. The two halves of a quantisation
+// group use the same BF16 affine parameters as the cache writer.
+template <uint Bits, uint HD>
+inline void glimmer_load_panel(
+    const device void* cache, const device bfloat* scale, const device bfloat* bias,
+    const device bfloat* staged, constant GlimmerSdpaParams& p, uint head,
+    uint base, uint end, uint tid, thread bfloat4 (&data)[4]
 ) {
-    constexpr uint width = BITS == 0u ? HD / 8u : HD / 32u;
-    constexpr uint count = width * 32u;
-    for (uint id = tid; id < 2u * count; id += nsg * 32u) {
-        const bool value = id >= count;
-        const uint idx = id % count;
-        const uint pos = min(base + idx / width, end - 1u);
-        const uint d = idx % width;
-        const device void* cache = value ? v_cache : k_cache;
-        threadgroup bfloat* dst = value ? tg_v : tg_k;
-        if constexpr (BITS == 0u) {
-            // Use physical positions for both the SWA ring and the staged block.
-            uint row;
-            if ((p.flags & 2u) && pos >= p.start_pos) {
-                cache = value ? blk_v : blk_k;
-                row = head * p.T + pos - p.start_pos;
-            } else {
-                row = (p.flags & 1u) ? head * p.swa_window + pos % p.swa_window
-                                     : head * p.kv_cap + pos;
-            }
-            ((threadgroup uint4*)dst)[idx] = ((const device uint4*)cache)[row * width + d];
-        } else {
-            const uint group = (head * p.kv_cap + pos) * width + d;
-            const float4 scale = float4((value ? v_scale : k_scale)[group]);
-            const float4 bias = float4((value ? v_bias : k_bias)[group]);
-            threadgroup bfloat4* out = (threadgroup bfloat4*)dst + idx * 8u;
-            const device uint4* src = (const device uint4*)cache + group * (BITS / 4u);
-            #pragma unroll
-            for (uint j = 0; j < BITS / 4u; ++j) {
-                const uint4 packed = src[j];
-                #pragma unroll
-                for (uint i = 0; i < 4u; ++i) {
-                    const uint word = packed[i];
-                    if constexpr (BITS == 8u) {
-                        const float4 code = float4(as_type<uchar4>(word));
-                        out[j * 4u + i] = bfloat4(fma(code, scale, bias));
-                    } else {
-                        const uint4 shift(0u, 4u, 8u, 12u);
-                        const float4 lo = float4((uint4(word) >> shift) & 15u);
-                        const float4 hi = float4((uint4(word >> 16u) >> shift) & 15u);
-                        out[i * 2u] = bfloat4(fma(lo, scale, bias));
-                        out[i * 2u + 1u] = bfloat4(fma(hi, scale, bias));
-                    }
-                }
-            }
+    constexpr uint width = HD / 16u;
+    const uint token = min(base + tid / width, end - 1u);
+    uint row = head * p.kv_cap + token;
+    if constexpr (Bits == 0u) {
+        if ((p.flags & 2u) && token >= p.start_pos) {
+            cache = staged;
+            row = head * p.T + token - p.start_pos;
+        } else if (p.flags & 1u) {
+            row = head * p.swa_window + token % p.swa_window;
+        }
+    }
+    const uint idx = row * width + tid % width;
+    if constexpr (Bits == 0u) {
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i)
+            data[i] = ((const device bfloat4*)cache)[idx * 4u + i];
+    } else {
+        const float4 s = float4(scale[idx / 2u]), b = float4(bias[idx / 2u]);
+        using Packed = conditional_t<Bits == 8u, uint4, ushort4>;
+        const Packed packed = ((const device Packed*)cache)[idx];
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            float4 code;
+            if constexpr (Bits == 8u) code = float4(as_type<uchar4>(uint(packed[i])));
+            else code = float4((ushort4(packed[i]) >> ushort4(0, 4, 8, 12)) & 15u);
+            data[i] = bfloat4(fma(code, s, b));
         }
     }
 }
 
+inline void glimmer_store_panel(threadgroup bfloat* dst, uint tid, thread const bfloat4 (&data)[4]) {
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) ((threadgroup bfloat4*)dst)[tid * 4u + i] = data[i];
+}
+
 // Each SIMD group processes sixteen (head, token) rows. Four lanes share a row.
 // Keep Q and the FP32 output in cooperative tensors throughout the online reduction.
-template <uint BITS, uint HD>
+template <uint BITS, uint HD, bool Sparse>
 inline void impl_glimmer_sdpa_nax_splitk_gate(
     const device bfloat* q,
     const device void*   k_cache,
@@ -628,7 +728,7 @@ inline void impl_glimmer_sdpa_nax_splitk_gate(
     device float*        lse_part,
     device bfloat*       out_bf16,
     constant GlimmerSdpaParams& p,
-    uint3 tg, uint sg, uint lane, uint nsg,
+    const device uint* selected, uint3 tg, uint sg, uint lane, uint nsg,
     threadgroup bfloat* tg_k, threadgroup bfloat* tg_v
 ) {
     constexpr uint BK = 32;
@@ -640,14 +740,9 @@ inline void impl_glimmer_sdpa_nax_splitk_gate(
 
     const bool sliding = (p.flags & 1u) != 0;
     const bool tree = (p.flags & 4u) != 0;
-    const uint lo = sliding && p.start_pos >= p.swa_window ? p.start_pos + 1u - p.swa_window : 0u;
-    const uint keys = p.start_pos + p.T - lo;
-    // Short prompts use the same absolute split boundaries during decode and verification.
-    // A moving SWA boundary only changes the mask, not the FP32 reduction order.
-    const bool short_range = keys <= 32u + p.T - 1u && p.n_splits == 4u;
-    const uint begin = short_range ? (lo & ~15u) + tg.z * 16u : lo + (tg.z * keys) / p.n_splits;
-    const uint end = short_range ? min(begin + 16u, lo + keys)
-                                 : lo + ((tg.z + 1u) * keys) / p.n_splits;
+    const GlimmerKeySpan span = glimmer_key_span<Sparse>(p, tg.z);
+    const uint end = span.end;
+    const uint whole_end = min(end, p.start_pos);
 
     using namespace mpp::tensor_ops;
     constexpr auto qkd = matmul2d_descriptor(16, 32, HD, false, true, true);
@@ -680,16 +775,23 @@ inline void impl_glimmer_sdpa_nax_splitk_gate(
             for (uint j = 0; j < 4; ++j) qr[8*d + i*4 + j] = v[j];
         }
     }
-    for (uint base = begin; base < end; base += BK) {
-        glimmer_stage_kv<BITS, HD>(k_cache, k_scale, k_bias, v_cache, v_scale, v_bias,
-                                   blk_k, blk_v, p, tg.y, base, end, sg * 32u + lane, nsg, tg_k, tg_v);
+    const uint whole_begin = sliding ? max(first.x, first.y) : 0u;
+    for (uint pos = span.begin; pos < span.stop; pos += BK) {
+        const uint base = glimmer_panel_base<Sparse>(selected, tg.y, p.n_selected, pos);
+        for (uint idx = sg * 32u + lane; idx < 32u * (HD / 16u); idx += nsg * 32u) {
+            bfloat4 key[4], value[4];
+            glimmer_load_panel<BITS, HD>(k_cache, k_scale, k_bias, blk_k, p, tg.y, base, end, idx, key);
+            glimmer_load_panel<BITS, HD>(v_cache, v_scale, v_bias, blk_v, p, tg.y, base, end, idx, value);
+            glimmer_store_panel(tg_k, idx, key);
+            glimmer_store_panel(tg_v, idx, value);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         kv kt(tg_k, extents<int, HD, 32>(), stride);
         kv vt(tg_v, extents<int, HD, 32>(), stride);
         auto s = qk.template get_destination_cooperative_tensor<qt, kv, float>();
         qk.run(qr, kt, s);
         // Only the two ends of the visible span can contain partially masked tiles.
-        if (base + BK > min(end, p.start_pos) || (sliding && base < max(first.x, first.y))) {
+        if (base + BK > whole_end || base < whole_begin) {
             #pragma unroll
             for (ushort e = 0; e < 16; ++e) {
                 const uint i = (e >> 2u) & 1u;
@@ -710,8 +812,6 @@ inline void impl_glimmer_sdpa_nax_splitk_gate(
         }
         hi = max(hi, simd_shuffle_xor(hi, 1u));
         hi = max(hi, simd_shuffle_xor(hi, 8u));
-        const float2 alpha = fast::exp2(mx - hi);
-        mx = hi;
         const float2 shift = max(hi, -1e30f);
         float2 sum(0.0f);
         pt prob;
@@ -724,9 +824,14 @@ inline void impl_glimmer_sdpa_nax_splitk_gate(
         }
         sum += simd_shuffle_xor(sum, 1u);
         sum += simd_shuffle_xor(sum, 8u);
-        z = fma(alpha, z, sum);
-        #pragma unroll
-        for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] *= alpha[(e >> 2u) & 1u];
+        if (simd_any(hi.x != mx.x || hi.y != mx.y)) {
+            const float2 alpha = fast::exp2(mx - hi);
+            z *= alpha;
+            #pragma unroll
+            for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] *= alpha[(e >> 2u) & 1u];
+            mx = hi;
+        }
+        z += sum;
         pv.run(prob, vt, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -757,9 +862,158 @@ inline void impl_glimmer_sdpa_nax_splitk_gate(
     }
 }
 
-#define DEF_GLIMMER_SDPA(NAME, BITS, HD) \
-kernel void NAME( \
-    const device bfloat* q [[buffer(0)]], \
+// Eight cooperating SIMD groups cover 64 queries. Two 8 KiB planes alternate
+// between keys, scores and values. Probabilities need a further 4 KiB.
+template <uint Bits, bool Sparse>
+inline void glimmer_sdpa_64(
+    device bfloat* q,
+    const device void* kc, const device bfloat* ks, const device bfloat* kb,
+    const device void* vc, const device bfloat* vs, const device bfloat* vb,
+    const device bfloat* blk_k, const device bfloat* blk_v, const device bfloat* gate,
+    device float* partial, device float* lse, device bfloat* out,
+    constant GlimmerSdpaParams& p, const device uint* selected, uint3 tg, uint tid,
+    threadgroup bfloat* stage, threadgroup bfloat* other, threadgroup half* probs,
+    threadgroup float* alpha, threadgroup float* inv_sum, threadgroup atomic_uint* rescale
+) {
+    using namespace mpp::tensor_ops;
+    constexpr auto qkd = matmul2d_descriptor(64, 32, 128, false, true, false);
+    constexpr auto pvd = matmul2d_descriptor(64, 128, 32, false, false, true,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qkd, execution_simdgroups<8>> qk;
+    matmul2d<pvd, execution_simdgroups<8>> pv;
+    using KV = tensor<threadgroup bfloat, extents<int, 128, 32>, tensor_inline>;
+    using P = tensor<threadgroup half, extents<int, 32, 64>, tensor_inline>;
+    using S = tensor<threadgroup float, extents<int, 32, 64>, tensor_inline>;
+    const uint rows = p.n_heads / p.n_kv_heads * p.T;
+    // Back up the last tile to avoid reading beyond Q. Only store its new rows.
+    const uint offset = min(tg.x * 64u, rows - 64u);
+    const uint first_row = tg.y * rows + offset;
+    const uint skip = tg.x * 64u - offset;
+    const uint r = tid / 4u, col = (tid & 3u) * 4u;
+    const uint t = (offset + r) % p.T;
+    const bool tree = (p.flags & 4u) != 0;
+    const uint logical = p.start_pos + (tree ? p.tree_pos_offsets[t] : t);
+    const uint first = (p.flags & 1u) && logical >= p.swa_window ? logical + 1u - p.swa_window : 0u;
+    const uint last = tree ? p.start_pos + p.T : logical + 1u;
+    const uint visible = tree ? p.tree_mask[t] : 0xffffu;
+    const GlimmerKeySpan span = glimmer_key_span<Sparse>(p, tg.z);
+    const uint whole_end = min(span.end, p.start_pos);
+    auto queries = tensor(q + first_row * 128u, dextents<int, 2>{128, 64}, array<int, 2>{1, 128});
+    auto qt = queries.slice<128, 64>(0, 0);
+    P pt(probs, extents<int, 32, 64>(), array<int64_t, 2>{1, 32});
+    auto acc = pv.template get_destination_cooperative_tensor<P, KV, float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    float mx = -1e38f, z = 0.0f;
+    uint base = 0;
+    if (span.begin < span.stop) {
+        base = glimmer_panel_base<Sparse>(selected, tg.y, p.n_selected, span.begin);
+        bfloat4 key[4];
+        glimmer_load_panel<Bits, 128u>(kc, ks, kb, blk_k, p, tg.y, base, span.end, tid, key);
+        glimmer_store_panel(stage, tid, key);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint pos = span.begin; pos < span.stop; pos += 32u) {
+        KV panel(stage, extents<int, 128, 32>(), array<int64_t, 2>{1, 128});
+        auto scores = qk.template get_destination_cooperative_tensor<decltype(qt), KV, float>();
+        qk.run(qt, panel, scores);
+        S st((threadgroup float*)other, extents<int, 32, 64>(), array<int64_t, 2>{1, 32});
+        scores.store(st);
+        bfloat4 value[4];
+        glimmer_load_panel<Bits, 128u>(vc, vs, vb, blk_v, p, tg.y, base, span.end, tid, value);
+        if (!tid) atomic_store_explicit(rescale, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Match the single-token reduction order: four keys from each half per lane.
+        const uint vec = r * 8u + (tid & 3u);
+        const threadgroup float4* score = (const threadgroup float4*)other + vec;
+        float4 a = score[0] * p.scale_log2, b = score[4] * p.scale_log2;
+        if (base + 32u > whole_end || base < first) {
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) {
+                const uint k = base + col + (j < 4u ? j : j + 12u);
+                const uint slot = (k - p.start_pos) & 15u;
+                const bool keep = tree && k >= p.start_pos
+                    ? (visible & (1u << slot)) && p.start_pos + p.tree_pos_offsets[slot] >= first
+                    : k >= first && k < last;
+                if (k >= span.end || !keep) {
+                    if (j < 4u) a[j] = -1e38f;
+                    else b[j - 4u] = -1e38f;
+                }
+            }
+        }
+        const float4 ab = max(a, b);
+        float hi = max(max(ab.x, ab.y), max(ab.z, ab.w));
+        hi = max(hi, simd_shuffle_xor(hi, 1u));
+        hi = max(hi, simd_shuffle_xor(hi, 2u));
+        // The normaliser need not be the exact maximum. Allow eight bits of
+        // headroom before shifting it. FP16 weights stay below 256, and the
+        // common factor cancels in both O / z and the split log-normaliser.
+        hi = hi > mx + 8.0f ? hi : mx;
+        const float shift = max(hi, -1e30f);
+        a = fast::exp2(a - shift);
+        b = fast::exp2(b - shift);
+        ((threadgroup half4*)probs)[vec] = half4(a);
+        ((threadgroup half4*)probs)[vec + 4u] = half4(b);
+        float sum = a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w;
+        sum += simd_shuffle_xor(sum, 1u);
+        sum += simd_shuffle_xor(sum, 2u);
+        const float factor = fast::exp2(mx - hi);
+        z = fma(z, factor, sum);
+        if (!col) {
+            alpha[r] = factor;
+            if (hi != mx && pos != span.begin)
+                atomic_store_explicit(rescale, 1u, memory_order_relaxed);
+        }
+        mx = hi;
+        glimmer_store_panel(stage, tid, value);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Overlap the next K expansion with PV. No lane needs the scores now.
+        if (pos + 32u < span.stop) {
+            base = glimmer_panel_base<Sparse>(selected, tg.y, p.n_selected, pos + 32u);
+            bfloat4 key[4];
+            glimmer_load_panel<Bits, 128u>(kc, ks, kb, blk_k, p, tg.y, base, span.end, tid, key);
+            glimmer_store_panel(other, tid, key);
+        }
+        if (atomic_load_explicit(rescale, memory_order_relaxed)) {
+            #pragma unroll
+            for (ushort i = 0; i < acc.get_capacity(); ++i)
+                acc[i] *= alpha[acc.get_multidimensional_index(i)[1]];
+        }
+        // The value panel has replaced the key panel at the same address.
+        pv.run(pt, panel, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup bfloat* tmp = stage;
+        stage = other;
+        other = tmp;
+    }
+
+    const uint part = tg.z * p.n_heads * p.T + first_row;
+    if (!col) {
+        inv_sum[r] = 1.0f / max(z, 1e-30f);
+        if (p.n_splits > 1u && r >= skip) lse[part + r] = mx + log2(max(z, 1e-30f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint row = idx[1], d = idx[0];
+        if (row < skip) continue;
+        const float y = acc[i] * inv_sum[row];
+        if (p.n_splits > 1u) {
+            partial[(part + row) * 128u + d] = y;
+        } else {
+            const uint token = (first_row + row) % p.T;
+            const uint head = (first_row + row) / p.T;
+            const float g = float(gate[token * p.gate_stride + p.gate_off + head * 128u + d]);
+            out[(token * p.n_heads + head) * 128u + d] = bfloat(y / (1.0f + precise::exp(-g)));
+        }
+    }
+}
+
+#define GLIMMER_SDPA_ARGS \
+    device bfloat* q [[buffer(0)]], \
     const device void* k_cache [[buffer(1)]], \
     const device bfloat* k_scale [[buffer(2)]], \
     const device bfloat* k_bias [[buffer(3)]], \
@@ -773,25 +1027,44 @@ kernel void NAME( \
     device float* lse_part [[buffer(11)]], \
     device bfloat* out_bf16 [[buffer(12)]], \
     constant GlimmerSdpaParams& p [[buffer(13)]], \
+    const device uint* selected [[buffer(14)]], \
     uint3 tg_id [[threadgroup_position_in_grid]], \
     uint sg [[simdgroup_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]], \
-    uint nsg [[simdgroups_per_threadgroup]] \
-) { \
-    threadgroup uint4 tg_k[4u * HD]; \
-    threadgroup uint4 tg_v[4u * HD]; \
-    impl_glimmer_sdpa_nax_splitk_gate<BITS, HD>(q, k_cache, k_scale, k_bias, v_cache, v_scale, v_bias, blk_k, blk_v, \
-        gate, o_part, lse_part, out_bf16, p, tg_id, sg, lane, nsg, (threadgroup bfloat*)tg_k, (threadgroup bfloat*)tg_v); \
+    uint nsg [[simdgroups_per_threadgroup]]
+
+#define GLIMMER_SDPA_INPUTS q, k_cache, k_scale, k_bias, v_cache, v_scale, v_bias, blk_k, blk_v, \
+    gate, o_part, lse_part, out_bf16, p, selected, tg_id
+
+#define DEF_GLIMMER_SDPA(NAME, BITS, HD, SPARSE) \
+kernel void NAME(GLIMMER_SDPA_ARGS) { \
+    threadgroup uint4 tg_k[4u * HD], tg_v[4u * HD]; \
+    impl_glimmer_sdpa_nax_splitk_gate<BITS, HD, SPARSE>(GLIMMER_SDPA_INPUTS, sg, lane, nsg, \
+        (threadgroup bfloat*)tg_k, (threadgroup bfloat*)tg_v); \
 }
 
-#define GLIMMER_SDPA_KV(PREFIX, HD) \
-    DEF_GLIMMER_SDPA(PREFIX##_bf16, 0u, HD) \
-    DEF_GLIMMER_SDPA(PREFIX##_q8,   8u, HD) \
-    DEF_GLIMMER_SDPA(PREFIX##_q4,   4u, HD)
+#define DEF_GLIMMER_SDPA64(NAME, BITS, HD, SPARSE) \
+kernel void NAME(GLIMMER_SDPA_ARGS) { \
+    threadgroup uint4 plane[2][512]; \
+    threadgroup half probs[64 * 32]; \
+    threadgroup float alpha[64], inv_sum[64]; \
+    threadgroup atomic_uint rescale; \
+    glimmer_sdpa_64<BITS, SPARSE>(GLIMMER_SDPA_INPUTS, sg * 32u + lane, \
+        (threadgroup bfloat*)plane[0], (threadgroup bfloat*)plane[1], probs, alpha, inv_sum, &rescale); \
+}
 
-GLIMMER_SDPA_KV(glimmer_sdpa_nax_splitk_gate_hd64,   64u)
-GLIMMER_SDPA_KV(glimmer_sdpa_nax_splitk_gate,       128u)
-GLIMMER_SDPA_KV(glimmer_sdpa_nax_splitk_gate_hd256, 256u)
+#define GLIMMER_SDPA_KV(DEF, PREFIX, HD) \
+    DEF(PREFIX##_bf16, 0u, HD, false) \
+    DEF(PREFIX##_q8,   8u, HD, false) \
+    DEF(PREFIX##_q4,   4u, HD, false) \
+    DEF(PREFIX##_sparse_bf16, 0u, HD, true) \
+    DEF(PREFIX##_sparse_q8,   8u, HD, true) \
+    DEF(PREFIX##_sparse_q4,   4u, HD, true)
+
+GLIMMER_SDPA_KV(DEF_GLIMMER_SDPA, glimmer_sdpa_nax_splitk_gate_hd64,   64u)
+GLIMMER_SDPA_KV(DEF_GLIMMER_SDPA, glimmer_sdpa_nax_splitk_gate,       128u)
+GLIMMER_SDPA_KV(DEF_GLIMMER_SDPA, glimmer_sdpa_nax_splitk_gate_hd256, 256u)
+GLIMMER_SDPA_KV(DEF_GLIMMER_SDPA64, glimmer_sdpa_nax_splitk_gate_m64, 128u)
 #endif
 
 // Merge up to 64 base-2 log-normalisers, with two split weights per lane.
@@ -1367,3 +1640,305 @@ kernel void glimmer_nax##BM##_##NAME(GLIMMER_LINEAR_ARGS) { \
 GLIMMER_NAX_PANEL(8)
 GLIMMER_NAX_PANEL(16)
 #endif
+
+// ============================================================================
+// Global NoPE block envelopes and query-dependent selection
+// ============================================================================
+
+struct GlimmerEnvParams {
+    uint rows, head_dim, kv_cap, valid_len;  // Query rows per KV head
+    uint from_blk, n_blocks, env_stride;     // Allocated stride in blocks
+    uint sink, recent, k_mid;                // All three budgets count blocks
+};
+
+// One SIMD group writes the extrema of 32 dimensions in six bit planes.
+struct GlimmerEnvGroup {
+    half2 base_step;
+    uint lower[3], upper[3];
+};
+static_assert(sizeof(GlimmerEnvGroup) == 28, "Unexpected envelope padding");
+
+template <uint Bits>
+inline void glimmer_build_env(
+    const device void* k, const device bfloat* scales, const device bfloat* biases,
+    device GlimmerEnvGroup* env, constant GlimmerEnvParams& p, uint2 tg, uint sg, uint lane
+) {
+    const uint groups = p.head_dim / 32u;
+    const uint block = p.from_blk + tg.x;
+    const uint end = min((block + 1u) * 64u, p.valid_len);
+    for (uint g = sg; g < groups; g += 4u) {
+        float mn = INFINITY, mx = -INFINITY;
+        for (uint t = block * 64u; t < end; ++t) {
+            const uint i = (tg.y * p.kv_cap + t) * groups + g;
+            float x;
+            if constexpr (Bits == 0u) {
+                x = float(((const device bfloat*)k)[i * 32u + lane]);
+            } else {
+                const uint word = ((const device uint*)k)[i * Bits + (lane * Bits / 32u)];
+                const uint code = (word >> (lane * Bits % 32u)) & ((1u << Bits) - 1u);
+                x = fma(float(code), float(scales[i]), float(biases[i]));
+            }
+            mn = min(mn, x);
+            mx = max(mx, x);
+        }
+        // Enclose both the affine reconstruction and its BF16 value in the SDPA tile.
+        if constexpr (Bits != 0u) {
+            mn = min(mn, float(bfloat(mn)));
+            mx = max(mx, float(bfloat(mx)));
+        }
+        const float lo = simd_min(mn), hi = simd_max(mx);
+        half base = half(lo);
+        if (float(base) > lo) base = nextafter(base, half(-INFINITY));
+        const float a = float(base);
+        half step = half(max((hi - a) / 7.0f, 0x1p-14f));
+        // A small negative base can disappear when the FP32 sum rounds to hi.
+        if (fma(7.0f, float(step), a) <= hi) step = nextafter(step, half(INFINITY));
+        const float s = float(step);
+        uint l = uint(clamp(floor((mn - a) / s), 0.0f, 7.0f));
+        uint h = uint(clamp(ceil((mx - a) / s), 0.0f, 7.0f));
+        // Correct a quotient that rounded onto the wrong side of an integer.
+        if (l && fma(float(l), s, a) >= mn) --l;
+        if (h < 7u && mx > a && fma(float(h), s, a) <= mx) ++h;
+        device GlimmerEnvGroup& dst = env[(tg.y * p.env_stride + block) * groups + g];
+        if (lane == 0u) dst.base_step = half2(base, step);
+        #pragma unroll
+        for (uint bit = 0; bit < 3; ++bit) {
+            const uint low = (uint)(simd_vote::vote_t)simd_ballot((l & (1u << bit)) != 0u);
+            const uint high = (uint)(simd_vote::vote_t)simd_ballot((h & (1u << bit)) != 0u);
+            if (lane == 0u) {
+                dst.lower[bit] = low;
+                dst.upper[bit] = high;
+            }
+        }
+    }
+}
+
+#define GLIMMER_ENV_BUILD(NAME, BITS) \
+kernel void glimmer_global_env_build_##NAME( \
+    const device void* k [[buffer(0)]], const device bfloat* scales [[buffer(1)]], \
+    const device bfloat* biases [[buffer(2)]], device GlimmerEnvGroup* env [[buffer(3)]], \
+    constant GlimmerEnvParams& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]] \
+) { glimmer_build_env<BITS>(k, scales, biases, env, p, tg, sg, lane); }
+
+GLIMMER_ENV_BUILD(bf16, 0u)
+GLIMMER_ENV_BUILD(q8, 8u)
+GLIMMER_ENV_BUILD(q4, 4u)
+#undef GLIMMER_ENV_BUILD
+
+#if __METAL_VERSION__ >= 400
+// Spread four successive bits of each plane to the low bit of four bytes.
+inline uint glimmer_env_spread(uint bits, uint offset) {
+    return (((bits >> offset) & 15u) * 0x00204081u) & 0x01010101u;
+}
+
+inline float4 glimmer_env_codes(const device uint* planes, uint offset) {
+    const uint codes = glimmer_env_spread(planes[0], offset)
+                    | (glimmer_env_spread(planes[1], offset) << 1u)
+                    | (glimmer_env_spread(planes[2], offset) << 2u);
+    return float4(as_type<uchar4>(codes));
+}
+
+// Each 64x64 product adds one group of [Q, |Q|] x [centre, radius]^T.
+// Keep the accumulator on chip until every group has contributed.
+template <uint HD>
+inline void glimmer_score_env_tiles(
+    const device bfloat* q, const device GlimmerEnvGroup* env, device float* upper,
+    constant GlimmerEnvParams& p, uint3 tg, uint tid,
+    threadgroup bfloat* qt, threadgroup half* kt
+) {
+    using namespace mpp::tensor_ops;
+    using tile = extents<int, 64, 64>;
+    using Q = tensor<threadgroup bfloat, tile, tensor_inline>;
+    using K = tensor<threadgroup half, tile, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<Q, K, float>();
+    #pragma unroll
+    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+    const uint dim = HD == 0u ? p.head_dim : HD;
+    const uint row = tg.y * 64u, col = tg.x * 64u;
+    const uint r = tg.z * p.rows + min(row + tid / 4u, p.rows - 1u);
+    const uint b = tg.z * p.env_stride + min(col + tid / 4u, p.n_blocks - 1u);
+    const uint d = (tid & 3u) * 8u;
+    const uint dst = (tid / 4u) * 64u + d;
+    for (uint g = 0; g < dim / 32u; ++g) {
+        const device GlimmerEnvGroup& e = env[b * (dim / 32u) + g];
+        const float2 a = float2(e.base_step);
+        const ushort4 signless(0x7fffu);
+        #pragma unroll
+        for (uint j = 0; j < 8u; j += 4u) {
+            const ushort4 x = *(const device ushort4*)(q + r * dim + g * 32u + d + j);
+            *(threadgroup ushort4*)(qt + dst + j) = x;
+            *(threadgroup ushort4*)(qt + dst + j + 32u) = x & signless;
+            const float4 l = glimmer_env_codes(e.lower, d + j);
+            const float4 h = glimmer_env_codes(e.upper, d + j);
+            const float4 c = a.x + (0.5f * a.y) * (h + l);
+            const half4 centre = half4(c);
+            // Compensate for centre rounding, then round the radius outwards.
+            const float4 rad = (0.5f * a.y) * (h - l) + abs(c - float4(centre));
+            const half4 radius = half4(rad);
+            *(threadgroup half4*)(kt + dst + j) = centre;
+            *(threadgroup ushort4*)(kt + dst + j + 32u) =
+                as_type<ushort4>(radius) + ushort4(float4(radius) < rad);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        Q x(qt, tile(), array<int64_t, 2>{1, 64});
+        K y(kt, tile(), array<int64_t, 2>{1, 64});
+        mm.run(x, y, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint nr = min(64u, p.rows - row), nc = min(64u, p.n_blocks - col);
+    auto out = tensor(upper + (tg.z * p.rows + row) * p.n_blocks + col,
+                      dextents<int, 2>{int(nc), int(nr)}, array<int, 2>{1, int(p.n_blocks)});
+    if (nr == 64u && nc == 64u) acc.store(out.slice<64, 64>(0, 0));
+    else acc.store(out);
+}
+
+#define GLIMMER_ENV_SCORE(NAME, HD) \
+kernel void NAME( \
+    const device bfloat* q [[buffer(0)]], const device GlimmerEnvGroup* env [[buffer(1)]], \
+    device float* upper [[buffer(2)]], constant GlimmerEnvParams& p [[buffer(3)]], \
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]] \
+) { \
+    threadgroup bfloat qt[64 * 64]; \
+    threadgroup half kt[64 * 64]; \
+    glimmer_score_env_tiles<HD>(q, env, upper, p, tg, tid, qt, kt); \
+}
+
+GLIMMER_ENV_SCORE(glimmer_global_env_score_nax, 128u)
+GLIMMER_ENV_SCORE(glimmer_global_env_score, 0u)
+#undef GLIMMER_ENV_SCORE
+#endif
+
+// Subtract an anchor before accumulating moments to avoid cancellation on flat rows.
+// The common 1/sqrt(D) score scale cancels except in the z-score epsilon.
+kernel void glimmer_global_env_stats(
+    const device float* upper [[buffer(0)]], device float2* stats [[buffer(1)]],
+    constant GlimmerEnvParams& p [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint r = tg.y * p.rows + tg.x;
+    const device float* row = upper + r * p.n_blocks;
+    const float anchor = row[0];
+    float2 moments(0.0f);
+    for (uint b = tid; b < p.n_blocks; b += 256u) {
+        const float x = row[b] - anchor;
+        moments += float2(x, x * x);
+    }
+    threadgroup float2 partial[8];
+    moments = simd_sum(moments);
+    if (lane == 0u) partial[sg] = moments;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        moments = simd_sum(lane < 8u ? partial[lane] : float2(0)) / float(p.n_blocks);
+        const float sd = sqrt(max(0.0f, moments.y - moments.x * moments.x));
+        if (lane == 0u) stats[r] = float2(anchor + moments.x, 1.0f / (sd + 1e-5f * sqrt(float(p.head_dim))));
+    }
+}
+
+kernel void glimmer_global_env_reduce(
+    const device float* upper [[buffer(0)]], const device float2* stats [[buffer(1)]],
+    device float* scores [[buffer(2)]], constant GlimmerEnvParams& p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint b = tg.x * 32u + lane;
+    const bool middle = b >= p.sink && b < p.n_blocks - p.recent;
+    float best = -INFINITY;
+    if (middle) {
+        for (uint i = sg; i < p.rows; i += 8u) {
+            const uint r = tg.y * p.rows + i;
+            const float2 s = stats[r];
+            best = max(best, (upper[r * p.n_blocks + b] - s.x) * s.y);
+        }
+    }
+    threadgroup float maxima[8][32];
+    maxima[sg][lane] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && b < p.n_blocks) {
+        #pragma unroll
+        for (uint i = 1u; i < 8u; ++i) best = max(best, maxima[i][lane]);
+        scores[tg.y * p.n_blocks + b] = best;
+    }
+}
+
+// Monotone IEEE-754 key with a single rank for both signs of zero.
+inline uint glimmer_float_to_ord_u32(float x) {
+    const uint bits = as_type<uint>(x);
+    return x == 0.0f ? 0x80000000u : ((bits >> 31u) ? ~bits : (bits | 0x80000000u));
+}
+
+inline uint glimmer_block_prefix(uint n, threadgroup uint* counts, uint sg, uint lane) {
+    const uint prefix = simd_prefix_exclusive_sum(n);
+    if (lane == 31u) counts[sg] = prefix + n;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint before = simd_sum(lane < sg ? counts[lane] : 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return before + prefix;
+}
+
+// Keep up to 4096 middle scores in registers. Stream larger contexts from memory.
+// Consecutive thread ranges give stable ties and ascending output without a sort.
+kernel void glimmer_global_block_topk_select(
+    const device float* scores [[buffer(0)]], device uint* selected [[buffer(1)]],
+    device uint* selected_count [[buffer(2)]], constant GlimmerEnvParams& p [[buffer(3)]],
+    uint head [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint n = p.sink + p.k_mid + p.recent;
+    device uint* out = selected + head * n;
+    if (head == 0u && tid == 0u) *selected_count = n;
+    for (uint i = tid; i < p.sink; i += 512u) out[i] = i;
+    for (uint i = tid; i < p.recent; i += 512u) out[p.sink + p.k_mid + i] = p.n_blocks - p.recent + i;
+    if (p.k_mid == 0u) return;
+
+    const uint middle = p.n_blocks - p.sink - p.recent;
+    const uint width = max(8u, (middle + 511u) / 512u);
+    const uint base = tid * width;
+    const device float* src = scores + head * p.n_blocks + p.sink;
+    uint keys[8];
+    #pragma unroll
+    for (uint j = 0; j < 8u; ++j) {
+        keys[j] = base + j < middle ? glimmer_float_to_ord_u32(src[base + j]) : 0u;
+    }
+    auto key = [&](uint j) {
+        return j < 8u ? keys[j] : glimmer_float_to_ord_u32(src[base + j]);
+    };
+    const uint len = min(width, middle - min(middle, base));
+    threadgroup uint counts[16];
+    uint cutoff = 0u, above = 0u;
+    for (int bit = 31; bit >= 0; --bit) {
+        const uint probe = cutoff | (1u << bit);
+        uint count = 0u;
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) count += uint(keys[j] >= probe);
+        for (uint j = 8u; j < len; ++j) count += uint(key(j) >= probe);
+        count = simd_sum(count);
+        if (lane == 0u) counts[sg] = count;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint total = simd_sum(lane < 16u ? counts[lane] : 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (total >= p.k_mid) cutoff = probe;
+        else above = total;
+    }
+
+    uint equal = 0u, greater = 0u;
+    for (uint j = 0; j < len; ++j) {
+        const uint k = key(j);
+        equal += uint(k == cutoff);
+        greater += uint(k > cutoff);
+    }
+    const uint prior = glimmer_block_prefix(equal, counts, sg, lane);
+    const uint ties = min(equal, p.k_mid - min(p.k_mid, above + prior));
+    uint pos = p.sink + glimmer_block_prefix(greater + ties, counts, sg, lane);
+    uint seen = 0u;
+    for (uint j = 0; j < len; ++j) {
+        const uint k = key(j);
+        if (k > cutoff || (k == cutoff && seen < ties)) out[pos++] = p.sink + base + j;
+        seen += uint(k == cutoff);
+    }
+}
