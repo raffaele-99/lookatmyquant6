@@ -25,10 +25,27 @@ typedef struct {
     uint32_t suh_is_f32, svh_is_f32, file_mask; // bits 0..2: weights, first, second
 } GlimmerPrefillConfig;
 
-// first, second: affine scales/biases, ZP16 packed_sb/zp_lut or STQ suh/svh.
+typedef struct {
+    GlimmerPrefillConfig cfg;
+    // Affine scales/biases, ZP16 packed_sb/zp_lut or STQ suh/svh.
+    LamqPtrView weights, first, second;
+} GlimmerProjection;
+
+typedef struct {
+    LamqPtrView view;
+    void *metal; // Optional kDLMetal export. The caller retains the capsule.
+} GlimmerActivation;
+
+// A session retains the weight owners until suspend_residency releases their mappings.
 int glimmer_prefill_linear(
-    LamqMetalContext *ctx, const GlimmerPrefillConfig *cfg, LamqPtrView x,
-    LamqPtrView weights, LamqPtrView first, LamqPtrView second, LamqPtrView y);
+    LamqMetalContext *ctx, const GlimmerProjection *proj, GlimmerActivation x,
+    const GlimmerActivation *y, uint32_t session);
+int glimmer_prefill_multi_linear(
+    LamqMetalContext *ctx, const GlimmerProjection *proj, GlimmerActivation x,
+    const GlimmerActivation *y, uint32_t session, uint32_t count);
+int glimmer_prefill_mlp(
+    LamqMetalContext *ctx, const GlimmerProjection *proj, GlimmerActivation x,
+    const GlimmerActivation *y, uint32_t session, uint32_t count);
 void glimmer_prefill_suspend_residency(LamqMetalContext *ctx);
 void glimmer_prefill_flush_file_residency(LamqMetalContext *ctx);
 void *glimmer_prefill_mlx_command_queue(void);

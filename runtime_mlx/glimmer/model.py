@@ -17,6 +17,7 @@ import math
 import os
 from collections.abc import Iterator
 from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol, Sequence, runtime_checkable
 
@@ -709,21 +710,160 @@ class GlimmerLinear(nn.Module):
 
 
 _AffineKV = tuple[mx.array, mx.array, mx.array]
+_NATIVE_SDPA_LIMIT = 16384
+_FLASH_KV_TILE = 8192
 _KV_TILE = 512
 _QUERY_TILE = 128
 
 
 def _affine_tiles(
-    keys: _AffineKV, values: _AffineKV, group_size: int, bits: int,
+    keys: _AffineKV, values: _AffineKV, group_size: int, bits: int, tile_size: int, dtype: mx.Dtype,
 ) -> Iterator[tuple[mx.array, mx.array, int, int]]:
     length = keys[0].shape[2]
-    for start in range(0, length, _KV_TILE):
-        end = min(start + _KV_TILE, length)
+    for start in range(0, length, tile_size):
+        end = min(start + tile_size, length)
         k, v = (
-            mx.dequantize(*(a[:, :, start:end] for a in parts), group_size=group_size, bits=bits)
+            mx.dequantize(*(a[:, :, start:end] for a in parts), group_size=group_size, bits=bits, dtype=dtype)
             for parts in (keys, values)
         )
         yield k, v, start, end
+
+
+@lru_cache(maxsize=1)
+def _flash_step_kernel():
+    """Keep the FP32 softmax state between dequantised KV tiles on Metal 4."""
+    return mx.fast.metal_kernel(
+        name="glimmer_flash_step",
+        input_names=["q", "k", "v", "params", "prev", "stats"],
+        output_names=["out", "updated"],
+        header="""
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+""",
+        source="""
+    constexpr int D = 128, BK = 32;
+    const uint lane = thread_index_in_simdgroup;
+    const uint h = threadgroup_position_in_grid.y;
+    const uint b = threadgroup_position_in_grid.z;
+    const uint first = threadgroup_position_in_grid.x * 64 + simdgroup_index_in_threadgroup * 16;
+    const uint length = q_shape[2], keys = k_shape[2];
+    if (first >= length) return;
+    const uint q_base = (b * q_shape[1] + h) * length + first;
+    const uint kv_base = (b * k_shape[1] + h / (q_shape[1] / k_shape[1])) * keys;
+    const int pos = int(params[0]) + int(first);
+    const float scale = params[1] * M_LOG2E_F;
+    const uint valid = uint(params[2]);
+
+    constexpr auto qkd = matmul2d_descriptor(16, BK, D, false, true, true);
+    constexpr auto pvd = matmul2d_descriptor(16, D, BK, false, false, true,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qkd, execution_simdgroup> qk;
+    matmul2d<pvd, execution_simdgroup> pv;
+    using pa = decltype(pv.get_left_input_cooperative_tensor<T, T, float>());
+    using kv = tensor<device T, extents<int, D, BK>, tensor_inline>;
+    using qt = tensor<device T, extents<int, D, 16>, tensor_inline>;
+    using ot = tensor<device float, extents<int, D, 16>, tensor_inline>;
+    qt query((device T*)q + q_base * D, extents<int, D, 16>());
+    auto acc = pv.get_destination_cooperative_tensor<pa, kv, float>();
+    acc.load(ot((device float*)prev + q_base * D, extents<int, D, 16>()));
+
+    // Each NAX lane holds two rows. Lanes differing by bits 0 and 3 share a row.
+    const uint row = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint col = (((lane >> 2) & 2) | (lane & 1)) * 4;
+    float2 peak, mass;
+    #pragma unroll
+    for (ushort r = 0; r < 2; r++) {
+        const uint idx = (q_base + row + 8*r) * 2;
+        mass[r] = stats[idx+1];
+        peak[r] = mass[r] == 0 ? -1e30f : stats[idx];
+    }
+    for (uint j = 0; j < keys; j += BK) {
+        const uint offset = (kv_base + j)*D;
+        kv kt((device T*)k + offset, extents<int, D, BK>());
+        kv vt((device T*)v + offset, extents<int, D, BK>());
+        auto scores = qk.get_destination_cooperative_tensor<qt, kv, float>();
+        qk.run(query, kt, scores);
+
+        float2 next = peak;
+        const bool edge = j + BK > valid || int(j + BK) > pos + 1;
+        #pragma unroll
+        for (ushort i = 0; i < scores.get_capacity(); i++) {
+            const uint r = (i / 4) % 2;
+            const uint c = j + (i / 8)*16 + col + (i % 4);
+            float val = scores[i] * scale;
+            if (edge && (c >= valid || int(c) > pos + int(row + 8*r))) val = -1e35f;
+            scores[i] = val;
+            next[r] = max(next[r], val);
+        }
+        next = max(next, simd_shuffle_xor(next, 1));
+        next = max(next, simd_shuffle_xor(next, 8));
+        auto p = pv.get_left_input_cooperative_tensor<T, T, float>();
+        float2 sum(0.0f);
+        #pragma unroll
+        for (ushort i = 0; i < scores.get_capacity(); i++) {
+            const uint r = (i / 4) % 2;
+            const float prob = fast::exp2(scores[i] - next[r]);
+            sum[r] += prob;
+            p[i] = T(prob);
+        }
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 8);
+        const float2 alpha = fast::exp2(peak - next);
+        mass = fma(alpha, mass, sum);
+        peak = next;
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); i++) acc[i] *= alpha[(i/4)%2];
+        pv.run(p, vt, acc);
+    }
+    acc.store(ot(out + q_base * D, extents<int, D, 16>()));
+    if (!col) {
+        #pragma unroll
+        for (ushort r = 0; r < 2; r++) {
+            const uint idx = (q_base + row + 8*r) * 2;
+            updated[idx] = peak[r];
+            updated[idx+1] = mass[r];
+        }
+    }
+""",
+    )
+
+
+def _flash_affine_sdpa(
+    q: mx.array, keys: _AffineKV, values: _AffineKV, scale: float,
+    causal: bool, group_size: int, bits: int,
+) -> mx.array:
+    """Stream 8K KV tiles. Each SIMD group advances 16 queries through all keys in a tile."""
+    batch, heads, q_len, dim = q.shape
+    kv_heads, length = keys[0].shape[1:3]
+    packed_shape = (batch, kv_heads, length, dim * bits // 32)
+    if not kv_heads or heads % kv_heads or keys[0].shape != packed_shape or values[0].shape != packed_shape:
+        raise ValueError("Invalid grouped-query attention shape")
+    kernel = _flash_step_kernel()
+    # Static NAX shapes avoid bounds checks inside the two matrix products.
+    if q_len % 16:
+        q = mx.pad(q, [(0, 0), (0, 0), (0, -q_len % 16), (0, 0)])
+    q = mx.contiguous(q)
+    acc = mx.zeros(q.shape, dtype=mx.float32)
+    stats = mx.zeros((*q.shape[:-1], 2), dtype=mx.float32)
+    for k, v, start, end in _affine_tiles(keys, values, group_size, bits, _FLASH_KV_TILE, q.dtype):
+        count = end - start
+        if count % 32:
+            pad = [(0, 0), (0, 0), (0, -count % 32), (0, 0)]
+            k, v = mx.pad(k, pad), mx.pad(v, pad)
+        horizon = length - q_len - start if causal else count
+        params = mx.array([horizon, scale, count], dtype=mx.float32)
+        acc, stats = kernel(
+            inputs=[q, k, v, params, acc, stats],
+            template=[("T", q.dtype)],
+            output_shapes=[acc.shape, stats.shape],
+            output_dtypes=[mx.float32, mx.float32],
+            grid=(((q_len + 63) // 64) * 128, heads, batch),
+            threadgroup=(128, 1, 1),
+        )
+        # Retire the dequantised tile before MLX schedules another.
+        mx.eval(acc, stats)
+    return (acc / stats[..., 1:]).astype(q.dtype)[:, :, :q_len]
 
 
 def _online_sdpa_step(
@@ -762,14 +902,27 @@ def _quantized_sdpa(
     group_size: int = 32,
     bits: int = 8,
 ) -> mx.array:
-    """Stream each KV tile once and accumulate exact FP32 softmax over 128-row query tiles."""
+    """Use native SDPA for short affine caches and stream longer contexts."""
     if isinstance(q_keys, GlimmerSympQE8Layer):
         kv_len = len(q_keys)
         tiles = q_keys.iter_kv_tiles(tile_size=_KV_TILE)
     else:
         assert q_values is not None
         kv_len = q_keys[0].shape[2]
-        tiles = _affine_tiles(q_keys, q_values, group_size, bits)
+        if kv_len <= _NATIVE_SDPA_LIMIT:
+            k, v = (
+                mx.dequantize(*packed, group_size=group_size, bits=bits, dtype=q.dtype)
+                for packed in (q_keys, q_values)
+            )
+            return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+        if (
+            q.dtype in (mx.bfloat16, mx.float16) and q.shape[-1] == 128
+            and q.shape[2] <= kv_len and (mask is None or isinstance(mask, str) and mask == "causal")
+            and mx.default_device() == mx.gpu
+            and getattr(mx.metal, "is_nax_available", lambda: False)()
+        ):
+            return _flash_affine_sdpa(q, q_keys, q_values, scale, mask == "causal", group_size, bits)
+        tiles = _affine_tiles(q_keys, q_values, group_size, bits, _KV_TILE, q_keys[1].dtype)
 
     q_len = q.shape[2]
     offset = kv_len - q_len
@@ -865,10 +1018,10 @@ class GlimmerAttention(nn.Module):
                 and self.v_proj is not None
                 and self.gate_proj is not None
             )
-            q = self.q_proj(x)
-            k = self.k_proj(x)
-            v = self.v_proj(x)
-            gate = self.gate_proj(x)
+            projections = (self.q_proj, self.k_proj, self.v_proj, self.gate_proj)
+            engine = get_glimmer_int8_prefill_engine() if b * seq_len >= 64 else None
+            outputs = engine.dispatch_multi_linear(projections, x) if engine is not None else None
+            q, k, v, gate = outputs if outputs is not None else (proj(x) for proj in projections)
 
         q = q.reshape(b, seq_len, self.n_heads, self.head_dim)
         k = k.reshape(b, seq_len, self.n_kv_heads, self.head_dim)
@@ -927,6 +1080,14 @@ class GlimmerMLP(nn.Module):
         self.down_proj: GlimmerLinear = GlimmerLinear(cfg.intermediate_size, cfg.hidden_size)
 
     def __call__(self, x: mx.array) -> mx.array:
+        if math.prod(x.shape[:-1]) >= 64:
+            engine = get_glimmer_int8_prefill_engine()
+            if engine is not None:
+                projections = ((self.gate_up_proj, self.down_proj) if self.gate_up_proj is not None
+                               else (self.gate_proj, self.up_proj, self.down_proj))
+                out = engine.dispatch_mlp(projections, x)
+                if out is not None:
+                    return out
         if self.gate_up_proj is not None:
             gu = self.gate_up_proj(x)
             inter = self.intermediate_size

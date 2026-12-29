@@ -44,13 +44,6 @@ struct GlimmerEmbedParams {
     uint  token_ids[16];
 };
 
-struct GlimmerPackQkvgParams {
-    uint T;
-    uint Q_dim;
-    uint KV_dim;
-    uint _pad;
-};
-
 struct GlimmerPrepQkvgParams {
     uint  T;
     uint  n_heads;
@@ -59,7 +52,7 @@ struct GlimmerPrepQkvgParams {
     uint  start_pos;
     uint  swa_window;
     uint  kv_cap;
-    uint  flags; // bit0: is_sliding, bit1: use_rope, bit2: stage_swa, bit3: write_gate, bit4: tree
+    uint  flags; // bit0: is_sliding, bit1: use_rope, bit2: stage_swa, bit3: write_gate, bit4: tree, bit5: split
     float eps;
     float qk_scale_factor;
     ushort tree_pos_offsets[16];
@@ -97,7 +90,7 @@ struct GlimmerSwiGLUParams {
     uint T;
     uint I;
     uint gu_stride;
-    uint _pad;
+    uint up_offset;
 };
 
 struct GlimmerSoftcapParams {
@@ -265,42 +258,8 @@ kernel void glimmer_rmsnorm_bf16(
 }
 
 // ============================================================================
-// 2. Pack Unfused Q, K, V, Gate + Fused Prep QKVG (QK-norm + RoPE/NoPE + KV Store)
+// 2. Fused or split QKVG preparation (QK-norm + RoPE/NoPE + KV Store)
 // ============================================================================
-
-// Packs separate [T, Q_dim], [T, KV_dim], [T, KV_dim], [T, Q_dim] -> [T, 2*Q_dim + 2*KV_dim].
-// Grid: (ceil(stride / 1024), T, 1), TG: (256, 1, 1)
-kernel void glimmer_pack_qkvg_bf16(
-    const device bfloat4*            q_in [[buffer(0)]],
-    const device bfloat4*            k_in [[buffer(1)]],
-    const device bfloat4*            v_in [[buffer(2)]],
-    const device bfloat4*            g_in [[buffer(3)]],
-    device bfloat4*                  qkvg [[buffer(4)]],
-    constant GlimmerPackQkvgParams& p    [[buffer(5)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    const uint t = gid.y;
-    const uint c = gid.x;
-    const uint Q = p.Q_dim / 4;
-    const uint KV = p.KV_dim / 4;
-    const uint stride = 2u * Q + 2u * KV;
-    if (t >= p.T || c >= stride) return;
-
-    bfloat4 val;
-    if (c < Q) {
-        val = q_in[(ulong)t * Q + c];
-    } else if (c < Q + KV) {
-        val = k_in[(ulong)t * KV + (c - Q)];
-    } else if (c < Q + 2u * KV) {
-        val = v_in[(ulong)t * KV + (c - Q - KV)];
-    } else {
-        val = g_in[(ulong)t * Q + (c - Q - 2u * KV)];
-    }
-    qkvg[(ulong)t * stride + c] = val;
-}
-
-// Fused QKVG prep: splits [T, Q_dim + 2*KV_dim + Q_dim], scaleless QK-norm + qk_scale_factor,
-// conditional NeoX half-split RoPE (SWA) / NoPE (global), writes SWA ring or global BF16/Q8/Q4 KV!
 // Grid: (T * (n_heads + n_kv_heads), 1, 1), TG: (head_dim, 1, 1) (head_dim in {64, 128, 256})
 template <uint BITS>
 inline void impl_glimmer_prep_qkvg(
@@ -335,7 +294,10 @@ inline void impl_glimmer_prep_qkvg(
     const uint n_sg = hd >> 5u;
     const uint Q_dim = n_heads * hd;
     const uint KV_dim = n_kv * hd;
-    const uint stride = 2u * Q_dim + 2u * KV_dim;
+    // Separate projections write contiguous [T,Q], [T,KV], [T,KV], [T,Q] planes.
+    const bool split = (p.flags & 32u) != 0u;
+    const uint stride = split ? Q_dim : 2u * Q_dim + 2u * KV_dim;
+    const uint plane_rows = split ? p.T : 1u;
     const ulong row_base = (ulong)t * stride;
 
     const bool is_sliding = (p.flags & 1u) != 0u;
@@ -348,7 +310,8 @@ inline void impl_glimmer_prep_qkvg(
         const uint h = h_blk;
         const float qv = (float)qkvg[row_base + (ulong)h * hd + tid];
         if (write_gate) {
-            gate_out[((ulong)t * n_heads + h) * hd + tid] = qkvg[row_base + Q_dim + 2u * KV_dim + (ulong)h * hd + tid];
+            const ulong gate_off = (ulong)plane_rows * (Q_dim + 2u * KV_dim);
+            gate_out[((ulong)t * n_heads + h) * hd + tid] = qkvg[row_base + gate_off + (ulong)h * hd + tid];
         }
         float ss = simd_sum(qv * qv);
         if (lane == 0u) red[sg] = ss;
@@ -376,8 +339,10 @@ inline void impl_glimmer_prep_qkvg(
 
     // KV head
     const uint h_kv = h_blk - n_heads;
-    const float kv_raw = (float)qkvg[row_base + Q_dim + (ulong)h_kv * hd + tid];
-    const bfloat vv = qkvg[row_base + Q_dim + KV_dim + (ulong)h_kv * hd + tid];
+    const ulong k_base = split ? (ulong)p.T * Q_dim + (ulong)t * KV_dim : row_base + Q_dim;
+    const ulong k_idx = k_base + (ulong)h_kv * hd + tid;
+    const float kv_raw = (float)qkvg[k_idx];
+    const bfloat vv = qkvg[k_idx + (ulong)plane_rows * KV_dim];
 
     float ss = simd_sum(kv_raw * kv_raw);
     if (lane == 0u) red[sg] = ss;
@@ -586,178 +551,67 @@ kernel void glimmer_swa_restore_ring_bf16(
 // ============================================================================
 // 3. 16:1 GQA Split-K Online-Softmax SDPA + Fused `* sigmoid(gate)`
 // ============================================================================
-// Cache rows are physical positions. Tree depths affect RoPE and SWA visibility only.
-template <uint BITS, uint HD>
-inline bfloat4 glimmer_kv4(
-    const device void* cache, const device bfloat* scales, const device bfloat* biases,
-    const device bfloat* block, constant GlimmerSdpaParams& p, uint head, uint pos, uint d
-) {
-    if constexpr (BITS == 0u) {
-        if ((p.flags & 2u) && pos >= p.start_pos) {
-            const uint row = head * p.T + (pos - p.start_pos);
-            return ((const device bfloat4*)block)[row * (HD / 4) + d];
-        }
-        const uint row = (p.flags & 1u) ? head * p.swa_window + pos % p.swa_window
-                                       : head * p.kv_cap + pos;
-        return ((const device bfloat4*)cache)[row * (HD / 4) + d];
-    } else {
-        const uint row = head * p.kv_cap + pos;
-        const uint off = row * (HD / 4) + d;
-        const uint group = off >> 3;
-        float4 code;
-        if constexpr (BITS == 8u) {
-            code = float4(((const device uchar4*)cache)[off]);
-        } else {
-            const uint q = ((const device ushort*)cache)[off];
-            code = float4((uint4(q) >> uint4(0u, 4u, 8u, 12u)) & 15u);
-        }
-        return bfloat4(fma(code, float4(scales[group]), float4(biases[group])));
-    }
-}
-
-// T=1: eight SIMD groups share eight pairs of K,V rows across 16 query heads.
-// Each lane owns HD/32 channels. The BF16 tile needs 4 KiB at HD=128.
-template <uint BITS, uint HD>
-inline void impl_glimmer_sdpa_splitk_gate(
-    const device bfloat* q,
-    const device void*   k_cache,
-    const device bfloat* k_scale,
-    const device bfloat* k_bias,
-    const device void*   v_cache,
-    const device bfloat* v_scale,
-    const device bfloat* v_bias,
-    const device bfloat* blk_k,
-    const device bfloat* blk_v,
-    const device bfloat* gate,
-    device float*        o_part,
-    device float*        lse_part,
-    device bfloat*       out_bf16,
-    constant GlimmerSdpaParams& p,
-    uint3 tg, uint sg, uint lane, uint nsg,
-    threadgroup bfloat* tg_kv
-) {
-    constexpr uint VEC = HD / 32u;
-    const uint gqa = p.n_heads / p.n_kv_heads;
-    const uint first = tg.y * gqa;
-    const uint local_head = tg.x * 16u + sg;
-    const uint d0 = lane * VEC;
-    const uint hi = p.start_pos + 1u;
-    const uint lo = (p.flags & 1u) && hi > p.swa_window ? hi - p.swa_window : 0u;
-    const uint keys = hi - lo;
-    const uint begin = lo + (tg.z * keys) / p.n_splits;
-    const uint end = lo + ((tg.z + 1u) * keys) / p.n_splits;
-    threadgroup bfloat* tg_v = tg_kv + 8u * HD;
-    float query[2][VEC], acc[2][VEC];
-    float mx[2] = {-1e38f, -1e38f};
-    float z[2] = {0.0f, 0.0f};
-    #pragma unroll
-    for (uint i = 0; i < 2; ++i) {
-        const uint h = first + min(local_head + i * 8u, gqa - 1u);
-        #pragma unroll
-        for (uint e = 0; e < VEC; ++e) {
-            query[i][e] = float(q[h * HD + d0 + e]);
-            acc[i][e] = 0.0f;
-        }
-    }
-    for (uint base = begin; base < end; base += 8u) {
-        const uint k = base + sg;
-        if (k < end) {
-            #pragma unroll
-            for (uint d = lane; d < HD / 4; d += 32) {
-                const uint dst = sg * (HD / 4) + d;
-                ((threadgroup bfloat4*)tg_kv)[dst] =
-                    glimmer_kv4<BITS, HD>(k_cache, k_scale, k_bias, blk_k, p, tg.y, k, d);
-                ((threadgroup bfloat4*)tg_v)[dst] =
-                    glimmer_kv4<BITS, HD>(v_cache, v_scale, v_bias, blk_v, p, tg.y, k, d);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (uint i = 0; i < 2; ++i) {
-            if (local_head + i * 8u >= gqa) continue;
-            float score[8], next_mx = mx[i];
-            const uint count = min(8u, end - base);
-            #pragma unroll
-            for (uint r = 0; r < 8; ++r) {
-                if (r >= count) break;
-                float dot = 0.0f;
-                #pragma unroll
-                for (uint e = 0; e < VEC; ++e) {
-                    dot = fma(query[i][e], float(tg_kv[r * HD + d0 + e]), dot);
-                }
-                score[r] = simd_sum(dot) * p.scale_log2;
-                next_mx = max(next_mx, score[r]);
-            }
-            const float alpha = fast::exp2(mx[i] - next_mx);
-            z[i] *= alpha;
-            #pragma unroll
-            for (uint e = 0; e < VEC; ++e) acc[i][e] *= alpha;
-            mx[i] = next_mx;
-            #pragma unroll
-            for (uint r = 0; r < 8; ++r) {
-                if (r >= count) break;
-                const float prob = fast::exp2(score[r] - next_mx);
-                z[i] += prob;
-                #pragma unroll
-                for (uint e = 0; e < VEC; ++e) {
-                    acc[i][e] = fma(prob, float(tg_v[r * HD + d0 + e]), acc[i][e]);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    #pragma unroll
-    for (uint i = 0; i < 2; ++i) {
-        if (local_head + i * 8u >= gqa) continue;
-        const uint h = first + local_head + i * 8u;
-        const uint row = tg.z * p.n_heads + h;
-        const float inv = 1.0f / max(z[i], 1e-30f);
-        #pragma unroll
-        for (uint e = 0; e < VEC; ++e) {
-            const float y = acc[i][e] * inv;
-            if (p.n_splits == 1) {
-                const uint dst = h * HD + d0 + e;
-                out_bf16[dst] = bfloat(y / (1.0f + precise::exp(-float(gate[p.gate_off + dst]))));
-            } else {
-                o_part[row * HD + d0 + e] = y;
-            }
-        }
-        if (p.n_splits > 1 && lane == 0) lse_part[row] = mx[i] + log2(max(z[i], 1e-30f));
-    }
-}
-
 #if __METAL_VERSION__ >= 400
-// On a full panel each lane loads four vectors at HD=128. Keep these
-// independent memory requests in flight before the threadgroup barrier.
+// Share both panels across the SIMD groups. For HD=128 and eight groups,
+// 128 threads unpack K and the other 128 unpack V, one group of 32 per thread.
 template <uint BITS, uint HD>
 inline void glimmer_stage_kv(
-    const device void* cache, const device bfloat* scales, const device bfloat* biases,
-    const device bfloat* block, constant GlimmerSdpaParams& p, uint head, uint base, uint end,
-    uint tid, uint nsg, threadgroup bfloat* tg_kv
+    const device void* k_cache, const device bfloat* k_scale, const device bfloat* k_bias,
+    const device void* v_cache, const device bfloat* v_scale, const device bfloat* v_bias,
+    const device bfloat* blk_k, const device bfloat* blk_v,
+    constant GlimmerSdpaParams& p, uint head, uint base, uint end,
+    uint tid, uint nsg, threadgroup bfloat* tg_k, threadgroup bfloat* tg_v
 ) {
-    constexpr uint width = HD / 4u;
+    constexpr uint width = BITS == 0u ? HD / 8u : HD / 32u;
     constexpr uint count = width * 32u;
-    threadgroup bfloat4* dst = (threadgroup bfloat4*)tg_kv;
-    if (nsg == 8u) {
-        const uint d = tid % width;
-        #pragma unroll
-        for (uint j = 0; j < count; j += 256u) {
-            const uint pos = min(base + (tid + j) / width, end - 1u);
-            dst[tid + j] = glimmer_kv4<BITS, HD>(cache, scales, biases, block, p, head, pos, d);
-        }
-    } else {
-        for (uint off = tid; off < count; off += nsg * 32) {
-            const uint pos = min(base + off / width, end - 1u);
-            dst[off] = glimmer_kv4<BITS, HD>(cache, scales, biases, block, p, head, pos, off % width);
+    for (uint id = tid; id < 2u * count; id += nsg * 32u) {
+        const bool value = id >= count;
+        const uint idx = id % count;
+        const uint pos = min(base + idx / width, end - 1u);
+        const uint d = idx % width;
+        const device void* cache = value ? v_cache : k_cache;
+        threadgroup bfloat* dst = value ? tg_v : tg_k;
+        if constexpr (BITS == 0u) {
+            // Use physical positions for both the SWA ring and the staged block.
+            uint row;
+            if ((p.flags & 2u) && pos >= p.start_pos) {
+                cache = value ? blk_v : blk_k;
+                row = head * p.T + pos - p.start_pos;
+            } else {
+                row = (p.flags & 1u) ? head * p.swa_window + pos % p.swa_window
+                                     : head * p.kv_cap + pos;
+            }
+            ((threadgroup uint4*)dst)[idx] = ((const device uint4*)cache)[row * width + d];
+        } else {
+            const uint group = (head * p.kv_cap + pos) * width + d;
+            const float4 scale = float4((value ? v_scale : k_scale)[group]);
+            const float4 bias = float4((value ? v_bias : k_bias)[group]);
+            threadgroup bfloat4* out = (threadgroup bfloat4*)dst + idx * 8u;
+            const device uint4* src = (const device uint4*)cache + group * (BITS / 4u);
+            #pragma unroll
+            for (uint j = 0; j < BITS / 4u; ++j) {
+                const uint4 packed = src[j];
+                #pragma unroll
+                for (uint i = 0; i < 4u; ++i) {
+                    const uint word = packed[i];
+                    if constexpr (BITS == 8u) {
+                        const float4 code = float4(as_type<uchar4>(word));
+                        out[j * 4u + i] = bfloat4(fma(code, scale, bias));
+                    } else {
+                        const uint4 shift(0u, 4u, 8u, 12u);
+                        const float4 lo = float4((uint4(word) >> shift) & 15u);
+                        const float4 hi = float4((uint4(word >> 16u) >> shift) & 15u);
+                        out[i * 2u] = bfloat4(fma(lo, scale, bias));
+                        out[i * 2u + 1u] = bfloat4(fma(hi, scale, bias));
+                    }
+                }
+            }
         }
     }
 }
 
-// MPP distributes each 16 x 32 result as two rows and two float4 columns
-// per lane. A row spans four lanes, differing only in lane bits 0 and 3.
-// One SIMD group processes 16 contiguous (head, token) rows from one KV head.
-// The threadgroup dequantises 32 keys once for all rows, then reuses SRAM for V.
-// Both products accumulate in FP32. Only the transient softmax weights use FP16.
+// Each SIMD group processes sixteen (head, token) rows. Four lanes share a row.
+// Keep Q and the FP32 output in cooperative tensors throughout the online reduction.
 template <uint BITS, uint HD>
 inline void impl_glimmer_sdpa_nax_splitk_gate(
     const device bfloat* q,
@@ -775,12 +629,11 @@ inline void impl_glimmer_sdpa_nax_splitk_gate(
     device bfloat*       out_bf16,
     constant GlimmerSdpaParams& p,
     uint3 tg, uint sg, uint lane, uint nsg,
-    threadgroup bfloat* tg_kv
+    threadgroup bfloat* tg_k, threadgroup bfloat* tg_v
 ) {
     constexpr uint BK = 32;
-    constexpr uint NP = HD / 32;
     const uint rows = (p.n_heads / p.n_kv_heads) * p.T;
-    const uint row0 = (tg.x * nsg + sg) * 16u;
+    const uint first_row = (tg.x * nsg + sg) * 16u;
     const uint fm = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
     const uint fn = ((lane >> 2u) & 2u) | (lane & 1u);
     const uint hbase = tg.y * rows;
@@ -797,26 +650,24 @@ inline void impl_glimmer_sdpa_nax_splitk_gate(
                                  : lo + ((tg.z + 1u) * keys) / p.n_splits;
 
     using namespace mpp::tensor_ops;
-    constexpr auto qk_desc = matmul2d_descriptor(16, 32, 16, false, true, false,
-                                                matmul2d_descriptor::mode::multiply_accumulate);
-    constexpr auto pv_desc = matmul2d_descriptor(16, 32, 16, false, false, false,
-                                                matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<qk_desc, execution_simdgroup> qk;
-    matmul2d<pv_desc, execution_simdgroup> pv;
+    constexpr auto qkd = matmul2d_descriptor(16, 32, HD, false, true, true);
+    constexpr auto pvd = matmul2d_descriptor(16, HD, 32, false, false, true,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qkd, execution_simdgroup> qk;
+    matmul2d<pvd, execution_simdgroup> pv;
     using qt = decltype(qk.template get_left_input_cooperative_tensor<bfloat, bfloat, float>());
     using pt = decltype(pv.template get_left_input_cooperative_tensor<half, bfloat, float>());
-    using kt = tensor<threadgroup bfloat, extents<int, 16, 32>, tensor_inline>;
-    using vt = tensor<threadgroup bfloat, extents<int, 32, 16>, tensor_inline>;
+    using kv = tensor<threadgroup bfloat, extents<int, HD, 32>, tensor_inline>;
     constexpr auto stride = array<int64_t, 2>{1, HD};
-
-    uint first[2], last[2], visible[2];
-    float4 acc[NP][2][2];
-    bfloat4 qr[HD / 16][2];
-    float mx[2] = {-1e38f, -1e38f};
-    float z[2] = {0, 0};
+    auto acc = pv.template get_destination_cooperative_tensor<pt, kv, float>();
+    #pragma unroll
+    for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0;
+    qt qr;
+    uint2 first, last, visible;
+    float2 mx(-1e38f), z(0.0f);
     #pragma unroll
     for (uint i = 0; i < 2; ++i) {
-        const uint r = min(row0 + fm + i * 8u, rows - 1u);
+        const uint r = min(first_row + fm + i * 8u, rows - 1u);
         const uint t = r % p.T;
         const uint logical = p.start_pos + (tree ? p.tree_pos_offsets[t] : t);
         first[i] = sliding && logical >= p.swa_window ? logical + 1u - p.swa_window : 0u;
@@ -824,97 +675,64 @@ inline void impl_glimmer_sdpa_nax_splitk_gate(
         visible[i] = tree ? p.tree_mask[t] : 0xffffu;
         #pragma unroll
         for (uint d = 0; d < HD / 16; ++d) {
-            qr[d][i] = *(const device bfloat4*)(q + (hbase + r) * HD + d * 16 + fn * 4);
+            const bfloat4 v = *(const device bfloat4*)(q + (hbase + r) * HD + d * 16 + fn * 4);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) qr[8*d + i*4 + j] = v[j];
         }
-        #pragma unroll
-        for (uint d = 0; d < NP; ++d) acc[d][i][0] = acc[d][i][1] = float4(0);
     }
     for (uint base = begin; base < end; base += BK) {
-        glimmer_stage_kv<BITS, HD>(k_cache, k_scale, k_bias, blk_k, p, tg.y,
-                                  base, end, sg * 32 + lane, nsg, tg_kv);
+        glimmer_stage_kv<BITS, HD>(k_cache, k_scale, k_bias, v_cache, v_scale, v_bias,
+                                   blk_k, blk_v, p, tg.y, base, end, sg * 32u + lane, nsg, tg_k, tg_v);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto s = qk.template get_destination_cooperative_tensor<qt, kt, float>();
-        #pragma unroll
-        for (uint j = 0; j < 16; ++j) s[j] = 0;
-        #pragma unroll
-        for (uint d = 0; d < HD / 16; ++d) {
-            qt a;
+        kv kt(tg_k, extents<int, HD, 32>(), stride);
+        kv vt(tg_v, extents<int, HD, 32>(), stride);
+        auto s = qk.template get_destination_cooperative_tensor<qt, kv, float>();
+        qk.run(qr, kt, s);
+        // Only the two ends of the visible span can contain partially masked tiles.
+        if (base + BK > min(end, p.start_pos) || (sliding && base < max(first.x, first.y))) {
             #pragma unroll
-            for (uint j = 0; j < 8; ++j) a[j] = qr[d][j / 4][j % 4];
-            kt b(tg_kv + d * 16, extents<int, 16, 32>(), stride);
-            qk.run(a, b, s);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        glimmer_stage_kv<BITS, HD>(v_cache, v_scale, v_bias, blk_v, p, tg.y,
-                                  base, end, sg * 32 + lane, nsg, tg_kv);
-
-        half4 probs[2][2];
-        #pragma unroll
-        for (uint i = 0; i < 2; ++i) {
-            float next_mx = mx[i];
-            float4 scores[2];
-            const bool interior = base >= first[i] && base + BK <= min(end, tree ? p.start_pos : last[i]);
-            #pragma unroll
-            for (uint j = 0; j < 2; ++j) {
-                #pragma unroll
-                for (uint e = 0; e < 4; ++e) {
-                    float x = s[j * 8 + i * 4 + e] * p.scale_log2;
-                    if (!interior) {
-                        const uint k = base + j * 16 + fn * 4 + e;
-                        const bool branch = tree && k >= p.start_pos;
-                        const bool keep = branch ? (visible[i] & (1u << ((k - p.start_pos) & 15u))) != 0
-                                                 : k >= first[i] && k < last[i];
-                        if (k >= end || !keep) x = -1e38f;
-                    }
-                    scores[j][e] = x;
-                    next_mx = max(next_mx, x);
-                }
-            }
-            next_mx = max(next_mx, simd_shuffle_xor(next_mx, 1u));
-            next_mx = max(next_mx, simd_shuffle_xor(next_mx, 8u));
-            const float alpha = fast::exp2(mx[i] - next_mx);
-            mx[i] = next_mx;
-            // Entirely masked splits have zero mass. Avoid exp2(-inf - -inf).
-            const float shift = max(next_mx, -1e30f);
-            float sum = 0.0f;
-            #pragma unroll
-            for (uint j = 0; j < 2; ++j) {
-                const float4 prob = fast::exp2(scores[j] - shift);
-                sum += dot(prob, float4(1.0f));
-                probs[j][i] = half4(prob);
-            }
-            sum += simd_shuffle_xor(sum, 1u);
-            sum += simd_shuffle_xor(sum, 8u);
-            z[i] = fma(alpha, z[i], sum);
-            #pragma unroll
-            for (uint d = 0; d < NP; ++d) {
-                acc[d][i][0] *= alpha;
-                acc[d][i][1] *= alpha;
+            for (ushort e = 0; e < 16; ++e) {
+                const uint i = (e >> 2u) & 1u;
+                const uint k = base + (e / 8u) * 16u + fn * 4u + (e & 3u);
+                const uint slot = (k - p.start_pos) & 15u;
+                const bool keep = tree && k >= p.start_pos
+                    ? (visible[i] & (1u << slot)) && p.start_pos + p.tree_pos_offsets[slot] >= first[i]
+                    : k >= first[i] && k < last[i];
+                if (k >= end || !keep) s[e] = -1e38f;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float2 hi = mx;
         #pragma unroll
-        for (uint d = 0; d < NP; ++d) {
-            auto y = pv.template get_destination_cooperative_tensor<pt, vt, float>();
-            #pragma unroll
-            for (uint e = 0; e < 16; ++e) y[e] = acc[d][(e / 4) % 2][e / 8][e % 4];
-            #pragma unroll
-            for (uint j = 0; j < 2; ++j) {
-                pt a;
-                #pragma unroll
-                for (uint e = 0; e < 8; ++e) a[e] = probs[j][e / 4][e % 4];
-                vt b(tg_kv + j * 16 * HD + d * 32, extents<int, 32, 16>(), stride);
-                pv.run(a, b, y);
-            }
-            #pragma unroll
-            for (uint e = 0; e < 16; ++e) acc[d][(e / 4) % 2][e / 8][e % 4] = y[e];
+        for (ushort e = 0; e < 16; ++e) {
+            const uint i = (e >> 2u) & 1u;
+            s[e] *= p.scale_log2;
+            hi[i] = max(hi[i], s[e]);
         }
+        hi = max(hi, simd_shuffle_xor(hi, 1u));
+        hi = max(hi, simd_shuffle_xor(hi, 8u));
+        const float2 alpha = fast::exp2(mx - hi);
+        mx = hi;
+        const float2 shift = max(hi, -1e30f);
+        float2 sum(0.0f);
+        pt prob;
+        #pragma unroll
+        for (ushort e = 0; e < 16; ++e) {
+            const uint i = (e >> 2u) & 1u;
+            const float v = fast::exp2(s[e] - shift[i]);
+            sum[i] += v;
+            prob[e] = half(v);
+        }
+        sum += simd_shuffle_xor(sum, 1u);
+        sum += simd_shuffle_xor(sum, 8u);
+        z = fma(alpha, z, sum);
+        #pragma unroll
+        for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] *= alpha[(e >> 2u) & 1u];
+        pv.run(prob, vt, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
     #pragma unroll
     for (uint i = 0; i < 2; ++i) {
-        const uint r = row0 + fm + i * 8;
+        const uint r = first_row + fm + i * 8;
         if (r >= rows) continue;
         const uint row = hbase + r;
         const uint t = row % p.T, h = row / p.T;
@@ -922,26 +740,24 @@ inline void impl_glimmer_sdpa_nax_splitk_gate(
         const float inv = 1.0f / max(z[i], 1e-30f);
         if (p.n_splits > 1 && !fn) lse_part[part] = mx[i] + log2(max(z[i], 1e-30f));
         #pragma unroll
-        for (uint d = 0; d < NP; ++d) {
+        for (uint d = 0; d < HD / 16; ++d) {
+            const uint col = d * 16 + fn * 4;
+            float4 y;
             #pragma unroll
-            for (uint j = 0; j < 2; ++j) {
-                const uint col = d * 32 + j * 16 + fn * 4;
-                const float4 y = acc[d][i][j] * inv;
-                if (p.n_splits == 1) {
-                    const uint g = t * p.gate_stride + p.gate_off + h * HD + col;
-                    const float4 gate4 = float4(*(const device bfloat4*)(gate + g));
-                    const uint dst = (t * p.n_heads + h) * HD + col;
-                    *(device bfloat4*)(out_bf16 + dst) = bfloat4(y / (1.0f + precise::exp(-gate4)));
-                } else {
-                    *(device float4*)(o_part + part * HD + col) = y;
-                }
+            for (uint j = 0; j < 4; ++j) y[j] = acc[d*8 + i*4 + j] * inv;
+            if (p.n_splits == 1) {
+                const uint g = t * p.gate_stride + p.gate_off + h * HD + col;
+                const float4 gate4 = float4(*(const device bfloat4*)(gate + g));
+                const uint dst = (t * p.n_heads + h) * HD + col;
+                *(device bfloat4*)(out_bf16 + dst) = bfloat4(y / (1.0f + precise::exp(-gate4)));
+            } else {
+                *(device float4*)(o_part + part * HD + col) = y;
             }
         }
     }
 }
-#endif
 
-#define DEF_GLIMMER_SDPA(NAME, BITS, HD, IMPL, TILE) \
+#define DEF_GLIMMER_SDPA(NAME, BITS, HD) \
 kernel void NAME( \
     const device bfloat* q [[buffer(0)]], \
     const device void* k_cache [[buffer(1)]], \
@@ -962,26 +778,23 @@ kernel void NAME( \
     uint lane [[thread_index_in_simdgroup]], \
     uint nsg [[simdgroups_per_threadgroup]] \
 ) { \
-    threadgroup bfloat tg_kv[TILE * HD]; \
-    IMPL<BITS, HD>(q, k_cache, k_scale, k_bias, v_cache, v_scale, v_bias, blk_k, blk_v, \
-                   gate, o_part, lse_part, out_bf16, p, tg_id, sg, lane, nsg, tg_kv); \
+    threadgroup uint4 tg_k[4u * HD]; \
+    threadgroup uint4 tg_v[4u * HD]; \
+    impl_glimmer_sdpa_nax_splitk_gate<BITS, HD>(q, k_cache, k_scale, k_bias, v_cache, v_scale, v_bias, blk_k, blk_v, \
+        gate, o_part, lse_part, out_bf16, p, tg_id, sg, lane, nsg, (threadgroup bfloat*)tg_k, (threadgroup bfloat*)tg_v); \
 }
 
-#define GLIMMER_SDPA_KV(PREFIX, HD, IMPL, TILE) \
-    DEF_GLIMMER_SDPA(PREFIX##_bf16, 0u, HD, IMPL, TILE) \
-    DEF_GLIMMER_SDPA(PREFIX##_q8,   8u, HD, IMPL, TILE) \
-    DEF_GLIMMER_SDPA(PREFIX##_q4,   4u, HD, IMPL, TILE)
+#define GLIMMER_SDPA_KV(PREFIX, HD) \
+    DEF_GLIMMER_SDPA(PREFIX##_bf16, 0u, HD) \
+    DEF_GLIMMER_SDPA(PREFIX##_q8,   8u, HD) \
+    DEF_GLIMMER_SDPA(PREFIX##_q4,   4u, HD)
 
-GLIMMER_SDPA_KV(glimmer_sdpa_splitk_gate_hd64,  64u, impl_glimmer_sdpa_splitk_gate, 16)
-GLIMMER_SDPA_KV(glimmer_sdpa_splitk_gate,      128u, impl_glimmer_sdpa_splitk_gate, 16)
-GLIMMER_SDPA_KV(glimmer_sdpa_splitk_gate_hd256,256u, impl_glimmer_sdpa_splitk_gate, 16)
-#if __METAL_VERSION__ >= 400
-GLIMMER_SDPA_KV(glimmer_sdpa_nax_splitk_gate_hd64,  64u, impl_glimmer_sdpa_nax_splitk_gate, 32)
-GLIMMER_SDPA_KV(glimmer_sdpa_nax_splitk_gate,      128u, impl_glimmer_sdpa_nax_splitk_gate, 32)
-GLIMMER_SDPA_KV(glimmer_sdpa_nax_splitk_gate_hd256,256u, impl_glimmer_sdpa_nax_splitk_gate, 32)
+GLIMMER_SDPA_KV(glimmer_sdpa_nax_splitk_gate_hd64,   64u)
+GLIMMER_SDPA_KV(glimmer_sdpa_nax_splitk_gate,       128u)
+GLIMMER_SDPA_KV(glimmer_sdpa_nax_splitk_gate_hd256, 256u)
 #endif
 
-// Merge base-2 log-normalisers. The 32 split weights fit in one SIMD group.
+// Merge up to 64 base-2 log-normalisers, with two split weights per lane.
 kernel void glimmer_sdpa_merge_gate_bf16(
     const device float*         o_part   [[buffer(0)]],
     const device float*         lse_part [[buffer(1)]],
@@ -996,15 +809,23 @@ kernel void glimmer_sdpa_merge_gate_bf16(
     const uint h = blk % p.n_heads;
     const uint row = h * p.T + t;
     const uint stride = p.n_heads * p.T;
-    const uint n = min(p.n_splits, 32u);
-    const float x = lane < n ? lse_part[lane * stride + row] : -1e38f;
-    const float peak = simd_max(x);
-    const float w = x > -1e30f ? fast::exp2(x - peak) : 0.0f;
-    const float norm = w / max(simd_sum(w), 1e-30f);
+    const uint n = p.n_splits;
+    const float x0 = lane < n ? lse_part[lane * stride + row] : -1e38f;
+    const float x1 = lane + 32u < n ? lse_part[(lane + 32u) * stride + row] : -1e38f;
+    const float peak = simd_max(max(x0, x1));
+    const float w0 = x0 > -1e30f ? fast::exp2(x0 - peak) : 0.0f;
+    const float w1 = x1 > -1e30f ? fast::exp2(x1 - peak) : 0.0f;
+    const float mass = max(simd_sum(w0 + w1), 1e-30f);
+    const float norm0 = w0 / mass;
+    const float norm1 = w1 / mass;
     float y = 0;
-    for (uint s = 0; s < n; ++s) {
+    for (uint s = 0; s < min(n, 32u); ++s) {
         const float v = o_part[(row + s * stride) * p.head_dim + tid];
-        y = fma(v, simd_shuffle(norm, ushort(s)), y);
+        y = fma(v, simd_shuffle(norm0, ushort(s)), y);
+    }
+    for (uint s = 32u; s < n; ++s) {
+        const float v = o_part[(row + s * stride) * p.head_dim + tid];
+        y = fma(v, simd_shuffle(norm1, ushort(s - 32u)), y);
     }
     const float g = float(gate[t * p.gate_stride + p.gate_off + h * p.head_dim + tid]);
     out_bf16[blk * p.head_dim + tid] = bfloat(y / (1.0f + precise::exp(-g)));
@@ -1026,27 +847,9 @@ kernel void glimmer_swiglu_bf16(
     if (t >= p.T || i >= (p.I / 4)) return;
     const ulong row = (ulong)t * (p.gu_stride / 4);
     const float4 g = (float4)gate_up[row + i];
-    const float4 u = (float4)gate_up[row + (p.I / 4) + i];
+    const float4 u = (float4)gate_up[row + (p.up_offset / 4) + i];
     const float4 silu_g = g / (1.0f + metal::precise::exp(-g));
     out[(ulong)t * (p.I / 4) + i] = bfloat4(silu_g * u);
-}
-
-// Grid: (ceil(I / 1024), T, 1), TG: (256, 1, 1)
-kernel void glimmer_swiglu_split_bf16(
-    const device bfloat4*          gate_in [[buffer(0)]],
-    const device bfloat4*          up_in   [[buffer(1)]],
-    device bfloat4*                out     [[buffer(2)]],
-    constant GlimmerSwiGLUParams& p       [[buffer(3)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    const uint t = gid.y;
-    const uint i = gid.x;
-    if (t >= p.T || i >= (p.I / 4)) return;
-    const ulong off = (ulong)t * (p.I / 4) + i;
-    const float4 g = (float4)gate_in[off];
-    const float4 u = (float4)up_in[off];
-    const float4 silu_g = g / (1.0f + metal::precise::exp(-g));
-    out[off] = bfloat4(silu_g * u);
 }
 
 // ============================================================================

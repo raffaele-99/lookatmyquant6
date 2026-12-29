@@ -175,6 +175,11 @@ void glimmer_engine_suspend_residency(GlimmerNativeEngine *eng);
 
 int glimmer_engine_bind_model(GlimmerNativeEngine *eng, const GlimmerModelDesc *desc);
 
+/* Project final hidden states through the bound head before logit scaling and softcapping. */
+int glimmer_engine_project_lm_head(
+    GlimmerNativeEngine *eng, uint32_t T, LamqPtrView x_bf16, LamqPtrView y_f32
+);
+
 int glimmer_engine_forward(
     GlimmerNativeEngine *eng,
     const GlimmerCacheDesc *cache,
