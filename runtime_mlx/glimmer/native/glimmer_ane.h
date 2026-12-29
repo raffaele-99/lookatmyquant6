@@ -52,6 +52,28 @@ typedef struct {
 } GlimmerAnePrefillArgs;
 #endif
 
+// Run independent work on the caller's queue. Do not re-enter this ANE context.
+// Finish the work before returning zero or synchronise it separately.
+// A nonzero return fails the dispatch. GPU replay never repeats the callback.
+typedef int (*GlimmerAneConcurrentGpuFn)(void *user_data);
+
+// The first 88 bytes follow the FFN hook layout. k and n refer to one projection.
+// Q+G uses y for Q. A single output projection leaves the last four fields zero.
+typedef struct {
+    uint32_t layer_idx, count, m, k, n, x_is_f16, flags, reserved;
+    void *x_mtl_buf;
+    uint64_t x_offset;
+    void *y_mtl_buf;
+    uint64_t y_offset;
+    void *sync_event;
+    uint64_t wait_value;
+    uint64_t *signal_value;
+    void *yg_mtl_buf;
+    uint64_t yg_offset;
+    GlimmerAneConcurrentGpuFn gpu_concurrent_fn;
+    void *gpu_concurrent_ctx;
+} GlimmerAnePrefillAttnArgs;
+
 int glimmer_ane_probe_hardware(GlimmerAneHardwareInfo *out);
 // The caller reserves a separate Metal context for this engine until destroy returns.
 GlimmerAneContext *glimmer_ane_create(LamqMetalContext *metal_ctx, const GlimmerAneConfig *cfg,
@@ -65,6 +87,26 @@ int glimmer_ane_mlp_stq(GlimmerAneContext *ane, const GlimmerAneStqProj proj[3],
 int glimmer_ane_mlp_stq_gpu_only(GlimmerAneContext *ane, const GlimmerAneStqProj proj[3],
                                  GlimmerAneActivation x, GlimmerAneActivation y,
                                  uint32_t m, uint32_t x_is_f16, uint32_t session);
+
+// Q and G each map 6656 inputs to 4096 outputs. O maps 4096 inputs to 6656 outputs.
+// The context needs hidden_size 6656 and at least 8192 ANE channels.
+// All activations use distinct, contiguous row-major ranges. Session rules match the FFN.
+int glimmer_ane_attn_qg_stq(GlimmerAneContext *ane, const GlimmerAneStqProj proj[2],
+                            GlimmerAneActivation x, GlimmerAneActivation yq, GlimmerAneActivation yg,
+                            uint32_t m, uint32_t x_is_f16, uint32_t session,
+                            GlimmerAneConcurrentGpuFn gpu_concurrent_fn, void *gpu_concurrent_ctx);
+int glimmer_ane_attn_qg_stq_gpu_only(GlimmerAneContext *ane, const GlimmerAneStqProj proj[2],
+                                     GlimmerAneActivation x, GlimmerAneActivation yq, GlimmerAneActivation yg,
+                                     uint32_t m, uint32_t x_is_f16, uint32_t session,
+                                     GlimmerAneConcurrentGpuFn gpu_concurrent_fn, void *gpu_concurrent_ctx);
+int glimmer_ane_linear_stq(GlimmerAneContext *ane, const GlimmerAneStqProj *proj,
+                           GlimmerAneActivation x, GlimmerAneActivation y,
+                           uint32_t m, uint32_t x_is_f16, uint32_t session);
+int glimmer_ane_linear_stq_gpu_only(GlimmerAneContext *ane, const GlimmerAneStqProj *proj,
+                                    GlimmerAneActivation x, GlimmerAneActivation y,
+                                    uint32_t m, uint32_t x_is_f16, uint32_t session);
+
+// Counters and timings cover all projections. Channel counts describe the configured FFN.
 int glimmer_ane_get_stats(const GlimmerAneContext *ane, GlimmerAneStats *out);
 // Includes the uniform ring and status page. Keep the existing statistics ABI unchanged.
 uint64_t glimmer_ane_scratch_bytes(const GlimmerAneContext *ane);
@@ -76,6 +118,12 @@ void glimmer_ane_suspend_residency(GlimmerAneContext *ane);
 int glimmer_ane_prefill_hook(LamqMetalContext *ctx, const void *proj_opaque,
                              const GlimmerAnePrefillArgs *args, void *user_data);
 void *glimmer_ane_prefill_hook_ptr(void);
+int glimmer_ane_prefill_qg_hook(LamqMetalContext *ctx, const void *proj_opaque,
+                                const GlimmerAnePrefillAttnArgs *args, void *user_data);
+void *glimmer_ane_prefill_qg_hook_ptr(void);
+int glimmer_ane_prefill_linear_hook(LamqMetalContext *ctx, const void *proj_opaque,
+                                    const GlimmerAnePrefillAttnArgs *args, void *user_data);
+void *glimmer_ane_prefill_linear_hook_ptr(void);
 void glimmer_ane_set_prefill_proj_stride(GlimmerAneContext *ane, uint32_t stride);
 
 #ifdef __cplusplus

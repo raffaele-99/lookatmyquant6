@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 // Resolve and check the private ABI before sending any of these messages.
@@ -55,6 +56,7 @@ using std::to_string;
 using Buffer = id<MTLBuffer>;
 using Event = id<MTLSharedEvent>;
 constexpr auto kQos = QOS_CLASS_USER_INITIATED;
+// Four smaller gate segments shorten isolated ANE work but increase concurrent DRAM traffic.
 constexpr uint32_t kSegment = 4096;
 constexpr uint32_t kWatchdogMs = 2000;
 extern const char kMetalSource[];
@@ -67,6 +69,9 @@ static_assert(sizeof(GlimmerAnePrefillArgs) == 88 &&
 static_assert(offsetof(GlimmerProjection, weights) == 48 &&
               offsetof(GlimmerProjection, first) == 64 &&
               offsetof(GlimmerProjection, second) == 80);
+static_assert(sizeof(GlimmerAnePrefillAttnArgs) == 120 &&
+              offsetof(GlimmerAnePrefillAttnArgs, yg_mtl_buf) == sizeof(GlimmerAnePrefillArgs) &&
+              offsetof(GlimmerAnePrefillAttnArgs, gpu_concurrent_fn) == 104);
 static_assert(sizeof(GlimmerProjection) == 96 || sizeof(GlimmerProjection) == 112);
 
 double now_ms() {
@@ -117,12 +122,40 @@ const Framework &api() {
     return instance;
 }
 
-// Prefer 300 MB. Larger user-selected channel splits can use up to 350 MB.
+// Prefer 300 MB. Larger user-selected channel splits can use up to 400 MB.
 constexpr size_t kPreferredBytes = 300'000'000;
-constexpr size_t kMaxBytes = 350'000'000;
+constexpr size_t kMaxBytes = 400'000'000;
 constexpr size_t kPage = 16384;
 
 enum class Path { Split, Gpu, Replay };
+enum class Op { Ffn, Qg, QgOverlap, Output };
+constexpr uint32_t kHidden = 6656, kAttention = 4096;
+
+bool paired(Op op) { return op == Op::Qg || op == Op::QgOverlap; }
+unsigned projections(Op op) { return op == Op::Ffn ? 3 : paired(op) ? 2 : 1; }
+
+struct Channels {
+    uint32_t cols[2];
+    uint32_t total() const { return cols[0] + cols[1]; }
+};
+
+// Each projection gives the ANE a prefix of complete Hadamard blocks.
+Channels channels(Op op, uint32_t bucket) {
+    switch (op) {
+        case Op::Qg: {
+            const uint32_t n = bucket == 2048 ? 2304 : 2048;
+            return {{n, n}};
+        }
+        case Op::QgOverlap: return {{4096, 1024}};
+        case Op::Output: return {{bucket <= 512 ? 4096u : 3840u, 0}};
+        default: return {};
+    }
+}
+
+string procedure_name(Op op, uint32_t m) {
+    auto prefix = op == Op::Ffn ? "ffn_" : op == Op::Output ? "o_" : op == Op::Qg ? "qg_" : "qgkv_";
+    return prefix + to_string(m);
+}
 
 // Match the number of 64-by-128 threadgroups to each measured M6 workload.
 constexpr uint32_t slab_width(size_t rows, Path path) {
@@ -136,7 +169,17 @@ constexpr uint32_t slab_width(size_t rows, Path path) {
 struct Arena {
     size_t rows, dscale, peaks, scale[2], packed, temp, gate_bytes, bytes, output_pad;
     uint32_t gate_width, down_width;
-    bool borrow_hidden, overlap, use_output;
+    bool borrow_hidden = false, overlap = false, use_output = false;
+
+    // Linear projections share one GPU weight slab. Only a quarantined replay needs private inputs.
+    Arena(uint32_t m, Op op, Path path) : rows(lamq_align_up(m, 64)), down_width(slab_width(rows, path)) {
+        const size_t k = paired(op) ? kHidden : kAttention;
+        scale[0] = 0;
+        scale[1] = rows * 4;
+        packed = rows * 8;
+        temp = packed + (path == Path::Replay ? projections(op) * rows * k : 0);
+        bytes = lamq_align_up(temp + k * down_width, kPage);
+    }
 
     Arena(uint32_t m, uint32_t h, uint32_t g, Path path, size_t idle_bytes, size_t output_offset)
         : rows(lamq_align_up(m, 64)), output_pad(lamq_align_up(output_offset, 16) - output_offset),
@@ -213,11 +256,15 @@ struct Binding {
 struct Program {
     uint32_t h, a, max_rows;
     std::map<string, Surface> surfaces;
-    std::map<uint32_t, Binding> functions;
+    std::map<std::pair<Op, uint32_t>, Binding> functions;
+    std::vector<Op> ops{Op::Ffn};
     id<GlimmerModel> model = nil;
     bool loaded = false;
 
-    string procedure(uint32_t m) const;
+    string procedure(Op op, uint32_t m) const;
+    // The lazy attention model retains the same IOSurfaces, including during late completion.
+    explicit Program(const Program &ffn, std::vector<Op> kinds)
+        : h(ffn.h), a(ffn.a), max_rows(ffn.max_rows), surfaces(ffn.surfaces), ops(std::move(kinds)) {}
     void load(const char *directory, GlimmerAneStats &stats);
     void bind();
     Program(id<MTLDevice> dev, const GlimmerAneConfig &cfg, GlimmerAneStats &stats, size_t limit)
@@ -227,7 +274,7 @@ struct Program {
         std::vector<Shape> plan;
         auto add = [&](string name, uint32_t r, uint32_t c, uint32_t b) {
             stats.surface_bytes += Surface::allocation(r ? r : max_rows, c ? c : max_rows, b);
-            if (stats.surface_bytes > limit) fail("Glimmer ANE surfaces and GPU scratch exceed 350 MB");
+            if (stats.surface_bytes > limit) fail("Glimmer ANE surfaces and GPU scratch exceed 400 MB");
             plan.push_back({name, r, c, b});
         };
         for (uint32_t i = 0; i < h; i += kSegment) {
@@ -407,7 +454,8 @@ kernel void glimmer_ane_pack_diag(
 }
 
 // Both rotations use the same activation load. Padding never reads x.
-kernel void glimmer_ane_pack_x_dual(
+template<bool Dual>
+kernel void pack_x(
     const device ushort *x [[buffer(0)]],
     const device ushort *suhg [[buffer(1)]], const device ushort *suhu [[buffer(2)]],
     device char4 *xg [[buffer(3)]], device char4 *xu [[buffer(4)]],
@@ -416,13 +464,13 @@ kernel void glimmer_ane_pack_x_dual(
     constant Params &p [[buffer(9)]], uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-    const bool split = p.flags & 128;
+    const bool write_tx = p.flags & 512;
     const uint width = p.h / 4;
     if (row >= p.m) {
-        if (!tid && split) txg[row] = txu[row] = half(0);
-        if (split || row < ((p.m + 63u) & ~63u)) {
-            for (uint k = tid; k < width; k += 512)
-                xg[row * width + k] = xu[row * width + k] = char4(0);
+        if (!tid && write_tx) txg[row] = txu[row] = half(0);
+        for (uint k = tid; k < width; k += 512) {
+            xg[row * width + k] = char4(0);
+            if constexpr (Dual) xu[row * width + k] = char4(0);
         }
         return;
     }
@@ -434,8 +482,11 @@ kernel void glimmer_ane_pack_x_dual(
         if (k >= width) break;
         const float4 v = load_value(x, row * width + k, p.flags & 1);
         gate[j] = fwht128(v * load_diag(suhg, k, p.flags & 2), lane);
-        up[j] = fwht128(v * load_diag(suhu, k, p.flags & 8), lane);
-        vmax = max(vmax, float2(amax4(gate[j]), amax4(up[j])));
+        vmax.x = max(vmax.x, amax4(gate[j]));
+        if constexpr (Dual) {
+            up[j] = fwht128(v * load_diag(suhu, k, p.flags & 8), lane);
+            vmax.y = max(vmax.y, amax4(up[j]));
+        }
     }
     threadgroup float2 maxima[16];
     vmax = float2(simd_max(vmax.x), simd_max(vmax.y));
@@ -445,8 +496,8 @@ kernel void glimmer_ane_pack_x_dual(
     const float2 scale = float2(simd_max(pair.x), simd_max(pair.y)) / 127.0f;
     if (!tid) {
         xsg[row] = scale.x;
-        xsu[row] = scale.y;
-        if (split) {
+        if constexpr (Dual) xsu[row] = scale.y;
+        if (write_tx) {
             txg[row] = half(scale.x * (peak(p.rg) * (16384.0f / 127.0f)));
             txu[row] = half(scale.y * (peak(p.ru) * (16384.0f / 127.0f)));
         }
@@ -457,9 +508,18 @@ kernel void glimmer_ane_pack_x_dual(
         const uint k = tid + 512 * j;
         if (k >= width) break;
         xg[row * width + k] = quantize4(gate[j], inv.x);
-        xu[row * width + k] = quantize4(up[j], inv.y);
+        if constexpr (Dual) xu[row * width + k] = quantize4(up[j], inv.y);
     }
 }
+
+#define PACK_X(NAME, DUAL) \
+template [[host_name(NAME)]] kernel void pack_x<DUAL>( \
+    const device ushort *, const device ushort *, const device ushort *, \
+    device char4 *, device char4 *, device float *, device float *, \
+    device half *, device half *, constant Params &, uint, uint, uint, uint);
+PACK_X("glimmer_ane_pack_x_dual", true)
+PACK_X("glimmer_ane_pack_x_single", false)
+#undef PACK_X
 
 // One NAX output row covers a complete STQ block. Only the input rows need padding.
 using NaxOp = mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(
@@ -598,7 +658,8 @@ kernel void glimmer_ane_quant_hidden(
 kernel void glimmer_ane_fused_down_64x128(
     device int8_t *x [[buffer(0)]], device int8_t *wd [[buffer(1)]],
     const device float *dscale [[buffer(2)]], const device ushort *svhd [[buffer(3)]],
-    device packed_ushort4 *y [[buffer(4)]], constant Params &p [[buffer(5)]],
+    device packed_ushort4 *y [[buffer(4)]], device atomic_uint *status [[buffer(5)]],
+    constant Params &p [[buffer(6)]],
     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float4 tmp[8][32];
@@ -615,19 +676,21 @@ kernel void glimmer_ane_fused_down_64x128(
     const float4 svd = load_diag(svhd, col, p.flags & 64);
     rotate_tile(dot, tmp, m, p.m, lane, sg, [&](uint row, float4 v) {
         v *= (dscale[row] * (peak(p.rd) / 127.0f)) * svd;
-        y[row * (p.h / 4) + col] = packed_ushort4(encode_value(v, p.flags & 1));
+        const ushort4 out = encode_value(v, p.flags & 1);
+        y[row * (p.h / 4) + col] = packed_ushort4(out);
+        // The write-only attention finaliser cannot inspect the GPU suffix.
+        const ushort mask = (p.flags & 1) ? 0x7c00 : 0x7f80;
+        if ((p.flags & 128) && any((out & mask) == mask))
+            atomic_store_explicit(status, 1u, memory_order_relaxed);
     });
 }
 
 // Coalesce the reads of [H+1, bucket] before the register FWHT.
 // Integer exponent tests also work under fast maths.
-kernel void glimmer_ane_join_cspace(
-    device ushort *y [[buffer(0)]], const device ushort *partial [[buffer(1)]],
-    const device ushort *svhd [[buffer(2)]], device atomic_uint *status [[buffer(3)]],
-    constant Params &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half tile[128][17];
+template<bool Join>
+inline void cspace(device ushort *y, const device ushort *partial, const device ushort *svhd,
+                   device atomic_uint *status, const device float *xs, constant Params &p,
+                   uint2 tg, uint tid, uint lane, uint sg, threadgroup half tile[128][17]) {
     const uint col = tg.x * 128, row = tg.y * 16;
     const uint token = row + (tid & 15);
     bool fault = false;
@@ -643,18 +706,46 @@ kernel void glimmer_ane_join_cspace(
     const uint c = lane * 4, k = col / 4 + lane;
     const bool f16 = p.flags & 1;
     const ushort mask = f16 ? 0x7c00 : 0x7f80;
-    const float4 scale = load_diag(svhd, k, p.flags & 64) * (peak(p.rd) * (128.0f / 127.0f));
+    const float4 scale = load_diag(svhd, k, p.flags & 64) * (peak(p.rd) * ((Join ? 128.0f : 16384.0f) / 127.0f));
     for (uint t = sg; t < 16 && row + t < p.m; t += 4) {
-        const ushort bits = partial[p.h * p.stride + row + t];
-        fault = fault || (bits & 0x7c00) == 0x7c00;
+        float token_scale;
+        if constexpr (Join) {
+            const ushort bits = partial[p.h * p.stride + row + t];
+            fault = fault || (bits & 0x7c00) == 0x7c00;
+            token_scale = float(as_type<half>(bits));
+        } else {
+            token_scale = xs[row + t];
+        }
         const float4 dc(tile[c][t], tile[c + 1][t], tile[c + 2][t], tile[c + 3][t]);
-        const float4 add = fwht128(dc, lane) * float(as_type<half>(bits)) * scale;
+        float4 value = fwht128(dc, lane) * token_scale * scale;
         const uint i = (row + t) * (p.h / 4) + k;
-        const ushort4 out = encode_value(load_value(y, i, f16) + add, f16);
+        if constexpr (Join) value += load_value(y, i, f16);
+        const ushort4 out = encode_value(value, f16);
         fault = fault || any((out & mask) == mask);
         ((device packed_ushort4 *)y)[i] = packed_ushort4(out);
     }
     if (fault) atomic_store_explicit(status, 1u, memory_order_relaxed);
+}
+
+// FFN sums two reductions. Attention writes disjoint columns without reading the output.
+kernel void glimmer_ane_join_cspace(
+    device ushort *y [[buffer(0)]], const device ushort *partial [[buffer(1)]],
+    const device ushort *svhd [[buffer(2)]], device atomic_uint *status [[buffer(3)]],
+    constant Params &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half tile[128][17];
+    cspace<true>(y, partial, svhd, status, nullptr, p, tg, tid, lane, sg, tile);
+}
+
+kernel void glimmer_ane_finalize_cspace(
+    device ushort *y [[buffer(0)]], const device ushort *partial [[buffer(1)]],
+    const device ushort *svh [[buffer(2)]], device atomic_uint *status [[buffer(3)]],
+    const device float *xs [[buffer(4)]], constant Params &p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half tile[128][17];
+    cspace<false>(y, partial, svh, status, xs, p, tg, tid, lane, sg, tile);
 }
 )MSL";
 } // namespace
@@ -702,7 +793,7 @@ Framework::Framework() {
 }
 
 // Unblocked W8A8 projections. Segment only the reduction axis to stay in SRAM.
-string Program::procedure(uint32_t m) const {
+string Program::procedure(Op op, uint32_t m) const {
     string args, body;
     auto dims = [](uint32_t rows, uint32_t cols, uint32_t groups = 1) {
         return "[1, " + to_string(groups) + ", " + to_string(rows) + ", " + to_string(cols) + "]";
@@ -711,15 +802,23 @@ string Program::procedure(uint32_t m) const {
                     string type = "fp16", uint32_t groups = 1) {
         body += "        tensor<" + type + ", " + dims(rows, cols, groups) + "> " + name + " = " + expr + ";\n";
     };
-    for (auto &[name, s] : surfaces) {
-        if (name == "y") continue;
+    auto input = [&](string name, const Surface &s) {
+        if (s.height(m) * s.stride(m) * s.bytes > s.buffer.length) fail("Oversized ANE input view");
         if (!args.empty()) args += ", ";
         args += s.buffer_type(m) + " " + name;
         emit(name + "_t", s.height(m), s.width(m), "tensor_buffer_to_tensor<ios17>(input = " + name + ")", s.type());
         if (s.bytes == 1)
             emit(name + "_d", s.height(m), s.width(m), "dequantize(input = " + name + "_t, scale = fp16(0x1p-7))");
-    }
-    emit("h128", 128, 128, R"(const()[name = string("h128"), val = tensor<fp16, [1, 1, 128, 128]>(BLOBFILE(path = string("@model_path/weights.bin"), offset = uint64(64)))])");
+    };
+    auto output = [&](string result, uint32_t rows) {
+        Surface y = surfaces.at("y");
+        if (rows > y.rows) fail("Oversized ANE output view");
+        y.rows = rows;
+        body += "        " + y.buffer_type(m) + " y = tensor_to_tensor_buffer<ios17>(input = " + result + ", "
+                "interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" +
+                y.strides(m) + "));\n";
+        return "    func " + procedure_name(op, m) + "<ios18>(" + args + ") {\n" + body + "    } -> (y);\n";
+    };
     auto matmul = [](string x, string y, bool transpose = false) {
         return "matmul(transpose_x = bool(false), transpose_y = bool(" + string(transpose ? "true" : "false") +
                "), x = " + x + ", y = " + y + ")";
@@ -758,15 +857,42 @@ string Program::procedure(uint32_t m) const {
         }
         return sum;
     };
+    // Attention emits raw C-space dots. The GPU applies token scales and the output rotation.
+    if (op != Op::Ffn) {
+        auto split = channels(op, m);
+        if (op == Op::Output) {
+            Surface x = surfaces.at("wd1"), w = surfaces.at("wd0");
+            x.rows = m;
+            w.rows = split.total();
+            input("wd1", x);
+            input("wd0", w);
+            emit("yt", w.rows, m, matmul("wd0_d", "wd1_d", true));
+        } else {
+            string results[2];
+            for (unsigned i = 0; i < 2; ++i) {
+                string p = i ? "u" : "g";
+                input("x" + p, surfaces.at("x" + p));
+                for (unsigned k = 0; k < h; k += kSegment) {
+                    auto name = "w" + p + to_string(k / kSegment);
+                    Surface w = surfaces.at(name);
+                    w.rows = split.cols[i];
+                    input(name, w);
+                }
+                results[i] = project(p, h, split.cols[i]);
+            }
+            emit("yt", split.total(), m, "concat(axis = int32(2), interleave = bool(false), values = (" +
+                 results[0] + ", " + results[1] + "))");
+        }
+        return output("yt", split.total());
+    }
+    for (auto &[name, s] : surfaces) if (name != "y") input(name, s);
+    emit("h128", 128, 128, R"(const()[name = string("h128"), val = tensor<fp16, [1, 1, 128, 128]>(BLOBFILE(path = string("@model_path/weights.bin"), offset = uint64(64)))])");
     for (string p : {"g", "u"}) {
         rotate(project(p, h, a), p + "h");
         emit(p + "v", a, m, "mul(x = " + p + "h, y = sv" + p + "_t)");
         emit(p, a, m, "mul(x = " + p + "v, y = tx" + p + "_t)");
     }
-    emit("ghalf", a, m, "mul(x = g, y = fp16(0x1p-1))");
-    emit("gt", a, m, "tanh(x = ghalf)");
-    emit("gt1", a, m, "add(x = gt, y = fp16(0x1p+0))");
-    emit("silu", a, m, "mul(x = ghalf, y = gt1)");
+    emit("silu", a, m, "silu(x = g)");
     emit("act", a, m, "mul(x = silu, y = u)");
     rotate("act", "hr");
     emit("hab", a, m, "abs(x = hr)");
@@ -780,11 +906,7 @@ string Program::procedure(uint32_t m) const {
     emit("hscale", 1, m, "mul(x = hflr, y = fp16(0x1.02p+0))");
     emit("yt", h + 1, m, "concat(axis = int32(2), interleave = bool(false), values = (" +
          project("d", a, h) + ", hscale))");
-    auto &y = surfaces.at("y");
-    body += "        " + y.buffer_type(m) + " y = tensor_to_tensor_buffer<ios17>(input = yt, "
-            "interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>(" +
-            y.strides(m) + "));\n";
-    return "    func ffn_" + to_string(m) + "<ios18>(" + args + ") {\n" + body + "    } -> (y);\n";
+    return output("yt", h + 1);
 }
 
 NSData *hadamard_blob() {
@@ -806,10 +928,11 @@ NSData *hadamard_blob() {
 
 void Program::load(const char *directory, GlimmerAneStats &stats) {
     string mil = "program(1.3)\n{\n";
-    for (uint32_t m = 512; m <= max_rows; m *= 2) mil += procedure(m);
+    for (auto op : ops)
+        for (uint32_t m = 128; m <= max_rows; m *= 2) mil += procedure(op, m);
     mil += "}\n";
     NSData *source = [NSData dataWithBytes:mil.data() length:mil.size()];
-    NSData *weights = hadamard_blob();
+    NSData *weights = ops.front() == Op::Ffn ? hadamard_blob() : [NSData data];
     uint64_t hash = 14695981039346656037ULL;
     for (NSData *part in @[source, weights]) {
         auto bytes = static_cast<const uint8_t *>(part.bytes);
@@ -828,7 +951,7 @@ void Program::load(const char *directory, GlimmerAneStats &stats) {
             ![data writeToURL:path options:NSDataWritingAtomic error:&err]) fail("ANE cache write", err);
     };
     store(@"model.mil", source);
-    store(@"weights.bin", weights);
+    if (weights.length) store(@"weights.bin", weights);
     model = [api().model modelAtURL:url key:key];
     if (!model) fail("Cannot create ANE model");
     auto client = api().client;
@@ -857,14 +980,16 @@ void Program::bind() {
     NSDictionary *desc = [model modelAttributes][@"ANEFModelDescription"];
     NSDictionary *ids = desc[@"kANEFModelProcedureNameToIDMapKey"];
     NSArray *names = desc[@"kANEFModelInputSymbolsArrayKey"];
-    for (uint32_t m = 512; m <= max_rows; m *= 2) {
-        NSNumber *index = ids[[NSString stringWithFormat:@"ffn_%u", m]];
+    auto bind_one = [&](Op op, uint32_t m) {
+        NSNumber *index = ids[@(procedure_name(op, m).c_str())];
         NSDictionary *entry = nil;
         for (NSDictionary *candidate in desc[@"ANEFModelProcedures"])
             if ([index isEqual:candidate[@"ANEFModelProcedureID"]]) entry = candidate;
         NSArray *inputs = entry[@"ANEFModelInputSymbolIndexArray"];
         NSArray *outputs = entry[@"ANEFModelOutputSymbolIndexArray"];
-        if (!entry || outputs.count != 1 || inputs.count + 1 != surfaces.size())
+        size_t expected = op == Op::Ffn ? surfaces.size() - 1 : 2;
+        if (paired(op)) expected += 2 * ((h + kSegment - 1) / kSegment);
+        if (!entry || outputs.count != 1 || inputs.count != expected)
             fail("Invalid ANE procedure metadata");
         NSMutableArray *objects = [NSMutableArray array];
         for (NSNumber *slot in inputs) {
@@ -874,8 +999,10 @@ void Program::bind() {
             if (it == surfaces.end() || it->first == "y") fail("Invalid ANE input name");
             [objects addObject:it->second.object];
         }
-        functions[m] = {index, objects, inputs, @[surfaces.at("y").object], outputs};
-    }
+        functions[{op, m}] = {index, objects, inputs, @[surfaces.at("y").object], outputs};
+    };
+    for (auto op : ops)
+        for (uint32_t m = 128; m <= max_rows; m *= 2) bind_one(op, m);
 }
 } // namespace
 
@@ -936,11 +1063,11 @@ struct Job {
 
     bool reusable() {
         std::lock_guard lock(mu);
-        return returned && reported && (!accepted || failure || event.signaledValue >= done);
+        return returned && reported && (!accepted || event.signaledValue >= done);
     }
 };
 
-void evaluate(std::shared_ptr<Job> job, std::shared_ptr<Program> program, uint32_t bucket,
+void evaluate(std::shared_ptr<Job> job, std::shared_ptr<Program> program, Op op, uint32_t bucket,
               uint32_t fault, dispatch_queue_t queue) {
     if (fault == 1) {
         // Exercise a lost completion event without an outstanding request.
@@ -953,7 +1080,7 @@ void evaluate(std::shared_ptr<Job> job, std::shared_ptr<Program> program, uint32
             bool accepted = false;
             @try {
                 const auto &f = api();
-                const auto &b = program->functions.at(bucket);
+                const auto &b = program->functions.at({op, bucket});
                 id signal = [f.signal signalEventWithValue:job->done symbolIndex:0 eventType:0 sharedEvent:job->event];
                 id wait = [f.wait waitEventWithValue:job->ready sharedEvent:job->event eventType:0];
                 id events = signal && wait ? [f.events sharedEventsWithSignalEvents:@[signal] waitEvents:@[wait]] : nil;
@@ -984,7 +1111,8 @@ struct GlimmerAneContext {
     GlimmerAneConfig cfg;
     GlimmerAneStats stats{};
     uint32_t stride = sizeof(GlimmerProjection);
-    std::shared_ptr<Program> program;
+    std::shared_ptr<Program> program, attention;
+    string cache_dir;
     std::shared_ptr<Job> last_job;
     dispatch_queue_t service;
     Event event;
@@ -997,12 +1125,15 @@ struct GlimmerAneContext {
 
     // The native prefill caller has a faster GPU path for sparsely filled ANE buckets.
     // Explicit standalone calls still support every positive row count.
-    bool prefer_native(uint32_t m) const {
-        if (cfg.hidden_size != 6656 || cfg.inter_size != 19968 || cfg.ane_channels != 11008 ||
-            m > cfg.max_rows || std::strcmp(api().info.arch_type, "h18g")) return false;
-        if (m <= 512) return m <= 384;
-        if (m <= 1024) return m <= 768;
-        return m <= 1152;
+    bool prefer_native(Op op, uint32_t m) const {
+        if (m > cfg.max_rows || std::strcmp(api().info.arch_type, "h18g")) return false;
+        if (op == Op::Ffn) {
+            if (cfg.hidden_size != 6656 || cfg.inter_size != 19968 || cfg.ane_channels != 11008) return false;
+            if (m <= 512) return m <= 384;
+            if (m <= 1024) return m <= 768;
+            return m <= 1152;
+        }
+        return op == Op::Output ? m < 1024 : m < 512;
     }
 
     GlimmerAneContext(LamqMetalContext *ctx, const GlimmerAneConfig &config) : metal(ctx), cfg(config) {
@@ -1020,13 +1151,24 @@ struct GlimmerAneContext {
         Arena recovery(64, cfg.hidden_size, cfg.inter_size, Path::Replay, 0, 0);
         Arena gpu(64, cfg.hidden_size, cfg.inter_size, Path::Gpu, 0, 0);
         size_t reserved = fixed_bytes() + std::max(recovery.bytes, gpu.bytes);
-        if (reserved >= kMaxBytes) fail("Glimmer ANE workspace exceeds 350 MB");
+        if (reserved >= kMaxBytes) fail("Glimmer ANE workspace exceeds 400 MB");
         program = std::make_shared<Program>(dev, cfg, stats, kMaxBytes - reserved);
         size_t base = stats.surface_bytes + fixed_bytes();
         scratch_limit = kMaxBytes - base;
         replay_limit = base + recovery.bytes <= kPreferredBytes ? kPreferredBytes - base : scratch_limit;
         program->load(cfg.cache_dir, stats);
+        if (cfg.cache_dir) cache_dir = cfg.cache_dir;
         cfg.cache_dir = nullptr;
+    }
+
+    void load_attention() {
+        if (attention) return;
+        auto model = std::make_shared<Program>(*program, std::vector{Op::Qg, Op::QgOverlap, Op::Output});
+        GlimmerAneStats timings{};
+        model->load(cache_dir.c_str(), timings);
+        stats.compile_ms += timings.compile_ms;
+        stats.load_ms += timings.load_ms;
+        attention = std::move(model);
     }
 
     LamqBufRef wrap(LamqPtrView view, bool cache = false) {
@@ -1206,18 +1348,31 @@ struct Kernels {
     GlimmerAneContext &ane;
     Weight weights[3];
     Params base{};
-    LamqBufRef x, y;
+    LamqBufRef x, y, yg;
+    Op op;
+    GlimmerAneConcurrentGpuFn callback;
+    void *callback_ctx;
+    bool callback_failed = false;
+
+    void concurrent_work() {
+        if (!callback) return;
+        auto fn = callback;
+        callback = nullptr;
+        callback_failed = fn(callback_ctx) != 0;
+    }
     LamqBufRef packed[2], hidden;
     Submission *pass = nullptr;
 
-    Kernels(GlimmerAneContext &a, const GlimmerAneStqProj *proj, uint32_t f16, bool session)
-        : ane(a) {
-        base.h = a.cfg.hidden_size;
+    Kernels(GlimmerAneContext &a, const GlimmerAneStqProj *proj, uint32_t f16, bool session,
+            Op kind, GlimmerAneConcurrentGpuFn fn, void *data)
+        : ane(a), op(kind), callback(fn), callback_ctx(data) {
+        base.h = proj[0].k;
+        base.g = proj[0].n;
         base.flags = f16;
         base.rg = proj[0].rate;
-        base.ru = proj[1].rate;
-        base.rd = proj[2].rate;
-        for (unsigned j = 0; j < 3; ++j) {
+        if (projections(op) > 1) base.ru = proj[1].rate;
+        if (op == Op::Ffn) base.rd = proj[2].rate;
+        for (unsigned j = 0; j < projections(op); ++j) {
             const auto &p = proj[j];
             base.flags |= (p.suh_is_f32 | (p.svh_is_f32 << 1)) << (1 + 2 * j);
             auto name = "glimmer_ane_stq_unpack_" + to_string(p.rate);
@@ -1255,38 +1410,52 @@ struct Kernels {
 
     void pack(Params p, const Arena &sc, bool split) {
         auto &surfaces = ane.program->surfaces;
+        auto surface = [&](const string &name) { return at(surfaces.at(name).buffer); };
         auto b = ane.scratch;
-        auto surface = [&](const string &name) {
-            return at(split ? surfaces.at(name).buffer : ane.status);
-        };
+        auto dummy = at(ane.status);
         auto &[gate, up, down] = weights;
+        bool dual = op != Op::Output;
         if (ane.stats.retired) {
+            // Even a GPU-only call cannot borrow a surface after an ANE timeout.
             packed[0] = at(b, sc.packed);
-            packed[1] = advance(packed[0], sc.rows * p.h);
+            if (dual) packed[1] = advance(packed[0], sc.rows * p.h);
         } else {
-            packed[0] = at(surfaces.at("xg").buffer);
-            packed[1] = at(surfaces.at("xu").buffer);
+            packed[0] = surface(dual ? "xg" : "wd1");
+            if (dual) packed[1] = surface("xu");
         }
-        run("glimmer_ane_pack_x_dual", p, split ? p.stride : sc.rows, 1,
-            {x, gate.suh, up.suh, packed[0], packed[1], at(b, sc.scale[0]), at(b, sc.scale[1]),
-             surface("txg"), surface("txu")}, 512);
+        const bool ffn = split && op == Op::Ffn;
+        if (ffn) p.flags |= 512;
+        run(dual ? "glimmer_ane_pack_x_dual" : "glimmer_ane_pack_x_single", p, split ? p.stride : sc.rows, 1,
+            {x, gate.suh, dual ? up.suh : dummy, packed[0], dual ? packed[1] : dummy,
+             at(b, sc.scale[0]), at(b, sc.scale[1]), ffn ? surface("txg") : dummy, ffn ? surface("txu") : dummy}, 512);
         if (!split) {
             barrier();
             return;
         }
 
+        auto prefix = channels(op, p.stride);
+        if (op == Op::Output) {
+            p.width = prefix.total();
+            p.k = p.h;
+            unpack(0, p, surface("wd0"));
+            return;
+        }
         const auto a = ane.cfg.ane_channels;
-        p.start = p.g;
-        p.width = a;
-        p.stride = surfaces.at("svg").stride(p.m);
-        run("glimmer_ane_pack_diag", p, a / 128, 1,
-            {gate.svh, up.svh, down.suh, surface("svg"), surface("svu")});
+        if (ffn) {
+            p.start = p.g;
+            p.stride = surfaces.at("svg").stride(p.m);
+            run("glimmer_ane_pack_diag", p, a / 128, 1,
+                {gate.svh, up.svh, down.suh, surface("svg"), surface("svu")});
+        }
         for (p.k0 = 0; p.k0 < p.h; p.k0 += kSegment) {
             auto j = to_string(p.k0 / kSegment);
             p.k = std::min(kSegment, p.h - p.k0);
+            p.width = ffn ? a : prefix.cols[0];
             unpack(0, p, surface("wg" + j));
+            p.width = ffn ? a : prefix.cols[1];
             unpack(1, p, surface("wu" + j));
         }
+        if (!ffn) return;
         p.start = 0;
         p.width = p.h;
         for (uint32_t i = 0; i < a; i += kSegment) {
@@ -1341,17 +1510,54 @@ struct Kernels {
             unpack(2, p, wd);
             barrier();
             project("glimmer_ane_fused_down_64x128", p, sc,
-                    {hidden, wd, at(b, sc.dscale), weights[2].svh, y});
+                    {hidden, wd, at(b, sc.dscale), weights[2].svh, y, at(ane.status)});
+        }
+    }
+
+    // Reuse the NAX down epilogue for a linear projection. No activation or second reduction.
+    Params linear_params(Params p, unsigned j) const {
+        std::swap(p.g, p.h);
+        p.rd = j ? p.ru : p.rg;
+        p.flags |= ((p.flags >> (2 + 2 * j)) & 1) << 6;
+        return p;
+    }
+
+    void gpu_linear(Params p, const Arena &sc) {
+        Channels prefix = (p.flags & 128) ? channels(op, p.stride) : Channels{};
+        auto w = at(ane.scratch, sc.temp);
+        p.k = p.h;
+        bool used = false;
+        for (unsigned j = 0; j < projections(op); ++j) {
+            for (p.start = prefix.cols[j]; p.start < p.g; p.start += sc.down_width) {
+                if (used) barrier();
+                used = true;
+                p.width = std::min(sc.down_width, p.g - p.start);
+                unpack(j, p, w);
+                barrier();
+                project("glimmer_ane_fused_down_64x128", linear_params(p, j), sc,
+                        {packed[j], w, at(ane.scratch, sc.scale[j]), weights[j].svh, j ? yg : y, at(ane.status)});
+            }
         }
     }
 
     void gpu(Params p, const Arena &sc) {
+        if (op != Op::Ffn) return gpu_linear(p, sc);
         hidden = at(sc.borrow_hidden ? ane.program->surfaces.at("wg0").buffer : ane.scratch);
         gate_up(p, sc);
         down(p, sc);
     }
 
-    void join(Params p) {
+    void join(Params p, const Arena &sc) {
+        if (op != Op::Ffn) {
+            auto split = channels(op, p.stride);
+            auto partial = at(ane.program->surfaces.at("y").buffer);
+            for (unsigned j = 0; j < projections(op); ++j) {
+                run("glimmer_ane_finalize_cspace", linear_params(p, j), split.cols[j] / 128, (p.m + 15) / 16,
+                    {j ? yg : y, partial, weights[j].svh, at(ane.status), at(ane.scratch, sc.scale[j])});
+                partial = advance(partial, split.cols[j] * p.stride * 2);
+            }
+            return;
+        }
         run("glimmer_ane_join_cspace", p, p.h / 128, (p.m + 15) / 16,
             {y, at(ane.program->surfaces.at("y").buffer), weights[2].svh, at(ane.status)});
     }
@@ -1368,8 +1574,8 @@ bool run_chunk(Kernels &k, uint32_t m, bool split, const Arena &sc) {
     auto &stats = ane.stats;
     Params p = k.base;
     p.m = m;
-    p.g = split ? stats.gpu_channels : ane.cfg.inter_size;
-    p.stride = ane.program->functions.lower_bound(m)->first;
+    if (k.op == Op::Ffn) p.g = split ? stats.gpu_channels : ane.cfg.inter_size;
+    p.stride = std::max(128u, std::bit_ceil(m));
     if (split) p.flags |= 128 | (ane.cfg.fault_mode == 3 ? 256 : 0);
     if (ane.scratch.length < sc.bytes) {
         // Drop the previous chunk's strong references before growing the arena.
@@ -1385,7 +1591,8 @@ bool run_chunk(Kernels &k, uint32_t m, bool split, const Arena &sc) {
         k.pack(p, sc, false);
         k.gpu(p, sc);
         gpu.send();
-        if (!gpu.finish(stats.last_gpu_ms)) fail("GPU FFN failed");
+        k.concurrent_work();
+        if (!gpu.finish(stats.last_gpu_ms)) fail("GPU projection failed");
         return true;
     }
 
@@ -1398,14 +1605,20 @@ bool run_chunk(Kernels &k, uint32_t m, bool split, const Arena &sc) {
     ane.value = job->done;
     ane.last_job = job;
     pack.send(job->event, job->ready);
-    evaluate(job, ane.program, p.stride, ane.cfg.fault_mode, ane.service);
+    auto &model = k.op == Op::Ffn ? ane.program : ane.attention;
+    evaluate(job, model, k.op, p.stride, ane.cfg.fault_mode, ane.service);
 
     // Encode the independent GPU projection while Metal prepares the surfaces.
     Submission gpu(ane.metal, Submission::Split);
+    // Metal 4 can overlap consecutive submissions. Fence the packed inputs, never the ANE.
+    if (@available(macOS 26.0, *))
+        [(id<MTL4ComputeCommandEncoder>)gpu.enc4_obj barrierAfterQueueStages:MTLStageDispatch
+              beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     k.pass = &gpu;
     k.gpu(p, sc);
-    if (!pack.finish(stats.last_unpack_ms)) return retire(stats, "GPU packing failed");
     gpu.send();
+    k.concurrent_work();
+    if (!pack.finish(stats.last_unpack_ms)) return retire(stats, "GPU packing failed");
     const char *error = job->wait(stats, pack.result->finished);
     if (!gpu.finish(stats.last_gpu_ms)) return retire(stats, "GPU split command failed");
     if (error) return retire(stats, error);
@@ -1413,23 +1626,31 @@ bool run_chunk(Kernels &k, uint32_t m, bool split, const Arena &sc) {
 
     Submission join(ane.metal, Submission::Standalone);
     k.pass = &join;
-    k.join(p);
+    k.join(p, sc);
     join.send();
     if (!join.finish(stats.last_join_ms)) return retire(stats, "Metal join failed");
     if (*status) {
         ++stats.nonfinite_trips;
-        return retire(stats, "Non-finite ANE output");
+        return retire(stats, "Non-finite split output");
     }
     return true;
 }
 
-bool valid(const GlimmerAneConfig &cfg, const GlimmerAneStqProj *proj) {
+bool valid(const GlimmerAneConfig &cfg, const GlimmerAneStqProj *proj, Op op) {
     if (!proj) return false;
-    for (unsigned i = 0; i < 3; ++i) {
+    // Attention reuses two complete 4096-column down surfaces.
+    if (op != Op::Ffn && (cfg.hidden_size != kHidden || cfg.ane_channels < 2 * kSegment)) return false;
+    for (unsigned i = 0; i < projections(op); ++i) {
+        uint32_t k = i == 2 ? cfg.inter_size : cfg.hidden_size;
+        uint32_t n = i == 2 ? cfg.hidden_size : cfg.inter_size;
+        if (paired(op)) n = kAttention;
+        if (op == Op::Output) {
+            k = kAttention;
+            n = kHidden;
+        }
         auto &p = proj[i];
         if (p.rate < 32 || p.rate > 64 || p.rate % 8 || p.suh_is_f32 > 1 || p.svh_is_f32 > 1 ||
-            p.k != p.din || p.n != p.dout || p.k != (i == 2 ? cfg.inter_size : cfg.hidden_size) ||
-            p.n != (i == 2 ? cfg.hidden_size : cfg.inter_size) ||
+            p.k != p.din || p.n != p.dout || p.k != k || p.n != n ||
             !p.trellis.ptr || !p.suh.ptr || !p.svh.ptr || (p.trellis.ptr & 3) ||
             p.trellis.nbytes != uint64_t(p.k) * p.n * p.rate / 128 ||
             p.suh.ptr % (p.suh_is_f32 ? 4 : 2) || p.svh.ptr % (p.svh_is_f32 ? 4 : 2) ||
@@ -1439,18 +1660,33 @@ bool valid(const GlimmerAneConfig &cfg, const GlimmerAneStqProj *proj) {
     return true;
 }
 
+bool overlap(uint64_t a, uint64_t len_a, uint64_t b, uint64_t len_b) {
+    return a <= b ? b - a < len_a : a - b < len_b;
+}
+
 int submit(GlimmerAneContext &ane, const GlimmerAneStqProj *proj, LamqBufRef x, LamqBufRef y,
-           uint32_t m, uint32_t f16, bool session, bool gpu_only) {
-    double start = now_ms();
-    const size_t pitch = ane.cfg.hidden_size * 2;
-    if (!m || f16 > 1 || !x.buf || !y.buf || x.length < m * pitch || y.length < m * pitch ||
-        (x.offset | y.offset) % 2 || x.buf.device != ane.metal->device || y.buf.device != ane.metal->device)
-        return -1;
-    if (x.buf == y.buf && x.offset < y.offset + m * pitch && y.offset < x.offset + m * pitch) return -1;
-    Kernels k(ane, proj, f16, session);
+           uint32_t m, uint32_t f16, bool session, bool gpu_only, Op op,
+           LamqBufRef yg = {}, GlimmerAneConcurrentGpuFn fn = nullptr, void *data = nullptr) {
+    const size_t x_pitch = proj[0].k * 2, y_pitch = (op == Op::Ffn ? proj[0].k : proj[0].n) * 2;
+    auto fits = [&](const LamqBufRef &b, size_t pitch) {
+        return b.buf && b.length >= pitch * m && !(b.offset & 1) && b.buf.device == ane.metal->device;
+    };
+    auto aliases = [&](const LamqBufRef &a, size_t pitch, const LamqBufRef &b) {
+        return a.buf == b.buf && overlap(a.offset, pitch * m, b.offset, y_pitch * m);
+    };
+    if (!m || f16 > 1 || !fits(x, x_pitch) || !fits(y, y_pitch) || aliases(x, x_pitch, y)) return -1;
+    if (paired(op) && (!fits(yg, y_pitch) || aliases(x, x_pitch, yg) || aliases(y, y_pitch, yg))) return -1;
     auto &s = ane.stats;
-    // An exception after pack submission must not expose the surfaces to the next call.
     if (ane.last_job && !s.retired) retire(s, "Unfinished ANE request");
+    if (op != Op::Ffn && !gpu_only && !s.retired) {
+        try {
+            checked([&] { ane.load_attention(); });
+        } catch (const std::exception &e) {
+            retire(s, e.what());
+        }
+    }
+    double start = now_ms();
+    Kernels k(ane, proj, f16, session, op, fn, data);
     s.last_ane_ms = s.last_unpack_ms = s.last_gpu_ms = s.last_join_ms = 0;
     auto run = [&](bool split) {
         const auto g = split ? s.gpu_channels : ane.cfg.inter_size;
@@ -1459,11 +1695,13 @@ int submit(GlimmerAneContext &ane, const GlimmerAneStqProj *proj, LamqBufRef x, 
         const size_t idle = path == Path::Gpu ? ane.program->surfaces.at("wg0").buffer.length : 0;
         for (uint32_t row = 0; row < m;) {
             @autoreleasepool {
-                k.x = advance(x, row * pitch);
-                k.y = advance(y, row * pitch);
+                k.x = advance(x, row * x_pitch);
+                k.y = advance(y, row * y_pitch);
+                if (paired(op)) k.yg = advance(yg, row * y_pitch);
                 uint32_t count = std::min(ane.cfg.max_rows, m - row);
                 for (;;) {
-                    Arena sc(count, ane.cfg.hidden_size, g, path, idle, k.y.offset);
+                    auto sc = op == Op::Ffn ? Arena(count, ane.cfg.hidden_size, g, path, idle, k.y.offset)
+                                            : Arena(count, op, path);
                     if (sc.bytes <= limit) {
                         if (!run_chunk(k, count, split, sc)) return false;
                         row += count;
@@ -1477,14 +1715,15 @@ int submit(GlimmerAneContext &ane, const GlimmerAneStqProj *proj, LamqBufRef x, 
         }
         return true;
     };
-    if (!gpu_only && !s.retired && run(true)) ++s.dispatches_served;
-    else {
+    if (!gpu_only && !s.retired && run(true)) {
+        if (!k.callback_failed) ++s.dispatches_served;
+    } else {
         // Rewrite every row, including earlier successful buckets, on any split fault.
         if (!gpu_only) ++s.fallback_count;
         run(false);
     }
     s.last_total_ms = now_ms() - start;
-    return 0;
+    return k.callback_failed ? -3 : 0;
 }
 
 LamqBufRef activation(GlimmerAneContext &ane, GlimmerAneActivation a) {
@@ -1498,17 +1737,24 @@ LamqBufRef activation(GlimmerAneContext &ane, GlimmerAneActivation a) {
 }
 
 int dispatch(GlimmerAneContext *ane, const GlimmerAneStqProj *p, GlimmerAneActivation x,
-             GlimmerAneActivation y, uint32_t m, uint32_t f16, bool session, bool gpu_only) {
-    if (!ane || !x.view.ptr || !y.view.ptr || !m) return -1;
+             GlimmerAneActivation y, uint32_t m, uint32_t f16, bool session, bool gpu_only,
+             Op op = Op::Ffn, GlimmerAneActivation yg = {}, GlimmerAneConcurrentGpuFn fn = nullptr,
+             void *data = nullptr) {
+    if (!ane || !x.view.ptr || !y.view.ptr || !m || f16 > 1) return -1;
     @autoreleasepool {
         try {
             std::lock_guard guard(ane->mu);
-            if (!valid(ane->cfg, p)) return -1;
-            auto bytes = uint64_t(m) * ane->cfg.hidden_size * 2;
-            auto distance = std::max(x.view.ptr, y.view.ptr) - std::min(x.view.ptr, y.view.ptr);
-            if (distance < bytes || x.view.nbytes < bytes || y.view.nbytes < bytes) return -1;
+            if (!valid(ane->cfg, p, op)) return -1;
+            auto xb = uint64_t(m) * p->k * 2, yb = uint64_t(m) * (op == Op::Ffn ? p->k : p->n) * 2;
+            auto fits = [&](LamqPtrView v) {
+                return v.ptr && v.nbytes >= yb && !overlap(x.view.ptr, xb, v.ptr, yb);
+            };
+            if (x.view.nbytes < xb || !fits(y.view) ||
+                (paired(op) && (!fits(yg.view) || overlap(y.view.ptr, yb, yg.view.ptr, yb)))) return -1;
             return checked([&] {
-                return submit(*ane, p, activation(*ane, x), activation(*ane, y), m, f16, session, gpu_only);
+                auto g = paired(op) ? activation(*ane, yg) : LamqBufRef{};
+                return submit(*ane, p, activation(*ane, x), activation(*ane, y), m, f16, session, gpu_only,
+                              op, g, fn, data);
             });
         } catch (...) { return -2; }
     }
@@ -1526,21 +1772,47 @@ int glimmer_ane_mlp_stq_gpu_only(GlimmerAneContext *ane, const GlimmerAneStqProj
     return dispatch(ane, p, x, y, m, f16, session, true);
 }
 
-int glimmer_ane_prefill_hook(LamqMetalContext *ctx, const void *opaque,
-                             const GlimmerAnePrefillArgs *args, void *user_data) {
+int glimmer_ane_attn_qg_stq(GlimmerAneContext *ane, const GlimmerAneStqProj p[2],
+                            GlimmerAneActivation x, GlimmerAneActivation yq, GlimmerAneActivation yg,
+                            uint32_t m, uint32_t f16, uint32_t session,
+                            GlimmerAneConcurrentGpuFn fn, void *data) {
+    return dispatch(ane, p, x, yq, m, f16, session, false, fn ? Op::QgOverlap : Op::Qg, yg, fn, data);
+}
+
+int glimmer_ane_attn_qg_stq_gpu_only(GlimmerAneContext *ane, const GlimmerAneStqProj p[2],
+                                     GlimmerAneActivation x, GlimmerAneActivation yq, GlimmerAneActivation yg,
+                                     uint32_t m, uint32_t f16, uint32_t session,
+                                     GlimmerAneConcurrentGpuFn fn, void *data) {
+    return dispatch(ane, p, x, yq, m, f16, session, true, Op::Qg, yg, fn, data);
+}
+
+int glimmer_ane_linear_stq(GlimmerAneContext *ane, const GlimmerAneStqProj *p,
+                           GlimmerAneActivation x, GlimmerAneActivation y,
+                           uint32_t m, uint32_t f16, uint32_t session) {
+    return dispatch(ane, p, x, y, m, f16, session, false, Op::Output);
+}
+
+int glimmer_ane_linear_stq_gpu_only(GlimmerAneContext *ane, const GlimmerAneStqProj *p,
+                                    GlimmerAneActivation x, GlimmerAneActivation y,
+                                    uint32_t m, uint32_t f16, uint32_t session) {
+    return dispatch(ane, p, x, y, m, f16, session, true, Op::Output);
+}
+
+namespace {
+template<class Args>
+int prefill_hook(LamqMetalContext *ctx, const void *opaque, const Args *args, void *user_data, Op op) {
     auto ane = static_cast<GlimmerAneContext *>(user_data);
     if (!ane || !args) return -1;
     @autoreleasepool {
         try {
             // The sibling may already hold ctx->mu. Use only our own queue and mappings.
             std::lock_guard lock(ane->mu);
-            if (ane->stats.retired || !opaque || args->count != 3 || !args->m || ane->prefer_native(args->m) ||
-                args->hidden_size != ane->cfg.hidden_size || args->inter_size != ane->cfg.inter_size ||
+            if (ane->stats.retired || !opaque || args->count != projections(op) || !args->m ||
                 args->x_is_f16 > 1 || args->flags & ~GLIMMER_ANE_PREFILL_FLAG_PROBE_ONLY ||
                 (ane->stride != 96 && ane->stride != 112)) return 1;
+            GlimmerProjection proj{};
             GlimmerAneStqProj p[3];
-            for (unsigned j = 0; j < 3; ++j) {
-                GlimmerProjection proj{};
+            for (unsigned j = 0; j < args->count; ++j) {
                 memcpy(&proj, static_cast<const char *>(opaque) + size_t(j) * ane->stride,
                        offsetof(GlimmerProjection, second) + sizeof(LamqPtrView));
                 auto &c = proj.cfg;
@@ -1548,12 +1820,35 @@ int glimmer_ane_prefill_hook(LamqMetalContext *ctx, const void *opaque,
                 p[j] = {c.kind, c.k, c.n, c.din, c.dout, c.suh_is_f32, c.svh_is_f32, c.file_mask,
                         proj.weights, proj.first, proj.second};
             }
-            if (!valid(ane->cfg, p)) return 1;
+            if (!valid(ane->cfg, p, op)) return 1;
+            GlimmerAneConcurrentGpuFn fn = nullptr;
+            void *data = nullptr;
+            if constexpr (std::is_same_v<Args, GlimmerAnePrefillArgs>) {
+                if (ane->prefer_native(op, args->m) || args->hidden_size != ane->cfg.hidden_size ||
+                    args->inter_size != ane->cfg.inter_size) return 1;
+            } else {
+                if (args->k != p[0].k || args->n != p[0].n) return 1;
+                fn = args->gpu_concurrent_fn;
+                data = args->gpu_concurrent_ctx;
+                if (fn) {
+                    if (!paired(op)) return 1;
+                    op = Op::QgOverlap;
+                }
+                if (ane->prefer_native(op, args->m)) return 1;
+            }
             if (args->flags & GLIMMER_ANE_PREFILL_FLAG_PROBE_ONLY) return 0;
             if (!ctx || !args->x_mtl_buf || !args->y_mtl_buf) return -1;
             return checked([&] {
                 Buffer x = (__bridge Buffer)args->x_mtl_buf, y = (__bridge Buffer)args->y_mtl_buf;
                 if (args->x_offset > x.length || args->y_offset > y.length) return -1;
+                LamqBufRef yg{};
+                if constexpr (std::is_same_v<Args, GlimmerAnePrefillAttnArgs>) {
+                    if (paired(op)) {
+                        Buffer g = (__bridge Buffer)args->yg_mtl_buf;
+                        if (!g || args->yg_offset > g.length) return -1;
+                        yg = at(g, args->yg_offset);
+                    }
+                }
                 Event sync = (__bridge Event)args->sync_event;
                 if (args->wait_value == UINT64_MAX || (args->wait_value && !sync)) return 1;
                 if (args->wait_value && ![sync waitUntilSignaledValue:args->wait_value timeoutMS:ane->cfg.watchdog_ms]) {
@@ -1562,9 +1857,9 @@ int glimmer_ane_prefill_hook(LamqMetalContext *ctx, const void *opaque,
                     return 1;
                 }
                 int rc = submit(*ane, p, at(x, args->x_offset), at(y, args->y_offset),
-                                args->m, args->x_is_f16, false, false);
+                                args->m, args->x_is_f16, false, false, op, yg, fn, data);
                 if (!rc && args->signal_value) {
-                    // submit is synchronous. Signal only after a possible full GPU replay.
+                    // Signal only after a possible full GPU replay.
                     uint64_t signal = sync ? args->wait_value + 1 : 0;
                     if (sync && sync.signaledValue < signal) sync.signaledValue = signal;
                     *args->signal_value = signal;
@@ -1573,4 +1868,28 @@ int glimmer_ane_prefill_hook(LamqMetalContext *ctx, const void *opaque,
             });
         } catch (...) { return -2; }
     }
+}
+} // namespace
+
+int glimmer_ane_prefill_hook(LamqMetalContext *ctx, const void *opaque,
+                             const GlimmerAnePrefillArgs *args, void *user_data) {
+    return prefill_hook(ctx, opaque, args, user_data, Op::Ffn);
+}
+
+int glimmer_ane_prefill_qg_hook(LamqMetalContext *ctx, const void *opaque,
+                                const GlimmerAnePrefillAttnArgs *args, void *user_data) {
+    return prefill_hook(ctx, opaque, args, user_data, Op::Qg);
+}
+
+int glimmer_ane_prefill_linear_hook(LamqMetalContext *ctx, const void *opaque,
+                                    const GlimmerAnePrefillAttnArgs *args, void *user_data) {
+    return prefill_hook(ctx, opaque, args, user_data, Op::Output);
+}
+
+void *glimmer_ane_prefill_qg_hook_ptr(void) {
+    return reinterpret_cast<void *>(&glimmer_ane_prefill_qg_hook);
+}
+
+void *glimmer_ane_prefill_linear_hook_ptr(void) {
+    return reinterpret_cast<void *>(&glimmer_ane_prefill_linear_hook);
 }
