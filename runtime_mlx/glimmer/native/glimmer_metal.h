@@ -150,6 +150,7 @@ typedef struct {
  * Engine Lifecycle & Execution C-ABI
  * ========================================================================= */
 
+/* Include glimmer_metal.mm in the archive key for the embedded M6 decode kernels. */
 GlimmerNativeEngine *glimmer_engine_create(
     const char *archive_path,
     const char *common_metal_src,

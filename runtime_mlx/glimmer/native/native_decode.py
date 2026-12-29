@@ -697,6 +697,11 @@ class GlimmerNativeDecodeEngine:
         h = hashlib.sha256(b"v41")
         h.update(common_src)
         h.update(glimmer_src)
+        # The M6 decode and DFlash-2 libraries are embedded in the Objective-C++ translation units.
+        h.update((GLIMMER_NATIVE_DIR / "glimmer_metal.mm").read_bytes())
+        df2_mm = GLIMMER_NATIVE_DIR / "glimmer_dflash2_metal.mm"
+        if df2_mm.is_file():
+            h.update(df2_mm.read_bytes())
         arch_path = cache_dir() / f"metal_glimmer_{h.hexdigest()[:12]}.metallib"
 
         err = ctypes.create_string_buffer(4096)

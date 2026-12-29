@@ -370,6 +370,1246 @@ struct GlimmerEnvPlan {
 };
 
 // Keep the shared context's pipeline names and archive, but select MSL per library.
+// Glimmer decode specialisations for the base M6. Other devices use
+// the common pipelines, including the padded and prefill entry points.
+static constexpr char m6_decode_source[] = R"M6(
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+
+// Sushi STQ PAIR1 (Theinruj Toranavikrai, MIT). Each 16-column half
+// has its own circular bitstream, including the first pair of every tile.
+template<uint N> struct M6Pair;
+#define M6_PAIR(N, MULT, ROT, M0, M1) \
+template<> struct M6Pair<N> { \
+    static inline half2 decode(uint bits) { \
+        const uint p = (bits & 0xffffu) * MULT; \
+        const half2 a = as_type<half2>(p & M0); \
+        const half2 b = as_type<half2>(rotate(p, ROT) & M1); \
+        return half2(a.x + a.y, b.x + b.y); \
+    } \
+};
+M6_PAIR(32, 0x3B22BE15u,  3u, 0x8ED78C13u, 0x8ECE8C03u)
+M6_PAIR(40, 0x46C63E17u, 19u, 0x8F9A8E6Eu, 0x8E258FFEu)
+M6_PAIR(48, 0xF75D60FFu, 19u, 0x8E6E8F9Au, 0x8E258FFEu)
+M6_PAIR(56, 0x82439F67u, 19u, 0x8E6E8F9Au, 0x8E258FAEu)
+M6_PAIR(64, 0xE2C7FC0Du, 19u, 0x8F408FA0u, 0x8F118FC9u)
+#undef M6_PAIR
+
+inline float4 m6_fwht(float4 v, uint lane) {
+    v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(v.xy + v.zw, v.xy - v.zw);
+    #pragma unroll
+    for (uint s = 1; s < 32; s <<= 1) {
+        const float4 p = simd_shuffle_xor(v, ushort(s));
+        v = (lane & s) ? p - v : v + p;
+    }
+    return v * 0.08838834764831845f;
+}
+
+template<uint N>
+struct M6Window {
+    static constexpr constant uint W = N / 2;
+    uint last, prev, sh;
+    M6Window(uint l) {
+        const uint end = (l + 1) * W;
+        last = (end - 1) >> 5;
+        prev = last ? last - 1 : W - 1;
+        sh = (-end) & 31;
+    }
+
+    inline void read(const device uint* w, bool gemv, thread half2* pairs) const {
+        // Adjacent words stay inside the circular half. A wider burst
+        // needs two extra cross-lane exchanges per half on this GPU.
+        const uint a = w[last];
+        const uint b = w[prev];
+        const uint lo = (a >> sh) | ((b << 1) << (31 - sh));
+        uint hi = lo >> (N / 4);
+        if constexpr (N > 40) hi |= (b >> sh) << (32 - N / 4);
+        if constexpr (N == 56) {
+            // The 37th bit belongs to the previous lane's predecessor.
+            // PAIR1 lane 6 maps to lane 5 via XOR 3, or XOR 9 in MPP order.
+            const uint c = simd_shuffle_xor(b, ushort(gemv ? 3 : 9));
+            hi |= sh == 28 ? (c & 1) << 22 : 0;
+        }
+        pairs[0] = M6Pair<N>::decode(hi >> (N / 8));
+        pairs[1] = M6Pair<N>::decode(hi);
+        pairs[2] = M6Pair<N>::decode(lo >> (N / 8));
+        pairs[3] = M6Pair<N>::decode(lo);
+    }
+};
+
+template<uint N, uint S, uint BM>
+inline void m6_stq(const device void* x, const device uint* trellis, const device void* svh,
+                   device bfloat4* out, constant uint* cfg, uint tg, uint sg, uint lane,
+                   threadgroup float4* partial) {
+    using Win = M6Window<N>;
+    constexpr uint KT = 2;
+    const uint q = sg / S, sp = sg % S;
+    const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint fn = ((lane >> 2) & 2) | (lane & 1);
+    const Win pos(BM == 1 ? lane : fm * 4 + fn);
+    const uint it = cfg[3], count = it / S, start = sp * count;
+    const device uint* w = trellis + ((tg * 4 + q) * it + start) * N;
+
+    using namespace mpp::tensor_ops;
+    // MPP requires at least 16 rows with two cooperative inputs.
+    // Zero the high panel and omit its reduction for eight-row batches.
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true,
+                                             matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using left_t = decltype(op.template get_left_input_cooperative_tensor<half, half, float>());
+    using right_t = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
+    auto acc = op.template get_destination_cooperative_tensor<left_t, right_t, float>();
+    float4 sum = 0;
+    if constexpr (BM != 1) {
+        #pragma unroll
+        for (uint j = 0; j < 16; ++j) acc[j] = 0.0f;
+    }
+    const device float2* xv = (const device float2*)x + start * 8 + (lane & 3);
+    const device half4* xp = (const device half4*)x + start * 64 + lane * 2;
+    for (uint i = 0; i < count; i += KT, w += KT * N) {
+        left_t a;
+        right_t b;
+        #pragma unroll
+        for (uint t = 0; t < 2; ++t) {
+            half2 pair[8];
+            pos.read(w + t * N, BM == 1, pair);
+            pos.read(w + t * N + Win::W, BM == 1, pair + 4);
+            if constexpr (BM == 1) {
+                const float2 x0 = xv[(i + t) * 8], x1 = xv[(i + t) * 8 + 4];
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    sum[j] += dot(x0, float2(pair[2*j])) + dot(x1, float2(pair[2*j+1]));
+            } else {
+                #pragma unroll
+                for (uint j = 0; j < 8; ++j) {
+                    b[16*t + 2*j] = pair[j].x;
+                    b[16*t + 2*j + 1] = pair[j].y;
+                }
+                #pragma unroll
+                for (uint p = 0; p < 2; ++p) {
+                    const half4 v = p < BM / 8 ? xp[(i + t)*64 + p] : half4(0);
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j) a[t*8 + p*4 + j] = v[j];
+                }
+            }
+        }
+        if constexpr (BM != 1) op.run(a, b, acc);
+    }
+    if constexpr (BM == 1) {
+        sum = quad_sum(sum);
+        if (!(lane & 3)) {
+            threadgroup float* dst = (threadgroup float*)partial + sp*128 + q*32 + lane/4;
+            dst[0] = sum.x;
+            dst[8] = sum.y;
+            dst[16] = sum.z;
+            dst[24] = sum.w;
+        }
+    } else {
+        #pragma unroll
+        for (uint j = 0; j < BM / 4; ++j) {
+            const uint row = fm + (j % (BM/8)) * 8;
+            const uint col = q*8 + fn + (j / (BM/8)) * 4;
+            const uint e = BM == 8 ? 8*j : 4*j;
+            partial[(sp*BM + row)*32 + col] = float4(acc[e], acc[e+1], acc[e+2], acc[e+3]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint col = tg * 32 + lane;
+    const float4 scale = cfg[5] & 2 ? ((const device float4*)svh)[col] :
+                                      float4(((const device half4*)svh)[col]);
+    for (uint r = sg; r < cfg[0]; r += 4*S) {
+        float4 v = partial[r * 32 + lane];
+        #pragma unroll
+        for (uint s = 1; s < S; ++s) v += partial[(s*BM + r)*32 + lane];
+        out[r * (cfg[2]/4) + col] = bfloat4(m6_fwht(v, lane) * (4096.0f * scale));
+    }
+}
+
+#define M6_STQ(N, S, BM) \
+kernel void m6_stq_##N##_s##S##_m##BM( \
+    const device void* x [[buffer(0)]], const device uint* w [[buffer(1)]], \
+    const device void* svh [[buffer(2)]], device bfloat4* y [[buffer(3)]], \
+    constant uint* cfg [[buffer(4)]], uint tg [[threadgroup_position_in_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]] \
+) { \
+    threadgroup float4 partial[S * BM * 32]; \
+    m6_stq<N,S,BM>(x, w, svh, y, cfg, tg, sg, lane, partial); \
+}
+M6_STQ(32, 4, 8)
+M6_STQ(32, 4, 16)
+M6_STQ(40, 4, 8)
+M6_STQ(40, 4, 16)
+M6_STQ(48, 4, 8)
+M6_STQ(48, 4, 16)
+M6_STQ(56, 4, 1)
+M6_STQ(56, 4, 8)
+M6_STQ(56, 4, 16)
+M6_STQ(64, 4, 1)
+#undef M6_STQ
+
+// 3-way grid K-split for M=6656, K=19968 down_proj: 52 * 3 = 156 = 13 * 12 M6 cores!
+template<uint N, uint S, uint BM>
+inline void m6_stq_split3(const device void* x, const device uint* trellis,
+                          device float4* partial_out, constant uint* cfg,
+                          uint2 tg, uint sg, uint lane, threadgroup float4* partial) {
+    using Win = M6Window<N>;
+    constexpr uint KT = 2;
+    const uint q = sg / S, sp = sg % S;
+    const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint fn = ((lane >> 2) & 2) | (lane & 1);
+    const Win pos(BM == 1 ? lane : fm * 4 + fn);
+    const uint it = cfg[3], chunk_it = it / 3u, count = chunk_it / S;
+    const uint start = tg.y * chunk_it + sp * count;
+    const device uint* w = trellis + ((tg.x * 4 + q) * it + start) * N;
+
+    using namespace mpp::tensor_ops;
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true,
+                                             matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using left_t = decltype(op.template get_left_input_cooperative_tensor<half, half, float>());
+    using right_t = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
+    auto acc = op.template get_destination_cooperative_tensor<left_t, right_t, float>();
+    float4 sum = 0;
+    if constexpr (BM != 1) {
+        #pragma unroll
+        for (uint j = 0; j < 16; ++j) acc[j] = 0.0f;
+    }
+    const device float2* xv = (const device float2*)x + start * 8 + (lane & 3);
+    const device half4* xp = (const device half4*)x + start * 64 + lane * 2;
+    for (uint i = 0; i < count; i += KT, w += KT * N) {
+        left_t a;
+        right_t b;
+        #pragma unroll
+        for (uint t = 0; t < 2; ++t) {
+            half2 pair[8];
+            pos.read(w + t * N, BM == 1, pair);
+            pos.read(w + t * N + Win::W, BM == 1, pair + 4);
+            if constexpr (BM == 1) {
+                const float2 x0 = xv[(i + t) * 8], x1 = xv[(i + t) * 8 + 4];
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    sum[j] += dot(x0, float2(pair[2*j])) + dot(x1, float2(pair[2*j+1]));
+            } else {
+                #pragma unroll
+                for (uint j = 0; j < 8; ++j) {
+                    b[16*t + 2*j] = pair[j].x;
+                    b[16*t + 2*j + 1] = pair[j].y;
+                }
+                #pragma unroll
+                for (uint p = 0; p < 2; ++p) {
+                    const half4 v = p < BM / 8 ? xp[(i + t)*64 + p] : half4(0);
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j) a[t*8 + p*4 + j] = v[j];
+                }
+            }
+        }
+        if constexpr (BM != 1) op.run(a, b, acc);
+    }
+    if constexpr (BM == 1) {
+        sum = quad_sum(sum);
+        if (!(lane & 3)) {
+            threadgroup float* dst = (threadgroup float*)partial + sp*128 + q*32 + lane/4;
+            dst[0] = sum.x; dst[8] = sum.y; dst[16] = sum.z; dst[24] = sum.w;
+        }
+    } else {
+        #pragma unroll
+        for (uint j = 0; j < BM / 4; ++j) {
+            const uint row = fm + (j % (BM/8)) * 8;
+            const uint col = q*8 + fn + (j / (BM/8)) * 4;
+            const uint e = BM == 8 ? 8*j : 4*j;
+            partial[(sp*BM + row)*32 + col] = float4(acc[e], acc[e+1], acc[e+2], acc[e+3]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint col = tg.x * 32 + lane;
+    const uint stride4 = cfg[2] / 4u;
+    const uint chunk_off = tg.y * cfg[0] * stride4;
+    for (uint r = sg; r < cfg[0]; r += 4*S) {
+        float4 v = partial[r * 32 + lane];
+        #pragma unroll
+        for (uint s = 1; s < S; ++s) v += partial[(s*BM + r)*32 + lane];
+        partial_out[chunk_off + r * stride4 + col] = v;
+    }
+}
+
+#define M6_STQ_S3(N, S, BM) \
+kernel void m6_stq_s3_##S##_##N##_m##BM( \
+    const device void* x [[buffer(0)]], const device uint* w [[buffer(1)]], \
+    device float4* partial_out [[buffer(2)]], constant uint* cfg [[buffer(3)]], \
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]] \
+) { \
+    threadgroup float4 partial[S * BM * 32]; \
+    m6_stq_split3<N, S, BM>(x, w, partial_out, cfg, tg, sg, lane, partial); \
+}
+M6_STQ_S3(40, 4, 1)
+M6_STQ_S3(40, 4, 8)
+M6_STQ_S3(40, 4, 16)
+M6_STQ_S3(48, 4, 1)
+M6_STQ_S3(48, 4, 8)
+M6_STQ_S3(48, 4, 16)
+#undef M6_STQ_S3
+
+kernel void m6_stq_reduce3_fwht_bf16(
+    const device float4* partial [[buffer(0)]], const device void* svh [[buffer(1)]],
+    device bfloat4* out [[buffer(2)]], constant uint* cfg [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint r = tg.y;
+    if (r >= cfg[0]) return;
+    const uint stride4 = cfg[2] / 4u;
+    const uint col = tg.x * 32u + lane;
+    const uint plane = cfg[0] * stride4;
+    const uint idx = r * stride4 + col;
+    float4 v = partial[idx] + partial[plane + idx] + partial[2u * plane + idx];
+    const float4 scale = cfg[5] & 2u ? ((const device float4*)svh)[col] :
+                                       float4(((const device half4*)svh)[col]);
+    out[idx] = bfloat4(m6_fwht(v, lane) * (4096.0f * scale));
+}
+
+// Decode rotations share the 128-element block across one SIMD group.
+// i counts groups of four features. Each active row owns two disjoint
+// half2 stores per lane in the existing [IT, 256] NAX input layout.
+inline void m6_rotate_pack(float4 x, const device half4* suh, device void* out,
+                           bool gemv, uint row, uint i, uint lane) {
+    const float4 v = m6_fwht(x * float4(suh[i]), lane);
+    if (gemv) {
+        ((device float4*)out)[i] = v;
+    } else {
+        const uint base = (i >> 2u) * 128u + (row & 4u) * 16u + (i & 1u) * 32u
+                        + (row & 3u) * 8u + (row >> 3u) * 2u + ((i >> 1u) & 1u);
+        ((device half2*)out)[base] = half2(v.xy);
+        ((device half2*)out)[base + 4u] = half2(v.zw);
+    }
+}
+
+struct M6NormPack {
+    uint D, w1_type, w2_type, flags;
+    float eps1, eps2;
+    uint tap_start, tap_stride;
+};
+
+inline float m6_inverse(float sum, uint D, float eps, threadgroup float* red, uint sg, uint lane) {
+    sum = simd_sum(sum);
+    if (!lane) red[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) total += red[i];
+    return precise::rsqrt(total / float(D) + eps);
+}
+
+// Preserve both BF16 roundings and the reduction order of glimmer_add_rms_res_rms_bf16.
+// Each SIMD group processes six or seven whole 128-feature blocks.
+kernel void m6_add_rms_res_rms_stq_pack2(
+    const device bfloat4* x [[buffer(0)]],
+    device bfloat4* residual [[buffer(1)]],
+    const device bfloat4* w1 [[buffer(2)]],
+    const device bfloat4* w2 [[buffer(3)]],
+    device bfloat4* norm [[buffer(4)]],
+    device bfloat4* tap [[buffer(5)]],
+    const device half4* suh_a [[buffer(6)]],
+    const device half4* suh_b [[buffer(7)]],
+    device void* out_a [[buffer(8)]],
+    device void* out_b [[buffer(9)]],
+    constant M6NormPack& p [[buffer(10)]],
+    const device void* svh [[buffer(11)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint D = 6656u, width = D / 4u;
+    const uint off = row * width;
+    const uint plane = p.w1_type * width;
+    const uint tap_off = (p.tap_start + row * p.tap_stride) * width;
+    threadgroup float red1[8], red2[8];
+    bfloat4 reg[7];
+    float ss = 0.0f;
+    #pragma unroll
+    for (uint j = 0u; j < 7u; ++j) {
+        const uint i = tid + j * 256u;
+        if (i < width) {
+            if (p.flags & 16u) {
+                const device float4* p4 = (const device float4*)x;
+                const uint idx = off + i;
+                const float4 v = p4[idx] + p4[plane + idx] + p4[2u * plane + idx];
+                const float4 sc = (p.flags & 32u) ? ((const device float4*)svh)[i]
+                                                  : float4(((const device half4*)svh)[i]);
+                reg[j] = bfloat4(m6_fwht(v, lane) * (4096.0f * sc));
+            } else {
+                reg[j] = x[off + i];
+            }
+            ss += dot(float4(reg[j]), float4(reg[j]));
+        }
+    }
+    // Layer zero only needs the input norm. Other rows first update the residual.
+    if (!(p.flags & 1u)) {
+        const float inv1 = m6_inverse(ss, D, p.eps1, red1, sg, lane);
+        ss = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 7u; ++j) {
+            const uint i = tid + j * 256u;
+            if (i < width) {
+                const float4 y = float4(reg[j]) * inv1 * (float4(w1[i]) + 1.0f);
+                const bfloat4 r = bfloat4(y + float4(residual[off + i]));
+                residual[off + i] = r;
+                if (p.flags & 2u) tap[tap_off + i] = r;
+                reg[j] = r;
+                ss += dot(float4(r), float4(r));
+            }
+        }
+    }
+    const float inv2 = m6_inverse(ss, D, p.eps2, red2, sg, lane);
+    #pragma unroll
+    for (uint j = 0u; j < 7u; ++j) {
+        const uint i = tid + j * 256u;
+        if (i < width) {
+            const bfloat4 v = bfloat4(float4(reg[j]) * inv2 * (float4(w2[i]) + 1.0f));
+            if (p.flags & 4u) norm[off + i] = v;
+            m6_rotate_pack(float4(v), suh_a, out_a, p.flags & 8u, row, i, lane);
+            m6_rotate_pack(float4(v), suh_b, out_b, p.flags & 8u, row, i, lane);
+        }
+    }
+}
+
+struct M6MergePack {
+    uint T, heads, splits, gate_stride, gate_off;
+};
+
+kernel void m6_sdpa_merge_gate_stq_pack(
+    const device float4* partial [[buffer(0)]],
+    const device float* lse [[buffer(1)]],
+    const device bfloat4* gate [[buffer(2)]],
+    device void* out [[buffer(3)]],
+    constant M6MergePack& p [[buffer(4)]],
+    const device half4* suh [[buffer(5)]],
+    uint block [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint t = block / p.heads;
+    const uint h = block % p.heads;
+    const uint row = h * p.T + t;
+    const uint stride = p.heads * p.T;
+    const uint n = p.splits;
+    const float x0 = lane < n ? lse[lane * stride + row] : -1e38f;
+    const float x1 = lane + 32u < n ? lse[(lane + 32u) * stride + row] : -1e38f;
+    const float peak = simd_max(max(x0, x1));
+    const float w0 = x0 > -1e30f ? fast::exp2(x0 - peak) : 0.0f;
+    const float w1 = x1 > -1e30f ? fast::exp2(x1 - peak) : 0.0f;
+    const float mass = max(simd_sum(w0 + w1), 1e-30f);
+    const float norm0 = w0 / mass, norm1 = w1 / mass;
+    float4 y = 0.0f;
+    partial += row * 32u + lane;
+    for (uint s = 0; s < min(n, 32u); ++s)
+        y = fma(partial[s * stride * 32u], float4(simd_shuffle(norm0, ushort(s))), y);
+    for (uint s = 32u; s < n; ++s)
+        y = fma(partial[s * stride * 32u], float4(simd_shuffle(norm1, ushort(s - 32u))), y);
+    const uint i = h * 32u + lane;
+    const float4 g = float4(gate[(t * p.gate_stride + p.gate_off) / 4u + i]);
+    const bfloat4 v = bfloat4(y / (1.0f + precise::exp(-g)));
+    m6_rotate_pack(float4(v), suh, out, p.T == 1u, t, i, lane);
+}
+
+struct M6GatePack {
+    uint T, din, dout, IT, OP, flags;
+    float multiplier, softcap;
+};
+
+kernel void m6_swiglu_stq_pack(
+    const device bfloat4* gate_up [[buffer(0)]],
+    const device half4* suh [[buffer(1)]],
+    device void* out [[buffer(2)]],
+    constant M6GatePack& cfg [[buffer(3)]],
+    uint2 id [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint width = cfg.din / 4u;
+    if (id.x >= width) return;
+    const bool split = cfg.flags & 16u;
+    const uint j = id.y * width * (split ? 1u : 2u) + id.x;
+    const float4 g = float4(gate_up[j]);
+    const float4 u = float4(gate_up[j + width * (split ? cfg.T : 1u)]);
+    const bfloat4 v = bfloat4((g / (1.0f + precise::exp(-g))) * u);
+    m6_rotate_pack(float4(v), suh, out, cfg.T == 1u, id.y, id.x, lane);
+}
+
+struct M6RingParams {
+    uint T, n_heads, n_kv_heads, head_dim;
+    uint start_pos, swa_window, kv_cap, n_splits;
+    uint flags, gate_stride, gate_off;
+    float scale_log2;
+    uint n_selected;
+    ushort tree_mask[16], tree_pos_offsets[16];
+};
+
+// Eight SIMD groups share a 64 by 64 score tile. Exchange only the four
+// partial maxima per query, as in Glimmer's prefill ring kernel.
+template<bool Sum = false>
+inline float4 m6_cross(float4 x, uint4 rows, threadgroup float4* stats, uint col, uint sub) {
+    x = Sum ? x + simd_shuffle_xor(x, 1) : max(x, simd_shuffle_xor(x, 1));
+    x = Sum ? x + simd_shuffle_xor(x, 8) : max(x, simd_shuffle_xor(x, 8));
+    if (!col) {
+        #pragma unroll
+        for (ushort i = 0; i < 4; ++i) ((threadgroup float*)stats)[rows[i] * 4 + sub] = x[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (ushort i = 0; i < 4; ++i) {
+        const float4 v = stats[rows[i]];
+        x[i] = Sum ? dot(v, float4(1)) : max(max(v.x, v.y), max(v.z, v.w));
+    }
+    return x;
+}
+
+kernel void m6_swa64(
+    device bfloat* q [[buffer(0)]],
+    device bfloat* kc [[buffer(1)]],
+    device bfloat* vc [[buffer(4)]],
+    device bfloat* blk_k [[buffer(7)]],
+    device bfloat* blk_v [[buffer(8)]],
+    device float* partial [[buffer(10)]],
+    device float* lse [[buffer(11)]],
+    constant M6RingParams& p [[buffer(13)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    using namespace mpp::tensor_ops;
+    constexpr auto qkd = matmul2d_descriptor(64,64,128,false,true,true);
+    constexpr auto pvd = matmul2d_descriptor(64,128,64,false,false,true,
+                                             matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qkd, execution_simdgroups<8>> qk;
+    matmul2d<pvd, execution_simdgroups<8>> pv;
+    using Q = tensor<device bfloat, extents<int,128,64>, tensor_inline>;
+    using P = tensor<threadgroup half, extents<int,64,64>, tensor_inline>;
+    using KV = tensor<device bfloat, extents<int,128,dynamic_extent>, tensor_inline>;
+    const uint first = tg.y * (p.n_heads / p.n_kv_heads) * p.T + tg.x * 64u;
+    const uint row = (sg / 4) * 16 + ((lane >> 2) & 4) + ((lane >> 1) & 3);
+    const uint col = (((lane >> 2) & 2) | (lane & 1)) * 4;
+    const uint sub = sg % 4, j = sub * 16 + col;
+    const uint4 rows = row + uint4(0, 8, 32, 40);
+    const uint4 token = (first + rows) % p.T;
+    const bool tree = p.flags & 4u;
+    uint4 offset = token;
+    if (tree) {
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) offset[r] = p.tree_pos_offsets[token[r]];
+    }
+    Q query(q + first * 128u, extents<int,128,64>());
+    auto acc = pv.template get_destination_cooperative_tensor<P, KV, float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    float4 peak(-1e30f), mass(0.0f);
+    threadgroup half ptile[64 * 64];
+    threadgroup float4 stats[64];
+    const uint ctx = min(p.start_pos, p.swa_window);
+    const uint cursor = p.start_pos % p.swa_window;
+    const uint blocks = (ctx + 63u) / 64u;
+    const uint begin = tg.z * (blocks + 1u) / p.n_splits;
+    const uint end = (tg.z + 1u) * (blocks + 1u) / p.n_splits;
+    for (uint block = begin; block < end; ++block) {
+        // Every physical ring tile appears once. The staged suffix forms
+        // a separate short tile so the ring remains unchanged until commit.
+        const bool ring = block < blocks;
+        const uint base = block * 64u;
+        const uint count = ring ? min(ctx - base, 64u) : p.T;
+        const uint off = (ring ? tg.y * p.swa_window + base : tg.y * p.T) * 128u;
+        KV kt((ring ? kc : blk_k) + off, extents<int,128,dynamic_extent>(count), array<int64_t,2>{1,128});
+        KV vt((ring ? vc : blk_v) + off, extents<int,128,dynamic_extent>(count), array<int64_t,2>{1,128});
+        auto s = qk.template get_destination_cooperative_tensor<Q, KV, float>();
+        qk.run(query, kt, s);
+        #pragma unroll
+        for (ushort i = 0; i < s.get_capacity(); ++i) s[i] *= p.scale_log2;
+        const uint age = (base < cursor ? cursor : cursor + p.swa_window) - base;
+        if (!ring || count < 64u || age < 64u || age + p.T > p.swa_window) {
+            #pragma unroll
+            for (ushort i = 0; i < s.get_capacity(); ++i) {
+                const uint k = j + (i & 3u), t = token[i / 4];
+                const uint dist = (age <= k ? age + p.swa_window : age) - k;
+                const bool visible = ring ? dist + offset[i / 4] < p.swa_window
+                    : tree ? bool(p.tree_mask[t] & (1u << (k & 15u))) : k <= t;
+                if (k >= count || !visible) s[i] = -1e35f;
+            }
+        }
+        float4 next = peak;
+        #pragma unroll
+        for (ushort i = 0; i < s.get_capacity(); ++i) next[i / 4] = max(next[i / 4], s[i]);
+        next = m6_cross(next, rows, stats, col, sub);
+        // As in the 32-key kernel, the power-of-two shift can lag by eight bits.
+        next = select(peak, next, next > peak + 8.0f);
+        if (simd_any(any(next > peak))) {
+            const float4 alpha = fast::exp2(peak - next);
+            mass *= alpha;
+            peak = next;
+            #pragma unroll
+            for (ushort i = 0; i < acc.get_capacity(); ++i)
+                acc[i] *= alpha[(i / 16) * 2 + ((i / 4) & 1)];
+        }
+        #pragma unroll
+        for (ushort i = 0; i < 4; ++i) {
+            float4 a;
+            #pragma unroll
+            for (ushort d = 0; d < 4; ++d) a[d] = fast::exp2(s[i * 4 + d] - peak[i]);
+            mass[i] += dot(a, float4(1));
+            *(threadgroup half4*)(ptile + rows[i] * 64u + j) = half4(a);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        P probs(ptile, extents<int,64,64>());
+        pv.run(probs, vt, acc);
+    }
+    mass = m6_cross<true>(mass, rows, stats, col, sub);
+    const float4 inv = 1.0f / max(mass, 1e-30f);
+    const uint part = tg.z * p.n_heads * p.T + first;
+    if (!j) {
+        #pragma unroll
+        for (ushort i = 0; i < 4; ++i)
+            lse[part + rows[i]] = peak[i] + log2(max(mass[i], 1e-30f));
+    }
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); i += 4) {
+        const uint r = (i / 16) * 2 + ((i / 4) & 1);
+        const uint dst = (part + rows[r]) * 128u + j + ((i / 8) & 1) * 64u;
+        float4 y;
+        #pragma unroll
+        for (ushort d = 0; d < 4; ++d) y[d] = acc[i + d] * inv[r];
+        *(device float4*)(partial + dst) = y;
+    }
+}
+
+inline bfloat4 m6_bf12_bits(uint sm, ushort c, ushort base) {
+    const ushort4 s = ushort4(as_type<uchar4>(sm));
+    const ushort4 e = (ushort4(c) >> ushort4(0,4,8,12)) & ushort(15u);
+    const ushort4 h = ((s & ushort(128u)) << 8u) | (s & ushort(127u)) | (base + (e << 7u));
+    return as_type<bfloat4>(select(h, ushort4(0), e == ushort(15)));
+}
+
+template <uint BM, uint V>
+inline void m6_bf12_vec(
+    device const bfloat* X, device const uint* W, device const uint* C,
+    device const uint* E, device const uint* P, device bfloat* Y,
+    uint aux, uint T, uint row, uint lane
+) {
+    constexpr uint K = 6656u;
+    const ushort base = ushort(aux << 7);
+    const device bfloat4 *x = (device const bfloat4 *)X;
+    const device ushort *e = (device const ushort *)C;
+    float acc[BM] = {};
+    #pragma unroll 1
+    for (uint k = lane * V; k < K / 4; k += 32 * V) {
+        float4 w[V];
+        #pragma unroll
+        for (uint j = 0; j < V; ++j) {
+            const uint i = row * (K / 4) + k + j;
+            w[j] = float4(m6_bf12_bits(W[i], e[i], base));
+        }
+        #pragma unroll
+        for (uint t = 0; t < BM; ++t) {
+            float a = 0;
+            #pragma unroll
+            for (uint j = 0; j < V; ++j) a += dot(w[j], float4(x[min(t, T - 1) * (K / 4) + k + j]));
+            acc[t] += a;
+        }
+    }
+    for (uint p = P[row] + lane; p < P[row + 1]; p += 32) {
+        const uint z = E[p];
+        const float w = as_type<float>(z & 0xffff0000u);
+        #pragma unroll
+        for (uint t = 0; t < BM; ++t) acc[t] = fma(w, float(X[min(t, T - 1) * K + (z & 65535u)]), acc[t]);
+    }
+    #pragma unroll
+    for (uint t = 0; t < BM; ++t) {
+        float v = simd_sum(acc[t]);
+        if (!lane && t < T) Y[t * 256 + row] = bfloat(v);
+    }
+}
+
+#define M6_BF12_VEC(NAME, BM, V) \
+kernel void NAME( \
+    device const bfloat* x [[buffer(0)]], device const uint* sm [[buffer(1)]], \
+    device const uint* c [[buffer(2)]], device const uint* esc [[buffer(3)]], \
+    device const uint* ptr [[buffer(4)]], device bfloat* y [[buffer(5)]], \
+    constant uint4& d [[buffer(6)]], uint tid [[thread_position_in_grid]] \
+) { m6_bf12_vec<BM, V>(x, sm, c, esc, ptr, y, d.w, d.x, tid >> 5, tid & 31); }
+M6_BF12_VEC(m6_bf12_vec4, 4, 4)
+M6_BF12_VEC(m6_bf12_vec8, 8, 2)
+#undef M6_BF12_VEC
+
+// One 16-column K or V panel per threadgroup. Only the split sums use shared memory.
+kernel void m6_bf12_nax16(
+    device const bfloat4* x [[buffer(0)]], device const uint* sm [[buffer(1)]],
+    device const ushort* codes [[buffer(2)]], device const uint* esc [[buffer(3)]],
+    device const uint* ptr [[buffer(4)]], device bfloat* y [[buffer(5)]],
+    constant uint4& d [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+    uint sp [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    using namespace mpp::tensor_ops;
+    constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, true,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using L = decltype(op.get_left_input_cooperative_tensor<bfloat, bfloat, float>());
+    using R = decltype(op.get_right_input_cooperative_tensor<bfloat, bfloat, float>());
+    auto acc = op.get_destination_cooperative_tensor<L, R, float>();
+    #pragma unroll
+    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
+
+    constexpr uint S = 8, K = 6656;
+    const uint row = tg * 16;
+    const ushort base = ushort(d.w << 7);
+    #pragma unroll 1
+    for (uint k = sp * 8; k < K / 4; k += S * 8) {
+        L a;
+        R b;
+        #pragma unroll
+        for (uint j = 0; j < a.get_capacity(); j += 4) {
+            const auto idx = a.get_multidimensional_index(j);
+            const bfloat4 v = x[min(uint(idx[1]), d.x - 1) * (K / 4) + k + idx[0] / 4];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) a[j + i] = v[i];
+        }
+        #pragma unroll
+        for (uint j = 0; j < b.get_capacity(); j += 4) {
+            const auto idx = b.get_multidimensional_index(j);
+            const uint off = (row + idx[1]) * (K / 4) + k + idx[0] / 4;
+            const bfloat4 v = m6_bf12_bits(sm[off], codes[off], base);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) b[j + i] = v[i];
+        }
+        op.run(a, b, acc);
+    }
+
+    threadgroup float sums[S * 256];
+    #pragma unroll
+    for (uint j = 0; j < acc.get_capacity(); ++j) {
+        const auto idx = acc.get_multidimensional_index(j);
+        const uint r = row + idx[0];
+        const uint t = min(uint(idx[1]), d.x - 1);
+        float v = acc[j];
+        // Split the CSR escapes too. Some rows have over 100 outliers.
+        for (uint p = ptr[r] + sp; p < ptr[r + 1]; p += S) {
+            const uint e = esc[p];
+            const float a = float(((device const bfloat*)x)[t * K + (e & 65535u)]);
+            v = fma(as_type<float>(e & 0xffff0000u), a, v);
+        }
+        sums[sp * 256 + idx[1] * 16 + idx[0]] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tid = sp * 32 + lane;
+    const uint t = tid / 16, r = row + tid % 16;
+    if (t >= d.x) return;
+    float v = 0;
+    #pragma unroll
+    for (uint s = 0; s < S; ++s) v += sums[s * 256 + tid];
+    y[t * 256 + r] = bfloat(v);
+}
+
+// The common certified head lives in a separate Metal library. Match its
+// parameter layout, postprocessing, conservative thresholds and error bound.
+struct M6CertCfg {
+    uint T, M, K, aux;
+    float out_mult, softcap, log_margin;
+    uint flags;
+};
+
+inline float lamq_cert_postprocess(float z, float out_mult, float softcap) {
+    float v = z * out_mult;
+    if (softcap > 0.0f) {
+        v = metal::precise::tanh(v / softcap) * softcap;
+    }
+    return v;
+}
+
+inline float lamq_cert_threshold(float score, float margin) {
+    // Leave room for rounding in both the host min-p test and score + margin.
+    return margin == 0.f ? score : score + margin - 1e-5f * (1.f + abs(score) + abs(margin));
+}
+
+// Each envelope entry bounds |bias + scale * q| on the full code interval.
+// Use the same block Cauchy bound for the rounding error of both dot products.
+// NAX rounds each weight to half (unit roundoff 2^-11) and accumulates in
+// float. GEMV has at most ceil(K/32) lane adds followed by a SIMD reduction.
+template <bool Nax>
+inline float lamq_affine_radius(half radius, float envelope, uint K) {
+    const float steps = Nax ? float(K) : float((K + 31u) / 32u);
+    const float u = (steps + 16.f) * 0x1p-24f;
+    const float error = 2.01f * (u / (1.f - u) + (Nax ? 0x1p-11f : 0.f));
+    // Bound a flushed subnormal radius and both half weight conversions.
+    const float floor = (Nax ? 2.f * sqrt(float(K)) + 1.f : 1.f) * 0x1p-14f;
+    return 1.0001f * (float(radius) + error * sqrt(32.f * envelope) + floor);
+}
+
+template <uint TT>
+inline void lamq_affine_emit(
+    thread const float* mid, float rr, const device float* norm, const device float* thresh,
+    device uint2* cand, device atomic_uint* meta, device float* ub,
+    M6CertCfg cfg, uint row
+) {
+    uint mask = 0u;
+    float upper[TT];
+    #pragma unroll
+    for (uint t = 0u; t < TT; ++t) {
+        if (t >= cfg.T) break;
+        const float z = mid[t];
+        upper[t] = lamq_cert_postprocess(fma(rr, norm[t], z), cfg.out_mult, cfg.softcap);
+        if (upper[t] >= thresh[t]) {
+            mask |= 1u << t;
+            // Only the best coarse score in each SIMD group can tighten.
+            if (z == simd_max(z) && row < 262144u) {
+                const float score = lamq_cert_postprocess(z, cfg.out_mult, cfg.softcap);
+                const uint q = uint(clamp((score + 256.f) * 32.f, 1.f, 16383.f));
+                atomic_fetch_max_explicit(meta + 24u + t, (q << 18u) | row, memory_order_relaxed);
+            }
+        }
+    }
+    if (!mask) return;
+    const uint slot = atomic_fetch_add_explicit(meta, 1u, memory_order_relaxed);
+    cand[slot] = uint2(row, mask);
+    #pragma unroll
+    for (uint t = 0u; t < TT; ++t)
+        if (mask & (1u << t)) ub[slot * (cfg.T > 8 ? 16u : 8u) + t] = upper[t];
+}
+
+inline uint4 lamq_hi5_group4(uint w0, uint w1, uint w2, uint w3, uint w4, uint g) {
+    switch (g) {
+    case 0u:
+        return uint4(extract_bits(w0, 0u, 5u), extract_bits(w0, 5u, 5u), extract_bits(w0, 10u, 5u),
+                     extract_bits(w0, 15u, 5u));
+    case 1u:
+        return uint4(extract_bits(w0, 20u, 5u), extract_bits(w0, 25u, 5u),
+                     insert_bits(extract_bits(w0, 30u, 2u), w1, 2u, 3u), extract_bits(w1, 3u, 5u));
+    case 2u:
+        return uint4(extract_bits(w1, 8u, 5u), extract_bits(w1, 13u, 5u), extract_bits(w1, 18u, 5u),
+                     extract_bits(w1, 23u, 5u));
+    case 3u:
+        return uint4(insert_bits(extract_bits(w1, 28u, 4u), w2, 4u, 1u), extract_bits(w2, 1u, 5u),
+                     extract_bits(w2, 6u, 5u), extract_bits(w2, 11u, 5u));
+    case 4u:
+        return uint4(extract_bits(w2, 16u, 5u), extract_bits(w2, 21u, 5u), extract_bits(w2, 26u, 5u),
+                     insert_bits(extract_bits(w2, 31u, 1u), w3, 1u, 4u));
+    case 5u:
+        return uint4(extract_bits(w3, 4u, 5u), extract_bits(w3, 9u, 5u), extract_bits(w3, 14u, 5u),
+                     extract_bits(w3, 19u, 5u));
+    case 6u:
+        return uint4(extract_bits(w3, 24u, 5u), insert_bits(extract_bits(w3, 29u, 3u), w4, 3u, 2u),
+                     extract_bits(w4, 2u, 5u), extract_bits(w4, 7u, 5u));
+    default:
+        return uint4(extract_bits(w4, 12u, 5u), extract_bits(w4, 17u, 5u), extract_bits(w4, 22u, 5u),
+                     extract_bits(w4, 27u, 5u));
+    }
+}
+
+inline uint4 lamq_cert_unpack4(uint4 h, uint h4, uint low, uint g) {
+    const uint4 hi = lamq_hi5_group4(h.x, h.y, h.z, h.w, h4, g);
+    const uint4 shifts = uint4(0u, 1u, 2u, 3u) + g * 4u;
+    return (hi << 1u) | ((uint4(low) >> shifts) & 1u);
+}
+
+// One SIMD group owns 16 vocabulary rows. Four lanes fetch one 256-column
+// strip per row. Keep the same K order in the filter, dense and gathered dots.
+template<bool Filter, bool Gather>
+inline void m6_cert_direct(const device half *x, const device uint *hi, const device uint *lo,
+    const device bfloat *scales, const device bfloat *biases, const device half* radius,
+    const device float *norm, device float *thresh, device uint2 *cand, device atomic_uint *meta,
+    device float *out, M6CertCfg cfg, uint base, uint lane,
+    const device uint *rows = nullptr, device uint *ids = nullptr, uint count = 0) {
+    constexpr uint BM = 16, BN = 16, H = 2;
+    using namespace mpp::tensor_ops;
+    constexpr auto desc =
+        matmul2d_descriptor(BM, BN, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using A = decltype(op.template get_left_input_cooperative_tensor<half, half, float>());
+    using B = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
+    auto acc = op.template get_destination_cooperative_tensor<A, B, float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
+    const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint fn = ((lane >> 2) & 2) | (lane & 1);
+
+    constexpr uint R = BN / 8;
+    // Gather phases read 64 seeds, one coarse winner per token, then the compact rows.
+    auto row = [&](uint i) {
+        if constexpr (!Gather) return i;
+        i = min(i, count - 1);
+        if (cfg.aux == 1u) return atomic_load_explicit(meta + 24u + i, memory_order_relaxed) & 0x3ffffu;
+        return rows[i];
+    };
+    uint offsets[R];
+    #pragma unroll
+    for (uint j = 0; j < R; ++j) offsets[j] = row(base + fm + j * 8) * 208;
+
+    float env[R] = {};
+
+    // Each lane reads ten high words, two low words and one affine group per row.
+    #pragma unroll 1
+    for (uint g = 0; g < 52 / H; g++) {
+        uint2 words[R][H * 5 / 2];
+        uint low[R][H];
+        float scale[R][H / 2], bias[R][H / 2];
+        #pragma unroll
+        for (uint j = 0; j < R; ++j) {
+            const uint i = offsets[j] + (g * 4 + fn) * H;
+            const device uint2 *p = (const device uint2 *)(hi + i * 5);
+            #pragma unroll
+            for (uint k = 0; k < H * 5 / 2; k++) words[j][k] = p[k];
+            #pragma unroll
+            for (uint k = 0; k < H; k++) low[j][k] = Filter ? 0 : lo[i + k];
+            #pragma unroll
+            for (uint k = 0; k < H / 2; k++) {
+                const float s = float(scales[i / 2 + k]);
+                float b = float(biases[i / 2 + k]);
+                if constexpr (Filter) {
+                    float peak = max(abs(b), abs(fma(s, 63.f, b)));
+                    env[j] = fma(peak, peak, env[j]);
+                    b = fma(.5f, s, b);
+                }
+                scale[j][k] = s;
+                bias[j][k] = b;
+            }
+        }
+        #pragma unroll
+        for (uint tile = 0; tile < H; ++tile) {
+            #pragma unroll
+            for (uint sub = 0; sub < 4; sub++) {
+                A a;
+                B w;
+                #pragma unroll
+                for (uint i = 0; i < BM; i += 4) {
+                    const uint t = min(fm + ((i & 4) ? 8u : 0u), cfg.T - 1);
+                    const uint off = fn * 32 * H + tile * 32 + sub * 8 + (i / 8) * 4;
+                    const half4 v = *((const device half4 *)(x + t * 6656 + g * 128 * H + off));
+                    #pragma unroll
+                    for (uint k = 0; k < 4; k++) a[i + k] = v[k];
+                }
+                #pragma unroll
+                for (uint j = 0; j < R; ++j) {
+                    const uint off = 5 * tile;
+                    uint4 high;
+                    #pragma unroll
+                    for (uint k = 0; k < 4; k++) high[k] = words[j][(off + k) / 2][(off + k) % 2];
+                    const uint last = words[j][(off + 4) / 2][off % 2];
+                    #pragma unroll
+                    for (uint h = 0; h < 2; h++) {
+                        const uint4 q = lamq_cert_unpack4(high, last, low[j][tile], sub * 2 + h);
+                        const half4 v = half4(fma(float4(q), scale[j][tile / 2], bias[j][tile / 2]));
+                        #pragma unroll
+                        for (uint k = 0; k < 4; ++k) w[(h * R + j) * 4 + k] = v[k];
+                    }
+                }
+                op.run(a, w, acc);
+            }
+        }
+    }
+    if constexpr (Gather) {
+        if (cfg.aux < 2u) {
+            #pragma unroll
+            for (uint t = 0; t < BM / 8; ++t) {
+                const uint token = fm + t * 8;
+                if (token >= cfg.T) continue;
+                float best = -INFINITY;
+                uint winner = 0;
+                #pragma unroll
+                for (uint j = 0; j < BN / 4; ++j) {
+                    const uint index = base + fn * 4 + j;
+                    const float z = acc[j + t * 4];
+                    if (index < count && z > best) {
+                        best = z;
+                        winner = index;
+                    }
+                }
+                #pragma unroll
+                for (ushort shift = 1; shift <= 8; shift *= 8) {
+                    const float peer = simd_shuffle_xor(best, shift);
+                    const uint other = simd_shuffle_xor(winner, shift);
+                    if (peer > best || (peer == best && other < winner)) {
+                        best = peer;
+                        winner = other;
+                    }
+                }
+                if (fn == 0) {
+                    const float score = lamq_cert_postprocess(best, cfg.out_mult, cfg.softcap);
+                    const float lower = lamq_cert_threshold(score, cfg.log_margin);
+                    if ((!base && cfg.aux == 0u) || lower > thresh[token]) {
+                        thresh[token] = lower;
+                        atomic_store_explicit(meta + (cfg.T > 8 ? 40u : 16u) + token, row(winner),
+                                              memory_order_relaxed);
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < acc.get_capacity(); ++j) {
+                const auto idx = acc.get_multidimensional_index(j);
+                const uint token = idx[1], index = base + idx[0];
+                if (token >= cfg.T || index >= count) continue;
+                const float z = lamq_cert_postprocess(acc[j], cfg.out_mult, cfg.softcap);
+                if (z >= thresh[token]) {
+                    const uint slot = atomic_fetch_add_explicit(meta + 8u + token, 1u, memory_order_relaxed);
+                    out[token * cfg.M + slot] = z;
+                    ids[token * cfg.M + slot] = rows[index];
+                }
+            }
+        }
+    } else if constexpr (!Filter) {
+        #pragma unroll
+        for (uint i = 0; i < acc.get_capacity(); ++i) {
+            auto idx = acc.get_multidimensional_index(i);
+            if (uint(idx[1]) < cfg.T)
+                out[uint(idx[1]) * cfg.M + base + uint(idx[0])] =
+                    lamq_cert_postprocess(acc[i], cfg.out_mult, cfg.softcap);
+        }
+    } else {
+        // Transpose each 4x4 score block in registers. One lane emits
+        // the upper bounds and candidate mask for all tokens of a row.
+        constexpr uint C = BN / 4;
+        float midv[BM];
+        #pragma unroll
+        for (uint t = 0; t < BM / 8; ++t) {
+            float tile[C];
+            #pragma unroll
+            for (uint j = 0; j < C; ++j) tile[j] = acc[j + t * 4];
+            #pragma unroll
+            for (uint d = 1; d < C; d *= 2) {
+                #pragma unroll
+                for (uint j = 0; j < C; ++j) {
+                    if (!(j & d)) {
+                        const float peer = simd_shuffle_xor((fm & d) ? tile[j] : tile[j + d], 2 * d);
+                        if (fm & d)
+                            tile[j] = peer;
+                        else
+                            tile[j + d] = peer;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < 8; ++j)
+                midv[t * 8 + j] = j < C ? tile[j % C] : simd_shuffle_xor(tile[j % C], 16);
+        }
+        const uint r = fn * 4 + (fm & 3);
+        const uint lsrc = ((r & 4) << 2) | ((r & 3) << 1) | ((r >> 3) & 1);
+        // The radius counts 32-column blocks. Each peak covers two blocks.
+        float row_env = 0.f;
+        #pragma unroll
+        for (uint j = 0; j < R; ++j) {
+            const float ep = env[j] + simd_shuffle_xor(env[j], 8);
+            const float total = ep + simd_shuffle_xor(ep, 1);
+            if (fn == j) row_env = total;
+        }
+        const float peak = simd_shuffle(row_env, lsrc);
+        if (fm < C)
+            lamq_affine_emit<BM>(midv, lamq_affine_radius<true>(radius[base + r], 2.f * peak, 6656), norm,
+                                 thresh, cand, meta, out, cfg, base + r);
+    }
+}
+
+kernel void m6_cert5p1_affine_gather_nax16(
+    const device half* x [[buffer(0)]], const device uint* hi [[buffer(1)]],
+    const device uint* lo [[buffer(2)]], const device bfloat* scales [[buffer(3)]],
+    const device bfloat* biases [[buffer(4)]], const device uint* rows [[buffer(5)]],
+    device float* out [[buffer(6)]], constant M6CertCfg& cfg [[buffer(7)]],
+    device float* thresh [[buffer(8)]], device atomic_uint* meta [[buffer(9)]],
+    device uint* ids [[buffer(10)]], uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint count = cfg.aux == 0 ? 64u : cfg.aux == 1 ? cfg.T :
+                       atomic_load_explicit(meta + 2, memory_order_relaxed);
+    if (cfg.aux < 2 && sg) return;
+    // One SIMD group updates the seed thresholds in order. Refinement is independent.
+    const uint stride = cfg.aux < 2 ? 16u : 64u;
+    for (uint i = tg * 64 + sg * 16u; i < min((tg + 1) * 64u, count); i += stride)
+        m6_cert_direct<false, true>(x, hi, lo, scales, biases, nullptr, nullptr, thresh,
+                                    nullptr, meta, out, cfg, i, lane, rows, ids, count);
+}
+
+// S-way K-split sharing 16 vocab rows per TG (4x fewer concurrent DRAM streams per TG).
+template<bool Filter, uint S>
+inline void m6_cert_ks(
+    const device half* x, const device uint* hi, const device uint* lo,
+    const device bfloat* scales, const device bfloat* biases, const device half* radius,
+    const device float* norm, device float* thresh, device uint2* cand, device atomic_uint* meta,
+    device float* out, M6CertCfg cfg, uint base, uint sp, uint lane,
+    threadgroup float4* tg_acc, threadgroup float2* tg_env
+) {
+    constexpr uint BM = 16, BN = 16, H = 2, R = 2;
+    using namespace mpp::tensor_ops;
+    constexpr auto desc =
+        matmul2d_descriptor(BM, BN, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using A = decltype(op.template get_left_input_cooperative_tensor<half, half, float>());
+    using B = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
+    auto acc = op.template get_destination_cooperative_tensor<A, B, float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
+    const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint fn = ((lane >> 2) & 2) | (lane & 1);
+    uint offsets[R];
+    #pragma unroll
+    for (uint j = 0; j < R; ++j) offsets[j] = (base + fm + j * 8u) * 208u;
+
+    const uint g0 = (sp * 26u) / S;
+    const uint g1 = ((sp + 1u) * 26u) / S;
+    float env[R] = {};
+    #pragma unroll 1
+    for (uint g = g0; g < g1; ++g) {
+        uint2 words[R][5];
+        uint low[R][2];
+        float scale[R], bias[R];
+        #pragma unroll
+        for (uint j = 0; j < R; ++j) {
+            const uint i = offsets[j] + (g * 4u + fn) * H;
+            const device uint2* p = (const device uint2*)(hi + i * 5u);
+            #pragma unroll
+            for (uint k = 0; k < 5; ++k) words[j][k] = p[k];
+            if constexpr (!Filter) {
+                low[j][0] = lo[i];
+                low[j][1] = lo[i + 1];
+            } else {
+                low[j][0] = 0u;
+                low[j][1] = 0u;
+            }
+            const float s = float(scales[i / 2u]);
+            float b = float(biases[i / 2u]);
+            if constexpr (Filter) {
+                const float peak = max(abs(b), abs(fma(s, 63.f, b)));
+                env[j] = fma(peak, peak, env[j]);
+                b = fma(0.5f, s, b);
+            }
+            scale[j] = s;
+            bias[j] = b;
+        }
+        #pragma unroll
+        for (uint tile = 0; tile < H; ++tile) {
+            #pragma unroll
+            for (uint sub = 0; sub < 4; ++sub) {
+                A a;
+                B w;
+                #pragma unroll
+                for (uint i = 0; i < BM; i += 4) {
+                    const uint t = min(fm + ((i & 4) ? 8u : 0u), cfg.T - 1u);
+                    const uint off = fn * 64u + tile * 32u + sub * 8u + (i / 8u) * 4u;
+                    const half4 v = *((const device half4*)(x + t * 6656u + g * 256u + off));
+                    #pragma unroll
+                    for (uint k = 0; k < 4; ++k) a[i + k] = v[k];
+                }
+                #pragma unroll
+                for (uint j = 0; j < R; ++j) {
+                    const uint off = 5u * tile;
+                    uint4 high;
+                    #pragma unroll
+                    for (uint k = 0; k < 4; ++k) high[k] = words[j][(off + k) / 2u][(off + k) % 2u];
+                    const uint last = words[j][(off + 4u) / 2u][off % 2u];
+                    #pragma unroll
+                    for (uint h = 0; h < 2; ++h) {
+                        const uint4 q = lamq_cert_unpack4(high, last, low[j][tile], sub * 2u + h);
+                        const half4 v = half4(fma(float4(q), scale[j], bias[j]));
+                        #pragma unroll
+                        for (uint k = 0; k < 4; ++k) w[(h * R + j) * 4u + k] = v[k];
+                    }
+                }
+                op.run(a, w, acc);
+            }
+        }
+    }
+    if (sp > 0u) {
+        tg_acc[(sp - 1u) * 64u + lane * 2u] = float4(acc[0], acc[1], acc[2], acc[3]);
+        tg_acc[(sp - 1u) * 64u + lane * 2u + 1u] = float4(acc[4], acc[5], acc[6], acc[7]);
+        if constexpr (Filter) tg_env[(sp - 1u) * 32u + lane] = float2(env[0], env[1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sp != 0u) return;
+    #pragma unroll
+    for (uint s = 0u; s < S - 1u; ++s) {
+        const float4 a0 = tg_acc[s * 64u + lane * 2u];
+        const float4 a1 = tg_acc[s * 64u + lane * 2u + 1u];
+        #pragma unroll
+        for (uint k = 0; k < 4; ++k) {
+            acc[k] += a0[k];
+            acc[4 + k] += a1[k];
+        }
+        if constexpr (Filter) {
+            const float2 e = tg_env[s * 32u + lane];
+            env[0] += e.x;
+            env[1] += e.y;
+        }
+    }
+    if constexpr (!Filter) {
+        #pragma unroll
+        for (uint i = 0; i < acc.get_capacity(); ++i) {
+            auto idx = acc.get_multidimensional_index(i);
+            if (uint(idx[1]) < cfg.T)
+                out[uint(idx[1]) * cfg.M + base + uint(idx[0])] =
+                    lamq_cert_postprocess(acc[i], cfg.out_mult, cfg.softcap);
+        }
+    } else {
+        constexpr uint C = BN / 4;
+        float midv[BM];
+        #pragma unroll
+        for (uint t = 0; t < BM / 8; ++t) {
+            float tile[C];
+            #pragma unroll
+            for (uint j = 0; j < C; ++j) tile[j] = acc[j + t * 4];
+            #pragma unroll
+            for (uint d = 1; d < C; d *= 2) {
+                #pragma unroll
+                for (uint j = 0; j < C; ++j) {
+                    if (!(j & d)) {
+                        const float peer = simd_shuffle_xor((fm & d) ? tile[j] : tile[j + d], 2 * d);
+                        if (fm & d) tile[j] = peer;
+                        else tile[j + d] = peer;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < 8; ++j)
+                midv[t * 8 + j] = j < C ? tile[j % C] : simd_shuffle_xor(tile[j % C], 16);
+        }
+        const uint r = fn * 4 + (fm & 3);
+        const uint lsrc = ((r & 4) << 2) | ((r & 3) << 1) | ((r >> 3) & 1);
+        float row_env = 0.f;
+        #pragma unroll
+        for (uint j = 0; j < R; ++j) {
+            const float ep = env[j] + simd_shuffle_xor(env[j], 8);
+            const float total = ep + simd_shuffle_xor(ep, 1);
+            if (fn == j) row_env = total;
+        }
+        const float peak = simd_shuffle(row_env, lsrc);
+        if (fm < C)
+            lamq_affine_emit<BM>(midv, lamq_affine_radius<true>(radius[base + r], 2.f * peak, 6656), norm,
+                                 thresh, cand, meta, out, cfg, base + r);
+    }
+}
+
+kernel void m6_cert5p1_affine_filter_s4_nax16(
+    const device half* x [[buffer(0)]], const device uint* hi [[buffer(1)]],
+    const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
+    device float* thresh [[buffer(4)]], const device half* radius [[buffer(5)]],
+    const device float* norm [[buffer(6)]], device uint2* cand [[buffer(8)]],
+    device atomic_uint* meta [[buffer(9)]], device float* ub [[buffer(10)]],
+    constant M6CertCfg& cfg [[buffer(11)]], uint tg [[threadgroup_position_in_grid]],
+    uint sp [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float4 tg_acc[3 * 64];
+    threadgroup float2 tg_env[3 * 32];
+    m6_cert_ks<true, 4>(x, hi, nullptr, scales, biases, radius, norm, thresh, cand, meta,
+                        ub, cfg, tg * 16u, sp, lane, tg_acc, tg_env);
+}
+
+kernel void m6_cert5p1_affine_full_s4_nax16(
+    const device half* x [[buffer(0)]], const device uint* hi [[buffer(1)]],
+    const device uint* lo [[buffer(2)]], const device bfloat* scales [[buffer(3)]],
+    const device bfloat* biases [[buffer(4)]], device float* out [[buffer(6)]],
+    constant M6CertCfg& cfg [[buffer(7)]], uint tg [[threadgroup_position_in_grid]],
+    uint sp [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float4 tg_acc[3 * 64];
+    threadgroup float2 tg_env[1];
+    m6_cert_ks<false, 4>(x, hi, lo, scales, biases, nullptr, nullptr, nullptr, nullptr,
+                         nullptr, out, cfg, tg * 16u, sp, lane, tg_acc, tg_env);
+}
+)M6";
+
 static int compile_glimmer_source(
     LamqMetalContext *ctx, const char *lib_tag, const char *source_utf8,
     std::string &err_out, uint32_t *out_lang_ver
@@ -445,6 +1685,7 @@ struct GlimmerNativeEngine {
     LamqMetalContext *ctx = nullptr;
     uint32_t metal_language_version = 0;
     bool model_bound = false;
+    bool m6_decode = false;
 
     // Test-only timing brackets all GPU work, with no extra submit or wait.
     id<NSObject> timestamp_heap = nil;
@@ -558,7 +1799,7 @@ struct GlimmerNativeEngine {
     id<MTLComputePipelineState> p_q4_wk[8]{};
     id<MTLComputePipelineState> p_bf16[8]{};
     id<MTLComputePipelineState> p_fp16[8]{};
-    id<MTLComputePipelineState> p_bf12[8]{};
+    id<MTLComputePipelineState> p_bf12[8]{}, p_m6_bf12[3]{};
     id<MTLComputePipelineState> p_nax_bf16 = nil, p_nax8_bf16 = nil;
     id<MTLComputePipelineState> p_nax_q8 = nil, p_nax8_q8 = nil;
     id<MTLComputePipelineState> p_nax8_q6 = nil;
@@ -579,7 +1820,8 @@ struct GlimmerNativeEngine {
     id<MTLComputePipelineState> p_swa_commit = nil;
     id<MTLComputePipelineState> p_swa_restore = nil;
     id<MTLComputePipelineState> p_sdpa[2][4][3]{}; // [sparse][HD64/128/256 or M64][KV format]
-    id<MTLComputePipelineState> p_sdpa_merge = nil;
+    id<MTLComputePipelineState> p_sdpa_merge = nil, p_m6_swa64 = nil;
+    id<MTLComputePipelineState> p_norm_pack = nil, p_merge_pack = nil, p_swiglu_pack = nil;
     id<MTLComputePipelineState> p_env_build[3]{}, p_env_score = nil, p_env_score_nax = nil;
     id<MTLComputePipelineState> p_env_stats = nil, p_env_reduce = nil, p_block_topk = nil;
     id<MTLComputePipelineState> p_swiglu = nil;
@@ -600,6 +1842,27 @@ struct GlimmerNativeEngine {
     mutable uint32_t cert_rows = 0;
     mutable size_t cert_meta = 0, cert_values = 0, cert_ids = 0;
     mutable float cert_margin = 0;
+    uint32_t previous_ids[GlimmerScratchLayout::kTMax]{};
+    uint32_t previous_count = 0;
+
+    // The first exact pass has room for 64 rows. Try the current proposal
+    // and recent winners first, then common whitespace, punctuation and words.
+    // Seeds only set a lower bound. Every vocabulary row still runs the filter.
+    void cert_seeds(uint32_t *ids, const GlimmerForwardArgs &args) const {
+        static constexpr uint32_t common[] = {
+            198, 220, 368, 24, 26, 38, 20, 21, 319, 367, 330, 404, 290, 328, 262, 373,
+            341, 323, 310, 393, 372, 511, 544, 536, 563, 677, 315, 517, 486, 436, 446, 713,
+            650, 537, 583, 702, 917, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 39,
+            14, 19, 22, 23, 25, 27, 40, 41, 42, 43, 71, 73, 75, 76, 77, 91
+        };
+        uint32_t n = 0;
+        if (!args.use_x_emb) {
+            for (uint32_t i = 0; i < args.T; ++i)
+                if (args.token_ids[i] < vocab_size) ids[n++] = args.token_ids[i];
+        }
+        for (uint32_t i = 0; i < previous_count; ++i) ids[n++] = previous_ids[i];
+        std::copy_n(common, 64 - n, ids + n);
+    }
 
     static bool is_cert(const GlimmerBoundLinear &lin) {
         return lin.kind == GLIMMER_LIN_CERT4P1 || lin.kind == GLIMMER_LIN_CERT5P1;
@@ -608,7 +1871,8 @@ struct GlimmerNativeEngine {
     int encode_cert(
         LamqMtl4Pass &pass, const GlimmerBoundLinear &lin, uint32_t T,
         id<MTLBuffer> x_buf, NSUInteger x_off, id<MTLBuffer> y_buf, NSUInteger y_off,
-        float multiplier, float cap, bool greedy, float margin
+        float multiplier, float cap, bool greedy, float margin,
+        const GlimmerForwardArgs *args = nullptr
     ) const {
         cert_rows = 0;
         const uint32_t M = lin.M, K = lin.K;
@@ -628,6 +1892,10 @@ struct GlimmerNativeEngine {
                                (rotate || gather ? 64u : 0u) | (affine ? ((gs / 32u) << 8u) : 0u);
         GlimmerCertParams cfg{T, M, K, prune ? std::min(M, 64u) : gs, multiplier, cap,
                               greedy ? 0.0f : margin, flags | (prune ? 32u : 0u)};
+        // All three passes must use the same K order and rounded weights.
+        const bool m6_affine = m6_decode && affine && bits == 5 && gs == 64 && !lin.flags &&
+                               !rotate && !lin.w6.buf && K == 6656 && (M % 64u == 0u);
+        const bool direct = nax && m6_affine && T >= 4;
         auto prep = ctx->pso("lamq_cert_prep_bf16_x");
         if (!prep) return -51;
 
@@ -661,7 +1929,9 @@ struct GlimmerNativeEngine {
         pass.set_bytes(5, &cfg, sizeof(cfg));
         grid(T, 256u);
         // Seed selection can overlap rotation. No CPU scan of mapped weights.
-        if (prune) {
+        if (prune && args && m6_affine && vocab_size == M && M >= 16384u) {
+            cert_seeds((uint32_t *)((uint8_t *)cert_work.contents + seeds), *args);
+        } else if (prune) {
             auto select = ctx->pso("lamq_cert_select_seeds");
             if (!select) return -51;
             pass.set_pso(select);
@@ -681,7 +1951,7 @@ struct GlimmerNativeEngine {
                                       bm, bits, affine ? "affine" : "full");
                 else std::snprintf(name, sizeof(name), "%s_cert%up1_full_t%u_f32",
                                    affine ? "glimmer" : "lamq", bits, cfg.T);
-                auto full = ctx->pso(name);
+                auto full = ctx->pso(direct ? "m6_cert5p1_affine_full_s4_nax16" : name);
                 if (!full) return -53;
                 pass.set_pso(full);
                 pass.set_buf(0, cert_work, nax ? x16 : x32 + (size_t)t * K * 4u);
@@ -692,7 +1962,7 @@ struct GlimmerNativeEngine {
                 pass.set_buf(5, cert_work);
                 pass.set_buf(6, y_buf, y_off + (size_t)t * M * 4u);
                 pass.set_bytes(7, &cfg, sizeof(cfg));
-                const uint32_t block = nax ? 64u : (affine ? 4u : 8u);
+                const uint32_t block = direct ? 16u : nax ? 64u : (affine ? 4u : 8u);
                 grid((M + block - 1u) / block, 128u);
             }
             return 0;
@@ -704,14 +1974,14 @@ struct GlimmerNativeEngine {
         };
         const char *prefix = affine ? "affine_" : "";
         std::snprintf(name, sizeof(name), "lamq_nax%u_cert%up1_%sgather_f32", bm, bits, prefix);
-        auto seed = gather ? ctx->pso(name) : stage("seed_thresh");
+        auto seed = gather ? ctx->pso(direct ? "m6_cert5p1_affine_gather_nax16" : name) : stage("seed_thresh");
         auto tighten = gather ? seed : stage("tighten_prep");
         auto refine = gather ? seed : stage("refine_f32");
         auto compact = gather ? ctx->pso("lamq_cert_affine_compact") : nil;
         auto argmax = ctx->pso("lamq_cert_argmax_surv");
         if (nax) std::snprintf(name, sizeof(name), "lamq_nax%u_cert%up1_%sfilter_f32", bm, bits, prefix);
         else std::snprintf(name, sizeof(name), "lamq_cert%up1_%sfilter_t%u_f32", bits, prefix, T);
-        auto filter = ctx->pso(name);
+        auto filter = ctx->pso(direct ? "m6_cert5p1_affine_filter_s4_nax16" : name);
         if (!seed || !filter || !tighten || !refine || (gather && !compact) || (greedy && !argmax)) return -54;
 
         auto exact = [&](id<MTLComputePipelineState> pso, uint32_t phase) {
@@ -763,7 +2033,8 @@ struct GlimmerNativeEngine {
         pass.set_buf(9, cert_work, cert_meta);
         pass.set_buf(10, cert_work, ub);
         pass.set_bytes(11, &cfg, sizeof(cfg));
-        if (nax) grid((M + 63u) / 64u, 128u);
+        if (direct) grid((M + 15u) / 16u, 128u);
+        else if (nax) grid((M + 63u) / 64u, 128u);
         else if (affine) grid((M + 3u) / 4u, 128u);
         else grid((M + 31u) / 32u, 256u);
         pass.barrier();
@@ -1012,6 +2283,15 @@ struct GlimmerNativeEngine {
             }
         }
         p_sdpa_merge = get("glimmer_sdpa_merge_gate_bf16");
+        if (m6_decode) {
+            p_m6_swa64 = get("m6_swa64");
+            p_m6_bf12[0] = get("m6_bf12_vec4");
+            p_m6_bf12[1] = get("m6_bf12_vec8");
+            p_m6_bf12[2] = get("m6_bf12_nax16");
+            p_norm_pack = get("m6_add_rms_res_rms_stq_pack2");
+            p_merge_pack = get("m6_sdpa_merge_gate_stq_pack");
+            p_swiglu_pack = get("m6_swiglu_stq_pack");
+        }
         for (int i = 0; i < 3; ++i) {
             std::snprintf(buf, sizeof(buf), "glimmer_global_env_build_%s", kv_tag[i]);
             p_env_build[i] = get(buf);
@@ -1084,16 +2364,99 @@ struct GlimmerNativeEngine {
         pass.dispatch_tgs(MTLSizeMake(plan.n_kv, 1, 1), MTLSizeMake(512, 1, 1));
     }
 
+    static bool can_pack(const GlimmerBoundLinear &lin, uint32_t width, uint32_t T) {
+        return T <= 16 && lin.kind == GLIMMER_LIN_STQ && lin.K == width &&
+               !(width & 127u) && !(lin.flags & 1u) &&
+               StqShape(lin, T).it * 16u == width && lin.w2.buf &&
+               lin.w2.length >= width * 2u;
+    }
+
+    // Q and gate occupy rotation slots 0 and 3. MLP gate and up occupy 0 and 1.
+    // Keep h_norm for the two KV projections. The split MLP only reads the rotations.
+    bool can_norm_pack(
+        uint32_t T, const GlimmerBoundLayer &layer, const GlimmerBoundLayer *prev, bool mlp
+    ) const {
+        if (!p_norm_pack || hidden_size != 6656u ||
+            (mlp ? layer.gate_up_proj : layer.qkvg_proj).kind != GLIMMER_LIN_NONE) return false;
+        const auto &a = mlp ? layer.mlp_gate_proj : layer.q_proj;
+        const auto &b = mlp ? layer.mlp_up_proj : layer.gate_proj;
+        if (!can_pack(a, hidden_size, T) || !can_pack(b, hidden_size, T)) return false;
+        const uint32_t t1 = prev ? prev->norm_type[mlp ? 1 : 3] : 0u;
+        const uint32_t t2 = layer.norm_type[mlp ? 2 : 0];
+        return !t1 && !t2;
+    }
+
+    bool encode_norm_pack(
+        LamqMtl4Pass &pass, uint32_t T, const GlimmerBoundLayer &layer,
+        const GlimmerBoundLayer *prev, bool mlp, LamqBufRef tap = {},
+        uint32_t n_taps = 0, uint32_t slot = 0, uint32_t layout = 0,
+        bool down_fused_r3 = false
+    ) const {
+        if (!can_norm_pack(T, layer, prev, mlp)) return false;
+        const auto &a = mlp ? layer.mlp_gate_proj : layer.q_proj;
+        const auto &b = mlp ? layer.mlp_up_proj : layer.gate_proj;
+        const bool capture = slot < n_taps;
+        const bool svh_f32 = down_fused_r3 && prev && ((prev->down_proj.flags & 2u) != 0u);
+        const uint32_t flags = (!prev ? 1u : 0u) | (capture ? 2u : 0u) | (!mlp ? 4u : 0u) |
+                               (T == 1u ? 8u : 0u) | (down_fused_r3 ? 16u : 0u) |
+                               (svh_f32 ? 32u : 0u);
+        const auto &w2 = mlp ? layer.pre_ffn_ln_w : layer.input_ln_w;
+        const GlimmerAddRmsResRmsParams params{
+            hidden_size, down_fused_r3 ? T : 0u, 0u,
+            flags, post_norm_eps, rms_norm_eps, capture ? slot * (layout ? 1u : T) : 0u, layout ? n_taps : 1u
+        };
+        id<MTLBuffer> sc = ctx->scratch_buf;
+        pass.set_pso(p_norm_pack);
+        pass.set_buf(0, sc, down_fused_r3 ? scr.o_part : prev ? scr.proj_out : scr.h_cur);
+        pass.set_buf(1, sc, scr.h_cur);
+        pass.set_buf(2, !prev ? w2 : mlp ? prev->post_attn_ln_w : prev->post_ffn_ln_w);
+        pass.set_buf(3, w2);
+        pass.set_buf(4, sc, scr.h_norm);
+        pass.set_buf(5, capture ? tap : LamqBufRef{sc, scr.h_cur, 0});
+        pass.set_buf(6, a.w2);
+        pass.set_buf(7, b.w2);
+        pass.set_buf(8, sc, scr.x_rot[0]);
+        pass.set_buf(9, sc, scr.x_rot[mlp ? 1 : 3]);
+        pass.set_bytes(10, &params, sizeof(params));
+        pass.set_buf(11, (down_fused_r3 && prev) ? prev->down_proj.w3 : LamqBufRef{sc, scr.h_cur, 0});
+        pass.dispatch_tgs(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+        return true;
+    }
+
     // The standalone hooks and the model share tile selection, binding and split reduction.
-    void encode_sdpa(
-        LamqMtl4Pass &pass, const GlimmerSdpaParams &p, int kv_idx,
+    bool encode_sdpa(
+        LamqMtl4Pass &pass, GlimmerSdpaParams p, int kv_idx,
         LamqBufRef q, const GlimmerKV &kv, LamqBufRef blk_k, LamqBufRef blk_v, LamqBufRef gate,
-        LamqBufRef partial, LamqBufRef lse, LamqBufRef out, LamqBufRef selected = {}
+        LamqBufRef partial, LamqBufRef lse, LamqBufRef out, LamqBufRef selected = {},
+        const GlimmerBoundLinear *proj = nullptr
     ) const {
         const uint32_t rows = (p.n_heads / p.n_kv_heads) * p.T;
-        const bool wide = p.head_dim == 128u && rows >= 64u;
+        // Keep explicit test split counts and small-window reduction boundaries.
+        // Four SIMD groups per Q4 tile reduce the long-context merge to six splits.
+        bool narrow_q4 = false, ring64 = false;
+        if (m6_decode && proj && p.head_dim == 128u && p.n_heads == 32u && p.n_kv_heads == 2u) {
+            const uint32_t total = p.start_pos + p.T;
+            const bool swa = p.flags & 1u;
+            const uint32_t keys = swa ? std::min(total, p.swa_window) : total;
+            ring64 = p_m6_swa64 && swa && (p.flags & 2u) && p.swa_window == 2048u && p.start_pos >= 256u &&
+                     (p.T == 4u || p.T == 8u || p.T == 12u || p.T == 16u);
+            if (ring64 && (p.flags & 4u)) {
+                for (uint32_t t = 0; t < p.T; ++t) ring64 &= p.tree_pos_offsets[t] < p.T;
+            }
+            if (ring64) {
+                p.n_splits = p.T == 4u ? (p.start_pos <= 512u ? 9u : 11u) : 48u / p.T;
+            } else if (p.T == 16u && !swa && kv_idx == 2 && keys >= 4096u) {
+                narrow_q4 = true;
+                p.n_splits = p.n_selected ? std::min(6u, p.n_splits) : 6u;
+            } else if (keys > 256u && (swa || kv_idx == 2)) {
+                if (p.T == 16u && keys <= 2048u) p.n_splits = 3u;
+                if (p.T == 4u) p.n_splits = keys <= 576u ? 9u : keys <= 4096u ? 12u : 18u;
+                if (p.T == 1u && keys <= 576u) p.n_splits = 18u;
+            }
+        }
+        const bool wide = !narrow_q4 && p.head_dim == 128u && rows >= 64u;
         const int tile = wide ? 3 : hd_to_idx(p.head_dim);
-        pass.set_pso(p_sdpa[p.n_selected != 0u][tile][kv_idx]);
+        pass.set_pso(ring64 ? p_m6_swa64 : p_sdpa[p.n_selected != 0u][tile][kv_idx]);
         pass.set_buf(0, q);
         pass.set_buf(1, kv.k);
         pass.set_buf(2, kv.ks);
@@ -1111,19 +2474,30 @@ struct GlimmerNativeEngine {
         if (p.n_selected) pass.set_buf(14, selected);
         const uint32_t tiles = (rows + 15u) / 16u;
         const uint32_t limit = (uint32_t)pass.cur_pso.maxTotalThreadsPerThreadgroup / 32u;
-        const uint32_t nsg = wide ? 8u : std::min({tiles, 16u, limit});
+        const uint32_t nsg = wide ? 8u : std::min({tiles, narrow_q4 ? 4u : 16u, limit});
         const uint32_t groups = wide ? (rows + 63u) / 64u : (tiles + nsg - 1u) / nsg;
         pass.dispatch_tgs(MTLSizeMake(groups, p.n_kv_heads, p.n_splits), MTLSizeMake(nsg * 32u, 1, 1));
-        if (p.n_splits == 1u) return;
+        if (p.n_splits == 1u) return false;
 
         pass.barrier();
-        pass.set_pso(p_sdpa_merge);
+        const bool pack = p_merge_pack && proj && p.head_dim == 128u &&
+                          can_pack(*proj, p.n_heads * p.head_dim, p.T);
+        pass.set_pso(pack ? p_merge_pack : p_sdpa_merge);
         pass.set_buf(0, partial);
         pass.set_buf(1, lse);
         pass.set_buf(2, gate);
-        pass.set_buf(3, out);
-        pass.set_bytes(4, &p, sizeof(p));
-        pass.dispatch_tgs(MTLSizeMake((NSUInteger)p.T * p.n_heads, 1, 1), MTLSizeMake(p.head_dim, 1, 1));
+        if (pack) {
+            const uint32_t cfg[] = {p.T, p.n_heads, p.n_splits, p.gate_stride, p.gate_off};
+            pass.set_buf(3, ctx->scratch_buf, scr.x_rot[0]);
+            pass.set_bytes(4, cfg, sizeof(cfg));
+            pass.set_buf(5, proj->w2);
+        } else {
+            pass.set_buf(3, out);
+            pass.set_bytes(4, &p, sizeof(p));
+        }
+        pass.dispatch_tgs(MTLSizeMake((NSUInteger)p.T * p.n_heads, 1, 1),
+                          MTLSizeMake(pack ? 32u : p.head_dim, 1, 1));
+        return pack;
     }
 
     void encode_add_rms_res_rms(
@@ -1205,8 +2579,9 @@ struct GlimmerNativeEngine {
     // after loading the extra library, not in the per-layer command loop.
     struct StqKernels {
         id<MTLComputePipelineState> gemv[2]{}, nax[2]{}, tm2 = nil;
+        id<MTLComputePipelineState> m6[3]{}, m6_s3[3]{};
     } stq[5];
-    id<MTLComputePipelineState> stq_pre = nil, stq_pack = nil, stq_post = nil;
+    id<MTLComputePipelineState> stq_pre = nil, stq_pack = nil, stq_post = nil, stq_red3 = nil;
 
     void init_stq() {
         stq_pre = ctx->pso("lamq_stq_fwht128_pre_bf16_to_f32");
@@ -1224,6 +2599,19 @@ struct GlimmerNativeEngine {
             stq[i].nax[0] = get("lamq_stq_nax_%s_bf16");
             stq[i].nax[1] = get("lamq_stq_nax_%s_fused_f32");
             stq[i].tm2 = get("lamq_stq_nax_%s_tm2_f32");
+            if (m6_decode) {
+                constexpr unsigned batch[] = {1, 8, 16};
+                for (unsigned j = 0; j < 3; ++j) {
+                    char name[48];
+                    std::snprintf(name, sizeof(name), "m6_stq_%u_s4_m%u", 32 + 8*i, batch[j]);
+                    stq[i].m6[j] = ctx->pso(name);
+                    if (32 + 8*i == 40 || 32 + 8*i == 48) {
+                        std::snprintf(name, sizeof(name), "m6_stq_s3_4_%u_m%u", 32 + 8*i, batch[j]);
+                        stq[i].m6_s3[j] = ctx->pso(name);
+                    }
+                }
+                stq_red3 = ctx->pso("m6_stq_reduce3_fwht_bf16");
+            }
         }
     }
 
@@ -1239,12 +2627,14 @@ struct GlimmerNativeEngine {
         size_t x_rot_off, tmp;
         uint32_t rows;
         bool tm2;
+        uint32_t threads;
     };
 
     int encode_stq_prep(
         LamqMtl4Pass &pass, const GlimmerBoundLinear &lin, uint32_t T,
         id<MTLBuffer> x, NSUInteger xo, const StqShape &shape, size_t x_rot_off, size_t tmp_off, StqDispatch &job,
-        bool f32 = false, float mult = 1.0f, float cap = 0.0f, uint32_t gate_flags = 0u
+        bool f32 = false, float mult = 1.0f, float cap = 0.0f, uint32_t gate_flags = 0u,
+        bool packed = false
     ) const {
         if (!lin.M || !lin.K || !lin.w0.buf) return -10;
         const uint32_t n = lin.aux == 3 ? 48 : lin.aux == 4 ? 64 : lin.aux;
@@ -1253,7 +2643,20 @@ struct GlimmerNativeEngine {
         const auto &k = stq[(n - 32) / 8];
         const bool tm2 = shape.tm2_bytes != 0;
         const auto prep = T == 1 ? stq_pre : stq_pack;
-        const auto mat = T == 1 ? k.gemv[f32] : tm2 ? k.tm2 : k.nax[f32];
+        auto mat = T == 1 ? k.gemv[f32] : tm2 ? k.tm2 : k.nax[f32];
+        uint32_t threads = 256;
+        // Keep the common path for padded shapes, prefill and FP32 output.
+        // For the long K=19968 down projection, four splits only help N=32/48.
+        if (!f32 && T <= 16 && lin.M == op * 32u && lin.K == it * 16u) {
+            const auto fast = k.m6[T == 1 ? 0 : T <= 8 ? 1 : 2];
+            const bool hidden = lin.K == 6656 && lin.M == (n <= 48 ? 19968u : 4096u);
+            const bool down = lin.M == 6656 && lin.K == 19968 && (n == 32 || n == 48);
+            const bool output = lin.M == 6656 && lin.K == 4096 && n == 56;
+            if (fast && (hidden || down || output)) {
+                mat = fast;
+                threads = 512;
+            }
+        }
         if (!prep || !mat || (tm2 && !stq_post)) return -41;
         if (op % 4 || it % 8 || it * 16 < lin.K || op * 32 < lin.M ||
             lin.w0.length < (size_t)op * it * n * 4u ||
@@ -1262,13 +2665,18 @@ struct GlimmerNativeEngine {
             x_rot_off + shape.packed_bytes > tmp_off ||
             tmp_off > ctx->scratch_cap || shape.tm2_bytes > ctx->scratch_cap - tmp_off) return -42;
         const LamqStqCfg cfg{T, lin.K, lin.M, it, op, lin.flags | (f32 ? 4u : 0u) | gate_flags, mult, cap};
-        job = {cfg, mat, x_rot_off, tmp_off, rows, tm2};
-        pass.set_pso(prep);
+        job = {cfg, mat, x_rot_off, tmp_off, rows, tm2, threads};
+        if (packed) return 0;
+        const bool swiglu = p_swiglu_pack && gate_flags && T <= 16u && can_pack(lin, lin.K, T);
+        pass.set_pso(swiglu ? p_swiglu_pack : prep);
         pass.set_buf(0, x, xo);
         pass.set_buf(1, lin.w2);
         pass.set_buf(2, ctx->scratch_buf, x_rot_off);
         pass.set_bytes(3, &cfg, sizeof(cfg));
-        pass.dispatch_tgs(MTLSizeMake(it / 8, rows, 1), MTLSizeMake(32, 1, 1));
+        if (swiglu)
+            pass.dispatch_tgs(MTLSizeMake((it + 63u) / 64u, T, 1), MTLSizeMake(256, 1, 1));
+        else
+            pass.dispatch_tgs(MTLSizeMake(it / 8, rows, 1), MTLSizeMake(32, 1, 1));
         return 0;
     }
 
@@ -1297,21 +2705,22 @@ struct GlimmerNativeEngine {
             pass.set_buf(2, lin.w3);
             pass.set_buf(3, y, yo);
             pass.set_bytes(4, &cfg, sizeof(cfg));
-            pass.dispatch_tgs(MTLSizeMake(op / 4, (T + 15) / 16, 1), MTLSizeMake(256, 1, 1));
+            pass.dispatch_tgs(MTLSizeMake(op / 4, (T + 15) / 16, 1), MTLSizeMake(job.threads, 1, 1));
         }
     }
 
     int encode_stq(
         LamqMtl4Pass &pass, const GlimmerBoundLinear &lin, uint32_t T,
         id<MTLBuffer> x, NSUInteger xo, id<MTLBuffer> y, NSUInteger yo, size_t x_rot_off,
-        bool f32, float mult = 1.0f, float cap = 0.0f, uint32_t gate_flags = 0u
+        bool f32, float mult = 1.0f, float cap = 0.0f, uint32_t gate_flags = 0u, bool packed = false
     ) const {
         StqDispatch job;
         const StqShape shape(lin, T, f32);
         const size_t tmp_off = lamq_align_up(x_rot_off + shape.packed_bytes, 256u);
-        int rc = encode_stq_prep(pass, lin, T, x, xo, shape, x_rot_off, tmp_off, job, f32, mult, cap, gate_flags);
+        int rc = encode_stq_prep(pass, lin, T, x, xo, shape, x_rot_off, tmp_off, job,
+                                  f32, mult, cap, gate_flags, packed);
         if (rc) return rc;
-        pass.barrier();
+        if (!packed) pass.barrier();
         encode_stq_mat(pass, lin, job, y, yo);
         return 0;
     }
@@ -1370,6 +2779,27 @@ struct GlimmerNativeEngine {
         if (!lin.M || !lin.K || !lin.w0.buf) return -10;
         if (lin.kind == GLIMMER_LIN_STQ)
             return encode_stq(pass, lin, T, x, xo, y, yo, scr.x_rot[0], false);
+
+        if (lin.kind == GLIMMER_LIN_BF12 && lin.M == 256 && lin.K == 6656 &&
+            T >= 4 && T <= 16 && lin.w1.buf && lin.w2.buf && lin.w3.buf) {
+            auto kernel = p_m6_bf12[T <= 4 ? 0 : T <= 8 ? 1 : 2];
+            if (kernel) {
+                const size_t weights = (size_t)lin.M * lin.K;
+                if (lin.w0.length < weights || lin.w1.length < weights / 2 ||
+                    lin.w3.length < (lin.M + 1u) * sizeof(uint32_t)) return -10;
+                const GlimmerDims4 d{T, lin.M, lin.K, lin.aux};
+                pass.set_pso(kernel);
+                pass.set_buf(0, x, xo);
+                pass.set_buf(1, lin.w0);
+                pass.set_buf(2, lin.w1);
+                pass.set_buf(3, lin.w2);
+                pass.set_buf(4, lin.w3);
+                pass.set_buf(5, y, yo);
+                pass.set_bytes(6, &d, sizeof(d));
+                pass.dispatch_tgs(MTLSizeMake(T > 8 ? 16 : 64, 1, 1), MTLSizeMake(T > 8 ? 256 : 128, 1, 1));
+                return 0;
+            }
+        }
 
         // Keep the common G64 and dense kernels for their tuned geometries.
         const bool affine = lin.kind >= GLIMMER_LIN_Q8 && lin.kind <= GLIMMER_LIN_Q4;
@@ -1453,7 +2883,7 @@ struct GlimmerNativeEngine {
     template <size_t N>
     int encode_split_bf16(
         LamqMtl4Pass &pass, uint32_t T, id<MTLBuffer> x, NSUInteger xo,
-        id<MTLBuffer> y, StqArena x_rot, const LinearOutput (&outputs)[N]
+        id<MTLBuffer> y, StqArena x_rot, const LinearOutput (&outputs)[N], bool packed_pair = false
     ) const {
         static_assert(N <= 4);
         StqDispatch jobs[N];
@@ -1466,9 +2896,11 @@ struct GlimmerNativeEngine {
             if (lin.kind != GLIMMER_LIN_STQ) continue;
             const StqShape shape(lin, T);
             if (shape.packed_bytes > x_rot.stride) return -42;
-            const int rc = encode_stq_prep(pass, lin, T, x, xo, shape, x_rot[i], tmp_off, jobs[i]);
+            const bool packed = packed_pair && (i == 0 || i == N - 1);
+            const int rc = encode_stq_prep(pass, lin, T, x, xo, shape, x_rot[i], tmp_off, jobs[i],
+                                           false, 1.0f, 0.0f, 0u, packed);
             if (rc) return rc;
-            prepared = true;
+            prepared |= !packed;
         }
         if (prepared) pass.barrier();
         bool tmp_in_use = false;
@@ -1488,8 +2920,10 @@ struct GlimmerNativeEngine {
 
     int encode_mlp(
         LamqMtl4Pass &pass, const GlimmerBoundLayer &L, uint32_t T,
-        id<MTLBuffer> x, NSUInteger xo, id<MTLBuffer> y, NSUInteger yo
+        id<MTLBuffer> x, NSUInteger xo, id<MTLBuffer> y, NSUInteger yo, bool packed = false,
+        bool can_fuse_r3 = false, bool *out_fused_r3 = nullptr
     ) const {
+        if (out_fused_r3) *out_fused_r3 = false;
         const uint32_t I = intermediate_size;
         const bool fused = L.gate_up_proj.kind != GLIMMER_LIN_NONE;
         const NSUInteger up_off = scr.mlp_gu + (NSUInteger)T * I * 2u;
@@ -1499,13 +2933,49 @@ struct GlimmerNativeEngine {
             rc = encode_linear_bf16(pass, L.gate_up_proj, T, x, xo, sc, scr.mlp_gu);
         } else {
             rc = encode_split_bf16(pass, T, x, xo, sc, scr.x_rot,
-                                   {{L.mlp_gate_proj, scr.mlp_gu}, {L.mlp_up_proj, up_off}});
+                                   {{L.mlp_gate_proj, scr.mlp_gu}, {L.mlp_up_proj, up_off}}, packed);
         }
         if (rc) return rc;
         pass.barrier();
-        if (L.down_proj.kind == GLIMMER_LIN_STQ && L.down_proj.K == I && !(I & 3u))
+        if (L.down_proj.kind == GLIMMER_LIN_STQ && L.down_proj.K == I && !(I & 3u)) {
+            const uint32_t dn = L.down_proj.aux == 3 ? 48 : L.down_proj.aux == 4 ? 64 : L.down_proj.aux;
+            const bool use_s3 = m6_decode && T <= 16u &&
+                                L.down_proj.M == 6656u && I == 19968u && (dn == 40u || dn == 48u) &&
+                                stq_red3 != nil;
+            if (use_s3) {
+                const auto &k = stq[(dn - 32u) / 8u];
+                auto s3 = k.m6_s3[T == 1u ? 0 : T <= 8u ? 1 : 2];
+                if (s3) {
+                    StqDispatch job;
+                    const StqShape shape(L.down_proj, T, false);
+                    const size_t tmp_off = lamq_align_up(scr.x_rot[0] + shape.packed_bytes, 256u);
+                    rc = encode_stq_prep(pass, L.down_proj, T, sc, scr.mlp_gu, shape, scr.x_rot[0], tmp_off,
+                                         job, false, 1.0f, 0.0f, fused ? 8u : 16u, false);
+                    if (rc) return rc;
+                    pass.barrier();
+                    pass.set_pso(s3);
+                    pass.set_buf(0, sc, job.x_rot_off);
+                    pass.set_buf(1, L.down_proj.w0);
+                    pass.set_buf(2, sc, scr.o_part);
+                    pass.set_bytes(3, &job.cfg, sizeof(job.cfg));
+                    pass.dispatch_tgs(MTLSizeMake(job.cfg.OP / 4u, 3u, 1u), MTLSizeMake(512, 1, 1));
+                    if (can_fuse_r3 && out_fused_r3) {
+                        *out_fused_r3 = true;
+                        return 0;
+                    }
+                    pass.barrier();
+                    pass.set_pso(stq_red3);
+                    pass.set_buf(0, sc, scr.o_part);
+                    pass.set_buf(1, L.down_proj.w3);
+                    pass.set_buf(2, y, yo);
+                    pass.set_bytes(3, &job.cfg, sizeof(job.cfg));
+                    pass.dispatch_tgs(MTLSizeMake(job.cfg.OP / 4u, T, 1u), MTLSizeMake(32, 1, 1));
+                    return 0;
+                }
+            }
             return encode_stq(pass, L.down_proj, T, sc, scr.mlp_gu, y, yo, scr.x_rot[0],
                               false, 1.0f, 0.0f, fused ? 8u : 16u);
+        }
 
         GlimmerSwiGLUParams gp{T, I, fused ? 2u * I : I, fused ? I : T * I};
         pass.set_pso(p_swiglu);
@@ -1520,9 +2990,10 @@ struct GlimmerNativeEngine {
     int encode_linear_f32(
         LamqMtl4Pass &pass, const GlimmerBoundLinear &lin, uint32_t T,
         id<MTLBuffer> x, NSUInteger xo, id<MTLBuffer> y, NSUInteger yo,
-        float mult = 1.0f, float cap = 0.0f, bool greedy = false, float margin = 0.0f
+        float mult = 1.0f, float cap = 0.0f, bool greedy = false, float margin = 0.0f,
+        const GlimmerForwardArgs *args = nullptr
     ) const {
-        if (is_cert(lin)) return encode_cert(pass, lin, T, x, xo, y, yo, mult, cap, greedy, margin);
+        if (is_cert(lin)) return encode_cert(pass, lin, T, x, xo, y, yo, mult, cap, greedy, margin, args);
         if (lin.kind == GLIMMER_LIN_STQ) return encode_stq(pass, lin, T, x, xo, y, yo, scr.x_rot[0], true, mult, cap);
         return encode_vector_linear(pass, lin, T, x, xo, y, yo, true, mult, cap);
     }
@@ -1576,9 +3047,16 @@ GlimmerNativeEngine *glimmer_engine_create(
                 return nullptr;
             }
         }
+        const bool m6 = lang_ver == 410 && [ctx->device.name isEqualToString:@"Apple M6"];
+        if (m6 && compile_glimmer_source(ctx, "m6_decode", m6_decode_source, err, &lang_ver) != 0) {
+            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "m6_decode compile: %s", err.c_str());
+            lamq_metal_destroy(ctx);
+            return nullptr;
+        }
         ctx->save_archive();
 
         auto *eng = new GlimmerNativeEngine();
+        eng->m6_decode = m6;
         eng->ctx = ctx;
         eng->metal_language_version = lang_ver;
         if (!eng->init_psos()) {
@@ -1698,6 +3176,7 @@ int glimmer_engine_bind_model(GlimmerNativeEngine *eng, const GlimmerModelDesc *
         eng->embed_table = desc->has_gpu_embed ? eng->ctx->wrap(desc->embed_table, false, desc->file_mask & 1u) : LamqBufRef{nil, 0, 0};
         eng->final_norm_w = eng->ctx->wrap(desc->final_norm_w, false, desc->file_mask & 2u);
         eng->final_norm_w_is_f32 = desc->final_norm_w_is_f32;
+        eng->previous_count = 0;
         eng->lm_head = wrap_linear(eng->ctx, desc->lm_head, false);
 
         eng->layers.clear();
@@ -2084,12 +3563,14 @@ int glimmer_engine_forward(
         const LamqBufRef norm{sc, eng->scr.h_norm, 0};
 
         // 1. Decoder Layers 0 .. num_layers - 1
+        bool qg_packed = eng->encode_norm_pack(pass, T, eng->layers[0], nullptr, false);
+        if (qg_packed) pass.barrier();
         uint32_t global_slot = 0;
         for (uint32_t li = 0u; li < eng->num_layers; ++li) {
             const auto &L = eng->layers[li];
 
             // 1a. Later layers already have their input norm from the previous layer.
-            if (li == 0u) {
+            if (li == 0u && !qg_packed) {
                 GlimmerNormParams np{T, H, eng->rms_norm_eps, 1.0f, L.norm_type[0], 0u, 0u, 0u};
                 pass.set_pso(eng->p_centered_norm);
                 pass.set_buf(0, sc, eng->scr.h_cur);
@@ -2104,7 +3585,7 @@ int glimmer_engine_forward(
             const bool split_qkvg = L.qkvg_proj.kind == GLIMMER_LIN_NONE;
             const int qkvg_rc = split_qkvg
                 ? eng->encode_split_bf16(pass, T, sc, eng->scr.h_norm, sc, eng->scr.x_rot,
-                    {{L.q_proj, q_tmp}, {L.k_proj, k_tmp}, {L.v_proj, v_tmp}, {L.gate_proj, g_tmp}})
+                    {{L.q_proj, q_tmp}, {L.k_proj, k_tmp}, {L.v_proj, v_tmp}, {L.gate_proj, g_tmp}}, qg_packed)
                 : eng->encode_linear_bf16(pass, L.qkvg_proj, T, sc, eng->scr.h_norm, sc, eng->scr.qkvg);
             if (qkvg_rc) { pass.discard(); return qkvg_rc; }
             pass.barrier();
@@ -2150,7 +3631,8 @@ int glimmer_engine_forward(
                 pass.barrier();
             }
 
-            // 1d. 16:1 GQA Split-K SDPA + fused `* sigmoid(gate)` -> scr.attn_out
+            // 1d. Split-K SDPA with gated merge and optional output rotation.
+            bool o_packed;
             {
                 const uint32_t selected = is_sliding ? 0u : plan.n_selected;
                 const uint32_t n_splits = selected ? plan.splits(T) : choose_sdpa_splits(
@@ -2181,10 +3663,12 @@ int glimmer_engine_forward(
                     }
                     ++global_slot;
                 }
-                eng->encode_sdpa(pass, sp, kv_idx, q, kv,
+                o_packed = eng->encode_sdpa(pass, sp, kv_idx, q, kv,
                     {sc, eng->scr.blk_k, 0}, {sc, eng->scr.blk_v, 0}, {sc, gate_buf, 0},
-                    {sc, eng->scr.o_part, 0}, {sc, eng->scr.lse_part, 0}, {sc, eng->scr.attn_out, 0}, blocks);
-                pass.barrier();
+                    {sc, eng->scr.o_part, 0}, {sc, eng->scr.lse_part, 0}, {sc, eng->scr.attn_out, 0},
+                    blocks, &L.o_proj);
+                // Split attention already fenced the ring reads. Commit can overlap its merge.
+                if (!o_packed) pass.barrier();
 
                 // Commit staged SWA block K/V into ring buffer (after SDPA finished reading old slots!)
                 if (stage_swa) {
@@ -2210,34 +3694,48 @@ int glimmer_engine_forward(
 
             // 1e. o_proj -> scr.proj_out
             {
-                int rc = eng->encode_linear_bf16(pass, L.o_proj, T, sc, eng->scr.attn_out, sc, eng->scr.proj_out);
+                if (o_packed)
+                    pass.barrier();
+                int rc = o_packed
+                    ? eng->encode_stq(pass, L.o_proj, T, sc, eng->scr.attn_out, sc, eng->scr.proj_out,
+                                      eng->scr.x_rot[0], false, 1.0f, 0.0f, 0u, true)
+                    : eng->encode_linear_bf16(pass, L.o_proj, T, sc, eng->scr.attn_out, sc, eng->scr.proj_out);
                 if (rc != 0) { pass.discard(); return rc; }
                 pass.barrier();
             }
 
             // 1f-g. Add the normalised attention output and prepare the MLP input.
-            eng->encode_add_rms_res_rms(
-                pass, T, H, eng->post_norm_eps, eng->rms_norm_eps, proj, residual,
-                L.post_attn_ln_w, L.norm_type[1], L.pre_ffn_ln_w, L.norm_type[2], true, residual, norm);
+            const bool gu_packed = eng->encode_norm_pack(pass, T, L, &L, true);
+            if (!gu_packed)
+                eng->encode_add_rms_res_rms(
+                    pass, T, H, eng->post_norm_eps, eng->rms_norm_eps, proj, residual,
+                    L.post_attn_ln_w, L.norm_type[1], L.pre_ffn_ln_w, L.norm_type[2], true, residual, norm);
             pass.barrier();
 
             // 1h-i. GateUp, SwiGLU and down projection.
+            const uint32_t slot = li < 64u ? tap_slots[li] : 0xFFFFFFFFu;
+            const bool last = li + 1u == eng->num_layers;
+            bool down_fused_r3 = false;
             {
-                int rc = eng->encode_mlp(pass, L, T, sc, eng->scr.h_norm, sc, eng->scr.proj_out);
+                const bool can_fuse_r3 = !last && eng->can_norm_pack(T, eng->layers[li + 1u], &L, false);
+                int rc = eng->encode_mlp(pass, L, T, sc, eng->scr.h_norm, sc, eng->scr.proj_out,
+                                         gu_packed, can_fuse_r3, &down_fused_r3);
                 if (rc != 0) { pass.discard(); return rc; }
                 pass.barrier();
             }
 
             // 1j. Capture the BF16 residual before the next input norm or final norm.
-            const uint32_t slot = li < 64u ? tap_slots[li] : 0xFFFFFFFFu;
-            const bool last = li + 1u == eng->num_layers;
             if (!last || fuse_final) {
                 const auto &w2 = last ? eng->final_norm_w : eng->layers[li + 1u].input_ln_w;
                 const uint32_t type2 = last ? (uint32_t)eng->final_norm_w_is_f32 : eng->layers[li + 1u].norm_type[0];
-                eng->encode_add_rms_res_rms(
-                    pass, T, H, eng->post_norm_eps, eng->rms_norm_eps, proj, residual,
-                    L.post_ffn_ln_w, L.norm_type[3], w2, type2, !last, residual, norm,
-                    b_tapped, n_taps, slot, args->tap_layout);
+                qg_packed = !last && eng->encode_norm_pack(pass, T, eng->layers[li + 1u], &L, false,
+                                                            b_tapped, n_taps, slot, args->tap_layout,
+                                                            down_fused_r3);
+                if (!qg_packed)
+                    eng->encode_add_rms_res_rms(
+                        pass, T, H, eng->post_norm_eps, eng->rms_norm_eps, proj, residual,
+                        L.post_ffn_ln_w, L.norm_type[3], w2, type2, !last, residual, norm,
+                        b_tapped, n_taps, slot, args->tap_layout);
                 pass.barrier();
             } else {
                 // No logits or only the last row: do not normalise the entire block.
@@ -2281,7 +3779,7 @@ int glimmer_engine_forward(
             const bool greedy = args->compute_argmax != 0u;
             const int rc = eng->encode_linear_f32(
                 pass, eng->lm_head, n_lg_rows, sc, eng->scr.h_norm, b_logits.buf, b_logits.offset,
-                eng->output_multiplier, eng->final_logit_softcapping, greedy, args->cert_log_margin
+                eng->output_multiplier, eng->final_logit_softcapping, greedy, args->cert_log_margin, args
             );
             if (rc != 0) { pass.discard(); return rc; }
             if (greedy && !eng->cert_rows) {
@@ -2322,7 +3820,9 @@ int glimmer_engine_forward(
             const uint32_t *ids = (const uint32_t *)((const uint8_t *)eng->io_buf.contents + eng->io_argmax_ids_off);
             for (uint32_t r = 0u; r < n_lg_rows; ++r) {
                 args->argmax_out[r] = ids[r];
+                eng->previous_ids[r] = ids[r];
             }
+            eng->previous_count = n_lg_rows;
         }
         return 0;
     }
