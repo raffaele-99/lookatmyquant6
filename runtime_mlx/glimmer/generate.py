@@ -965,10 +965,13 @@ class GlimmerGenerator:
                     chunk_tokens = ids[pos:end]
                     want_taps = tap_layers if pos < matched or end > len(ids) - window else None
                     want_logits = "last" if end == len(ids) else "none"
+                    # Keep the final prompt chunk(s) containing the user's question exact dense
+                    # so sparse block-selection on earlier document tokens never drops buried facts.
+                    chunk_sparse_k = 0 if (want_logits == "last" or len(ids) - end < 512) else None
                     lg, tapped, hidden = self.model.forward_with_taps(
                         mx.array([chunk_tokens], dtype=mx.int32),
                         cache=suffix if read_only else cache, capture_layers=want_taps,
-                        compute_logits=want_logits,
+                        compute_logits=want_logits, global_sparse_k=chunk_sparse_k,
                     )
                     del hidden
                     if end == len(ids):
