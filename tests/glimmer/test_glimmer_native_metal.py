@@ -4,6 +4,7 @@ tests for `runtime_mlx.glimmer.native` against `mlx_lm.models.muse_glimmer.Model
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ from mlx.utils import tree_map
 from mlx_lm.models.muse_glimmer import Model as MlxLmGlimmerModel
 from mlx_lm.models.muse_glimmer import ModelArgs as MlxLmGlimmerArgs
 
+from runtime_mlx.common.hot_embed import HotEmbedTable
+from runtime_mlx.glimmer.native.native_decode import GLIMMER_LIN_Q3
 from runtime_mlx.common.native_metal import LamqPtrView, mx_ptr_view, native_metal_enabled
 from runtime_mlx.common.weight_codecs import (
     BF12Matrix,
@@ -144,6 +147,36 @@ class _SyntheticHybridCache:
         )
 
 
+def _cold_m6_ms(eng: GlimmerNativeDecodeEngine, run, repeats: int = 15) -> float:
+    """Measure GPU ticks and host wait separately after a 64 MiB GPU cache sweep."""
+    enable = eng._lib.glimmer_test_enable_timestamps
+    enable.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    enable.restype = ctypes.c_int
+    command_ms = eng._lib.glimmer_test_command_ms
+    command_ms.argtypes = [ctypes.c_void_p]
+    command_ms.restype = ctypes.c_double
+    sweep = mx.arange(1 << 24, dtype=mx.uint32)
+    mx.eval(sweep)
+    run()  # Exclude first-use allocation and pipeline warm-up.
+    # Bring the GPU out of its idle power state without warming the model.
+    for _ in range(64):
+        sweep = sweep + 1
+        mx.eval(sweep)
+    gpu, host = [], []
+    assert enable(eng.handle, 1) == 0
+    try:
+        for _ in range(repeats):
+            mx.eval(mx.sum(sweep))
+            run()
+            gpu.append(command_ms(eng.handle))
+            host.append(eng.last_gpu_ms)
+    finally:
+        assert enable(eng.handle, 0) == 0
+    assert all(0 < g <= h + 0.01 for g, h in zip(gpu, host))
+    print(f"GPU {np.median(gpu):.4f} ms, submit-to-wait {np.median(host):.4f} ms")
+    return float(np.median(gpu))
+
+
 @pytest.fixture(scope="module")
 def shared_engine() -> GlimmerNativeDecodeEngine:
     eng = GlimmerNativeDecodeEngine()
@@ -174,11 +207,16 @@ def test_metal4_compile_and_required_kernels(shared_engine: GlimmerNativeDecodeE
         "glimmer_sdpa_splitk_gate_bf16",
         "glimmer_sdpa_splitk_gate_q8",
         "glimmer_sdpa_splitk_gate_q4",
+        *(f"glimmer_sdpa_nax_splitk_gate_{kind}" for kind in ("bf16", "q4", "q8")),
         "glimmer_sdpa_merge_gate_bf16",
         "glimmer_swiglu_bf16",
         "glimmer_logit_softcap_f32",
         "glimmer_copy_tap_bf16",
         "glimmer_zp16_q4_g64_t1_bf16",
+        *(f"glimmer_nax{bm}_{kind}" for bm in (8, 16) for kind in ("q3", "q4", "zp16", "bf12")),
+        "lamq_cert_prep_bf16_x",
+        *(f"lamq_nax{bm}_cert{bits}p1_{op}_f32"
+          for bm in (8, 16) for bits in (4, 5) for op in ("full", "filter", "affine")),
         "glimmer_cert4p1_full_t1_f32",
         "glimmer_cert5p1_full_t1_f32",
     ]
@@ -227,7 +265,7 @@ def test_kernel_scaleless_rmsnorm(
     assert max_diff <= 2e-2, f"scaleless_rmsnorm max_diff={max_diff}"
 
 
-@pytest.mark.parametrize("eps,w_dtype", [(1e-5, mx.bfloat16), (1e-8, mx.bfloat16), (1e-5, mx.float32), (1e-8, mx.float32)])
+@pytest.mark.parametrize("eps,w_dtype", [(1e-5, mx.bfloat16), (1e-8, mx.bfloat16), (1e-5, mx.float32), (1e-8, mx.float32), (1e-5, mx.float16), (1e-8, mx.float16)])
 def test_kernel_centered_rmsnorm_and_res_add(
     shared_engine: GlimmerNativeDecodeEngine,
     eps: float,
@@ -242,7 +280,7 @@ def test_kernel_centered_rmsnorm_and_res_add(
     out_res = mx.array(res)  # also verify in-place out == residual!
     mx.eval(x, res, w, y, out_res)
 
-    w_is_f32 = 1 if w_dtype == mx.float32 else 0
+    w_is_f32 = {mx.bfloat16: 0, mx.float32: 1, mx.float16: 2}[w_dtype]
     rc = shared_engine._lib.glimmer_test_centered_rmsnorm(
         shared_engine.handle, T, D, eps, w_is_f32, mx_ptr_view(x), mx_ptr_view(w), mx_ptr_view(y)
     )
@@ -564,7 +602,7 @@ def test_kernel_logit_softcap_argmax_topk(
         np.testing.assert_allclose(got_vals, ref_np[t, order[:top_k]], rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("T", [1, 4, 10])
+@pytest.mark.parametrize("T", [1, 4, 8, 10, 16])
 def test_linear_dispatch_all_formats(shared_engine: GlimmerNativeDecodeEngine, T: int) -> None:
     """Verify Q4/Q5/Q6/Q8_G64, ZP16, BF12-Exact, BF16, Cert4p1, Cert5p1, and GS=32 affine."""
     rng = np.random.default_rng(500 + T)
@@ -1259,3 +1297,752 @@ def test_e2e_cache_growth_suspend_residency_and_hot_embed_lookup_np() -> None:
     finally:
         eng.close()
 
+
+
+@pytest.mark.parametrize("T", [2, 8, 16])
+@pytest.mark.parametrize("is_sliding,kv_bits", [(1, 0), (0, 0), (0, 4), (0, 8)])
+def test_glimmer_nax_sdpa(
+    shared_engine: GlimmerNativeDecodeEngine, T: int, is_sliding: int, kv_bits: int,
+) -> None:
+    suffix = f"q{kv_bits}" if kv_bits else "bf16"
+    assert shared_engine.has_kernel(f"glimmer_sdpa_nax_splitk_gate_{suffix}")
+    # Use the same FP32 reference as single-token decode. Include ragged and empty splits.
+    test_kernel_sdpa_splitk_gate_16to1_gqa(
+        shared_engine, T, is_sliding, kv_bits, 1 if T == 8 else 32,
+    )
+
+
+@pytest.mark.parametrize("mode", ["bf16", "q8_0", "q4_0"])
+def test_glimmer_tree_sdpa_and_wrapped_rollback(mode: str) -> None:
+    """Compare a width-16 tree with independent causal paths through SWA and global layers."""
+    model = _make_tiny_glimmer(seed=184, num_heads=4, sliding_window=12)
+    eng = GlimmerNativeDecodeEngine(model)
+    prefix = list(range(1, 17))
+    tokens = list(range(91, 107))
+    # Interleave branches. Several children must see parents in later physical slots.
+    order = [0, 9, 1, 14, 6, 13, 7, 15, 12, 4, 2, 10, 8, 5, 11, 3]
+    paths = []
+    for node in order:
+        path = [node]
+        while node:
+            node = (node - 1) // 2
+            path.append(node)
+        paths.append([order.index(n) for n in reversed(path)])
+    masks = [sum(1 << slot for slot in path) for path in paths]
+
+    def fresh_cache():
+        cache = _SyntheticHybridCache(
+            num_layers=4, layer_types=model.args.layer_types, n_kv_heads=2,
+            head_dim=128, swa_window=12, kv_mode=mode,
+        )
+        eng.verify_block(prefix, cache)
+        return cache
+
+    try:
+        cache = fresh_cache()
+        got, _ = eng.verify_block(
+            tokens, cache, tree_mask=masks, tree_pos_offsets=[len(p) - 1 for p in paths],
+        )
+        # T exceeds the ring. Restore all but the root before the next decode.
+        eng.rollback(cache, n_keep=1, start_pos=len(prefix))
+        after, _ = eng.step(111, cache)
+        clean, _ = eng.verify_block([tokens[0], 111], fresh_cache())
+        assert mx.max(mx.abs(after - clean[:, -1:])).item() < 0.015
+        for slot, path in enumerate(paths):
+            ref, _ = eng.verify_block([tokens[i] for i in path], fresh_cache())
+            diff = mx.max(mx.abs(got[:, slot] - ref[:, -1])).item()
+            assert diff < 0.015, (mode, slot, path, diff)
+    finally:
+        eng.close()
+
+
+@pytest.mark.skipif(os.environ.get("LAMQ6_M6_BENCH") != "1", reason="Opt-in M6 timings")
+@pytest.mark.parametrize("bits", [4, 8])
+def test_glimmer_m6_global_sdpa_32k(shared_engine: GlimmerNativeDecodeEngine, bits: int) -> None:
+    """Measure 32K global attention, including split reduction and gate application."""
+    mx.random.seed(32000 + bits)
+    T, ctx, heads, kv_heads, hd = 16, 32768, 32, 2, 128
+    q = mx.random.normal((heads, T, hd)).astype(mx.bfloat16)
+    gate = mx.random.normal((T, heads * hd)).astype(mx.bfloat16)
+    out = mx.zeros_like(gate)
+
+    def kv():
+        x = mx.random.normal((kv_heads, ctx, hd)).astype(mx.bfloat16)
+        return mx.quantize(x, group_size=32, bits=bits)
+
+    cache = (*kv(), *kv())
+    mx.eval(q, *cache, gate, out)
+    views = [mx_ptr_view(a) for a in (q, *cache, gate, out)]
+
+    def run():
+        # Zero requests the same split heuristic as glimmer_engine_forward.
+        rc = shared_engine._lib.glimmer_test_sdpa_splitk_gate(
+            shared_engine.handle, T, heads, kv_heads, hd, ctx - T, 2048, ctx, 0, bits, 0, *views,
+        )
+        assert rc == 0
+
+    # Warm the GPU for one pass through 13 global layers before cold-cache measurements.
+    for _ in range(13):
+        run()
+    ms = _cold_m6_ms(shared_engine, run)
+    assert 0 < mx.max(mx.abs(out)).item() < 1.0
+    gbps = sum(a.nbytes for a in cache) / (ms * 1e6)
+    print(f"Global SDPA q{bits}_0 32K T=16: {ms:.4f} ms/L, {ms*13:.3f} ms/13L, {gbps:.2f} GB/s KV")
+    assert ms <= 2.0
+
+
+def _cert_fixture(bits: int, m: int, k: int, rng) -> tuple[SimpleNamespace, np.ndarray]:
+    """Build independent little-endian bitplanes and a conservative per-row radius."""
+    codes = rng.integers(0, 2 << bits, size=(m, k), dtype=np.uint8)
+
+    def packed(values, width):
+        plane = (values[..., None] >> np.arange(width)) & 1
+        return mx.array(np.packbits(plane.reshape(m, -1), axis=1, bitorder="little").view(np.uint32))
+
+    book = np.linspace(-1, 1, 2 << bits, dtype=np.float16)
+    scales = rng.uniform(0.04, 0.3, size=m).astype(np.float16)
+    radius = np.max(np.diff(book.astype(np.float32))[::2]) * np.sqrt(k) * 0.501
+    head = SimpleNamespace(
+        mode=f"cert{bits}p1", in_features=k, out_features=m,
+        hi_codes=packed(codes >> 1, bits), lo1_u32=packed(codes & 1, 1),
+        book=mx.array(book), scales=mx.array(scales), biases=None,
+        row_r2=mx.array(scales * radius, dtype=mx.float16),
+    )
+    return head, codes
+
+
+@pytest.mark.parametrize("bits", [4, 5])
+@pytest.mark.parametrize("T", [1, 4, 8, 16])
+def test_cert_dense_lut_and_affine(shared_engine, bits: int, T: int) -> None:
+    """Exercise partial vocabulary tiles, both bitplanes and native half parameters."""
+    rng = np.random.default_rng(601 + bits)
+    m, k = 513, 384
+    head, codes = _cert_fixture(bits, m, k, rng)
+    x = mx.array(rng.normal(size=(T, k)), dtype=mx.bfloat16)
+    for dtype in (None, mx.float16, mx.bfloat16):
+        if dtype is None:
+            weights = head.book[mx.array(codes)].astype(mx.float32) * head.scales[:, None]
+        else:
+            head.book = head.row_r2 = None
+            head.group_size = 128
+            head.scales = mx.array(rng.uniform(0.003, 0.012, size=(m, k // 128)), dtype=dtype)
+            head.biases = mx.array(rng.uniform(-0.2, 0.1, size=head.scales.shape), dtype=dtype)
+            weights = (
+                mx.array(codes, dtype=mx.float32).reshape(m, -1, 128) * head.scales[:, :, None]
+                + head.biases[:, :, None]
+            ).reshape(m, k)
+        # Use FP32 CPU accumulation. MLX may select a reduced-precision
+        # matrix product for the 16-row reference on this device.
+        ref = np.asarray(x.astype(mx.float32)) @ np.asarray(weights.astype(mx.float32)).T
+        pinned = []
+        desc = build_linear_desc(head, pinned)
+        y = mx.zeros((T, m), dtype=mx.float32)
+        mx.eval(x, y)
+        assert shared_engine._lib.glimmer_test_linear(
+            shared_engine.handle, ctypes.byref(desc), T, 1, mx_ptr_view(x), mx_ptr_view(y)
+        ) == 0
+        np.testing.assert_allclose(np.asarray(y), np.asarray(ref), atol=0.008 if dtype else 0.0003, rtol=0)
+
+
+@pytest.mark.parametrize("bits", [4, 5])
+def test_cert_compact_argmax_sample_verify(bits: int) -> None:
+    """Compare the compact greedy, sampling and sparse rejection paths with dense logits."""
+    rng = np.random.default_rng(122 + bits)
+    model = _make_tiny_glimmer(
+        seed=91, num_layers=1, num_heads=4, num_kv_heads=1, head_dim=64, sliding_window=32
+    )
+    args = model.args
+    head, codes = _cert_fixture(bits, args.vocab_size, args.hidden_size, rng)
+    model.lm_head = head
+    args.output_multiplier = 0.37
+    args.final_logit_softcapping = 2.75
+    # Leave the residual unchanged so the expected logits are independent of SDPA.
+    model.layers[0].self_attn.o_proj.weight = mx.zeros_like(model.layers[0].self_attn.o_proj.weight)
+    model.layers[0].mlp.down_proj.weight = mx.zeros_like(model.layers[0].mlp.down_proj.weight)
+    weights = head.book[mx.array(codes)].astype(mx.float32) * head.scales[:, None]
+    cache = _SyntheticHybridCache(
+        num_layers=1, layer_types=args.layer_types, n_kv_heads=1, head_dim=64, swa_window=32,
+    )
+    eng = GlimmerNativeDecodeEngine(model)
+    temp, min_p, u = 0.8, 0.23, 0.31
+
+    def distribution(row):
+        p = np.exp((row.astype(np.float64) - row.max()) / temp)
+        p[p < min_p] = 0
+        return p / p.sum()
+
+    def draw(p):
+        return int(np.searchsorted(p.cumsum(), u * p.sum(), side="right"))
+
+    try:
+        for T in (1, 4, 8, 16):
+            tokens = list(range(31, 31 + T))
+            cache.offset = 0
+            logits, _ = eng.verify_block(tokens, cache)
+            dense = np.array(logits[0])
+            x = model.model.embed_tokens(mx.array(tokens))
+            h = mx.fast.rms_norm(x, None, model.model.embed_eps)
+            h = model.model.norm(h)
+            raw = (h.astype(mx.float32) @ weights.T) * args.output_multiplier
+            ref = args.final_logit_softcapping * mx.tanh(raw / args.final_logit_softcapping)
+            np.testing.assert_allclose(dense, np.asarray(ref), atol=0.018, rtol=0)
+
+            cache.offset = 0
+            ids, _ = eng.verify_block_argmax(tokens, cache)
+            assert ids == list(np.argmax(dense, axis=-1))
+            cache.offset = 0
+            if T == 1:
+                p = distribution(dense[0])
+                token, prob, _ = eng.step_sample(tokens[0], cache, temp=temp, min_p=min_p, u_sample=u)
+                assert token == draw(p)
+                assert prob == pytest.approx(p[token], abs=2e-5)
+                continue
+
+            k = T - 1
+            opts = dict(proposals=ids[:k], temp=temp, min_p=min_p, u_final=u)
+            matches, bonus, _ = eng.verify_block_sample(tokens, cache, **opts, u_accept=[0.] * k)
+            assert (matches, bonus) == (k, draw(distribution(dense[-1])))
+            cache.offset = 0
+            qids = np.array([[tok, (tok + 1) % args.vocab_size] for tok in ids[:k]], dtype=np.uint32)
+            q = np.tile(np.array([0.75, 0.25], np.float32), (k, 1))
+            matches, correction, _ = eng.verify_block_sample(
+                tokens, cache, **opts, draft_mode=1, draft_q_sel=q[:, 0],
+                draft_q_cnt=[2] * k, draft_q_stride=2, draft_q_ids=qids, draft_q_probs=q,
+                u_accept=[0.] * (k - 1) + [0.99],
+            )
+            p = distribution(dense[k - 1])
+            p[qids[-1]] = np.maximum(0, p[qids[-1]] - q[-1])
+            assert (matches, correction) == (k - 1, draw(p))
+    finally:
+        eng.close()
+
+
+@pytest.mark.skipif(os.environ.get("LAMQ6_M6_BENCH") != "1", reason="Opt-in M6 timings")
+@pytest.mark.parametrize("bits", [4, 5])
+def test_cert_m6_cold_head(bits: int) -> None:
+    """Time the entire progressive path, including exact refinement and final argmax."""
+    rng = np.random.default_rng(6401 + bits)
+    m, k = 202048, 6656
+    book = np.linspace(-1, 1, 2 << bits, dtype=np.float16)
+    scales = rng.lognormal(np.log(0.02), 0.5, size=m).astype(np.float16)
+    radius = np.max(np.diff(book.astype(np.float32))[::2]) * np.sqrt(k) * 0.501
+    head = SimpleNamespace(
+        mode=f"cert{bits}p1", in_features=k, out_features=m,
+        hi_codes=rng.integers(0, 1 << 32, (m, k * bits // 32), dtype=np.uint32),
+        lo1_u32=rng.integers(0, 1 << 32, (m, k // 32), dtype=np.uint32),
+        book=book, scales=scales, biases=None, row_r2=(scales * radius).astype(np.float16),
+        use_fwht128=True, signs=rng.choice([-1., 1.], size=k).astype(np.float32),
+    )
+    # Keep the bound weights resident across cold sweeps, as during decode.
+    # The timed command runs only the head, not these placeholder layers.
+    model = _make_tiny_glimmer(hidden_size=k, intermediate_size=64, num_layers=1, num_heads=1,
+                               num_kv_heads=1, head_dim=64, vocab_size=16, sliding_window=32)
+    model.args.vocab_size = m
+    model.lm_head = head
+    model.model.embed_tokens = None  # Supply BF16 embeddings directly.
+    eng = GlimmerNativeDecodeEngine(model)
+    head_only = eng._lib.glimmer_test_cert_head
+    head_only.restype = ctypes.c_int
+    head_only.argtypes = [ctypes.c_void_p, ctypes.c_uint32, LamqPtrView, ctypes.POINTER(ctypes.c_uint32)]
+    try:
+        for T in (1, 16):
+            x = mx.array(rng.normal(size=(T, k)), dtype=mx.bfloat16)
+            mx.eval(x)
+            ids = (ctypes.c_uint32 * T)()
+
+            def run(greedy):
+                assert head_only(eng.handle, T, mx_ptr_view(x), ids if greedy else None) == 0
+
+            full_ms = _cold_m6_ms(eng, lambda: run(False))
+            greedy_ms = _cold_m6_ms(eng, lambda: run(True))
+            size = m * k / 8e6
+            print(
+                f"Cert{bits}p1 202048x6656 T={T}: greedy {greedy_ms:.3f} ms "
+                f"({size * bits / greedy_ms:.2f} GB/s high plane), "
+                f"dense {full_ms:.3f} ms ({size * (bits + 1) / full_ms:.2f} GB/s both planes)"
+            )
+            ptr = eng._lib.glimmer_engine_io_logits_ptr(eng.handle)
+            dense = np.ctypeslib.as_array((ctypes.c_float * (m * T)).from_address(ptr)).reshape(T, m)
+            np.testing.assert_array_equal(ids, dense.argmax(axis=1))
+            assert greedy_ms <= (6.0 if T == 1 else 16.0)
+            # Dense Cert5p1 T=1 must stream 1.009 GB. The 6 ms decode budget
+            # applies to the progressive path, not a 168 GB/s dense read.
+            if T == 16 or bits == 4:
+                assert full_ms <= (6.0 if T == 1 else 16.0)
+    finally:
+        eng.close()
+
+
+@pytest.mark.parametrize("bits,gs", [(3, 64), (3, 128), (4, 64), (4, 128), (5, 128), (6, 64), (8, 128)])
+@pytest.mark.parametrize("dt", [mx.float16, mx.bfloat16])
+def test_affine_group_dispatch(shared_engine, bits, gs, dt):
+    """Exercise both output types, partial row tiles and all native parameter storage types."""
+    mx.random.seed(bits * 1000 + gs)
+    m, k = 131, 640
+    w = (mx.random.normal((m, k)) * 0.04).astype(dt)
+    q, s, b = mx.quantize(w, group_size=gs, bits=bits)
+    layer = SimpleNamespace(mode="affine", bits=bits, group_size=gs, weight=q, scales=s, biases=b)
+    pins = []
+    desc = build_linear_desc(layer, pins)
+    assert desc.K == k and desc.M == m
+    assert desc.flags == (3 if dt == mx.float16 else 0)
+    assert desc.w1.ptr == mx_ptr_view(s).ptr and desc.w2.ptr == mx_ptr_view(b).ptr
+    if bits == 3:
+        assert desc.kind == GLIMMER_LIN_Q3 == 12
+    x = (mx.random.normal((16, k)) * 0.25).astype(mx.bfloat16)
+    w_ref = mx.dequantize(q, s.astype(mx.float32), b.astype(mx.float32), group_size=gs, bits=bits)
+    ref = x.astype(mx.float32) @ w_ref.T
+    mx.eval(x, ref)
+    for T in (1, 2, 3, 4, 8, 9, 16):
+        for f32 in (False, True):
+            y = mx.zeros((T, m), dtype=mx.float32 if f32 else mx.bfloat16)
+            mx.eval(y)
+            rc = shared_engine._lib.glimmer_test_linear(
+                shared_engine.handle, ctypes.byref(desc), T, int(f32), mx_ptr_view(x), mx_ptr_view(y),
+            )
+            assert rc == 0
+            err = mx.max(mx.abs(y.astype(mx.float32) - ref[:T])).item()
+            tol = 0.002 if f32 else 0.008
+            assert err < tol, (T, bits, gs, dt, f32, err)
+
+
+@pytest.mark.skipif(os.environ.get("LAMQ6_M6_BENCH") != "1", reason="Opt-in M6 timings")
+@pytest.mark.parametrize("mode", ["zp16", "bf12", "q3_g64", "q3_g128", "q4_g128"])
+def test_m6_cold_vector_linears(shared_engine, mode):
+    """Measure cold decode and both verification panel widths at Glimmer MLP dimensions."""
+    mx.random.seed(671)
+    m, k = 39936, 6656
+    x = mx.random.normal((16, k)).astype(mx.bfloat16)
+    if mode == "bf12":
+        lin = encode_bf12_exact((mx.random.normal((m, k)) * 0.02).astype(mx.bfloat16))
+        assert lin is not None
+    else:
+        bits, gs = (4, 64) if mode == "zp16" else (int(mode[1]), int(mode[4:]))
+        dt = mx.bfloat16 if mode == "zp16" else mx.float16
+        q, s, b = mx.quantize((mx.random.normal((m, k)) * 0.02).astype(dt), group_size=gs, bits=bits)
+        if mode == "zp16":
+            zp = try_encode_zp16(s, b, bits=4)
+            assert zp is not None
+            lin = SimpleNamespace(mode=mode, weight=q, out_features=m, in_features=k, zp=zp)
+        else:
+            lin = SimpleNamespace(mode="affine", weight=q, scales=s, biases=b, group_size=gs, bits=bits)
+    pinned = []
+    desc = build_linear_desc(lin, pinned)
+    nbytes = sum(getattr(desc, f"w{i}").nbytes for i in range(4))
+    y = mx.zeros((16, m), dtype=mx.bfloat16)
+    mx.eval(x, y)
+    xv, yv = mx_ptr_view(x), mx_ptr_view(y)
+    times = {}
+    for T in (1, 8, 16):
+        def run():
+            assert shared_engine._lib.glimmer_test_linear(
+                shared_engine.handle, ctypes.byref(desc), T, 0, xv, yv,
+            ) == 0
+
+        ms = _cold_m6_ms(shared_engine, run)
+        print(f"{mode} {m}x{k} T={T}: {ms:.4f} ms, {nbytes / (ms * 1e6):.2f} GB/s")
+        times[T] = ms
+    assert times[16] / times[8] <= 1.35
+
+
+def test_glimmer_gpu_embedding_cache_and_io(tmp_path, monkeypatch):
+    """Borrow the clean mapping, register MLX KV and exercise the four-argument tap ABI."""
+    model = _make_tiny_glimmer(num_heads=4, head_dim=64, sliding_window=32)
+    cfg = model.args
+    cache = _SyntheticHybridCache(
+        num_layers=4, layer_types=cfg.layer_types, n_kv_heads=2, head_dim=64, swa_window=32, max_seq=4096,
+    )
+    w = model.model.embed_tokens.weight
+    path = tmp_path / "embed.bf16"
+    np.asarray(w.view(mx.uint16)).tofile(path)
+    table = HotEmbedTable.open(path, cfg.vocab_size, cfg.hidden_size, use_mmap=True)
+    assert table.is_mmap and not table.gpu_nbytes
+    model.model.embed_tokens = table
+    monkeypatch.setattr(table, "lookup_np", lambda *_: pytest.fail("Unexpected CPU embedding gather"))
+    # The same layer can use all three norm types.
+    for layer in model.layers:
+        layer.input_layernorm.weight = layer.input_layernorm.weight.astype(mx.float16)
+        layer.pre_feedforward_layernorm.weight = layer.pre_feedforward_layernorm.weight.astype(mx.float32)
+        layer.post_feedforward_layernorm.weight = layer.post_feedforward_layernorm.weight.astype(mx.float16)
+    model.model.norm.weight = model.model.norm.weight.astype(mx.float16)
+    assert can_use_native_glimmer(model)
+    eng = GlimmerNativeDecodeEngine(model)
+    try:
+        assert eng.metal_ctx_ptr and not eng.cache_desc_ptr
+        eng.bind_cache(cache)
+        assert eng._registered_cache_buffers >= 2
+        desc = eng.cache_desc_ptr
+        assert desc
+        eng.bind_cache(cache)
+        assert desc == eng.cache_desc_ptr
+        assert eng.embed_buffer_info()[0] and eng.embed_buffer_info()[2] == w.nbytes
+        tap, tap_off, size = eng.tap_buffer_info(17)
+        assert tap and size == 17 * 16 * cfg.hidden_size * 2
+        logits, logits_off, size = eng.logits_buffer_info()
+        assert logits == tap and size == 16 * cfg.vocab_size * 4 and logits_off + size <= tap_off
+        assert eng.tap_buffer_info()[0] == tap
+        dense, taps = eng.verify_block([9, 11, 13], cache, capture_layers=[0, 3])
+        ref = mx.fast.rms_norm(w[mx.array([9, 11, 13])], None, model.model.embed_eps)
+        assert mx.max(mx.abs(taps[0][0] - ref)).item() <= 0.02
+        ids = mx.argmax(dense[0], axis=1).tolist()
+        eng.rollback(cache, 0, 0)  # The public rollback composes encode_rollback and commit_cb.
+        assert eng._lib.glimmer_engine_encode_rollback(eng.handle, None, eng._cache_desc, 0, 0) < 0
+        assert eng._lib.glimmer_engine_commit_cb(eng.handle, None) < 0
+        monkeypatch.setattr(eng._lib, "glimmer_engine_io_logits_ptr", lambda *_: pytest.fail("Copied logits"))
+        result, tp = eng.step_argmax(9, cache, capture_layers=[0])
+        assert result == ids[0] and tp[0].shape == (1, 1, cfg.hidden_size)
+        monkeypatch.setattr(eng._lib, "glimmer_engine_io_tapped_ptr", lambda *_: pytest.fail("Copied taps"))
+        assert eng.step_argmax(11, cache, capture_layers=[0, 3], keep_taps_on_gpu=True) == ids[1]
+        assert eng.step_sample(13, cache, capture_layers=[0], keep_taps_on_gpu=True) == (ids[2], 1.0, None)
+        eng.suspend_residency()
+        eng.sync_from_mlx_cache(cache)
+        assert eng.embed_buffer_info()[2] == w.nbytes and eng._registered_cache_buffers >= 2
+        assert eng.verify_block_argmax([12, 14], cache, capture_layers=[0], keep_taps_on_gpu=True)[1] is None
+    finally:
+        eng.close()
+        table.close()
+
+
+def test_glimmer_dense_sampling_all_panels(monkeypatch):
+    """Verify bonus and residual draws before and after both seven-proposal boundaries."""
+    model = _make_tiny_glimmer(num_heads=4, num_kv_heads=1, head_dim=64, sliding_window=32)
+    cache = _SyntheticHybridCache(
+        num_layers=4, layer_types=model.args.layer_types, n_kv_heads=1, head_dim=64, swa_window=32,
+    )
+    eng = GlimmerNativeDecodeEngine(model)
+    temp, min_p, u = 0.43, 0.63, 0.321
+    tokens = list(range(20, 36))
+
+    def distribution(row):
+        weights = np.exp((row.astype(np.float64) - row.max()) / temp)
+        weights[weights < min_p] = 0
+        return weights / weights.sum()
+
+    def draw(row):
+        return int(np.searchsorted(np.cumsum(row), u * row.sum(), side="right"))
+
+    try:
+        # Use the exact dense panel for each oracle. T can change the KV reduction order.
+        rows = []
+        for t in range(1, 17):
+            cache.offset = 0
+            lg, _ = eng.verify_block(tokens[:t], cache)
+            rows.append(np.array(lg[0]))
+        monkeypatch.setattr(eng._lib, "glimmer_engine_io_logits_ptr", lambda *_: pytest.fail("Copied logits"))
+        cache.offset = 0
+        first, prob, taps = eng.step_sample(
+            tokens[0], cache, temp=temp, min_p=min_p, u_sample=u, capture_layers=[1],
+        )
+        p = distribution(rows[0][0])
+        assert first == draw(p) and prob == pytest.approx(p[first], abs=1e-6)
+        assert taps[1].shape == (1, 1, model.args.hidden_size)
+        for k in range(1, 16):
+            block = tokens[:k + 1]
+            ids = np.argmax(rows[k], axis=1).tolist()
+            cache.offset = 0
+            assert eng.verify_block_argmax(block, cache) == (ids, None)
+            opts = dict(proposals=ids[:k], temp=temp, min_p=min_p, u_final=u)
+            cache.offset = 0
+            matched, bonus, _ = eng.verify_block_sample(block, cache, **opts, u_accept=[0.] * k)
+            assert (matched, bonus) == (k, draw(distribution(rows[k][k])))
+            cache.offset = 0
+            qids = np.array([[tok, (tok + 1) % model.args.vocab_size] for tok in ids[:k]], dtype=np.uint32)
+            q = np.tile(np.array([0.8, 0.2], np.float32), (k, 1))
+            matched, final, _ = eng.verify_block_sample(
+                block, cache, **opts, draft_mode=1, draft_q_sel=q[:, 0], draft_q_cnt=[2] * k,
+                draft_q_stride=2, draft_q_ids=qids, draft_q_probs=q, u_accept=[0.] * (k - 1) + [0.999],
+            )
+            residual = distribution(rows[k][k - 1])
+            residual[qids[-1]] = np.maximum(0, residual[qids[-1]] - q[-1])
+            assert (matched, final) == (k - 1, draw(residual))
+            assert cache.offset == k + 1
+        cache.offset = 0
+        assert eng.verify_block_sample(tokens, cache, proposals=ids[:-1]) == (15, ids[-1], None)
+        with pytest.raises(ValueError):
+            eng.verify_block_sample(tokens, cache, **opts, draft_mode=1)
+        with pytest.raises(ValueError):
+            eng.verify_block_argmax(tokens, cache, tree_mask=[1])
+    finally:
+        eng.close()
+
+
+@pytest.mark.parametrize("T,hd,bits", [(1, 128, 4), (3, 64, 0), (8, 128, 8), (15, 256, 0), (16, 128, 4)])
+def test_glimmer_sdpa_online_rescaling(
+    shared_engine: GlimmerNativeDecodeEngine, T: int, hd: int, bits: int,
+) -> None:
+    """Check partial GQA panels and multiple KV tiles per split against FP32 attention."""
+    mx.random.seed(1104 + T)
+    heads, kv_heads, ctx = 6, 2, 317
+    q = (mx.random.normal((heads, T, hd)) * 3.87).astype(mx.bfloat16)
+    gate = mx.random.normal((T, heads * hd)).astype(mx.bfloat16)
+    out = mx.zeros_like(gate)
+
+    def kv():
+        x = mx.random.normal((kv_heads, ctx, hd)).astype(mx.bfloat16)
+        if not bits:
+            return (x, None, None), x
+        data = mx.quantize(x, group_size=32, bits=bits)
+        return data, mx.dequantize(*data, group_size=32, bits=bits)
+
+    k, kr = kv()
+    v, vr = kv()
+    data = (q, *k, *v, gate, out)
+    mx.eval(*(a for a in data if a is not None))
+    rc = shared_engine._lib.glimmer_test_sdpa_splitk_gate(
+        shared_engine.handle, T, heads, kv_heads, hd, ctx - T, 2048, ctx, 0, bits, 3,
+        *(mx_ptr_view(a) for a in data),
+    )
+    assert rc == 0
+    qf = q.astype(mx.float32).reshape(kv_heads, heads // kv_heads, T, hd)
+    scores = (qf @ kr[:, None].astype(mx.float32).swapaxes(-2, -1)) * hd**-0.5
+    visible = mx.arange(ctx)[None] <= mx.arange(ctx - T, ctx)[:, None]
+    prob = mx.softmax(mx.where(visible, scores, -float("inf")), axis=-1)
+    y = prob @ vr[:, None].astype(mx.float32)
+    ref = y.transpose(2, 0, 1, 3).reshape(T, -1) * mx.sigmoid(gate.astype(mx.float32))
+    assert mx.max(mx.abs(out.astype(mx.float32) - ref)).item() <= 0.02
+
+
+# ---------------------------------------------------------------------------
+# PAIR1: independent bitstream reference, end-to-end coverage and M6 timings
+# ---------------------------------------------------------------------------
+
+_STQ_ROWS = {
+    32: (0x3B22BE15, 3, 0x8ED78C13, 0x8ECE8C03),
+    40: (0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE),
+    48: (0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE),
+    56: (0x82439F67, 19, 0x8E6E8F9A, 0x8E258FAE),
+    64: (0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9),
+}
+
+
+def _random_stq(rng, n, m, k, dtype=np.float16):
+    op, it = (m + 127) // 128 * 4, (k + 127) // 128 * 8
+    return SimpleNamespace(
+        mode="stq", n=n, bits=n / 16, in_features=k, out_features=m,
+        trellis=mx.array(rng.integers(1 << 32, size=(op, it, 2, n // 2), dtype=np.uint32)),
+        suh=mx.array(rng.uniform(-1, 1, it * 16).astype(dtype)),
+        svh=mx.array((rng.uniform(-1, 1, op * 32) / np.sqrt(k)).astype(dtype)),
+    )
+
+
+def _stq_reference(lin):
+    """Decode all 128 circular windows independently of the GPU lane and word arithmetic."""
+    op, it, _, nw = lin.trellis.shape
+    n = nw * 2
+    mul, rot, m0, m1 = _STQ_ROWS[n]
+    words = np.asarray(lin.trellis).astype(">u4")
+    stream = np.unpackbits(words.view(np.uint8), axis=-1)
+    ends = np.arange(1, 129) * (n // 8)
+    windows = stream[..., ends[:, None] - np.arange(16, 0, -1)]
+    code = windows.astype(np.uint32) @ (np.uint32(1) << np.arange(16, dtype=np.uint32)[::-1])
+    prod = code * np.uint32(mul)
+    shifted = (prod << rot) | (prod >> (32 - rot))
+
+    def pair(a):
+        halves = np.ascontiguousarray(a).view(np.float16)
+        return halves[..., 0::2] + halves[..., 1::2]
+
+    weights = np.stack([pair(prod & m0), pair(shifted & m1)], axis=-1)
+    # [op, it, half-tile, column, row-pair, high-column, high-row, within-pair]
+    c = weights.reshape(op, it, 2, 8, 4, 2, 2, 2).transpose(1, 6, 4, 7, 0, 2, 5, 3)
+    mat = mx.array(c.reshape(it * 16, op * 32).astype(np.float32)) * 4096
+    su, sv = lin.suh.astype(mx.float32), lin.svh.astype(mx.float32)
+
+    def fwht(x):
+        return mx.hadamard_transform(x.reshape(-1, 128), scale=128 ** -0.5).reshape(x.shape)
+
+    def apply(x):
+        x = x.reshape(-1, lin.in_features).astype(mx.float32)
+        z = fwht(mx.pad(x, [(0, 0), (0, it * 16 - lin.in_features)]) * su)
+        return (fwht(z @ mat) * sv)[:, :lin.out_features]
+
+    return apply
+
+
+@pytest.mark.parametrize("n", _STQ_ROWS)
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_stq_pair1_all_rates(shared_engine, n, dtype):
+    """Check GEMV, fused NAX and raw TM2 through the actual native dispatch."""
+    from runtime_mlx.glimmer.native.native_decode import GLIMMER_LIN_STQ
+
+    rng = np.random.default_rng(100 + n)
+    # Partial final blocks deliberately exercise both input padding and output slicing.
+    k, m = 255, 249
+    lin = _random_stq(rng, n, m, k, dtype)
+    ref = _stq_reference(lin)
+    if dtype is np.float16:
+        del lin.n  # Infer N from the tile width, never int(bits).
+    pinned = []
+    desc = build_linear_desc(lin, pinned)
+    assert (desc.kind, desc.M, desc.K, desc.aux) == (GLIMMER_LIN_STQ, m, k, n)
+    assert desc.flags & 3 == (3 if dtype is np.float32 else 0)
+    assert desc.w2.ptr == mx_ptr_view(lin.suh).ptr
+    assert desc.w3.ptr == mx_ptr_view(lin.svh).ptr
+    for t in (1, 4, 8, 16, 64):
+        x = mx.array(rng.normal(0, 0.45, (t, k)).astype(np.float32), dtype=mx.bfloat16)
+        expected = ref(x)
+        for fp32 in (False, True):
+            y = mx.zeros((t, m), dtype=mx.float32 if fp32 else mx.bfloat16)
+            mx.eval(x, y, expected)
+            rc = shared_engine._lib.glimmer_test_linear(
+                shared_engine.handle, ctypes.byref(desc), t, fp32, mx_ptr_view(x), mx_ptr_view(y)
+            )
+            assert rc == 0
+            error = mx.max(mx.abs(y.astype(mx.float32) - expected)).item()
+            assert error < (1e-3 if fp32 else 1e-2), (n, dtype, t, fp32, error)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_stq_mixed_layer(fused):
+    """Check fused QKVG and GateUp, then independent rates with BF12 K/V."""
+    rng = np.random.default_rng(1729)
+    ref = _make_tiny_glimmer(
+        num_layers=1, hidden_size=256, intermediate_size=512, num_heads=4, num_kv_heads=2,
+        head_dim=64, vocab_size=256, sliding_window=32,
+    )
+    layer = ref.layers[0]
+    attn, mlp = layer.self_attn, layer.mlp
+    native_attn = SimpleNamespace(is_sliding=True, use_rope=True)
+    native_mlp = SimpleNamespace()
+    def install(dst, src, name, n, parts):
+        sizes = [getattr(src, part).weight.shape[0] for part in parts]
+        k = getattr(src, parts[0]).weight.shape[1]
+        lin = _random_stq(rng, n, sum(sizes), k, np.float32 if n in (40, 56) else np.float16)
+        setattr(dst, name, lin)
+        apply = _stq_reference(lin)
+        off = 0
+        for part, count in zip(parts, sizes):
+            def project(x, begin=off, width=count):
+                values = apply(x)[:, begin:begin + width]
+                return values.reshape(*x.shape[:-1], width).astype(mx.bfloat16)
+
+            setattr(src, part, project)
+            off += count
+
+    install(native_attn, attn, "o_proj", 56, ["o_proj"])
+    install(native_mlp, mlp, "down_proj", 56, ["down_proj"])
+    if fused:
+        install(native_attn, attn, "qkvg_proj", 40, ["q_proj", "k_proj", "v_proj", "gate_proj"])
+        install(native_mlp, mlp, "gate_up_proj", 48, ["gate_proj", "up_proj"])
+    else:
+        install(native_attn, attn, "q_proj", 40, ["q_proj"])
+        install(native_attn, attn, "gate_proj", 32, ["gate_proj"])
+        install(native_mlp, mlp, "gate_proj", 48, ["gate_proj"])
+        install(native_mlp, mlp, "up_proj", 64, ["up_proj"])
+        for name in ("k_proj", "v_proj"):
+            packed = encode_bf12_exact(getattr(attn, name).weight)
+            assert packed is not None
+            setattr(native_attn, name, packed)
+    mixed = SimpleNamespace(
+        self_attn=native_attn, mlp=native_mlp, input_layernorm=layer.input_layernorm,
+        post_attention_layernorm=layer.post_attention_layernorm,
+        pre_feedforward_layernorm=layer.pre_feedforward_layernorm,
+        post_feedforward_layernorm=layer.post_feedforward_layernorm,
+    )
+    model = SimpleNamespace(
+        cfg=ref.args, layers=[mixed], embed_tokens=ref.model.embed_tokens,
+        norm=ref.model.norm, lm_head=ref.lm_head,
+    )
+    assert can_use_native_glimmer(model)
+    tokens = list(range(16))
+    expected, _ = _capture_mlx_reference(ref, tokens, [])
+    eng = GlimmerNativeDecodeEngine(model)
+    try:
+        cache = _SyntheticHybridCache(
+            num_layers=1, layer_types=ref.args.layer_types, n_kv_heads=2, head_dim=64, swa_window=32,
+        )
+        got, _ = eng.verify_block(tokens, cache)
+        delta = mx.abs(got - expected.astype(mx.float32))
+        assert mx.mean(delta).item() < 0.003 and mx.max(delta).item() < 0.02
+    finally:
+        eng.close()
+
+
+@pytest.mark.skipif(os.environ.get("LAMQ6_M6_BENCH") != "1", reason="Opt-in M6 timings")
+@pytest.mark.parametrize("n", [40, 48, 56, 64])
+def test_stq_cold_m6(n):
+    """Measure full-size projections and one complete SWA layer without a vocabulary projection."""
+    cfg = MlxLmGlimmerArgs(num_hidden_layers=1)
+    h, i = cfg.hidden_size, cfg.intermediate_size
+    q, kv = cfg.num_attention_heads * cfg.head_dim, cfg.num_key_value_heads * cfg.head_dim
+    assert (h, i, q, kv) == (6656, 19968, 4096, 256)
+    rng = np.random.default_rng(774 + n)
+    mlp = SimpleNamespace(
+        gate_up_proj=_random_stq(rng, n, 2 * i, h),
+        down_proj=_random_stq(rng, n, h, i),
+    )
+    eng = GlimmerNativeDecodeEngine()
+    try:
+        projections = (mlp.gate_up_proj, mlp.down_proj)
+        mlp_bytes = sum(p.trellis.nbytes for p in projections)
+        # Exercise raw TM2 before decode to let the GPU leave its idle power state.
+        pinned = []
+        elapsed = 0.0
+        for p in projections:
+            desc = build_linear_desc(p, pinned)
+            x = mx.random.normal((64, desc.K), dtype=mx.bfloat16)
+            y = mx.zeros((64, desc.M), dtype=mx.bfloat16)
+            mx.eval(x, y)
+
+            def run_linear():
+                rc = eng._lib.glimmer_test_linear(
+                    eng.handle, ctypes.byref(desc), 64, 0, mx_ptr_view(x), mx_ptr_view(y)
+                )
+                assert rc == 0
+
+            elapsed += _cold_m6_ms(eng, run_linear)
+        print(
+            f"STQ-{n / 16:g} TM2 T=64: {elapsed:.4f} ms, {mlp_bytes / elapsed / 1e6:.2f} GB/s, "
+            f"{6 * 64 * h * i / elapsed / 1e9:.2f} TF/s"
+        )
+
+        assert 6 * 64 * h * i / elapsed / 1e9 >= 14.0
+        attn = SimpleNamespace(
+            is_sliding=True, use_rope=True,
+            qkvg_proj=_random_stq(rng, n, 2 * (q + kv), h),
+            o_proj=_random_stq(rng, n, h, q),
+        )
+        norm = SimpleNamespace(weight=mx.zeros((h,), dtype=mx.bfloat16))
+        layer = SimpleNamespace(
+            self_attn=attn, mlp=mlp, input_layernorm=norm, post_attention_layernorm=norm,
+            pre_feedforward_layernorm=norm, post_feedforward_layernorm=norm,
+        )
+        eng.bind_model(SimpleNamespace(cfg=cfg, norm=norm, layers=[layer]))
+        bench = eng._lib.glimmer_test_stq_mlp
+        bench.argtypes = [ctypes.c_void_p, ctypes.c_uint32, LamqPtrView, LamqPtrView]
+        bench.restype = ctypes.c_int
+        embeddings = mx.random.normal((16, h), dtype=mx.bfloat16)
+        out = mx.zeros_like(embeddings)
+        mx.eval(embeddings, out)
+        for t in (1, 8, 16):
+            def run_mlp():
+                rc = bench(eng.handle, t, mx_ptr_view(embeddings), mx_ptr_view(out))
+                assert rc == 0
+
+            elapsed = _cold_m6_ms(eng, run_mlp)
+            print(
+                f"STQ-{n / 16:g} MLP T={t}: {elapsed:.4f} ms, {mlp_bytes / elapsed / 1e6:.2f} GB/s, "
+                f"projected {52 * elapsed:.2f} ms/52L"
+            )
+            if t in (8, 16) and n != 64:
+                assert elapsed * 52 <= {40: 65, 48: 75, 56: 82}[n]
+
+        cache = _SyntheticHybridCache(
+            num_layers=1, layer_types=cfg.layer_types, n_kv_heads=cfg.num_key_value_heads,
+            head_dim=cfg.head_dim, swa_window=cfg.sliding_window,
+        )
+
+        def run_layer():
+            cache.offset = 0
+            eng._run_chunk([], cache, logits_mode=0, x_emb_override=embeddings)
+
+        elapsed = _cold_m6_ms(eng, run_layer)
+        nbytes = mlp_bytes + attn.qkvg_proj.trellis.nbytes + attn.o_proj.trellis.nbytes
+        print(
+            f"STQ-{n / 16:g} layer T=16: {elapsed:.4f} ms, {nbytes / elapsed / 1e6:.2f} GB/s, "
+            f"projected {52 * elapsed:.2f} ms/52L"
+        )
+        if n in (48, 56):
+            assert elapsed <= {48: 1.65, 56: 1.75}[n]
+    finally:
+        eng.close()
