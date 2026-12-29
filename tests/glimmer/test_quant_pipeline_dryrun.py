@@ -450,6 +450,22 @@ def test_cosine_lr_and_full_rank_hessian_defaults():
     assert 64 * 1024 >= 2 * q.GLIMMER.intermediate
 
 
+def test_glimmer_taps_capture_layer_outputs():
+    rng = np.random.default_rng(7)
+    data = q._synthetic_retained(q.TINY, False, rng)
+    for name, shape in q._matrix_shapes(q.TINY).items():
+        data[name + ".weight"] = rng.standard_normal(shape, dtype=np.float32) * 0.05
+    model = q.MuseGlimmerTextModel(q._NumpyOps(data), q.TINY)
+    ids = np.array([[1, 2, 3, 4]], dtype=np.int64)
+    emb = model.embed(ids)
+    out0 = model.layer(emb, 0)
+    out1 = model.layer(out0, 1)
+    _, taps = model(ids, taps=True)
+    expected = np.concatenate([out0, out1], axis=-1)
+    np.testing.assert_allclose(taps, expected, rtol=0, atol=1e-6)
+    assert not np.allclose(taps[..., :q.TINY.h], emb)
+
+
 def test_production_config_and_schema():
     target, draft = q._configs(q.GLIMMER)
     assert target["num_hidden_layers"] == 52 and draft["num_hidden_layers"] == 5
@@ -521,7 +537,9 @@ def test_launch_syntax_storage_and_cleanup():
     assert "nohup" in text and "DEADLINE + 180" in text and 'kill "$WATCHDOG_PID"' in text
     assert 'call("destroy", "instance"' in text and 'call("show", "instances"' in text
     assert "timeout --kill-after" in text
+    assert "rsync -a --partial --inplace" in text and "fetch_file" in text and "RSH_WRAPPER" in text
     assert "SHA256SUMS" in text and "lamq6 repack-glimmer" in text
+    assert "--lm-head-mode keep --bf16-embed-src" in text
     for path in (LAUNCHER, BUILDER):
         source = path.read_text()
         assert not re.search(r"/(?:Users|home)/[\w.-]+|/Volumes/[\w.-]+|\.ts\.net\b|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", source)

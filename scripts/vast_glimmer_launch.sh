@@ -254,6 +254,7 @@ PY
 python3 -c "$CONTROL" "$VAST" "$RUN_ID" preflight "" 0
 INSTANCE_ID=
 WATCHDOG_PID=
+RSH_WRAPPER=
 cleanup() {
     rc=$?
     trap - EXIT
@@ -263,7 +264,7 @@ cleanup() {
             kill "$WATCHDOG_PID" 2>/dev/null || true
             wait "$WATCHDOG_PID" 2>/dev/null || true
         fi
-        rm -f "$RUN/.known_hosts" "$RUN/.contract"
+        rm -f "$RUN/.known_hosts" "$RUN/.contract" ${RSH_WRAPPER:+"$RSH_WRAPPER"}
     else
         printf 'Check Vast now. Destruction not confirmed for %s (%s).\n' "$RUN_ID" "$INSTANCE_ID" >&2
         rc=1
@@ -349,12 +350,58 @@ then
 fi
 
 # Restrict both transfers and checksums to the fixed artifact set.
+# Use resumable retries so a transient TCP blip never destroys a finished artifact.
+RSH_WRAPPER=$(mktemp "${TMPDIR:-/tmp}/glimmer-rsh.XXXXXX")
+{
+    printf '#!/usr/bin/env bash\nexec ssh '
+    printf '%q ' "${SSH_OPTS[@]}" -p "$PORT"
+    printf '"$@"\n'
+} >"$RSH_WRAPPER"
+chmod 700 "$RSH_WRAPPER"
+
+HAVE_RSYNC=0
+if command -v rsync >/dev/null && bounded ssh "${SSH_OPTS[@]}" -p "$PORT" "$REMOTE" 'command -v rsync >/dev/null' </dev/null 2>/dev/null; then
+    HAVE_RSYNC=1
+fi
+
+fetch_file() {
+    local rel=$1 dst="$RUN/$1" remote_path="/workspace/artifact/$1"
+    local attempt wait_sec=5 have remote_sz
+    for attempt in 1 2 3 4 5; do
+        [[ $(destination 15) == "$OUT" && -d $RUN ]] || die "Output mount changed"
+        if (( HAVE_RSYNC )); then
+            if bounded rsync -a --partial --inplace -e "$RSH_WRAPPER" "$REMOTE:$remote_path" "$dst"; then
+                return 0
+            fi
+        else
+            remote_sz=$(bounded ssh "${SSH_OPTS[@]}" -p "$PORT" "$REMOTE" "stat -c %s '$remote_path'" </dev/null 2>/dev/null || true)
+            if [[ $remote_sz =~ ^[0-9]+$ ]]; then
+                have=0
+                [[ -f $dst ]] && have=$(wc -c < "$dst" | tr -d '[:space:]')
+                (( have <= remote_sz )) || { rm -f "$dst"; have=0; }
+                if (( have == remote_sz )); then
+                    return 0
+                fi
+                if bounded ssh "${SSH_OPTS[@]}" -p "$PORT" "$REMOTE" "tail -c +$((have + 1)) '$remote_path'" </dev/null >> "$dst"; then
+                    have=$(wc -c < "$dst" | tr -d '[:space:]')
+                    (( have == remote_sz )) && return 0
+                fi
+            elif bounded scp "${SSH_OPTS[@]}" -P "$PORT" "$REMOTE:$remote_path" "$dst"; then
+                return 0
+            fi
+        fi
+        (( attempt < 5 )) || break
+        printf 'Transfer retry %d/5 for %s in %ds...\n' "$attempt" "$rel" "$wait_sec" >&2
+        sleep "$wait_sec"
+        wait_sec=$(( wait_sec < 30 ? wait_sec * 2 : 30 ))
+    done
+    die "Failed to transfer $rel after 5 resumable attempts"
+}
+
 FILES=(target/config.json target/model.safetensors dflash2/config.json dflash2/model.safetensors
        dflash2/shortlist.safetensors eval_report.json allocation_plan.json)
 for file in SHA256SUMS "${FILES[@]}"; do
-    # The initial 30 GiB reserve includes the files already downloaded.
-    [[ $(destination 15) == "$OUT" && -d $RUN ]] || die "Output mount changed"
-    bounded scp "${SSH_OPTS[@]}" -P "$PORT" "$REMOTE:/workspace/artifact/$file" "$RUN/$file"
+    fetch_file "$file"
 done
 bounded python3 - "$RUN" "${FILES[@]}" <<'PY'
 import hashlib, json, pathlib, sys
@@ -374,7 +421,7 @@ for line in (root / "SHA256SUMS").read_text().splitlines():
 if expected or not json.loads((root / "eval_report.json").read_text())["passed"]:
     sys.exit("Incomplete or unapproved artifact")
 PY
-printf 'SHA256SUMS verified. Repack locally with the original BF16 embedding source available:\n'
-printf 'lamq6 repack-glimmer %q %q --recipe stq --bf12-attn --drafter-src %q --shortlist-size 65536\n' \
+printf 'SHA256SUMS verified. Repack locally with the original BF16 embedding shard available:\n'
+printf 'lamq6 repack-glimmer %q %q --recipe stq --bf12-attn --lm-head-mode keep --bf16-embed-src <meta-bf16-shard-2> --drafter-src %q --shortlist-size 65536\n' \
     "$RUN/target" "$RUN/packed" "$RUN/dflash2"
 

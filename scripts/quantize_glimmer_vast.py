@@ -727,12 +727,13 @@ class MuseGlimmerTextModel:
             x = x.requires_grad_(True)
         captured = []
         for i in range(self.spec.layers):
-            if taps and i in self.spec.taps:
-                captured.append(x)
             if checkpoint:
                 x = op.checkpoint(lambda h, idx=i: self.layer(h, idx), x)
             else:
                 x = self.layer(x, i)
+            # Meta's DFlash-2 target_layer_ids record post-layer outputs (LayerOutputs).
+            if taps and i in self.spec.taps:
+                captured.append(x)
         logits = op.linear("lm_head", op.norm(x, "model.norm.weight"))
         return op.softcap(logits), op.cat(captured, -1) if taps else None
 
