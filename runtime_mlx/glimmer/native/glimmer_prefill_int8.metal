@@ -156,14 +156,31 @@ inline float4 load_x(const device ushort *x, const device ushort *suh, Params p,
     return v;
 }
 
+// Pack one 16x32 left operand as 32 lane vectors. The PAIR1 lane holds
+// two pairs eight channels apart. Apply the same K permutation to X once.
+inline void pack_stq_x(device char4 *out, char4 q, uint row, uint k, uint stride) {
+    const ushort2 pair = as_type<ushort2>(q);
+    const ushort2 peer = simd_shuffle_xor(pair, 2);
+    const ushort2 v = (k & 8) ? ushort2(peer.y, pair.y) : ushort2(pair.x, peer.x);
+    const uint lane = ((row & 4) << 2) | ((k & 4) << 1) | ((row & 3) << 1) | ((k >> 3) & 1);
+    const uint tile = (row / 16) * stride + (k & ~31u);
+    out[(tile + lane) * 4 + ((k & 16) >> 3) + ((row & 8) >> 3)] = as_type<char4>(v);
+}
+
 // One threadgroup per token. Keep the first four blocks in registers.
 // For wider rows recompute the remaining blocks rather than spill X_rot to DRAM.
-template<bool STQ, bool GLU>
+template<bool STQ, bool GLU, bool PACK>
 inline void quant_x(const device ushort *x, const device ushort *suh,
                     device char4 *out, device float *xs, Params p, uint row,
                     uint tid, uint lane, uint sg, threadgroup float *maxima) {
+    if constexpr (PACK) {
+        if (row >= p.m) {
+            for (uint k = tid * 4; k < p.k; k += 2048) pack_stq_x(out, char4(0), row, k, p.k);
+            return;
+        }
+    }
     x += ulong(p.row0 + row) * p.din * (GLU && (p.flags & 16) ? 2 : 1);
-    out += ulong(row) * (p.k / 4);
+    if constexpr (!PACK) out += ulong(row) * (p.k / 4);
     float4 vmax = 0;
     float4 cache[4];
     for (uint k = tid * 4, i = 0; k < p.k; k += 2048, ++i) {
@@ -179,11 +196,13 @@ inline void quant_x(const device ushort *x, const device ushort *suh,
     if (!tid) xs[row] = peak / 127.0f;
     for (uint k = tid * 4, i = 0; k < p.k; k += 2048, ++i) {
         const float4 v = i < 4 ? cache[i] : load_x<STQ, GLU>(x, suh, p, k, lane);
-        out[k / 4] = char4(rint(v * inv));
+        const char4 q = char4(rint(v * inv));
+        if constexpr (PACK) pack_stq_x(out, q, row, k, p.k);
+        else out[k / 4] = q;
     }
 }
 
-#define DEFINE_QUANT(NAME, STQ, GLU) \
+#define DEFINE_QUANT(NAME, STQ, GLU, PACK) \
 kernel void glimmer_##NAME##_quant( \
     const device ushort *x [[buffer(0)]], const device ushort *suh [[buffer(1)]], \
     device char4 *out [[buffer(2)]], device float *xs [[buffer(3)]], \
@@ -191,13 +210,15 @@ kernel void glimmer_##NAME##_quant( \
     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
     uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float maxima[16]; \
-    quant_x<STQ, GLU>(x, suh, out, xs, p, row, tid, lane, sg, maxima); \
+    quant_x<STQ, GLU, PACK>(x, suh, out, xs, p, row, tid, lane, sg, maxima); \
 }
 
-DEFINE_QUANT(affine, false, false)
-DEFINE_QUANT(stq, true, false)
-DEFINE_QUANT(affine_swiglu, false, true)
-DEFINE_QUANT(stq_swiglu, true, true)
+DEFINE_QUANT(affine, false, false, false)
+DEFINE_QUANT(stq, true, false, false)
+DEFINE_QUANT(affine_swiglu, false, true, false)
+DEFINE_QUANT(stq_swiglu, true, true, false)
+DEFINE_QUANT(stq_pack, true, false, true)
+DEFINE_QUANT(rotated_pack, false, false, true)
 
 // Sushi STQ PAIR1, (c) 2026 Theinruj Toranavikrai (MIT).
 // The bounds cover all 65536 possible cyclic bit windows.
@@ -213,14 +234,106 @@ PAIR(48, 0xF75D60FFu, 19u, 0x8E6E8F9Au, 0x8E258FFEu, 3.534180f)
 PAIR(56, 0x82439F67u, 19u, 0x8E6E8F9Au, 0x8E258FAEu, 3.507812f)
 PAIR(64, 0xE2C7FC0Du, 19u, 0x8F408FA0u, 0x8F118FC9u, 3.718750f)
 
-template<uint N>
+template<uint N, bool DIRECT = false>
 inline ushort pair_i8(uint window) {
     const uint prod = (window & 65535u) * Pair1<N>::mul;
     const half2 a = as_type<half2>(prod & Pair1<N>::m0);
     const half2 b = as_type<half2>(rotate(prod, Pair1<N>::rot) & Pair1<N>::m1);
     const float2 v = float2(a.x + a.y, b.x + b.y);
+    if constexpr (DIRECT) {
+        // FP32 spacing is one around 1.5 * 2^23. The low byte holds the
+        // rounded signed result throughout the bounded range [-127, 127].
+        const uint2 q = as_type<uint2>(fma(v, float2(4096.0f * 127.0f / Pair1<N>::peak),
+                                           float2(12582912.0f)));
+        return as_type<ushort>(uchar2(q));
+    }
     return as_type<ushort>(char2(rint(v * (4096.0f * 127.0f / Pair1<N>::peak))));
 }
+
+// One circular 16x16 stream. The four overlapping windows produce two
+// contiguous INT8 quads in the K order chosen by pack_stq_x.
+template<uint N>
+inline uint2 stq_quads(const device uint *src, uint lane) {
+    constexpr uint words = N / 2;
+    const uint end = (lane + 1) * words;
+    const uint last = (end - 1) / 32;
+    const uint prev = last ? last - 1 : words - 1;
+    const uint sh = 32 * (last + 1) - end;
+    const ulong bits = ((ulong(src[prev]) << 32) | src[last]) >> sh;
+    uint hi = uint(bits >> (N / 4));
+    const uint lo = uint(bits);
+    if constexpr (N == 56) {
+        if (sh == 28) hi |= (src[prev ? prev - 1 : words - 1] & 1) << 22;
+    }
+    return uint2(as_type<uint>(ushort2(pair_i8<N, true>(hi >> (N / 8)), pair_i8<N, true>(hi))),
+                 as_type<uint>(ushort2(pair_i8<N, true>(lo >> (N / 8)), pair_i8<N, true>(lo))));
+}
+
+// Each SIMD group decodes two adjacent K tiles into the right operand.
+// Reuse it across two 32-row panels without threadgroup traffic.
+template<uint N>
+inline void stq_direct(const device uint4 *x, const device uint *w, device int *y,
+                       Params p, uint2 tg, uint l) {
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 16, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    using left_t = decltype(op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>());
+    using right_t = decltype(op.template get_right_input_cooperative_tensor<int8_t, int8_t, int>());
+    auto c0 = op.template get_destination_cooperative_tensor<left_t, right_t, int>();
+    auto c1 = op.template get_destination_cooperative_tensor<left_t, right_t, int>();
+    #pragma unroll
+    for (ushort i = 0; i < c0.get_capacity(); ++i) {
+        c0[i] = c1[i] = 0;
+    }
+    const uint fm = ((l >> 2) & 4) | ((l >> 1) & 3);
+    const uint fn = ((l >> 2) & 2) | (l & 1);
+    const uint lane = fm * 4 + fn;
+    const uint m = tg.x * 64, n = tg.y * 16;
+    w += ulong((p.start + n) / 32) * (p.k / 16) * N + (tg.y & 1) * (N / 2);
+    x += m * (p.k / 16) + l;
+    y += m * p.width + n;
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < p.k; i += 32, w += 2 * N, x += 32) {
+        right_t b;
+        #pragma unroll
+        for (uint j = 0; j < 2; ++j) {
+            const uint2 v = stq_quads<N>(w + j * N, lane);
+            #pragma unroll
+            for (uint e = 0; e < 8; ++e) b[j * 8 + e] = as_type<char4>(v[e / 4])[e % 4];
+        }
+        #pragma unroll
+        for (uint r = 0; r < 2; ++r) {
+            left_t a;
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j) {
+                const uint4 v = x[(2 * r + j) * p.k];
+                #pragma unroll
+                for (uint e = 0; e < 16; ++e) a[j * 16 + e] = as_type<char4>(v[e / 4])[e % 4];
+            }
+            if (r == 0) op.run(a, b, c0);
+            else op.run(a, b, c1);
+        }
+    }
+    using shape = extents<int, 16, 32>;
+    using panel = tensor<device int, shape, tensor_inline>;
+    const array<int64_t, 2> stride{1, p.width};
+    panel out0(y, shape(), stride), out1(y + 32 * p.width, shape(), stride);
+    c0.store(out0);
+    c1.store(out1);
+}
+
+#define DIRECT_STQ(N) \
+kernel void glimmer_stq_direct_##N( \
+    const device uint4 *x [[buffer(0)]], const device uint *w [[buffer(1)]], \
+    device int *y [[buffer(2)]], constant Params &p [[buffer(3)]], \
+    uint2 tg [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) { \
+    stq_direct<N>(x, w, y, p, tg, l); \
+}
+DIRECT_STQ(32)
+DIRECT_STQ(40)
+DIRECT_STQ(48)
+DIRECT_STQ(56)
+DIRECT_STQ(64)
 
 template<uint N>
 inline void stq_dequant_to_i8_slab(const device uint *w, device uint4 *out, Params p,
@@ -617,10 +730,13 @@ kernel void glimmer_stq_swiglu_slab(
     const device ushort *gv [[buffer(4)]], const device ushort *uv [[buffer(5)]],
     const device ushort *suh [[buffer(6)]], device ushort4 *x [[buffer(7)]],
     constant GluParams &p [[buffer(8)]],
-    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    // Gate slabs have at most 384 channels. A shift adds one Hadamard block.
+    // Direct tiles use one SIMD group per 128 columns. Only the staged
+    // path shifts a packed boundary, within a single 384+128 channel group.
     threadgroup float4 shifted[(384 + 128) / 4];
+    const uint row = tg.x;
+    tid += tg.y * 32;
     const uint offset = p.gate.start / 4 + tid;
     const uint size = p.gate.width / 4;
     float4 u = stq_post(float4(up[row * (p.up.width / 4) + tid]), us[row], p.up, lane)

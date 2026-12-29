@@ -24,7 +24,7 @@ from ...common.native_metal.loader import (
     native_metal_enabled,
 )
 from ...common.weight_codecs import BF12Matrix, ZP16Scales
-from .native_decode import _capsule_tensor
+from .native_decode import GlimmerNativeDecodeEngine, _capsule_tensor
 
 _DIR = Path(__file__).resolve().parent
 _RATES = (32, 40, 48, 56, 64)
@@ -160,6 +160,7 @@ def _library() -> ctypes.CDLL:
         ]),
         ("glimmer_prefill_suspend_residency", None, [vp]),
         ("glimmer_prefill_flush_file_residency", None, [vp]),
+        ("glimmer_prefill_share_weights", None, [vp, vp, ctypes.POINTER(_LayerDesc), ctypes.c_uint32]),
         ("glimmer_prefill_mlx_command_queue", vp, []),
     ):
         fn = getattr(lib, name)
@@ -547,6 +548,11 @@ class GlimmerInt8PrefillEngine:
                 if layers is None:
                     return None
                 self._owners.update(owners)
+                # Only borrow the native context built against this package's Metal core.
+                # The session owns the arrays until release_bindings drops the shared buffers.
+                decoder = getattr(model, "native_engine", None)
+                if isinstance(decoder, GlimmerNativeDecodeEngine) and decoder._model_ref is model:
+                    self._lib.glimmer_prefill_share_weights(self._ctx, decoder.metal_ctx_ptr, layers, len(layers))
                 self._layers[key] = (model, h.dtype, layers)
             else:
                 layers = entry[2]

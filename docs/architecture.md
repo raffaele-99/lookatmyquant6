@@ -278,6 +278,18 @@ In pure-disk mode (`--prompt-cache 0`), `Qwen4PromptCache` streams `.safetensors
   See [Speculative Drafting](cli.md#speculative-drafting) for the tree verification switch.
 - `prompt_cache.py` streams DSA KV deltas, GDP state, routing histograms, and compressed live KV through `common/safetensors_stream.py`.
 
+### Muse Glimmer 1.5 Prefill
+
+For up to 256 rows, the short STQ path packs rotated activations in NAX lane order.
+Each SIMD group decodes PAIR1 weights directly into INT8 registers.
+The kernel reuses these weights across multiple 32-row panels.
+It stores INT32 dot products for the inverse Hadamard transform.
+The MLP combines the gate and up transforms with SwiGLU and the down input rotation.
+Larger batches retain the staged weight schedule.
+
+Prefill sessions reuse matching file-backed Metal buffers from the native decoder.
+The session retains the weight arrays until it releases these buffers.
+
 ## Tests
 
 Run the complete Python test suite from the repository root.

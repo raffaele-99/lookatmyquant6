@@ -191,6 +191,8 @@ struct Params {
 };
 
 constexpr size_t kScratchLimit = 19988480;
+constexpr size_t kSmallWorkspaceLimit = 64u << 20;
+constexpr uint32_t kDirectRows = 256;
 constexpr uint32_t kMaxRows = 2048;
 constexpr uint32_t kPairSlab = 384;
 
@@ -221,10 +223,10 @@ struct PrefillWorkspace {
 std::mutex workspace_mu;
 std::unordered_map<LamqMetalContext *, id<MTLBuffer>> workspaces;
 
-void release_workspace(LamqMetalContext *ctx) {
+void release_workspace(LamqMetalContext *ctx, size_t keep_bytes = 0) {
     std::lock_guard lock(workspace_mu);
     auto it = workspaces.find(ctx);
-    if (it == workspaces.end()) return;
+    if (it == workspaces.end() || (keep_bytes && it->second.length <= keep_bytes)) return;
     ctx->remove_resident_static(it->second);
     workspaces.erase(it);
 }
@@ -233,19 +235,22 @@ bool PrefillWorkspace::bind(LamqMetalContext *ctx, const GlimmerPrefillForwardAr
     const size_t h = size_t(a.m) * a.hidden * 2, kv = size_t(a.m) * a.n_kv * 256;
     const size_t q = kv * 16, padded = lamq_align_up(a.m, 4) * a.n_kv * 4096;
     // A 512-row pass can keep all 19,968 rotated channels until quantisation.
-    const size_t arena = std::max<size_t>(40u << 20, scratch_budget(a.m) + (8u << 20));
+    const size_t arena = a.m <= kDirectRows ? kScratchLimit :
+                         std::max<size_t>(40u << 20, scratch_budget(a.m) + (8u << 20));
     // Attention overwrites raw Q. O and MLP reuse the dead gate, query tiles and staged KV.
     const size_t tail = std::max(h, q + padded + 2 * kv);
     const size_t bytes = arena + h + q + 2 * kv + tail;
-    if (a.m <= 512 && bytes > (64u << 20)) return false;
+    if (a.m <= 512 && bytes > kSmallWorkspaceLimit) return false;
     std::lock_guard lock(workspace_mu);
     auto &buf = workspaces[ctx];
-    if (buf.length < bytes || (a.m <= 512 && buf.length > (64u << 20))) {
+    if (buf.length < bytes || (a.m <= 512 && buf.length > kSmallWorkspaceLimit)) {
         if (buf) ctx->remove_resident_static(buf);
         buf = [ctx->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         if (!buf) return false;
         ctx->ensure_resident_static(buf);
     }
+    // Count any retained standalone projection arena against the same cap.
+    if (a.m <= 512) trim_scratch(ctx, kSmallWorkspaceLimit - buf.length);
     scratch = {buf, 0, arena};
     norm = {buf, arena, h};
     qkvg[0] = {buf, arena + h, q};
@@ -348,6 +353,99 @@ int encode_bf12(LamqMtl4Pass &pass, const GlimmerPrefillConfig &c, const Weights
 
 enum class Input { Standard, GateUp, SplitGateUp, Rotated };
 
+// Direct NAX keeps each PAIR1 right operand in registers. Only the packed
+// input and INT32 result need space for the last, partially filled panel.
+constexpr uint32_t kDirectTile = 64;
+
+uint32_t direct_rows(uint32_t m) {
+    return lamq_align_up(m, kDirectTile);
+}
+
+// Bound each INT32 slot to 312 tiles. At 177 rows this gives 1,664
+// columns, an exact divisor of both Glimmer projection widths.
+uint32_t direct_slab(uint32_t rows) {
+    return 312 * 16 / (rows / kDirectTile) / 128 * 128;
+}
+
+// Prepare a row batch and select its weight decoder. Direct panels include
+// the NAX multiply. Staged panels only unpack into the arena.
+enum class StqInput { Staged, Direct, Rotated };
+
+id<MTLComputePipelineState> prepare_stq(
+    LamqMtl4Pass &pass, const GlimmerPrefillConfig &c, const Weights &weights,
+    LamqBufRef x, LamqBufRef rotated, size_t scales, uint32_t m, Params &p, LamqBufRef workspace,
+    StqInput input = StqInput::Staged) {
+    const bool direct = input != StqInput::Staged;
+    const bool pre_rotated = input == StqInput::Rotated;
+    char name[48];
+    snprintf(name, sizeof(name), direct ? "glimmer_stq_direct_%u" : "glimmer_dequant_i8_%u", c.kind);
+    auto decode = pass.ctx->pso(name);
+    auto quant = pass.ctx->pso(pre_rotated ? "glimmer_rotated_pack_quant" :
+                               direct ? "glimmer_stq_pack_quant" : "glimmer_stq_quant");
+    if (!decode || !quant) return nil;
+    const auto flags = c.x_is_f16 | (c.suh_is_f32 << 2) | (c.svh_is_f32 << 3);
+    p = {m, c.k, pre_rotated ? c.k : c.din, c.dout, 0, 0, c.kind, flags, 0, c.k, 0};
+    pass.set_pso(quant);
+    pass.set_buf(0, x);
+    pass.set_buf(1, weights.a);
+    pass.set_buf(2, rotated);
+    pass.set_buf(3, workspace.buf ?: pass.ctx->scratch_buf, workspace.offset + scales);
+    pass.set_bytes(4, &p, sizeof(p));
+    pass.dispatch_tgs(MTLSizeMake(direct ? direct_rows(m) : m, 1, 1), MTLSizeMake(512, 1, 1));
+    return decode;
+}
+
+void dispatch_direct(LamqMtl4Pass &pass, id<MTLComputePipelineState> gemm, const Params &p,
+                     LamqBufRef x, LamqBufRef w, LamqBufRef dot) {
+    pass.set_pso(gemm);
+    pass.set_buf(0, x);
+    pass.set_buf(1, w);
+    pass.set_buf(2, dot);
+    pass.set_bytes(3, &p, sizeof(p));
+    pass.dispatch_tgs(MTLSizeMake(direct_rows(p.m) / kDirectTile, p.width / 16, 1), MTLSizeMake(32, 1, 1));
+}
+
+void dispatch_stq_post(LamqMtl4Pass &pass, id<MTLComputePipelineState> post, const Params &p,
+                       LamqBufRef dot, size_t scales, LamqBufRef svh, LamqBufRef y) {
+    pass.set_pso(post);
+    pass.set_buf(0, dot);
+    pass.set_buf(1, dot.buf, scales);
+    pass.set_buf(2, svh);
+    pass.set_buf(3, y);
+    pass.set_bytes(4, &p, sizeof(p));
+    pass.dispatch_tgs(MTLSizeMake((p.width + 511) / 512, p.m, 1), MTLSizeMake(128, 1, 1));
+}
+
+// Decline before encoding when a very wide input needs the staged row schedule.
+int encode_direct(LamqMtl4Pass &pass, const GlimmerPrefillConfig &c, LamqBufRef x,
+                  const Weights &weights, LamqBufRef y, size_t budget, LamqBufRef workspace,
+                  StqInput input) {
+    const uint32_t rows = direct_rows(c.m);
+    const size_t xs = size_t(rows) * c.k, yi = xs + lamq_align_up(c.m * 4, 256);
+    if (yi >= budget) return 1;
+    const uint32_t slab = std::min<size_t>({c.n, direct_slab(rows), (budget - yi) / (rows * 4) / 128 * 128});
+    if (!slab) return 1;
+    auto ctx = pass.ctx;
+    auto post = ctx->pso("glimmer_stq_post_fwht128_slab");
+    if (!post) return -2;
+    const size_t bytes = size_t(slab) * rows * 4;
+    auto sc = workspace.buf ?: ctx->ensure_scratch(yi + bytes);
+    if (!sc) return -3;
+    const LamqBufRef packed{sc, workspace.offset, xs}, dot{sc, workspace.offset + yi, bytes};
+    Params p;
+    auto gemm = prepare_stq(pass, c, weights, x, packed, xs, c.m, p, workspace, input);
+    if (!gemm) return -2;
+    pass.barrier();
+    for (p.start = 0; p.start < c.n; p.start += slab) {
+        p.width = std::min(slab, c.n - p.start);
+        dispatch_direct(pass, gemm, p, packed, weights.w, dot);
+        pass.barrier();
+        dispatch_stq_post(pass, post, p, dot, workspace.offset + xs, weights.b, y);
+        pass.barrier();
+    }
+    return 0;
+}
+
 // All projections in a command buffer reuse the same arena. The final barrier
 // of each wave retires its writes before any subsequent projection starts.
 int encode(LamqMtl4Pass &pass, const GlimmerPrefillConfig &c, LamqBufRef bx,
@@ -362,6 +460,10 @@ int encode(LamqMtl4Pass &pass, const GlimmerPrefillConfig &c, LamqBufRef bx,
     const bool stq = c.kind >= 32;
     const bool rotated = input == Input::Rotated;
     const uint32_t k = rotated ? width : c.k;
+    if (stq && c.m <= kDirectRows && input == Input::Standard) {
+        int rc = encode_direct(pass, c, bx, weights, by, budget, workspace, StqInput::Direct);
+        if (rc <= 0) return rc;
+    }
     const bool small = stq && !rotated && c.n <= 256 && !(c.m % 64) && c.k < 16384;
     const bool tall = !small && (stq ? c.m < 1024 : c.k > c.n && c.m >= 128);
     const uint32_t bm = tall ? 128 : 64, bn = tall || small ? 64 : 128;
@@ -539,27 +641,6 @@ id<MTLComputePipelineState> stq_gemm(LamqMetalContext *ctx, uint32_t m, uint32_t
     return ctx->pso(m % 64 ? "glimmer_i8_tail_64x128" : "glimmer_i8_64x128");
 }
 
-// Rotate and quantise one side of a paired STQ schedule.
-id<MTLComputePipelineState> prepare_stq(
-    LamqMtl4Pass &pass, const GlimmerPrefillConfig &c, const Weights &weights,
-    LamqBufRef x, LamqBufRef rotated, size_t scales, uint32_t m, Params &p, LamqBufRef workspace = {}) {
-    char name[48];
-    snprintf(name, sizeof(name), "glimmer_dequant_i8_%u", c.kind);
-    auto unpack = pass.ctx->pso(name);
-    auto quant = pass.ctx->pso("glimmer_stq_quant");
-    if (!unpack || !quant) return nil;
-    const auto flags = c.x_is_f16 | (c.suh_is_f32 << 2) | (c.svh_is_f32 << 3);
-    p = {m, c.k, c.din, c.dout, 0, 0, c.kind, flags, 0, c.k, 0};
-    pass.set_pso(quant);
-    pass.set_buf(0, x);
-    pass.set_buf(1, weights.a);
-    pass.set_buf(2, rotated);
-    pass.set_buf(3, workspace.buf ?: pass.ctx->scratch_buf, workspace.offset + scales);
-    pass.set_bytes(4, &p, sizeof(p));
-    pass.dispatch_tgs(MTLSizeMake(m, 1, 1), MTLSizeMake(512, 1, 1));
-    return unpack;
-}
-
 // Each chunk owns complete 128-channel Hadamard blocks. Accumulate the
 // independent down projections after the inverse transform.
 struct GluParams {
@@ -577,54 +658,57 @@ int encode_stq_rows(LamqMtl4Pass &pass, const GlimmerProjection *proj, const Wei
     const auto &g = proj[0].cfg;
     const auto &u = proj[count - 2].cfg;
     const uint32_t shift = packed ? down.din % 128 : 0;
+    const bool direct = g.m <= kDirectRows && !shift;
+    const uint32_t rows = direct ? direct_rows(m) : m;
     const size_t row_scale = lamq_align_up(m * 4, 256);
-    const size_t rot = size_t(m) * g.k;
+    const size_t rot = size_t(rows) * g.k;
     const size_t fixed = (count - 1) * (rot + row_scale);
     if (fixed >= workspace.length) return 1;
     const size_t scales = workspace.length - (count - 1) * row_scale;
     const size_t available = workspace.length - fixed;
     // Each of two slots owns both projections. Unpack, NAX and SwiGLU
     // overlap without overwriting a pending weight or dot product.
-    const size_t stride = 4 * (g.k + m * 4);
+    const size_t stride = 4 * ((direct ? 0 : g.k) + rows * 4);
     const uint32_t padding = shift ? 128 : 0;
     uint32_t chunk = down.k;
     uint32_t slab = 0;
     while (chunk) {
         const size_t input = size_t(m) * chunk;
         // Quantise the intermediate once per row, then reuse its space for down weights.
-        const size_t quant = lamq_align_up(input, 256) + row_scale;
+        const size_t quant = lamq_align_up(size_t(rows) * chunk, 256) + row_scale;
         const size_t down_slots = 2 * 128 * (chunk + 4 * m);
         const uint32_t min_slab = chunk > 4096 ? 256 : 128;
         if (available >= quant + std::max(2 * input, down_slots) &&
             available >= 2 * input + stride * (min_slab + padding)) {
             const size_t cols = (available - 2 * input) / stride - padding;
-            slab = std::min<size_t>({kPairSlab, chunk, cols / 128 * 128});
+            slab = std::min<size_t>({direct ? direct_slab(rows) : kPairSlab, chunk, cols / 128 * 128});
             break;
         }
         // Prefer equal halves to a narrow tail in the larger row batches.
         chunk = chunk > 8192 ? lamq_align_up(chunk / 2, 128) : chunk - 128;
     }
     if (!slab) return 1;
-    const size_t wsize = size_t(slab + padding) * g.k;
-    const size_t dot = size_t(slab + padding) * m * 4;
+    const size_t wsize = direct ? 0 : size_t(slab + padding) * g.k;
+    const size_t dot = size_t(slab + padding) * rows * 4;
     auto swiglu = ctx->pso("glimmer_stq_swiglu_slab");
     const bool tall = m < 512 || (m < 1024 && slab < 384);
     const uint32_t bm = tall ? 128 : 64, bn = tall ? 64 : 128;
-    auto gemm = stq_gemm(ctx, m, bm);
-    if (!gemm || !swiglu) return -2;
+    auto gemm = direct ? nil : stq_gemm(ctx, m, bm);
+    if ((!direct && !gemm) || !swiglu) return -2;
     Params p[2];
     LamqBufRef rotated[2];
-    id<MTLComputePipelineState> unpack[2];
+    id<MTLComputePipelineState> decode[2];
     for (unsigned j = 0; j < count - 1; ++j) {
         rotated[j] = {sc, workspace.offset + available + j * rot, rot};
-        unpack[j] = prepare_stq(pass, proj[j].cfg, weights[j], x, rotated[j],
-                                scales + j * row_scale, m, p[j], workspace);
-        if (!unpack[j]) return -2;
+        decode[j] = prepare_stq(pass, proj[j].cfg, weights[j], x, rotated[j],
+                                scales + j * row_scale, m, p[j], workspace,
+                                direct ? StqInput::Direct : StqInput::Staged);
+        if (!decode[j]) return -2;
     }
     if (packed) {
         rotated[1] = rotated[0];
         p[1] = p[0];
-        unpack[1] = unpack[0];
+        decode[1] = decode[0];
     }
     auto wi = [&](uint32_t i, uint32_t j) { return workspace.offset + (2 * (i % 2) + j) * wsize; };
     auto yi = [&](uint32_t i, uint32_t j) { return workspace.offset + 4 * wsize + (2 * (i % 2) + j) * dot; };
@@ -642,10 +726,15 @@ int encode_stq_rows(LamqMtl4Pass &pass, const GlimmerProjection *proj, const Wei
         for (uint32_t t = 0; t < n + 2; ++t) {
             if (t && t <= n) {
                 select(t - 1);
-                pass.set_pso(gemm);
+                if (!direct) pass.set_pso(gemm);
                 // Start each wave with the previous wave's last input.
                 for (unsigned side = 0; side < 2; ++side) {
                     const unsigned j = side ^ (t & 1);
+                    if (direct) {
+                        dispatch_direct(pass, decode[j], p[j], rotated[j], weights[packed ? 0 : j].w,
+                                        {sc, yi(t - 1, j), dot});
+                        continue;
+                    }
                     pass.set_buf(0, rotated[j]);
                     pass.set_buf(1, sc, wi(t - 1, j));
                     pass.set_buf(2, sc, yi(t - 1, j));
@@ -668,12 +757,13 @@ int encode_stq_rows(LamqMtl4Pass &pass, const GlimmerProjection *proj, const Wei
                 pass.set_buf(6, weights[count - 1].a);
                 pass.set_buf(7, sc, inter.offset + size_t(i) * slab * 2);
                 pass.set_bytes(8, &glu, sizeof(glu));
-                pass.dispatch_tgs(MTLSizeMake(m, 1, 1), MTLSizeMake(p[1].width / 4, 1, 1));
+                pass.dispatch_tgs(MTLSizeMake(m, direct ? p[1].width / 128 : 1, 1),
+                                  MTLSizeMake(direct ? 32 : p[1].width / 4, 1, 1));
             }
-            if (t < n) {
+            if (!direct && t < n) {
                 select(t);
                 for (unsigned j = 0; j < 2; ++j) {
-                    pass.set_pso(unpack[j]);
+                    pass.set_pso(decode[j]);
                     pass.set_buf(0, weights[packed ? 0 : j].w);
                     pass.set_buf(1, sc, wi(t, j));
                     pass.set_bytes(2, &p[j], sizeof(Params));
@@ -682,8 +772,13 @@ int encode_stq_rows(LamqMtl4Pass &pass, const GlimmerProjection *proj, const Wei
             }
             pass.barrier();
         }
-        int rc = encode(pass, down, inter, weights[count - 1], y, available,
-                        Input::Rotated, k0, workspace, k);
+        // The pack barrier retires inter before the dot products reuse it.
+        // Split K retains the staged accumulation across complete Hadamard blocks.
+        int rc = direct && k == down.k
+            ? encode_direct(pass, down, inter, weights[count - 1], y, available, workspace, StqInput::Rotated)
+            : 1;
+        if (rc > 0) rc = encode(pass, down, inter, weights[count - 1], y, available,
+                                Input::Rotated, k0, workspace, k);
         if (rc) return rc;
     }
     return 0;
@@ -757,28 +852,36 @@ int try_encode_qkvg(LamqMtl4Pass &pass, const GlimmerProjection *proj,
         k.kind != GLIMMER_PREFILL_BF12 || v.kind != GLIMMER_PREFILL_BF12) return 1;
     auto ctx = pass.ctx;
     const size_t budget = workspace.buf ? workspace.length : ctx->scratch_cap;
-    const size_t xsize = size_t(q.m) * q.k, xs = 2 * xsize;
+    const bool direct = q.m <= kDirectRows;
+    const uint32_t rows = direct ? direct_rows(q.m) : q.m;
+    const size_t xsize = size_t(rows) * q.k, xs = 2 * xsize;
     const size_t wi = lamq_align_up(xs + 2 * size_t(q.m) * 4, 256);
     const size_t ksize = size_t(k.k) * k.n * 2, kvsize = ksize + size_t(v.k) * v.n * 2;
     if (wi + kvsize >= budget) return 1;
     const size_t cols = std::min((budget - wi) / (2 * (q.k + 4 * size_t(q.m))),
                                  (budget - wi - kvsize) / q.k);
-    const uint32_t slab = std::min<size_t>({linear_slab(q.m), q.n, cols / 128 * 128});
+    const uint32_t slab = direct ? std::min(q.n, direct_slab(rows)) :
+                          std::min<size_t>({linear_slab(q.m), q.n, cols / 128 * 128});
     if (!slab) return 1;
-    const size_t wsize = slab * q.k, dsize = size_t(slab) * q.m * 4;
-    const size_t yi = wi + 2 * wsize, kv = wi + wsize;
+    const size_t wsize = direct ? 0 : slab * q.k, dsize = size_t(slab) * rows * 4;
+    const size_t yi = wi + 2 * wsize, kv = direct ? yi + 2 * dsize : wi + wsize;
+    if (kv + kvsize > budget) return 1;
     const bool tall = q.m < 512;
     const uint32_t bm = tall ? 128 : 64, bn = tall ? 64 : 128;
-    auto gemm = stq_gemm(ctx, q.m, bm);
+    auto gemm = direct ? nil : stq_gemm(ctx, q.m, bm);
     auto post = ctx->pso("glimmer_stq_post_fwht128_slab");
-    if (!gemm || !post) return -2;
+    if ((!direct && !gemm) || !post) return -2;
     auto sc = workspace.buf ?: ctx->scratch_buf;
     Params p[2];
-    id<MTLComputePipelineState> unpack[2];
+    LamqBufRef inputs[2], dots[2];
+    id<MTLComputePipelineState> decode[2];
     for (unsigned j = 0; j < 2; ++j) {
-        unpack[j] = prepare_stq(pass, proj[j * 3].cfg, weights[j * 3], x, {sc, workspace.offset + j * xsize, xsize},
-                                xs + j * q.m * 4, q.m, p[j], workspace);
-        if (!unpack[j]) return -2;
+        inputs[j] = {sc, workspace.offset + j * xsize, xsize};
+        dots[j] = {sc, workspace.offset + yi + j * dsize, dsize};
+        decode[j] = prepare_stq(pass, proj[j * 3].cfg, weights[j * 3], x, inputs[j],
+                                xs + j * q.m * 4, q.m, p[j], workspace,
+                                direct ? StqInput::Direct : StqInput::Staged);
+        if (!decode[j]) return -2;
     }
     for (bool dequant : {true, false}) {
         for (unsigned i : {1u, 2u}) {
@@ -788,6 +891,24 @@ int try_encode_qkvg(LamqMtl4Pass &pass, const GlimmerProjection *proj,
             if (rc) return rc;
         }
         if (dequant) pass.barrier();
+    }
+    auto finish = [&](unsigned j, unsigned slot) {
+        dispatch_stq_post(pass, post, p[j], dots[slot], workspace.offset + xs + j * q.m * 4,
+                          weights[j * 3].b, y[j * 3]);
+    };
+    if (direct) {
+        // K/V and both direct products have disjoint destinations.
+        for (uint32_t start = 0; start < q.n; start += slab) {
+            for (unsigned j = 0; j < 2; ++j) {
+                p[j].start = start;
+                p[j].width = std::min(slab, q.n - start);
+                dispatch_direct(pass, decode[j], p[j], inputs[j], weights[j * 3].w, dots[j]);
+            }
+            pass.barrier();
+            for (unsigned j = 0; j < 2; ++j) finish(j, j);
+            pass.barrier();
+        }
+        return 0;
     }
     // Both K/V matmuls overlap the first Q unpack. The last Q post
     // overlaps the first gate matmul without a separate drain wave.
@@ -803,30 +924,21 @@ int try_encode_qkvg(LamqMtl4Pass &pass, const GlimmerProjection *proj,
         if (i && i <= 2 * n) {
             const auto j = select(i - 1);
             pass.set_pso(gemm);
-            pass.set_buf(0, sc, workspace.offset + j * xsize);
+            pass.set_buf(0, inputs[j]);
             pass.set_buf(1, sc, workspace.offset + wi + prev * wsize);
-            pass.set_buf(2, sc, workspace.offset + yi + prev * dsize);
+            pass.set_buf(2, dots[prev]);
             pass.set_bytes(3, p + j, sizeof(Params));
             pass.dispatch_tgs(MTLSizeMake(p[j].width / bn, (q.m + bm - 1) / bm, 1), MTLSizeMake(128, 1, 1));
         }
         if (i < 2 * n) {
             const auto j = select(i);
-            pass.set_pso(unpack[j]);
+            pass.set_pso(decode[j]);
             pass.set_buf(0, weights[j * 3].w);
             pass.set_buf(1, sc, workspace.offset + wi + cur * wsize);
             pass.set_bytes(2, p + j, sizeof(Params));
             pass.dispatch_tgs(MTLSizeMake(q.k / 64, p[j].width / 32, 1), MTLSizeMake(128, 1, 1));
         }
-        if (i >= 2) {
-            const auto j = select(i - 2);
-            pass.set_pso(post);
-            pass.set_buf(0, sc, workspace.offset + yi + cur * dsize);
-            pass.set_buf(1, sc, workspace.offset + xs + j * q.m * 4);
-            pass.set_buf(2, weights[j * 3].b);
-            pass.set_buf(3, y[j * 3]);
-            pass.set_bytes(4, p + j, sizeof(Params));
-            pass.dispatch_tgs(MTLSizeMake((p[j].width + 511) / 512, q.m, 1), MTLSizeMake(128, 1, 1));
-        }
+        if (i >= 2) finish(select(i - 2), cur);
         pass.barrier();
     }
     return 0;
@@ -870,6 +982,7 @@ int submit(LamqMetalContext *ctx, const GlimmerProjection *proj, GlimmerActivati
         }
         // An arena cannot move once the encoder has recorded a GPU address.
         const size_t budget = scratch_budget(first.m);
+        if (first.m <= 512) release_workspace(ctx, kSmallWorkspaceLimit - budget);
         trim_scratch(ctx, budget);
         if (count > 1 && !ctx->ensure_scratch(budget)) return -3;
         LamqMtl4Pass pass;
@@ -954,6 +1067,36 @@ extern "C" void glimmer_prefill_flush_file_residency(LamqMetalContext *ctx) {
     if (!ctx) return;
     std::lock_guard lock(ctx->mu);
     ctx->flush_file_residency();
+}
+
+// Both queues read the same immutable file pages. A second bytesNoCopy
+// allocation for each page forces the decoder to rewire them for the LM head.
+// Retain only matching buffers, never the decoder context or its dynamic maps.
+extern "C" void glimmer_prefill_share_weights(
+    LamqMetalContext *ctx, LamqMetalContext *decoder,
+    const GlimmerPrefillLayerDesc *layers, uint32_t count) {
+    if (!ctx || !decoder || !layers || ctx == decoder || ctx->device != decoder->device) return;
+    std::scoped_lock lock(ctx->mu, decoder->mu);
+    const size_t page = NSPageSize();
+    auto share = [&](LamqPtrView view) {
+        const auto base = view.ptr & ~(page - 1);
+        auto it = decoder->mapped_static_cache.find(base);
+        if (it == decoder->mapped_static_cache.end()) return;
+        const auto &range = it->second;
+        if (range.length != lamq_align_up(view.ptr - base + view.nbytes, page)) return;
+        if (ctx->mapped_static_cache.emplace(base, range).second) {
+            ctx->mapped_static.push_back(range);
+            ctx->ensure_resident_file(range.buf);
+        }
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+        for (const auto &p : layers[i].proj) {
+            if (p.cfg.file_mask & 1) share(p.weights);
+            if (p.cfg.file_mask & 2) share(p.first);
+            if (p.cfg.file_mask & 4) share(p.second);
+            if (p.cfg.file_mask & 8) share(p.third);
+        }
+    }
 }
 
 namespace {
@@ -1089,6 +1232,7 @@ extern "C" int glimmer_prefill_flash_attention(
         // NAX consumes four tokens and sixteen heads per tile. Pad the last Q tile only.
         const size_t tiles = (p.q_len + 3) / 4;
         const size_t budget = scratch_budget(p.q_len);
+        if (p.q_len <= 512) release_workspace(ctx, kSmallWorkspaceLimit - budget);
         trim_scratch(ctx, budget);
         const FlashPlan plan(p, budget);
         const size_t qbytes = plan.span ? 0 : tiles * 4 * p.n_heads * 256;

@@ -101,7 +101,7 @@ def test_bf12_projection(engine, m, k, n, dtype):
     assert engine.scratch_bytes <= 20_000_000
 
 
-@pytest.mark.parametrize("m", [97, 512])
+@pytest.mark.parametrize("m", [97, 177, 512])
 def test_mixed_bf12_qkvg(engine, m):
     x = _normal((1, m, 6656), 63)
     q, gate = (GlimmerLinear.from_stq_trellis(*_pair1(6656, 4096, rate, mx.float16)) for rate in (48, 64))
@@ -125,6 +125,26 @@ def test_int8_pair1_unpadded(engine, n, dtype):
     assert linear.n == n and linear.bits == n / 16
     dense = glimmer.stq_pair1_dequant(*args, in_features=499, out_features=317)
     _check_int8(engine, linear, dense, mx.bfloat16)
+
+
+@pytest.mark.parametrize("rate", [32, 40, 48, 56, 64])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("suh_dtype", [mx.float16, mx.float32])
+@pytest.mark.parametrize("svh_dtype", [mx.float16, mx.float32])
+def test_short_pair1_fp32(engine, rate, dtype, suh_dtype, svh_dtype):
+    # Exercise independent diagonal formats and partial input, output and row tiles.
+    din, dout = 637, 381
+    words, suh, svh = _pair1(din, dout, rate, mx.float32)
+    linear = GlimmerLinear.from_stq_trellis(
+        words, suh.astype(suh_dtype), svh.astype(svh_dtype), in_features=din, out_features=dout,
+    )
+    dense = linear.stq.dequantize_weight(dtype=mx.float32)
+    for m in (64, 128, 177, 256):
+        x = _normal((1, m, din), m, dtype)
+        out = engine.dispatch_linear(linear, x)
+        assert out is not None and out.dtype == dtype
+        cosine, rel_l2 = _errors(out, x.astype(mx.float32) @ dense.T)
+        assert cosine >= 0.9999, (m, cosine, rel_l2)
 
 
 @pytest.mark.parametrize("bits", [3, 4])
@@ -256,7 +276,7 @@ def test_full_stq_mlp_cosine(engine):
     assert engine.scratch_bytes <= 20_000_000
 
 
-@pytest.mark.parametrize("m", [64, 97, 256, 384, 512, 1024, 2048])
+@pytest.mark.parametrize("m", [64, 97, 177, 256, 384, 512, 1024, 2048])
 def test_stq_mlp_row_scheduling(engine, m):
     h, inter = 6656, 19968
     gate = GlimmerLinear.from_stq_trellis(*_pair1(h, inter, 48, mx.float16))
@@ -594,6 +614,13 @@ def test_sympq_model_cache_override_uses_tiled_mlx_decode():
     assert model.native_engine is engine
 
 
+def _write_aligned_shard(shard, tensors):
+    specs = [(name, a.shape, a.dtype, lambda a=a: a) for name, a in tensors.items()]
+    header, chunks = stage_mlx_streaming(specs, max_stage_bytes=1 << 20)
+    # Include the safetensors length word when aligning payloads to an Apple page.
+    atomic_write_staged_safetensors(shard, header.ljust(16384 - 8), chunks)
+
+
 @pytest.mark.parametrize("bundle", [True, False], ids=["repacked", "raw-hf"])
 @pytest.mark.skipif(not hasattr(mx, "from_dlpack"), reason="Requires DLPack imports")
 def test_aligned_mmap_and_trellis_loading(tmp_path: Path, bundle):
@@ -610,10 +637,7 @@ def test_aligned_mmap_and_trellis_loading(tmp_path: Path, bundle):
     tensors = {f"{prefix}.embed_tokens.weight": embedding}
     for key, arr in zip(("trellis", "suh", "svh"), args, strict=True):
         tensors[f"{prefix}.layers.0.mlp.down_proj.{key}"] = arr
-    specs = [(name, a.shape, a.dtype, lambda a=a: a) for name, a in tensors.items()]
-    header, chunks = stage_mlx_streaming(specs, max_stage_bytes=1 << 20)
-    # Include the safetensors length word when aligning payloads to an Apple page.
-    atomic_write_staged_safetensors(shard, header.ljust(16384 - 8), chunks)
+    _write_aligned_shard(shard, tensors)
     model = load_glimmer_model(tmp_path, use_native_metal=False)
     try:
         assert model._mapped_files
@@ -785,6 +809,33 @@ def _project_global_kv(layer, hidden, bits):
 
 def _no_layer_fallback(*args, **kwargs):
     pytest.fail("Expected a native layer submission, not a sequence of per-layer calls")
+
+
+@pytest.mark.skipif(not hasattr(mx, "from_dlpack"), reason="Requires DLPack imports")
+def test_shared_prefill_weights_survive_decoder_close(engine, tmp_path):
+    model = _prefill_model(mx.bfloat16, ["full_attention"])
+    q = model.layers[0].self_attn.q_proj
+    shard = tmp_path / "query.safetensors"
+    _write_aligned_shard(shard, {
+        f"model.layers.0.self_attn.q_proj.{key}": getattr(q, key) for key in ("trellis", "suh", "svh")
+    })
+    try:
+        glimmer._load_weight_shards(model, [shard], language_only=True)
+        assert model.layers[0].self_attn.q_proj._file_backed_ptrs
+        model.attach_native_engine(glimmer.create_glimmer_native_engine(model, auto_load_common_extras=False))
+        assert model.native_engine is not None
+        x = _normal((1, 64, model.config.hidden_size), 92)
+        cache = model.make_cache(kv_mode="bf16", max_seq=64)
+        cache.ensure_allocated(64, dtype=x.dtype)
+        with engine.session():
+            first = engine.dispatch_prefill_layers(model, x, cache)
+            model.attach_native_engine(None)
+            second = engine.dispatch_prefill_layers(model, x, cache)
+            assert first is not None and second is not None
+            assert mx.array_equal(first[0], second[0]).item()
+        assert engine._owners is None and not engine._layers
+    finally:
+        model.close()
 
 
 @pytest.mark.parametrize("kv_mode", ["bf16", "q8_0", "q4_0"])
