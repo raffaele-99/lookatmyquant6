@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -18,6 +19,7 @@ import numpy as np
 from ...common.native_metal import (
     NATIVE_METAL_DIR,
     LamqPtrView,
+    LamqSampleCfg,
     cache_dir,
     compile_objc_dylib,
     mx_ptr_view,
@@ -39,12 +41,14 @@ GLIMMER_LIN_BF12 = 8
 GLIMMER_LIN_CERT4P1 = 9
 GLIMMER_LIN_CERT5P1 = 10
 GLIMMER_LIN_STQ = 11
+GLIMMER_LIN_Q3 = 12
 
 _BITS_TO_LIN_KIND = {
     8: GLIMMER_LIN_Q8,
     6: GLIMMER_LIN_Q6,
     5: GLIMMER_LIN_Q5,
     4: GLIMMER_LIN_Q4,
+    3: GLIMMER_LIN_Q3,
 }
 
 
@@ -55,6 +59,7 @@ class GlimmerLinearDesc(ctypes.Structure):
         ("K", ctypes.c_uint32),
         ("aux", ctypes.c_uint32),
         ("aux2", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
         ("w0", LamqPtrView),
         ("w1", LamqPtrView),
         ("w2", LamqPtrView),
@@ -76,6 +81,7 @@ class GlimmerLayerDesc(ctypes.Structure):
         ("pre_ffn_ln_w", LamqPtrView),
         ("post_ffn_ln_w", LamqPtrView),
         ("norm_w_is_f32", ctypes.c_int32),
+        ("norm_flags", ctypes.c_uint32),
         ("qkvg_proj", GlimmerLinearDesc),
         ("q_proj", GlimmerLinearDesc),
         ("k_proj", GlimmerLinearDesc),
@@ -108,6 +114,7 @@ class GlimmerModelDesc(ctypes.Structure):
         ("embed_table", LamqPtrView),
         ("final_norm_w", LamqPtrView),
         ("final_norm_w_is_f32", ctypes.c_int32),
+        ("file_mask", ctypes.c_uint32),
         ("lm_head", GlimmerLinearDesc),
         ("layers", ctypes.POINTER(GlimmerLayerDesc)),
     ]
@@ -144,29 +151,67 @@ class GlimmerForwardArgs(ctypes.Structure):
         ("logits_out", LamqPtrView),
         ("tapped_out", LamqPtrView),
         ("argmax_out", ctypes.c_uint32 * 16),
+        ("has_tree_mask", ctypes.c_uint32),
+        ("tree_mask", ctypes.c_uint16 * 16),
+        ("tree_pos_offsets", ctypes.c_uint16 * 16),
+        ("cert_log_margin", ctypes.c_float),
     ]
 
 
 _GLIMMER_LIB: ctypes.CDLL | None = None
 
 
+class _DLTensorHeader(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_void_p), ("device_type", ctypes.c_int), ("device_id", ctypes.c_int)]
+
+
+_capsule_tensor = ctypes.PYFUNCTYPE(ctypes.POINTER(_DLTensorHeader), ctypes.py_object, ctypes.c_char_p)(
+    ("PyCapsule_GetPointer", ctypes.pythonapi)
+)
+
+
+def _stq_fields(lin: Any) -> tuple[Any, Any, Any, int]:
+    """Validate the tiled PAIR1 layout. The rate comes from N, not rounded bits."""
+    codes = getattr(lin, "trellis", None)
+    if codes is None:
+        codes = getattr(lin, "stq_codes", None)
+    su = getattr(lin, "suh", None)
+    sv = getattr(lin, "svh", None)
+    if su is None:
+        su = getattr(lin, "su", None)
+    if sv is None:
+        sv = getattr(lin, "sv", None)
+    if getattr(codes, "ndim", 0) != 4 or codes.dtype not in (mx.uint32, np.dtype("uint32")):
+        raise ValueError("Expected a uint32 PAIR1 trellis with shape [OP, IT, 2, N/2]")
+    op, it, pairs, nw = map(int, codes.shape)
+    n = int(getattr(lin, "n", None) or 2 * nw)
+    m, k = int(lin.out_features), int(lin.in_features)
+    if n not in (32, 40, 48, 56, 64) or pairs != 2 or n != 2 * nw:
+        raise ValueError(f"Invalid PAIR1 trellis rate N={n} for shape {codes.shape}")
+    if not (0 < m <= op * 32 and 0 < k <= it * 16 and op < 65536 and it < 65536) or op % 4 or it % 8:
+        raise ValueError(f"Invalid PAIR1 tile dimensions for {m}x{k}: OP={op}, IT={it}")
+    for scale, size in ((su, it * 16), (sv, op * 32)):
+        if (scale is None or scale.size != size or
+                scale.dtype not in (mx.float16, mx.float32, np.dtype("float16"), np.dtype("float32"))):
+            raise ValueError(f"Expected a float16 or float32 PAIR1 scale vector with {size} values")
+    return codes, su, sv, n
+
+
 def _linear_is_native_supported(lin: Any | None) -> bool:
-    if lin is None:
-        return True
     mode = getattr(lin, "mode", None)
-    if mode is None:
-        return True
-    if mode in ("bf16", "zp16", "bf12", "cert4p1", "cert5p1"):
+    if mode is None and hasattr(lin, "bits") and (hasattr(lin, "scales") or hasattr(lin, "sc")):
+        mode = "affine"
+    if mode in (None, "bf16", "zp16", "bf12", "cert4p1", "cert5p1"):
         return True
     if mode == "affine":
-        return int(getattr(lin, "bits", 0)) in _BITS_TO_LIN_KIND
-    if mode == "stq":
-        # Native Metal 4 `lamq_stq_gemv_*` expects 4D tiled Sushi `[OP, IT, 2, N/2]` trellis layout.
-        trellis = getattr(lin, "trellis", None)
-        if trellis is None:
-            trellis = getattr(lin, "stq_codes", None)
-        return trellis is not None and int(getattr(trellis, "ndim", 0)) == 4
-    return False
+        return int(getattr(lin, "bits", 0)) in _BITS_TO_LIN_KIND and int(getattr(lin, "group_size", 64)) in (32, 64, 128)
+    if mode != "stq":
+        return False
+    try:
+        _stq_fields(lin)
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return True
 
 
 def can_use_native_glimmer(model: Any | None = None) -> bool:
@@ -182,7 +227,9 @@ def can_use_native_glimmer(model: Any | None = None) -> bool:
         if cfg is None:
             return False
         hd = int(getattr(cfg, "head_dim", 128))
-        if hd not in (64, 128, 256):
+        if hd not in (64, 128, 256) or any(
+            int(getattr(cfg, dim, 0)) % 4 for dim in ("hidden_size", "intermediate_size")
+        ):
             return False
         inner = getattr(model, "model", model)
         layers = getattr(model, "layers", None)
@@ -208,7 +255,7 @@ def can_use_native_glimmer(model: Any | None = None) -> bool:
         lm_mod = getattr(model, "lm_head", None)
         if lm_mod is None and tie_emb:
             embed_mod = getattr(model, "embed_tokens", None) or getattr(inner, "embed_tokens", None)
-            if embed_mod is None or not hasattr(embed_mod, "weight"):
+            if embed_mod is None or not (hasattr(embed_mod, "weight") or hasattr(embed_mod, "gpu_ptr_view")):
                 return False
         elif not _linear_is_native_supported(lm_mod):
             return False
@@ -278,6 +325,31 @@ def load_glimmer_metal_lib() -> ctypes.CDLL | None:
     lib.glimmer_engine_io_tapped_ptr.argtypes = [vp, u32]
     lib.glimmer_engine_io_tapped_ptr.restype = vp
 
+    lib.glimmer_engine_metal_ctx.argtypes = [vp]
+    lib.glimmer_engine_metal_ctx.restype = vp
+    p64 = ctypes.POINTER(ctypes.c_uint64)
+    lib.glimmer_engine_tap_buffer.argtypes = [vp, u32, p64, p64]
+    lib.glimmer_engine_tap_buffer.restype = vp
+    lib.glimmer_engine_logits_buffer.argtypes = [vp, p64, p64]
+    lib.glimmer_engine_logits_buffer.restype = vp
+    lib.glimmer_engine_embed_buffer.argtypes = [vp, p64, p64]
+    lib.glimmer_engine_embed_buffer.restype = vp
+    lib.glimmer_engine_register_cache_buffer.argtypes = [vp, pv, vp]
+    lib.glimmer_engine_register_cache_buffer.restype = i32
+    lib.glimmer_engine_encode_rollback.argtypes = [vp, vp, ctypes.POINTER(GlimmerCacheDesc), u32, u32]
+    lib.glimmer_engine_encode_rollback.restype = i32
+    lib.glimmer_engine_commit_cb.argtypes = [vp, vp]
+    lib.glimmer_engine_commit_cb.restype = i32
+    pu, pf = ctypes.POINTER(u32), ctypes.POINTER(f32)
+    lib.glimmer_engine_sample_io_logits.argtypes = [
+        vp, ctypes.POINTER(LamqSampleCfg), pf, pu, pf, pu, pf, pu, pu, pf,
+    ]
+    lib.glimmer_engine_sample_io_logits.restype = i32
+    lib.glimmer_engine_verify_io_logits.argtypes = [
+        vp, ctypes.POINTER(LamqSampleCfg), u32, pu, pf, u32, pu, u32, pv, pv, pf, f32, pu, pu,
+    ]
+    lib.glimmer_engine_verify_io_logits.restype = i32
+
     # Unit-test kernel C-ABI entry points
     lib.glimmer_test_scaleless_rmsnorm.argtypes = [vp, u32, u32, f32, f32, pv, pv]
     lib.glimmer_test_scaleless_rmsnorm.restype = i32
@@ -309,10 +381,24 @@ def load_glimmer_metal_lib() -> ctypes.CDLL | None:
     return lib
 
 
-def _pin_contig(arr: mx.array | None, pinned: list[Any], *, dtype: mx.Dtype | None = None) -> LamqPtrView:
+_NP_TYPES = {
+    np.dtype("uint32"): mx.uint32, np.dtype("uint16"): mx.uint16,
+    np.dtype("float16"): mx.float16, np.dtype("float32"): mx.float32,
+}
+
+
+def _pin_contig(
+    arr: mx.array | np.ndarray | None, pinned: list[Any], *, dtype: mx.Dtype | None = None,
+) -> LamqPtrView:
     """Evaluate, ensure contiguity (and optional dtype), retain reference, and return zero-copy ptr view."""
     if arr is None or arr.size == 0:
         return LamqPtrView(0, 0)
+    if isinstance(arr, np.ndarray):
+        if dtype is None or _NP_TYPES.get(arr.dtype) == dtype:
+            arr = np.ascontiguousarray(arr)
+            pinned.append(arr)
+            return LamqPtrView(arr.ctypes.data, arr.nbytes)
+        arr = mx.array(arr, dtype=dtype)
     if dtype is not None and arr.dtype != dtype:
         arr = arr.astype(dtype)
     arr = mx.contiguous(arr)
@@ -321,11 +407,64 @@ def _pin_contig(arr: mx.array | None, pinned: list[Any], *, dtype: mx.Dtype | No
     return mx_ptr_view(arr)
 
 
-def build_linear_desc(lin: Any | None, pinned: list[Any]) -> GlimmerLinearDesc:
-    """Convert any supported Glimmer/MLX linear module into a zero-copy `GlimmerLinearDesc`."""
+def _file_backed(view: LamqPtrView, *owners: Any) -> bool:
+    """Recognise explicit file mappings and views inside a mapped bundle."""
+    if not view.ptr:
+        return False
+    for owner in owners:
+        if getattr(owner, "is_file_backed", False):
+            return True
+        for region in getattr(owner, "_mmap_ranges", ()) or ():
+            if isinstance(region, LamqPtrView):
+                start, end = region.ptr, region.ptr + region.nbytes
+            else:
+                start, end = map(int, region[:2])
+                # Accept both (address, end) and (address, length).
+                if end < start:
+                    end += start
+            if start <= view.ptr and view.ptr + view.nbytes <= end:
+                return True
+    return False
+
+
+def _norm_type(w: mx.array | np.ndarray) -> int:
+    dtype = _NP_TYPES.get(w.dtype, w.dtype)
+    if dtype not in (mx.bfloat16, mx.float32, mx.float16):
+        raise ValueError(f"Unsupported norm weight type: {dtype}")
+    return {mx.bfloat16: 0, mx.float32: 1, mx.float16: 2}[dtype]
+
+
+def _affine_params(sc: mx.array, bi: mx.array, pinned: list[Any]) -> tuple[int, LamqPtrView, LamqPtrView]:
+    flags = int(_norm_type(sc) == 2) | (int(_norm_type(bi) == 2) << 1)
+    return (
+        flags,
+        _pin_contig(sc, pinned, dtype=mx.float16 if flags & 1 else mx.bfloat16),
+        _pin_contig(bi, pinned, dtype=mx.float16 if flags & 2 else mx.bfloat16),
+    )
+
+
+def build_linear_desc(lin: Any | None, pinned: list[Any], *, model: Any = None) -> GlimmerLinearDesc:
+    """Bind each view to the correct residency set without changing its storage."""
+    desc = _linear_desc(lin, pinned)
+    if lin is not None:
+        for i in range(7):
+            if _file_backed(getattr(desc, f"w{i}"), lin, model):
+                desc.flags |= 1 << (8 + i)
+    return desc
+
+
+def _linear_desc(lin: Any | None, pinned: list[Any]) -> GlimmerLinearDesc:
     desc = GlimmerLinearDesc()
     if lin is None:
         desc.kind = GLIMMER_LIN_NONE
+        return desc
+
+    if hasattr(lin, "gpu_ptr_view"):
+        desc.kind = GLIMMER_LIN_BF16
+        desc.M, desc.K = map(int, lin.shape)
+        desc.w0 = lin.gpu_ptr_view()
+        desc.flags = int(bool(getattr(lin, "is_mmap", False))) << 8
+        pinned.append(lin)
         return desc
 
     # 1. `GlimmerLinear` (from runtime_mlx.glimmer.model) via `.mode`
@@ -337,7 +476,7 @@ def build_linear_desc(lin: Any | None, pinned: list[Any]) -> GlimmerLinearDesc:
         desc.K = k
         if mode == "bf16":
             w = lin.weight
-            if w.dtype == mx.float16:
+            if w.dtype in (mx.float16, np.dtype("float16")):
                 desc.kind = GLIMMER_LIN_FP16
                 desc.w0 = _pin_contig(w, pinned, dtype=mx.float16)
             else:
@@ -353,8 +492,9 @@ def build_linear_desc(lin: Any | None, pinned: list[Any]) -> GlimmerLinearDesc:
             desc.kind = kind
             desc.aux = gs
             desc.w0 = _pin_contig(lin.weight, pinned, dtype=mx.uint32)
-            desc.w1 = _pin_contig(lin.scales, pinned, dtype=mx.bfloat16)
-            desc.w2 = _pin_contig(lin.biases, pinned, dtype=mx.bfloat16)
+            desc.M = int(lin.weight.shape[0])
+            desc.K = int(lin.scales.shape[-1]) * gs
+            desc.flags, desc.w1, desc.w2 = _affine_params(lin.scales, lin.biases, pinned)
             return desc
         if mode == "zp16":
             zp: ZP16Scales = lin.zp
@@ -376,7 +516,7 @@ def build_linear_desc(lin: Any | None, pinned: list[Any]) -> GlimmerLinearDesc:
             desc.w3 = _pin_contig(bf.row_ptr, pinned, dtype=mx.uint32)
             return desc
         if mode in ("cert4p1", "cert5p1"):
-            is_5p1 = (mode == "cert5p1") or (int(getattr(lin, "bits", 6)) == 6)
+            is_5p1 = mode == "cert5p1"
             desc.kind = GLIMMER_LIN_CERT5P1 if is_5p1 else GLIMMER_LIN_CERT4P1
             desc.aux = int(getattr(lin, "group_size", 64))
             cert5 = getattr(lin, "cert5p1", None)
@@ -394,9 +534,10 @@ def build_linear_desc(lin: Any | None, pinned: list[Any]) -> GlimmerLinearDesc:
             desc.aux2 = (1 if affine_mode else 0) | (2 if use_fwht else 0)
             desc.w0 = _pin_contig(hi, pinned, dtype=mx.uint32)
             desc.w1 = _pin_contig(lo, pinned, dtype=mx.uint32)
-            desc.w2 = _pin_contig(sc, pinned, dtype=mx.bfloat16 if affine_mode else mx.float16)
             if affine_mode:
-                desc.w3 = _pin_contig(bi, pinned, dtype=mx.bfloat16)
+                desc.flags, desc.w2, desc.w3 = _affine_params(sc, bi, pinned)
+            else:
+                desc.w2 = _pin_contig(sc, pinned, dtype=mx.float16)
             if book is not None:
                 desc.w4 = _pin_contig(book, pinned, dtype=mx.float16)
             if r2 is not None:
@@ -405,28 +546,14 @@ def build_linear_desc(lin: Any | None, pinned: list[Any]) -> GlimmerLinearDesc:
                 desc.w6 = _pin_contig(signs, pinned, dtype=mx.float32)
             return desc
         if mode == "stq":
+            codes, su, sv, n = _stq_fields(lin)
             desc.kind = GLIMMER_LIN_STQ
-            desc.aux = int(getattr(lin, "bits", 4))
-            codes = getattr(lin, "trellis", None)
-            if codes is None:
-                codes = lin.stq_codes
-            op_dim = int(codes.shape[0]) if codes.ndim >= 2 else (((m + 127) // 128) * 4)
-            it_dim = int(codes.shape[1]) if codes.ndim >= 2 else (((k + 127) // 128) * 8)
-            desc.aux2 = ((op_dim & 0xFFFF) << 16) | (it_dim & 0xFFFF)
+            desc.aux = n
+            desc.aux2 = (int(codes.shape[0]) << 16) | int(codes.shape[1])
+            desc.flags = int(su.itemsize == 4) | (int(sv.itemsize == 4) << 1)
             desc.w0 = _pin_contig(codes, pinned)
-            scales = getattr(lin, "scales", None)
-            if scales is not None:
-                desc.w1 = _pin_contig(scales, pinned)
-            su = getattr(lin, "suh", None)
-            if su is None:
-                su = getattr(lin, "su", None)
-            sv = getattr(lin, "svh", None)
-            if sv is None:
-                sv = getattr(lin, "sv", None)
-            if su is not None:
-                desc.w2 = _pin_contig(su, pinned, dtype=mx.float16)
-            if sv is not None:
-                desc.w3 = _pin_contig(sv, pinned, dtype=mx.float16)
+            desc.w2 = _pin_contig(su, pinned)
+            desc.w3 = _pin_contig(sv, pinned)
             return desc
         raise ValueError(f"Unsupported GlimmerLinear mode={mode!r}")
 
@@ -461,11 +588,10 @@ def build_linear_desc(lin: Any | None, pinned: list[Any]) -> GlimmerLinearDesc:
         bits = int(lin.bits)
         desc.kind = _BITS_TO_LIN_KIND[bits]
         desc.M = int(lin.wq.shape[0])
-        desc.K = int(getattr(lin, "n", int(lin.sc.shape[1]) * 64))
-        desc.aux = 64
+        desc.aux = int(getattr(lin, "group_size", 64))
+        desc.K = int(getattr(lin, "n", int(lin.sc.shape[1]) * desc.aux))
         desc.w0 = _pin_contig(lin.wq, pinned, dtype=mx.uint32)
-        desc.w1 = _pin_contig(lin.sc, pinned, dtype=mx.bfloat16)
-        desc.w2 = _pin_contig(lin.bi, pinned, dtype=mx.bfloat16)
+        desc.flags, desc.w1, desc.w2 = _affine_params(lin.sc, lin.bi, pinned)
         return desc
 
     # 5. Standard `mlx.nn.QuantizedLinear` / `mlx.nn.QuantizedEmbedding`
@@ -481,8 +607,7 @@ def build_linear_desc(lin: Any | None, pinned: list[Any]) -> GlimmerLinearDesc:
         desc.K = int(lin.scales.shape[1]) * gs
         desc.aux = gs
         desc.w0 = _pin_contig(w, pinned, dtype=mx.uint32)
-        desc.w1 = _pin_contig(lin.scales, pinned, dtype=mx.bfloat16)
-        desc.w2 = _pin_contig(lin.biases, pinned, dtype=mx.bfloat16)
+        desc.flags, desc.w1, desc.w2 = _affine_params(lin.scales, lin.biases, pinned)
         return desc
 
     # 6. Standard `mlx.nn.Linear` / `mlx.nn.Embedding` (dense weight `[M, K]`)
@@ -490,7 +615,7 @@ def build_linear_desc(lin: Any | None, pinned: list[Any]) -> GlimmerLinearDesc:
         w = lin.weight
         desc.M = int(w.shape[0])
         desc.K = int(w.shape[1])
-        if w.dtype == mx.float16:
+        if w.dtype in (mx.float16, np.dtype("float16")):
             desc.kind = GLIMMER_LIN_FP16
             desc.w0 = _pin_contig(w, pinned, dtype=mx.float16)
         else:
@@ -544,6 +669,7 @@ class GlimmerNativeDecodeEngine:
         self._bound_cache_key: tuple[int, int] | None = None
         self._cache_desc: GlimmerCacheDesc | None = None
         self._cache_view_arrays: tuple[Any, ...] = ()
+        self._registered_cache_buffers = 0
 
         common_src = (NATIVE_METAL_DIR / "lamq_common_kernels.metal").read_bytes()
         glimmer_src = (GLIMMER_NATIVE_DIR / "glimmer_kernels.metal").read_bytes()
@@ -586,6 +712,31 @@ class GlimmerNativeDecodeEngine:
         if self._eng is None:
             raise RuntimeError("GlimmerNativeDecodeEngine has been closed")
         return self._eng
+
+    @property
+    def metal_ctx_ptr(self) -> int:
+        return int(self._lib.glimmer_engine_metal_ctx(self.handle))
+
+    @property
+    def cache_desc_ptr(self) -> int:
+        return ctypes.addressof(self._cache_desc) if self._cache_desc is not None else 0
+
+    def _buffer_info(self, getter: Any, *args: int) -> tuple[int, int, int]:
+        offset, nbytes = ctypes.c_uint64(), ctypes.c_uint64()
+        buf = getter(self.handle, *args, ctypes.byref(offset), ctypes.byref(nbytes))
+        return int(buf or 0), offset.value, nbytes.value
+
+    def tap_buffer_info(self, n_taps: int = 5) -> tuple[int, int, int]:
+        """Reserve the tap slots before borrowing other I/O handles."""
+        if not 1 <= n_taps <= 64:
+            raise ValueError("n_taps must be in 1..64")
+        return self._buffer_info(self._lib.glimmer_engine_tap_buffer, n_taps)
+
+    def logits_buffer_info(self) -> tuple[int, int, int]:
+        return self._buffer_info(self._lib.glimmer_engine_logits_buffer)
+
+    def embed_buffer_info(self) -> tuple[int, int, int]:
+        return self._buffer_info(self._lib.glimmer_engine_embed_buffer)
 
     @property
     def supports_metal4(self) -> bool:
@@ -641,7 +792,7 @@ class GlimmerNativeDecodeEngine:
         post_eps = float(getattr(cfg, "post_norm_eps", 1e-8))
         qk_scale = float(getattr(cfg, "qk_scale_factor", 3.87))
         out_mult = float(getattr(cfg, "output_multiplier", 0.19611613513818404))
-        softcap = float(getattr(cfg, "final_logit_softcapping", 20.0))
+        softcap = float(getattr(cfg, "final_logit_softcapping", 20.0) or 0.0)
         layer_types = list(getattr(cfg, "layer_types", None) or [])
         layer_rope_theta = list(getattr(cfg, "layer_rope_theta", None) or [])
         default_rope_theta = float(getattr(cfg, "rope_theta", 500000.0))
@@ -649,6 +800,9 @@ class GlimmerNativeDecodeEngine:
         pinned: list[Any] = []
         layer_descs = (GlimmerLayerDesc * n_layers)()
         is_sliding_list: list[bool] = []
+
+        def linear(mod: Any) -> GlimmerLinearDesc:
+            return build_linear_desc(mod, pinned, model=model)
 
         for li, layer in enumerate(layers):
             attn = layer.self_attn
@@ -678,60 +832,64 @@ class GlimmerNativeDecodeEngine:
             pa_w = layer.post_attention_layernorm.weight
             pf_w = layer.pre_feedforward_layernorm.weight
             pof_w = layer.post_feedforward_layernorm.weight
-            norm_f32 = any(w.dtype == mx.float32 for w in (in_w, pa_w, pf_w, pof_w))
-            norm_dt = mx.float32 if norm_f32 else mx.bfloat16
+            norms = (in_w, pa_w, pf_w, pof_w)
 
             ld = layer_descs[li]
             ld.layer_idx = li
             ld.is_sliding = 1 if is_sl else 0
             ld.use_rope = 1 if use_rope else 0
             ld.rope_theta = r_theta
-            ld.norm_w_is_f32 = 1 if norm_f32 else 0
-            ld.input_ln_w = _pin_contig(in_w, pinned, dtype=norm_dt)
-            ld.post_attn_ln_w = _pin_contig(pa_w, pinned, dtype=norm_dt)
-            ld.pre_ffn_ln_w = _pin_contig(pf_w, pinned, dtype=norm_dt)
-            ld.post_ffn_ln_w = _pin_contig(pof_w, pinned, dtype=norm_dt)
+            ld.norm_w_is_f32 = _norm_type(in_w)
+            for j, (name, w) in enumerate(zip(("input_ln_w", "post_attn_ln_w", "pre_ffn_ln_w", "post_ffn_ln_w"), norms)):
+                view = _pin_contig(w, pinned)
+                setattr(ld, name, view)
+                ld.norm_flags |= int(_file_backed(view, w, layer, model)) << j
+                ld.norm_flags |= _norm_type(w) << (8 + 2 * j)
 
             qkvg = getattr(attn, "qkvg_proj", None)
             if qkvg is not None:
-                ld.qkvg_proj = build_linear_desc(qkvg, pinned)
+                ld.qkvg_proj = linear(qkvg)
             else:
                 ld.qkvg_proj.kind = GLIMMER_LIN_NONE
-                ld.q_proj = build_linear_desc(attn.q_proj, pinned)
-                ld.k_proj = build_linear_desc(attn.k_proj, pinned)
-                ld.v_proj = build_linear_desc(attn.v_proj, pinned)
-                ld.gate_proj = build_linear_desc(attn.gate_proj, pinned)
-            ld.o_proj = build_linear_desc(attn.o_proj, pinned)
+                ld.q_proj = linear(attn.q_proj)
+                ld.k_proj = linear(attn.k_proj)
+                ld.v_proj = linear(attn.v_proj)
+                ld.gate_proj = linear(attn.gate_proj)
+            ld.o_proj = linear(attn.o_proj)
 
             gu = getattr(mlp, "gate_up_proj", None)
             if gu is not None:
-                ld.gate_up_proj = build_linear_desc(gu, pinned)
+                ld.gate_up_proj = linear(gu)
             else:
                 ld.gate_up_proj.kind = GLIMMER_LIN_NONE
-                ld.mlp_gate_proj = build_linear_desc(mlp.gate_proj, pinned)
-                ld.mlp_up_proj = build_linear_desc(mlp.up_proj, pinned)
-            ld.down_proj = build_linear_desc(mlp.down_proj, pinned)
+                ld.mlp_gate_proj = linear(mlp.gate_proj)
+                ld.mlp_up_proj = linear(mlp.up_proj)
+            ld.down_proj = linear(mlp.down_proj)
 
-        # Embedding table (zero-copy GPU table if dense BF16/FP32 Embedding; mmap HotEmbed stays on host!)
         embed_mod = getattr(model, "embed_tokens", None) or getattr(inner, "embed_tokens", None)
-        has_gpu_embed = False
-        embed_view = LamqPtrView(0, 0)
-        if embed_mod is not None and not hasattr(embed_mod, "lookup_mlx") and hasattr(embed_mod, "weight") and not hasattr(embed_mod, "scales"):
+        embed_view = LamqPtrView()
+        embed_file = False
+        if hasattr(embed_mod, "gpu_ptr_view"):
+            embed_view = embed_mod.gpu_ptr_view()
+            embed_file = bool(getattr(embed_mod, "is_mmap", False))
+            pinned.append(embed_mod)
+            if not embed_view.ptr or embed_view.nbytes < V * H * 2:
+                raise ValueError("GPU embedding table does not cover the vocabulary")
+        elif hasattr(embed_mod, "weight") and not hasattr(embed_mod, "scales") and not hasattr(embed_mod, "lookup_mlx"):
             embed_view = _pin_contig(embed_mod.weight, pinned, dtype=mx.bfloat16)
-            has_gpu_embed = True
+            embed_file = _file_backed(embed_view, embed_mod, model)
+        has_gpu_embed = bool(embed_view.ptr)
 
-        # Final standard RMSNorm
         final_norm_mod = getattr(model, "norm", None) or getattr(inner, "norm", None)
         fn_w = final_norm_mod.weight
-        fn_is_f32 = fn_w.dtype == mx.float32
-        fn_view = _pin_contig(fn_w, pinned, dtype=mx.float32 if fn_is_f32 else mx.bfloat16)
+        fn_view = _pin_contig(fn_w, pinned)
 
         # LM head (supports tie_word_embeddings)
         tie_emb = bool(getattr(cfg, "tie_word_embeddings", False))
         lm_mod = getattr(model, "lm_head", None)
         if lm_mod is None and tie_emb:
             lm_mod = embed_mod
-        lm_desc = build_linear_desc(lm_mod, pinned) if lm_mod is not None else GlimmerLinearDesc()
+        lm_desc = linear(lm_mod) if lm_mod is not None else GlimmerLinearDesc()
 
         mdesc = GlimmerModelDesc()
         mdesc.hidden_size = H
@@ -750,7 +908,8 @@ class GlimmerNativeDecodeEngine:
         mdesc.has_gpu_embed = 1 if has_gpu_embed else 0
         mdesc.embed_table = embed_view
         mdesc.final_norm_w = fn_view
-        mdesc.final_norm_w_is_f32 = 1 if fn_is_f32 else 0
+        mdesc.final_norm_w_is_f32 = _norm_type(fn_w)
+        mdesc.file_mask = int(embed_file) | (int(_file_backed(fn_view, fn_w, final_norm_mod, model)) << 1)
         mdesc.lm_head = lm_desc
         mdesc.layers = layer_descs
 
@@ -771,41 +930,35 @@ class GlimmerNativeDecodeEngine:
         self.vocab_size = V
         self.sliding_window = swa
         self.layer_is_sliding = is_sliding_list
-        self._bound_cache_key = None
-        self._cache_desc = None
+        self.invalidate_cache()
 
     def sync_from_mlx_cache(self, cache: Any) -> None:
-        """Synchronize after MLX prefill before running native Metal 4 decode."""
-        to_eval: list[mx.array] = []
-        for li in range(self.num_layers):
-            if self.layer_is_sliding[li]:
-                k = cache.swa_k.get(li) if isinstance(cache.swa_k, dict) else cache.swa_k[li]
-                v = cache.swa_v.get(li) if isinstance(cache.swa_v, dict) else cache.swa_v[li]
-                if k is not None:
-                    to_eval.append(k)
-                if v is not None:
-                    to_eval.append(v)
-            else:
-                k = cache.global_k.get(li) if isinstance(cache.global_k, dict) else cache.global_k[li]
-                v = cache.global_v.get(li) if isinstance(cache.global_v, dict) else cache.global_v[li]
-                if k is not None:
-                    to_eval.append(k)
-                if v is not None:
-                    to_eval.append(v)
-                if int(getattr(cache, "global_bits", 0)) != 0:
-                    for attr in ("global_k_scale", "global_k_bias", "global_v_scale", "global_v_bias"):
-                        d = getattr(cache, attr)
-                        arr = d.get(li) if isinstance(d, dict) else d[li]
-                        if arr is not None:
-                            to_eval.append(arr)
-        if to_eval:
-            mx.eval(*to_eval)
-        self._bound_cache_key = None
+        """Evaluate and re-register the new MLX storage after prefill."""
+        self.invalidate_cache()
         self.bind_cache(cache)
+
+    def _register_cache_buffers(self, arrays: Sequence[mx.array]) -> int:
+        registered = 0
+        for arr in arrays:
+            if arr.nbytes < (1 << 20):
+                continue
+            try:
+                # kDLMetal exports the actual MTLBuffer. Retain the capsule through registration.
+                capsule = arr.__dlpack__(dl_device=(8, 0), copy=False)
+                header = _capsule_tensor(capsule, b"dltensor").contents
+            except (AttributeError, BufferError, TypeError, ValueError, RuntimeError):
+                continue
+            if header.device_type == 8:
+                registered += self._lib.glimmer_engine_register_cache_buffer(self.handle, mx_ptr_view(arr), header.data)
+        return registered
 
     def bind_cache(self, cache: Any, *, min_needed: int | None = None) -> None:
         """Zero-copy bind a `GlimmerKVCache` into the native Metal 4 engine."""
         needed = int(min_needed) if min_needed is not None else max(int(getattr(cache, "offset", 0)) + 16, 1)
+        key = (id(cache), int(getattr(cache, "alloc_gen", 0)))
+        if self._bound_cache_key == key and self._cache_desc is not None:
+            if not self._cache_desc.global_cap or needed <= self._cache_desc.global_cap:
+                return
         if hasattr(cache, "ensure_allocated"):
             cache.ensure_allocated(needed, batch_size=1, dtype=mx.bfloat16)
         elif hasattr(cache, "ensure_global_capacity"):
@@ -813,12 +966,10 @@ class GlimmerNativeDecodeEngine:
 
         alloc_gen = int(getattr(cache, "alloc_gen", 0))
         key = (id(cache), alloc_gen)
-        if self._bound_cache_key == key and self._cache_desc is not None:
-            return
 
         # Re-binding a new or grown cache releases stale dynamic residency entries
         if self._bound_cache_key is not None:
-            self._lib.glimmer_engine_invalidate_cache(self.handle)
+            self.invalidate_cache()
 
         n = self.num_layers
         kc_arr = (LamqPtrView * n)()
@@ -832,59 +983,56 @@ class GlimmerNativeDecodeEngine:
         swa_win = int(getattr(cache, "swa_window", self.sliding_window))
         g_cap = 0
 
-        to_eval: list[mx.array] = []
+        if g_bits not in (0, 4, 8) or (g_bits and int(getattr(cache, "global_group_size", 32)) != 32):
+            raise ValueError("Expected BF16, Q4 or Q8 KV with a quantisation group size of 32")
         refs: list[mx.array] = []
-
-        def _get_layer(container: Any, li: int) -> mx.array:
-            return container[li]
 
         for li in range(n):
             if self.layer_is_sliding[li]:
-                k = _get_layer(cache.swa_k, li)
-                v = _get_layer(cache.swa_v, li)
+                k = cache.swa_k[li]
+                v = cache.swa_v[li]
                 if k.dtype != mx.bfloat16:
                     k = k.astype(mx.bfloat16)
                     cache.swa_k[li] = k
                 if v.dtype != mx.bfloat16:
                     v = v.astype(mx.bfloat16)
                     cache.swa_v[li] = v
-                to_eval.extend((k, v))
                 refs.extend((k, v))
             else:
-                k = _get_layer(cache.global_k, li)
-                v = _get_layer(cache.global_v, li)
+                k = cache.global_k[li]
+                v = cache.global_v[li]
                 if g_bits == 0 and k.dtype != mx.bfloat16:
                     k = k.astype(mx.bfloat16)
                     cache.global_k[li] = k
                 if g_bits == 0 and v.dtype != mx.bfloat16:
                     v = v.astype(mx.bfloat16)
                     cache.global_v[li] = v
-                g_cap = max(g_cap, int(k.shape[2]))
-                to_eval.extend((k, v))
+                if k.shape[2] < needed or (g_cap and g_cap != k.shape[2]):
+                    raise ValueError("Inconsistent or insufficient global KV capacity")
+                g_cap = int(k.shape[2])
                 refs.extend((k, v))
                 if g_bits != 0:
-                    ks = _get_layer(cache.global_k_scale, li)
-                    kb = _get_layer(cache.global_k_bias, li)
-                    vs = _get_layer(cache.global_v_scale, li)
-                    vb = _get_layer(cache.global_v_bias, li)
-                    to_eval.extend((ks, kb, vs, vb))
+                    ks = cache.global_k_scale[li]
+                    kb = cache.global_k_bias[li]
+                    vs = cache.global_v_scale[li]
+                    vb = cache.global_v_bias[li]
                     refs.extend((ks, kb, vs, vb))
 
-        if to_eval:
-            mx.eval(*to_eval)
+        mx.eval(*refs)
+        self._registered_cache_buffers = self._register_cache_buffers(refs)
 
         for li in range(n):
             if self.layer_is_sliding[li]:
-                kc_arr[li] = mx_ptr_view(_get_layer(cache.swa_k, li))
-                vc_arr[li] = mx_ptr_view(_get_layer(cache.swa_v, li))
+                kc_arr[li] = mx_ptr_view(cache.swa_k[li])
+                vc_arr[li] = mx_ptr_view(cache.swa_v[li])
             else:
-                kc_arr[li] = mx_ptr_view(_get_layer(cache.global_k, li))
-                vc_arr[li] = mx_ptr_view(_get_layer(cache.global_v, li))
+                kc_arr[li] = mx_ptr_view(cache.global_k[li])
+                vc_arr[li] = mx_ptr_view(cache.global_v[li])
                 if g_bits != 0:
-                    ks_arr[li] = mx_ptr_view(_get_layer(cache.global_k_scale, li))
-                    kb_arr[li] = mx_ptr_view(_get_layer(cache.global_k_bias, li))
-                    vs_arr[li] = mx_ptr_view(_get_layer(cache.global_v_scale, li))
-                    vb_arr[li] = mx_ptr_view(_get_layer(cache.global_v_bias, li))
+                    ks_arr[li] = mx_ptr_view(cache.global_k_scale[li])
+                    kb_arr[li] = mx_ptr_view(cache.global_k_bias[li])
+                    vs_arr[li] = mx_ptr_view(cache.global_v_scale[li])
+                    vb_arr[li] = mx_ptr_view(cache.global_v_bias[li])
 
         cd = GlimmerCacheDesc()
         cd.global_bits = g_bits
@@ -898,7 +1046,7 @@ class GlimmerNativeDecodeEngine:
         cd.v_bias = vb_arr
 
         self._cache_desc = cd
-        self._cache_view_arrays = (kc_arr, ks_arr, kb_arr, vc_arr, vs_arr, vb_arr, refs)
+        self._cache_view_arrays = (kc_arr, ks_arr, kb_arr, vc_arr, vs_arr, vb_arr, refs, cache)
         self._bound_cache_key = key
 
     def _prepare_embeddings(self, token_ids: Sequence[int]) -> tuple[bool, Any, mx.array | None]:
@@ -906,7 +1054,7 @@ class GlimmerNativeDecodeEngine:
 
         Returns `(use_x_emb, cpu_bytes_buf_or_None, dev_mx_arr_or_None)`:
           - GPU `nn.Embedding`: `(False, None, None)` -> zero-MLX-eval GPU gather inside CB
-          - Host mmap `HotEmbedTable`: `(True, bytes_or_np_u16, None)` -> zero-GPU-RAM copy
+          - GPU `HotEmbedTable`: reuse the mapped BF16 rows
           - Fallback `nn.QuantizedEmbedding` / custom: `(True, None, mx_bf16)`
         """
         if self._has_gpu_embed:
@@ -915,7 +1063,7 @@ class GlimmerNativeDecodeEngine:
         if emb is None:
             raise RuntimeError("No embedding module bound on GlimmerNativeDecodeEngine")
 
-        # Fast host-mmap path (`HotEmbedTable.lookup_np` or raw mmap bytes) without mx.eval!
+        # Compatibility for host-only tables without a GPU view.
         if hasattr(emb, "lookup_np"):
             arr_u16 = np.ascontiguousarray(emb.lookup_np(list(token_ids)), dtype=np.uint16)
             c_buf = (ctypes.c_char * arr_u16.nbytes).from_buffer(arr_u16)
@@ -957,6 +1105,11 @@ class GlimmerNativeDecodeEngine:
         logits_out: mx.array | None = None,
         tapped_out: mx.array | None = None,
         tap_layout: int = 0,
+        keep_taps_on_gpu: bool = False,
+        keep_logits_on_gpu: bool = False,
+        tree_mask: Sequence[int] | None = None,
+        tree_pos_offsets: Sequence[int] | None = None,
+        cert_log_margin: float = 0.0,
     ) -> tuple[mx.array | None, dict[int, mx.array] | None, list[int]]:
         T = len(token_ids) if x_emb_override is None else int(x_emb_override.shape[0])
         if T <= 0 or T > 16:
@@ -975,6 +1128,20 @@ class GlimmerNativeDecodeEngine:
 
         args = GlimmerForwardArgs()
         args.T = T
+        args.cert_log_margin = cert_log_margin
+        if tree_mask is not None:
+            if len(tree_mask) != T or (tree_pos_offsets is not None and len(tree_pos_offsets) != T):
+                raise ValueError("Expected one tree mask and position offset per input token")
+            args.has_tree_mask = 1
+            for t, mask in enumerate(tree_mask):
+                bits = int(mask)
+                offset = int(tree_pos_offsets[t]) if tree_pos_offsets is not None else bits.bit_count() - 1
+                if not 0 < bits < (1 << T) or not 0 <= offset <= 65535:
+                    raise ValueError("Invalid intra-block visibility or RoPE offset")
+                args.tree_mask[t] = bits
+                args.tree_pos_offsets[t] = offset
+        elif tree_pos_offsets is not None:
+            raise ValueError("tree_pos_offsets requires tree_mask")
         args.start_pos = start_pos
         args.logits_mode = logits_mode
         args.compute_argmax = 1 if compute_argmax else 0
@@ -1007,11 +1174,15 @@ class GlimmerNativeDecodeEngine:
                 args.x_emb = mx_ptr_view(dev_arr)
 
         if logits_out is not None:
+            if logits_out.dtype != mx.float32 or logits_out.size < (T if logits_mode == 2 else 1) * self.vocab_size:
+                raise ValueError("Expected an FP32 output buffer covering the requested logits")
             mx.eval(logits_out)
             keepalive.append(logits_out)
             args.logits_out = mx_ptr_view(logits_out)
 
         if tapped_out is not None and sorted_taps:
+            if tapped_out.dtype != mx.bfloat16 or tapped_out.size < len(sorted_taps) * T * self.hidden_size:
+                raise ValueError("Expected a BF16 output buffer covering all tapped layers")
             mx.eval(tapped_out)
             keepalive.append(tapped_out)
             args.tapped_out = mx_ptr_view(tapped_out)
@@ -1026,10 +1197,10 @@ class GlimmerNativeDecodeEngine:
 
         cache.offset = start_pos + T
 
-        # Materialize logits output
+        # Only the dense API reads the full vocabulary back into MLX.
         out_logits: mx.array | None = None
         n_lg_rows = 0 if logits_mode == 0 else (1 if logits_mode == 1 else T)
-        if n_lg_rows > 0:
+        if n_lg_rows and not (compute_argmax or keep_logits_on_gpu):
             if logits_out is not None:
                 out_logits = logits_out
             else:
@@ -1042,7 +1213,7 @@ class GlimmerNativeDecodeEngine:
 
         # Materialize tapped LayerInputs
         tapped: dict[int, mx.array] | None = None
-        if sorted_taps:
+        if sorted_taps and not keep_taps_on_gpu:
             n_taps = len(sorted_taps)
             if tapped_out is not None:
                 if tap_layout == 0:
@@ -1090,15 +1261,130 @@ class GlimmerNativeDecodeEngine:
         assert logits is not None
         return logits, tapped
 
-    def step_argmax(self, token_id: int, cache: Any) -> int:
-        """Execute 1-token greedy decode step with in-CB GPU argmax (no full logits copy)."""
-        _, _, argmax_ids = self._run_chunk(
-            [int(token_id)],
-            cache,
-            logits_mode=1,
-            compute_argmax=True,
+    def step_argmax(
+        self, token_id: int, cache: Any, *, capture_layers: Sequence[int] | None = None,
+        tap_layout: int = 1, keep_taps_on_gpu: bool = False,
+    ) -> int | tuple[int, dict[int, mx.array] | None]:
+        """Return the greedy token and any requested host taps."""
+        _, tapped, ids = self._run_chunk(
+            [int(token_id)], cache, logits_mode=1, compute_argmax=True,
+            capture_layers=capture_layers, tap_layout=tap_layout, keep_taps_on_gpu=keep_taps_on_gpu,
         )
-        return argmax_ids[0]
+        return ids[0] if capture_layers is None or keep_taps_on_gpu else (ids[0], tapped)
+
+    def _sample_cfg(
+        self, rows: int, temp: float, top_p: float, top_k: int, min_p: float,
+    ) -> tuple[LamqSampleCfg, float]:
+        if not 0 <= min_p <= 1 or not 0 <= top_p <= 1 or top_k < 0 or not math.isfinite(temp):
+            raise ValueError("Invalid sampling parameters")
+        cfg = LamqSampleCfg(rows, self.vocab_size, temp, min_p, top_p, top_k, 1, 64)
+        # Nucleus sampling needs the unpruned probability mass.
+        margin = temp * math.log(min_p) if temp > 0 and min_p > 0 and top_p == 1 else 0.0
+        return cfg, margin
+
+    def step_sample(
+        self, token_id: int, cache: Any, *, temp: float = 0.0, top_p: float = 1.0,
+        top_k: int = 0, min_p: float = 0.0, u_val: float = 0.5, u_sample: float | None = None,
+        capture_layers: Sequence[int] | None = None, tap_layout: int = 1, keep_taps_on_gpu: bool = False,
+    ) -> tuple[int, float, dict[int, mx.array] | None]:
+        """Sample the resident head output without copying logits to MLX."""
+        cfg, margin = self._sample_cfg(1, temp, top_p, top_k, min_p)
+        draw = ctypes.c_float(float(u_val if u_sample is None else u_sample))
+        _, tapped, ids = self._run_chunk(
+            [int(token_id)], cache, logits_mode=1, compute_argmax=temp <= 0,
+            capture_layers=capture_layers, tap_layout=tap_layout, keep_taps_on_gpu=keep_taps_on_gpu,
+            keep_logits_on_gpu=True, cert_log_margin=margin,
+        )
+        if ids:
+            return ids[0], 1.0, tapped
+        tok, prob = ctypes.c_uint32(), ctypes.c_float()
+        rc = self._lib.glimmer_engine_sample_io_logits(
+            self.handle, ctypes.byref(cfg), ctypes.byref(draw), ctypes.byref(tok), ctypes.byref(prob),
+            None, None, None, None, None,
+        )
+        if rc:
+            raise RuntimeError(f"glimmer_engine_sample_io_logits failed (rc={rc})")
+        return tok.value, prob.value, tapped
+
+    def verify_block_argmax(
+        self, token_ids: Sequence[int], cache: Any, *, capture_layers: Sequence[int] | None = None,
+        save_rollback: bool = True, tap_layout: int = 1, keep_taps_on_gpu: bool = False,
+        tree_mask: Sequence[int] | None = None, tree_pos_offsets: Sequence[int] | None = None,
+    ) -> tuple[list[int], dict[int, mx.array] | None]:
+        """Compute all greedy token IDs in the verification command buffer."""
+        _, tapped, ids = self._run_chunk(
+            token_ids, cache, logits_mode=2, compute_argmax=True, save_rollback=save_rollback,
+            capture_layers=capture_layers, tap_layout=tap_layout, keep_taps_on_gpu=keep_taps_on_gpu,
+            tree_mask=tree_mask, tree_pos_offsets=tree_pos_offsets,
+        )
+        return ids, tapped
+
+    def verify_block_sample(
+        self, token_ids: Sequence[int], cache: Any, *, proposals: Sequence[int],
+        temp: float = 0.0, top_p: float = 1.0, top_k: int = 0, min_p: float = 0.0,
+        draft_mode: int = 0, draft_q_sel: Sequence[float] | None = None,
+        draft_q_cnt: Sequence[int] | None = None, draft_q_stride: int = 0,
+        draft_q_ids: Any = None, draft_q_probs: Any = None, u_accept: Sequence[float] | None = None,
+        u_final: float = 0.5, capture_layers: Sequence[int] | None = None, save_rollback: bool = True,
+        tap_layout: int = 1, keep_taps_on_gpu: bool = False, tree_mask: Sequence[int] | None = None,
+        tree_pos_offsets: Sequence[int] | None = None,
+    ) -> tuple[int, int, dict[int, mx.array] | None]:
+        """Verify up to 15 proposals and return the correction or bonus token."""
+        k = len(proposals)
+        if not 1 <= k <= 15 or len(token_ids) != k + 1:
+            raise ValueError("Expected 1..15 proposals and K + 1 target rows")
+        if draft_mode not in (0, 1) or any(not 0 <= int(t) < self.vocab_size for t in proposals):
+            raise ValueError("Invalid draft mode or proposal")
+        cfg, margin = self._sample_cfg(k + 1, temp, top_p, top_k, min_p)
+        u32, f32 = ctypes.c_uint32, ctypes.c_float
+        props = (u32 * k)(*map(int, proposals))
+        if u_accept is not None and len(u_accept) != k:
+            raise ValueError("Expected K acceptance draws")
+        draws = (f32 * k)(*map(float, u_accept)) if u_accept is not None else None
+        sel = cnt = None
+        qids, qprobs = LamqPtrView(), LamqPtrView()
+        pinned: list[Any] = []
+        if draft_mode:
+            if draft_q_sel is None or draft_q_cnt is None or len(draft_q_sel) != k or len(draft_q_cnt) != k:
+                raise ValueError("Expected K sparse proposal probabilities and counts")
+            sel = (f32 * k)(*map(float, draft_q_sel))
+            cnt = (u32 * k)(*map(int, draft_q_cnt))
+            if draft_q_ids is None or draft_q_probs is None:
+                raise ValueError("Sparse drafts require token IDs and probabilities")
+            if not 0 < draft_q_stride <= 0xFFFFFFFF or max(cnt) > draft_q_stride:
+                raise ValueError("Invalid sparse draft stride or count")
+
+            def sparse_view(values: Any, dtype: Any) -> LamqPtrView:
+                if isinstance(values, LamqPtrView):
+                    view = values
+                elif isinstance(values, mx.array):
+                    view = _pin_contig(values, pinned, dtype=mx.uint32 if dtype == np.uint32 else mx.float32)
+                else:
+                    view = _pin_contig(np.ascontiguousarray(values, dtype=dtype), pinned)
+                if not view.ptr or view.nbytes < ((k - 1) * draft_q_stride + cnt[-1]) * 4:
+                    raise ValueError("Sparse draft buffer is too small")
+                return view
+
+            qids = sparse_view(draft_q_ids, np.uint32)
+            qprobs = sparse_view(draft_q_probs, np.float32)
+
+        _, tapped, ids = self._run_chunk(
+            token_ids, cache, logits_mode=2, compute_argmax=temp <= 0, save_rollback=save_rollback,
+            capture_layers=capture_layers, tap_layout=tap_layout, keep_taps_on_gpu=keep_taps_on_gpu,
+            tree_mask=tree_mask, tree_pos_offsets=tree_pos_offsets,
+            keep_logits_on_gpu=True, cert_log_margin=margin,
+        )
+        if ids:
+            matches = next((i for i in range(k) if ids[i] != props[i]), k)
+            return matches, ids[matches], tapped
+        matches, token = u32(), u32()
+        rc = self._lib.glimmer_engine_verify_io_logits(
+            self.handle, ctypes.byref(cfg), k, props, sel, draft_mode, cnt, draft_q_stride,
+            qids, qprobs, draws, u_final, ctypes.byref(matches), ctypes.byref(token),
+        )
+        if rc:
+            raise RuntimeError(f"glimmer_engine_verify_io_logits failed (rc={rc})")
+        return matches.value, token.value, tapped
 
     def verify_block(
         self,
@@ -1109,6 +1395,10 @@ class GlimmerNativeDecodeEngine:
         save_rollback: bool = True,
         logits_out: mx.array | None = None,
         tapped_out: mx.array | None = None,
+        tree_mask: Sequence[int] | None = None,
+        tree_pos_offsets: Sequence[int] | None = None,
+        keep_taps_on_gpu: bool = False,
+        tap_layout: int = 0,
     ) -> tuple[mx.array, dict[int, mx.array] | None]:
         """Execute multi-token (`T=1..16`, auto-chunked if `>16`) causal verification in a single CB.
 
@@ -1126,10 +1416,14 @@ class GlimmerNativeDecodeEngine:
                 save_rollback=save_rollback,
                 logits_out=logits_out,
                 tapped_out=tapped_out,
+                tree_mask=tree_mask, tree_pos_offsets=tree_pos_offsets,
+                keep_taps_on_gpu=keep_taps_on_gpu, tap_layout=tap_layout,
             )
             assert logits is not None
             return logits, tapped
 
+        if tree_mask is not None or tree_pos_offsets is not None or keep_taps_on_gpu:
+            raise ValueError("Tree verification and resident taps require a single block of at most 16 tokens")
         # Chunk >16 blocks transparently
         lg_parts: list[mx.array] = []
         tap_parts: dict[int, list[mx.array]] = {}
@@ -1171,6 +1465,7 @@ class GlimmerNativeDecodeEngine:
         self._bound_cache_key = None
         self._cache_desc = None
         self._cache_view_arrays = ()
+        self._registered_cache_buffers = 0
 
     def suspend_residency(self) -> None:
         """Detach Metal 4 residency sets before MLX prefill wired scope."""
@@ -1179,6 +1474,7 @@ class GlimmerNativeDecodeEngine:
         self._bound_cache_key = None
         self._cache_desc = None
         self._cache_view_arrays = ()
+        self._registered_cache_buffers = 0
 
     def close(self) -> None:
         if self._eng is not None:
@@ -1186,6 +1482,7 @@ class GlimmerNativeDecodeEngine:
             self._eng = None
         self._pinned_arrays.clear()
         self._cache_view_arrays = ()
+        self._registered_cache_buffers = 0
         self._cache_desc = None
         self._bound_cache_key = None
         self._model_ref = None

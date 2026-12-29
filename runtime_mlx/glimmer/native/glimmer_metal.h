@@ -16,7 +16,7 @@ enum GlimmerLinearKind : int32_t {
     GLIMMER_LIN_NONE    = 0,
     GLIMMER_LIN_BF16    = 1,
     GLIMMER_LIN_FP16    = 2,
-    GLIMMER_LIN_Q8      = 3,  /* MLX affine 8-bit (fast path for group_size=64, fallback for 32/128) */
+    GLIMMER_LIN_Q8      = 3,  /* MLX affine 8-bit */
     GLIMMER_LIN_Q6      = 4,  /* MLX affine 6-bit */
     GLIMMER_LIN_Q5      = 5,  /* MLX affine 5-bit */
     GLIMMER_LIN_Q4      = 6,  /* MLX affine 4-bit */
@@ -24,19 +24,22 @@ enum GlimmerLinearKind : int32_t {
     GLIMMER_LIN_BF12    = 8,  /* BF12-Exact (sm, c4, esc, row_ptr, aux=e_base) */
     GLIMMER_LIN_CERT4P1 = 9,  /* Cert4p1 progressive head (hi4, lo1, scales, biases|book32, row_r2, signs) */
     GLIMMER_LIN_CERT5P1 = 10, /* Cert5p1 progressive head (hi5, lo1, scales, biases|book64, row_r2, signs) */
-    GLIMMER_LIN_STQ     = 11, /* STQ PAIR1 trellis (hooks into lamq_stq_kernels.metal when loaded) */
+    GLIMMER_LIN_STQ     = 11, /* STQ PAIR1 trellis */
+    GLIMMER_LIN_Q3      = 12, /* MLX affine 3-bit */
 };
 
 typedef struct {
     int32_t     kind;
     uint32_t    M;
     uint32_t    K;
-    uint32_t    aux;        /* BF12: e_base; affine: group_size (default 64); STQ: bits (3|4); Cert: group_size */
-    uint32_t    aux2;       /* Cert: bit0=affine_mode, bit1=use_fwht128; STQ: tile_size (128) */
+    uint32_t    aux;        /* BF12: e_base. Affine/Cert: group size. STQ: N=32,40,48,56,64. */
+    uint32_t    aux2;       /* Cert: bit0=affine, bit1=FWHT. STQ: (OP << 16) | IT. */
+    uint32_t    flags;      /* Bits 0,1: FP16 affine scale/bias or FP32 STQ suh/svh.
+                               Bits 8..14: file backing for w0..w6. */
     LamqPtrView w0;         /* dense w / wq / bf12 sm / cert hi / stq codes */
     LamqPtrView w1;         /* scales / zp16 packed_sb / bf12 c4 / cert lo1 / stq scales */
-    LamqPtrView w2;         /* biases / zp16 zp_lut / bf12 esc / cert scales / stq su */
-    LamqPtrView w3;         /* bf12 row_ptr / cert biases / stq sv */
+    LamqPtrView w2;         /* biases / zp16 zp_lut / bf12 esc / cert scales / stq suh */
+    LamqPtrView w3;         /* bf12 row_ptr / cert biases / stq svh */
     LamqPtrView w4;         /* cert book32 or book64 */
     LamqPtrView w5;         /* cert row_r2 */
     LamqPtrView w6;         /* cert optional input signs [K] f32 */
@@ -48,12 +51,13 @@ typedef struct {
     int32_t           use_rope;        /* 1 = apply RoPE (rope_theta), 0 = NoPE */
     float             rope_theta;      /* 500000.0f on SWA layers, 0.0f on global */
 
-    /* CenteredRMSNorm weights (1D [H], BF16 or FP32 per norm_w_is_f32) */
+    /* CenteredRMSNorm weights [H]. */
     LamqPtrView       input_ln_w;
     LamqPtrView       post_attn_ln_w;
     LamqPtrView       pre_ffn_ln_w;
     LamqPtrView       post_ffn_ln_w;
-    int32_t           norm_w_is_f32;   /* 0 = BF16, 1 = FP32 */
+    int32_t           norm_w_is_f32;   /* 0 = BF16, 1 = FP32, 2 = FP16 */
+    uint32_t          norm_flags;      /* Bits 0..3: file backing. Bits 8..15: optional 2-bit types. */
 
     /* Attention linears: fused qkvg_proj OR split (q, k, v, gate) */
     GlimmerLinearDesc qkvg_proj;       /* kind != NONE -> fused [Q, K, V, Gate] */
@@ -92,6 +96,7 @@ typedef struct {
     /* Final standard RMSNorm */
     LamqPtrView            final_norm_w;
     int32_t                final_norm_w_is_f32;
+    uint32_t               file_mask;  /* bit0=embed_table, bit1=final_norm_w */
 
     /* Output LM head */
     GlimmerLinearDesc      lm_head;
@@ -131,6 +136,10 @@ typedef struct {
     LamqPtrView logits_out;         /* optional external FP32 output buffer (NULL -> internal io_logits) */
     LamqPtrView tapped_out;         /* optional external BF16 tapped buffer (NULL -> internal io_tapped) */
     uint32_t    argmax_out[16];     /* output greedy token IDs when compute_argmax != 0 */
+    uint32_t    has_tree_mask;
+    uint16_t    tree_mask[16];        /* Intra-block visibility, including self. */
+    uint16_t    tree_pos_offsets[16]; /* RoPE positions relative to start_pos. */
+    float       cert_log_margin;      /* temp * log(min_p) for compact sampling, otherwise zero. */
 } GlimmerForwardArgs;
 
 /* =========================================================================
@@ -184,9 +193,36 @@ int glimmer_engine_rollback(
 void *glimmer_engine_io_logits_ptr(GlimmerNativeEngine *eng);
 void *glimmer_engine_io_tapped_ptr(GlimmerNativeEngine *eng, uint32_t n_taps);
 
+/* Borrowed handles. Acquire the tap buffer before other I/O handles, as it can grow the arena. */
+LamqMetalContext *glimmer_engine_metal_ctx(GlimmerNativeEngine *eng);
+void *glimmer_engine_tap_buffer(GlimmerNativeEngine *eng, uint32_t n_taps, uint64_t *out_offset, uint64_t *out_nbytes);
+void *glimmer_engine_logits_buffer(GlimmerNativeEngine *eng, uint64_t *out_offset, uint64_t *out_nbytes);
+void *glimmer_engine_embed_buffer(GlimmerNativeEngine *eng, uint64_t *out_offset, uint64_t *out_nbytes);
+int glimmer_engine_register_cache_buffer(GlimmerNativeEngine *eng, LamqPtrView view, void *mtl_buffer);
+int glimmer_engine_encode_rollback(
+    GlimmerNativeEngine *eng, void *lamq_mtl4_pass, const GlimmerCacheDesc *cache,
+    uint32_t n_keep, uint32_t start_pos
+);
+int glimmer_engine_commit_cb(GlimmerNativeEngine *eng, void *lamq_mtl4_pass);
+int glimmer_engine_sample_io_logits(
+    GlimmerNativeEngine *eng, const LamqSampleCfg *cfg, const float *u_sample,
+    uint32_t *out_tok, float *out_prob, const uint32_t *eval_tok, float *out_eval_prob,
+    uint32_t *out_q_cnt, uint32_t *out_q_ids, float *out_q_probs
+);
+int glimmer_engine_verify_io_logits(
+    GlimmerNativeEngine *eng, const LamqSampleCfg *cfg, uint32_t K, const uint32_t *proposals,
+    const float *draft_q_sel, uint32_t draft_mode, const uint32_t *draft_q_cnt, uint32_t draft_q_stride,
+    LamqPtrView draft_q_ids_u32, LamqPtrView draft_q_probs_f32, const float *u_accept, float u_final,
+    uint32_t *out_matches, uint32_t *out_final_tok
+);
+
 /* =========================================================================
  * Standalone Unit-Test Kernel Entry Points (single-CB GPU verification)
  * ========================================================================= */
+
+/* Opt-in, two command-stream timestamps. The normal last_gpu_ms still includes the host wait. */
+int glimmer_test_enable_timestamps(GlimmerNativeEngine *eng, int enable);
+double glimmer_test_command_ms(GlimmerNativeEngine *eng);
 
 int glimmer_test_scaleless_rmsnorm(
     GlimmerNativeEngine *eng,
@@ -250,6 +286,11 @@ int glimmer_test_logit_softcap(
     float *out_topk_vals
 );
 
+/* Run the resident head only. NULL out_argmax requests dense logits in the I/O buffer. */
+int glimmer_test_cert_head(
+    GlimmerNativeEngine *eng, uint32_t T, LamqPtrView x_bf16, uint32_t *out_argmax
+);
+
 int glimmer_test_linear(
     GlimmerNativeEngine *eng,
     const GlimmerLinearDesc *lin,
@@ -257,6 +298,11 @@ int glimmer_test_linear(
     int32_t out_f32,
     LamqPtrView x_bf16,
     LamqPtrView y_out
+);
+
+/* Time the bound first layer's fused PAIR1 MLP in a single command buffer. */
+int glimmer_test_stq_mlp(
+    GlimmerNativeEngine *eng, uint32_t T, LamqPtrView x_bf16, LamqPtrView y_bf16
 );
 
 #ifdef __cplusplus
