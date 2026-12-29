@@ -63,15 +63,23 @@ struct AneHook {
     GlimmerPrefillAneFfnFn fn;
     void *user;
 };
+struct AneAttnHook {
+    GlimmerPrefillAneAttnFn fn;
+    void *user;
+};
 std::mutex hook_mu;
 std::unordered_map<LamqMetalContext *, AneHook> hooks;
+std::unordered_map<LamqMetalContext *, AneAttnHook> qg_hooks;
+std::unordered_map<LamqMetalContext *, AneAttnHook> linear_hooks;
 
-// Continue appending to the same allocator. A reset would invalidate commands still in flight.
-bool continue_after_ane(LamqMtl4Pass &pass) {
+// Continue appending to the same allocator. Reset only when all prior commands completed.
+bool continue_after_ane(LamqMtl4Pass &pass, bool reset_allocator = false) {
     if (@available(macOS 26.0, *)) {
         auto ctx = pass.ctx;
+        auto alloc = (id<MTL4CommandAllocator>)ctx->alloc4_obj;
+        if (reset_allocator) [alloc reset];
         auto cb = (id<MTL4CommandBuffer>)ctx->cb4_obj;
-        [cb beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)ctx->alloc4_obj];
+        [cb beginCommandBufferWithAllocator:alloc];
         auto enc = [cb computeCommandEncoder];
         if (!enc) {
             [cb endCommandBuffer];
@@ -114,7 +122,7 @@ int try_ane(LamqMetalContext *ctx, const GlimmerProjection *proj, uint32_t count
         // The callback waits on the producer event. A declined submission still needs that dependency.
         if (!rc && signal > ctx->sync_val) ctx->sync_val = signal;
         pass->wait_before_commit_sig = ctx->sync_val;
-        if (rc < 0 || !continue_after_ane(*pass)) return rc < 0 ? rc : -5;
+        if (rc < 0 || !continue_after_ane(*pass, rc == 0)) return rc < 0 ? rc : -5;
         return rc;
     }
     if (rc) return rc;
@@ -125,6 +133,40 @@ int try_ane(LamqMetalContext *ctx, const GlimmerProjection *proj, uint32_t count
     ctx->last_gpu_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
     return 0;
+}
+
+int try_ane_attn(LamqMetalContext *ctx,
+                 const std::unordered_map<LamqMetalContext *, AneAttnHook> &table,
+                 const GlimmerProjection *proj, uint32_t count,
+                 LamqBufRef x, LamqBufRef y, LamqBufRef yg,
+                 LamqMtl4Pass &pass, uint32_t layer,
+                 GlimmerPrefillConcurrentGpuFn gpu_fn = nullptr, void *gpu_ctx = nullptr) {
+    AneAttnHook hook;
+    {
+        std::lock_guard lock(hook_mu);
+        auto it = table.find(ctx);
+        if (it == table.end()) return 1;
+        hook = it->second;
+    }
+    const auto &c = proj[0].cfg;
+    uint64_t signal = 0;
+    GlimmerPrefillAneAttnArgs args{
+        layer, count, c.m, c.din, c.dout, c.x_is_f16, GLIMMER_ANE_FFN_PROBE_ONLY, 0,
+        (__bridge void *)x.buf, x.offset, (__bridge void *)y.buf, y.offset,
+        (__bridge void *)ctx->sync_event, ctx->sync_val, &signal,
+        yg.buf ? (__bridge void *)yg.buf : nullptr, yg.buf ? yg.offset : 0ull,
+        gpu_fn, gpu_ctx};
+    int rc = hook.fn(ctx, proj, &args, hook.user);
+    if (rc) return rc;
+    if (pass.commit_async()) return -5;
+    args.wait_value = pass.async_sig;
+    args.flags = 0;
+    signal = 0;
+    rc = hook.fn(ctx, proj, &args, hook.user);
+    if (!rc && signal > ctx->sync_val) ctx->sync_val = signal;
+    pass.wait_before_commit_sig = ctx->sync_val;
+    if (rc < 0 || !continue_after_ane(pass, rc == 0)) return rc < 0 ? rc : -5;
+    return rc;
 }
 
 void release_bindings(LamqMetalContext *ctx) {
@@ -1036,6 +1078,24 @@ extern "C" void glimmer_prefill_set_ane_ffn_fn(
     else hooks.erase(ctx);
 }
 
+extern "C" void glimmer_prefill_set_ane_qg_fn(
+    LamqMetalContext *ctx, GlimmerPrefillAneAttnFn fn, void *user_data) {
+    if (!ctx) return;
+    std::lock_guard lock(ctx->mu);
+    std::lock_guard registry(hook_mu);
+    if (fn) qg_hooks[ctx] = {fn, user_data};
+    else qg_hooks.erase(ctx);
+}
+
+extern "C" void glimmer_prefill_set_ane_linear_fn(
+    LamqMetalContext *ctx, GlimmerPrefillAneAttnFn fn, void *user_data) {
+    if (!ctx) return;
+    std::lock_guard lock(ctx->mu);
+    std::lock_guard registry(hook_mu);
+    if (fn) linear_hooks[ctx] = {fn, user_data};
+    else linear_hooks.erase(ctx);
+}
+
 extern "C" int glimmer_prefill_linear(
     LamqMetalContext *ctx, const GlimmerProjection *proj, GlimmerActivation x,
     const GlimmerActivation *y, uint32_t session) {
@@ -1369,15 +1429,77 @@ int encode_sparse(LamqMtl4Pass &pass, const Forward &a, const PrefillWorkspace &
     return 0;
 }
 
-int encode_attention(LamqMtl4Pass &pass, const Forward &a, const PrefillWorkspace &ws, const BoundLayer &l) {
+struct ConcurrentKvCtx {
+    LamqMtl4Pass *pass;
+    const BoundLayer *layer;
+    const PrefillWorkspace *ws;
+    bool done;
+};
+
+int run_concurrent_kv(void *ud) {
+    auto *c = static_cast<ConcurrentKvCtx *>(ud);
+    auto &pass = *c->pass;
+    const auto &l = *c->layer;
+    const auto &ws = *c->ws;
+    if (!continue_after_ane(pass, true)) return -5;
+    int rc = 0;
+    const auto &k = l.proj[1].cfg, &v = l.proj[2].cfg;
+    const size_t ksize = size_t(k.k) * k.n * 2, kvsize = ksize + size_t(v.k) * v.n * 2;
+    if (k.kind == GLIMMER_PREFILL_BF12 && v.kind == GLIMMER_PREFILL_BF12 && kvsize <= ws.scratch.length) {
+        for (bool dequant : {true, false}) {
+            for (unsigned i : {1u, 2u}) {
+                rc = bf12_stage(pass, l.proj[i].cfg, l.weights[i], ws.norm, ws.qkvg[i],
+                                i == 1 ? 0 : ksize, 0, l.proj[i].cfg.n, dequant, ws.scratch);
+                if (rc) break;
+            }
+            if (rc) break;
+            if (dequant) pass.barrier();
+        }
+    } else {
+        for (unsigned i : {1u, 2u}) {
+            rc = encode(pass, l.proj[i].cfg, ws.norm, l.weights[i], ws.qkvg[i],
+                        ws.scratch.length, Input::Standard, 0, ws.scratch);
+            if (rc) break;
+        }
+    }
+    if (rc) {
+        pass.discard();
+        return rc;
+    }
+    rc = pass.commit_and_wait();
+    if (!rc) c->done = true;
+    return rc;
+}
+
+int encode_attention(LamqMtl4Pass &pass, const Forward &a, const PrefillWorkspace &ws,
+                     const BoundLayer &l, uint32_t li) {
     const auto &sc = ws.scratch;
     const auto *plane = ws.qkvg;
-    int rc = l.rows == a.m ? try_encode_qkvg(pass, l.proj, l.weights, ws.norm, plane, sc) : 1;
-    if (rc < 0) return rc;
+    int rc = 1;
+    bool kv_done = false;
+    if (l.rows == a.m) {
+        const GlimmerProjection qg[2] = {l.proj[0], l.proj[3]};
+        ConcurrentKvCtx kv_ctx{&pass, &l, &ws, false};
+        rc = try_ane_attn(pass.ctx, qg_hooks, qg, 2, ws.norm, plane[0], plane[3],
+                          pass, li, &run_concurrent_kv, &kv_ctx);
+        kv_done = kv_ctx.done;
+        if (rc < 0) return rc;
+        if (rc == 0 && !kv_done) {
+            for (unsigned i : {1u, 2u}) {
+                rc = encode(pass, l.proj[i].cfg, ws.norm, l.weights[i], plane[i],
+                            sc.length, Input::Standard, 0, sc);
+                if (rc) return rc;
+            }
+        }
+    }
+    if (rc > 0 && !kv_done && l.rows == a.m) {
+        rc = try_encode_qkvg(pass, l.proj, l.weights, ws.norm, plane, sc);
+        if (rc < 0) return rc;
+    }
     if (rc > 0) {
         for (unsigned i = 0; i < 4; ++i) {
             const bool kv = i == 1 || i == 2;
-            if (!l.rows && !kv) continue;
+            if ((!l.rows && !kv) || (kv && kv_done)) continue;
             auto src = kv ? ws.norm : tail_rows(ws.norm, a, l.rows);
             rc = encode(pass, l.proj[i].cfg, src, l.weights[i], plane[i], sc.length, Input::Standard, 0, sc);
             if (rc) return rc;
@@ -1432,6 +1554,8 @@ int encode_attention(LamqMtl4Pass &pass, const Forward &a, const PrefillWorkspac
         // O can quantise its input during the ring copy. Its first barrier precedes any write to sub.
     }
     if (!l.rows) return 0;
+    rc = try_ane_attn(pass.ctx, linear_hooks, &l.proj[4], 1, plane[0], ws.sub, {}, pass, li);
+    if (rc <= 0) return rc;
     return encode(pass, l.proj[4].cfg, plane[0], l.weights[4], ws.sub, sc.length, Input::Standard, 0, sc);
 }
 
@@ -1454,7 +1578,7 @@ int encode_layers(LamqMtl4Pass &pass, const Forward &a, const PrefillWorkspace &
 
     for (uint32_t li = 0; li < a.num_layers; ++li) {
         const auto &l = layers[li];
-        int rc = encode_attention(pass, a, ws, l);
+        int rc = encode_attention(pass, a, ws, l, li);
         if (rc || !l.rows) return rc;
         auto residual = tail_rows(li ? output : input, a, l.rows);
         auto dest = tail_rows(output, a, l.rows);

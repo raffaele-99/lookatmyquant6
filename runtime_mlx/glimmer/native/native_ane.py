@@ -115,6 +115,8 @@ def _library() -> ctypes.CDLL:
         ("glimmer_ane_suspend_residency", None, [vp]),
         ("glimmer_ane_prefill_hook", ci, [vp, vp, ctypes.POINTER(_PrefillArgs), vp]),
         ("glimmer_ane_prefill_hook_ptr", vp, []),
+        ("glimmer_ane_prefill_qg_hook_ptr", vp, []),
+        ("glimmer_ane_prefill_linear_hook_ptr", vp, []),
         ("glimmer_ane_set_prefill_proj_stride", None, [vp, _U32]),
     ):
         fn = getattr(lib, name)
@@ -291,6 +293,14 @@ class GlimmerAneFfnEngine:
     def prefill_hook_ptr(self) -> int:
         with self._lock:
             return self._lib.glimmer_ane_prefill_hook_ptr() if self._ane else 0
+
+    def prefill_qg_hook_ptr(self) -> int:
+        with self._lock:
+            return self._lib.glimmer_ane_prefill_qg_hook_ptr() if self._ane else 0
+
+    def prefill_linear_hook_ptr(self) -> int:
+        with self._lock:
+            return self._lib.glimmer_ane_prefill_linear_hook_ptr() if self._ane else 0
 
     def ane_ctx_ptr(self) -> int:
         with self._lock:

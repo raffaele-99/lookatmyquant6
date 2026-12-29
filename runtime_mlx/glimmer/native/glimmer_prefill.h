@@ -65,6 +65,32 @@ typedef int (*GlimmerPrefillAneFfnFn)(
 void glimmer_prefill_set_ane_ffn_fn(
     LamqMetalContext *ctx, GlimmerPrefillAneFfnFn fn, void *user_data);
 
+typedef int (*GlimmerPrefillConcurrentGpuFn)(void *user_data);
+
+typedef struct {
+    uint32_t layer_idx, count, m, k, n, x_is_f16, flags, reserved;
+    void *x_mtl_buf;
+    uint64_t x_offset;
+    void *y_mtl_buf;
+    uint64_t y_offset;
+    void *sync_event;
+    uint64_t wait_value;
+    uint64_t *signal_value;
+    void *yg_mtl_buf;
+    uint64_t yg_offset;
+    GlimmerPrefillConcurrentGpuFn gpu_concurrent_fn;
+    void *gpu_concurrent_ctx;
+} GlimmerPrefillAneAttnArgs;
+
+typedef int (*GlimmerPrefillAneAttnFn)(
+    LamqMetalContext *ctx, const GlimmerProjection *proj,
+    const GlimmerPrefillAneAttnArgs *args, void *user_data);
+
+void glimmer_prefill_set_ane_qg_fn(
+    LamqMetalContext *ctx, GlimmerPrefillAneAttnFn fn, void *user_data);
+void glimmer_prefill_set_ane_linear_fn(
+    LamqMetalContext *ctx, GlimmerPrefillAneAttnFn fn, void *user_data);
+
 // A session retains the weight owners until suspend_residency releases their mappings.
 int glimmer_prefill_linear(
     LamqMetalContext *ctx, const GlimmerProjection *proj, GlimmerActivation x,

@@ -146,6 +146,8 @@ def _library() -> ctypes.CDLL:
         ("lamq_metal_destroy", None, [vp]),
         ("glimmer_prefill_compile_source", ci, [vp, cp, cp, cp, ctypes.c_size_t]),
         ("glimmer_prefill_set_ane_ffn_fn", None, [vp, vp, vp]),
+        ("glimmer_prefill_set_ane_qg_fn", None, [vp, vp, vp]),
+        ("glimmer_prefill_set_ane_linear_fn", None, [vp, vp, vp]),
         ("lamq_metal_supports_metal4", ci, [vp]),
         ("lamq_metal_save_archive", ci, [vp]),
         ("lamq_metal_last_gpu_ms", ctypes.c_double, [vp]),
@@ -374,10 +376,12 @@ class GlimmerInt8PrefillEngine:
             self._layers.clear()
 
     def detach_ane_hook(self) -> None:
-        """Unregister any attached ANE FFN callback before tearing down the ANE context."""
+        """Unregister any attached ANE FFN and attention callbacks before tearing down the ANE context."""
         with self._lock:
             if self._ctx and self._ane_attached_ptr:
                 self._lib.glimmer_prefill_set_ane_ffn_fn(self._ctx, None, None)
+                self._lib.glimmer_prefill_set_ane_qg_fn(self._ctx, None, None)
+                self._lib.glimmer_prefill_set_ane_linear_fn(self._ctx, None, None)
             self._ane_attached_ptr = 0
             self._ane_engine = None
 
@@ -389,7 +393,7 @@ class GlimmerInt8PrefillEngine:
         m: int,
         has_stq_ffn: bool,
     ) -> None:
-        """Lazily attach or detach the private ANE FFN split hook according to policy and shape."""
+        """Lazily attach or detach the private ANE FFN and attention hooks according to policy and shape."""
         from .native_ane import ane_prefill_mode, get_glimmer_ane_ffn_engine
 
         mode = ane_prefill_mode(ane_prefill)
@@ -414,6 +418,16 @@ class GlimmerInt8PrefillEngine:
                     ctypes.c_void_p(ane.prefill_hook_ptr()),
                     ctypes.c_void_p(ctx_ptr),
                 )
+                self._lib.glimmer_prefill_set_ane_qg_fn(
+                    self._ctx,
+                    ctypes.c_void_p(ane.prefill_qg_hook_ptr()),
+                    ctypes.c_void_p(ctx_ptr),
+                )
+                self._lib.glimmer_prefill_set_ane_linear_fn(
+                    self._ctx,
+                    ctypes.c_void_p(ane.prefill_linear_hook_ptr()),
+                    ctypes.c_void_p(ctx_ptr),
+                )
                 self._ane_attached_ptr = ctx_ptr
                 self._ane_engine = ane
         elif self._ane_attached_ptr:
@@ -430,6 +444,8 @@ class GlimmerInt8PrefillEngine:
                 self.suspend_residency()
                 self.detach_ane_hook()
                 self._lib.glimmer_prefill_set_ane_ffn_fn(self._ctx, None, None)
+                self._lib.glimmer_prefill_set_ane_qg_fn(self._ctx, None, None)
+                self._lib.glimmer_prefill_set_ane_linear_fn(self._ctx, None, None)
                 self._lib.lamq_metal_destroy(self._ctx)
                 self._ctx = None
 
