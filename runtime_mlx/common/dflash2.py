@@ -2908,8 +2908,16 @@ class DFlash2Runner:
             pos0 += drop
             t = kv_cache.ring_cap
 
-        if self._native_bound and self._native_hook is not None and b == 1 and t <= self.config.block_size:
-            self._native_hook.df2_append_kv(aux_hidden, kv_cache, pos0)
+        if self._native_bound and self._native_hook is not None and b == 1:
+            step = max(1, min(16, int(self.config.block_size)))
+            if t <= step:
+                self._native_hook.df2_append_kv(aux_hidden, kv_cache, pos0)
+            else:
+                kv_cache.ensure_capacity(pos0 + t, batch_size=1)
+                for s0 in range(0, t, step):
+                    s1 = min(t, s0 + step)
+                    chunk = mx.contiguous(aux_hidden[:, s0:s1, :])
+                    self._native_hook.df2_append_kv(chunk, kv_cache, pos0 + s0)
             if kv_cache.seen != end_pos:
                 kv_cache.seen = end_pos
             return

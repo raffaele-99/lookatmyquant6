@@ -381,6 +381,17 @@ _ENGINE: GlimmerAneFfnEngine | None = None
 _ENGINE_OPTIONS: dict[str, Any] = {}
 
 
+_DEFAULT_ENGINE_OPTIONS: dict[str, Any] = {
+    "hidden_size": 6656,
+    "inter_size": 19968,
+    "ane_channels": 11008,
+    "max_rows": 2048,
+    "watchdog_ms": 2000,
+    "fault_mode": 0,
+    "cache_dir": None,
+}
+
+
 def get_glimmer_ane_ffn_engine(
     *, ane_prefill: str | None = None, **options: Any,
 ) -> GlimmerAneFfnEngine | None:
@@ -389,15 +400,19 @@ def get_glimmer_ane_ffn_engine(
     mode = ane_prefill_mode(ane_prefill)
     if mode == "off" or (mode == "auto" and (not native_metal_enabled() or mx.default_device() != mx.gpu)):
         return None
+    canonical = {**_DEFAULT_ENGINE_OPTIONS, **options}
     with _ENGINE_LOCK:
-        if _ENGINE is not None and options == _ENGINE_OPTIONS:
+        if _ENGINE is not None and canonical == _ENGINE_OPTIONS:
             if _ENGINE.available:
                 return _ENGINE
             # Avoid retrying a failed framework load or model compilation on every layer.
             if mode == "auto" and _ENGINE.unavailable_reason:
                 return None
+        if _ENGINE is not None:
+            _ENGINE.close()
+            _ENGINE = None
         _ENGINE = GlimmerAneFfnEngine(ane_prefill=mode, **options)
-        _ENGINE_OPTIONS = options
+        _ENGINE_OPTIONS = canonical
         return _ENGINE if _ENGINE.available else None
 
 

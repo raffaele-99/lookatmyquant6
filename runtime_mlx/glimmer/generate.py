@@ -72,11 +72,11 @@ def _prefill_scope(model: GlimmerModel, remaining: int, total: int, chunk_size: 
         previous = None
         try:
             headroom = 0
-            if total >= _LONG_PREFILL:
+            if total >= 4096:
                 previous = mx.set_cache_limit(_PREFILL_CACHE_LIMIT)
                 if previous < _PREFILL_CACHE_LIMIT:
                     mx.set_cache_limit(previous)
-                if engine is not None:
+                if total >= _LONG_PREFILL and engine is not None:
                     # The native queue holds these pages for the full session.
                     headroom = sum(f.data.nbytes for f in model._mapped_files if f.data is not None)
             with mlx_prefill_wired_scope(
@@ -977,12 +977,32 @@ class GlimmerGenerator:
                         last_tapped = {li: x[:, -1:, :] for li, x in tapped.items()} if tapped else None
                         mx.eval(last_logits)
                     if want_taps and tapped:
-                        _drafter_feed_context(
-                            eff_drafter, tapped, chunk_tokens, is_prefill=True, draft_cache=draft_cache,
-                            tap_layers=tap_layers, start_pos=pos,
-                        )
-                        if has_draft_cache:
-                            mx.eval(*draft_cache.pending_arrays())
+                        feed_pos = pos
+                        feed_tapped = tapped
+                        feed_tokens = chunk_tokens
+                        if not read_only and has_draft_cache and end > len(ids) - window and pos < len(ids) - window:
+                            drop = (len(ids) - window) - pos
+                            if drop > 0:
+                                feed_pos = pos + drop
+                                feed_tapped = {li: x[:, drop:, :] for li, x in tapped.items()}
+                                feed_tokens = chunk_tokens[drop:]
+                        feed_len = len(feed_tokens)
+                        if has_draft_cache and feed_len > 256:
+                            for s0 in range(0, feed_len, 256):
+                                s1 = min(feed_len, s0 + 256)
+                                sub_tapped = {li: x[:, s0:s1, :] for li, x in feed_tapped.items()}
+                                _drafter_feed_context(
+                                    eff_drafter, sub_tapped, feed_tokens[s0:s1], is_prefill=True,
+                                    draft_cache=draft_cache, tap_layers=tap_layers, start_pos=feed_pos + s0,
+                                )
+                                mx.eval(*draft_cache.pending_arrays())
+                        else:
+                            _drafter_feed_context(
+                                eff_drafter, feed_tapped, feed_tokens, is_prefill=True, draft_cache=draft_cache,
+                                tap_layers=tap_layers, start_pos=feed_pos,
+                            )
+                            if has_draft_cache:
+                                mx.eval(*draft_cache.pending_arrays())
                     del lg, tapped
                     if not read_only:
                         cache.materialize()

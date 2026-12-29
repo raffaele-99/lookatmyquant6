@@ -72,30 +72,104 @@ def _stream_restore_glimmer_cache(
     *,
     extra_global_slack: int = 64,
 ) -> GlimmerKVCache:
-    """Restore a `GlimmerKVCache` from a `.safetensors` snapshot with bounded GPU eval batches."""
+    """Restore a `GlimmerKVCache` from a `.safetensors` snapshot one layer at a time."""
+    from .cache import _pad_axis2
+
     cache_meta = meta["cache"]
+    kv_mode = str(cache_meta["kv_mode"])
     fh, hdr, dbase = open_safetensors_header(tensor_path)
-    tensors: dict[str, mx.array] = {}
-    pending: list[mx.array] = []
-    pending_bytes = 0
     try:
-        for name in hdr.keys():
-            if name == "__metadata__":
-                continue
-            arr = read_safetensors_tensor(fh, hdr, dbase, name)
-            tensors[name] = arr
-            pending.append(arr)
-            pending_bytes += int(arr.nbytes)
-            if pending_bytes >= _RESTORE_EVAL_BATCH_BYTES:
+        if kv_mode == "sympq_e8":
+            tensors: dict[str, mx.array] = {}
+            pending: list[mx.array] = []
+            pending_bytes = 0
+            for name in hdr.keys():
+                if name == "__metadata__":
+                    continue
+                arr = read_safetensors_tensor(fh, hdr, dbase, name)
+                tensors[name] = arr
+                pending.append(arr)
+                pending_bytes += int(arr.nbytes)
+                if pending_bytes >= _RESTORE_EVAL_BATCH_BYTES:
+                    mx.eval(*pending)
+                    pending.clear()
+                    pending_bytes = 0
+            if pending:
                 mx.eval(*pending)
                 pending.clear()
-                pending_bytes = 0
-        if pending:
-            mx.eval(*pending)
-            pending.clear()
+            return GlimmerKVCache.from_tensors(cfg, tensors, cache_meta, extra_global_slack=extra_global_slack)
+
+        seen = int(cache_meta["offset"])
+        swa_len = int(cache_meta.get("swa_len", min(seen, cfg.sliding_window)))
+        cap = max(64, seen + max(0, int(extra_global_slack)))
+        cache = GlimmerKVCache(cfg, kv_mode=kv_mode, max_seq=cap)
+        cache._swa_written = cache_meta.get("swa_written", bool(cache_meta.get("swa_layers")))
+        cache.batch_size = int(cache_meta.get("batch_size", 1))
+        cache.offset = seen
+        w = cache.swa_window
+
+        # Stream SWA rings directly into the target cache in bounded eval batches.
+        swa_pending: list[mx.array] = []
+        swa_bytes = 0
+        for li in cache_meta.get("swa_layers", ()):
+            li_i = int(li)
+            k_key, v_key = f"swa.{li_i}.k", f"swa.{li_i}.v"
+            if k_key not in hdr:
+                continue
+            tk = read_safetensors_tensor(fh, hdr, dbase, k_key)
+            tv = read_safetensors_tensor(fh, hdr, dbase, v_key)
+            if swa_len < w:
+                rk = mx.zeros((int(tk.shape[0]), int(tk.shape[1]), w, int(tk.shape[3])), dtype=tk.dtype)
+                rv = mx.zeros((int(tv.shape[0]), int(tv.shape[1]), w, int(tv.shape[3])), dtype=tv.dtype)
+                rk[:, :, :swa_len, :] = tk
+                rv[:, :, :swa_len, :] = tv
+                cache.swa_k[li_i], cache.swa_v[li_i] = rk, rv
+            else:
+                cache.swa_k[li_i], cache.swa_v[li_i] = tk, tv
+            swa_pending.extend((cache.swa_k[li_i], cache.swa_v[li_i]))
+            swa_bytes += int(cache.swa_k[li_i].nbytes + cache.swa_v[li_i].nbytes)
+            del tk, tv
+            if swa_bytes >= _RESTORE_EVAL_BATCH_BYTES:
+                mx.eval(*swa_pending)
+                swa_pending.clear()
+                swa_bytes = 0
+        if swa_pending:
+            mx.eval(*swa_pending)
+            swa_pending.clear()
+
+        # Stream one global layer at a time and immediately eval/release raw slices to halve peak RAM.
+        for li in cache_meta.get("global_layers", ()):
+            li_i = int(li)
+            k_key = f"global.{li_i}.k"
+            if k_key not in hdr:
+                continue
+            layer_eval: list[mx.array] = []
+            tk = read_safetensors_tensor(fh, hdr, dbase, k_key)
+            cache.global_k[li_i] = _pad_axis2(tk, cache.global_cap)
+            mx.eval(cache.global_k[li_i])
+            del tk
+            tv = read_safetensors_tensor(fh, hdr, dbase, f"global.{li_i}.v")
+            cache.global_v[li_i] = _pad_axis2(tv, cache.global_cap)
+            mx.eval(cache.global_v[li_i])
+            del tv
+            if cache.global_bits > 0:
+                for suffix, table in (
+                    ("k_scale", cache.global_k_scale),
+                    ("k_bias", cache.global_k_bias),
+                    ("v_scale", cache.global_v_scale),
+                    ("v_bias", cache.global_v_bias),
+                ):
+                    raw = read_safetensors_tensor(fh, hdr, dbase, f"global.{li_i}.{suffix}")
+                    table[li_i] = _pad_axis2(raw, cache.global_cap)
+                    layer_eval.append(table[li_i])
+                    del raw
+                mx.eval(*layer_eval)
+                layer_eval.clear()
+
+        cache.alloc_gen += 1
+        return cache
     finally:
         fh.close()
-    return GlimmerKVCache.from_tensors(cfg, tensors, cache_meta, extra_global_slack=extra_global_slack)
 
 
 class GlimmerPromptCache:
