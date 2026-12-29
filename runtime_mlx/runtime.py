@@ -371,6 +371,7 @@ def load(
     codec: str = "full",
     global_kv: str | None = None,
     global_sparse_k: int | None = None,
+    ane_prefill: str | None = None,
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
     ple_table: str | Path | None = None,
@@ -384,6 +385,8 @@ def load(
         isinstance(global_sparse_k, bool) or not isinstance(global_sparse_k, int) or not 0 <= global_sparse_k < (1 << 31)
     ):
         raise ValueError("--global-sparse-k must be an integer in [0, 2^31 - 1]")
+    if ane_prefill is not None and str(ane_prefill).strip().lower() not in ("auto", "on", "off"):
+        raise ValueError("--ane-prefill must be auto, on, or off")
     if swift:
         _reject_split_swift_spec(path_or_repo)
     directory = resolve_path(path_or_repo)
@@ -393,7 +396,11 @@ def load(
         from .glimmer import load_glimmer
 
         kv_mode = global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV")
-        extra_gl = {"global_sparse_k": global_sparse_k} if global_sparse_k is not None else {}
+        extra_gl: dict[str, Any] = {}
+        if global_sparse_k is not None:
+            extra_gl["global_sparse_k"] = global_sparse_k
+        if ane_prefill is not None:
+            extra_gl["ane_prefill"] = str(ane_prefill).strip().lower()
         return load_glimmer(
             directory,
             kv_mode=kv_mode,
@@ -402,6 +409,8 @@ def load(
         )
     if global_sparse_k:
         raise ValueError("--global-sparse-k is only supported on Muse Glimmer 1.5 models")
+    if ane_prefill is not None and str(ane_prefill).strip().lower() == "on":
+        raise ValueError("--ane-prefill on is only supported on Muse Glimmer 1.5 models")
     if fmt in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1"):
         from .mistral5 import Tekken, load_tier
         from .mistral5.bundle import default_nano_preset
@@ -805,6 +814,7 @@ class Runtime:
         codec: str = "full",
         global_kv: str | None = None,
         global_sparse_k: int | None = None,
+        ane_prefill: str | None = None,
         router_mode: str | None = None,
         ple_ram_mb: float = 0.0,
         ple_table: str | Path | None = None,
@@ -822,6 +832,8 @@ class Runtime:
             isinstance(global_sparse_k, bool) or not isinstance(global_sparse_k, int) or not 0 <= global_sparse_k < (1 << 31)
         ):
             raise ValueError("--global-sparse-k must be an integer in [0, 2^31 - 1]")
+        if ane_prefill is not None and str(ane_prefill).strip().lower() not in ("auto", "on", "off"):
+            raise ValueError("--ane-prefill must be auto, on, or off")
         if swift:
             _reject_split_swift_spec(model)
         model_path = resolve_path(model)
@@ -834,7 +846,11 @@ class Runtime:
             from .glimmer import load_glimmer
 
             kv_mode = global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV")
-            extra_gl = {"global_sparse_k": global_sparse_k} if global_sparse_k is not None else {}
+            extra_gl: dict[str, Any] = {}
+            if global_sparse_k is not None:
+                extra_gl["global_sparse_k"] = global_sparse_k
+            if ane_prefill is not None:
+                extra_gl["ane_prefill"] = str(ane_prefill).strip().lower()
             m, tok = load_glimmer(
                 model_path,
                 kv_mode=kv_mode,
@@ -864,6 +880,8 @@ class Runtime:
 
         if global_sparse_k:
             raise ValueError("--global-sparse-k is only supported on Muse Glimmer 1.5 models")
+        if ane_prefill is not None and str(ane_prefill).strip().lower() == "on":
+            raise ValueError("--ane-prefill on is only supported on Muse Glimmer 1.5 models")
 
         from .mistral5 import FORMATS as NANO_FORMATS
         from .qwen4.codec import QWEN4_DFLASH2_REPO, QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source
@@ -1200,7 +1218,7 @@ class Runtime:
             eos = _merge_config_eos(eos, self.model_path, ("config.json", "generation_config.json"))
             stats: dict[str, Any] = {}
             t_start = time.perf_counter()
-            chunk_sz = prefill_chunk if (prefill_chunk is not None and prefill_chunk > 0) else 512
+            chunk_sz = prefill_chunk if (prefill_chunk is not None and prefill_chunk > 0) else None
             gen_gl = stream_glimmer(
                 self.model,
                 ids,

@@ -313,6 +313,8 @@ class GlimmerInt8PrefillEngine:
         self._ctx = None
         self._owners: dict[int, mx.array] | None = None
         self._layers: dict[tuple[int, str], tuple[Any, mx.Dtype, Any]] = {}
+        self._ane_engine: Any = None
+        self._ane_attached_ptr: int = 0
         if not int8_prefill_enabled():
             raise RuntimeError("Glimmer INT8 prefill needs an enabled Metal 4 NAX GPU")
         self._lib = lib = _library()
@@ -361,9 +363,60 @@ class GlimmerInt8PrefillEngine:
         with self._lock:
             if self._ctx:
                 self._lib.glimmer_prefill_suspend_residency(self._ctx)
+            if self._ane_engine is not None:
+                try:
+                    self._ane_engine.suspend_residency()
+                except Exception:
+                    pass
             if self._owners is not None:
                 self._owners.clear()
             self._layers.clear()
+
+    def detach_ane_hook(self) -> None:
+        """Unregister any attached ANE FFN callback before tearing down the ANE context."""
+        with self._lock:
+            if self._ctx and self._ane_attached_ptr:
+                self._lib.glimmer_prefill_set_ane_ffn_fn(self._ctx, None, None)
+            self._ane_attached_ptr = 0
+            self._ane_engine = None
+
+    def _sync_ane_hook(
+        self,
+        ane_prefill: str | None,
+        hidden_size: int,
+        inter_size: int,
+        m: int,
+        has_stq_ffn: bool,
+    ) -> None:
+        """Lazily attach or detach the private ANE FFN split hook according to policy and shape."""
+        from .native_ane import ane_prefill_mode, get_glimmer_ane_ffn_engine
+
+        mode = ane_prefill_mode(ane_prefill)
+        if mode == "off" or not has_stq_ffn or hidden_size != 6656 or inter_size != 19968:
+            if self._ane_attached_ptr:
+                self.detach_ane_hook()
+            return
+        if mode == "auto" and m < 385:
+            if self._ane_attached_ptr:
+                self.detach_ane_hook()
+            return
+        ane = get_glimmer_ane_ffn_engine(
+            ane_prefill=mode,
+            hidden_size=hidden_size,
+            inter_size=inter_size,
+        )
+        if ane is not None and ane.available:
+            ctx_ptr = ane.ane_ctx_ptr()
+            if ctx_ptr != self._ane_attached_ptr:
+                self._lib.glimmer_prefill_set_ane_ffn_fn(
+                    self._ctx,
+                    ctypes.c_void_p(ane.prefill_hook_ptr()),
+                    ctypes.c_void_p(ctx_ptr),
+                )
+                self._ane_attached_ptr = ctx_ptr
+                self._ane_engine = ane
+        elif self._ane_attached_ptr:
+            self.detach_ane_hook()
 
     def flush_file_residency(self) -> None:
         with self._lock:
@@ -374,6 +427,7 @@ class GlimmerInt8PrefillEngine:
         with self._lock:
             if self._ctx:
                 self.suspend_residency()
+                self.detach_ane_hook()
                 self._lib.glimmer_prefill_set_ane_ffn_fn(self._ctx, None, None)
                 self._lib.lamq_metal_destroy(self._ctx)
                 self._ctx = None
@@ -467,7 +521,8 @@ class GlimmerInt8PrefillEngine:
 
     def dispatch_prefill_layers(
         self, model: Any, h: mx.array, cache: Any, *, start_pos: int = 0,
-        capture_layers: Collection[int] | None = None, compute_logits: str = "all", global_sparse_k: int = 0,
+        capture_layers: Collection[int] | None = None, compute_logits: str = "all",
+        global_sparse_k: int = 0, ane_prefill: str | None = None,
     ) -> tuple[mx.array, dict[int, mx.array]] | None:
         """Run a whole decoder chunk with one queue wait. Decline unsupported inputs before writing KV."""
         cfg = model.config
@@ -495,6 +550,12 @@ class GlimmerInt8PrefillEngine:
                 self._layers[key] = (model, h.dtype, layers)
             else:
                 layers = entry[2]
+
+            has_stq_ffn = any(
+                d.mlp_count == 3 and all(d.proj[j].cfg.kind in _RATES for j in (5, 6, 7))
+                for d in layers
+            )
+            self._sync_ane_hook(ane_prefill, cfg.hidden_size, cfg.intermediate_size, h.shape[1], has_stq_ffn)
 
             h = mx.contiguous(h)
             n = len(layers)

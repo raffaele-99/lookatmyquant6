@@ -86,6 +86,7 @@ _LOAD_REQUEST_KEYS: frozenset[str] = frozenset({
     "context",
     "global_kv",
     "global_sparse_k",
+    "ane_prefill",
     "drafter",
     "gpu_expert_cache_mb",
     "cache_gb",
@@ -1282,6 +1283,12 @@ class ModelLifecycleManager:
             if isinstance(global_sparse_k, bool) or not isinstance(global_sparse_k, int) or not 0 <= global_sparse_k < (1 << 31):
                 raise RequestError(400, "global_sparse_k must be an integer in [0, 2^31 - 1] or null")
 
+        ane_prefill = payload.get("ane_prefill")
+        if ane_prefill is not None:
+            if not isinstance(ane_prefill, str) or ane_prefill.strip().lower() not in ("auto", "on", "off"):
+                raise RequestError(400, "ane_prefill must be auto, on, off, or null")
+            ane_prefill = ane_prefill.strip().lower()
+
         drafter = payload.get("drafter")
         if drafter is not None:
             if not isinstance(drafter, str) or not drafter.strip():
@@ -1394,6 +1401,8 @@ class ModelLifecycleManager:
             raise RequestError(400, "Compact MLX-LM models do not support global_kv")
         if not is_glimmer and global_sparse_k:
             raise RequestError(400, "global_sparse_k is only supported on Muse Glimmer 1.5 models")
+        if not is_glimmer and ane_prefill == "on":
+            raise RequestError(400, "ane_prefill=on is only supported on Muse Glimmer 1.5 models")
 
         return {
             "target_spec": target_spec,
@@ -1408,6 +1417,7 @@ class ModelLifecycleManager:
             "context": context,
             "global_kv": global_kv,
             "global_sparse_k": global_sparse_k,
+            "ane_prefill": ane_prefill,
             "drafter": drafter,
             "gpu_expert_cache_mb": gpu_expert_cache_mb,
             "cache_gb": cache_gb,
@@ -1425,6 +1435,7 @@ class ModelLifecycleManager:
         if plan["is_nano"]:
             args.global_kv = None
             args.global_sparse_k = None
+            args.ane_prefill = None
             args.swift = False
             args.router_mode = None
             args.gpu_expert_cache_mb = None
@@ -1442,6 +1453,7 @@ class ModelLifecycleManager:
         elif plan.get("is_glimmer"):
             args.global_kv = plan["global_kv"]
             args.global_sparse_k = plan.get("global_sparse_k")
+            args.ane_prefill = plan.get("ane_prefill")
             args.swift = False
             args.router_mode = None
             args.gpu_expert_cache_mb = None
@@ -1459,6 +1471,7 @@ class ModelLifecycleManager:
         elif plan.get("is_mlx_lm"):
             args.global_kv = None
             args.global_sparse_k = None
+            args.ane_prefill = None
             args.swift = False
             args.router_mode = None
             args.gpu_expert_cache_mb = None
@@ -1472,6 +1485,7 @@ class ModelLifecycleManager:
             args.cache_gb = None
             args.global_kv = plan["global_kv"]
             args.global_sparse_k = None
+            args.ane_prefill = None
             variant = plan["variant"]
             default_router = variant.default_router_mode if isinstance(variant, Qwen4Variant) else None
             if default_router is None and plan["router_mode"] is None:

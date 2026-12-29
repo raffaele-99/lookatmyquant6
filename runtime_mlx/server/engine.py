@@ -478,6 +478,9 @@ class Engine:
             isinstance(raw_sparse_k, bool) or not isinstance(raw_sparse_k, int) or not 0 <= raw_sparse_k < (1 << 31)
         ):
             raise ValueError("Muse Glimmer 1.5 --global-sparse-k must be an integer in [0, 2^31 - 1]")
+        raw_ane_prefill = getattr(args, "ane_prefill", None)
+        if raw_ane_prefill is not None and str(raw_ane_prefill).strip().lower() not in ("auto", "on", "off"):
+            raise ValueError("Muse Glimmer 1.5 --ane-prefill must be auto, on, or off")
         raw_chunk = getattr(args, "prefill_chunk", None)
         if raw_chunk is not None and raw_chunk < -1:
             raise ValueError("Muse Glimmer 1.5 --prefill-chunk must be -1, zero, or positive")
@@ -488,6 +491,7 @@ class Engine:
             drafter=args.drafter,
             global_kv=raw_kv,
             global_sparse_k=raw_sparse_k,
+            ane_prefill=raw_ane_prefill,
         )
         self.m = self.rt.model
         self.tok = self.rt.tokenizer
@@ -533,12 +537,16 @@ class Engine:
         except Exception:
             pass
 
-        chunk_eff = int(raw_chunk) if (isinstance(raw_chunk, int) and raw_chunk > 0) else 512
+        self._glimmer_explicit_chunk = int(raw_chunk) if (isinstance(raw_chunk, int) and raw_chunk > 0) else None
+        chunk_eff = self._glimmer_explicit_chunk or 2048
         self.effective_prefill_chunk = chunk_eff
         draft_label = "with dflash2" if self.drafter is not None else "serial"
         disk_note = f", disk_cache={cache_dir}" if cache_dir else ""
+        sparse_eff = int(getattr(self.m, "global_sparse_k", 0) or 0)
+        sparse_note = f", sparse_k={sparse_eff}" if sparse_eff > 0 else ""
+        ane_note = f", ane_prefill={raw_ane_prefill or os.environ.get('LAMQ_GLIMMER_ANE_PREFILL', 'auto')}"
         server_log(
-            f"loaded {args.model} ({draft_label}, kv={kv_effective}, "
+            f"loaded {args.model} ({draft_label}, kv={kv_effective}{sparse_note}{ane_note}, "
             f"prefill_chunk={chunk_eff}{disk_note}, single-stream) in "
             f"{time.perf_counter() - t0:.1f}s, {mx.get_active_memory() / 1e9:.2f} GB"
         )
@@ -1484,7 +1492,7 @@ class Engine:
         cap_ctrl = None if job.get("bypass_capacity") else getattr(self, "capacity_controller", None)
         cap_ctx = cap_ctrl.scope(cancel_check=gone) if cap_ctrl is not None else cancel_scope(gone)
 
-        chunk_sz = int(getattr(self, "effective_prefill_chunk", None) or 512)
+        chunk_sz = getattr(self, "_glimmer_explicit_chunk", None)
         parser = GlimmerOutputParser(
             self.hf,
             self.eos_ids,

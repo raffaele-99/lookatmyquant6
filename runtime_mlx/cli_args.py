@@ -323,6 +323,7 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
             drafter=args.drafter,
             global_kv=args.global_kv,
             global_sparse_k=getattr(args, "global_sparse_k", None),
+            ane_prefill=getattr(args, "ane_prefill", None),
         )
         with closing(rt.model) as model:
             load_seconds = time.perf_counter() - started
@@ -338,7 +339,7 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
                     stops = cfg.get("text_config", cfg).get("eos_token_id")
                     eos.update([stops] if isinstance(stops, int) else stops or [])
 
-            chunk_sz = args.prefill_chunk if (args.prefill_chunk is not None and args.prefill_chunk > 0) else 512
+            chunk_sz = args.prefill_chunk if (args.prefill_chunk is not None and args.prefill_chunk > 0) else None
             stats: dict = {}
             output: list[int] = []
             first = last = None
@@ -489,6 +490,12 @@ def add_benchmark_command(sub: argparse._SubParsersAction) -> None:
         default=None,
         metavar="N",
         help="Muse Glimmer 1.5 global sparse token budget above 16K context (default: 0 for exact dense)",
+    )
+    bench.add_argument(
+        "--ane-prefill",
+        choices=("auto", "on", "off"),
+        default=None,
+        help="Muse Glimmer 1.5 Apple Neural Engine FFN split prefill mode (auto, on, or off)",
     )
     bench.add_argument("--prefill-chunk", type=int, default=None, help=QWEN4_PREFILL_HELP)
     add_qwen4_args(bench)

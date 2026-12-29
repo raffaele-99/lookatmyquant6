@@ -1011,6 +1011,16 @@ def _normalize_global_sparse_k(value: int | None) -> int:
     return int(value)
 
 
+def _normalize_ane_prefill(value: str | None) -> str | None:
+    """Validate optional ANE prefill mode (`auto`, `on`, `off`, or `None` to defer to env)."""
+    if value is None:
+        return None
+    mode = value.strip().lower() if isinstance(value, str) else ""
+    if mode not in ("auto", "on", "off"):
+        raise ValueError(f"ane_prefill must be auto, on, or off (got {value!r})")
+    return mode
+
+
 class GlimmerModel(nn.Module):
     """Native MLX Muse Glimmer 1.5 language model with optional native Metal 4 decode hook."""
 
@@ -1022,6 +1032,7 @@ class GlimmerModel(nn.Module):
         manifest: dict[str, Any] | None = None,
         kv_mode: str | None = None,
         global_sparse_k: int | None = None,
+        ane_prefill: str | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -1035,6 +1046,7 @@ class GlimmerModel(nn.Module):
         self.tie_word_embeddings = config.tie_word_embeddings
         self.global_sparse_k: int = _normalize_global_sparse_k(global_sparse_k)
         self._global_sparse_cfg: tuple[int, int, int, int] = (self.global_sparse_k, 16384, 128, 2048)
+        self.ane_prefill: str | None = _normalize_ane_prefill(ane_prefill)
 
         self.embed_tokens: Any = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers: list[GlimmerDecoderLayer] = [
@@ -1081,6 +1093,10 @@ class GlimmerModel(nn.Module):
         eng = self._native_engine
         if eng is not None and hasattr(eng, "configure_global_sparse"):
             eng.configure_global_sparse(*self._global_sparse_cfg)
+
+    def configure_ane_prefill(self, mode: str | None = "auto") -> None:
+        """Configure private ANE FFN split prefill mode (`auto`, `on`, or `off`)."""
+        self.ane_prefill = _normalize_ane_prefill(mode)
 
     def attach_native_engine(self, engine: GlimmerNativeDecodeEngineProtocol | None) -> None:
         """Attach or replace the optional zero-copy Metal 4 decode engine."""
@@ -1183,6 +1199,7 @@ class GlimmerModel(nn.Module):
                 native = engine.dispatch_prefill_layers(
                     self, h, cache, start_pos=start_pos, capture_layers=capture_set,
                     compute_logits=compute_logits, global_sparse_k=eff_sparse_k,
+                    ane_prefill=self.ane_prefill,
                 )
         if native is not None:
             h, tapped = native
@@ -1405,6 +1422,16 @@ class GlimmerModel(nn.Module):
     def close(self) -> None:
         """Release mmap file descriptors and any attached native Metal 4 decode engine."""
         self.attach_native_engine(None)
+        if self.config.hidden_size == 6656:
+            try:
+                prefill_eng = get_glimmer_int8_prefill_engine()
+                if prefill_eng is not None:
+                    prefill_eng.detach_ane_hook()
+                from .native.native_ane import release_glimmer_ane_ffn_engine
+
+                release_glimmer_ane_ffn_engine()
+            except Exception:
+                pass
         if hasattr(self.embed_tokens, "close"):
             try:
                 self.embed_tokens.close()
@@ -1530,6 +1557,7 @@ def load_glimmer_model(
     language_only: bool = True,
     use_native_metal: bool | None = None,
     global_sparse_k: int | None = None,
+    ane_prefill: str | None = None,
 ) -> GlimmerModel:
     """Load a `glimmer-lamq-1` bundle or HF/MLX `muse_glimmer` directory into `GlimmerModel`."""
     directory = Path(path).expanduser()
@@ -1552,6 +1580,7 @@ def load_glimmer_model(
         manifest=manifest,
         kv_mode=kv_mode,
         global_sparse_k=global_sparse_k,
+        ane_prefill=ane_prefill,
     )
     _load_weight_shards(model, _iter_safetensors_files(directory, manifest), language_only)
 
@@ -1587,6 +1616,7 @@ def load_glimmer(
     language_only: bool = True,
     use_native_metal: bool | None = None,
     global_sparse_k: int | None = None,
+    ane_prefill: str | None = None,
 ) -> tuple[GlimmerModel, Any]:
     """Load `(GlimmerModel, tokenizer)` from a local directory or Hugging Face repo ID."""
     path = Path(path_or_repo).expanduser()
@@ -1604,6 +1634,7 @@ def load_glimmer(
         language_only=language_only,
         use_native_metal=use_native_metal,
         global_sparse_k=global_sparse_k,
+        ane_prefill=ane_prefill,
     )
     tokenizer = _load_tokenizer_if_present(path)
     return model, tokenizer

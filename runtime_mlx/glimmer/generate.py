@@ -55,6 +55,15 @@ _PREFILL_CACHE_LIMIT = 128 << 20
 _CACHE_FLUSH_TOKENS = 8192
 
 
+def default_glimmer_prefill_chunk(prompt_len: int) -> int:
+    """Pick hardware-aware prefill chunk size (2048 aligns with peak Metal 4 + ANE TOPS)."""
+    if prompt_len >= 2048:
+        return 2048
+    if prompt_len >= 1024:
+        return 1024
+    return 512
+
+
 @contextmanager
 def _prefill_scope(model: GlimmerModel, remaining: int, total: int, chunk_size: int) -> Iterator[None]:
     """Keep native weights resident across chunks and bound the free MLX buffer pool."""
@@ -862,7 +871,7 @@ class GlimmerGenerator:
         eos_ids: Sequence[int] | set[int] | None = None,
         drafter: Any = None,
         prompt_cache: GlimmerPromptCache | None = None,
-        prefill_chunk: int = 512,
+        prefill_chunk: int | None = None,
         draft_steps: int | None = None,
         use_prompt_lookup: bool = True,
         stats_out: dict[str, Any] | None = None,
@@ -878,7 +887,11 @@ class GlimmerGenerator:
         eff_pc = self.prompt_cache if prompt_cache is None else prompt_cache
         eos = _eos_id_set(self.model, self.tokenizer, eos_ids)
         tap_layers = _drafter_tap_layers(self.model, eff_drafter)
-        chunk_sz = max(1, int(prefill_chunk)) if prefill_chunk and prefill_chunk > 0 else 512
+        chunk_sz = (
+            max(1, int(prefill_chunk))
+            if (prefill_chunk is not None and prefill_chunk > 0)
+            else default_glimmer_prefill_chunk(len(ids))
+        )
 
         stats = GlimmerGenerationStats(prompt_tokens=len(ids))
         rng_key = mx.random.key(int(seed)) if seed is not None else None
@@ -1167,7 +1180,7 @@ class GlimmerGenerator:
         eos_ids: Sequence[int] | set[int] | None = None,
         drafter: Any = None,
         prompt_cache: GlimmerPromptCache | None = None,
-        prefill_chunk: int = 512,
+        prefill_chunk: int | None = None,
         draft_steps: int | None = None,
         use_prompt_lookup: bool = True,
     ) -> Iterator[GlimmerGenerationChunk]:
@@ -1274,7 +1287,7 @@ def stream_glimmer(
     eos_ids: Sequence[int] | set[int] | None = None,
     drafter: Any = None,
     prompt_cache: GlimmerPromptCache | None = None,
-    prefill_chunk: int = 512,
+    prefill_chunk: int | None = None,
     draft_steps: int | None = None,
     use_prompt_lookup: bool = True,
     stats_out: dict[str, Any] | None = None,
@@ -1314,7 +1327,7 @@ def generate_glimmer(
     drafter: Any = None,
     prompt_cache: GlimmerPromptCache | None = None,
     prompt_cache_dir: str | Path | None = None,
-    prefill_chunk: int = 512,
+    prefill_chunk: int | None = None,
     draft_steps: int | None = None,
     use_prompt_lookup: bool = True,
     stream: bool = False,
@@ -1347,6 +1360,7 @@ __all__ = [
     "GlimmerGenerationChunk",
     "GlimmerGenerationStats",
     "GlimmerGenerator",
+    "default_glimmer_prefill_chunk",
     "generate_glimmer",
     "stream_glimmer",
 ]

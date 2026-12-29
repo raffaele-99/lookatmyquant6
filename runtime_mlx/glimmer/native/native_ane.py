@@ -399,3 +399,15 @@ def get_glimmer_ane_ffn_engine(
         _ENGINE = GlimmerAneFfnEngine(ane_prefill=mode, **options)
         _ENGINE_OPTIONS = options
         return _ENGINE if _ENGINE.available else None
+
+
+def release_glimmer_ane_ffn_engine() -> None:
+    """Close the shared ANE FFN engine and release its IOSurfaces cleanly."""
+    global _ENGINE, _ENGINE_OPTIONS
+    with _ENGINE_LOCK:
+        if _ENGINE is not None:
+            try:
+                _ENGINE.close()
+            finally:
+                _ENGINE = None
+                _ENGINE_OPTIONS = {}

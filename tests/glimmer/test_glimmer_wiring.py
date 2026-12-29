@@ -168,6 +168,7 @@ def _install_fake_glimmer_modules(monkeypatch: pytest.MonkeyPatch, calls: dict) 
         language_only=True,
         use_native_metal=None,
         global_sparse_k=None,
+        ane_prefill=None,
     ):
         calls["load_glimmer"] = {
             "path": Path(path_or_repo),
@@ -175,11 +176,13 @@ def _install_fake_glimmer_modules(monkeypatch: pytest.MonkeyPatch, calls: dict) 
             "language_only": language_only,
             "use_native_metal": use_native_metal,
             "global_sparse_k": global_sparse_k,
+            "ane_prefill": ane_prefill,
         }
         model = SimpleNamespace(
             config=SimpleNamespace(vocab_size=202048, max_position_embeddings=1048576),
             kv_mode=kv_mode or "q4_0",
             global_sparse_k=0 if global_sparse_k is None else int(global_sparse_k),
+            ane_prefill=ane_prefill,
             packed_dir=Path(path_or_repo),
             close=lambda: calls.setdefault("closed", True),
         )
@@ -434,14 +437,30 @@ def test_cli_repack_glimmer_and_generate_parsing(tmp_path: Path, monkeypatch: py
 
     parser = build_parser()
     gen_args = parser.parse_args(
-        ["generate", str(src), "--dflash2", "--global-kv", "sympq_e8", "--global-sparse-k", "4096", "-p", "hi"]
+        [
+            "generate",
+            str(src),
+            "--dflash2",
+            "--global-kv",
+            "sympq_e8",
+            "--global-sparse-k",
+            "4096",
+            "--ane-prefill",
+            "on",
+            "-p",
+            "hi",
+        ]
     )
     assert gen_args.drafter == "dflash2"
     assert gen_args.global_kv == "sympq_e8"
     assert gen_args.global_sparse_k == 4096
+    assert gen_args.ane_prefill == "on"
 
-    bench_args = parser.parse_args(["benchmark", str(src), "--prompt", "hi", "--global-sparse-k", "8192"])
+    bench_args = parser.parse_args(
+        ["benchmark", str(src), "--prompt", "hi", "--global-sparse-k", "8192", "--ane-prefill", "off"]
+    )
     assert bench_args.global_sparse_k == 8192
+    assert bench_args.ane_prefill == "off"
 
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -602,12 +621,17 @@ def test_server_engine_and_management_glimmer_routing(tmp_path: Path, monkeypatc
     assert built.swift is False
     assert built.router_mode is None
 
-    plan_e8 = mgr._preflight_load({"model": str(local_glimmer), "global_kv": "sympq_e8", "global_sparse_k": 4096})
+    plan_e8 = mgr._preflight_load(
+        {"model": str(local_glimmer), "global_kv": "sympq_e8", "global_sparse_k": 4096, "ane_prefill": "off"}
+    )
     assert plan_e8["is_glimmer"] is True
     built_e8 = mgr._build_load_args(plan_e8, "Muse-Glimmer-Local")
     assert built_e8.global_kv == "sympq_e8"
     assert built_e8.global_sparse_k == 4096
+    assert built_e8.ane_prefill == "off"
 
+    with pytest.raises(RequestError):
+        mgr._preflight_load({"model": str(local_glimmer), "ane_prefill": "bogus"})
     with pytest.raises(RequestError):
         mgr._preflight_load({"model": str(local_glimmer), "global_sparse_k": -1})
     with pytest.raises(RequestError):
@@ -687,19 +711,24 @@ def test_global_sparse_k_runtime_policy_and_model_wiring(tmp_path: Path, monkeyp
     calls: dict = {}
     _install_fake_glimmer_modules(monkeypatch, calls)
 
-    rt = Runtime.load(bundle, global_kv="q4_0", global_sparse_k=4096)
+    rt = Runtime.load(bundle, global_kv="q4_0", global_sparse_k=4096, ane_prefill="on")
     assert calls["load_glimmer"]["global_sparse_k"] == 4096
+    assert calls["load_glimmer"]["ane_prefill"] == "on"
     assert rt.model.global_sparse_k == 4096
+    assert rt.model.ane_prefill == "on"
 
     with pytest.raises(ValueError, match="global-sparse-k"):
         Runtime.load(bundle, global_sparse_k=-1)
+    with pytest.raises(ValueError, match="ane-prefill"):
+        Runtime.load(bundle, ane_prefill="invalid")
 
     p = argparse.ArgumentParser()
     add_serve_args(p)
-    args = p.parse_args([str(bundle), "--no-warmup", "--global-sparse-k", "8192"])
+    args = p.parse_args([str(bundle), "--no-warmup", "--global-sparse-k", "8192", "--ane-prefill", "off"])
     eng = Engine(args)
     try:
         assert calls["load_glimmer"]["global_sparse_k"] == 8192
+        assert calls["load_glimmer"]["ane_prefill"] == "off"
     finally:
         eng.close()
 

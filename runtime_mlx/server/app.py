@@ -807,6 +807,12 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
         metavar="N",
         help="Muse Glimmer 1.5 global sparse token budget above 16K context (default: 0 for exact dense)",
     )
+    p.add_argument(
+        "--ane-prefill",
+        choices=("auto", "on", "off"),
+        default=None,
+        help="Muse Glimmer 1.5 Apple Neural Engine FFN split prefill mode (auto, on, or off)",
+    )
     p.add_argument("--max-batch", type=int, default=32, help="max concurrent batched Inkling MLX requests (default 32; 1 = single-stream)")
     p.add_argument("--prefill-step", type=int, default=512, help="tokens per interleaved prefill quantum in batched mode (default 512)")
     p.add_argument("--dspark-max-batch", type=int, default=4, help="load-adaptive DSpark cutoff in batched mode (default 4)")

@@ -89,6 +89,12 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
         metavar="N",
         help="Muse Glimmer 1.5 global sparse token budget above 16K context (default: 0 for exact dense)",
     )
+    parser.add_argument(
+        "--ane-prefill",
+        choices=("auto", "on", "off"),
+        default=None,
+        help="Muse Glimmer 1.5 Apple Neural Engine FFN split prefill mode (auto, on, or off)",
+    )
     parser.add_argument("--system", default=None, help="optional system message")
     parser.add_argument(
         "--thinking",
@@ -147,6 +153,7 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
         codec=getattr(args, "codec", "full"),
         global_kv=getattr(args, "global_kv", None),
         global_sparse_k=getattr(args, "global_sparse_k", None),
+        ane_prefill=getattr(args, "ane_prefill", None),
         **qwen4_load_kwargs(args),
         **mistral5_load_kwargs(args),
     )
