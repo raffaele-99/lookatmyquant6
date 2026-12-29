@@ -10,6 +10,7 @@ import ctypes
 import hashlib
 import os
 import weakref
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -92,6 +93,7 @@ class Q4MoESideDesc(ctypes.Structure):
         ("kname_t1", ctypes.c_char_p),
         ("kname_grp", ctypes.c_char_p),
         ("kname_plan", ctypes.c_char_p),
+        ("file_backed", ctypes.c_uint32),
     ]
 
 
@@ -606,6 +608,31 @@ class Q4DF2SyncProposeArgs(ctypes.Structure):
 _Q4_LIB: ctypes.CDLL | None = None
 
 
+@lru_cache(maxsize=1)
+def _mlx_queue_reader():
+    """Build against the installed MLX wheel, falling back to MLX-only residency on older wheels."""
+    root = Path(mx.__file__).resolve().parent
+    inc = root / "include"
+    metal_device = inc / "mlx/backend/metal/device.h"
+    if not metal_device.is_file() or not (inc / "metal_cpp").is_dir():
+        return None
+    try:
+        path = compile_objc_dylib(
+            "qwen4_prefill", [QWEN4_NATIVE_DIR / "qwen4_prefill.mm"],
+            headers=[metal_device, inc / "mlx/version.h", inc / "mlx/stream.h"],
+            include_dirs=[inc, inc / "metal_cpp"],
+            extra_flags=["-DNDEBUG", f"-L{root / 'lib'}", "-lmlx"],
+        )
+        if path is None:
+            return None
+        read_queue = ctypes.CDLL(str(path)).q4_mlx_command_queue
+    except (AttributeError, OSError, RuntimeError):
+        return None
+    read_queue.argtypes = []
+    read_queue.restype = ctypes.c_void_p
+    return read_queue
+
+
 def _load_q4_metal_lib() -> ctypes.CDLL | None:
     global _Q4_LIB
     if _Q4_LIB is not None:
@@ -746,6 +773,10 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_clear_dynamic_maps.restype = None
     lib.q4_engine_suspend_residency.argtypes = [vp]
     lib.q4_engine_suspend_residency.restype = None
+    lib.q4_engine_set_prefill_queue.argtypes = [vp, vp]
+    lib.q4_engine_set_prefill_queue.restype = ctypes.c_int
+    lib.q4_engine_unbind_mtp.argtypes = [vp]
+    lib.q4_engine_unbind_mtp.restype = None
     lib.q4_engine_set_embed_residency.argtypes = [vp, ctypes.c_uint32]
     lib.q4_engine_set_embed_residency.restype = ctypes.c_int
     lib.q4_engine_sample_io_logits.argtypes = [
@@ -996,7 +1027,6 @@ class Qwen4NativeEngine:
         self._profile_detailed = False
         self.last_forward_profile: dict[str, Any] | None = None
         self._full_lm_bound: bool = True
-        self._mtp_bound_id: int = 0
         self._mtp_draft_v: int = 0
         self._mtp_rotary: Any = None
         self._mtp_prompt_cands_key: tuple[int, int] | None = None
@@ -1056,6 +1086,8 @@ class Qwen4NativeEngine:
         if self._handle and self.lib is not None:
             self.lib.q4_engine_destroy(self._handle)
             self._handle = 0
+            self._keep_alive.clear()
+            self._mtp_keep_alive.clear()
 
     def __del__(self) -> None:
         self.close()
@@ -1092,6 +1124,19 @@ class Qwen4NativeEngine:
         self._last_mtp_key = None
         self._last_df2_key = None
         self._last_rope_key = None
+
+    def set_prefill_queue(self, active: bool) -> bool:
+        """Attach clean slabs to the active MLX queue for the duration of a long prefill."""
+        if not self._handle:
+            return False
+        queue = None
+        if active:
+            reader = _mlx_queue_reader()
+            if reader is None:
+                return False
+            mx.synchronize()
+            queue = reader()
+        return bool(self.lib.q4_engine_set_prefill_queue(self._handle, queue))
 
     def prepare_embeddings(self, capacity: int) -> None:
         """Avoid pinning the entire mapped BF16 table beside a large KV cache."""
@@ -1217,13 +1262,24 @@ class Qwen4NativeEngine:
             ka_dst.append(c)
             luts_arr[i] = mx_ptr_view(c)
 
-        mx.eval(side.codes, side.scales, side.exp_fid, side._kern_fid, side.exp_code_off, side.exp_scale_off)
-        ka_dst.extend([side.codes, side.scales, side.exp_fid, side._kern_fid, side.exp_code_off, side.exp_scale_off])
+        metadata = (side.exp_fid, side._kern_fid, side.exp_code_off, side.exp_scale_off)
+        mx.eval(*metadata)
+        ka_dst.extend(metadata)
+        file_backed = hasattr(side, "native_views")
+        if file_backed:
+            codes, scales = side.native_views()
+            code_view = LamqPtrView(codes.ctypes.data, codes.nbytes)
+            scale_view = LamqPtrView(scales.ctypes.data, scales.nbytes)
+        else:
+            codes, scales = side.codes, side.scales
+            mx.eval(codes, scales)
+            code_view, scale_view = mx_ptr_view(codes), mx_ptr_view(scales)
+        ka_dst.extend((codes, scales))
 
         if f456_mask != 0:
             return Q4MoESideDesc(
-                mx_ptr_view(side.codes),
-                mx_ptr_view(side.scales),
+                code_view,
+                scale_view,
                 mx_ptr_view(side.exp_fid),
                 mx_ptr_view(side._kern_fid),
                 mx_ptr_view(side.exp_code_off),
@@ -1233,7 +1289,7 @@ class Qwen4NativeEngine:
                 int(side.n_cols),
                 4, 128, 4, 128, 64,
                 int(f456_mask),
-                None, None, None,
+                None, None, None, file_backed,
             )
 
         # Fallback: exact UnifiedMoESide kernel for periodic / legacy / synthetic formats!
@@ -1284,8 +1340,8 @@ class Qwen4NativeEngine:
             self._compile_extra(name_p, src_p)
 
         return Q4MoESideDesc(
-            mx_ptr_view(side.codes),
-            mx_ptr_view(side.scales),
+            code_view,
+            scale_view,
             mx_ptr_view(side.exp_fid),
             mx_ptr_view(side._kern_fid),
             mx_ptr_view(side.exp_code_off),
@@ -1302,6 +1358,7 @@ class Qwen4NativeEngine:
             self._keep_str(name_t1),
             self._keep_str(name_g),
             self._keep_str(name_p) if name_p else None,
+            file_backed,
         )
 
     def _build_split_layer_desc(
@@ -3325,7 +3382,7 @@ class Qwen4NativeEngine:
     # ------------------------------------------------------------------
     def bind_mtp(self, drafter: Any) -> bool:
         """Zero-copy bind a `Qwen4NativeMTPMLX` drafter onto this Metal 4 engine."""
-        if self._mtp_bound_id == id(drafter):
+        if self._mtp_weak is not None and self._mtp_weak() is drafter:
             return True
         lyr = drafter.layer
         if lyr._kv_idx_w is None or not lyr.mlp._fast_moe or lyr.mlp._gu_side.has_nvfp4 or lyr.mlp._dn_side.has_nvfp4:
@@ -3456,6 +3513,9 @@ class Qwen4NativeEngine:
         )
         rc = self.lib.q4_engine_bind_mtp(self._handle, ctypes.byref(mdesc))
         if rc != 0:
+            self.lib.q4_engine_unbind_mtp(self._handle)
+            self._mtp_weak = None
+            self._mtp_keep_alive.clear()
             return False
         self.lib.q4_engine_save_archive(self._handle)
         if self._df2_weak is not None and self._df2_weak() is None:
@@ -3463,7 +3523,6 @@ class Qwen4NativeEngine:
             self._df2_bound_id = 0
         self._mtp_keep_alive = ka
         self._mtp_weak = weakref.ref(drafter)
-        self._mtp_bound_id = id(drafter)
         self._mtp_draft_v = (int(lm._fast_groups[0]["bucket"]["m"]) + int(d_rows) + int(d_tail_rows)) if (d_mats > 0 or d_tail_mats > 0) else int(lm.V)
         self._mtp_rotary = drafter.rotary
         return True
@@ -4720,8 +4779,9 @@ class Qwen4NativeEngine:
             raise RuntimeError(f"q4_engine_bind_dflash2 failed (rc={rc}): {err.value.decode('utf-8', 'replace')}")
         self.lib.q4_engine_save_archive(self._handle)
         if self._mtp_weak is not None and self._mtp_weak() is None:
+            self.lib.q4_engine_unbind_mtp(self._handle)
             self._mtp_keep_alive.clear()
-            self._mtp_bound_id = 0
+            self._mtp_weak = None
         self._df2_keep_alive = ka
         self._df2_weak = weakref.ref(drafter)
         self._df2_bound_id = id(drafter)

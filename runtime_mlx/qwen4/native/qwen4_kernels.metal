@@ -3945,6 +3945,12 @@ kernel void q4_router_top8_plan_f456(
     }
 }
 
+// Safetensors code slabs have eight-byte alignment. Keep both reads naturally aligned.
+struct Q4CodeBlock { uint2 lo, hi; };
+inline uint4 q4_code_block(Q4CodeBlock block) {
+    return uint4(block.lo, block.hi);
+}
+
 // Gate and up projections use 32 lanes per row.
 // The single-slot path processes eight rows per SIMD group.
 kernel void q4_moe_gu_r2_t1(
@@ -3957,18 +3963,18 @@ kernel void q4_moe_gu_r2_t1(
     const uint r0 = (((tg & 15u) << 3u) + simd) * 8u;
     const uint4 uv = units[u];
     const uint eid = uv.x, sl0 = uv.z & 0xFFu;
-    const device uint4* ec4 = (const device uint4*)(codes + exp_code_off[eid]);
+    const device Q4CodeBlock* ec4 = (const device Q4CodeBlock*)(codes + exp_code_off[eid]);
     const device half* esc = scales + exp_scale_off[eid];
     const device half4* xp = (const device half4*)(x + (ulong)(sl0 >> 3u) * 2048u + lane * 64u);
     half4 xv[16];
     #pragma unroll
     for (uint q = 0u; q < 16u; ++q) xv[q] = xp[q];
     const uint w4_idx = 31u - lane;
-    uint4 w_cur = ec4[(ulong)r0 * 32u + w4_idx];
+    uint4 w_cur = q4_code_block(ec4[(ulong)r0 * 32u + w4_idx]);
     for (uint r = 0u; r < 8u; ++r) {
         const uint row = r0 + r;
         const uint4 w = w_cur;
-        if (r < 7u) w_cur = ec4[(ulong)(row + 1u) * 32u + w4_idx];
+        if (r < 7u) w_cur = q4_code_block(ec4[(ulong)(row + 1u) * 32u + w4_idx]);
         const uint next_word = simd_shuffle_up(w.x, 1u);
         const uint w4 = (lane == 0u) ? 0u : next_word;
         const float4 acc = q4_r2_dot64(F2, w, w4, xv);
@@ -4189,21 +4195,21 @@ kernel void q4_moe_gu_r4_t1(
     const uint r0 = (((tg & 15u) << 3u) + simd) * 8u;
     const uint4 uv = units[u];
     const uint eid = uv.x, sl0 = uv.z & 0xFFu;
-    const device uint4* ec4 = (const device uint4*)(codes + exp_code_off[eid]);
+    const device Q4CodeBlock* ec4 = (const device Q4CodeBlock*)(codes + exp_code_off[eid]);
     const device half* esc = scales + exp_scale_off[eid];
     const device half4* xp = (const device half4*)(x + (ulong)(sl0 >> 3u) * 2048u + lane * 64u);
     half4 xv[16];
     #pragma unroll
     for (uint q = 0u; q < 16u; ++q) xv[q] = xp[q];
     const uint w8_off = (31u - lane) * 2u;
-    const device uint4* p0 = ec4 + (ulong)r0 * 64u + w8_off;
-    uint4 nwa = p0[0], nwb = p0[1];
+    const device Q4CodeBlock* p0 = ec4 + (ulong)r0 * 64u + w8_off;
+    uint4 nwa = q4_code_block(p0[0]), nwb = q4_code_block(p0[1]);
     for (uint r = 0u; r < 8u; ++r) {
         const uint row = r0 + r;
         const uint4 wa = nwa, wb = nwb;
         if (r < 7u) {
-            const device uint4* pn = ec4 + (ulong)(row + 1u) * 64u + w8_off;
-            nwa = pn[0]; nwb = pn[1];
+            const device Q4CodeBlock* pn = ec4 + (ulong)(row + 1u) * 64u + w8_off;
+            nwa = q4_code_block(pn[0]); nwb = q4_code_block(pn[1]);
         }
         const uint next_word = simd_shuffle_up(wa.x, 1u);
         const uint w8 = (lane == 0u) ? 0u : next_word;
@@ -4241,18 +4247,18 @@ kernel void q4_moe_dn_r2_t1(
     const uint r0 = (((tg & 15u) << 5u) + (simd << 2u) + hw) * 4u;
     const uint4 uv = units[u];
     const uint eid = uv.x, sl0 = uv.z & 0xFFu;
-    const device uint4* ec4 = (const device uint4*)(codes + exp_code_off[eid]);
+    const device Q4CodeBlock* ec4 = (const device Q4CodeBlock*)(codes + exp_code_off[eid]);
     const device half* esc = scales + exp_scale_off[eid];
     const device half4* xp = (const device half4*)(x + (ulong)sl0 * 512u + hl * 64u);
     half4 xv[16];
     #pragma unroll
     for (uint q = 0u; q < 16u; ++q) xv[q] = xp[q];
     const uint w4_idx = 7u - hl;
-    uint4 w_cur = ec4[(ulong)r0 * 8u + w4_idx];
+    uint4 w_cur = q4_code_block(ec4[(ulong)r0 * 8u + w4_idx]);
     for (uint r = 0u; r < 4u; ++r) {
         const uint row = r0 + r;
         const uint4 w = w_cur;
-        if (r < 3u) w_cur = ec4[(ulong)(row + 1u) * 8u + w4_idx];
+        if (r < 3u) w_cur = q4_code_block(ec4[(ulong)(row + 1u) * 8u + w4_idx]);
         const uint next_word = simd_shuffle_up(w.x, 1u);
         const uint w4 = (hl == 0u) ? 0u : next_word;
         const float4 acc = q4_r2_dot64(F2, w, w4, xv);
@@ -4316,21 +4322,21 @@ kernel void q4_moe_dn_r4_t1(
     const uint r0 = (((tg & 15u) << 5u) + (simd << 2u) + hw) * 4u;
     const uint4 uv = units[u];
     const uint eid = uv.x, sl0 = uv.z & 0xFFu;
-    const device uint4* ec4 = (const device uint4*)(codes + exp_code_off[eid]);
+    const device Q4CodeBlock* ec4 = (const device Q4CodeBlock*)(codes + exp_code_off[eid]);
     const device half* esc = scales + exp_scale_off[eid];
     const device half4* xp = (const device half4*)(x + (ulong)sl0 * 512u + hl * 64u);
     half4 xv[16];
     #pragma unroll
     for (uint q = 0u; q < 16u; ++q) xv[q] = xp[q];
     const uint w8_off = (7u - hl) * 2u;
-    const device uint4* p0 = ec4 + (ulong)r0 * 16u + w8_off;
-    uint4 nwa = p0[0], nwb = p0[1];
+    const device Q4CodeBlock* p0 = ec4 + (ulong)r0 * 16u + w8_off;
+    uint4 nwa = q4_code_block(p0[0]), nwb = q4_code_block(p0[1]);
     for (uint r = 0u; r < 4u; ++r) {
         const uint row = r0 + r;
         const uint4 wa = nwa, wb = nwb;
         if (r < 3u) {
-            const device uint4* pn = ec4 + (ulong)(row + 1u) * 16u + w8_off;
-            nwa = pn[0]; nwb = pn[1];
+            const device Q4CodeBlock* pn = ec4 + (ulong)(row + 1u) * 16u + w8_off;
+            nwa = q4_code_block(pn[0]); nwb = q4_code_block(pn[1]);
         }
         const uint next_word = simd_shuffle_up(wa.x, 1u);
         const uint w8 = (hl == 0u) ? 0u : next_word;

@@ -40,6 +40,7 @@ from ..common.metal_ops import (
     swiglu_rht512_kernel as _q4_swiglu_rht512_k,
 )
 from ..common.topk import block_topk_indices, block_topk_width
+from .qsa_prefill import select_group_ids
 
 # Fused Qwen4 HC residual combine + next group-2048 RMSNorm in 1 Metal launch (exact bfloat16 parity)
 _QWEN4_HC_COMBINE_NORM_SRC = """
@@ -544,6 +545,7 @@ def _select_qsa_indices(
     budget: int,
     use_fused_score: bool,
     allow_argpartition: bool,
+    for_union: bool = False,
 ) -> tuple[mx.array, mx.array]:
     """Return group IDs and causal counts, or expand them to token IDs and a mask with offsets."""
     counts = mx.arange(start + t + 1, start + t + n + 1)[None, :, None]
@@ -584,6 +586,10 @@ def _select_qsa_indices(
                         output_dtypes=[mx.float32, mx.float32],
                     )
                     if bw_val > 0:
+                        # The paired SDPA kernel sorts the union by ID. It only needs the
+                        # exact set of groups, so avoid sorting two wide rows by score.
+                        if for_union and offsets is None and keep == 512 and width <= 65536 and bw_val in (4, 8, 16):
+                            return select_group_ids(scores, bmax_out, bw_val), counts
                         bmax = bmax_out
                         bmax_bw = bw_val
                 else:
@@ -779,7 +785,7 @@ def _qsa_sparse_sdpa_fast(
             group_ids, counts = _select_qsa_indices(
                 iq, groups_c, keys_f32_t, None,
                 b=1, t=t, n=n, length=length, start=start, end=end, gs=gs, budget=budget,
-                use_fused_score=use_fused_score, allow_argpartition=True,
+                use_fused_score=use_fused_score, allow_argpartition=True, for_union=True,
             )
             cur_keep = int(group_ids.shape[-1])
             if gids_parts and cur_keep != slab_keep:

@@ -45,6 +45,7 @@ from ..common.repack import (
 )
 from .kernels import _q4_moe_reduce_hc_combine_norm_k, _q4_rht2048_k, _q4_swiglu_rht512_k
 from .linear import FusedDenseStageMLX, _make_packed_linear, _packed_matvec_mx
+from .mapped_moe import MappedExperts, MappedMoESide
 from .split_moe import SplitExpertsMLX
 from .ops import (
     _block16_rht_in_mx,
@@ -161,6 +162,7 @@ class PackedQwen4MoEMLX:
         *,
         prefix: str | None = None,
         gpu_cache_bytes: int | None = None,
+        mapped: MappedExperts | None = None,
     ):
         self.layer_idx = layer_idx
         self.cfg = cfg
@@ -256,7 +258,7 @@ class PackedQwen4MoEMLX:
                 self._streamed_sides[side] = _StreamedMoESide(used[side], tables, side_fast_luts, width, n)
             for fmt in formats:
                 ep = f"exp.{side}.{fmt}."
-                d = {"codes": layer_tensors[ep + "codes"]}
+                d = {} if mapped is not None else {"codes": layer_tensors[ep + "codes"]}
                 if fmt == "nvfp4r":
                     d["block_scales"] = layer_tensors[ep + "block_scales"]
                     d["outer"] = layer_tensors[ep + "outer"]
@@ -265,7 +267,8 @@ class PackedQwen4MoEMLX:
                     else:
                         d["s_blk"] = layer_tensors[ep + "s_blk"].astype(mx.float32)
                 else:
-                    d["scales"] = layer_tensors[ep + "scales"]
+                    if mapped is None:
+                        d["scales"] = layer_tensors[ep + "scales"]
                     s_dict: dict[str, np.ndarray] = {}
                     if side == "dn":
                         s_in_np = unpack_signs_np(layer_tensors[ep + "s_in_bits"], self.I)
@@ -282,13 +285,14 @@ class PackedQwen4MoEMLX:
                             d["s_out"] = mx.array(s_out_np, dtype=mx.float32)
                     if will_build_fast and s_dict:
                         raw_signs_np[side][fmt] = s_dict
-                slabs[fmt] = d
+                if mapped is None:
+                    slabs[fmt] = d
 
         # Build zero-sync single-launch Metal 4 UnifiedMoESide for whole-RAM models (H%256==0, I%256==0)
         self._fast_moe = False
         self._split_experts = None
         if will_build_fast:
-            self._init_fast_mlx_moe(em, fast_luts, raw_signs_np)
+            self._init_fast_mlx_moe(em, fast_luts, raw_signs_np, mapped)
         elif self.is_split:
             mx.eval(self.gu_slabs, self.dn_slabs, self.gu_s_in, self.router_w)
             if self._streamed_sides and SplitExpertsMLX.supports(self, em):
@@ -306,13 +310,13 @@ class PackedQwen4MoEMLX:
         em: dict[str, Any],
         fast_luts: dict[str, mx.array],
         raw_signs_np: dict[str, dict[str, dict[str, np.ndarray]]],
+        mapped: MappedExperts | None = None,
     ) -> None:
         def _build_side(slabs_dict, signs_dict, luts, fmts, fmt_arr, slot_arr, m_dim, n_dim, has_s_in: bool):
             slabs_list = []
             nv_tup = None
             has_nv = "nvfp4r" in slabs_dict
-            for f in fmts:
-                sd = slabs_dict[f]
+            for f, sd in slabs_dict.items():
                 if f == "nvfp4r":
                     nv_tup = (sd["codes"].view(mx.uint32), sd["block_scales"], sd["outer"])
                 else:
@@ -346,14 +350,15 @@ class PackedQwen4MoEMLX:
                         s_in_np[e] = s_in_cache[f][loc]
 
             overrides = {f: table for f, table in luts.items() if table is not self.luts.get(f)}
-            side = UnifiedMoESide(
-                slabs_list,
-                mx.array(map_fid),
-                mx.array(map_loc),
-                m_dim, n_dim,
-                build_fast_luts(overrides, base=fast_luts) if overrides else fast_luts,
-                nvfp4_slab=nv_tup,
-            )
+            tables = build_fast_luts(overrides, base=fast_luts) if overrides else fast_luts
+            if mapped is not None:
+                side = MappedMoESide(
+                    mapped, "dn" if has_s_in else "gu", fmts, map_fid, map_loc, m_dim, n_dim, tables,
+                )
+            else:
+                side = UnifiedMoESide(
+                    slabs_list, mx.array(map_fid), mx.array(map_loc), m_dim, n_dim, tables, nvfp4_slab=nv_tup,
+                )
             s_out_mx = mx.array(s_out_np) if s_out_np is not None else None
             out_mask = mx.array(rotate_out) if s_out_np is not None and not rotate_out.all() else None
             s_in_mx = mx.array(s_in_np) if has_s_in else None

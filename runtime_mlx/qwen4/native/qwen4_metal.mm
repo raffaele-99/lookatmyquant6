@@ -675,6 +675,7 @@ struct Q4BoundDF2 {
 
 struct Q4NativeEngine {
     LamqMetalContext *ctx = nullptr;
+    id<MTLCommandQueue> prefill_queue = nil;
     bool model_bound = false;
     Q4BoundMTP mtp;
     Q4BoundDF2 df2;
@@ -811,7 +812,11 @@ struct Q4NativeEngine {
         reg->push_back(buf);
     }
     void release_drafter_bufs(std::vector<id<MTLBuffer>> &reg) {
-        for (id<MTLBuffer> b : reg) ctx->remove_resident_static(b);
+        for (id<MTLBuffer> b : reg) {
+            ctx->remove_resident_static(b);
+            ctx->remove_resident_file(b);
+        }
+        if (ctx->res_file_requested) ctx->flush_file_residency();
         reg.clear();
     }
 
@@ -1332,8 +1337,19 @@ struct Q4NativeEngine {
     }
 
     bool bind_moe_side(const Q4MoESideDesc &d, Q4BoundMoESide &b, bool fresh = false, std::vector<id<MTLBuffer>> *reg = nullptr) {
-        b.codes = wrap_opt(d.codes, fresh, reg);
-        b.scales = wrap_opt(d.scales, fresh, reg);
+        auto wrap_slab = [&](LamqPtrView v) {
+            if (!d.file_backed) return wrap_opt(v, fresh, reg);
+            if (!fresh) return ctx->wrap(v, false, true);
+            // Replaceable MTP mappings must never enter the target's static address cache.
+            auto r = ctx->wrap_fresh(v, false);
+            if (r.buf) {
+                ctx->ensure_resident_file(r.buf);
+                if (reg) reg->push_back(r.buf);
+            }
+            return r;
+        };
+        b.codes = wrap_slab(d.codes);
+        b.scales = wrap_slab(d.scales);
         b.exp_fid = wrap_opt(d.exp_fid, fresh, reg);
         b.kern_fid = wrap_opt(d.kern_fid, fresh, reg);
         b.exp_code_off = wrap_opt(d.exp_code_off, fresh, reg);
@@ -2297,6 +2313,7 @@ void q4_engine_destroy(Q4NativeEngine *eng) {
     if (!eng) return;
     @autoreleasepool {
         if (eng->ctx) {
+            q4_engine_set_prefill_queue(eng, nullptr);
             for (auto &bl : eng->layers) {
                 if (bl.split.pool_words.buf) eng->ctx->remove_resident_static(bl.split.pool_words.buf);
             }
@@ -4486,11 +4503,16 @@ int q4_engine_test_topk(
     }
 }
 
+void q4_engine_unbind_mtp(Q4NativeEngine *eng) {
+    if (!eng || !eng->ctx) return;
+    eng->release_drafter_bufs(eng->mtp_res_bufs);
+    eng->mtp = Q4BoundMTP{};
+}
+
 int q4_engine_bind_mtp(Q4NativeEngine *eng, const Q4MTPDesc *desc) {
     if (!eng || !eng->ctx || !eng->model_bound || !desc) return -1;
     @autoreleasepool {
-        eng->release_drafter_bufs(eng->mtp_res_bufs);
-        eng->mtp = Q4BoundMTP{};
+        q4_engine_unbind_mtp(eng);
         auto &bm = eng->mtp;
         auto *reg = &eng->mtp_res_bufs;
         bm.norm_emb = eng->wrap_opt(desc->norm_emb, true, reg);
@@ -5981,6 +6003,23 @@ void q4_engine_clear_dynamic_maps(Q4NativeEngine *eng) {
 
 void q4_engine_suspend_residency(Q4NativeEngine *eng) {
     if (eng && eng->ctx) eng->ctx->suspend_residency();
+}
+
+int q4_engine_set_prefill_queue(Q4NativeEngine *eng, void *queue) {
+    if (!eng || !eng->ctx || !eng->ctx->res_file_obj) return 0;
+    if (@available(macOS 26.0, *)) {
+        id<MTLResidencySet> files = (id<MTLResidencySet>)eng->ctx->res_file_obj;
+        id<MTLCommandQueue> next = (__bridge id<MTLCommandQueue>)queue;
+        if (next && next.device != eng->ctx->device) return 0;
+        if (eng->prefill_queue == next) return next != nil;
+        if (eng->prefill_queue) [eng->prefill_queue removeResidencySet:files];
+        eng->prefill_queue = next;
+        // The native queue is idle while MLX submits prefill. Keep the same file
+        // residency set on the queue that actually consumes the expert weights.
+        if (next) [next addResidencySet:files];
+        return next != nil;
+    }
+    return 0;
 }
 
 int q4_engine_set_embed_residency(Q4NativeEngine *eng, uint32_t enabled) {

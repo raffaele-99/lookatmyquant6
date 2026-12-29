@@ -75,7 +75,33 @@ def _make_packed_lin(
     tensors[pref + "s_in"] = mx.array(rng.choice([-1.0, 1.0], size=(n,)).astype(np.float32))
 
 
-def _build_full_geom_qwen4(root: Path, seed: int = 2026) -> Path:
+def _save_mapped_layer(path, tensors):
+    """Write the checkpoint's I32 layout with intervening ID arrays and offsets of 8 modulo 16."""
+    from runtime_mlx.common.safetensors_stream import ST_DTYPE_MAP
+
+    fields = {}
+    for name, value in tensors.items():
+        if name.startswith("exp.") and name.endswith(".codes"):
+            fields[name] = value.view(mx.int32)
+            fields[name.removesuffix("codes") + "eids"] = mx.arange(value.shape[0], dtype=mx.int32)
+        else:
+            fields[name] = value
+    fields = dict(sorted(fields.items(), key=lambda item: (ST_DTYPE_MAP[item[1].dtype][0], item[0])))
+    mx.eval(fields)
+    header, offset = {}, 0
+    for name, a in fields.items():
+        header[name] = dict(dtype=ST_DTYPE_MAP[a.dtype][0], shape=a.shape, data_offsets=[offset, offset + a.nbytes])
+        offset += a.nbytes
+    encoded = json.dumps(header).encode()
+    encoded += b" " * (-len(encoded) % 16)
+    with path.open("wb") as f:
+        f.write(len(encoded).to_bytes(8, "little"))
+        f.write(encoded)
+        for a in fields.values():
+            f.write(memoryview(np.ascontiguousarray(a.view(mx.uint8))))
+
+
+def _build_full_geom_qwen4(root: Path, seed: int = 2026, *, mapped=False) -> Path:
     """Build a 3-layer full-geometry Qwen4 (`H=2048, HC=4, E=256, I=512`, GDN+PLE+QSA, `budget=16`)."""
     rng = np.random.default_rng(seed)
     target_dir = root / "qwen4_full_geom"
@@ -267,7 +293,11 @@ def _build_full_geom_qwen4(root: Path, seed: int = 2026) -> Path:
         lt["exp.dn.rtr4.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(32, H)).astype(np.float32), dtype=mx.float16)
         lt["exp.dn.rtr4.s_in_bits"] = mx.array(_pack_signs_bits(rng.choice([-1, 1], size=(32, I)).astype(np.int8)))
 
-        mx.save_safetensors(str(target_dir / f"layer_{li:02d}_packed.safetensors"), lt)
+        path = target_dir / f"layer_{li:02d}_packed.safetensors"
+        if mapped:
+            _save_mapped_layer(path, lt)
+        else:
+            mx.save_safetensors(str(path), lt)
         (target_dir / f"layer_{li:02d}_meta.json").write_text(
             json.dumps({
                 "layer_idx": li,
@@ -316,7 +346,7 @@ def synth_model(tmp_path_factory):
     import shutil
 
     root = tmp_path_factory.mktemp("q4_native_metal")
-    p = _build_full_geom_qwen4(root)
+    p = _build_full_geom_qwen4(root, mapped=True)
     model = Qwen4MLXModel(p, kv_mode="q8_0")
     assert can_use_native_qwen4(model)
     try:
@@ -324,6 +354,129 @@ def synth_model(tmp_path_factory):
     finally:
         model.close()
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_mapped_experts_match_resident_prefill_and_native_decode(synth_model, monkeypatch):
+    """Exercise all six expert projections across residency changes and both native dispatch modes."""
+    from runtime_mlx.common.dense_stage import _has_mpp
+    from runtime_mlx.qwen4 import mapped_moe
+
+    if not _has_mpp() or not hasattr(mx, "from_dlpack"):
+        pytest.skip("Requires MPP and DLPack")
+    for layer in synth_model.layers:
+        for side in (layer.mlp._gu_side, layer.mlp._dn_side):
+            assert isinstance(side, mapped_moe.MappedMoESide)
+            assert all(lo % 16 == 8 for lo, _ in side.weights.ranges.values())
+            assert all(not v.flags.writeable for v in side.native_views())
+    with monkeypatch.context() as patch:
+        patch.setattr(mapped_moe, "_has_mpp", lambda: False)
+        resident = Qwen4MLXModel(synth_model.packed_dir, kv_mode="q8_0")
+    assert not resident._mapped_expert_bytes
+
+    def run(model):
+        cache = model.make_cache(max_seq=256)
+        engine = model._get_native_engine()
+        engine.suspend_residency()
+        logits, h = model.prefill(list(range(137)), cache)
+        result = [np.array(a.view(mx.uint8)) for a in (logits, h)]
+        for length in (1, 4, 8):
+            ids = np.arange(91, 91 + length, dtype=np.int64)[None, :]
+            outputs = engine.forward(ids, cache, return_hidden=True, return_wide_hidden=True)
+            result.extend(np.array(a.view(mx.uint8)) for a in outputs)
+        engine.clear_dynamic_maps()
+        return result
+
+    try:
+        for actual, expected in zip(run(synth_model), run(resident), strict=True):
+            np.testing.assert_array_equal(actual, expected)
+    finally:
+        resident.close()
+
+
+def test_mapped_model_close_drops_native_views(synth_model):
+    """Native Metal must stop using every slab before the last mapping is released."""
+    import weakref
+
+    if not synth_model._mapped_expert_bytes:
+        pytest.skip("Requires mapped experts")
+    model = Qwen4MLXModel(synth_model.packed_dir, kv_mode="q8_0")
+    try:
+        engine = model._get_native_engine()
+        engine.suspend_residency()
+        owners = [layer.mlp._gu_side.weights for layer in model.layers]
+        refs = [weakref.ref(owner.data) for owner in owners]
+        assert all(ref() is not None for ref in refs)
+    finally:
+        model.close()
+    assert all(owner.data is None for owner in owners)
+    assert all(ref() is None for ref in refs)
+    model.close()
+
+
+def test_mapped_prefill_keeps_logical_chunk_rounding(synth_model, monkeypatch):
+    """Compare automatic sparse batching with separate 1024-row reference passes."""
+    model = synth_model
+    if not model._mapped_expert_bytes:
+        pytest.skip("requires mapped experts")
+    ids = np.random.default_rng(71).integers(1, model.config.vocab_size, size=3072)
+    monkeypatch.setattr(model, "prefill_chunk_size", lambda *args: 1024)
+    batches = []
+    layer = model.layers[0]
+    original = layer.forward_pass1
+
+    def record(h, *args, **kwargs):
+        batches.append(h.shape[1])
+        return original(h, *args, **kwargs)
+
+    monkeypatch.setattr(layer, "forward_pass1", record)
+
+    def run(chunk):
+        cache = model.make_cache(max_seq=len(ids))
+        result = model.prefill(ids, cache, chunk=chunk)
+        return [*result, *cache.gdn_rec.values(), *cache.gdn_conv.values(), *cache.qsa_k_cmp.values(),
+                *cache.k_cache.values(), *cache.v_cache.values()]
+
+    paired = run(None)
+    assert batches == [1024, 2048]
+    batches.clear()
+    reference = run(1024)
+    assert batches == [1024, 1024, 1024]
+    for actual, expected in zip(paired, reference, strict=True):
+        assert mx.array_equal(actual, expected).item()
+
+
+def test_mapped_prefill_releases_active_queue_on_cancel(synth_model, monkeypatch):
+    """The long prefill scope must follow the caller's stream and detach on cancellation."""
+    from runtime_mlx.common.capacity import InferenceCancelled
+    from runtime_mlx.qwen4.native.native_decode import _mlx_queue_reader
+
+    if not synth_model._mapped_expert_bytes:
+        pytest.skip("Requires mapped experts")
+    reader = _mlx_queue_reader()
+    if reader is None:
+        pytest.skip("Requires the MLX Metal extension headers")
+    engine = synth_model._get_native_engine()
+    original = engine.set_prefill_queue
+    calls = []
+
+    def record(active):
+        result = original(active)
+        calls.append((active, result))
+        return result
+
+    monkeypatch.setattr(engine, "set_prefill_queue", record)
+    mx.synchronize()
+    default = reader()
+    assert default
+    with mx.stream(mx.new_stream(mx.gpu)):
+        assert reader() not in (None, default)
+        cache = synth_model.make_cache(max_seq=49152)
+        with pytest.raises(InferenceCancelled):
+            synth_model.prefill(np.zeros(49152, dtype=np.int32), cache, cancel_check=lambda: True)
+        assert cache.seen_tokens == 0
+        mx.synchronize()
+    assert calls == [(True, True), (False, False)]
+    assert reader() == default
 
 
 def test_mapped_embedding_residency_round_trip(synth_model: Qwen4MLXModel, monkeypatch):
@@ -654,7 +807,7 @@ def test_qwen4_native_spec_tree_dense_sparse_and_commit(synth_model: Qwen4MLXMod
         assert cos > 0.998, f"post-commit cos={cos} ({kv_mode}, {path_kind}, len={prompt_len})"
 
 
-def _build_synth_mtp_dir(root: Path, seed: int = 3030) -> Path:
+def _build_synth_mtp_dir(root: Path, seed: int = 3030, *, mapped=False) -> Path:
     rng = np.random.default_rng(seed)
     d = root / "qwen4_mtp_synth"
     d.mkdir(parents=True)
@@ -716,7 +869,10 @@ def _build_synth_mtp_dir(root: Path, seed: int = 3030) -> Path:
     lt["exp.dn.rtr3.codes"] = mx.array(rng.integers(0, 256, size=(64, H, (I * 3) // 8), dtype=np.uint8))
     lt["exp.dn.rtr3.scales"] = mx.array(rng.uniform(0.01, 0.03, size=(64, H)).astype(np.float32), dtype=mx.float16)
     lt["exp.dn.rtr3.s_in_bits"] = mx.array(_pack_signs_bits(rng.choice([-1, 1], size=(64, I)).astype(np.int8)))
-    mx.save_safetensors(str(d / "layer_00_packed.safetensors"), lt)
+    if mapped:
+        _save_mapped_layer(d / "layer_00_packed.safetensors", lt)
+    else:
+        mx.save_safetensors(str(d / "layer_00_packed.safetensors"), lt)
     mx.save_safetensors(str(d / "steering.safetensors"), steering)
     meta = {
         "format": "qwen4-mtp-1",
@@ -854,9 +1010,11 @@ def test_cached_mtp_suffix_keeps_checkpoint_and_final_row_on_same_path(synth_mod
         engine.clear_dynamic_maps()
 
 
-def test_qwen4_native_mtp_and_dflash2_and_drafter_switch(synth_model: Qwen4MLXModel, tmp_path: Path):
+def test_qwen4_native_mtp_and_dflash2_and_drafter_switch(synth_model: Qwen4MLXModel, tmp_path: Path, monkeypatch):
     """Verify 1-CB Native MTP, zero-MLX mtp_step_fast + anchor + mtp_sync_fast, AND switching to DFlash2 with ring wrap!"""
     import gc
+    import weakref
+    from runtime_mlx.qwen4 import mapped_moe
     from runtime_mlx.qwen4.mtp import load_qwen4_drafter_mlx
 
     m = synth_model
@@ -864,9 +1022,28 @@ def test_qwen4_native_mtp_and_dflash2_and_drafter_switch(synth_model: Qwen4MLXMo
     assert eng is not None
 
     # --- Part 1: Native MTP parity, zero-MLX step, bytes anchor rewind, fused sync ---
-    mtp_dir = _build_synth_mtp_dir(tmp_path)
+    mtp_dir = _build_synth_mtp_dir(tmp_path, mapped=True)
+    prompt = [5, 11, 42, 7, 19, 100, 200, 33]
+    tok0 = 17
+    if m._mapped_expert_bytes:
+        # Bind the resident reference first, then replace it with the exact same file mapped in place.
+        with monkeypatch.context() as patch:
+            patch.setattr(mapped_moe, "_has_mpp", lambda: False)
+            resident = load_qwen4_drafter_mlx(mtp_dir, m)
+        assert not resident._mapped_expert_bytes
+        assert resident._get_native_engine() is eng
+        rc = m.make_cache(max_seq=64)
+        rk = resident.make_cache(max_seq=64)
+        rk.start_streaming()
+        _, rh = m.prefill(prompt, rc, drafter=resident, d_kv=rk)
+        resident_logits = eng.mtp_step_fast(tok0, rh, rk, logits_mode=1)[0].copy()
+        eng.clear_dynamic_maps()
+        del resident, rc, rk, rh
+
     mtp = load_qwen4_drafter_mlx(mtp_dir, m)
     assert mtp._get_native_engine() is eng
+    if m._mapped_expert_bytes:
+        mapped_data = weakref.ref(mtp.layer.mlp._gu_side.weights.data)
 
     c_ref = m.make_cache(max_seq=64)
     c_nat = m.make_cache(max_seq=64)
@@ -875,13 +1052,11 @@ def test_qwen4_native_mtp_and_dflash2_and_drafter_switch(synth_model: Qwen4MLXMo
     dk_ref.start_streaming()
     dk_nat.start_streaming()
 
-    prompt = [5, 11, 42, 7, 19, 100, 200, 33]
     _, h_ref = m.prefill(prompt, c_ref, drafter=mtp, d_kv=dk_ref)
     _, h_nat = m.prefill(prompt, c_nat, drafter=mtp, d_kv=dk_nat)
     mx.eval(h_ref, h_nat)
 
     # Run 2 chained MTP steps via MLX reference vs zero-MLX mtp_step_fast + bytes mark_anchor/truncate!
-    tok0 = 17
     emb0 = m.embed.lookup_np(np.array([[tok0]], dtype=np.int64))
     saved_deng = mtp._native_engine
     mtp._native_engine = None
@@ -897,6 +1072,8 @@ def test_qwen4_native_mtp_and_dflash2_and_drafter_switch(synth_model: Qwen4MLXMo
         mtp._native_engine = saved_deng
 
     lg_n0, top2_0 = eng.mtp_step_fast(tok0, h_nat, dk_nat, logits_mode=1)
+    if m._mapped_expert_bytes:
+        np.testing.assert_array_equal(lg_n0, resident_logits)
     dk_nat.mark_anchor()
     assert isinstance(dk_nat._anchor[1], bytes)  # 0.3 us raw bytes snapshot!
     assert top2_0[0] == tok1
@@ -927,6 +1104,8 @@ def test_qwen4_native_mtp_and_dflash2_and_drafter_switch(synth_model: Qwen4MLXMo
     df2_dir = _build_synth_df2_dir(tmp_path)
     df2 = load_qwen4_drafter_mlx(df2_dir, m)
     assert df2._get_native_engine(m) is eng
+    if m._mapped_expert_bytes:
+        assert mapped_data() is None
 
     c_df_ref = m.make_cache(max_seq=64)
     c_df_nat = m.make_cache(max_seq=64)

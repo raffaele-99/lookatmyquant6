@@ -59,6 +59,7 @@ typedef struct {
     const char *kname_t1;
     const char *kname_grp;
     const char *kname_plan;
+    uint32_t file_backed;
 } Q4MoESideDesc;
 
 typedef struct {
@@ -619,6 +620,8 @@ int q4_engine_df2_propose(Q4NativeEngine *eng, const Q4DF2CacheDesc *cache, Q4DF
 int q4_engine_df2_sync_propose(Q4NativeEngine *eng, const Q4CacheDesc *target_cache, const Q4DF2CacheDesc *df2_cache, Q4DF2SyncProposeArgs *args);
 void q4_engine_clear_dynamic_maps(Q4NativeEngine *eng);
 void q4_engine_suspend_residency(Q4NativeEngine *eng);
+int q4_engine_set_prefill_queue(Q4NativeEngine *eng, void *queue);
+void q4_engine_unbind_mtp(Q4NativeEngine *eng);
 int q4_engine_set_embed_residency(Q4NativeEngine *eng, uint32_t enabled);
 
 /* Exact GPU sampling & Leviathan verification directly on eng->io_buf (zero MLX logits transfer!) */

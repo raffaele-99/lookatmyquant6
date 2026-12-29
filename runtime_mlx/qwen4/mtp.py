@@ -17,6 +17,7 @@ from ..common.repack import RepackedQLinearMLX, repacked_matmul
 from .cache import Qwen4CacheMLX, _Qwen4RotaryMLX, _pad_capacity, _write_ring
 from .drafter import Qwen4DrafterMLX
 from .layers import Qwen4DecoderLayerMLX, Qwen4GatedResidualMLX
+from .mapped_moe import load_layer_tensors
 from .ops import _steering_linear, qwen4_rms_norm_mx
 
 
@@ -93,8 +94,9 @@ def _default_mtp_kv_mode(cfg, kv_mode: str | None = None) -> str:
 class Qwen4NativeMTPCacheMLX(Qwen4CacheMLX):
     """One full-attention layer. Slot zero holds the second prompt token."""
 
-    def __init__(self, cfg, max_seq=2048, kv_mode: str | None = None):
+    def __init__(self, cfg, max_seq=2048, kv_mode: str | None = None, *, mapped_expert_bytes: int = 0):
         super().__init__(cfg, max_seq=max_seq, kv_mode=_default_mtp_kv_mode(cfg, kv_mode))
+        self.mapped_expert_bytes = mapped_expert_bytes
 
     def clear(self):
         super().clear()
@@ -240,7 +242,8 @@ class Qwen4NativeMTPMLX:
 
         luts = mx.load(str(directory / "luts.safetensors"))
         fast_luts = build_fast_luts({k: v.astype(mx.float16) for k, v in luts.items() if is_rtr_fmt(k)})
-        packed = mx.load(str(directory / "layer_00_packed.safetensors"))
+        packed, mapped = load_layer_tensors(directory / "layer_00_packed.safetensors", meta)
+        self._mapped_expert_bytes = mapped.nbytes if mapped is not None else 0
         steering = mx.load(str(directory / "steering.safetensors"))
         # The packer stores BF16 steering rows as FP16 when the conversion is lossless.
         for key, dtype in meta.get("steering_dtypes", {}).items():
@@ -254,7 +257,7 @@ class Qwen4NativeMTPMLX:
         self._fc_bits: int = 8
         self._kv_idx_q4: RepackedQLinearMLX | None = None
         self.layer = Qwen4DecoderLayerMLX(0, packed, meta, steering, luts, fast_luts, self.config,
-                                          prefix="mtp.layers.0")
+                                          prefix="mtp.layers.0", mapped=mapped)
         self.final_mixer = Qwen4GatedResidualMLX("mtp.hyper_connection_mixer", None, None, None, steering,
                                                 luts, fast_luts, self.config, use_combine=False)
         # Repack drafter-only dense linears to native MLX Q6 by default (preserves Q8 acceptance
@@ -333,7 +336,9 @@ class Qwen4NativeMTPMLX:
             self._kv_idx_q4 = RepackedQLinearMLX(wq, sc, bi, q_bits, int(kvi.shape[0]), int(kvi.shape[1]))
 
     def make_cache(self, max_seq=2048, kv_mode: str | None = None):
-        return Qwen4NativeMTPCacheMLX(self.config, max_seq, kv_mode=kv_mode or self.kv_mode)
+        return Qwen4NativeMTPCacheMLX(
+            self.config, max_seq, kv_mode=kv_mode or self.kv_mode, mapped_expert_bytes=self._mapped_expert_bytes,
+        )
 
     def _get_native_engine(self):
         if not self._native_checked:

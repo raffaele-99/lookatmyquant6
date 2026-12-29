@@ -43,6 +43,14 @@ void LamqMetalContext::ensure_resident_file(id<MTLBuffer> buf) {
     }
 }
 
+void LamqMetalContext::remove_resident_file(id<MTLBuffer> buf) {
+    if (!buf || !res_file_seen.erase((__bridge const void *)buf)) return;
+    if (@available(macOS 26.0, *)) {
+        [(id<MTLResidencySet>)res_file_obj removeAllocation:buf];
+        res_file_dirty = true;
+    }
+}
+
 void LamqMetalContext::flush_file_residency() {
     if (!res_file_dirty) return;
     if (@available(macOS 26.0, *)) {
