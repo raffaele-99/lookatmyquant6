@@ -1,23 +1,42 @@
-"""Hybrid KV cache for Muse Glimmer 1.5 (39 SWA-2048 BF16 rings + 13 global NoPE BF16/Q8/Q4)."""
+"""Hybrid KV cache with fixed SWA rings and dense or compressed global storage."""
 from __future__ import annotations
 
 import itertools
-from typing import Any, Callable
+from collections.abc import Iterator
+from typing import Any, Callable, NamedTuple
 
 import mlx.core as mx
+import numpy as np
 
+from ..common.kv_tans import (
+    E8_LANE_MAX_W,
+    build_tans_tables,
+    calib_indices,
+    compact_staged_u16,
+    ec_e8_encode_kernel,
+    ec_e8_gather_decode_kernel,
+    fit_ridge_oof_2fold,
+    fp8_e8m0_to_f32_mx,
+    nearest_e8_np,
+    pack_fp8_e4m3_e8m0,
+    quantize_freqs_kl,
+)
 from .config import GlimmerConfig
 
-GLIMMER_KV_MODES = ("bf16", "q8_0", "q4_0")
+GLIMMER_KV_MODES = ("bf16", "q8_0", "q4_0", "sympq_e8")
 _GLOBAL_KV_GROUP_SIZE = 32
 _KV_CAP_ALIGN = 64
 _SWA_ROLLBACK_MAX_STEP = 64
 _SWA_ROLLBACK_HISTORY_LIMIT = 4
 _CACHE_UID_GEN = itertools.count(1)
+_SINK = 32
+_FLUSH_TRIGGER = 4096
+_FLUSH_BLOCK = 2048
+_TensorSpec = tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]
 
 
 def normalize_glimmer_kv_mode(kv_mode: str | None) -> str:
-    """Normalize a global KV mode string to `'bf16'`, `'q8_0'`, or `'q4_0'`."""
+    """Return the canonical global KV mode."""
     if kv_mode is None or not str(kv_mode).strip():
         return "q8_0"
     raw = str(kv_mode).strip().lower()
@@ -34,6 +53,10 @@ def normalize_glimmer_kv_mode(kv_mode: str | None) -> str:
         "q4_0": "q4_0",
         "4": "q4_0",
         "int4": "q4_0",
+        "sympq_e8": "sympq_e8",
+        "sympq": "sympq_e8",
+        "sympq-e8": "sympq_e8",
+        "e8": "sympq_e8",
     }
     if raw not in aliases:
         raise ValueError(f"Unsupported Glimmer KV mode {kv_mode!r}; expected one of {GLIMMER_KV_MODES}")
@@ -72,14 +95,293 @@ def create_causal_mask(
     return mask
 
 
+class _E8Block(NamedTuple):
+    """One independent flush. Offsets point into this block, not the complete sequence."""
+
+    base: mx.array
+    relative: mx.array
+    states: mx.array
+    lengths: mx.array
+    packed: mx.array
+    cosets: mx.array
+
+    def prefix(self, n: int) -> _E8Block:
+        # Keep the encoded prefix verbatim. Requantising a partial block would change retained tokens.
+        words = int(mx.sum(self.lengths[:n].astype(mx.uint32)).item())
+        return _E8Block(
+            self.base[: (n + 31) // 32], self.relative[:n], self.states[:n],
+            self.lengths[:n], self.packed[:words], self.cosets[:n],
+        )
+
+
+class _E8Codec(NamedTuple):
+    """One calibrated pair of orthogonal transforms and eight tANS tables per global layer."""
+
+    mu_k: mx.array
+    mu_v: mx.array
+    t_k: mx.array
+    t_v: mx.array
+    deltas: mx.array
+    dec_lut: mx.array
+    enc_next: mx.array
+    enc_meta: mx.array
+    w_v: mx.array | None
+
+    @classmethod
+    def calibrate(cls, rows: mx.array) -> _E8Codec:
+        # Each token has two 256-channel halves. Each half uses four 64-channel entropy models.
+        sample = rows[mx.array(calib_indices(rows.shape[0]))]
+        k, v = np.split(np.asarray(fp8_e8m0_to_f32_mx(sample[:, :512], sample[:, 512:])), 2, axis=1)
+        tables = []
+
+        def fit(residual: np.ndarray, step: float) -> tuple[np.ndarray, np.ndarray]:
+            r = residual.astype(np.float64)
+            _, axes = np.linalg.eigh(r.T @ r)
+            axes = axes[:, ::-1].astype(np.float32)
+            codes, _, points = nearest_e8_np(((residual @ axes) / step).reshape(-1, 32, 8))
+            # Short calibration runs leave entire PCA buckets empty. Estimate their entropy before rotation instead.
+            if len(r) < r.shape[1]:
+                codes, _, _ = nearest_e8_np((residual / step).reshape(-1, 32, 8))
+            for bucket in np.split(codes, 4, axis=1):
+                syms = np.where(np.abs(bucket) <= 15, bucket + 15, 31)
+                counts = np.bincount(syms.ravel(), minlength=32) + 1
+                # Bound an escape to five tANS bits plus twelve literal bits, even after a distribution shift.
+                counts[31] = max(counts[31], counts.sum() // 29 + 1)
+                tables.append(build_tans_tables(quantize_freqs_kl(counts)))
+            return axes, points.reshape(-1, 256)
+
+        mu_k, mu_v = k.mean(axis=0), v.mean(axis=0)
+        dk = max(1e-5, 0.14 * float(np.std(k - mu_k)))
+        dv = max(1e-5, 0.24 * float(np.std(v - mu_v)))
+        t_k, points = fit(k - mu_k, dk)
+        weights, oof = fit_ridge_oof_2fold((points * dk) @ t_k.T + mu_k, v)
+        w_v = None
+        if np.mean((v - oof) ** 2) < 0.78 * np.mean((v - mu_v) ** 2):
+            w_v = mx.array(weights[:-1], mx.bfloat16)
+            mu_v = weights[-1]
+            v = v - k @ weights[:-1]
+        t_v, _ = fit(v - mu_v, dv)
+        return cls(
+            mx.array(mu_k), mx.array(mu_v), mx.array(t_k, mx.bfloat16), mx.array(t_v, mx.bfloat16),
+            mx.array([dk, dv], mx.float32),
+            *(mx.array(np.concatenate([t[key] for t in tables])) for key in ("dec_packed", "enc_next", "enc_meta")),
+            w_v,
+        )
+
+    def encode(self, rows: mx.array) -> _E8Block:
+        n = rows.shape[0]
+        k, v = mx.split(fp8_e8m0_to_f32_mx(rows[:, :512], rows[:, 512:]), 2, axis=1)
+        if self.w_v is not None:
+            v = v - k.astype(mx.bfloat16) @ self.w_v
+        y_k = (k - self.mu_k).astype(mx.bfloat16) @ self.t_k
+        y_v = (v - self.mu_v).astype(mx.bfloat16) @ self.t_v
+        y = mx.concatenate((y_k, y_v), axis=1).astype(mx.float32)
+        states, lengths, staged, cosets = ec_e8_encode_kernel()(
+            inputs=[y, 1.0 / self.deltas, self.enc_next, self.enc_meta],
+            grid=(n * 4, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(n, 4), (n, 4), (n, 4, E8_LANE_MAX_W), (n, 4)],
+            output_dtypes=[mx.uint16, mx.uint8, mx.uint16, mx.uint16],
+        )
+        packed, offsets = compact_staged_u16(staged, lengths)
+        starts = offsets.reshape(-1, 32, 4)[:, :, 0]
+        base = mx.contiguous(starts[:, 0])
+        relative = (starts - starts[:, :1]).reshape(-1).astype(mx.uint16)
+        block = _E8Block(base, relative, states, lengths, packed, cosets)
+        mx.eval(*block)
+        return block
+
+    def decode(self, block: _E8Block, start: int, end: int) -> tuple[mx.array, mx.array]:
+        n = end - start
+        ids = mx.arange(start, end, dtype=mx.uint32)
+        y = ec_e8_gather_decode_kernel()(
+            inputs=[ids, self.dec_lut, *block, self.deltas],
+            grid=(((n + 31) // 32) * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(n, 512)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        k = (y[:, :256] @ self.t_k.T + self.mu_k).astype(mx.bfloat16)
+        v = y[:, 256:] @ self.t_v.T + self.mu_v
+        if self.w_v is not None:
+            v = v + k @ self.w_v
+        return k, v.astype(mx.bfloat16)
+
+
+def _check_flush(trigger: int, block: int) -> None:
+    if not 0 < block <= trigger or block % 32:
+        raise ValueError("SympQ flush block must be a positive multiple of 32 no larger than the trigger")
+
+
+class GlimmerSympQE8Layer:
+    """One global layer with a 32-token FP8 sink, immutable E8 blocks and a bounded FP8 tail."""
+
+    def __init__(
+        self,
+        cfg: GlimmerConfig,
+        *,
+        flush_trigger: int = _FLUSH_TRIGGER,
+        flush_block: int = _FLUSH_BLOCK,
+    ) -> None:
+        _check_flush(flush_trigger, flush_block)
+        self.n_kv = cfg.num_key_value_heads
+        self.hd = cfg.head_dim
+        self.d_kv = self.n_kv * self.hd
+        if self.d_kv > 256:
+            raise ValueError("Glimmer SympQ-E8 requires at most 256 flattened KV channels")
+        self.flush_trigger = flush_trigger
+        self.flush_block = flush_block
+        self._codec: _E8Codec | None = None
+        self._blocks: list[_E8Block] = []
+        self.n_e8 = 0
+        # Four E8M0 scales follow 512 E4M3 codes in each row.
+        self._fp8 = mx.zeros((_SINK + flush_trigger, 516), dtype=mx.uint8)
+        self._used = 0
+
+    def __len__(self) -> int:
+        return self.n_e8 + self._used
+
+    @property
+    def tail_len(self) -> int:
+        return max(0, self._used - _SINK)
+
+    def append(self, k: mx.array, v: mx.array) -> None:
+        """Append one sequence in head-major order without staging a full-length FP8 copy."""
+        if k.ndim != 4 or k.shape != v.shape or k.shape != (1, self.n_kv, k.shape[2], self.hd):
+            raise ValueError("Glimmer SympQ-E8 expects matching [1, n_kv, tokens, head_dim] arrays")
+        pos = 0
+        while pos < k.shape[2]:
+            count = min(self._fp8.shape[0] - self._used, k.shape[2] - pos)
+            halves = []
+            for x in (k, v):
+                flat = x[0, :, pos : pos + count].transpose(1, 0, 2).reshape(count, self.d_kv)
+                if self.d_kv < 256:
+                    flat = mx.pad(flat, [(0, 0), (0, 256 - self.d_kv)])
+                halves.append(flat)
+            codes, scales = pack_fp8_e4m3_e8m0(mx.concatenate(halves, axis=1))
+            self._fp8[self._used : self._used + count] = mx.concatenate((codes, scales), axis=1)
+            self._used += count
+            pos += count
+            if self.tail_len == self.flush_trigger:
+                if self._codec is None:
+                    self._codec = _E8Codec.calibrate(self._fp8[_SINK:])
+                stop = _SINK + self.flush_block
+                self._blocks.append(self._codec.encode(self._fp8[_SINK:stop]))
+                self.n_e8 += self.flush_block
+                self._used -= self.flush_block
+                if self.tail_len:
+                    self._fp8[_SINK : self._used] = self._fp8[stop:]
+
+    def iter_kv_tiles(self, tile_size: int = 512) -> Iterator[tuple[mx.array, mx.array, int, int]]:
+        """Yield chronological BF16 tiles and their absolute half-open token spans."""
+        if tile_size <= 0:
+            raise ValueError("tile_size must be positive")
+
+        def heads(x: mx.array) -> mx.array:
+            return x[:, : self.d_kv].reshape(1, -1, self.n_kv, self.hd).transpose(0, 2, 1, 3)
+
+        def fp8_tiles(start: int, end: int, offset: int):
+            for a in range(start, end, tile_size):
+                b = min(a + tile_size, end)
+                rows = self._fp8[a:b]
+                kv = fp8_e8m0_to_f32_mx(rows[:, :512], rows[:, 512:]).astype(mx.bfloat16)
+                yield heads(kv[:, :256]), heads(kv[:, 256:]), offset + a, offset + b
+
+        yield from fp8_tiles(0, min(self._used, _SINK), 0)
+        offset = _SINK
+        for block in self._blocks:
+            assert self._codec is not None
+            n = block.lengths.shape[0]
+            for a in range(0, n, tile_size):
+                b = min(a + tile_size, n)
+                k, v = self._codec.decode(block, a, b)
+                yield heads(k), heads(v), offset + a, offset + b
+            offset += n
+        yield from fp8_tiles(_SINK, self._used, self.n_e8)
+
+    def truncate(self, size: int) -> None:
+        """Drop the suffix without decompressing or requantising the retained prefix."""
+        if not 0 <= size <= len(self):
+            raise ValueError("Invalid SympQ-E8 truncation length")
+        keep = max(0, size - _SINK)
+        while self.n_e8 > keep:
+            block = self._blocks.pop()
+            self.n_e8 -= block.lengths.shape[0]
+            if self.n_e8 < keep:
+                self._blocks.append(block.prefix(keep - self.n_e8))
+                self.n_e8 = keep
+        if not self.n_e8:
+            self._codec = None
+        self._used = size - self.n_e8
+
+    def trim(self, n: int) -> int:
+        count = min(len(self), max(0, int(n)))
+        self.truncate(len(self) - count)
+        return count
+
+    def body_memory_bytes(self) -> int:
+        return sum(a.nbytes for block in self._blocks for a in block)
+
+    def memory_bytes(self) -> int:
+        tables = sum(a.nbytes for a in self._codec or () if a is not None)
+        return self._fp8.nbytes + tables + self.body_memory_bytes()
+
+    def plan_streaming_specs(self, prefix: str = "") -> tuple[list[_TensorSpec], dict[str, Any]]:
+        specs = []
+
+        def add(name: str, x: mx.array) -> None:
+            specs.append((prefix + name, x.shape, x.dtype, lambda a=x: a))
+
+        add("fp8", self._fp8[: self._used])
+        if self._codec is not None:
+            for name, arr in self._codec._asdict().items():
+                if arr is not None:
+                    add(name, arr)
+        for i, block in enumerate(self._blocks):
+            for name, arr in block._asdict().items():
+                add(f"block.{i}.{name}", arr)
+        return specs, {
+            "blocks": len(self._blocks),
+            "flush_trigger": self.flush_trigger,
+            "flush_block": self.flush_block,
+        }
+
+    def export_tensors(self) -> tuple[dict[str, mx.array], dict[str, Any]]:
+        return _snapshot(*self.plan_streaming_specs())
+
+    @classmethod
+    def from_tensors(
+        cls, cfg: GlimmerConfig, tensors: dict[str, mx.array], meta: dict[str, Any], prefix: str = ""
+    ) -> GlimmerSympQE8Layer:
+        layer = cls(cfg, flush_trigger=meta["flush_trigger"], flush_block=meta["flush_block"])
+        fp8 = tensors[prefix + "fp8"]
+        layer._used = fp8.shape[0]
+        layer._fp8[: layer._used] = fp8
+        if meta["blocks"]:
+            layer._codec = _E8Codec(
+                *(tensors[prefix + name] for name in _E8Codec._fields[:-1]), tensors.get(prefix + "w_v")
+            )
+            for i in range(meta["blocks"]):
+                block = _E8Block(*(tensors[f"{prefix}block.{i}.{name}"] for name in _E8Block._fields))
+                layer._blocks.append(block)
+                layer.n_e8 += block.lengths.shape[0]
+        return layer
+
+
+def _snapshot(specs: list[_TensorSpec], meta: dict[str, Any]) -> tuple[dict[str, mx.array], dict[str, Any]]:
+    tensors = {name: mx.array(prod()) for name, _, _, prod in specs}
+    if tensors:
+        mx.eval(tensors)
+    return tensors, meta
+
+
 class GlimmerKVCache:
     """Hybrid KV cache for Muse Glimmer 1.5.
 
     - 39 SWA layers (`sliding_attention`): fixed-size ring buffers of `cfg.sliding_window`
       tokens in BF16 (78.0 MiB total at Muse Glimmer 1.5 full dimensions:
       `39 * 2 * 2 * 2048 * 128 * 2 = 81,788,928 B`).
-    - 13 global NoPE layers (`full_attention`): growable caches supporting `bf16`,
-      `q8_0` (group-32 affine 8-bit), and `q4_0` (group-32 affine 4-bit).
+    - 13 global NoPE layers: BF16, group-32 affine Q8 or Q4, or SympQ-E8.
     """
 
     def __init__(
@@ -89,10 +391,18 @@ class GlimmerKVCache:
         kv_mode: str | None = "q8_0",
         max_seq: int = 2048,
         swa_dtype: mx.Dtype | None = None,
+        sympq_flush_trigger: int = _FLUSH_TRIGGER,
+        sympq_flush_block: int = _FLUSH_BLOCK,
     ) -> None:
         self.cfg = cfg
         self.kv_mode = normalize_glimmer_kv_mode(kv_mode)
-        self.global_bits = {"bf16": 0, "q8_0": 8, "q4_0": 4}[self.kv_mode]
+        self.global_bits = {"q8_0": 8, "q4_0": 4}.get(self.kv_mode, 0)
+        self.sympq_flush_trigger = int(sympq_flush_trigger)
+        self.sympq_flush_block = int(sympq_flush_block)
+        self._native_invalidator: Callable[[], None] | None = None
+        if self.kv_mode == "sympq_e8":
+            _check_flush(self.sympq_flush_trigger, self.sympq_flush_block)
+            swa_dtype = mx.bfloat16
         self.global_group_size = _GLOBAL_KV_GROUP_SIZE
         if self.global_bits > 0 and (cfg.head_dim % self.global_group_size) != 0:
             raise ValueError(
@@ -108,11 +418,15 @@ class GlimmerKVCache:
 
     def reset(self) -> None:
         """Reset all layer KV states to empty while releasing old allocations."""
+        if self._native_invalidator is not None:
+            self._native_invalidator()
         self.alloc_gen += 1
         self.offset = 0
         self.batch_size = 1
         self.global_cap = self._init_global_cap
         self._native_owned = False
+        self._swa_written = False
+        self.sympq_layers: dict[int, GlimmerSympQE8Layer] = {}
         self.swa_k: dict[int, mx.array] = {}
         self.swa_v: dict[int, mx.array] = {}
         self.global_k: dict[int, mx.array] = {}
@@ -136,7 +450,11 @@ class GlimmerKVCache:
         return self.offset
 
     def empty(self) -> bool:
-        return self.offset == 0 and not self.swa_k and not self.global_k
+        return self.offset == 0 and not self.swa_k and not self.global_k and not self.sympq_layers
+
+    def attach_native_invalidator(self, cb: Callable[[], None] | None) -> None:
+        """Drop native references before replacing bound KV buffers."""
+        self._native_invalidator = cb
 
     def ensure_swa_allocated(
         self,
@@ -144,7 +462,9 @@ class GlimmerKVCache:
         dtype: mx.Dtype | None = None,
     ) -> None:
         """Pre-allocate all SWA ring buffers (exact `78.0 MiB` at Muse Glimmer 1.5 BF16 dims)."""
-        if self.swa_k:
+        if self.kv_mode == "sympq_e8":
+            dt = mx.bfloat16
+        elif self.swa_k:
             first = next(iter(self.swa_k.values()))
             dt = dtype if dtype is not None else first.dtype
         else:
@@ -182,12 +502,19 @@ class GlimmerKVCache:
     ) -> None:
         """Ensure all allocated global NoPE KV buffers hold at least `needed` tokens."""
         self.batch_size = int(batch_size)
-        if needed <= self.global_cap and self.global_k:
+        if needed <= self.global_cap and (self.global_k or self.kv_mode == "sympq_e8"):
             return
         new_cap = self.global_cap if needed <= self.global_cap else _grown_capacity(self.global_cap, needed)
+        if new_cap > self.global_cap and self._native_invalidator is not None:
+            self._native_invalidator()
+        if self.kv_mode == "sympq_e8":
+            # Compressed layers allocate only their bounded FP8 workspace and completed blocks.
+            self.global_cap = new_cap
+            return
         changed = False
         if self.global_k:
             if new_cap > self.global_cap:
+                flush_each = new_cap >= 65536
                 for store in (
                     self.global_k,
                     self.global_v,
@@ -196,8 +523,15 @@ class GlimmerKVCache:
                     self.global_v_scale,
                     self.global_v_bias,
                 ):
-                    for li in list(store.keys()):
-                        store[li] = _pad_axis2(store[li], new_cap)
+                    for li in list(store):
+                        old = store.pop(li)
+                        grown = _pad_axis2(old, new_cap)
+                        del old
+                        store[li] = grown
+                        if flush_each and (store is self.global_k or store is self.global_v):
+                            mx.clear_cache()
+                if flush_each:
+                    mx.clear_cache()
                 changed = True
         elif dtype is not None:
             dt = dtype
@@ -292,6 +626,7 @@ class GlimmerKVCache:
     ) -> tuple[mx.array, mx.array, mx.array | str | None]:
         b, nkv, seq_len, hd = (int(d) for d in k.shape)
         w = self.swa_window
+        self._swa_written = True
         dt = self.swa_dtype if self.swa_dtype is not None else k.dtype
         if k.dtype != dt:
             k_store = k.astype(dt)
@@ -374,6 +709,17 @@ class GlimmerKVCache:
         if end > self.global_cap:
             self.ensure_global_capacity(end, batch_size=b)
 
+        if self.kv_mode == "sympq_e8":
+            if layer_idx not in self.sympq_layers:
+                self.sympq_layers[layer_idx] = GlimmerSympQE8Layer(
+                    self.cfg, flush_trigger=self.sympq_flush_trigger, flush_block=self.sympq_flush_block,
+                )
+            layer = self.sympq_layers[layer_idx]
+            if start != len(layer):
+                layer.truncate(start)
+            layer.append(k, v)
+            return layer, None, None if seq_len == 1 else "causal"
+
         if self.global_bits == 0:
             if layer_idx not in self.global_k:
                 self.batch_size = b
@@ -436,7 +782,7 @@ class GlimmerKVCache:
         if n_trim == 0:
             return 0
         target_offset = self.offset - n_trim
-        if self.offset > self.swa_window:
+        if self.offset > self.swa_window and (self.kv_mode != "sympq_e8" or self._swa_written):
             # Replay SWA backup snapshots in reverse order to restore overwritten ring slots.
             cur = self.offset
             while self._swa_backups and cur > target_offset:
@@ -469,6 +815,8 @@ class GlimmerKVCache:
                 )
         else:
             self._swa_backups.clear()
+        for layer in self.sympq_layers.values():
+            layer.truncate(target_offset)
         self.offset = target_offset
         return n_trim
 
@@ -482,7 +830,7 @@ class GlimmerKVCache:
 
     def global_memory_bytes(self) -> int:
         """Total allocated bytes across all global NoPE KV buffers."""
-        total = 0
+        total = sum(layer.memory_bytes() for layer in self.sympq_layers.values())
         for d in (
             self.global_k,
             self.global_v,
@@ -502,6 +850,8 @@ class GlimmerKVCache:
     def materialize(self) -> None:
         """Evaluate all live KV arrays so GPU memory and pointers are current."""
         arrs: list[mx.array] = []
+        for layer in self.sympq_layers.values():
+            arrs.append(layer._fp8)
         for d in (
             self.swa_k,
             self.swa_v,
@@ -518,9 +868,9 @@ class GlimmerKVCache:
 
     def plan_streaming_specs(
         self,
-    ) -> tuple[list[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]], dict[str, Any]]:
+    ) -> tuple[list[_TensorSpec], dict[str, Any]]:
         """Build lazy streaming `.safetensors` specs + JSON metadata for disk prompt cache."""
-        specs: list[tuple[str, tuple[int, ...], Any, Callable[[], mx.array]]] = []
+        specs: list[_TensorSpec] = []
         seen = int(self.offset)
         swa_len = min(seen, self.swa_window)
         swa_layers = sorted(self.swa_k.keys())
@@ -570,15 +920,21 @@ class GlimmerKVCache:
             "swa_layers": swa_layers,
             "global_layers": global_layers,
         }
+        if self.kv_mode == "sympq_e8":
+            meta["sympq_flush_trigger"] = self.sympq_flush_trigger
+            meta["sympq_flush_block"] = self.sympq_flush_block
+            meta["swa_written"] = self._swa_written
+            meta["global_layers"] = sorted(self.sympq_layers)
+            meta["sympq"] = {}
+            for li in meta["global_layers"]:
+                layer_specs, layer_meta = self.sympq_layers[li].plan_streaming_specs(f"global.{li}.")
+                specs.extend(layer_specs)
+                meta["sympq"][str(li)] = layer_meta
         return specs, meta
 
     def export_tensors(self) -> tuple[dict[str, mx.array], dict[str, Any]]:
         """Materialise a compact tensor dict + metadata snapshot for serialization."""
-        specs, meta = self.plan_streaming_specs()
-        tensors = {name: mx.array(prod()) for name, _, _, prod in specs}
-        if tensors:
-            mx.eval(tensors)
-        return tensors, meta
+        return _snapshot(*self.plan_streaming_specs())
 
     @classmethod
     def from_tensors(
@@ -594,7 +950,12 @@ class GlimmerKVCache:
         kv_mode = str(meta["kv_mode"])
         swa_len = int(meta.get("swa_len", min(seen, cfg.sliding_window)))
         cap = max(64, seen + max(0, int(extra_global_slack)))
-        cache = cls(cfg, kv_mode=kv_mode, max_seq=cap)
+        cache = cls(
+            cfg, kv_mode=kv_mode, max_seq=cap,
+            sympq_flush_trigger=meta.get("sympq_flush_trigger", _FLUSH_TRIGGER),
+            sympq_flush_block=meta.get("sympq_flush_block", _FLUSH_BLOCK),
+        )
+        cache._swa_written = meta.get("swa_written", bool(meta.get("swa_layers")))
         cache.batch_size = int(meta.get("batch_size", 1))
         cache.offset = seen
         w = cache.swa_window
@@ -620,6 +981,11 @@ class GlimmerKVCache:
 
         for li in meta.get("global_layers", ()):
             li_i = int(li)
+            if cache.kv_mode == "sympq_e8":
+                cache.sympq_layers[li_i] = GlimmerSympQE8Layer.from_tensors(
+                    cfg, tensors, meta["sympq"][str(li_i)], f"global.{li_i}."
+                )
+                continue
             k_key = f"global.{li_i}.k"
             if k_key not in tensors:
                 continue
@@ -639,6 +1005,7 @@ class GlimmerKVCache:
 __all__ = [
     "GLIMMER_KV_MODES",
     "GlimmerKVCache",
+    "GlimmerSympQE8Layer",
     "create_causal_mask",
     "normalize_glimmer_kv_mode",
 ]
