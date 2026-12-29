@@ -1,12 +1,20 @@
 """Streaming generation, chunked prefill, native Metal 4 dispatch, and DFlash-2/PromptLookup speculative decode."""
 from __future__ import annotations
 
+import ctypes as ct
+import hashlib
+import inspect
 import math
+import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import mlx.core as mx
 import numpy as np
@@ -16,16 +24,24 @@ from ..common.capacity import (
     current_cancel_check,
     current_capacity_controller,
 )
-from ..common.dflash2 import DFlash2Cache, DFlash2Runner
-from ..common.native_metal import mlx_prefill_wired_scope
+from ..common.dflash2 import (
+    GLIMMER_VERIFY_COST_PROFILE,
+    DFlash2Cache,
+    DFlash2Runner,
+    GlimmerDFlash2NativeBridge,
+)
+from ..common.native_metal import LamqSampleCfg, mlx_prefill_wired_scope
 from ..common.prompt_lookup import PromptLookup
+from ..common.safetensors_stream import atomic_save_mlx_streaming
 from ..common.speculative import (
     DinkelbachStoppingPolicy,
+    SpecTree,
+    build_dfs_tree,
     draw_token,
     sampling_probs,
-    verify_deterministic,
-    verify_sampled,
-    verify_sampled_sparse_q,
+    sparse_topk_probs,
+    verify_tree_greedy,
+    verify_tree_sampled_sparse,
 )
 from .cache import GlimmerKVCache
 from .model import GlimmerModel
@@ -50,6 +66,15 @@ class GlimmerGenerationStats:
     tokens_per_check: float | None = None
     used_native_metal: bool = False
     used_dflash2: bool = False
+    verify_t_histogram: dict[int, int] = field(default_factory=dict)
+    mean_verify_t: float = 0.0
+    tree_checks: int = 0
+    tree_accepted: int = 0
+    tree_alt_wins: int = 0
+    graft_checks: int = 0
+    graft_matches: int = 0
+    copy_streak_hits: int = 0
+    short_lookup_checks: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +95,15 @@ class GlimmerGenerationStats:
             "tokens_per_check": self.tokens_per_check,
             "used_native_metal": self.used_native_metal,
             "used_dflash2": self.used_dflash2,
+            "verify_t_histogram": dict(self.verify_t_histogram),
+            "mean_verify_t": self.mean_verify_t,
+            "tree_checks": self.tree_checks,
+            "tree_accepted": self.tree_accepted,
+            "tree_alt_wins": self.tree_alt_wins,
+            "graft_checks": self.graft_checks,
+            "graft_matches": self.graft_matches,
+            "copy_streak_hits": self.copy_streak_hits,
+            "short_lookup_checks": self.short_lookup_checks,
         }
 
 
@@ -93,7 +127,6 @@ def _apply_min_p_logits(logits: mx.array, temp: float, min_p: float) -> mx.array
     if temp <= 0.0 or min_p <= 0.0:
         return logits
     lg = logits.astype(mx.float32)
-    inv_t = 1.0 / float(temp)
     max_lg = mx.max(lg, axis=-1, keepdims=True)
     # p(x) >= min_p * p_max  <=>  (lg - max_lg)/temp >= log(min_p)
     cutoff = max_lg + float(math.log(max(min_p, 1e-12))) * float(temp)
@@ -121,51 +154,234 @@ def _sample_from_logits(
     return int(tok.item())
 
 
-def _normalize_logits_3d(logits: mx.array) -> mx.array:
-    if logits.ndim == 1:
-        return logits[None, None, :]
-    if logits.ndim == 2:
-        return logits[None, :, :]
-    return logits
+# Keep draft snapshots independent of target KV storage and its lifetime.
+_DRAFT_SNAPSHOTS: WeakKeyDictionary[GlimmerPromptCache, OrderedDict[str, mx.array]] = WeakKeyDictionary()
+_SNAPSHOT_LOCK = threading.Lock()
 
 
-def _forward_step(
-    model: GlimmerModel,
-    token_id: int,
-    cache: GlimmerKVCache,
-    *,
-    capture_layers: Sequence[int] | None = None,
-) -> tuple[mx.array, dict[int, mx.array] | None, bool]:
-    """Dispatch single-token decode to `native_engine` if attached, else seamless MLX fallback."""
-    eng = model.native_engine
-    if eng is not None:
-        cache.ensure_allocated(cache.offset + 1, batch_size=1)
-        eng.bind_cache(cache)
-        lg, tapped = eng.step(int(token_id), cache, capture_layers=capture_layers)
-        return _normalize_logits_3d(lg), tapped, True
-    inp = mx.array([[int(token_id)]], dtype=mx.int32)
-    lg, tapped, _ = model.forward_with_taps(inp, cache=cache, capture_layers=capture_layers)
-    return _normalize_logits_3d(lg), (tapped if capture_layers else None), False
+def _snapshot_key(disk_key: str, ids: Sequence[int], drafter: Any, draft: DFlash2Cache) -> str:
+    identity = getattr(drafter, "_prefix_identity", id(drafter))
+    dims = draft.n_layers, draft.n_kv_heads, draft.window, draft.head_dim
+    h = hashlib.sha256(f"df2-v1:{disk_key}:{identity}:{dims}".encode())
+    h.update(np.asarray(ids, dtype="<i8"))
+    return h.hexdigest()
 
 
-def _forward_verify_block(
-    model: GlimmerModel,
-    token_ids: Sequence[int],
-    cache: GlimmerKVCache,
-    *,
-    capture_layers: Sequence[int] | None = None,
-) -> tuple[mx.array, dict[int, mx.array] | None, bool]:
-    """Dispatch multi-token speculative verification (`T=2..16`) to `native_engine` or MLX."""
-    eng = model.native_engine
-    t_len = len(token_ids)
-    if eng is not None:
-        cache.ensure_allocated(cache.offset + t_len, batch_size=1)
-        eng.bind_cache(cache)
-        lg, tapped = eng.verify_block(list(token_ids), cache, capture_layers=capture_layers)
-        return _normalize_logits_3d(lg), tapped, True
-    inp = mx.array([[int(t) for t in token_ids]], dtype=mx.int32)
-    lg, tapped, _ = model.forward_with_taps(inp, cache=cache, capture_layers=capture_layers)
-    return _normalize_logits_3d(lg), (tapped if capture_layers else None), False
+def _store_draft(pc: GlimmerPromptCache, key: str, draft: DFlash2Cache) -> None:
+    # Stack into independent storage. Native decode can mutate the original rings in place.
+    snap = draft.snapshot_cpu()
+    data = mx.stack([*snap["k"], *snap["v"]])
+    mx.eval(data)
+    with _SNAPSHOT_LOCK:
+        if pc.max_entries:
+            entries = _DRAFT_SNAPSHOTS.setdefault(pc, OrderedDict())
+            entries[key] = data
+            entries.move_to_end(key)
+            while len(entries) > min(4, pc.max_entries):
+                entries.popitem(last=False)
+        if not pc.disk_enabled or pc.cache_dir is None:
+            return
+        path = pc.cache_dir / f"df2_{key}.safetensors"
+        try:
+            # Charge sidecars against the same explicit disk budget as the target.
+            with pc._lock:
+                free = pc.max_disk_bytes - sum(e["bytes"] for e in pc._disk_index.values())
+            sidecars = (p for p in pc.cache_dir.glob("df2_*.safetensors")
+                        if re.fullmatch(r"df2_[0-9a-f]{64}", p.stem) and not p.is_symlink())
+            files = sorted(sidecars, key=lambda p: p.stat().st_mtime_ns)
+            free -= sum(p.stat().st_size for p in files if p != path)
+            for p in files:
+                if free >= data.nbytes + 4096:
+                    break
+                if p != path:
+                    free += p.stat().st_size
+                    p.unlink()
+            if free >= data.nbytes + 4096:
+                atomic_save_mlx_streaming(path, [("kv", data.shape, data.dtype, lambda: data)])
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            # Sidecars are optional. The target entry can still hydrate the suffix.
+            return
+
+
+def _restore_draft(pc: GlimmerPromptCache, key: str, draft: DFlash2Cache, matched: int) -> bool:
+    with _SNAPSHOT_LOCK:
+        entries = _DRAFT_SNAPSHOTS.get(pc)
+        data = entries.get(key) if entries else None
+        if data is not None:
+            entries.move_to_end(key)
+    if data is None and pc.disk_enabled and pc.cache_dir is not None:
+        path = pc.cache_dir / f"df2_{key}.safetensors"
+        if path.is_file():
+            try:
+                data = mx.load(str(path))["kv"]
+                mx.eval(data)
+            except (KeyError, OSError, RuntimeError, ValueError):
+                return False
+    layers = draft.n_layers
+    shape = (2 * layers, 1, draft.n_kv_heads, min(matched, draft.window), draft.head_dim)
+    if data is None or data.shape != shape or data.dtype != mx.bfloat16:
+        return False
+    draft.restore_from_snapshot({"seen": matched, "k": list(data[:layers]), "v": list(data[layers:])})
+    return True
+
+
+class _SuffixCache(GlimmerKVCache):
+    """Read target KV at each suffix position without advancing or editing the target."""
+
+    def __init__(self, source: GlimmerKVCache, start: int):
+        super().__init__(source.cfg, kv_mode="bf16" if source.kv_mode == "sympq_e8" else source.kv_mode)
+        self.source = source
+        self.offset = self.start = start
+
+    def update_and_fetch(self, layer_idx, k, v, *, start_pos=None):
+        src = self.source
+        end = self.offset + k.shape[2]
+        if src.cfg.is_sliding_layer(layer_idx):
+            oldest = src.offset - src.swa_window
+            if self.start < oldest:
+                # A draft window can exceed the target window. Use a private ring then.
+                return super().update_and_fetch(layer_idx, k, v, start_pos=self.offset - self.start)
+            count = end - oldest
+            slot = oldest % src.swa_window
+            return (src._read_ring_slice(src.swa_k[layer_idx], slot, count),
+                    src._read_ring_slice(src.swa_v[layer_idx], slot, count), "causal")
+
+        sympq = getattr(src, "sympq_layers", None)
+        if src.kv_mode == "sympq_e8" and sympq and layer_idx in sympq:
+            ks, vs = [], []
+            for kt, vt, t0, t1 in sympq[layer_idx].iter_kv_tiles():
+                if t0 >= end:
+                    break
+                take = min(t1, end) - t0
+                ks.append(kt[:, :, :take, :])
+                vs.append(vt[:, :, :take, :])
+            return mx.concatenate(ks, axis=2), mx.concatenate(vs, axis=2), "causal"
+
+        def rows(name):
+            return getattr(src, name)[layer_idx][:, :, :end, :]
+
+        def global_rows(name):
+            if not src.global_bits:
+                return rows(name)
+            return rows(name), rows(name + "_scale"), rows(name + "_bias")
+
+        return global_rows("global_k"), global_rows("global_v"), "causal"
+
+
+class _TreeCache:
+    """Override causal visibility only. The real cache retains normal SWA backups."""
+
+    def __init__(self, cache: GlimmerKVCache, tree: SpecTree):
+        self.cache = cache
+        self.offset = cache.offset
+        self.kv_mode = cache.kv_mode
+        self.global_bits = cache.global_bits
+        self.global_group_size = cache.global_group_size
+        self.sympq_kv: dict[int, tuple[mx.array, mx.array]] = {}
+        depth = mx.array([m.bit_count() - 1 for m in tree.tree_mask])
+        self.positions = depth + cache.offset
+        visible = mx.array([[(mask >> i) & 1 for i in range(tree.size)]
+                            for mask in tree.tree_mask], dtype=mx.bool_)
+        prefix = mx.ones((tree.size, cache.offset), dtype=mx.bool_)
+        self.global_mask = mx.concatenate([prefix, visible], axis=-1)
+        w = cache.swa_window
+        before = mx.arange(-min(cache.offset, w - 1), 0)
+        self.local_mask = mx.concatenate([
+            before[None, :] > depth[:, None] - w,
+            visible & (depth[None, :] > depth[:, None] - w),
+        ], axis=-1)
+
+    @property
+    def global_cap(self):
+        return self.cache.global_cap
+
+    def ensure_global_capacity(self, needed, *, batch_size=1):
+        return self.cache.ensure_global_capacity(needed, batch_size=batch_size)
+
+    def begin_step(self, n):
+        self.cache.begin_step(n)
+
+    def finish_step(self, n):
+        self.cache.finish_step(n)
+
+    def update_and_fetch(self, layer_idx, k, v, *, start_pos=None):
+        if self.kv_mode == "sympq_e8" and not self.cache.cfg.is_sliding_layer(layer_idx):
+            self.sympq_kv[layer_idx] = (k, v)
+        keys, values, _ = self.cache.update_and_fetch(layer_idx, k, v, start_pos=start_pos)
+        mask = self.local_mask if self.cache.cfg.is_sliding_layer(layer_idx) else self.global_mask
+        return keys, values, mask
+
+
+def _forward_verify_tree_mlx(
+    model: GlimmerModel, tree: SpecTree, cache: GlimmerKVCache, *, capture_layers=None,
+) -> tuple[mx.array, dict[int, mx.array] | None]:
+    """Batch independent RoPE offsets and use ancestor masks on both attention types."""
+    if not 1 < tree.size <= min(16, cache.swa_window):
+        raise ValueError("Tree size exceeds the rollback window")
+    view = _TreeCache(cache, tree)
+    # Shallow copies keep the projections shared and do not patch a live model.
+    target = copy(model)
+    target.layers = [copy(layer) for layer in model.layers]
+    for layer in target.layers:
+        if layer.self_attn.use_rope:
+            attn = copy(layer.self_attn)
+            def tree_rope(x, *, offset, rope=attn.rope):
+                rows = x.transpose(2, 1, 0, 3)
+                return rope(rows, offset=view.positions).transpose(2, 1, 0, 3)
+            attn.rope = tree_rope
+            layer.self_attn = attn
+    inp = mx.array([tree.tokens], dtype=mx.int32)
+    logits, tapped, _ = target.forward_with_taps(inp, cache=view, capture_layers=capture_layers)
+    if view.sympq_kv:
+        cache._tree_sympq_kv = (view.offset, view.sympq_kv)
+    # MLX writes may replace storage previously bound to the native engine.
+    cache.alloc_gen += 1
+    return logits, tapped or None
+
+
+def _commit_tree_cache(
+    model: GlimmerModel, cache: GlimmerKVCache, start_pos: int, path_nodes: Sequence[int],
+    *, used_native: bool = False,
+) -> None:
+    """Gather winning slots before rollback restores overwritten SWA history."""
+    n = len(path_nodes)
+    if not n or path_nodes[0] != 0 or not start_pos + path_nodes[-1] < cache.offset:
+        raise ValueError("Invalid speculative path")
+    sympq_rec = getattr(cache, "_tree_sympq_kv", None)
+    if sympq_rec is not None:
+        cache._tree_sympq_kv = None
+    compact = path_nodes[-1] != n - 1
+    if compact:
+        src = mx.array(path_nodes, dtype=mx.int32) + start_pos
+        swa = [(ring, mx.take(ring, src % cache.swa_window, axis=2))
+               for table in (cache.swa_k, cache.swa_v) for ring in table.values()]
+        mx.eval(*[saved for _, saved in swa])
+    excess = cache.offset - start_pos - n
+    if excess > 0:
+        if used_native:
+            _rollback_cache(model, cache, n, start_pos)
+        else:
+            cache.trim(excess)
+    if not compact:
+        return
+    for ring, saved in swa:
+        cache._write_ring_slice(ring, start_pos % cache.swa_window, saved)
+    for table in (cache.global_k, cache.global_v, cache.global_k_scale, cache.global_v_scale,
+                  cache.global_k_bias, cache.global_v_bias):
+        for buf in table.values():
+            buf[:, :, start_pos:start_pos+n, :] = mx.take(buf, src, axis=2)
+    sympq_layers = getattr(cache, "sympq_layers", None)
+    if sympq_layers and sympq_rec is not None and sympq_rec[0] == start_pos:
+        rel_idx = mx.array(path_nodes, dtype=mx.int32)
+        for li, layer in sympq_layers.items():
+            if li in sympq_rec[1]:
+                k_tree, v_tree = sympq_rec[1][li]
+                layer.truncate(start_pos)
+                layer.append(mx.take(k_tree, rel_idx, axis=2), mx.take(v_tree, rel_idx, axis=2))
+    cache.alloc_gen += 1
+    cache.materialize()
 
 
 def _rollback_cache(model: GlimmerModel, cache: GlimmerKVCache, n_keep: int, start_pos: int) -> None:
@@ -215,7 +431,6 @@ def _drafter_feed_context(
     draft_cache: Any | None = None,
     tap_layers: Sequence[int] | None = None,
     start_pos: int = 0,
-    draft_pos_offset: int = 0,
 ) -> None:
     """Push newly committed target `LayerInputs` into a `DFlash2Runner` or duck-typed drafter."""
     if drafter is None or not tapped:
@@ -223,14 +438,10 @@ def _drafter_feed_context(
     if hasattr(drafter, "append_target_hidden") and draft_cache is not None:
         cat_h = _concat_tapped_hidden(tapped, tap_layers)
         if cat_h is not None:
-            rel_start = max(0, int(start_pos) - int(draft_pos_offset))
-            if isinstance(drafter, DFlash2Runner) or getattr(drafter, "is_dflash2", False):
-                drafter.append_target_hidden(cat_h, draft_cache, start_pos=rel_start)
+            if _supports(drafter.append_target_hidden, "start_pos"):
+                drafter.append_target_hidden(cat_h, draft_cache, start_pos=start_pos)
             else:
-                try:
-                    drafter.append_target_hidden(cat_h, draft_cache, start_pos=rel_start)
-                except TypeError:
-                    drafter.append_target_hidden(draft_cache, cat_h)
+                drafter.append_target_hidden(draft_cache, cat_h)
             return
     for method_name in ("observe_target", "update_context", "ingest_hidden"):
         fn = getattr(drafter, method_name, None)
@@ -242,95 +453,304 @@ def _drafter_feed_context(
             return
 
 
-def _drafter_propose(
-    drafter: Any | None,
-    cur_token: int,
-    tapped: dict[int, mx.array] | None,
-    *,
-    target: GlimmerModel,
-    max_steps: int,
-    temp: float,
-    top_p: float,
-    top_k: int,
-    policy: DinkelbachStoppingPolicy | None,
-    draft_cache: Any | None = None,
-    key: mx.array | None = None,
-) -> tuple[list[int], mx.array | None, mx.array | None, float]:
-    """Query `DFlash2Runner` or a duck-typed drafter.
+def _supports(fn: Any, *names: str) -> bool:
+    if not callable(fn):
+        return False
+    params = inspect.signature(fn).parameters
+    return all(name in params for name in names) or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
-    Returns `(proposals, sparse_cand_ids_or_None, draft_probs_or_sparse_q_or_None, draft_ms)`.
-    When `sparse_cand_ids` is non-None, `draft_probs` is sparse `[K, top_k]` paired with `sparse_cand_ids`;
-    otherwise `draft_probs` (if present) is dense `[K, V]`.
-    """
-    if drafter is None or max_steps < 1:
-        return [], None, None, 0.0
-    t0 = time.perf_counter()
-    if (isinstance(drafter, DFlash2Runner) or getattr(drafter, "is_dflash2", False)) and draft_cache is not None:
-        draft_ids, cand_ids_mx, q_rows_mx = drafter.propose_block(
-            int(cur_token),
-            None,
-            draft_cache,
-            target,
-            sampling=(temp > 0.0),
-            temp=float(temp),
-            top_p=float(top_p),
-            top_k=int(top_k),
-            key=key,
-            max_draft=int(max_steps),
+
+def _kwargs(fn: Any, **kwargs: Any) -> dict[str, Any]:
+    params = inspect.signature(fn).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {name: value for name, value in kwargs.items() if name in params}
+
+
+@dataclass
+class _Proposal:
+    tree: SpecTree
+    q: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    order: dict[int, list[int]] = field(default_factory=dict)
+    det: set[int] = field(default_factory=set)
+    lookup: bool = False
+    graft: bool = False
+    hedge_token: int | None = None
+    cursor: int = 0
+
+    @property
+    def branched(self) -> bool:
+        return max(self.tree.child_counts) > 1
+
+    @classmethod
+    def chain(cls, root, tokens, ids=None, probs=None, **kwargs):
+        proposal = cls(build_dfs_tree(root, [tokens]), **kwargs)
+        if probs is not None:
+            probs = np.asarray(probs, dtype=np.float32)
+            ids = np.asarray(ids) if ids is not None else np.broadcast_to(np.arange(probs.shape[1]), probs.shape)
+            proposal.q = {j: (ids[j], probs[j]) for j in range(len(tokens))}
+        return proposal
+
+    def native_q(self) -> dict[str, Any]:
+        """Pack singleton and stochastic rows for the native linear verifier."""
+        if not self.q:
+            return {}
+        props = self.tree.tokens[1:]
+        width = max(len(ids) for ids, _ in self.q.values())
+        ids = np.zeros((len(props), width), np.uint32)
+        probs = np.zeros_like(ids, np.float32)
+        selected, counts = [], []
+        for j, token in enumerate(props):
+            if j in self.q and j + 1 not in self.det:
+                indices, mass = self.q[j]
+                count = len(indices)
+                ids[j, :count], probs[j, :count] = indices, mass
+            else:
+                count = 1
+                ids[j, 0], probs[j, 0] = token, 1.0
+            counts.append(count)
+            selected.append(float(probs[j, ids[j] == token].sum()))
+        return dict(draft_mode=1, draft_q_sel=selected, draft_q_cnt=counts,
+                    draft_q_stride=width, draft_q_ids=ids, draft_q_probs=probs)
+
+    def sample(self, ids, probs, counts, samples, rng):
+        order = self.order or {i: list(cs) for i, cs in enumerate(self.tree.children) if cs}
+        return verify_tree_sampled_sparse(
+            self.tree, ids, probs, counts, self.q, order, samples, rng.random, self.det,
         )
-        draft_ms = (time.perf_counter() - t0) * 1000.0
-        props = [int(t) for t in draft_ids][:max_steps]
-        if cand_ids_mx is not None and q_rows_mx is not None:
-            cand_ids_mx = cand_ids_mx[: len(props)]
-            q_rows_mx = q_rows_mx[: len(props)]
-        return props, cand_ids_mx, q_rows_mx, draft_ms
-    if hasattr(drafter, "propose_block") and draft_cache is not None:
-        try:
-            res = drafter.propose_block(
-                draft_cache,
-                int(cur_token),
-                max_steps=int(max_steps),
-                temp=float(temp),
-                top_p=float(top_p),
-                top_k=int(top_k),
-            )
-        except TypeError:
-            res = drafter.propose_block(draft_cache, int(cur_token))
-        draft_ms = (time.perf_counter() - t0) * 1000.0
-        if res is None:
-            return [], None, None, draft_ms
+
+    def tested_steps(self, path: list[int]) -> int:
+        """Count the rejected siblings before each match and at the final node."""
+        trials = self.tree.child_counts[path[-1]]
+        for parent, node in zip(path, path[1:]):
+            children = self.order.get(parent, self.tree.children[parent])
+            trials += children.index(node) + 1
+        return trials
+
+
+def _native_tree_sample(eng, proposal, cache, params, opts, rng):
+    """The linear sampler cannot follow siblings. Export only kept target probabilities."""
+    tree = proposal.tree
+    n = tree.size
+    if hasattr(eng, "_sample_cfg"):
+        cfg, margin = eng._sample_cfg(n, params["temp"], params["top_p"], params["top_k"], params["min_p"])
+        cfg.flags |= 4
+    else:
+        cfg = LamqSampleCfg(n, eng.vocab_size, params["temp"], params["min_p"],
+                            params["top_p"], params["top_k"], 1 | 4, 64)
+        margin = 0.0
+    run_opts = dict(opts)
+    if _supports(eng._run_chunk, "cert_log_margin"):
+        run_opts["cert_log_margin"] = margin
+    _, taps, _ = eng._run_chunk(tree.tokens, cache, logits_mode=2, keep_logits_on_gpu=True,
+                                save_rollback=True, **run_opts)
+    ids = np.empty((n, 1024), dtype=np.uint32)
+    probs = np.empty_like(ids, dtype=np.float32)
+    counts = np.empty(n, dtype=np.uint32)
+    samples = np.empty(n, dtype=np.uint32)
+    u32, f32 = ct.POINTER(ct.c_uint32), ct.POINTER(ct.c_float)
+    rc = eng._lib.glimmer_engine_sample_io_logits(
+        eng.handle, ct.byref(cfg), (ct.c_float * n)(*rng.random(n)),
+        samples.ctypes.data_as(u32), (ct.c_float * n)(), None, None,
+        counts.ctypes.data_as(u32), ids.ctypes.data_as(u32), probs.ctypes.data_as(f32),
+    )
+    if rc:
+        raise RuntimeError(f"Native tree sampling failed (rc={rc})")
+    # Overflow means the exact support did not fit. Follow the independent target
+    # sample for that row instead of truncating or renormalising its distribution.
+    for i in np.flatnonzero((counts > 1024) | (counts == 0)):
+        ids[i, 0], probs[i, 0], counts[i] = samples[i], 1.0, 1
+        proposal.q.pop(int(i), None)
+    return (*proposal.sample(ids, probs, counts, samples, rng), taps)
+
+
+def _verify(
+    model, cache, proposal: _Proposal, tap_layers, gpu_taps, params, rng, key,
+) -> tuple[list[int], list[int], dict[int, mx.array] | None, bool, bool]:
+    """Return emitted tokens, committed nodes, host taps, native use and GPU tap ownership."""
+    eng = model.native_engine
+    tree = proposal.tree
+    step = tree.size == 1
+    sample = params["temp"] > 0
+    name = ("step_" if step else "verify_block_") + ("sample" if sample else "argmax")
+    fast = getattr(eng, name, None)
+    tree_opts = {}
+    if proposal.branched:
+        tree_opts = dict(tree_mask=tree.tree_mask, tree_pos_offsets=[m.bit_count()-1 for m in tree.tree_mask])
+    opts = dict(capture_layers=tap_layers, **tree_opts)
+    inputs = tree.tokens[0] if step else list(tree.tokens)
+    if eng is not None:
+        cache.ensure_allocated(cache.offset + tree.size, batch_size=1)
+        eng.bind_cache(cache)
+
+    if sample and tree_opts:
+        # Native verify_block_sample returns a prefix length, not per-node rows.
+        run = getattr(eng, "_run_chunk", None)
+        if (_supports(run, "keep_logits_on_gpu", "keep_taps_on_gpu", "tap_layout", *tree_opts)
+                and hasattr(getattr(eng, "_lib", None), "glimmer_engine_sample_io_logits")):
+            opts.update(tap_layout=1, keep_taps_on_gpu=gpu_taps)
+            return (*_native_tree_sample(eng, proposal, cache, params, opts, rng), True, gpu_taps)
+    elif _supports(fast, *tree_opts) and (not tap_layers or _supports(fast, "capture_layers")):
+        keep = gpu_taps and _supports(fast, "tap_layout", "keep_taps_on_gpu")
+        opts.update(tap_layout=1, keep_taps_on_gpu=keep)
+        if sample:
+            opts.update(params)
+            if step:
+                opts["u_sample" if _supports(fast, "u_sample") else "u_val"] = rng.random()
+            else:
+                opts.update(proposals=tree.tokens[1:], u_accept=rng.random(tree.size-1),
+                            u_final=rng.random(), **proposal.native_q())
+        result = fast(inputs, cache, **_kwargs(fast, **opts))
+        if step:
+            tok, taps = (result[0], result[-1]) if isinstance(result, tuple) else (result, None)
+            return [int(tok)], [0], taps, True, keep
+        if sample:
+            accepted, bonus, taps = result
+            return [*tree.tokens[1:accepted+1], int(bonus)], list(range(accepted+1)), taps, True, keep
+        winners, taps = result if isinstance(result, tuple) else (result, None)
+        return (*verify_tree_greedy(tree, winners), taps, True, keep)
+
+    fallback = getattr(eng, "step" if step else "verify_block", None)
+    native = _supports(fallback, *tree_opts)
+    if native:
+        logits, taps = fallback(inputs, cache, **opts)
+    elif tree_opts:
+        logits, taps = _forward_verify_tree_mlx(model, tree, cache, capture_layers=tap_layers)
+    else:
+        logits, taps, _ = model.forward_with_taps(mx.array([tree.tokens]), cache=cache, capture_layers=tap_layers)
+    rows = logits.reshape(tree.size, -1)
+    if step:
+        return [_sample_from_logits(rows[0], **params, key=key)], [0], taps, native, False
+    if not sample:
+        winners = mx.argmax(rows.astype(mx.float32), axis=-1).tolist()
+        return (*verify_tree_greedy(tree, winners), taps, native, False)
+    filtered = _apply_min_p_logits(rows, params["temp"], params["min_p"])
+    idx, mass = sparse_topk_probs(filtered, params["temp"], params["top_p"], params["top_k"])
+    mx.eval(idx, mass)
+    idx, mass = np.asarray(idx), np.asarray(mass)
+    produced, path = proposal.sample(idx, mass, [idx.shape[1]] * tree.size, idx[:, 0], rng)
+    return produced, path, taps, native, False
+
+
+def _drafter_propose(
+    drafter, cur_token, tapped, draft_cache, model, *, limit, width, params,
+    key, policy, lookup, lookup_steps, stats, fused_sync,
+) -> _Proposal:
+    opts = {name: params[name] for name in ("temp", "top_p", "top_k")}
+    if not (isinstance(drafter, DFlash2Runner) or getattr(drafter, "is_dflash2", False)):
+        # Retain the lightweight test and third-party drafter protocols.
+        opts.update(max_steps=limit, policy=policy)
+        if draft_cache is not None and hasattr(drafter, "propose_block"):
+            fn = drafter.propose_block
+            res = fn(draft_cache, cur_token, **_kwargs(fn, **opts))
+        else:
+            fn = next((getattr(drafter, n) for n in ("propose", "draft_block", "draft")
+                       if callable(getattr(drafter, n, None))), None)
+            if not fn:
+                return _Proposal.chain(cur_token, [])
+            if _supports(fn, "max_steps"):
+                res = fn(cur_token, tapped, **_kwargs(fn, **opts))
+            else:
+                res = fn(cur_token, tapped, limit)
         if isinstance(res, tuple):
-            props = [int(t) for t in res[0]][:max_steps]
-            if len(res) >= 3 and isinstance(res[1], mx.array) and isinstance(res[2], mx.array):
-                return props, res[1][: len(props)], res[2][: len(props)], draft_ms
-            d_probs = res[1] if len(res) > 1 and isinstance(res[1], mx.array) else None
-            return props, None, d_probs, draft_ms
-        return [int(t) for t in res][:max_steps], None, None, draft_ms
-    for method_name in ("propose", "draft_block", "draft"):
-        fn = getattr(drafter, method_name, None)
-        if not callable(fn):
-            continue
-        try:
-            res = fn(
-                int(cur_token),
-                tapped,
-                max_steps=int(max_steps),
-                temp=float(temp),
-                top_p=float(top_p),
-                top_k=int(top_k),
-                policy=policy,
-            )
-        except TypeError:
-            res = fn(int(cur_token), tapped, int(max_steps))
-        draft_ms = (time.perf_counter() - t0) * 1000.0
-        if res is None:
-            return [], None, None, draft_ms
-        if isinstance(res, tuple):
-            props = [int(t) for t in res[0]][:max_steps]
-            d_probs = res[1] if len(res) > 1 and isinstance(res[1], mx.array) else None
-            return props, None, d_probs, draft_ms
-        return [int(t) for t in res][:max_steps], None, None, draft_ms
-    return [], None, None, 0.0
+            ids = res[1] if len(res) >= 3 else None
+            probs = res[-1] if isinstance(res[-1], mx.array) else None
+            return _Proposal.chain(cur_token, list(res[0])[:limit], ids, probs)
+        return _Proposal.chain(cur_token, list(res or [])[:limit])
+
+    candidates = []
+    if lookup is not None and not lookup.in_cooldown:
+        matches = lookup.propose_multi(min(width - 1, lookup_steps), min_len=5, max_branches=2)
+        candidates = [(n, ep, span, 0.25) for n, ep, span in matches]
+        if candidates:
+            stats.short_lookup_checks += 1
+
+    meta = {}
+    opts.update(sampling=params["temp"] > 0, key=key, max_draft=limit, adaptive=True,
+                policy=policy, lookup_cands=candidates, meta_out=meta, fused_sync=fused_sync)
+    args = (cur_token, None, draft_cache, model)
+    eng = model.native_engine
+    # A causal-only native engine and MLX can round close head scores differently.
+    # Keep linear proposals on that engine unless a lookup hedge needs a tree.
+    native_tree = any(_supports(getattr(eng, name, None), "tree_mask", "tree_pos_offsets")
+                      for name in ("verify_block_argmax", "verify_block_sample", "verify_block"))
+    use_tree = eng is None or native_tree or candidates or not hasattr(drafter, "propose_block")
+    if hasattr(drafter, "propose_tree") and width > 2 and use_tree:
+        fn = drafter.propose_tree
+        tree = fn(*args, **_kwargs(fn, max_nodes=width, **opts))
+        proposal = _Proposal(tree, meta.get("tree_q_by_node", {}), meta.get("tree_child_order", {}),
+                             meta.get("tree_det_nodes", set()))
+    else:
+        fn = drafter.propose_block
+        tokens, ids, probs = fn(*args, **_kwargs(fn, **opts))
+        proposal = _Proposal.chain(cur_token, tokens[:limit], ids, probs)
+    if proposal.tree.size > width:
+        raise ValueError("Drafter exceeded the verification width")
+    if meta.get("short_accepted") or meta.get("hedge"):
+        proposal.cursor = meta["chosen_ep"]
+        proposal.lookup = meta["short_accepted"]
+        if meta["hedge"]:
+            proposal.hedge_token = next(span[0] for _, ep, span, _ in candidates if ep == proposal.cursor)
+    elif (lookup is not None and width >= 3 and meta.get("draft_ids")
+          and meta.get("step0_conf", 0) >= 0.5):
+        stats.graft_checks += 1
+        tok0 = meta["draft_ids"][0]
+        _, ep, span = lookup.propose_graft(tok0, min(width-2, lookup_steps), min_len=5)
+        if span:
+            stats.graft_matches += 1
+            # The first token still came from q_0. All grafted children are singletons.
+            graft = _Proposal.chain(cur_token, [tok0, *span], graft=True, cursor=ep-1)
+            if 0 in proposal.q:
+                graft.q[0] = proposal.q[0]
+            graft.det = set(range(2, graft.tree.size))
+            return graft
+    return proposal
+
+
+class _DraftHandoff:
+    """Keep GPU taps alive until the next draft command or an explicit flush."""
+
+    def __init__(self, model, runner, cache, draft_cache, tap_layers):
+        self.model, self.cache, self.draft_cache = model, cache, draft_cache
+        hook = getattr(runner, "_native_hook", None)
+        eng = model.native_engine
+        if isinstance(runner, DFlash2Runner) and eng is not None and runner.use_native_metal:
+            if hook is None or (isinstance(hook, GlimmerDFlash2NativeBridge) and hook.engine is not eng):
+                runner.attach_native_metal(model)
+                hook = runner._native_hook
+        self.hook = hook
+        self.enabled = bool(
+            tap_layers and tuple(sorted(set(tap_layers))) == tuple(tap_layers)
+            and getattr(hook, "can_read_taps", False) and hasattr(hook, "df2_sync_propose")
+            and _supports(getattr(hook, "df2_append_kv", None), "n_keep")
+            and _supports(getattr(runner, "propose_block", None), "fused_sync")
+            and (not hasattr(runner, "propose_tree") or _supports(runner.propose_tree, "fused_sync"))
+        )
+        self.pending: tuple[Any, ...] | None = None
+
+    def defer(self, start, path, width):
+        keep = len(path)
+        rollback = keep < width
+        if path[-1] != keep - 1:
+            _commit_tree_cache(self.model, self.cache, start, path, used_native=True)
+            self.pending = (self.cache, False, keep, start, None, tuple(path))
+            return
+        if rollback and not getattr(self.hook, "can_rollback", False):
+            _rollback_cache(self.model, self.cache, keep, start)
+            rollback = False
+        self.pending = (self.cache, rollback, keep, start)
+
+    def flush(self):
+        if self.pending is None:
+            return
+        cache, rollback, keep, start, *extra = self.pending
+        if rollback:
+            _rollback_cache(self.model, cache, keep, start)
+        opts = {"tap_indices": extra[1]} if extra else {}
+        self.hook.df2_append_kv(None, self.draft_cache, start, n_keep=keep, **opts)
+        self.pending = None
 
 
 def _drafter_rewind(
@@ -339,10 +759,9 @@ def _drafter_rewind(
     start_pos: int,
     *,
     draft_cache: Any | None = None,
-    draft_pos_offset: int = 0,
 ) -> None:
     if draft_cache is not None:
-        rel_target = max(0, int(start_pos) + int(n_keep) - int(draft_pos_offset))
+        rel_target = int(start_pos) + int(n_keep)
         if isinstance(draft_cache, DFlash2Cache):
             if draft_cache.seen > rel_target:
                 draft_cache.truncate(rel_target)
@@ -461,86 +880,75 @@ class GlimmerGenerator:
             matched = 0
         stats.cached_tokens = matched
 
-        # 2. Chunked GPU prefill inside `mlx_prefill_wired_scope`.
+        # 2. A strict prefix hit still needs draft context, even for a one-token tail.
         t_prefill_start = time.perf_counter()
-        remaining_ids = ids[matched:]
-        last_logits: mx.array | None = None
-        last_tapped: dict[int, mx.array] | None = None
-
-        draft_cache: Any | None = None
-        draft_pos_offset: int | None = None
+        draft_cache = None
         if eff_drafter is not None:
             if hasattr(eff_drafter, "make_cache"):
                 draft_cache = eff_drafter.make_cache()
             elif hasattr(eff_drafter, "reset"):
                 eff_drafter.reset()
+        handoff = _DraftHandoff(self.model, eff_drafter, cache, draft_cache, tap_layers)
+        has_draft_cache = isinstance(draft_cache, DFlash2Cache) and bool(tap_layers)
+        window = draft_cache.window if has_draft_cache else cache.swa_window
+        pos = matched
+        suffix = None
+        if matched and has_draft_cache:
+            key = _snapshot_key(disk_key, ids[:matched], eff_drafter, draft_cache)
+            if not _restore_draft(eff_pc, key, draft_cache, matched):
+                hydrate_n = min(matched, window)
+                pos -= hydrate_n
+                if matched <= cache.swa_window:
+                    cache.trim(hydrate_n)
+                else:
+                    suffix = _SuffixCache(cache, pos)
 
+        last_tapped = None
+        cap_ctrl = current_capacity_controller()
+        cancel_fn = current_cancel_check()
         with mlx_prefill_wired_scope(
-            len(remaining_ids),
-            total_seq=len(ids),
-            native_engines=(self.model.native_engine,),
+            len(ids) - pos, total_seq=len(ids), native_engines=(self.model.native_engine,),
         ):
-            cap_ctrl = current_capacity_controller()
-            cancel_fn = current_cancel_check()
-            pos = 0
-            while pos < len(remaining_ids):
+            while pos < len(ids):
                 if cancel_fn is not None and cancel_fn():
                     raise InferenceCancelled()
-                end = min(pos + chunk_sz, len(remaining_ids))
-                chunk_tokens = remaining_ids[pos:end]
-                chunk_start_abs = matched + pos
-                inp = mx.array([chunk_tokens], dtype=mx.int32)
-                is_last_chunk = end == len(remaining_ids)
                 t_c0 = time.perf_counter()
-                # Capture taps on chunks inside the drafter's window (or always on last chunk).
-                want_taps = tap_layers if (tap_layers and (is_last_chunk or (len(remaining_ids) - end) <= self.model.config.sliding_window)) else None
-                lg, tapped, _ = self.model.forward_with_taps(inp, cache=cache, capture_layers=want_taps)
-                if is_last_chunk:
-                    last_logits = lg[:, -1, :]
-                    last_tapped = {li: arr[:, -1:, :] for li, arr in tapped.items()} if tapped else None
+                read_only = suffix is not None and pos < matched
+                end = min(pos + chunk_sz, matched if pos < matched else len(ids))
+                chunk_tokens = ids[pos:end]
+                want_taps = tap_layers if pos < matched or end > len(ids) - window else None
+                lg, tapped, _ = self.model.forward_with_taps(
+                    mx.array([chunk_tokens], dtype=mx.int32),
+                    cache=suffix if read_only else cache, capture_layers=want_taps,
+                )
+                if end == len(ids):
+                    last_logits = lg[0, -1]
+                    last_tapped = {li: x[:, -1:, :] for li, x in tapped.items()} if tapped else None
+                    mx.eval(last_logits)
                 if want_taps and tapped:
-                    if draft_pos_offset is None:
-                        draft_pos_offset = chunk_start_abs
-                        if draft_cache is not None and hasattr(draft_cache, "rope_delta"):
-                            draft_cache.rope_delta = chunk_start_abs
                     _drafter_feed_context(
-                        eff_drafter,
-                        tapped,
-                        chunk_tokens,
-                        is_prefill=True,
-                        draft_cache=draft_cache,
-                        tap_layers=tap_layers,
-                        start_pos=chunk_start_abs,
-                        draft_pos_offset=draft_pos_offset,
+                        eff_drafter, tapped, chunk_tokens, is_prefill=True, draft_cache=draft_cache,
+                        tap_layers=tap_layers, start_pos=pos,
                     )
-                mx.eval(lg)
-                cache.materialize()
+                    if has_draft_cache:
+                        mx.eval(*draft_cache.pending_arrays())
+                if not read_only:
+                    cache.materialize()
                 if cap_ctrl is not None:
                     cap_ctrl.pace(time.perf_counter() - t_c0, cancel_check=cancel_fn)
                 pos = end
 
         stats.prompt_s = max(time.perf_counter() - t_prefill_start, 1e-9)
-        stats.prompt_tps = len(remaining_ids) / stats.prompt_s
+        stats.prompt_tps = (len(ids) - matched) / stats.prompt_s
+        if eff_pc is not None and eff_pc.store(ids, cache, disk_key=disk_key) and has_draft_cache:
+            _store_draft(eff_pc, _snapshot_key(disk_key, ids, eff_drafter, draft_cache), draft_cache)
 
-        # Persist completed prompt prefix into explicit prompt cache if configured.
-        if eff_pc is not None and len(remaining_ids) > 0:
-            eff_pc.store(ids, cache, disk_key=disk_key)
-
-        # Synchronize MLX prefill KV tensors before native Metal 4 decode begins.
-        if self.model.native_engine is not None and hasattr(self.model.native_engine, "sync_from_mlx_cache"):
-            self.model.native_engine.sync_from_mlx_cache(cache)
-
-        assert last_logits is not None
-        first_tok = _sample_from_logits(
-            last_logits[0],
-            temp=temp,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            key=_next_key(),
-        )
-        emitted = 1
-        stats.generation_tokens = 1
+        eng = self.model.native_engine
+        if hasattr(eng, "sync_from_mlx_cache"):
+            eng.sync_from_mlx_cache(cache)
+        params = dict(temp=temp, top_p=top_p, top_k=top_k, min_p=min_p)
+        first_tok = _sample_from_logits(last_logits, **params, key=_next_key())
+        emitted = stats.generation_tokens = 1
         yield [first_tok]
         if first_tok in eos or emitted >= max_tokens:
             self.last_stats = stats
@@ -548,228 +956,131 @@ class GlimmerGenerator:
                 stats_out.update(stats.to_dict())
             return
 
-        # 3. Decode loop with native Metal 4 / MLX dispatch + PromptLookup + DFlash-2 + Dinkelbach.
+        # 3. Commit only the visited path, including the anchor but not the bonus token.
         lookup = PromptLookup(ids, budget=max_tokens) if use_prompt_lookup else None
         if lookup is not None:
             lookup.push([first_tok])
-
-        max_draft_k = int(draft_steps) if draft_steps is not None else (15 if eff_drafter is not None else 7)
-        max_draft_k = max(1, min(15, max_draft_k))
-        policy = (
-            DinkelbachStoppingPolicy(
-                base_steps=3,
-                max_steps=max_draft_k,
-                ctx_len=len(ids),
-                sampling_mode=(temp > 0.0),
-            )
-            if (eff_drafter is not None or lookup is not None)
-            else None
+        max_draft_k = max(1, min(15, int(draft_steps) if draft_steps is not None else 15))
+        base_lookup_steps = min(7, max_draft_k)
+        lookup_k7_streak, lookup_steps = 0, base_lookup_steps
+        policy = DinkelbachStoppingPolicy(
+            base_steps=min(3, max_draft_k), max_steps=max_draft_k, ctx_len=len(ids),
+            sampling_mode=temp > 0.0, cost_profile=GLIMMER_VERIFY_COST_PROFILE,
         )
-
+        rng = np.random.default_rng(None if seed is None else int(seed) % (1 << 64))
         cur_tok = first_tok
         t_decode_start = time.perf_counter()
-        cap_ctrl = current_capacity_controller()
-        cancel_fn = current_cancel_check()
+        try:
+            while emitted < max_tokens:
+                if cancel_fn is not None and cancel_fn():
+                    raise InferenceCancelled()
+                t_step = time.perf_counter()
+                width = min(16, max_tokens - emitted, cache.swa_window)
+                limit = min(max_draft_k, width - 1)
+                copy_span = []
+                if lookup is not None and limit and (lookup_k7_streak or eff_drafter is None or lookup.in_cooldown):
+                    copy_span = lookup.propose(min(lookup_steps, width - 1))
 
-        while emitted < max_tokens:
-            if cancel_fn is not None and cancel_fn():
-                raise InferenceCancelled()
-            t_step_start = time.perf_counter()
-            remaining_gen = max_tokens - emitted
-            proposals: list[int] = []
-            draft_cand_ids: mx.array | None = None
-            draft_probs: mx.array | None = None
-            from_lookup = False
-            draft_ms = 0.0
-
-            # Priority 1: Zero-compute exact PromptLookup SA-IS / SAM / Duval streak.
-            if lookup is not None and remaining_gen > 1:
-                prop_lim = min(max_draft_k, remaining_gen - 1)
-                if prop_lim >= 1:
-                    proposals = lookup.propose(prop_lim)
-                    if proposals:
-                        from_lookup = True
-
-            # Priority 2: DFlash-2 learned block drafter.
-            if not proposals and eff_drafter is not None and remaining_gen > 1:
-                prop_lim = min(max_draft_k, remaining_gen - 1)
-                if prop_lim >= 1:
-                    proposals, draft_cand_ids, draft_probs, draft_ms = _drafter_propose(
-                        eff_drafter,
-                        cur_tok,
-                        last_tapped,
-                        target=self.model,
-                        max_steps=prop_lim,
-                        temp=temp,
-                        top_p=top_p,
-                        top_k=top_k,
-                        policy=policy,
-                        draft_cache=draft_cache,
-                        key=_next_key(),
+                draft_ms = 0.0
+                if limit and eff_drafter is not None and not copy_span:
+                    t_draft = time.perf_counter()
+                    proposal = _drafter_propose(
+                        eff_drafter, cur_tok, last_tapped, draft_cache, self.model,
+                        limit=limit, width=width, params=params, key=_next_key(), policy=policy,
+                        lookup=lookup, lookup_steps=lookup_steps, stats=stats, fused_sync=handoff.pending,
                     )
-                    if proposals:
-                        stats.used_dflash2 = True
-
-            if proposals:
-                t_cyc = time.perf_counter()
-                start_pos = cache.offset
-                verify_tokens = [cur_tok, *proposals]
-                t_ver = time.perf_counter()
-                lg_blk, tapped_blk, used_native = _forward_verify_block(
-                    self.model,
-                    verify_tokens,
-                    cache,
-                    capture_layers=tap_layers,
-                )
-                mx.eval(lg_blk)
-                verify_ms = (time.perf_counter() - t_ver) * 1000.0
-                if used_native:
-                    stats.used_native_metal = True
-
-                k_prop = len(proposals)
-                rows_lg = lg_blk[0]  # (k_prop + 1, V)
-
-                if temp <= 0.0:
-                    winners = mx.argmax(rows_lg.astype(mx.float32), axis=-1)
-                    mx.eval(winners)
-                    win_list = [int(x) for x in winners.tolist()]
-                    n_acc = 0
-                    while n_acc < k_prop and win_list[n_acc] == proposals[n_acc]:
-                        n_acc += 1
-                    produced = proposals[:n_acc] + [win_list[n_acc]]
+                    handoff.pending = None
+                    draft_ms = (time.perf_counter() - t_draft) * 1000
+                    stats.used_dflash2 |= proposal.tree.size > 1
                 else:
-                    filtered_blk = _apply_min_p_logits(rows_lg, temp, min_p)
-                    target_probs = sampling_probs(filtered_blk, temp=temp, top_p=top_p, top_k=top_k)
-                    prop_mx = mx.array(proposals, dtype=mx.int32)
-                    if draft_cand_ids is not None and draft_probs is not None and not from_lookup:
-                        produced, n_acc = verify_sampled_sparse_q(
-                            prop_mx, draft_cand_ids, draft_probs, target_probs, key=_next_key()
-                        )
-                    elif draft_probs is not None and not from_lookup:
-                        produced, n_acc = verify_sampled(
-                            prop_mx, draft_probs, target_probs, key=_next_key()
-                        )
-                    else:
-                        produced, n_acc = verify_deterministic(
-                            prop_mx, target_probs, key=_next_key()
-                        )
+                    # A copy streak or a serial step must not overwrite pending target taps.
+                    handoff.flush()
+                    proposal = _Proposal.chain(cur_tok, copy_span, lookup=bool(copy_span))
 
-                # Roll back rejected KV slots (and SWA ring wraparound slots cleanly).
-                n_keep = 1 + n_acc
-                if n_keep < len(verify_tokens):
-                    _rollback_cache(self.model, cache, n_keep=n_keep, start_pos=start_pos)
-                    _drafter_rewind(
-                        eff_drafter,
-                        n_keep=n_keep,
-                        start_pos=start_pos,
-                        draft_cache=draft_cache,
-                        draft_pos_offset=draft_pos_offset or 0,
-                    )
-
-                if tap_layers and tapped_blk:
-                    kept_tapped = {li: arr[:, :n_keep, :] for li, arr in tapped_blk.items()}
-                    last_tapped = {li: arr[:, n_keep - 1 : n_keep, :] for li, arr in tapped_blk.items()}
-                    if draft_pos_offset is None:
-                        draft_pos_offset = start_pos
-                        if draft_cache is not None and hasattr(draft_cache, "rope_delta"):
-                            draft_cache.rope_delta = start_pos
-                    _drafter_feed_context(
-                        eff_drafter,
-                        kept_tapped,
-                        verify_tokens[:n_keep],
-                        is_prefill=False,
-                        draft_cache=draft_cache,
-                        tap_layers=tap_layers,
-                        start_pos=start_pos,
-                        draft_pos_offset=draft_pos_offset,
-                    )
-
-                stats.proposed += k_prop
-                stats.accepted += n_acc
-                stats.verify_rounds += 1
-                if from_lookup:
-                    if n_acc > 0:
-                        stats.lookup_hits += n_acc
-                    elif lookup is not None:
-                        lookup.reject()
-
-                cycle_ms = (time.perf_counter() - t_cyc) * 1000.0 + draft_ms
-                if policy is not None:
-                    policy.record_cycle(
-                        verify_t=len(verify_tokens),
-                        emitted=len(produced),
-                        cycle_ms=cycle_ms,
-                        verify_ms=verify_ms,
-                        draft_steps=0 if from_lookup else k_prop,
-                        draft_ms=draft_ms,
-                        accepted=n_acc,
-                        update_verify_bucket=not from_lookup,
-                    )
-
-                # Clip at EOS or max_tokens.
-                out_chunk: list[int] = []
+                tree = proposal.tree
+                start = cache.offset
+                t_ver = time.perf_counter()
+                produced, path, taps, native, gpu_taps = _verify(
+                    self.model, cache, proposal, tap_layers, handoff.enabled, params, rng,
+                    _next_key() if temp > 0 else None,
+                )
+                verify_ms = (time.perf_counter() - t_ver) * 1000
+                stats.used_native_metal |= native
                 hit_eos = False
-                for tid in produced:
-                    out_chunk.append(int(tid))
-                    emitted += 1
-                    if int(tid) in eos:
+                for i, token in enumerate(produced):
+                    if token in eos:
+                        produced = produced[:i+1]
+                        path = path[:i+1]
                         hit_eos = True
                         break
-                    if emitted >= max_tokens:
-                        break
-
-                if lookup is not None and out_chunk:
-                    lookup.push(out_chunk)
-                cur_tok = out_chunk[-1]
-                yield out_chunk
-                if cap_ctrl is not None:
-                    cap_ctrl.pace(time.perf_counter() - t_step_start, cancel_check=cancel_fn)
-                if hit_eos or emitted >= max_tokens:
-                    break
-            else:
-                step_start_pos = cache.offset
-                lg_step, tapped_step, used_native = _forward_step(
-                    self.model,
-                    cur_tok,
-                    cache,
-                    capture_layers=tap_layers,
-                )
-                if used_native:
-                    stats.used_native_metal = True
-                if tap_layers and tapped_step:
-                    last_tapped = tapped_step
-                    if draft_pos_offset is None:
-                        draft_pos_offset = step_start_pos
-                        if draft_cache is not None and hasattr(draft_cache, "rope_delta"):
-                            draft_cache.rope_delta = step_start_pos
-                    _drafter_feed_context(
-                        eff_drafter,
-                        tapped_step,
-                        [cur_tok],
-                        is_prefill=False,
-                        draft_cache=draft_cache,
-                        tap_layers=tap_layers,
-                        start_pos=step_start_pos,
-                        draft_pos_offset=draft_pos_offset,
-                    )
-                nxt = _sample_from_logits(
-                    lg_step[0, 0],
-                    temp=temp,
-                    top_p=top_p,
-                    top_k=top_k,
-                    min_p=min_p,
-                    key=_next_key(),
-                )
-                emitted += 1
+                emitted += len(produced)
+                keep = len(path)
+                accepted = keep - 1
+                if gpu_taps:
+                    handoff.defer(start, path, tree.size)
+                    if hit_eos or emitted == max_tokens:
+                        handoff.flush()
+                else:
+                    _commit_tree_cache(self.model, cache, start, path, used_native=native)
+                    if keep < tree.size:
+                        _drafter_rewind(eff_drafter, keep, start, draft_cache=draft_cache)
+                    if taps and tap_layers:
+                        kept = {li: arr[:, path, :] for li, arr in taps.items()}
+                        last_tapped = {li: arr[:, -1:, :] for li, arr in kept.items()}
+                        _drafter_feed_context(
+                            eff_drafter, kept, [tree.tokens[i] for i in path], draft_cache=draft_cache,
+                            tap_layers=tap_layers, start_pos=start,
+                        )
+                if tree.size > 1:
+                    stats.proposed += tree.size - 1
+                    stats.accepted += accepted
+                    stats.verify_rounds += 1
+                if proposal.branched:
+                    stats.tree_checks += 1
+                    stats.tree_accepted += accepted
+                    stats.tree_alt_wins += int(any(
+                        node != proposal.order.get(parent, tree.children[parent])[0]
+                        for parent, node in zip(path, path[1:])
+                    ))
                 if lookup is not None:
-                    lookup.push([nxt])
-                cur_tok = nxt
-                yield [nxt]
-                if cap_ctrl is not None:
-                    cap_ctrl.pace(time.perf_counter() - t_step_start, cancel_check=cancel_fn)
-                if nxt in eos:
-                    break
+                    copied = 0
+                    if proposal.lookup or proposal.hedge_token == produced[0]:
+                        copied = accepted
+                    elif proposal.graft:
+                        copied = max(0, accepted - 1)
+                    if copied:
+                        stats.lookup_hits += copied
+                        if proposal.cursor:
+                            lookup.set_cursor(proposal.cursor)
+                        if copy_span and lookup_k7_streak:
+                            stats.copy_streak_hits += 1
+                    elif proposal.lookup:
+                        lookup.reject()
+                    if copied and not tree.children[path[-1]]:
+                        lookup_k7_streak += 1
+                        lookup_steps = (7, 11, 15)[min(lookup_k7_streak - 1, 2)]
+                    else:
+                        lookup_k7_streak, lookup_steps = 0, base_lookup_steps
+                    lookup.push(produced)
 
+                stats.verify_t_histogram[tree.size] = stats.verify_t_histogram.get(tree.size, 0) + 1
+                cycle_ms = (time.perf_counter() - t_step) * 1000
+                policy.record_cycle(
+                    verify_t=tree.size, emitted=len(produced), cycle_ms=cycle_ms, verify_ms=verify_ms,
+                    draft_steps=tree.size-1 if draft_ms else 0, draft_ms=draft_ms,
+                    accepted=accepted, tested_steps=proposal.tested_steps(path),
+                )
+                cur_tok = produced[-1]
+                yield produced
+                if cap_ctrl is not None:
+                    cap_ctrl.pace(cycle_ms / 1000, cancel_check=cancel_fn)
+                if hit_eos:
+                    break
+        finally:
+            handoff.flush()
+
+        hist = stats.verify_t_histogram
+        stats.mean_verify_t = sum(t * count for t, count in hist.items()) / max(1, sum(hist.values()))
         stats.decode_s = max(time.perf_counter() - t_decode_start, 1e-9)
         stats.generation_tokens = emitted
         dec_toks = max(0, emitted - 1)
@@ -846,9 +1157,7 @@ class GlimmerGenerator:
                     prompt_tokens=len(ids),
                     generation_tokens=len(emitted_ids),
                 )
-            if stopped:
-                break
-
+            # Let stream_tokens finalise telemetry after yielding EOS.
         yield GlimmerGenerationChunk(
             text="",
             token_ids=[],
@@ -907,7 +1216,7 @@ def stream_glimmer(
     use_prompt_lookup: bool = True,
     stats_out: dict[str, Any] | None = None,
 ) -> Iterator[list[int]]:
-    """Stream generated token ID chunks from a loaded `GlimmerModel` (matches `stream_qwen4` convention)."""
+    """Stream generated token ID chunks from a loaded `GlimmerModel`."""
     gen = GlimmerGenerator(model, drafter=drafter, prompt_cache=prompt_cache)
     yield from gen.stream_tokens(
         prompt_ids,

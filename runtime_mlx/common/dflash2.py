@@ -6,12 +6,16 @@ shortlists, adaptive verification length selection, and a native Metal 4 acceler
 """
 from __future__ import annotations
 
+import ctypes as ct
+import hashlib
+import inspect
 import itertools
 import json
-import mmap
+import math
 import os
 import struct
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol, Sequence, runtime_checkable
 from uuid import uuid4
@@ -21,9 +25,19 @@ import mlx.nn as nn
 import numpy as np
 
 from .metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
-from .native_metal import LamqPtrView, mx_ptr_view
+from .native_metal import (
+    NATIVE_METAL_DIR,
+    LamqPtrView,
+    compile_objc_dylib,
+    get_common_metal_ctx,
+    mx_ptr_view,
+    native_metal_enabled,
+)
+from .native_metal.loader import map_readonly_weights
+from .safetensors_stream import ST_STR_TO_MX
+from .speculative import DinkelbachStoppingPolicy, SpecTree, VerifyCostProfile, build_dfs_tree
 from .topk import block_topk_indices
-from .weight_codecs import ZP16Scales, decode_zp16
+from .weight_codecs import ZP16Scales, q4_zp16_matmul
 
 _DF2_CACHE_UID_GEN = itertools.count(1)
 _DEFAULT_ROLLBACK_SLACK = 32
@@ -31,6 +45,16 @@ _DEFAULT_ROLLBACK_SLACK = 32
 # Default M6 cycle cost curves (draft + target verify) for verify lengths k=1..7.
 _DEFAULT_CYCLE_COST_MS = np.array([33.0, 35.5, 38.5, 42.0, 46.0, 49.5, 50.5], dtype=np.float64)
 _DEFAULT_SPLIT_CYCLE_COST_MS = np.array([72.0, 92.0, 112.0, 134.0, 158.0, 182.0, 206.0], dtype=np.float64)
+
+
+# Resident dense 30B target prior, indexed by target width T=1..16 (anchor included).
+# Price the single parallel draft pass once. Live target and draft timings replace this prior.
+_GLIMMER_VERIFY_MS = (104., 106., 108., 110., 112., 114., 116., 118.,
+                       121., 123., 125., 127., 129., 131., 133., 135.)
+GLIMMER_VERIFY_COST_PROFILE = VerifyCostProfile(
+    draft_ms=13.0, marginal_ms=2.0, increments_ms=tuple(np.diff(_GLIMMER_VERIFY_MS)),
+)
+GLIMMER_CYCLE_COST_MS = np.asarray(_GLIMMER_VERIFY_MS) + GLIMMER_VERIFY_COST_PROFILE.draft_ms
 
 
 def _grown_capacity(current: int, needed: int, *, step: int = 256) -> int:
@@ -56,20 +80,45 @@ def _verify_cost_profile(
     *,
     is_split: bool = False,
     cost_profile_ms: np.ndarray | Sequence[float] | None = None,
+    policy: DinkelbachStoppingPolicy | None = None,
 ) -> np.ndarray:
     """Return a length-`gamma` array of estimated cycle latencies (ms) for verify lengths `k=1..gamma`."""
+    if cost_profile_ms is None and policy is not None and policy.cost_profile == GLIMMER_VERIFY_COST_PROFILE:
+        cost_profile_ms = GLIMMER_CYCLE_COST_MS[1:]
     if cost_profile_ms is not None:
         base = np.asarray(cost_profile_ms, dtype=np.float64).reshape(-1)
         if base.size == 0:
             raise ValueError("cost_profile_ms must be non-empty")
     else:
         base = _DEFAULT_SPLIT_CYCLE_COST_MS if is_split else _DEFAULT_CYCLE_COST_MS
-    if gamma <= base.shape[0]:
+    if gamma > base.size:
+        step = float(base[-1] - base[-2]) if base.size >= 2 else (24.0 if is_split else 3.5)
+        extra = np.arange(1, gamma - base.size + 1, dtype=np.float64) * max(step, 0.5)
+        base = np.concatenate([base, base[-1] + extra])
+    if policy is None:
         return base[:gamma]
-    step = float(base[-1] - base[-2]) if base.shape[0] >= 2 else (24.0 if is_split else 3.5)
-    step = max(step, 0.5)
-    extra = np.arange(1, gamma - base.shape[0] + 1, dtype=np.float64) * step
-    return np.concatenate([base, base[-1] + extra])
+
+    # T includes the anchor. Use live prices at measured widths and integrate the
+    # marginal cost from the nearest measured width for each unobserved width.
+    measured = policy._verify_ms_by_t
+    if not measured:
+        if policy.cost_profile is None:
+            return base[:gamma]
+        return base[:gamma] + policy._ema_draft_ms - policy.cost_profile.draft_ms
+    widths = np.arange(2, gamma + 2)
+    delta = [
+        measured[t] - measured[t - 1] if t in measured and t - 1 in measured
+        else policy.marginal_verify_ms(t) or 0.0
+        for t in range(2, max(gamma + 1, max(measured)) + 1)
+    ]
+    curve = np.cumsum([0.0, 0.0, *delta])
+    nearest = np.array([min(measured, key=lambda w: abs(t - w)) for t in widths])
+    verify = np.array([measured[w] for w in nearest]) + curve[widths] - curve[nearest]
+    # record_cycle reports draft cost per proposal. A parallel pass pays it once
+    # for the observed block, not again for each additional target row.
+    counts = policy._verify_n_by_t
+    steps = sum((t - 1) * n for t, n in counts.items()) / max(1, sum(counts.values()))
+    return np.maximum(verify, 0.5) + policy._ema_draft_ms * max(1.0, steps)
 
 
 def _select_optimal_verify_len(
@@ -79,6 +128,7 @@ def _select_optimal_verify_len(
     alpha: float = 1.4,
     is_split: bool = False,
     cost_profile_ms: np.ndarray | Sequence[float] | None = None,
+    policy: DinkelbachStoppingPolicy | None = None,
 ) -> int:
     """Pick verify length `k* in [min_k..gamma]` maximising expected tokens/ms under verify costs."""
     probs = np.asarray(step_probs, dtype=np.float64).reshape(-1)
@@ -87,9 +137,14 @@ def _select_optimal_verify_len(
     if gamma <= min_k:
         return gamma
     surv = np.cumprod(np.power(np.clip(probs, 1e-6, 1.0), float(alpha)))
-    exp_toks = 1.0 + np.cumsum(surv)
-    rates = exp_toks / _verify_cost_profile(gamma, is_split=is_split, cost_profile_ms=cost_profile_ms)
-    return int(np.argmax(rates[min_k - 1 :])) + min_k
+    costs = _verify_cost_profile(gamma, is_split=is_split, cost_profile_ms=cost_profile_ms, policy=policy)
+    return _optimal_width(surv, costs, min_k)
+
+
+def _optimal_width(gains: np.ndarray, costs: np.ndarray, min_k: int) -> int:
+    """Maximise renewal reward. Each accepted row adds one token to the guaranteed bonus."""
+    rates = (1.0 + np.cumsum(gains)) / costs
+    return int(np.argmax(rates[min_k - 1:])) + min_k
 
 
 def _apply_nucleus_topk_np(probs: np.ndarray, *, top_p: float = 1.0, top_k: int = 0) -> np.ndarray:
@@ -141,19 +196,192 @@ def _quantize_linear(weight_bf16: mx.array, bits: int) -> tuple[Any, ...]:
     return (weight_bf16,)
 
 
-def _slice_linear_rows(desc: tuple[Any, ...], start: int, end: int) -> tuple[Any, ...]:
-    """Zero-copy row slice of a plain or MLX-quantized linear descriptor."""
+# Sushi STQ PAIR1, (c) 2026 Theinruj Toranavikrai (MIT).
+# N is the number of words per 16 x 32 tile. Never round a fractional rate.
+_STQ_ROWS = {
+    32: (0x3B22BE15, 3, 0x8ED78C13, 0x8ECE8C03),
+    40: (0x46C63E17, 19, 0x8F9A8E6E, 0x8E258FFE),
+    48: (0xF75D60FF, 19, 0x8E6E8F9A, 0x8E258FFE),
+    56: (0x82439F67, 19, 0x8E6E8F9A, 0x8E258FAE),
+    64: (0xE2C7FC0D, 19, 0x8F408FA0, 0x8F118FC9),
+}
+
+
+def _fwht128(x: mx.array) -> mx.array:
+    return mx.hadamard_transform(x.reshape(-1, 128), scale=128 ** -0.5).reshape(x.shape)
+
+
+def _stq_decode_pair1(trellis: mx.array) -> mx.array:
+    """Decode a bounded slab into the Sushi rotated matrix [K_pad, M_pad]."""
+    op, it, _, nw = trellis.shape
+    n = nw * 2
+    mult, rot, m0, m1 = _STQ_ROWS[n]
+    end = mx.arange(1, 129, dtype=mx.uint32) * (n // 8)
+    last = (end - 1) >> 5
+    shift = ((last + 1) << 5) - end
+    low = mx.take(trellis, last, axis=-1) >> shift
+    prev = mx.take(trellis, (last + nw - 1) % nw, axis=-1)
+    high = mx.where(shift == 0, 0, prev << ((32 - shift) & 31))
+    prod = ((low | high) & 0xFFFF) * mx.array(mult, dtype=mx.uint32)
+    rotated = (prod << rot) | (prod >> (32 - rot))
+
+    def pair_sum(word: mx.array, mask: int) -> mx.array:
+        parts = (word & mx.array(mask, dtype=mx.uint32)).view(mx.float16)
+        return (parts[..., ::2] + parts[..., 1::2]) * 4096.0
+
+    pairs = mx.stack([pair_sum(prod, m0), pair_sum(rotated, m1)], axis=-1)
+    # [op,it,plane,lane//4,lane%4,j//2,j%2,pair] -> input rows, output columns.
+    tiles = pairs.reshape(op, it, 2, 8, 4, 2, 2, 2)
+    return tiles.transpose(1, 6, 4, 7, 0, 2, 5, 3).reshape(it * 16, op * 32)
+
+
+@dataclass(frozen=True)
+class _STQLinear:
+    trellis: mx.array
+    suh: mx.array
+    svh: mx.array
+    din: int
+    dout: int
+
+    @property
+    def n(self) -> int:
+        return int(self.trellis.shape[-1]) * 2
+
+    def __post_init__(self) -> None:
+        w = self.trellis
+        if (w.dtype != mx.uint32 or w.ndim != 4 or w.shape[2] != 2 or self.n not in _STQ_ROWS
+                or w.shape[0] % 4 or w.shape[1] % 8
+                or self.suh.size != w.shape[1] * 16 or self.svh.size != w.shape[0] * 32
+                or not 0 < self.din <= self.suh.size or not 0 < self.dout <= self.svh.size
+                or any(v.dtype not in (mx.float16, mx.float32) for v in (self.suh, self.svh))):
+            raise ValueError(f"Invalid STQ PAIR1 layout {w.shape} for {self.din} -> {self.dout}")
+
+    def __call__(self, x: mx.array) -> mx.array:
+        x2 = x.reshape(-1, self.din).astype(mx.float32)
+        if self.din != self.suh.size:
+            x2 = mx.pad(x2, [(0, 0), (0, self.suh.size - self.din)])
+        rot = _fwht128(x2 * self.suh)
+        if x2.shape[0] > 1:
+            # NAX packs the left operand as half. GEMV uses float.
+            rot = rot.astype(mx.float16).astype(mx.float32)
+        chunks = []
+        # Bound decode intermediates even for the 33,280-column input projection.
+        step = max(4, 2**20 // (128 * self.suh.size) * 4)
+        for off in range(0, self.trellis.shape[0], step):
+            dense = _stq_decode_pair1(self.trellis[off:off + step])
+            chunk = rot @ dense.astype(mx.float32)
+            chunks.append(chunk)
+            if step < self.trellis.shape[0]:
+                mx.eval(chunk)
+        out = _fwht128(mx.concatenate(chunks, axis=-1)) * self.svh
+        return out[..., :self.dout].reshape(*x.shape[:-1], self.dout).astype(mx.bfloat16)
+
+
+@dataclass(frozen=True)
+class _NaxQ4:
+    """Store resident Q4 blocks in NAX order. Keep all packed codes and metadata lossless."""
+
+    codes: mx.array
+    scales: mx.array
+    biases_or_lut: mx.array
+
+    @staticmethod
+    def pack(desc: _Linear) -> _Linear:
+        if not isinstance(desc, tuple) or not (len(desc) == 2 or len(desc) == 4 and desc[3] == 4):
+            return desc
+        w, sc, bi = _linear_arrays(desc)
+        m, groups = sc.shape
+        if m < 1024 or m % 32 or groups < 8 or groups % 4:
+            return desc
+
+        def metadata(a: mx.array) -> mx.array:
+            return mx.contiguous(a.reshape(m // 32, 32, groups).transpose(0, 2, 1))
+
+        # Each SIMD lane streams two uint4 loads per 32x64 weight tile.
+        w = w.reshape(m // 32, 2, 2, 8, groups, 4, 2).transpose(0, 4, 1, 3, 5, 2, 6)
+        return _NaxQ4(mx.contiguous(w), metadata(sc), bi if len(desc) == 2 else metadata(bi))
+
+    def __call__(self, x: mx.array) -> mx.array:
+        # Restore row order on demand if the caller detaches the native engine.
+        tiles, groups, _ = self.scales.shape
+        w = self.codes.transpose(0, 2, 5, 3, 1, 4, 6).reshape(tiles * 32, groups * 8)
+        sc = self.scales.transpose(0, 2, 1).reshape(tiles * 32, groups)
+        if sc.dtype == mx.uint16:
+            return q4_zp16_matmul(x.astype(mx.bfloat16), w, ZP16Scales(sc, self.biases_or_lut))
+        bi = self.biases_or_lut.transpose(0, 2, 1).reshape(tiles * 32, groups)
+        return _apply_linear(x, (w, sc, bi, 4))
+
+
+_Linear = tuple[Any, ...] | _STQLinear | _NaxQ4
+
+
+def _linear_arrays(desc: _Linear) -> tuple[mx.array, ...]:
+    if isinstance(desc, _NaxQ4):
+        return desc.codes, desc.scales, desc.biases_or_lut
+    if isinstance(desc, _STQLinear):
+        return desc.trellis, desc.suh, desc.svh
+    if len(desc) == 2:
+        w, zp = desc
+        return w, zp.packed_sb, zp.zp_lut
+    return desc[:3]
+
+
+def _slice_linear_rows(desc: _Linear, start: int, end: int) -> _Linear:
+    """Slice output rows without expanding the weights."""
+    if isinstance(desc, _STQLinear):
+        if start % 128 or end % 128:
+            raise ValueError("STQ slices must preserve whole FWHT blocks")
+        return _STQLinear(desc.trellis[start // 32:end // 32], desc.suh, desc.svh[start:end],
+                          desc.din, end - start)
     if len(desc) == 4:
         wq, sc, bi, bits = desc
         return (wq[start:end], sc[start:end], bi[start:end], bits)
+    if len(desc) == 2:
+        w, zp = desc
+        return w[start:end], ZP16Scales(zp.packed_sb[start:end], zp.zp_lut)
     return (desc[0][start:end],)
 
 
-def _apply_linear(x: mx.array, desc: tuple[Any, ...]) -> mx.array:
+def _fuse_rows(parts: list[_Linear]) -> _Linear | None:
+    """Fuse only compatible formats. Do not change signs, group boundaries or ZP16 tables."""
+    first = parts[0]
+    if isinstance(first, _STQLinear):
+        if not all(isinstance(p, _STQLinear) and p.n == first.n and p.svh.size == p.dout
+                   and p.suh.shape == first.suh.shape and mx.array_equal(first.suh, p.suh).item()
+                   for p in parts):
+            return None
+        return _STQLinear(mx.concatenate([p.trellis for p in parts]), first.suh,
+                          mx.concatenate([p.svh for p in parts]), first.din, sum(p.dout for p in parts))
+    if any(isinstance(p, _STQLinear) or len(p) != len(first) for p in parts):
+        return None
+    if len(first) == 2:
+        if not all(mx.array_equal(p[1].zp_lut, first[1].zp_lut).item() for p in parts[1:]):
+            return None
+        return (mx.concatenate([p[0] for p in parts]),
+                ZP16Scales(mx.concatenate([p[1].packed_sb for p in parts]), first[1].zp_lut))
+    if len(first) == 4:
+        if any(p[3] != first[3] or p[1].dtype != first[1].dtype for p in parts):
+            return None
+        return (*(mx.concatenate([p[i] for p in parts]) for i in range(3)), first[3])
+    return (mx.concatenate([p[0] for p in parts]),)
+
+
+def _apply_linear(x: mx.array, desc: _Linear) -> mx.array:
+    if isinstance(desc, (_STQLinear, _NaxQ4)):
+        return desc(x)
+    if len(desc) == 2:
+        return q4_zp16_matmul(x.astype(mx.bfloat16), *desc)
     if len(desc) == 4:
         wq, sc, bi, bits = desc
-        return mx.quantized_matmul(x, wq, sc, bi, transpose=True, group_size=64, bits=bits)
-    return x @ desc[0].T
+        out = mx.quantized_matmul(x.astype(sc.dtype), wq, sc, bi, transpose=True, group_size=64, bits=bits)
+        return out.astype(mx.bfloat16)
+    return x.astype(desc[0].dtype) @ desc[0].T
+
+
+def _project_parts(x: mx.array, layer: dict[str, Any], fused: str, parts: tuple[str, ...]) -> mx.array:
+    if fused in layer:
+        return _apply_linear(x, layer[fused])
+    return mx.concatenate([_apply_linear(x, layer[p]) for p in parts], axis=-1)
 
 
 @mx.compile
@@ -225,16 +453,14 @@ def _resolve_codebook_bits(selector_rank: int, codebook_bits: int | None = None)
 class _MmapBF16Table:
     """Zero-Metal-RAM `mmap` row lookup directly into a BF16 safetensors tensor."""
 
-    def __init__(self, path: Path, byte_offset: int, rows: int, cols: int) -> None:
-        self.rows = int(rows)
-        self.cols = int(cols)
-        self._fd: int | None = os.open(str(path), os.O_RDONLY)
-        self._mm: mmap.mmap | None = mmap.mmap(self._fd, 0, access=mmap.ACCESS_READ)
+    def __init__(self, data: np.ndarray, base: int, spec: dict[str, Any]) -> None:
+        self.rows, self.cols = spec["shape"]
+        start, end = spec["data_offsets"]
+        if (spec["dtype"] != "BF16" or min(self.rows, self.cols) <= 0 or start < 0
+                or end - start != 2 * self.rows * self.cols or base + end > data.nbytes):
+            raise ValueError("Invalid BF16 Markov codebook")
         self._arr: np.ndarray | None = np.frombuffer(
-            self._mm,
-            dtype="<u2",
-            offset=int(byte_offset),
-            count=self.rows * self.cols,
+            data, dtype="<u2", offset=base + start, count=self.rows * self.cols,
         ).reshape(self.rows, self.cols)
 
     def gather_mx(self, ids_np: np.ndarray) -> mx.array:
@@ -244,18 +470,6 @@ class _MmapBF16Table:
 
     def close(self) -> None:
         self._arr = None
-        if self._mm is not None:
-            try:
-                self._mm.close()
-            except Exception:
-                pass
-            self._mm = None
-        if self._fd is not None:
-            try:
-                os.close(self._fd)
-            except Exception:
-                pass
-            self._fd = None
 
 
 @dataclass(frozen=True)
@@ -685,6 +899,7 @@ class DFlash2Cache:
             return
         if start_pos < self.seen:
             raise ValueError(f"DFlash2 cache append start_pos={start_pos} < seen={self.seen}")
+        self._native_owned = False
         end_pos = start_pos + t
         if t > self.ring_cap:
             drop = t - self.ring_cap
@@ -819,12 +1034,185 @@ class DFlash2Cache:
         self.rope_delta = rope_delta
 
 
+_LookupCandidate = tuple[int, int, list[int]] | tuple[int, int, list[int], float]
+
+
+def _lookup_gate(
+    ids: np.ndarray, probs: np.ndarray, short_cand: Sequence[int] | None,
+    short_gate_prob: float, lookup_cands: Sequence[_LookupCandidate] | None,
+    meta: dict[str, Any], *, allow_hedge: bool,
+) -> list[int]:
+    """Gate exact suffixes on the untruncated first Markov row, before any random draw."""
+    candidates = lookup_cands or ([(0, 0, short_cand, short_gate_prob)] if short_cand else [])
+    best = -1.0
+    chosen: list[int] = []
+    meta.update(short_accepted=False, short_rejected=bool(candidates), chosen_mlen=0, chosen_ep=0, hedge=False)
+    for mlen, end, span, *threshold in candidates:
+        if not span:
+            continue
+        hits = np.flatnonzero(ids == span[0])
+        if not hits.size:
+            continue
+        col = int(hits[0])
+        p = float(probs[col])
+        if p <= best or p < (threshold[0] if threshold else short_gate_prob):
+            continue
+        best, chosen = p, list(span)
+        hedge = allow_hedge and col != int(np.argmax(probs))
+        meta.update(short_accepted=not hedge, short_rejected=False, chosen_mlen=int(mlen),
+                    chosen_ep=int(end), hedge=hedge)
+    return chosen
+
+
+def _probabilities(logits: np.ndarray, temp: float) -> np.ndarray:
+    row = np.asarray(logits, dtype=np.float64)
+    p = np.exp((row - row.max(axis=-1, keepdims=True)) / max(temp, 1e-5))
+    return p / p.sum(axis=-1, keepdims=True)
+
+
+def _draw_column(probs: np.ndarray, u: float) -> tuple[int, float]:
+    """Return a sample and a fresh conditional uniform within its CDF interval."""
+    cdf = np.cumsum(probs)
+    r = max(0.0, min(u * cdf[-1], np.nextafter(cdf[-1], 0.0)))
+    col = int(np.searchsorted(cdf, r, side="right"))
+    left = float(cdf[col - 1]) if col else 0.0
+    return col, (r - left) / probs[col]
+
+
+def _tree_shape(
+    probs: np.ndarray, limit: int, *, children: int, adaptive: bool, min_k: int, alpha: float,
+    policy: DinkelbachStoppingPolicy | None, cost_profile_ms: Sequence[float] | np.ndarray | None,
+    is_split: bool,
+) -> np.ndarray:
+    """Budget children per depth by their estimated joint probability of acceptance."""
+    ranked = np.sort(probs, axis=1)[:, ::-1][:, :children] ** alpha
+    prefix = np.r_[1.0, np.cumprod(ranked[:-1, 0])]
+    gains = (prefix[:, None] * ranked).ravel()
+    # A sibling never precedes its primary. Stable ordering also preserves this for ties.
+    order = np.argsort(-gains, kind="stable")[:limit]
+    if adaptive and len(order) > min_k:
+        costs = _verify_cost_profile(len(order), is_split=is_split, cost_profile_ms=cost_profile_ms, policy=policy)
+        order = order[:_optimal_width(gains[order], costs, min_k)]
+    return np.bincount(order // children)
+
+
+@dataclass
+class _DraftPath:
+    ids: list[int]
+    q_rows: np.ndarray | None
+    alternatives: list[list[int]]
+
+    def tree(self, anchor_id: int, cand: np.ndarray, meta: dict[str, Any]) -> SpecTree:
+        tree = build_dfs_tree(anchor_id, [self.ids, *self.alternatives])
+        order = {node: list(ch) for node, ch in enumerate(tree.children) if ch}
+        q_by_node: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        det = set(range(1, tree.size)) if meta["short_accepted"] or meta["hedge"] else set()
+        # DFS sorts by subtree size, not by draw order. The stochastic child
+        # must be tested before a deterministic hedge, even if the hedge is longer.
+        if not meta["short_accepted"]:
+            parent = 0
+            for depth, token in enumerate(self.ids):
+                children = order[parent]
+                primary = next(c for c in children if tree.tokens[c] == token)
+                children.remove(primary)
+                children.insert(0, primary)
+                det.discard(primary)
+                if self.q_rows is not None:
+                    q_by_node[parent] = (cand[depth], self.q_rows[depth])
+                parent = primary
+        meta.update(tree_q_by_node=q_by_node, tree_child_order=order, tree_det_nodes=det)
+        return tree
+
+
+def _markov_path(
+    cand: np.ndarray, scores: np.ndarray, *, sampling: bool, temp: float, top_p: float, top_k: int,
+    u_draws: np.ndarray | None, adaptive: bool, min_k: int, alpha: float, is_split: bool,
+    cost_profile_ms: Sequence[float] | np.ndarray | None, policy: DinkelbachStoppingPolicy | None,
+    short_cand: Sequence[int] | None, short_gate_prob: float, lookup_cands: Sequence[_LookupCandidate] | None,
+    meta: dict[str, Any], max_nodes: int | None = None,
+) -> _DraftPath:
+    gamma, k = cand.shape
+    limit = gamma if max_nodes is None else max(0, min(int(max_nodes), 16) - 1)
+    if not limit or not gamma:
+        meta.update(draft_ids=[], short_accepted=False, short_rejected=False, hedge=False, step0_conf=0.0)
+        return _DraftPath([], None, [])
+
+    # Choose width before sampling. Decisions based on future random draws
+    # would bias the distribution of a child offered for verification.
+    depth = min(gamma, limit)
+    parents = np.zeros(depth, dtype=np.intp)
+    for e in range(1, depth):
+        parents[e] = np.argmax(scores[e - 1, parents[e - 1]])
+    conf = _probabilities(scores[np.arange(depth), parents], max(temp, 1.0) if sampling else 1.0)
+    span = _lookup_gate(cand[0], conf[0], short_cand, short_gate_prob, lookup_cands, meta,
+                        allow_hedge=max_nodes is not None and limit >= 2)
+    if meta["short_accepted"]:
+        ids = span[:limit]
+        meta.update(draft_ids=ids, step0_conf=float(conf[0, np.argmax(cand[0] == ids[0])]))
+        return _DraftPath(ids, None, [])
+
+    children = min(k, top_k if top_k > 0 else k) if sampling else min(2, k)
+    counts = None
+    alternatives: list[list[int]] = []
+    if span:
+        hedge = span[:max(1, limit // 2)]
+        alternatives.append(hedge)
+        depth = min(depth, limit - len(hedge))
+    if max_nodes is not None and not span and children > 1:
+        counts = _tree_shape(conf, limit, children=children, adaptive=adaptive, min_k=max(min_k, 1),
+                             alpha=alpha, policy=policy, cost_profile_ms=cost_profile_ms, is_split=is_split)
+        depth = len(counts)
+    elif adaptive:
+        depth = _select_optimal_verify_len(
+            conf[:depth].max(axis=1), min_k=min_k, alpha=alpha, policy=policy,
+            is_split=is_split, cost_profile_ms=cost_profile_ms,
+        )
+
+    q_rows = None
+    if sampling:
+        q_rows = np.empty((depth, k), dtype=np.float64)
+        draws = (np.random.default_rng().random(gamma + limit) if u_draws is None
+                 else np.asarray(u_draws, dtype=np.float64).reshape(-1))
+        if draws.size < depth:
+            raise ValueError("Each sampled draft step needs one uniform draw")
+        siblings = iter(draws[gamma:])
+
+    ids = []
+    col = 0
+    for e in range(depth):
+        if sampling:
+            probs = _probabilities(scores[e, col], temp)
+            probs = _apply_nucleus_topk_np(probs, top_p=top_p, top_k=top_k)
+            q_rows[e] = probs
+            col, u_next = _draw_column(probs, draws[e])
+        else:
+            probs = conf[e]
+            col = int(np.argmax(probs))
+        if e == 0:
+            meta["step0_conf"] = float(conf[0, col])
+        if counts is not None and counts[e] > 1:
+            remaining = probs.copy()
+            alt = col
+            for _ in range(counts[e] - 1):
+                remaining[alt] = 0.0
+                if remaining.sum() <= 0:
+                    break
+                if sampling:
+                    alt, u_next = _draw_column(remaining, next(siblings, u_next))
+                else:
+                    alt = int(np.argmax(remaining))
+                alternatives.append([*ids, int(cand[e, alt])])
+        ids.append(int(cand[e, col]))
+    meta["draft_ids"] = ids
+    return _DraftPath(ids, q_rows, alternatives)
+
+
 class DFlash2MarkovSelector:
     """Rank-R bilinear Markov path selector supporting Q4/Q8/BF16 GPU and clean-mmap codebooks."""
 
     def __init__(
         self,
-        hidden_proj: mx.array,
+        hidden_proj: mx.array | _Linear,
         *,
         pred_codebook: mx.array | None = None,
         succ_codebook: mx.array | None = None,
@@ -833,9 +1221,15 @@ class DFlash2MarkovSelector:
         codebook_bits: int | None = None,
         top_k: int = 16,
     ) -> None:
-        self.hidden_proj = hidden_proj.astype(mx.bfloat16)
-        self.selector_rank = int(self.hidden_proj.shape[0])
-        self.hidden_size = int(self.hidden_proj.shape[1])
+        self._projection = (hidden_proj.astype(mx.bfloat16),) if isinstance(hidden_proj, mx.array) else hidden_proj
+        proj = self._projection
+        if isinstance(proj, _STQLinear):
+            self.selector_rank, self.hidden_size = proj.dout, proj.din
+        else:
+            self.selector_rank = int(proj[0].shape[0])
+            self.hidden_size = int(proj[0].shape[1]) * 32 // (proj[3] if len(proj) == 4 else 4 if len(proj) == 2 else 32)
+        self.hidden_proj = _linear_arrays(proj)[0]
+        mx.eval(*_linear_arrays(proj))
         self.top_k = int(top_k)
 
         self._pred_mmap: _MmapBF16Table | None = pred_mmap
@@ -846,6 +1240,9 @@ class DFlash2MarkovSelector:
         self._succ_q: tuple[mx.array, mx.array, mx.array, int] | None = None
 
         if pred_mmap is not None and succ_mmap is not None:
+            if (pred_mmap.rows != succ_mmap.rows or pred_mmap.cols != self.selector_rank
+                    or succ_mmap.cols != self.selector_rank):
+                raise ValueError("Mapped codebooks must share the selector rank and vocabulary")
             self.codebook_bits = 0
             self.vocab_size = pred_mmap.rows
             mx.eval(self.hidden_proj)
@@ -875,39 +1272,37 @@ class DFlash2MarkovSelector:
         cls,
         st_path: str | Path,
         *,
-        hidden_proj: mx.array,
+        hidden_proj: mx.array | _Linear,
         pred_key: str,
         succ_key: str,
         codebook_bits: int | None = None,
         top_k: int = 16,
         weights_dict: dict[str, mx.array] | None = None,
+        _mapping: np.ndarray | None = None,
     ) -> DFlash2MarkovSelector:
         """Build a selector from a `.safetensors` file, using zero-GPU-RAM mmap when `codebook_bits == 0`."""
-        rank = int(hidden_proj.shape[0])
+        if isinstance(hidden_proj, _STQLinear):
+            rank = hidden_proj.dout
+        elif isinstance(hidden_proj, tuple):
+            rank = int(hidden_proj[0].shape[0])
+        else:
+            rank = int(hidden_proj.shape[0])
         bits = _resolve_codebook_bits(rank, codebook_bits)
         path = Path(st_path)
         if bits == 0:
-            with open(path, "rb") as f:
-                hdr_len = struct.unpack("<Q", f.read(8))[0]
-                hdr = json.loads(f.read(hdr_len))
-            data_base = 8 + hdr_len
-            tables: list[_MmapBF16Table] = []
-            try:
-                for key_name in (pred_key, succ_key):
-                    meta = hdr[key_name]
-                    if meta["dtype"] != "BF16":
-                        raise ValueError(f"Expected BF16 codebook for {key_name}, got {meta['dtype']}")
-                    rows, cols = int(meta["shape"][0]), int(meta["shape"][1])
-                    off = data_base + int(meta["data_offsets"][0])
-                    tables.append(_MmapBF16Table(path, off, rows, cols))
-            except BaseException:
-                for tbl in tables:
-                    tbl.close()
-                raise
+            # The codebooks share the shard's clean pages with the draft linears.
+            data = _mapping
+            if data is None:
+                with path.open("rb") as f:
+                    data = map_readonly_weights(f.fileno(), os.fstat(f.fileno()).st_size)
+            data_base = 8 + struct.unpack_from("<Q", data)[0]
+            if data_base > min(100_000_008, data.nbytes):
+                raise ValueError("Invalid DFlash-2 safetensors header")
+            hdr = json.loads(data[8:data_base].tobytes())
             return cls(
                 hidden_proj,
-                pred_mmap=tables[0],
-                succ_mmap=tables[1],
+                pred_mmap=_MmapBF16Table(data, data_base, hdr[pred_key]),
+                succ_mmap=_MmapBF16Table(data, data_base, hdr[succ_key]),
                 codebook_bits=0,
                 top_k=top_k,
             )
@@ -928,7 +1323,7 @@ class DFlash2MarkovSelector:
     def project_hidden(self, pred_hidden: mx.array) -> mx.array:
         """Project `[1, gamma, H]` or `[gamma, H]` -> `[gamma, R]` BF16."""
         h2 = pred_hidden[0] if pred_hidden.ndim == 3 else pred_hidden
-        return (h2 @ self.hidden_proj.T).astype(mx.bfloat16)
+        return _apply_linear(h2, self._projection).astype(mx.bfloat16)
 
     @staticmethod
     def _gather_gpu(
@@ -1005,78 +1400,55 @@ class DFlash2MarkovSelector:
         alpha: float = 1.4,
         is_split: bool = False,
         cost_profile_ms: np.ndarray | Sequence[float] | None = None,
+        policy: DinkelbachStoppingPolicy | None = None,
+        short_cand: Sequence[int] | None = None,
+        short_gate_prob: float = 0.25,
+        lookup_cands: Sequence[_LookupCandidate] | None = None,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[list[int], mx.array | None, mx.array | None]:
-        """Walk greedy or sampled Markov path on `[gamma, K, K]` scores -> `(draft_ids, cand_mx, q_rows_mx)`."""
-        gamma, k = int(cand_np.shape[0]), int(cand_np.shape[1])
-        do_adapt = bool(adaptive and gamma > min_k)
-
-        if not sampling:
-            path = np.empty(gamma, dtype=np.int64)
-            step_p = np.empty(gamma, dtype=np.float64) if do_adapt else None
-            idx = 0
-            for e in range(gamma):
-                row = scores_np[e, 0 if e == 0 else idx]
-                idx = int(np.argmax(row))
-                path[e] = idx
-                if step_p is not None:
-                    r64 = row.astype(np.float64)
-                    ex = np.exp(r64 - r64[idx])
-                    step_p[e] = 1.0 / float(ex.sum())
-            k_out = (
-                _select_optimal_verify_len(
-                    step_p,
-                    min_k=min_k,
-                    alpha=alpha,
-                    is_split=is_split,
-                    cost_profile_ms=cost_profile_ms,
-                )
-                if step_p is not None
-                else gamma
-            )
-            return [int(cand_np[e, path[e]]) for e in range(k_out)], None, None
-
-        t_safe = max(float(temp), 1e-5)
-        if u_draws is None:
-            u_np = np.random.default_rng().uniform(0.0, 1.0, size=(gamma,))
-        else:
-            u_np = np.asarray(u_draws, dtype=np.float64).reshape(gamma)
-
-        q_rows = np.empty((gamma, k), dtype=np.float32)
-        path = np.empty(gamma, dtype=np.int64)
-        step_p = np.empty(gamma, dtype=np.float64) if do_adapt else None
-        conf_temp = max(t_safe, 1.0)
-        for e in range(gamma):
-            raw = scores_np[e, 0 if e == 0 else int(path[e - 1])].astype(np.float64)
-            row = raw / t_safe
-            row = row - np.max(row)
-            probs = np.exp(row)
-            probs /= probs.sum()
-            probs = _apply_nucleus_topk_np(probs, top_p=top_p, top_k=top_k)
-            q_rows[e] = probs.astype(np.float32)
-            pick = int(np.searchsorted(np.cumsum(probs), u_np[e], side="right"))
-            path[e] = min(pick, k - 1)
-            if step_p is not None:
-                c_row = raw / conf_temp
-                c_row = c_row - np.max(c_row)
-                cp = np.exp(c_row)
-                step_p[e] = 1.0 / float(cp.sum())
-        k_out = (
-            _select_optimal_verify_len(
-                step_p,
-                min_k=min_k,
-                alpha=alpha,
-                is_split=is_split,
-                cost_profile_ms=cost_profile_ms,
-            )
-            if step_p is not None
-            else gamma
+        """Walk the Markov lattice. Return sparse Q rows only for stochastic proposals."""
+        path = _markov_path(
+            cand_np, scores_np, sampling=sampling, temp=temp, top_p=top_p, top_k=top_k, u_draws=u_draws,
+            adaptive=adaptive, min_k=min_k, alpha=alpha, is_split=is_split, cost_profile_ms=cost_profile_ms,
+            policy=policy, short_cand=short_cand, short_gate_prob=short_gate_prob, lookup_cands=lookup_cands,
+            meta=meta_out if meta_out is not None else {},
         )
-        draft_ids = [int(cand_np[e, path[e]]) for e in range(k_out)]
-        return (
-            draft_ids,
-            mx.array(cand_np[:k_out], dtype=mx.int32),
-            mx.array(q_rows[:k_out], dtype=mx.float32),
+        if path.q_rows is None:
+            return path.ids, None, None
+        return path.ids, mx.array(cand_np[:len(path.ids)], dtype=mx.int32), mx.array(path.q_rows, dtype=mx.float32)
+
+    def select_tree(
+        self,
+        cand_np: np.ndarray,
+        scores_np: np.ndarray,
+        anchor_id: int,
+        *,
+        max_nodes: int = 16,
+        sampling: bool = False,
+        temp: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        u_draws: np.ndarray | None = None,
+        adaptive: bool = False,
+        min_k: int = 2,
+        alpha: float = 1.4,
+        is_split: bool = False,
+        cost_profile_ms: np.ndarray | Sequence[float] | None = None,
+        policy: DinkelbachStoppingPolicy | None = None,
+        short_cand: Sequence[int] | None = None,
+        short_gate_prob: float = 0.25,
+        lookup_cands: Sequence[_LookupCandidate] | None = None,
+        meta_out: dict[str, Any] | None = None,
+    ) -> SpecTree:
+        """Build a DFS tree. Save sparse Q rows and the original draw order in meta_out."""
+        meta = meta_out if meta_out is not None else {}
+        path = _markov_path(
+            cand_np, scores_np, sampling=sampling, temp=temp, top_p=top_p, top_k=top_k, u_draws=u_draws,
+            adaptive=adaptive, min_k=min_k, alpha=alpha, is_split=is_split, cost_profile_ms=cost_profile_ms,
+            policy=policy, short_cand=short_cand, short_gate_prob=short_gate_prob, lookup_cands=lookup_cands,
+            meta=meta, max_nodes=max_nodes,
         )
+        return path.tree(anchor_id, cand_np, meta)
 
     def metal_buffers(self) -> dict[str, Any]:
         """Return zero-copy `LamqPtrView` descriptors for binding into `lamq_df2_lattice_scores_f32`."""
@@ -1141,20 +1513,146 @@ class DFlash2NativeHook(Protocol):
     ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
-def _load_safetensors_weights(drafter_dir: Path) -> tuple[dict[str, mx.array], Path | None]:
-    """Load single-shard or sharded `.safetensors` weights from `drafter_dir`."""
+def _load_draft_shard(path: Path, mappings: list[np.ndarray] | None) -> dict[str, mx.array]:
+    if mappings is None or not hasattr(mx, "from_dlpack"):
+        return mx.load(str(path))
+    with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        length = int.from_bytes(f.read(8), "little")
+        if length > 100_000_000 or length + 8 > size:
+            raise ValueError("Invalid DFlash-2 safetensors header")
+        specs = json.loads(f.read(length))
+        specs.pop("__metadata__", None)
+        data = map_readonly_weights(f.fileno(), size)
+    try:
+        mx.from_dlpack(data[:8], copy=False)
+    except (BufferError, TypeError, ValueError):
+        return mx.load(str(path))
+    out: dict[str, mx.array] = {}
+    for name, spec in specs.items():
+        start, end = spec["data_offsets"]
+        shape = tuple(spec["shape"])
+        dtype = ST_STR_TO_MX.get(spec["dtype"])
+        lo, hi = length + 8 + start, length + 8 + end
+        if (dtype is None or start < 0 or hi > size or any(d < 0 for d in shape)
+                or end - start != math.prod(shape) * dtype.size):
+            raise ValueError(f"Invalid tensor {name!r} in draft checkpoint")
+        # Metal vector reads require aligned starts. Copy only an unaligned tensor.
+        view = data[lo:hi]
+        arr = mx.from_dlpack(view, copy=False) if lo % 16 == 0 and end > start else mx.array(view)
+        out[name] = arr.view(dtype).reshape(shape)
+    mappings.append(data)
+    return out
+
+
+def _load_safetensors_weights(
+    drafter_dir: Path, mappings: list[np.ndarray] | None = None,
+) -> tuple[dict[str, mx.array], Path | None]:
     single = drafter_dir / "model.safetensors"
     if single.is_file():
-        return mx.load(str(single)), single
+        return _load_draft_shard(single, mappings), single
     index_path = drafter_dir / "model.safetensors.index.json"
     if not index_path.is_file():
         raise FileNotFoundError(f"Missing model.safetensors or model.safetensors.index.json in {drafter_dir}")
-    idx = json.loads(index_path.read_text())
-    weight_map: dict[str, str] = idx["weight_map"]
+    weight_map = json.loads(index_path.read_text())["weight_map"]
     loaded: dict[str, mx.array] = {}
-    for shard_name in sorted(set(weight_map.values())):
-        loaded.update(mx.load(str(drafter_dir / shard_name)))
+    for shard in sorted(set(weight_map.values())):
+        loaded.update(_load_draft_shard(drafter_dir / shard, mappings))
     return loaded, None
+
+
+def _fractional_q4(packed: mx.array, scale: mx.array, offset: mx.array) -> _Linear:
+    """Reinterpret low-nibble-first Meta codes. Expand only the two affine parameter arrays."""
+    rows, width = packed.shape
+    k = width * 2
+    if (packed.dtype != mx.uint8 or k % 64 or scale.ndim != 2 or scale.shape != offset.shape
+            or scale.shape[0] != rows or not scale.shape[1] or k % (64 * scale.shape[1])):
+        raise ValueError("Invalid fractional_q4 codes or group parameters")
+    repeat = k // (scale.shape[1] * 64)
+    wq = mx.contiguous(packed).view(mx.uint32).reshape(rows, k // 8)
+    bias = (offset.astype(mx.float32) * scale.astype(mx.float32)).astype(mx.float16)
+    return (wq, mx.repeat(scale.astype(mx.float16), repeat, axis=-1),
+            mx.repeat(bias, repeat, axis=-1), 4)
+
+
+class _DraftWeights:
+    """Read mixed checkpoints without building a dense copy of quantised linears."""
+
+    def __init__(self, weights: dict[str, mx.array], bits: int, *, mapped: bool) -> None:
+        self.weights = weights
+        self.bits = bits
+        self.mapped = mapped
+        self.packed = any(k.endswith((".trellis", ".weight_packed", ".packed_sb", ".scales")) for k in weights)
+
+    def key(self, name: str) -> str:
+        for key in (name, "model." + name):
+            if key in self.weights:
+                return key
+        raise KeyError(f"Missing DFlash2 weight tensor {name!r}")
+
+    def has(self, name: str) -> bool:
+        return name in self.weights or "model." + name in self.weights
+
+    def dense(self, name: str) -> mx.array:
+        return self.weights[self.key(name)].astype(mx.bfloat16)
+
+    def linear(self, name: str, k: int, m: int, *, quantise: bool = True) -> _Linear:
+        w = self.weights
+        if self.has(name + ".trellis"):
+            key = self.key(name + ".trellis")
+            base = key.removesuffix(".trellis")
+            return _STQLinear(w[key], w[base + ".suh"].reshape(-1), w[base + ".svh"].reshape(-1), k, m)
+        if self.has(name + ".weight_packed"):
+            key = self.key(name + ".weight_packed")
+            base = key.removesuffix(".weight_packed")
+            if w[key].shape != (m, k // 2):
+                raise ValueError(f"Invalid fractional_q4 shape for {name}")
+            return _fractional_q4(w[key], w[base + ".weight_scale"], w[base + ".weight_offset"])
+        key = self.key(name + ".weight")
+        base = key.removesuffix(".weight")
+        codes = w[key]
+        if codes.dtype != mx.uint32:
+            if codes.shape != (m, k):
+                raise ValueError(f"Invalid {name} shape {codes.shape}, expected {(m, k)}")
+            dense = codes.astype(mx.bfloat16)
+            # Uncompressed conv projections in a mixed checkpoint are intentional.
+            return _quantize_linear(dense, self.bits) if quantise and not self.packed and not self.mapped else (dense,)
+        if codes.ndim != 2 or codes.shape[0] != m or codes.shape[1] * 32 % k:
+            raise ValueError(f"Invalid packed shape for {name}")
+        bits = codes.shape[1] * 32 // k
+        if base + ".packed_sb" in w:
+            zp = ZP16Scales(w[base + ".packed_sb"], w[base + ".zp_lut"])
+            if (bits != 4 or k % 64 or zp.packed_sb.shape != (m, k // 64) or zp.zp_lut.size != 256
+                    or zp.packed_sb.dtype != mx.uint16 or zp.zp_lut.dtype != mx.uint32):
+                raise ValueError(f"Invalid ZP16 parameters for {name}")
+            return codes, zp
+        sc, bi = w[base + ".scales"], w[base + ".biases"]
+        if sc.ndim != 2 or sc.shape[0] != m or sc.shape != bi.shape or not sc.shape[1] or k % sc.shape[1]:
+            raise ValueError(f"Invalid affine shape for {name}")
+        group = k // sc.shape[1]
+        if bits in (4, 6, 8) and group % 64 == 0:
+            if group != 64:
+                sc, bi = (mx.repeat(a, group // 64, axis=-1) for a in (sc, bi))
+            dtype = mx.float16 if sc.dtype == mx.float16 else mx.bfloat16
+            return codes, sc.astype(dtype), bi.astype(dtype), bits
+        if group not in (32, 64, 128) or bits not in (2, 3, 4, 5, 6, 8):
+            raise ValueError(f"Unsupported affine format for {name}: Q{bits}_G{group}")
+        # Retain support for older, non-G64 checkpoints.
+        return _quantize_linear(mx.dequantize(codes, sc, bi, group_size=group, bits=bits).astype(mx.bfloat16),
+                                self.bits)
+
+    def group(self, layer: dict[str, Any], prefix: str, fused: str,
+              sizes: dict[str, int], k: int) -> None:
+        if any(self.has(prefix + fused + suffix) for suffix in (".weight", ".trellis", ".weight_packed")):
+            layer[fused] = self.linear(prefix + fused, k, sum(sizes.values()))
+            return
+        parts = [self.linear(prefix + name, k, m) for name, m in sizes.items()]
+        # Preserve file-backed spans and avoid duplicating already-packed weights.
+        combined = None if self.mapped or self.packed else _fuse_rows(parts)
+        if combined is None:
+            layer.update(zip(sizes, parts))
+        else:
+            layer[fused] = combined
 
 
 def _lookup_token_embedding(target: Any, token_id: int) -> mx.array:
@@ -1176,6 +1674,462 @@ def _lookup_token_embedding(target: Any, token_id: int) -> mx.array:
     return emb(mx.array([[int(token_id)]], dtype=mx.int32)).astype(mx.bfloat16)
 
 
+_U32 = ct.c_uint32
+_VP = ct.c_void_p
+
+
+class _DFTensor(ct.Structure):
+    _fields_ = [("data", LamqPtrView), ("is_file_backed", ct.c_uint64)]
+
+
+class _DFLinear(ct.Structure):
+    _fields_ = [(k, _U32) for k in ("kind", "M", "K", "flags")] + [("w", _DFTensor * 6)]
+
+
+class _DFLayer(ct.Structure):
+    _fields_ = [(k, _DFTensor) for k in ("input_ln", "post_ln", "q_norm", "k_norm", "att_base", "mlp_base")] + [
+        (k, _DFLinear) for k in ("qkv", "kv", "q", "k", "v", "o", "gate_up", "gate", "up",
+                                "down", "att_conv", "mlp_conv")
+    ]
+
+
+class _DFModel(ct.Structure):
+    _fields_ = [
+        *((k, _U32) for k in ("H", "Q", "KV", "D", "I", "layers", "window", "causal", "conv_group",
+                               "rank", "top_k", "vocab", "shortlist", "max_block")),
+        *((k, ct.c_float) for k in ("eps", "theta", "out_mult", "softcap")),
+        *((k, _DFTensor) for k in ("hidden_norm", "norm", "mask", "ids")),
+        *((k, _DFLinear) for k in ("fc", "selector", "pred", "succ", "head")),
+        ("layer", ct.POINTER(_DFLayer)),
+    ]
+
+
+class _DFArgs(ct.Structure):
+    _fields_ = [
+        *((k, _U32) for k in ("seen", "cap", "ring_cap", "rope_delta", "block", "anchor_id",
+                               "n_keep", "target_start_pos")),
+        ("k", ct.POINTER(LamqPtrView)), ("v", ct.POINTER(LamqPtrView)),
+        ("aux_hidden", LamqPtrView), ("anchor_emb", LamqPtrView), ("hidden_out", LamqPtrView),
+        ("tap_mtl_buf", _VP), ("tap_offset", ct.c_uint64), ("embed_mtl_buf", _VP), ("embed_offset", ct.c_uint64),
+        ("encode_rollback_fn", _VP), ("target_eng", _VP), ("target_cache_desc", _VP),
+        ("cand_ids_out", _VP), ("scores_out", _VP),
+        ("tap_rows", _U32 * 16),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _df2_native_lib() -> ct.CDLL | None:
+    # Compile by path. Importing this common primitive must not import any model package.
+    native = NATIVE_METAL_DIR.parent.parent / "glimmer" / "native"
+    path = compile_objc_dylib(
+        "glimmer_df2",
+        [NATIVE_METAL_DIR / "lamq_metal_core.mm", native / "glimmer_dflash2_metal.mm"],
+        headers=[NATIVE_METAL_DIR / "lamq_metal_core.h", native / "glimmer_dflash2_metal.h"],
+        include_dirs=[NATIVE_METAL_DIR],
+    )
+    if path is None:
+        return None
+    lib = ct.CDLL(str(path))
+    bindings = {
+        "glimmer_df2_create": ([_VP, ct.POINTER(_DFModel), ct.c_char_p, ct.c_size_t], _VP),
+        "glimmer_df2_destroy": ([_VP, ct.c_int], None),
+        "glimmer_df2_last_gpu_ms": ([_VP], ct.c_double),
+        "lamq_metal_compile_source": ([_VP, ct.c_char_p, ct.c_char_p, ct.c_char_p, ct.c_size_t], ct.c_int),
+        "lamq_metal_supports_metal4": ([_VP], ct.c_int),
+        "lamq_metal_save_archive": ([_VP], ct.c_int),
+    }
+    for entry in ("append_kv", "forward_block", "propose", "sync_propose"):
+        bindings["glimmer_df2_" + entry] = ([_VP, ct.POINTER(_DFArgs)], ct.c_int)
+    for name, (args, result) in bindings.items():
+        if not hasattr(lib, name):
+            return None
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = args, result
+    return lib
+
+
+def _engine_ptr(engine: Any, name: str) -> int:
+    val = getattr(engine, name, None)
+    if callable(val):
+        val = val()
+    return int(getattr(val, "value", val) or 0)
+
+
+def _engine_buffer(engine: Any, name: str, n_taps: int = 0) -> tuple[int, int, int]:
+    fn = getattr(engine, name, None)
+    if not callable(fn):
+        return 0, 0, 0
+    params = inspect.signature(fn).parameters if n_taps else {}
+    if "n_taps" in params and params["n_taps"].kind == inspect.Parameter.KEYWORD_ONLY:
+        info = fn(n_taps=n_taps)
+    else:
+        info = fn(n_taps) if params else fn()
+    if not info:
+        return 0, 0, 0
+    ptr, offset, size = info
+    return int(getattr(ptr, "value", ptr) or 0), int(offset), int(size)
+
+
+def _head_parts(head: Any) -> tuple[int, int, tuple[Any, ...]] | None:
+    """Describe an untied or tied target head without importing its model package."""
+    mode = getattr(head, "mode", None)
+    if mode in ("cert4p1", "cert5p1"):
+        cert = getattr(head, "cert5p1", None)
+        hi = cert.hi5_u32 if cert is not None else head.hi_codes
+        lo = cert.lo1_u32 if cert is not None else head.lo1_u32
+        sc = cert.scales if cert is not None else head.scales
+        bi = getattr(head, "biases", None)
+        book = getattr(head, "book", None)
+        signs = getattr(head, "signs", None)
+        if signs is None:
+            signs = getattr(head, "s_in", None)
+        if bi is not None:
+            if getattr(head, "group_size", 64) != 64:
+                return None
+            flags = 1 | (2 if sc.dtype == mx.float16 else 0)
+            dtype = mx.float16 if flags & 2 else mx.bfloat16
+            sc, bi = sc.astype(dtype), bi.astype(dtype)
+            book = signs = None
+        elif book is not None:
+            flags = (8 if signs is not None else 0) | (16 if getattr(head, "use_fwht128", False) else 0)
+            sc, book = sc.astype(mx.float16), book.astype(mx.float16)
+            if signs is not None:
+                signs = signs.astype(mx.float32)
+        else:
+            return None
+        return 104 if mode == "cert4p1" else 105, flags, (hi.view(mx.uint32), lo.view(mx.uint32),
+                                                          sc, bi, book, signs)
+    w = getattr(head, "weight", getattr(head, "wq", None))
+    if w is None or w.ndim != 2:
+        return None
+    if mode == "zp16":
+        return 17, 0, (w, head.zp.packed_sb, head.zp.zp_lut)
+    if w.dtype == mx.uint32:
+        sc = getattr(head, "scales", getattr(head, "sc", None))
+        bi = getattr(head, "biases", getattr(head, "bi", None))
+        bits = int(getattr(head, "bits", 0))
+        if (sc is None or bi is None or bits not in (4, 6, 8)
+                or getattr(head, "group_size", 64) != 64 or sc.dtype not in (mx.float16, mx.bfloat16)):
+            return None
+        return bits, int(sc.dtype == mx.float16), (w, sc, bi.astype(sc.dtype))
+    if mode in (None, "bf16") and w.dtype == mx.bfloat16:
+        return 16, 0, (w,)
+    return None
+
+
+class GlimmerDFlash2NativeBridge:
+    """Borrow a target Metal context or bind the standalone common context."""
+
+    def __init__(self, target: Any = None, *, target_engine: Any = None) -> None:
+        self.target = target
+        self.engine = target_engine
+        self._ctx = 0
+        self._native = None
+        self._lib = None
+        self._pins: list[Any] = []
+        self._file_ranges: list[tuple[int, int]] = []
+        self._views_key = None
+        self._views = None
+        self.file_backed_bytes = 0
+        self._shared = False
+        self._rollback = None
+
+    def _tensor(self, arr: mx.array | np.ndarray | None) -> _DFTensor:
+        if arr is None:
+            return _DFTensor()
+        if isinstance(arr, np.ndarray):
+            view = LamqPtrView(arr.ctypes.data, arr.nbytes)
+            mapped = True
+        else:
+            arr = mx.contiguous(arr)
+            mx.eval(arr)
+            view = mx_ptr_view(arr)
+            mapped = any(lo <= view.ptr and view.ptr + view.nbytes <= hi for lo, hi in self._file_ranges)
+        self._pins.append(arr)
+        if mapped:
+            self.file_backed_bytes += view.nbytes
+        return _DFTensor(view, mapped)
+
+    def _linear(self, desc: _Linear) -> _DFLinear:
+        arrays = _linear_arrays(desc)
+        w = arrays[0]
+        if isinstance(desc, _NaxQ4):
+            tiles, groups, _ = desc.scales.shape
+            m, k = tiles * 32, groups * 64
+            kind = 17 if desc.scales.dtype == mx.uint16 else 4
+            flags = 4 | int(desc.scales.dtype == mx.float16)
+        elif isinstance(desc, _STQLinear):
+            flags = int(desc.suh.dtype == mx.float32) | (2 * int(desc.svh.dtype == mx.float32))
+            kind, m, k = desc.n, desc.dout, desc.din
+        else:
+            m = w.shape[0]
+            if len(desc) == 1:
+                kind, k, flags = 16, w.shape[1], 0
+            elif len(desc) == 2:
+                kind, k, flags = 17, w.shape[1] * 8, 0
+            else:
+                kind, k, flags = desc[3], desc[1].shape[1] * 64, int(desc[1].dtype == mx.float16)
+        return _DFLinear(kind, m, k, flags, (_DFTensor * 6)(*(self._tensor(a) for a in arrays)))
+
+    def _table(self, sel: DFlash2MarkovSelector, side: str) -> _DFLinear:
+        if not sel.is_gpu:
+            arr = getattr(sel, f"_{side}_mmap")._arr
+            return _DFLinear(16, sel.vocab_size, sel.selector_rank, 0, (_DFTensor * 6)(self._tensor(arr)))
+        return self._linear(getattr(sel, f"_{side}_q") or (getattr(sel, f"_{side}_gpu"),))
+
+    def _describe(self, runner: DFlash2Runner, head_parts: tuple[int, int, tuple[Any, ...]]) -> _DFModel:
+        c, sel, sl = runner.config, runner.selector, runner.shortlist
+        n = sl.shortlist_size if sl is not None else c.vocab_size
+        ids = None if sl is None or sl.is_contiguous_prefix else sl.token_ids
+        if ids is not None:
+            if (ids.size != n or int(mx.min(ids).item()) < 0 or int(mx.max(ids).item()) >= c.vocab_size):
+                raise ValueError("Invalid shortlist IDs")
+            ids = ids.astype(mx.int32)
+        self.top_k = min(c.selector_top_k, n)
+        if not runner._mappings:
+            runner.fc = _NaxQ4.pack(runner.fc)
+        model = _DFModel(
+            c.hidden_size, c.num_heads, c.num_kv_heads, c.head_dim, c.intermediate_size, c.num_layers,
+            c.sliding_window, c.is_causal, c.conv_group_size if c.conv_kernel_size else 0, c.selector_rank,
+            self.top_k, c.vocab_size, n, c.block_size, c.rms_norm_eps, c.rope_theta,
+            c.effective_output_multiplier, c.effective_softcap or 0.0,
+            self._tensor(runner.hidden_norm), self._tensor(runner.norm), self._tensor(runner._mask_emb),
+            self._tensor(ids), self._linear(runner.fc), self._linear(sel._projection),
+            self._table(sel, "pred"), self._table(sel, "succ"),
+        )
+        kind, flags, arrays = head_parts
+        # Keep mmap and full heads zero-copy. Tile only the selected rows
+        # of a resident, non-contiguous, bounded shortlist.
+        if (not runner._mappings and kind in (4, 17) and ids is not None
+                and 1024 <= n <= 65536 and n < c.vocab_size and not n % 32
+                and c.hidden_size >= 512 and not c.hidden_size % 256):
+            w, sc, bi = arrays
+            compact = ((w[ids], ZP16Scales(sc[ids], bi)) if kind == 17
+                       else (w[ids], sc[ids], bi[ids], 4))
+            model.head = self._linear(_NaxQ4.pack(compact))
+        else:
+            model.head = _DFLinear(kind, c.vocab_size, c.hidden_size, flags,
+                                   (_DFTensor * 6)(*(self._tensor(a) for a in arrays)))
+        layers = (_DFLayer * c.num_layers)()
+        for layer, blk in zip(layers, runner.layers):
+            layer.input_ln = self._tensor(blk["input_layernorm"])
+            layer.post_ln = self._tensor(blk["post_attention_layernorm"])
+            layer.q_norm = self._tensor(blk["q_norm"])
+            layer.k_norm = self._tensor(blk["k_norm"])
+            layer.att_base = self._tensor(blk.get("att_conv_base"))
+            layer.mlp_base = self._tensor(blk.get("mlp_conv_base"))
+            for key, desc in blk.items():
+                if key.endswith("_proj"):
+                    if not runner._mappings:
+                        desc = blk[key] = _NaxQ4.pack(desc)
+                    setattr(layer, key.removesuffix("_proj"), self._linear(desc))
+        model.layer = layers
+        return model
+
+    def bind_dflash2(self, runner: DFlash2Runner) -> bool:
+        if not native_metal_enabled():
+            return False
+        c = runner.config
+        if (c.head_dim % 32 or c.head_dim > 256 or c.block_size > 16 or c.conv_kernel_size not in (0, 2)
+                or not 0 < c.selector_top_k <= 32 or runner._mask_emb is None):
+            return False
+        if self.target is None:
+            self.target = runner._target
+        if self.engine is None:
+            self.engine = getattr(self.target, "native_engine", None)
+        head = getattr(self.target, "lm_head", None)
+        if head is None:
+            head = getattr(self.target, "embed_tokens", None)
+        parts = _head_parts(head)
+        if parts is None or (parts[0] != 16 and c.hidden_size % 64):
+            return False
+        self._lib = lib = _df2_native_lib()
+        if lib is None:
+            return False
+        ctx = _engine_ptr(self.engine, "metal_ctx_ptr")
+        self._shared = bool(ctx)
+        if not ctx:
+            common = get_common_metal_ctx()
+            if common is None:
+                return False
+            _, ctx = common
+        if not lib.lamq_metal_supports_metal4(ctx):
+            return False
+        self._ctx = ctx
+        self.config = c
+        self._file_ranges = runner._file_ranges
+        if self._shared:
+            engine_lib = getattr(self.engine, "_lib", None)
+            if hasattr(engine_lib, "glimmer_engine_encode_rollback"):
+                self._rollback = ct.cast(engine_lib.glimmer_engine_encode_rollback, _VP)
+        error = ct.create_string_buffer(4096)
+        shaders = ["dflash2"]
+        if (isinstance(runner.fc, _STQLinear) or isinstance(runner.selector._projection, _STQLinear)
+                or any(isinstance(x, _STQLinear) for layer in runner.layers for x in layer.values())):
+            shaders.append("stq")
+        for tag in shaders:
+            src = (NATIVE_METAL_DIR / f"lamq_{tag}_kernels.metal").read_bytes()
+            rc = lib.lamq_metal_compile_source(ctx, tag.encode(), src, error, len(error))
+            if rc:
+                raise RuntimeError(f"Metal {tag} compilation failed: {error.value.decode('utf8', 'replace')}")
+        model = self._describe(runner, parts)
+        self._native = lib.glimmer_df2_create(ctx, ct.byref(model), error, len(error))
+        if not self._native:
+            self._pins.clear()
+            raise RuntimeError(f"Cannot bind DFlash-2: {error.value.decode('utf8', 'replace')}")
+        lib.lamq_metal_save_archive(ctx)
+        return True
+
+    def _alive(self) -> bool:
+        if not self._shared:
+            return True
+        try:
+            return self._ctx == _engine_ptr(self.engine, "metal_ctx_ptr")
+        except (RuntimeError, ValueError):
+            return False
+
+    @property
+    def last_gpu_ms(self) -> float:
+        return float(self._lib.glimmer_df2_last_gpu_ms(self._native)) if self._native else 0.0
+
+    @property
+    def can_rollback(self) -> bool:
+        return bool(self._rollback and _engine_ptr(self.engine, "cache_desc_ptr"))
+
+    @property
+    def can_read_taps(self) -> bool:
+        return self._shared and callable(getattr(self.engine, "tap_buffer_info", None))
+
+    def unbind_dflash2(self) -> None:
+        if self._native:
+            self._lib.glimmer_df2_destroy(self._native, self._alive())
+            self._native = None
+        self._pins.clear()
+        self._views = self._views_key = None
+        self.file_backed_bytes = 0
+
+    def __del__(self) -> None:
+        self.unbind_dflash2()
+
+    def _args(self, cache: DFlash2Cache, seen: int, n_keep: int = 0) -> _DFArgs:
+        if not self._native or not self._alive():
+            raise RuntimeError("DFlash-2 target context has been released")
+        if seen < cache.seen or not 0 <= n_keep <= 16:
+            raise ValueError("Invalid draft append interval")
+        cache.ensure_capacity(seen + n_keep, batch_size=1)
+        if (cache.n_layers, cache.n_kv_heads, cache.head_dim, cache.window) != (
+            self.config.num_layers, self.config.num_kv_heads, self.config.head_dim, self.config.sliding_window
+        ):
+            raise ValueError("DFlash-2 cache does not match the bound model")
+        key = cache._cache_uid, cache._alloc_gen
+        if not cache._native_owned or key != self._views_key:
+            mx.eval(*cache.pending_arrays())
+            view_array = LamqPtrView * cache.n_layers
+            self._views = tuple(view_array(*(mx_ptr_view(a) for a in bufs)) for bufs in (cache.k, cache.v))
+            self._views_key = key
+            cache._native_owned = True
+        a = _DFArgs(seen, cache.cap, cache.ring_cap, cache.rope_delta, 0, 0, n_keep, seen)
+        a.k, a.v = self._views
+        return a
+
+    @staticmethod
+    def _input(a: _DFArgs, name: str, arr: mx.array, count: int) -> None:
+        if arr.size != count:
+            raise ValueError(f"Unexpected {name} shape: {arr.shape}")
+        pinned = mx.contiguous(arr.astype(mx.bfloat16))
+        mx.eval(pinned)
+        setattr(a, name, mx_ptr_view(pinned))
+        setattr(a, "_" + name, pinned)
+
+    def _aux(self, a: _DFArgs, aux: mx.array | None, tap_indices: Sequence[int] | None) -> None:
+        rows = a.n_keep
+        if tap_indices is not None:
+            if (aux is not None or not rows or len(tap_indices) != rows or tap_indices[0] != 0
+                    or tap_indices[-1] >= 16 or any(i >= j for i, j in zip(tap_indices, tap_indices[1:]))):
+                raise ValueError("Expected an increasing path from GPU tap row zero")
+            a.tap_rows[:rows] = tap_indices
+            rows = tap_indices[-1] + 1
+        count = rows * len(self.config.target_layer_ids) * self.config.hidden_size
+        if aux is not None:
+            self._input(a, "aux_hidden", aux, count)
+            return
+        ptr, offset, size = _engine_buffer(self.engine, "tap_buffer_info", len(self.config.target_layer_ids))
+        if not self.can_read_taps or not ptr or size < 2 * count:
+            raise RuntimeError("Missing or truncated target tap buffer")
+        a.tap_mtl_buf, a.tap_offset = ptr, offset
+
+    def _anchor(self, a: _DFArgs, token: int, emb: mx.array | None, block: int) -> None:
+        if not 0 <= token < self.config.vocab_size or not 1 <= block <= self.config.block_size:
+            raise ValueError("Invalid DFlash-2 anchor or block size")
+        a.anchor_id, a.block = token, block
+        if emb is None and self._shared:
+            ptr, offset, size = _engine_buffer(self.engine, "embed_buffer_info")
+            if ptr and size >= 2 * self.config.hidden_size * self.config.vocab_size:
+                a.embed_mtl_buf, a.embed_offset = ptr, offset
+                return
+        if emb is None:
+            emb = _lookup_token_embedding(self.target, token)
+        self._input(a, "anchor_emb", emb, self.config.hidden_size)
+
+    def _run(self, name: str, a: _DFArgs) -> None:
+        rc = getattr(self._lib, "glimmer_df2_" + name)(self._native, ct.byref(a))
+        if rc:
+            raise RuntimeError(f"glimmer_df2_{name} failed (rc={rc})")
+
+    def df2_append_kv(self, aux_hidden: mx.array | None, kv_cache: DFlash2Cache,
+                      start_pos: int, *, n_keep: int | None = None, tap_indices: Sequence[int] | None = None) -> None:
+        if aux_hidden is None and n_keep is None:
+            raise ValueError("GPU tap append requires n_keep")
+        n = int(aux_hidden.shape[1]) if n_keep is None else int(n_keep)
+        a = self._args(kv_cache, start_pos, n)
+        self._aux(a, aux_hidden, tap_indices)
+        self._run("append_kv", a)
+        kv_cache.seen = start_pos + n
+
+    def df2_forward_block(self, anchor_emb: mx.array, kv_cache: DFlash2Cache, block_size: int) -> mx.array:
+        a = self._args(kv_cache, kv_cache.seen)
+        self._anchor(a, 0, anchor_emb, block_size)
+        out = mx.zeros((1, block_size, self.config.hidden_size), dtype=mx.bfloat16)
+        mx.eval(out)
+        a.hidden_out = mx_ptr_view(out)
+        self._run("forward_block", a)
+        return out
+
+    def _score(self, name: str, a: _DFArgs) -> tuple[np.ndarray, np.ndarray]:
+        ids = np.empty((a.block - 1, self.top_k), dtype=np.int32)
+        scores = np.empty((*ids.shape, self.top_k), dtype=np.float32)
+        a.cand_ids_out = ids.ctypes.data
+        a.scores_out = scores.ctypes.data
+        self._run(name, a)
+        return ids, scores
+
+    def df2_propose(self, anchor_id: int, anchor_emb: mx.array | None, kv_cache: DFlash2Cache,
+                    block_size: int) -> tuple[np.ndarray, np.ndarray]:
+        a = self._args(kv_cache, kv_cache.seen)
+        self._anchor(a, anchor_id, anchor_emb, block_size)
+        return self._score("propose", a)
+
+    def df2_sync_propose(
+        self, target_cache: Any, kv_cache: DFlash2Cache, anchor_id: int, block_size: int, *,
+        do_rollback: bool = False, n_keep: int, start_pos: int, aux_hidden: mx.array | None = None,
+        anchor_emb: mx.array | None = None, tap_indices: Sequence[int] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        a = self._args(kv_cache, start_pos, n_keep)
+        self._aux(a, aux_hidden, tap_indices)
+        self._anchor(a, anchor_id, anchor_emb, block_size)
+        if do_rollback:
+            if not self.can_rollback:
+                raise RuntimeError("Target engine cannot encode rollback")
+            a.target_eng = _engine_ptr(self.engine, "handle") or _engine_ptr(self.engine, "_eng")
+            a.target_cache_desc = _engine_ptr(self.engine, "cache_desc_ptr")
+            a.encode_rollback_fn = self._rollback
+        result = self._score("sync_propose", a)
+        kv_cache.seen = start_pos + n_keep
+        if do_rollback:
+            target_cache.offset = start_pos + n_keep
+        return result
+
+
 class DFlash2Runner:
     """Parameterized MLX DFlash-2 parallel block-diffusion drafter with native Metal 4 hook."""
 
@@ -1195,130 +2149,76 @@ class DFlash2Runner:
         native_hook: DFlash2NativeHook | None = None,
         adaptive_verify: bool = True,
         cost_profile_ms: np.ndarray | Sequence[float] | None = None,
+        use_native_metal: bool = True,
+        _mappings: Sequence[np.ndarray] = (),
     ) -> None:
-        if linear_bits not in (4, 6, 8, 16):
-            raise ValueError(f"linear_bits must be 4, 6, 8, or 16, got {linear_bits}")
+        if linear_bits not in (3, 4, 6, 8, 16):
+            raise ValueError(f"linear_bits must be 3, 4, 6, 8, or 16, got {linear_bits}")
         self.config = config
         self.bits = int(linear_bits)
         self._prefix_identity = uuid4().hex
         self.adaptive_verify = bool(adaptive_verify)
+        if cost_profile_ms is None and (config.hidden_size == 6656 or not config.is_causal):
+            cost_profile_ms = GLIMMER_CYCLE_COST_MS[1:]
         self.cost_profile_ms = None if cost_profile_ms is None else np.asarray(cost_profile_ms, dtype=np.float64)
         self.shortlist = shortlist
         self.scale = config.head_dim**-0.5
-
-        def _resolve_key(name: str) -> str:
-            if name in weights:
-                return name
-            pref = f"model.{name}"
-            if pref in weights:
-                return pref
-            raise KeyError(f"Missing DFlash2 weight tensor {name!r}")
-
-        def _w(name: str) -> mx.array:
-            key = _resolve_key(name)
-            arr = weights[key]
-            if key.endswith(".weight") and arr.dtype == mx.uint32:
-                base = key[: -len(".weight")]
-                if f"{base}.packed_sb" in weights and f"{base}.zp_lut" in weights:
-                    zp = ZP16Scales(
-                        packed_sb=weights[f"{base}.packed_sb"],
-                        zp_lut=weights[f"{base}.zp_lut"],
-                    )
-                    sc, bi = decode_zp16(zp)
-                    return mx.dequantize(arr, sc, bi, group_size=64, bits=4).astype(mx.bfloat16)
-                if f"{base}.scales" in weights and f"{base}.biases" in weights:
-                    sc = weights[f"{base}.scales"]
-                    bi = weights[f"{base}.biases"]
-                    # Infer `(bits, group_size)` from packed uint32 width vs scale group count.
-                    n_groups = max(1, int(sc.shape[1]))
-                    in_f_64 = n_groups * 64
-                    bits_64 = (int(arr.shape[1]) * 32) // in_f_64 if in_f_64 > 0 else 4
-                    if bits_64 in (2, 3, 4, 5, 6, 8) and (in_f_64 * bits_64) == int(arr.shape[1]) * 32:
-                        return mx.dequantize(arr, sc, bi, group_size=64, bits=bits_64).astype(mx.bfloat16)
-                    for gs in (32, 128):
-                        in_f = n_groups * gs
-                        if in_f > 0 and (int(arr.shape[1]) * 32) % in_f == 0:
-                            b_inf = (int(arr.shape[1]) * 32) // in_f
-                            if b_inf in (2, 3, 4, 5, 6, 8):
-                                return mx.dequantize(arr, sc, bi, group_size=gs, bits=b_inf).astype(mx.bfloat16)
-            return arr.astype(mx.bfloat16)
-
-        self.fc = _quantize_linear(_w("fc.weight"), self.bits)
-        self.hidden_norm = _w("hidden_norm.weight")
-        self.norm = _w("norm.weight")
-
-        q_size = config.q_size
-        kv_size = config.kv_size
-        to_eval: list[mx.array] = [self.hidden_norm, self.norm]
-        to_eval.extend(self.fc[:3] if len(self.fc) == 4 else self.fc)
-
+        self.use_native_metal = bool(use_native_metal)
+        self._mappings = tuple(_mappings)
+        self._file_ranges = [(a.ctypes.data, a.ctypes.data + a.nbytes) for a in self._mappings]
+        loader = _DraftWeights(weights, self.bits, mapped=bool(self._mappings))
+        h, q, kv, inter = config.hidden_size, config.q_size, config.kv_size, config.intermediate_size
+        self.fc = loader.linear("fc", h * len(config.target_layer_ids), h)
+        self.hidden_norm = loader.dense("hidden_norm.weight")
+        self.norm = loader.dense("norm.weight")
+        to_eval = [self.hidden_norm, self.norm, *_linear_arrays(self.fc)]
         self.layers: list[dict[str, Any]] = []
         for i in range(config.num_layers):
             lp = f"layers.{i}"
-            q_w = _w(f"{lp}.self_attn.q_proj.weight")
-            k_w = _w(f"{lp}.self_attn.k_proj.weight")
-            v_w = _w(f"{lp}.self_attn.v_proj.weight")
-            qkv_desc = _quantize_linear(mx.concatenate([q_w, k_w, v_w], axis=0), self.bits)
-            kv_desc = _slice_linear_rows(qkv_desc, q_size, q_size + 2 * kv_size)
-
-            gate_w = _w(f"{lp}.mlp.gate_proj.weight")
-            up_w = _w(f"{lp}.mlp.up_proj.weight")
-            gate_up_desc = _quantize_linear(mx.concatenate([gate_w, up_w], axis=0), self.bits)
-            down_desc = _quantize_linear(_w(f"{lp}.mlp.down_proj.weight"), self.bits)
-            o_desc = _quantize_linear(_w(f"{lp}.self_attn.o_proj.weight"), self.bits)
-
+            attn, mlp = lp + ".self_attn.", lp + ".mlp."
             blk: dict[str, Any] = {
-                "input_layernorm": _w(f"{lp}.input_layernorm.weight"),
-                "post_attention_layernorm": _w(f"{lp}.post_attention_layernorm.weight"),
-                "q_norm": _w(f"{lp}.self_attn.q_norm.weight"),
-                "k_norm": _w(f"{lp}.self_attn.k_norm.weight"),
-                "qkv_proj": qkv_desc,
-                "kv_proj": kv_desc,
-                "o_proj": o_desc,
-                "gate_up_proj": gate_up_desc,
-                "down_proj": down_desc,
+                "input_layernorm": loader.dense(f"{lp}.input_layernorm.weight"),
+                "post_attention_layernorm": loader.dense(f"{lp}.post_attention_layernorm.weight"),
+                "q_norm": loader.dense(attn + "q_norm.weight"),
+                "k_norm": loader.dense(attn + "k_norm.weight"),
+                "o_proj": loader.linear(attn + "o_proj", q, h),
+                "down_proj": loader.linear(mlp + "down_proj", inter, h),
             }
-            for arr in (blk["input_layernorm"], blk["post_attention_layernorm"], blk["q_norm"], blk["k_norm"]):
-                to_eval.append(arr)
-            for desc in (qkv_desc, o_desc, gate_up_desc, down_desc):
-                to_eval.extend(desc[:3] if len(desc) == 4 else desc)
-
-            if config.conv_kernel_size > 0:
-                att_base = _w(f"{lp}.attention_conv.base_kernel")
-                att_proj = _quantize_linear(_w(f"{lp}.attention_conv.kernel_projection.weight"), self.bits)
-                mlp_base = _w(f"{lp}.mlp_conv.base_kernel")
-                mlp_proj = _quantize_linear(_w(f"{lp}.mlp_conv.kernel_projection.weight"), self.bits)
-                blk["att_conv_base"] = att_base
-                blk["att_conv_proj"] = att_proj
-                blk["mlp_conv_base"] = mlp_base
-                blk["mlp_conv_proj"] = mlp_proj
-                to_eval.extend([att_base, mlp_base])
-                for desc in (att_proj, mlp_proj):
-                    to_eval.extend(desc[:3] if len(desc) == 4 else desc)
-
+            loader.group(blk, attn, "qkv_proj", {"q_proj": q, "k_proj": kv, "v_proj": kv}, h)
+            if "qkv_proj" in blk:
+                blk["kv_proj"] = _slice_linear_rows(blk["qkv_proj"], q, q + 2 * kv)
+            loader.group(blk, mlp, "gate_up_proj", {"gate_proj": inter, "up_proj": inter}, h)
+            if config.conv_kernel_size:
+                size = 2 * config.conv_kernel_size * config.conv_num_groups
+                for label, name in (("att", "attention"), ("mlp", "mlp")):
+                    prefix = f"{lp}.{name}_conv."
+                    blk[label + "_conv_base"] = loader.dense(prefix + "base_kernel")
+                    blk[label + "_conv_proj"] = loader.linear(prefix + "kernel_projection", h, size)
+            for value in blk.values():
+                to_eval.extend((value,) if isinstance(value, mx.array) else _linear_arrays(value))
             self.layers.append(blk)
 
-        sel_hidden_proj = _w("candidate_selector.hidden_projection.weight")
-        pred_key = _resolve_key("candidate_selector.predecessor_codebook")
-        succ_key = _resolve_key("candidate_selector.successor_codebook")
+        sel_hidden_proj = loader.linear("candidate_selector.hidden_projection", h, config.selector_rank,
+                                        quantise=False)
+
+        def codebook_key(side: str) -> str:
+            name = f"candidate_selector.{side}_codebook"
+            return loader.key(name if loader.has(name) else name + ".weight")
+
+        pred_key, succ_key = codebook_key("predecessor"), codebook_key("successor")
+        if any(weights[k].shape != (config.vocab_size, config.selector_rank) for k in (pred_key, succ_key)):
+            raise ValueError("Codebook shape does not match the draft vocabulary and selector rank")
         if safetensors_path is not None and codebook_bits == 0:
             self.selector = DFlash2MarkovSelector.from_safetensors(
-                safetensors_path,
-                hidden_proj=sel_hidden_proj,
-                pred_key=pred_key,
-                succ_key=succ_key,
-                codebook_bits=0,
-                top_k=config.selector_top_k,
+                safetensors_path, hidden_proj=sel_hidden_proj, pred_key=pred_key, succ_key=succ_key,
+                codebook_bits=0, top_k=config.selector_top_k,
+                _mapping=self._mappings[0] if self._mappings else None,
             )
         else:
             self.selector = DFlash2MarkovSelector(
-                sel_hidden_proj,
-                pred_codebook=weights[pred_key],
-                succ_codebook=weights[succ_key],
-                codebook_bits=codebook_bits,
-                top_k=config.selector_top_k,
+                sel_hidden_proj, pred_codebook=weights[pred_key], succ_codebook=weights[succ_key],
+                codebook_bits=codebook_bits, top_k=config.selector_top_k,
             )
-
         mx.eval(*to_eval)
         self._target = target
         self._mask_emb: mx.array | None = None
@@ -1338,6 +2238,8 @@ class DFlash2Runner:
         self._native_bound = False
         if native_hook is not None:
             self.attach_native_hook(native_hook)
+        elif self.use_native_metal and target is not None:
+            self.attach_native_metal(target)
 
     @classmethod
     def from_pretrained(
@@ -1350,6 +2252,8 @@ class DFlash2Runner:
         shortlist: DraftShortlist | None = None,
         native_hook: DFlash2NativeHook | None = None,
         config_overrides: dict[str, Any] | None = None,
+        mmap_weights: bool = False,
+        use_native_metal: bool = True,
         **kwargs: Any,
     ) -> DFlash2Runner:
         """Load a DFlash-2 drafter directory (`config.json` + `.safetensors`)."""
@@ -1359,7 +2263,8 @@ class DFlash2Runner:
             raw_cfg = dict(raw_cfg)
             raw_cfg.update(config_overrides)
         cfg = DFlash2Config.from_dict(raw_cfg)
-        weights, st_path = _load_safetensors_weights(p)
+        mappings: list[np.ndarray] = []
+        weights, st_path = _load_safetensors_weights(p, mappings if mmap_weights else None)
         if shortlist is None:
             sl_path = p / "shortlist.safetensors"
             if sl_path.is_file():
@@ -1380,7 +2285,7 @@ class DFlash2Runner:
                             shortlist_size=int(sl_np.size),
                             is_contiguous_prefix=is_prefix,
                         )
-        return cls(
+        runner = cls(
             cfg,
             weights,
             linear_bits=linear_bits,
@@ -1389,8 +2294,25 @@ class DFlash2Runner:
             target=target,
             shortlist=shortlist,
             native_hook=native_hook,
+            use_native_metal=use_native_metal,
+            _mappings=mappings,
             **kwargs,
         )
+        # Stable across loads of the same checkpoint, invalidated by replacement or repacking.
+        paths = [st_path] if st_path else sorted(p.glob("*.safetensors"))
+        identity = (cfg, linear_bits, bool(mappings),
+                    [(str(f.resolve()), f.stat().st_size, f.stat().st_mtime_ns) for f in paths])
+        runner._prefix_identity = hashlib.sha256(repr(identity).encode()).hexdigest()
+        return runner
+
+    def attach_native_metal(self, target: Any) -> bool:
+        if not self.use_native_metal or not native_metal_enabled():
+            return False
+        if self._target is None:
+            self._target = target
+        if self._mask_emb is None:
+            self._mask_emb = _lookup_token_embedding(target, self.config.mask_token_id)
+        return self.attach_native_hook(GlimmerDFlash2NativeBridge(target))
 
     @property
     def target_layer_ids(self) -> tuple[int, ...]:
@@ -1458,6 +2380,8 @@ class DFlash2Runner:
         if t <= 0:
             return
         pos0 = kv_cache.seen if start_pos is None else int(start_pos)
+        if pos0 < kv_cache.seen:
+            raise ValueError("Draft append overlaps committed target taps")
         end_pos = pos0 + t
         if t > kv_cache.ring_cap:
             drop = t - kv_cache.ring_cap
@@ -1471,13 +2395,12 @@ class DFlash2Runner:
                 kv_cache.seen = end_pos
             return
 
-        kv_cache._native_owned = False
         cfg = self.config
         ctx = self.project_target_hidden(aux_hidden)
         k_list: list[mx.array] = []
         v_list: list[mx.array] = []
         for blk in self.layers:
-            kv = _apply_linear(ctx, blk["kv_proj"])
+            kv = _project_parts(ctx, blk, "kv_proj", ("k_proj", "v_proj"))
             k = kv[..., : cfg.kv_size].reshape(b, t, cfg.num_kv_heads, cfg.head_dim).transpose(0, 2, 1, 3)
             v = kv[..., cfg.kv_size :].reshape(b, t, cfg.num_kv_heads, cfg.head_dim).transpose(0, 2, 1, 3)
             k = mx.fast.rms_norm(k, blk["k_norm"], cfg.rms_norm_eps)
@@ -1505,6 +2428,8 @@ class DFlash2Runner:
         cfg = self.config
         blk_len = cfg.block_size if block_size is None else int(block_size)
         b = int(anchor_emb.shape[0])
+        if self._native_bound and b == 1 and hasattr(self._native_hook, "df2_forward_block"):
+            return self._native_hook.df2_forward_block(anchor_emb, kv_cache, blk_len)
         if self._mask_emb is not None:
             mask_emb = self._mask_emb
         else:
@@ -1538,7 +2463,7 @@ class DFlash2Runner:
                 )
                 att_out_coeff = att_coeffs[:, :, 1]
 
-            qkv = _apply_linear(u, blk["qkv_proj"])
+            qkv = _project_parts(u, blk, "qkv_proj", ("q_proj", "k_proj", "v_proj"))
             q = qkv[..., : cfg.q_size].reshape(b, blk_len, cfg.num_heads, cfg.head_dim).transpose(0, 2, 1, 3)
             k_blk = qkv[..., cfg.q_size : cfg.q_size + cfg.kv_size].reshape(
                 b, blk_len, cfg.num_kv_heads, cfg.head_dim
@@ -1591,7 +2516,8 @@ class DFlash2Runner:
                 )
                 mlp_out_coeff = mlp_coeffs[:, :, 1]
 
-            m_out = _apply_linear(_swiglu_split(_apply_linear(m, blk["gate_up_proj"]), cfg.intermediate_size), blk["down_proj"])
+            gu = _project_parts(m, blk, "gate_up_proj", ("gate_proj", "up_proj"))
+            m_out = _apply_linear(_swiglu_split(gu, cfg.intermediate_size), blk["down_proj"])
             if mlp_out_coeff is not None:
                 m_out = _grouped_conv(
                     m_out,
@@ -1651,10 +2577,7 @@ class DFlash2Runner:
         k_eff = min(k, v_eff)
         local_ids = block_topk_indices(logits, k_eff) if v_eff > k_eff else None
         if local_ids is None:
-            if k_eff < v_eff:
-                local_ids = mx.argpartition(-logits, k_eff, axis=-1)[:, :k_eff]
-            else:
-                local_ids = mx.broadcast_to(mx.arange(v_eff, dtype=mx.int32)[None, :], (int(logits.shape[0]), v_eff))
+            local_ids = mx.argsort(-logits, axis=-1)[:, :k_eff]
         vals = mx.take_along_axis(logits, local_ids, axis=-1)
         cand_ids = d_ids[local_ids] if d_ids is not None else local_ids
 
@@ -1664,6 +2587,52 @@ class DFlash2Runner:
             softcap=cfg.effective_softcap,
         )
         return cand_ids.astype(mx.int32), vals_f32
+
+    def _proposal_lattice(
+        self, anchor_id: int, anchor_emb: mx.array | None, kv_cache: DFlash2Cache, target: Any, *,
+        sampling: bool, key: mx.array | None, max_draft: int | None, shortlist: DraftShortlist | None,
+        fused_sync: tuple[Any, ...] | None, max_nodes: int = 0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        """Score one parallel pass. A fused handoff consumes pending taps before drafting."""
+        gamma = self.default_draft_steps
+        if max_draft is not None:
+            gamma = min(gamma, int(max_draft))
+        if gamma <= 0:
+            if fused_sync is not None:
+                raise ValueError("Flush pending taps before requesting an empty proposal")
+            return np.empty((0, 0), np.int32), np.empty((0, 0, 0), np.float32), None
+
+        target = self._target if target is None else target
+        native = self._native_hook if self._native_bound else None
+        if ((anchor_emb is not None and anchor_emb.shape[0] != 1)
+                or (shortlist is not None and shortlist is not self.shortlist)):
+            native = None
+        n_draws = gamma + max(0, min(16, max_nodes) - 2)
+        draws = mx.random.uniform(shape=(n_draws,), key=key, stream=mx.cpu) if sampling else None
+        if fused_sync is not None:
+            if not hasattr(native, "df2_sync_propose"):
+                raise RuntimeError("A fused handoff requires a compatible native DFlash-2 hook")
+            if not 4 <= len(fused_sync) <= 6:
+                raise ValueError("Expected cache, rollback, n_keep, position and optional hidden states or tap rows")
+            cache, rollback, keep, start, *extra = fused_sync
+            opts = dict(do_rollback=rollback, n_keep=keep, start_pos=start,
+                        aux_hidden=extra[0] if extra else None)
+            if len(extra) == 2:
+                opts["tap_indices"] = extra[1]
+            if anchor_emb is not None:
+                opts["anchor_emb"] = anchor_emb
+            ids, scores = native.df2_sync_propose(cache, kv_cache, anchor_id, gamma + 1, **opts)
+        elif native is not None:
+            ids, scores = native.df2_propose(anchor_id, anchor_emb, kv_cache, gamma + 1)
+        else:
+            if anchor_emb is None:
+                anchor_emb = _lookup_token_embedding(target, anchor_id)
+            hidden = self.forward_block(anchor_emb, kv_cache, target=target, block_size=gamma + 1)[:, 1:, :]
+            cand, vals = self._topk_candidates(hidden, target, shortlist=shortlist)
+            ids, scores = self.selector.score_lattice(
+                hidden, cand, vals, anchor_id, extra_eval=(draws,) if draws is not None else (),
+            )
+        return ids, scores, np.asarray(draws, dtype=np.float64) if draws is not None else None
 
     def propose_block(
         self,
@@ -1679,55 +2648,61 @@ class DFlash2Runner:
         key: mx.array | None = None,
         max_draft: int | None = None,
         adaptive: bool = False,
+        policy: DinkelbachStoppingPolicy | None = None,
         shortlist: DraftShortlist | None = None,
+        short_cand: Sequence[int] | None = None,
+        short_gate_prob: float = 0.25,
+        lookup_cands: Sequence[_LookupCandidate] | None = None,
+        meta_out: dict[str, Any] | None = None,
         fused_sync: tuple[Any, ...] | None = None,
     ) -> tuple[list[int], mx.array | None, mx.array | None]:
-        """Run one parallel DFlash-2 block pass and walk the Markov selector lattice.
-
-        Returns `(draft_ids, cand_ids_mx, q_rows_mx)` where `cand_ids_mx` and `q_rows_mx`
-        are `None` when `sampling=False`.
-        """
-        blk_len = self.config.block_size
-        if max_draft is not None and int(max_draft) < blk_len - 1:
-            blk_len = max(1, int(max_draft)) + 1
-        gamma = blk_len - 1
-        if gamma <= 0:
-            return [], None, None
-
-        is_b1 = (anchor_emb is None) or (int(anchor_emb.shape[0]) == 1)
-        if self._native_bound and self._native_hook is not None and is_b1:
-            u_mx = mx.random.uniform(shape=(gamma,), key=key, stream=mx.cpu) if sampling else None
-            if fused_sync is not None and hasattr(self._native_hook, "df2_sync_propose"):
-                cand_np, scores_np = self._native_hook.df2_sync_propose(*fused_sync, kv_cache, anchor_id, blk_len)
-            else:
-                cand_np, scores_np = self._native_hook.df2_propose(anchor_id, anchor_emb, kv_cache, blk_len)
-            if u_mx is not None:
-                mx.eval(u_mx)
-        else:
-            if anchor_emb is None:
-                tgt = target if target is not None else self._target
-                anchor_emb = _lookup_token_embedding(tgt, anchor_id)
-            h_draft = self.forward_block(anchor_emb, kv_cache, target=target, block_size=blk_len)
-            pred_hidden = h_draft[:, 1:, :]
-            cand_ids, unary_vals = self._topk_candidates(pred_hidden, target, shortlist=shortlist)
-            u_mx = mx.random.uniform(shape=(gamma,), key=key) if sampling else None
-            extra_eval = (u_mx,) if u_mx is not None else ()
-            cand_np, scores_np = self.selector.score_lattice(
-                pred_hidden, cand_ids, unary_vals, anchor_id, extra_eval=extra_eval
-            )
-
-        is_split = bool(getattr(target, "is_split", False))
+        """Return the selected path with its sparse proposal distributions for sampled verification."""
+        ids, scores, draws = self._proposal_lattice(
+            anchor_id, anchor_emb, kv_cache, target, sampling=sampling, key=key, max_draft=max_draft,
+            shortlist=shortlist, fused_sync=fused_sync,
+        )
         return self.selector.select_path(
-            cand_np,
-            scores_np,
-            sampling=sampling,
-            temp=temp,
-            top_p=top_p,
-            top_k=top_k,
-            u_draws=None if u_mx is None else np.asarray(u_mx, dtype=np.float64),
-            adaptive=bool(adaptive and self.adaptive_verify),
-            is_split=is_split,
-            cost_profile_ms=self.cost_profile_ms,
+            ids, scores,
+            sampling=sampling, temp=temp, top_p=top_p, top_k=top_k, u_draws=draws,
+            adaptive=adaptive and self.adaptive_verify, policy=policy,
+            is_split=bool(getattr(target, "is_split", False)), cost_profile_ms=self.cost_profile_ms,
+            short_cand=short_cand, short_gate_prob=short_gate_prob, lookup_cands=lookup_cands, meta_out=meta_out,
+        )
+
+    def propose_tree(
+        self,
+        anchor_id: int,
+        anchor_emb: mx.array | None,
+        kv_cache: DFlash2Cache,
+        target: Any,
+        *,
+        sampling: bool = False,
+        temp: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        key: mx.array | None = None,
+        max_draft: int | None = None,
+        adaptive: bool = False,
+        policy: DinkelbachStoppingPolicy | None = None,
+        shortlist: DraftShortlist | None = None,
+        short_cand: Sequence[int] | None = None,
+        short_gate_prob: float = 0.25,
+        lookup_cands: Sequence[_LookupCandidate] | None = None,
+        meta_out: dict[str, Any] | None = None,
+        fused_sync: tuple[Any, ...] | None = None,
+        max_nodes: int = 16,
+    ) -> SpecTree:
+        """Return a width-limited DFS tree from the same lattice used for block proposals."""
+        ids, scores, draws = self._proposal_lattice(
+            anchor_id, anchor_emb, kv_cache, target, sampling=sampling, key=key, max_draft=max_draft,
+            shortlist=shortlist, fused_sync=fused_sync, max_nodes=max_nodes,
+        )
+        return self.selector.select_tree(
+            ids, scores, anchor_id, max_nodes=max_nodes,
+            sampling=sampling, temp=temp, top_p=top_p, top_k=top_k, u_draws=draws,
+            adaptive=adaptive and self.adaptive_verify, policy=policy,
+            is_split=bool(getattr(target, "is_split", False)), cost_profile_ms=self.cost_profile_ms,
+            short_cand=short_cand, short_gate_prob=short_gate_prob, lookup_cands=lookup_cands, meta_out=meta_out,
         )
 
 
@@ -1738,6 +2713,9 @@ __all__ = [
     "DFlash2NativeHook",
     "DFlash2Runner",
     "DraftShortlist",
+    "GLIMMER_CYCLE_COST_MS",
+    "GLIMMER_VERIFY_COST_PROFILE",
+    "GlimmerDFlash2NativeBridge",
     "_apply_nucleus_topk_np",
     "_grouped_conv",
     "_select_optimal_verify_len",
