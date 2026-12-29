@@ -24,8 +24,8 @@ struct LamqStqCfg {
     uint dout;  // unpadded output features (M_pad = OP * 32, multiple of 128)
     uint IT;    // K_pad / 16 (multiple of 8)
     uint OP;    // M_pad / 32 (multiple of 4)
-    uint flags; // bit0: suh is f32 (else f16), bit1: svh is f32 (else f16)
-    float multiplier; // bit2: apply LM head transform, bit3: consume fused GateUp
+    uint flags; // bits 0/1: f32 suh/svh, bit 2: LM head, bit 3: fused GateUp, bit 4: split GateUp
+    float multiplier;
     float softcap;
 };
 
@@ -217,14 +217,16 @@ inline float4 lamq_stq_pre(
     const device bfloat* x, const device void* suh, LamqStqCfg cfg,
     uint r, uint b, uint lane
 ) {
-    const bool gate_up = (cfg.flags & 8u) != 0;
-    const device bfloat* xr = x + (ulong)r * cfg.din * (gate_up ? 2u : 1u);
+    const bool fused = (cfg.flags & 8u) != 0u;
+    const bool split = (cfg.flags & 16u) != 0u;
+    const device bfloat* xr = x + (ulong)r * cfg.din * (fused ? 2u : 1u);
     float4 xv = float4(0.0f);
     if ((cfg.din & 3u) == 0u && b + 4u <= cfg.din) {
         xv = float4(*(const device bfloat4*)(xr + b));
-        if (gate_up) {
+        if (fused || split) {
             // Preserve the BF16 SwiGLU rounding without rereading a [T, I] temporary.
-            const float4 up = float4(*(const device bfloat4*)(xr + b + cfg.din));
+            const ulong up_off = (ulong)cfg.din * (split ? cfg.T : 1u);
+            const float4 up = float4(*(const device bfloat4*)(xr + b + up_off));
             xv = float4(bfloat4((xv / (1.0f + metal::precise::exp(-xv))) * up));
         }
     } else if (b < cfg.din) {

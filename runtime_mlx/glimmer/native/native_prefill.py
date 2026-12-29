@@ -7,6 +7,8 @@ import math
 import os
 import threading
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from ...common.native_metal.loader import (
     native_metal_enabled,
 )
 from ...common.weight_codecs import ZP16Scales
+from .native_decode import _capsule_tensor
 
 _DIR = Path(__file__).resolve().parent
 _RATES = (32, 40, 48, 56, 64)
@@ -37,6 +40,27 @@ class _Config(ctypes.Structure):
         "kind", "m", "k", "n", "din", "dout", "x_is_f16", "scales_is_f16",
         "suh_is_f32", "svh_is_f32", "file_mask",
     )]
+
+
+class _Projection(ctypes.Structure):
+    _fields_ = [("cfg", _Config), ("weights", LamqPtrView), ("first", LamqPtrView), ("second", LamqPtrView)]
+
+
+class _Activation(ctypes.Structure):
+    _fields_ = [("view", LamqPtrView), ("metal", ctypes.c_void_p)]
+
+
+def _activation(arr: mx.array, capsules: list[Any]) -> _Activation:
+    view = mx_ptr_view(arr)
+    try:
+        capsule = arr.__dlpack__(dl_device=(8, 0), copy=False)
+        header = _capsule_tensor(capsule, b"dltensor").contents
+        if header.device_type == 8:
+            capsules.append(capsule)
+            return _Activation(view, header.data)
+    except (AttributeError, BufferError, RuntimeError, TypeError, ValueError):
+        pass
+    return _Activation(view, None)
 
 
 def int8_prefill_enabled() -> bool:
@@ -81,6 +105,7 @@ def _library() -> ctypes.CDLL:
         lib = ctypes.CDLL(str(path))
 
     vp, cp, ci = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int
+    projection = [vp, ctypes.POINTER(_Projection), _Activation, ctypes.POINTER(_Activation), ctypes.c_uint32]
     for name, result, args in (
         ("lamq_metal_create", vp, [cp]),
         ("lamq_metal_destroy", None, [vp]),
@@ -89,7 +114,9 @@ def _library() -> ctypes.CDLL:
         ("lamq_metal_save_archive", ci, [vp]),
         ("lamq_metal_last_gpu_ms", ctypes.c_double, [vp]),
         ("lamq_metal_scratch_bytes", ctypes.c_uint64, [vp]),
-        ("glimmer_prefill_linear", ci, [vp, ctypes.POINTER(_Config), *([LamqPtrView] * 5)]),
+        ("glimmer_prefill_linear", ci, projection),
+        ("glimmer_prefill_multi_linear", ci, [*projection, ctypes.c_uint32]),
+        ("glimmer_prefill_mlp", ci, [*projection, ctypes.c_uint32]),
         ("glimmer_prefill_suspend_residency", None, [vp]),
         ("glimmer_prefill_flush_file_residency", None, [vp]),
         ("glimmer_prefill_mlx_command_queue", vp, []),
@@ -105,7 +132,7 @@ def glimmer_prefill_mlx_command_queue() -> int | None:
 
 
 def _supported(kind: int, w: mx.array, a: mx.array, b: mx.array, din: int, dout: int) -> bool:
-    if w.dtype != mx.uint32 or not (0 < din <= 131072 and 0 < dout <= 1 << 24):
+    if w.dtype != mx.uint32 or not (0 < din <= 131072 and 0 < dout <= 1 << 20):
         return False
     if kind in _RATES:
         return (
@@ -113,7 +140,7 @@ def _supported(kind: int, w: mx.array, a: mx.array, b: mx.array, din: int, dout:
             and a.shape == (w.shape[1] * 16,) and b.shape == (w.shape[0] * 32,)
             and a.dtype in _DIAGONALS and b.dtype in _DIAGONALS
             and not (a.size % 128 or b.size % 128)
-            and din <= a.size <= 131072 and dout <= b.size <= 1 << 24
+            and din <= a.size <= 131072 and dout <= b.size <= 1 << 20
         )
     bits = 4 if kind == 16 else kind
     if bits not in (4, 5, 6) or din % 64 or w.shape != (dout, din * bits // 32):
@@ -138,12 +165,13 @@ def _operands(lin: Any) -> tuple[int, mx.array, mx.array, mx.array] | None:
 
 
 class GlimmerInt8PrefillEngine:
-    """Serialise native submissions and release all MLX pointer bindings after completion."""
+    """Serialise native submissions and retain weight owners only during prefill."""
 
     def __init__(self, *, min_m: int = 64) -> None:
         self.min_m = max(1, int(min_m))
         self._lock = threading.RLock()
         self._ctx = None
+        self._owners: dict[int, mx.array] | None = None
         if not int8_prefill_enabled():
             raise RuntimeError("Glimmer INT8 prefill needs an enabled Metal 4 NAX GPU")
         self._lib = lib = _library()
@@ -172,10 +200,28 @@ class GlimmerInt8PrefillEngine:
         with self._lock:
             return self._lib.lamq_metal_scratch_bytes(self._ctx) if self._ctx else 0
 
+    @contextmanager
+    def session(self) -> Iterator[None]:
+        """Keep immutable weight mappings alive across synchronous submissions."""
+        with self._lock:
+            if not self._ctx:
+                raise RuntimeError("Glimmer INT8 prefill engine is closed")
+            if self._owners is not None:
+                yield
+                return
+            self._owners = {}
+            try:
+                yield
+            finally:
+                self.suspend_residency()
+                self._owners = None
+
     def suspend_residency(self) -> None:
         with self._lock:
             if self._ctx:
                 self._lib.glimmer_prefill_suspend_residency(self._ctx)
+            if self._owners is not None:
+                self._owners.clear()
 
     def flush_file_residency(self) -> None:
         with self._lock:
@@ -185,6 +231,7 @@ class GlimmerInt8PrefillEngine:
     def close(self) -> None:
         with self._lock:
             if self._ctx:
+                self.suspend_residency()
                 self._lib.lamq_metal_destroy(self._ctx)
                 self._ctx = None
 
@@ -201,44 +248,92 @@ class GlimmerInt8PrefillEngine:
             return False
 
     def dispatch_linear(self, lin: Any, x: mx.array) -> mx.array | None:
-        """Return None for the caller's MLX path if any operand is unsuitable."""
-        if not x.ndim or x.dtype not in _FLOAT16 or not self.can_dispatch(lin, math.prod(x.shape[:-1])):
+        outputs = self._dispatch((lin,), x, mlp=False)
+        return outputs[0] if outputs else None
+
+    def dispatch_multi_linear(self, linears: tuple[Any, ...], x: mx.array) -> tuple[mx.array, ...] | None:
+        """Project a shared input into up to four independent outputs."""
+        if not 1 <= len(linears) <= 4:
             return None
-        args = _operands(lin)
-        if args is None or x.shape[-1] != lin.in_features:
+        return self._dispatch(linears, x, mlp=False)
+
+    def dispatch_mlp(self, linears: tuple[Any, ...], x: mx.array) -> mx.array | None:
+        """Accept gate/up/down or packed gate-up/down in projection order."""
+        if len(linears) not in (2, 3):
             return None
+        outputs = self._dispatch(linears, x, mlp=True)
+        return outputs[0] if outputs else None
+
+    def _dispatch(self, linears: tuple[Any, ...], x: mx.array, *, mlp: bool) -> tuple[mx.array, ...] | None:
+        if not x.ndim or x.dtype not in _FLOAT16:
+            return None
+        m = math.prod(x.shape[:-1])
+        if not all(self.can_dispatch(lin, m) for lin in linears):
+            return None
+        if mlp:
+            down = linears[-1]
+            if down.out_features != x.shape[-1] or any(
+                lin.out_features != (2 if len(linears) == 2 else 1) * down.in_features for lin in linears[:-1]
+            ):
+                return None
+        if any(lin.in_features != x.shape[-1] for lin in (linears[:-1] if mlp else linears)):
+            return None
+        specs = []
+        for lin in linears:
+            args = _operands(lin)
+            if args is None:
+                return None
+            specs.append((*args, lin.in_features, lin.out_features, getattr(lin, "_file_backed_ptrs", ())))
         try:
-            return self._run(x, *args, lin.out_features, getattr(lin, "_file_backed_ptrs", ()))
+            return self._submit(x, specs, mlp=mlp)
         except BufferError:
             return None  # Non-contiguous weights stay on MLX. Never make dense weight copies.
 
-    def _run(
-        self, x: mx.array, kind: int, w: mx.array, a: mx.array, b: mx.array,
-        dout: int, file_ptrs: Any = (),
-    ) -> mx.array:
-        din, m = x.shape[-1], math.prod(x.shape[:-1])
-        if not (0 < m < 1 << 32 and x.dtype in _FLOAT16 and _supported(kind, w, a, b, din, dout)):
-            raise ValueError("Unsupported Glimmer INT8 prefill shape, rate or dtype")
-        k, n = (a.size, b.size) if kind in _RATES else (din, dout)
+    def _submit(self, x: mx.array, specs: list[tuple], *, mlp: bool) -> tuple[mx.array, ...]:
+        m = math.prod(x.shape[:-1])
         with self._lock:
             if not self._ctx:
                 raise RuntimeError("Glimmer INT8 prefill engine is closed")
             x = mx.contiguous(x)
-            y = mx.empty((*x.shape[:-1], dout), dtype=x.dtype)
-            # Keep all five arrays alive across the GIL-releasing native call.
-            mx.eval(x, w, a, b, y)
-            if not all(memoryview(t).c_contiguous for t in (w, a, b)):
+            outputs = tuple(mx.empty((*x.shape[:-1], s[5]), dtype=x.dtype) for s in (specs[-1:] if mlp else specs))
+            owners = self._owners
+            pending = [t for spec in specs for t in spec[1:4] if owners is None or id(t) not in owners]
+            mx.eval(x, *outputs, *pending)
+            if not all(memoryview(t).c_contiguous for t in pending):
                 raise BufferError("Prefill weights must be row contiguous")
-            operands = tuple(mx_ptr_view(t) for t in (w, a, b))
-            mask = sum(1 << i for i, v in enumerate(operands) if v.ptr in file_ptrs)
-            cfg = _Config(kind, m, k, n, din, dout, x.dtype == mx.float16, a.dtype == mx.float16,
-                          a.dtype == mx.float32, b.dtype == mx.float32, mask)
-            rc = self._lib.glimmer_prefill_linear(
-                self._ctx, ctypes.byref(cfg), mx_ptr_view(x), *operands, mx_ptr_view(y),
-            )
+            if owners is not None:
+                owners.update((id(t), t) for t in pending)
+            projections = (_Projection * len(specs))()
+            for i, (kind, w, a, b, din, dout, file_ptrs) in enumerate(specs):
+                k, n = (a.size, b.size) if kind in _RATES else (din, dout)
+                views = tuple(mx_ptr_view(t) for t in (w, a, b))
+                mask = sum(1 << j for j, v in enumerate(views) if v.ptr in file_ptrs)
+                cfg = _Config(kind, m, k, n, din, dout, x.dtype == mx.float16, a.dtype == mx.float16,
+                              a.dtype == mx.float32, b.dtype == mx.float32, mask)
+                projections[i] = _Projection(cfg, *views)
+
+            # Keep both the MLX arrays and their kDLMetal exports through the native wait.
+            capsules = []
+            bx = _activation(x, capsules)
+            by = (_Activation * len(outputs))(*(_activation(y, capsules) for y in outputs))
+            args = (self._ctx, projections, bx, by, owners is not None)
+            if mlp:
+                rc = self._lib.glimmer_prefill_mlp(*args, len(specs))
+            elif len(specs) > 1:
+                rc = self._lib.glimmer_prefill_multi_linear(*args, len(specs))
+            else:
+                rc = self._lib.glimmer_prefill_linear(*args)
             if rc:
-                raise RuntimeError(f"glimmer_prefill_linear failed (rc={rc})")
-            return y
+                raise RuntimeError(f"Glimmer INT8 prefill failed (rc={rc})")
+            return outputs
+
+    def _run(
+        self, x: mx.array, kind: int, w: mx.array, a: mx.array, b: mx.array, dout: int,
+    ) -> mx.array:
+        din, m = x.shape[-1], math.prod(x.shape[:-1])
+        if not (0 < m < 1 << 32 and x.dtype in _FLOAT16 and _supported(kind, w, a, b, din, dout)):
+            raise ValueError("Unsupported Glimmer INT8 prefill shape, rate or dtype")
+        return self._submit(x, [(kind, w, a, b, din, dout, ())], mlp=False)[0]
 
     def linear_stq(
         self, x: mx.array, trellis: mx.array, suh: mx.array, svh: mx.array,

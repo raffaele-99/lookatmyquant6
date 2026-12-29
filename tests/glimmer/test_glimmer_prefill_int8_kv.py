@@ -12,6 +12,7 @@ from time import perf_counter
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 
@@ -29,6 +30,7 @@ from runtime_mlx.glimmer import (
     normalize_glimmer_kv_mode,
 )
 from runtime_mlx.glimmer import model as glimmer
+from runtime_mlx.glimmer.generate import GlimmerGenerator, InferenceCancelled
 from runtime_mlx.glimmer.native.native_prefill import get_glimmer_int8_prefill_engine, int8_prefill_enabled
 
 
@@ -106,6 +108,68 @@ def test_int8_affine_and_zp16(engine, bits, dtype):
         zp = try_encode_zp16(*packed[1:])
         assert zp is not None
         _check_int8(engine, GlimmerLinear.from_zp16(packed[0], zp), dense, dtype)
+
+
+def test_multi_linear_session_cleanup(engine):
+    x = _normal((1, 97, 512), 19)
+    linears = tuple(
+        GlimmerLinear.from_stq_trellis(*_pair1(512, n, rate, mx.float16))
+        for n, rate in ((512, 48), (128, 32), (128, 40), (512, 64))
+    )
+    ref = tuple(lin(x) for lin in linears)
+    with pytest.raises(RuntimeError, match="cancelled"), engine.session():
+        for _ in range(2):
+            got = engine.dispatch_multi_linear(linears, x)
+            assert got is not None
+            assert all(mx.array_equal(y, r).item() for y, r in zip(got, ref, strict=True))
+            assert len(engine._owners) == 12
+            mx.clear_cache()
+        engine.suspend_residency()
+        assert not engine._owners
+        assert engine.dispatch_multi_linear(linears, x) is not None
+        raise RuntimeError("cancelled")
+    assert engine._owners is None
+    assert mx.array_equal(linears[0](x), ref[0]).item()
+    assert engine.dispatch_multi_linear((*linears[:3], GlimmerLinear(512, 512)), x) is None
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("stq", [False, True])
+def test_mlp_swiglu_tail(engine, packed, stq):
+    h, inter = (255, 381) if stq else (256, 384)
+
+    def linear(din, dout, seed):
+        if stq:
+            args = _pair1(din, dout, 48, mx.float32)
+            return GlimmerLinear.from_stq_trellis(*args, in_features=din, out_features=dout)
+        w = _normal((dout, din), seed, mx.float16) * 0.02
+        return GlimmerLinear.from_affine(*mx.quantize(w, group_size=64, bits=4), bits=4)
+
+    x = _normal((1, 97, h), 20, mx.bfloat16 if stq else mx.float16)
+    down = linear(inter, h, 21)
+    if packed:
+        linears = (linear(h, inter * 2, 22), down)
+        gate, up = mx.split(linears[0](x), 2, axis=-1)
+    else:
+        linears = (linear(h, inter, 22), linear(h, inter, 23), down)
+        gate, up = linears[0](x), linears[1](x)
+    ref = down(nn.silu(gate) * up)
+    out = engine.dispatch_mlp(linears, x)
+    assert out is not None and out.dtype == x.dtype
+    assert _errors(out, ref)[0] > 0.998
+
+
+def test_full_stq_mlp_cosine(engine):
+    h, inter = 6656, 19968
+    gate = GlimmerLinear.from_stq_trellis(*_pair1(h, inter, 48, mx.float16))
+    up = GlimmerLinear.from_stq_trellis(*_pair1(h, inter, 64, mx.float16))
+    down = GlimmerLinear.from_stq_trellis(*_pair1(inter, h, 48, mx.float16))
+    x = _normal((1, 512, h), 25)
+    ref = down(nn.silu(gate(x)) * up(x))
+    with engine.session():
+        out = engine.dispatch_mlp((gate, up, down), x)
+        assert out is not None and _errors(out, ref)[0] > 0.998
+    assert engine.scratch_bytes <= 20_000_000
 
 
 def _measure_prefill(engine, din, dout):
@@ -191,8 +255,21 @@ def test_tiled_sdpa_dense_parity(bits):
 
 
 @pytest.mark.parametrize("bits", [4, 8])
-def test_tiled_sdpa_long_context_peak(bits):
-    q, k, v = _packed_qkv(bits, 32768, 512, mx.bfloat16)
+def test_tiled_sdpa_partial_flash_tiles(bits):
+    q, k, v = _packed_qkv(bits, 16401, 77, mx.bfloat16)
+    dense = [mx.dequantize(*parts, group_size=32, bits=bits) for parts in (k, v)]
+    for mask in ("causal", None):
+        out = glimmer._quantized_sdpa(q, k, v, scale=128**-0.5, mask=mask, bits=bits)
+        ref = mx.fast.scaled_dot_product_attention(q, *dense, scale=128**-0.5, mask=mask)
+        assert _errors(out, ref)[0] > 0.9999
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("length", [32768, 262144])
+def test_tiled_sdpa_long_context_peak(bits, length):
+    if length > 32768 and not getattr(mx.metal, "is_nax_available", lambda: False)():
+        pytest.skip("Full-context Flash SDPA needs Metal NAX")
+    q, k, v = _packed_qkv(bits, length, 512, mx.bfloat16)
     mx.synchronize()
     mx.clear_cache()
     baseline = mx.get_active_memory()
@@ -200,7 +277,7 @@ def test_tiled_sdpa_long_context_peak(bits):
     out = glimmer._quantized_sdpa(q, k, v, scale=128**-0.5, mask="causal", bits=bits)
     mx.eval(out)
     delta = mx.get_peak_memory() - baseline
-    print(f"q{bits}_0  32K x 512 peak delta: {delta:,} bytes")
+    print(f"q{bits}_0  {length // 1024}K x 512 peak delta: {delta:,} bytes")
     assert 0 < delta < 64_000_000
     assert out.shape == q.shape and out.dtype == q.dtype
     assert mx.all(mx.isfinite(out)).item()
@@ -313,6 +390,31 @@ def _tiny():
         hidden_size=128, intermediate_size=256, head_dim=64, num_attention_heads=2, num_key_value_heads=2,
         num_hidden_layers=1, layer_types=["full_attention"], vocab_size=128,
     )
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_long_prefill_releases_on_cancel_or_first_yield(engine, monkeypatch, cancel):
+    model = GlimmerModel(_tiny(), kv_mode="q4_0")
+    cache = model.make_cache(max_seq=256)
+    monkeypatch.setattr(GlimmerModel, "make_cache", lambda *args, **kwargs: cache)
+    monkeypatch.setattr("runtime_mlx.glimmer.generate._LONG_PREFILL", 64)
+    monkeypatch.setattr("runtime_mlx.glimmer.generate.current_cancel_check", lambda: lambda: cancel and cache.offset > 0)
+    generator = GlimmerGenerator(model)
+    prior_limit = mx.set_cache_limit(192 << 20)
+    try:
+        tokens = generator.stream_tokens([1] * 128, prefill_chunk=64, max_tokens=2)
+        if cancel:
+            with pytest.raises(InferenceCancelled):
+                next(tokens)
+        else:
+            next(tokens)
+            tokens.close()
+        assert cache.empty()
+        assert engine._owners is None
+        assert mx.set_cache_limit(192 << 20) == 192 << 20
+    finally:
+        mx.set_cache_limit(prior_limit)
+        model.close()
 
 
 def test_model_invalidates_native_on_growth():

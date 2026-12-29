@@ -40,13 +40,6 @@ struct GlimmerEmbedParams {
     uint32_t token_ids[16];
 };
 
-struct GlimmerPackQkvgParams {
-    uint32_t T;
-    uint32_t Q_dim;
-    uint32_t KV_dim;
-    uint32_t _pad;
-};
-
 struct GlimmerPrepQkvgParams {
     uint32_t T;
     uint32_t n_heads;
@@ -93,7 +86,7 @@ struct GlimmerSwiGLUParams {
     uint32_t T;
     uint32_t I;
     uint32_t gu_stride;
-    uint32_t _pad;
+    uint32_t up_offset;
 };
 
 struct GlimmerSoftcapParams {
@@ -194,34 +187,49 @@ struct GlimmerBoundLayer {
     GlimmerBoundLinear down_proj;
 };
 
+// At 16:1 GQA a decode split has one SIMD group. A full verification
+// split has sixteen and writes 256 KiB of partial results at HD=128.
+static constexpr uint32_t sdpa_split_limit(uint32_t T) {
+    if (T == 1u) return 36u;
+    if (T <= 4u) return 16u;
+    return T <= 8u ? 12u : 6u;
+}
+
+static constexpr uint32_t choose_sdpa_splits(uint32_t total, uint32_t window, uint32_t T) {
+    if (total <= 16u) return 1u;
+    const uint32_t max_keys = window ? std::min(total, window) : total;
+    if (max_keys <= 256u) return 4u;
+    if (T == 1u && max_keys <= 2049u) return 32u;
+    return sdpa_split_limit(T);
+}
+
 // Static scratch arena layout (bump-allocated inside ONE static MTLBuffer!)
 struct GlimmerScratchLayout {
     static constexpr uint32_t kTMax = 16u;
-    static constexpr uint32_t kMaxSplits = 32u;
+    static constexpr uint32_t kMaxSplits = 64u;
     static constexpr uint32_t kArgmaxParts = 64u;
 
     size_t h_cur = 0;       // [TMax, H] bf16
     size_t h_norm = 0;      // [TMax, H] bf16
-    size_t qkvg = 0;        // [TMax, 2*Q_dim + 2*KV_dim] bf16
-    size_t q_tmp = 0;       // [TMax, Q_dim] bf16 (unfused path)
-    size_t k_tmp = 0;       // [TMax, KV_dim] bf16
-    size_t v_tmp = 0;       // [TMax, KV_dim] bf16
-    size_t g_tmp = 0;       // [TMax, Q_dim] bf16
+    size_t qkvg = 0;        // BF16 fused rows or four contiguous projection planes
     size_t q_rot = 0;       // [n_heads, TMax, head_dim] bf16
     size_t blk_k = 0;       // [n_kv_heads, TMax, head_dim] bf16
     size_t blk_v = 0;       // [n_kv_heads, TMax, head_dim] bf16
-    size_t o_part = 0;      // [kMaxSplits, n_heads, TMax, head_dim] f32
-    size_t lse_part = 0;    // [kMaxSplits, n_heads, TMax] f32
+    size_t o_part = 0;      // [splits, n_heads, T, head_dim] f32
+    size_t lse_part = 0;    // [splits, n_heads, T] f32
     size_t attn_out = 0;    // [TMax, Q_dim] bf16
     size_t proj_out = 0;    // [TMax, H] bf16
     size_t mlp_gu = 0;      // [TMax, 2*I] bf16
     size_t mlp_mid = 0;     // [TMax, I] bf16
-    size_t x_rot_f32 = 0;   // [TMax, max(H, I)] f32 (for STQ PAIR1 fwht128_pre)
+    size_t x_rot[4]{};      // STQ Q/K/V/G slots, reused for Gate/Up
+    size_t x_rot_stride = 0;
     size_t arg_part_ids = 0;// [TMax, kArgmaxParts] u32
     size_t arg_part_vals = 0;// [TMax, kArgmaxParts] f32
     size_t total_bytes = 0;
 
-    void build(uint32_t H, uint32_t I, uint32_t n_heads, uint32_t n_kv, uint32_t hd) {
+    void build(const GlimmerModelDesc &model) {
+        const uint32_t H = model.hidden_size, I = model.intermediate_size, hd = model.head_dim;
+        const uint32_t n_heads = model.num_attention_heads, n_kv = model.num_key_value_heads;
         size_t off = 0;
         auto alloc = [&](size_t bytes) -> size_t {
             const size_t cur = off;
@@ -235,49 +243,50 @@ struct GlimmerScratchLayout {
         h_cur = alloc((size_t)kTMax * H * 2u);
         h_norm = alloc((size_t)kTMax * H * 2u);
         qkvg = alloc((size_t)kTMax * qkvg_w * 2u);
-        q_tmp = alloc((size_t)kTMax * Q_dim * 2u);
-        k_tmp = alloc((size_t)kTMax * KV_dim * 2u);
-        v_tmp = alloc((size_t)kTMax * KV_dim * 2u);
-        g_tmp = alloc((size_t)kTMax * Q_dim * 2u);
         q_rot = alloc((size_t)n_heads * kTMax * hd * 2u);
         blk_k = alloc((size_t)n_kv * kTMax * hd * 2u);
         blk_v = alloc((size_t)n_kv * kTMax * hd * 2u);
-        o_part = alloc((size_t)kMaxSplits * n_heads * kTMax * hd * 4u);
-        lse_part = alloc((size_t)kMaxSplits * n_heads * kTMax * 4u);
+        // Short blocks use more splits. Reserve the maximum product, not both maxima.
+        size_t partial_rows = 0;
+        for (uint32_t t = 1; t <= kTMax; ++t)
+            partial_rows = std::max(partial_rows, (size_t)t * sdpa_split_limit(t) * n_heads);
+        o_part = alloc(partial_rows * hd * 4u);
+        lse_part = alloc(partial_rows * 4u);
         attn_out = alloc((size_t)kTMax * Q_dim * 2u);
         proj_out = alloc((size_t)kTMax * H * 2u);
         mlp_gu = alloc((size_t)kTMax * 2u * I * 2u);
         mlp_mid = alloc((size_t)kTMax * I * 2u);
-        x_rot_f32 = alloc((size_t)kTMax * lamq_align_up(std::max<size_t>({H, I, Q_dim}), 128) * 4u);
         arg_part_ids = alloc((size_t)kTMax * kArgmaxParts * 4u);
         arg_part_vals = alloc((size_t)kTMax * kArgmaxParts * 4u);
+        // IT may include extra padding. Sixteen packed FP16 rows also fit one FP32 GEMV row.
+        auto rotation_bytes = [](const GlimmerLinearDesc &lin) -> size_t {
+            if (lin.kind != GLIMMER_LIN_STQ) return 0;
+            const size_t width = lin.aux2 >> 16 ? (lin.aux2 & 65535u) * 16u : lamq_align_up(lin.K, 128);
+            return kTMax * width * 2u;
+        };
+        x_rot_stride = 0;
+        size_t single = rotation_bytes(model.lm_head);
+        for (uint32_t i = 0; i < model.num_hidden_layers; ++i) {
+            const auto &l = model.layers[i];
+            for (auto lin : {&l.q_proj, &l.k_proj, &l.v_proj, &l.gate_proj, &l.mlp_gate_proj, &l.mlp_up_proj})
+                x_rot_stride = std::max(x_rot_stride, rotation_bytes(*lin));
+            for (auto lin : {&l.qkvg_proj, &l.o_proj, &l.gate_up_proj, &l.down_proj})
+                single = std::max(single, rotation_bytes(*lin));
+        }
+        // A single large projection may reuse the whole rotation arena.
+        x_rot[0] = alloc(std::max(single, 4u * x_rot_stride));
+        for (size_t i = 1; i < 4; ++i) x_rot[i] = x_rot[0] + i * x_rot_stride;
         total_bytes = off;
     }
 };
 
-static inline uint32_t choose_sdpa_splits(uint32_t total, uint32_t window, uint32_t T) {
-    if (T > 1u && total <= 16u) return 1u;
-    const uint32_t max_keys = window ? std::min(total, window) : total;
-    if (max_keys <= 256u) return 4u;
-    if (max_keys <= 1024u) return 8u;
-    if (max_keys <= 8192u) return 16u;
-    if (max_keys <= 65536u) return 24u;
-    return GlimmerScratchLayout::kMaxSplits;
-}
-
-// Use the same reduction for the first tile during decode and verification.
-static inline bool use_nax_sdpa(const GlimmerSdpaParams &sp) {
-    const uint32_t keys = sp.start_pos + sp.T;
-    return sp.T > 1u || (sp.flags & 4u) || ((sp.flags & 1u) ? std::min(keys, sp.swa_window) : keys) <= 32u;
-}
-
-// Each NAX SIMD group covers 16 adjacent (query head, token) rows.
+// One 16-row panel per SIMD group keeps the FP32 accumulator in registers.
+// On M6 all sixteen groups share one copy of K and V at T=16.
 static inline void dispatch_sdpa(LamqMtl4Pass &pass, const GlimmerSdpaParams &sp) {
-    const uint32_t rows = (sp.n_heads / sp.n_kv_heads) * sp.T;
-    const uint32_t tiles = (rows + 15u) / 16u;
-    const bool nax = use_nax_sdpa(sp);
-    const uint32_t nsg = nax ? std::min(tiles, 8u) : 8u;
-    const uint32_t groups = nax ? (tiles + nsg - 1u) / nsg : tiles;
+    const uint32_t tiles = ((sp.n_heads / sp.n_kv_heads) * sp.T + 15u) / 16u;
+    const uint32_t limit = (uint32_t)pass.cur_pso.maxTotalThreadsPerThreadgroup / 32u;
+    const uint32_t nsg = std::min({tiles, 16u, limit});
+    const uint32_t groups = (tiles + nsg - 1u) / nsg;
     pass.set_bytes(13, &sp, sizeof(sp));
     pass.dispatch_tgs(MTLSizeMake(groups, sp.n_kv_heads, sp.n_splits), MTLSizeMake(nsg * 32, 1, 1));
 }
@@ -390,15 +399,12 @@ struct GlimmerNativeEngine {
     id<MTLComputePipelineState> p_centered_norm = nil;
     id<MTLComputePipelineState> p_centered_norm_res = nil;
     id<MTLComputePipelineState> p_final_norm = nil;
-    id<MTLComputePipelineState> p_pack_qkvg = nil;
     id<MTLComputePipelineState> p_prep_qkvg[3]{}; // 0=bf16, 1=q8, 2=q4
     id<MTLComputePipelineState> p_swa_commit = nil;
     id<MTLComputePipelineState> p_swa_restore = nil;
-    id<MTLComputePipelineState> p_sdpa[3][3]{};   // [hd_idx: 0=64, 1=128, 2=256][kv_idx: 0=bf16, 1=q8, 2=q4]
-    id<MTLComputePipelineState> p_sdpa_nax[3][3]{};
+    id<MTLComputePipelineState> p_sdpa[3][3]{}; // [head dimension][KV format]
     id<MTLComputePipelineState> p_sdpa_merge = nil;
     id<MTLComputePipelineState> p_swiglu = nil;
-    id<MTLComputePipelineState> p_swiglu_split = nil;
     id<MTLComputePipelineState> p_softcap = nil;
     id<MTLComputePipelineState> p_topk_part = nil;
     id<MTLComputePipelineState> p_topk_merge = nil;
@@ -437,9 +443,11 @@ struct GlimmerNativeEngine {
 
         const bool nax = T > 4u && (K & 63u) == 0u && ctx->supports_metal4;
         const uint32_t bm = T > 8u ? 16u : 8u;
-        const bool prune = !affine && lin.w5.buf && multiplier > 0.0f &&
+        const bool prune = lin.w5.buf && multiplier > 0.0f &&
                            (greedy || margin < 0.0f) && (T <= 4u || nax);
-        const uint32_t flags = (lin.w6.buf ? 2u : 0u) | (rotate ? 4u | 64u : 0u) | ((lin.flags & 3u) << 3u);
+        const bool gather = prune && affine && nax;
+        const uint32_t flags = (lin.w6.buf ? 2u : 0u) | (rotate ? 4u : 0u) | ((lin.flags & 3u) << 3u) |
+                               (rotate || gather ? 64u : 0u) | (affine ? ((gs / 32u) << 8u) : 0u);
         GlimmerCertParams cfg{T, M, K, prune ? std::min(M, 64u) : gs, multiplier, cap,
                               greedy ? 0.0f : margin, flags | (prune ? 32u : 0u)};
         auto prep = ctx->pso("lamq_cert_prep_bf16_x");
@@ -451,7 +459,8 @@ struct GlimmerNativeEngine {
         const size_t list = lamq_align_up(x16 + (size_t)T * K * 2u, 256u);
         const size_t ub = lamq_align_up(list + (size_t)M * 8u, 256u);
         cert_meta = (T > 8u ? 16u : 8u) * 4u;
-        cert_values = lamq_align_up(ub + (size_t)M * bm * 4u, 256u);
+        const size_t rows = lamq_align_up(ub + (size_t)M * bm * 4u, 256u);
+        cert_values = gather ? lamq_align_up(rows + (size_t)M * 4u, 256u) : rows;
         cert_ids = lamq_align_up(cert_values + (size_t)T * M * 4u, 256u);
         const size_t total = prune ? cert_ids + (size_t)T * M * 4u : list;
         if (!cert_work || cert_work.length < total) {
@@ -477,7 +486,7 @@ struct GlimmerNativeEngine {
             auto select = ctx->pso("lamq_cert_select_seeds");
             if (!select) return -51;
             pass.set_pso(select);
-            pass.set_buf(0, lin.w2);
+            pass.set_buf(0, affine ? lin.w5 : lin.w2);
             pass.set_buf(1, cert_work, seeds);
             pass.set_bytes(2, &cfg, sizeof(cfg));
             grid(cfg.aux, 32u);
@@ -514,40 +523,59 @@ struct GlimmerNativeEngine {
             std::snprintf(name, sizeof(name), "lamq_cert%up1_%s", bits, suffix);
             return ctx->pso(name);
         };
-        auto seed = stage("seed_thresh");
-        auto tighten = stage("tighten_prep");
-        auto refine = stage("refine_f32");
+        std::snprintf(name, sizeof(name), "lamq_nax%u_cert%up1_affine_gather_f32", bm, bits);
+        auto seed = gather ? ctx->pso(name) : stage("seed_thresh");
+        auto tighten = gather ? seed : stage("tighten_prep");
+        auto refine = gather ? seed : stage("refine_f32");
+        auto compact = gather ? ctx->pso("lamq_cert_affine_compact") : nil;
         auto argmax = ctx->pso("lamq_cert_argmax_surv");
-        if (nax) std::snprintf(name, sizeof(name), "lamq_nax%u_cert%up1_filter_f32", bm, bits);
-        else std::snprintf(name, sizeof(name), "lamq_cert%up1_filter_t%u_f32", bits, T);
+        const char *prefix = affine ? "affine_" : "";
+        if (nax) std::snprintf(name, sizeof(name), "lamq_nax%u_cert%up1_%sfilter_f32", bm, bits, prefix);
+        else std::snprintf(name, sizeof(name), "lamq_cert%up1_%sfilter_t%u_f32", bits, prefix, T);
         auto filter = ctx->pso(name);
-        if (!seed || !filter || !tighten || !refine || (greedy && !argmax)) return -54;
+        if (!seed || !filter || !tighten || !refine || (gather && !compact) || (greedy && !argmax)) return -54;
 
-        auto exact = [&](id<MTLComputePipelineState> pso) {
+        auto exact = [&](id<MTLComputePipelineState> pso, uint32_t phase) {
             pass.set_pso(pso);
-            pass.set_buf(0, cert_work, x32);
+            pass.set_buf(0, cert_work, gather ? x16 : x32);
             pass.set_buf(1, lin.w0);
             pass.set_buf(2, lin.w1);
             pass.set_buf(3, lin.w2);
-            pass.set_buf(4, lin.w4);
+            pass.set_buf(4, affine ? lin.w3 : lin.w4);
+            if (gather) {
+                // Use the dense NAX accumulation order even for a single winner.
+                auto tile = cfg;
+                tile.aux = phase;
+                pass.set_buf(5, cert_work, phase == 2u ? rows : seeds);
+                pass.set_buf(6, cert_work, cert_values);
+                pass.set_bytes(7, &tile, sizeof(tile));
+                pass.set_buf(8, cert_work, threshold);
+                pass.set_buf(9, cert_work, cert_meta);
+                pass.set_buf(10, cert_work, cert_ids);
+            }
         };
-        // No additional token-specific seeds. The coarse winner supplies
-        // the second, tighter exact threshold.
-        std::memset(cert_work.contents, 0xff, T * sizeof(int32_t));
-        exact(seed);
-        pass.set_buf(5, cert_work, seeds);
-        pass.set_buf(6, cert_work, threshold);
-        pass.set_buf(7, cert_work);
-        pass.set_bytes(8, &cfg, sizeof(cfg));
-        grid(T, 256u);
+        exact(seed, 0u);
+        if (gather) {
+            std::memset(cert_work.contents, 0, norm);
+            auto *meta = (uint32_t *)((uint8_t *)cert_work.contents + cert_meta);
+            meta[5] = meta[6] = 1u;
+            grid(1u, 128u);
+        } else {
+            std::memset(cert_work.contents, 0xff, T * sizeof(int32_t));
+            pass.set_buf(5, cert_work, seeds);
+            pass.set_buf(6, cert_work, threshold);
+            pass.set_buf(7, cert_work);
+            pass.set_bytes(8, &cfg, sizeof(cfg));
+            grid(T, 256u);
+        }
         pass.barrier();
 
         cfg.aux = M;
         pass.set_pso(filter);
-        pass.set_buf(0, cert_work, x16);
+        pass.set_buf(0, cert_work, affine && !nax ? x32 : x16);
         pass.set_buf(1, lin.w0);
         pass.set_buf(2, lin.w2);
-        pass.set_buf(3, lin.w4);
+        pass.set_buf(3, affine ? lin.w3 : lin.w4);
         pass.set_buf(4, cert_work, threshold);
         pass.set_buf(5, lin.w5);
         pass.set_buf(6, cert_work, norm);
@@ -557,25 +585,41 @@ struct GlimmerNativeEngine {
         pass.set_buf(10, cert_work, ub);
         pass.set_bytes(11, &cfg, sizeof(cfg));
         if (nax) grid((M + 63u) / 64u, 128u);
+        else if (affine) grid((M + 3u) / 4u, 128u);
         else grid((M + 31u) / 32u, 256u);
         pass.barrier();
 
-        exact(tighten);
-        pass.set_buf(5, cert_work, threshold);
-        pass.set_buf(6, cert_work, cert_meta);
-        pass.set_bytes(7, &cfg, sizeof(cfg));
-        grid(T, 64u);
+        exact(tighten, 1u);
+        if (gather) {
+            grid(1u, 128u);
+            pass.barrier();
+            pass.set_pso(compact);
+            pass.set_buf(0, cert_work, list);
+            pass.set_buf(1, cert_work, ub);
+            pass.set_buf(2, cert_work, threshold);
+            pass.set_buf(3, cert_work, cert_meta);
+            pass.set_buf(4, cert_work, rows);
+            pass.set_bytes(5, &cfg, sizeof(cfg));
+            grid((M + 127u) / 128u, 128u);
+        } else {
+            pass.set_buf(5, cert_work, threshold);
+            pass.set_buf(6, cert_work, cert_meta);
+            pass.set_bytes(7, &cfg, sizeof(cfg));
+            grid(T, 64u);
+        }
         pass.barrier();
 
-        exact(refine);
-        pass.set_buf(5, cert_work);
-        pass.set_buf(6, cert_work, list);
-        pass.set_buf(7, cert_work, cert_meta);
-        pass.set_buf(8, cert_work, cert_values);
-        pass.set_buf(9, cert_work, cert_ids);
-        pass.set_buf(10, cert_work, ub);
-        pass.set_buf(11, cert_work, threshold);
-        pass.set_bytes(12, &cfg, sizeof(cfg));
+        exact(refine, 2u);
+        if (!gather) {
+            pass.set_buf(5, cert_work);
+            pass.set_buf(6, cert_work, list);
+            pass.set_buf(7, cert_work, cert_meta);
+            pass.set_buf(8, cert_work, cert_values);
+            pass.set_buf(9, cert_work, cert_ids);
+            pass.set_buf(10, cert_work, ub);
+            pass.set_buf(11, cert_work, threshold);
+            pass.set_bytes(12, &cfg, sizeof(cfg));
+        }
         pass.dispatch_indirect(cert_work, cert_meta + 16u, MTLSizeMake(128, 1, 1));
         if (greedy) {
             pass.barrier();
@@ -770,7 +814,6 @@ struct GlimmerNativeEngine {
         p_centered_norm = get("glimmer_centered_rmsnorm_bf16");
         p_centered_norm_res = get("glimmer_centered_rmsnorm_res_add_bf16");
         p_final_norm = get("glimmer_rmsnorm_bf16");
-        p_pack_qkvg = get("glimmer_pack_qkvg_bf16");
         p_prep_qkvg[0] = get("glimmer_prep_qkvg_bf16");
         p_prep_qkvg[1] = get("glimmer_prep_qkvg_q8");
         p_prep_qkvg[2] = get("glimmer_prep_qkvg_q4");
@@ -780,23 +823,20 @@ struct GlimmerNativeEngine {
         const char *kv_tag[] = {"bf16", "q8", "q4"};
         for (int h = 0; h < 3; ++h) {
             for (int k = 0; k < 3; ++k) {
-                std::snprintf(buf, sizeof(buf), "glimmer_sdpa_splitk_gate%s_%s", hd_tag[h], kv_tag[k]);
-                p_sdpa[h][k] = get(buf);
                 std::snprintf(buf, sizeof(buf), "glimmer_sdpa_nax_splitk_gate%s_%s", hd_tag[h], kv_tag[k]);
-                p_sdpa_nax[h][k] = get(buf);
-                if (!p_sdpa[h][k] || !p_sdpa_nax[h][k]) return false;
+                p_sdpa[h][k] = get(buf);
+                if (!p_sdpa[h][k]) return false;
             }
         }
         p_sdpa_merge = get("glimmer_sdpa_merge_gate_bf16");
         p_swiglu = get("glimmer_swiglu_bf16");
-        p_swiglu_split = get("glimmer_swiglu_split_bf16");
         p_softcap = get("glimmer_logit_softcap_f32");
         p_topk_part = get("glimmer_logit_topk_part_f32");
         p_topk_merge = get("glimmer_logit_topk_merge_f32");
         p_copy_tap = get("glimmer_copy_tap_bf16");
 
         return p_scaleless_norm && p_centered_norm && p_centered_norm_res &&
-               p_final_norm && p_prep_qkvg[0] && p_sdpa[1][0] && p_sdpa_merge &&
+               p_final_norm && p_prep_qkvg[0] && p_sdpa_merge &&
                p_swiglu && p_softcap && p_bf16[0] && p_q4[0];
     }
 
@@ -877,11 +917,26 @@ struct GlimmerNativeEngine {
         }
     }
 
-    int encode_stq(
+    struct LamqStqCfg {
+        uint32_t T, din, dout, IT, OP, flags;
+        float multiplier, softcap;
+    };
+    static_assert(sizeof(LamqStqCfg) == 32);
+
+    struct StqDispatch {
+        LamqStqCfg cfg;
+        id<MTLComputePipelineState> mat;
+        size_t x_rot_off, tmp;
+        uint32_t rows;
+        bool tm2;
+    };
+
+    int encode_stq_prep(
         LamqMtl4Pass &pass, const GlimmerBoundLinear &lin, uint32_t T,
-        id<MTLBuffer> x, NSUInteger xo, id<MTLBuffer> y, NSUInteger yo,
-        bool f32, float mult = 1.0f, float cap = 0.0f, bool gate_up = false
+        id<MTLBuffer> x, NSUInteger xo, size_t x_rot_off, StqDispatch &job,
+        bool f32 = false, float mult = 1.0f, float cap = 0.0f, uint32_t gate_flags = 0u
     ) const {
+        if (!lin.M || !lin.K || !lin.w0.buf) return -10;
         const uint32_t n = lin.aux == 3 ? 48 : lin.aux == 4 ? 64 : lin.aux;
         if (n < 32 || n > 64 || n % 8) return -40;
         const uint32_t op = lin.aux2 >> 16 ? lin.aux2 >> 16 : ((lin.M + 127) / 128) * 4;
@@ -892,35 +947,40 @@ struct GlimmerNativeEngine {
         const auto prep = T == 1 ? stq_pre : stq_pack;
         const auto mat = T == 1 ? k.gemv[f32] : tm2 ? k.tm2 : k.nax[f32];
         if (!prep || !mat || (tm2 && !stq_post)) return -41;
-        const size_t off = scr.x_rot_f32;
-        const size_t tmp = off + (size_t)rows * it * 16u * (T == 1 ? 4u : 2u);
+        const size_t tmp = x_rot_off + (size_t)rows * it * 16u * (T == 1 ? 4u : 2u);
         if (op % 4 || it % 8 || it * 16 < lin.K || op * 32 < lin.M ||
             lin.w0.length < (size_t)op * it * n * 4u ||
             lin.w2.length < it * 16u * (lin.flags & 1u ? 4 : 2) ||
             lin.w3.length < op * 32u * (lin.flags & 2u ? 4 : 2) ||
             tmp + (tm2 ? (size_t)rows * op * 128u : 0u) > ctx->scratch_cap) return -42;
-        struct LamqStqCfg {
-            uint32_t T, din, dout, IT, OP, flags;
-            float multiplier, softcap;
-        } cfg{T, lin.K, lin.M, it, op, lin.flags | (f32 ? 4u : 0u) | (gate_up ? 8u : 0u), mult, cap};
-        id<MTLBuffer> sc = ctx->scratch_buf;
+        const LamqStqCfg cfg{T, lin.K, lin.M, it, op, lin.flags | (f32 ? 4u : 0u) | gate_flags, mult, cap};
+        job = {cfg, mat, x_rot_off, tmp, rows, tm2};
         pass.set_pso(prep);
         pass.set_buf(0, x, xo);
         pass.set_buf(1, lin.w2);
-        pass.set_buf(2, sc, off);
+        pass.set_buf(2, ctx->scratch_buf, x_rot_off);
         pass.set_bytes(3, &cfg, sizeof(cfg));
         pass.dispatch_tgs(MTLSizeMake(it / 8, rows, 1), MTLSizeMake(32, 1, 1));
-        pass.barrier();
-        pass.set_pso(mat);
-        pass.set_buf(0, sc, off);
+        return 0;
+    }
+
+    void encode_stq_mat(
+        LamqMtl4Pass &pass, const GlimmerBoundLinear &lin, const StqDispatch &job,
+        id<MTLBuffer> y, NSUInteger yo
+    ) const {
+        const auto &cfg = job.cfg;
+        const uint32_t op = cfg.OP, T = cfg.T;
+        id<MTLBuffer> sc = ctx->scratch_buf;
+        pass.set_pso(job.mat);
+        pass.set_buf(0, sc, job.x_rot_off);
         pass.set_buf(1, lin.w0);
-        if (tm2) {
-            pass.set_buf(2, sc, tmp);
+        if (job.tm2) {
+            pass.set_buf(2, sc, job.tmp);
             pass.set_bytes(3, &cfg, sizeof(cfg));
-            pass.dispatch_tgs(MTLSizeMake(op, rows / 32, 1), MTLSizeMake(128, 1, 1));
+            pass.dispatch_tgs(MTLSizeMake(op, job.rows / 32, 1), MTLSizeMake(128, 1, 1));
             pass.barrier();
             pass.set_pso(stq_post);
-            pass.set_buf(0, sc, tmp);
+            pass.set_buf(0, sc, job.tmp);
             pass.set_buf(1, lin.w3);
             pass.set_buf(2, y, yo);
             pass.set_bytes(3, &cfg, sizeof(cfg));
@@ -931,6 +991,18 @@ struct GlimmerNativeEngine {
             pass.set_bytes(4, &cfg, sizeof(cfg));
             pass.dispatch_tgs(MTLSizeMake(op / 4, (T + 15) / 16, 1), MTLSizeMake(256, 1, 1));
         }
+    }
+
+    int encode_stq(
+        LamqMtl4Pass &pass, const GlimmerBoundLinear &lin, uint32_t T,
+        id<MTLBuffer> x, NSUInteger xo, id<MTLBuffer> y, NSUInteger yo, size_t x_rot_off,
+        bool f32, float mult = 1.0f, float cap = 0.0f, uint32_t gate_flags = 0u
+    ) const {
+        StqDispatch job;
+        int rc = encode_stq_prep(pass, lin, T, x, xo, x_rot_off, job, f32, mult, cap, gate_flags);
+        if (rc) return rc;
+        pass.barrier();
+        encode_stq_mat(pass, lin, job, y, yo);
         return 0;
     }
 
@@ -987,7 +1059,7 @@ struct GlimmerNativeEngine {
     ) const {
         if (!lin.M || !lin.K || !lin.w0.buf) return -10;
         if (lin.kind == GLIMMER_LIN_STQ)
-            return encode_stq(pass, lin, T, x, xo, y, yo, false);
+            return encode_stq(pass, lin, T, x, xo, y, yo, scr.x_rot[0], false);
 
         // Keep the common G64 and dense kernels for their tuned geometries.
         const bool affine = lin.kind >= GLIMMER_LIN_Q8 && lin.kind <= GLIMMER_LIN_Q4;
@@ -1061,6 +1133,43 @@ struct GlimmerNativeEngine {
         return 0;
     }
 
+    struct LinearOutput {
+        const GlimmerBoundLinear &lin;
+        NSUInteger offset;
+    };
+
+    // One preparation barrier for all independent projections. Mixed formats
+    // join the STQ matrix products and share the caller's output barrier.
+    template <size_t N>
+    int encode_split_bf16(
+        LamqMtl4Pass &pass, uint32_t T, id<MTLBuffer> x, NSUInteger xo,
+        const LinearOutput (&outputs)[N]
+    ) const {
+        static_assert(N <= 4);
+        StqDispatch jobs[N];
+        bool prepared = false;
+        for (size_t i = 0; i < N; ++i) {
+            const auto &lin = outputs[i].lin;
+            if (lin.kind != GLIMMER_LIN_STQ) continue;
+            const int rc = encode_stq_prep(pass, lin, T, x, xo, scr.x_rot[i], jobs[i]);
+            if (rc) return rc;
+            if (jobs[i].tmp - scr.x_rot[i] > scr.x_rot_stride) return -42;
+            prepared = true;
+        }
+        if (prepared) pass.barrier();
+        const auto sc = ctx->scratch_buf;
+        for (size_t i = 0; i < N; ++i) {
+            const auto &out = outputs[i];
+            if (out.lin.kind == GLIMMER_LIN_STQ) {
+                encode_stq_mat(pass, out.lin, jobs[i], sc, out.offset);
+            } else {
+                const int rc = encode_linear_bf16(pass, out.lin, T, x, xo, sc, out.offset);
+                if (rc) return rc;
+            }
+        }
+        return 0;
+    }
+
     int encode_mlp(
         LamqMtl4Pass &pass, const GlimmerBoundLayer &L, uint32_t T,
         id<MTLBuffer> x, NSUInteger xo, id<MTLBuffer> y, NSUInteger yo
@@ -1073,22 +1182,19 @@ struct GlimmerNativeEngine {
         if (fused) {
             rc = encode_linear_bf16(pass, L.gate_up_proj, T, x, xo, sc, scr.mlp_gu);
         } else {
-            rc = encode_linear_bf16(pass, L.mlp_gate_proj, T, x, xo, sc, scr.mlp_gu);
-            if (rc) return rc;
-            if (L.mlp_gate_proj.kind == GLIMMER_LIN_STQ) pass.barrier();
-            rc = encode_linear_bf16(pass, L.mlp_up_proj, T, x, xo, sc, up_off);
+            rc = encode_split_bf16(pass, T, x, xo, {{L.mlp_gate_proj, scr.mlp_gu}, {L.mlp_up_proj, up_off}});
         }
         if (rc) return rc;
         pass.barrier();
-        if (fused && L.down_proj.kind == GLIMMER_LIN_STQ && L.down_proj.K == I && !(I & 3u))
-            return encode_stq(pass, L.down_proj, T, sc, scr.mlp_gu, y, yo, false, 1.0f, 0.0f, true);
+        if (L.down_proj.kind == GLIMMER_LIN_STQ && L.down_proj.K == I && !(I & 3u))
+            return encode_stq(pass, L.down_proj, T, sc, scr.mlp_gu, y, yo, scr.x_rot[0],
+                              false, 1.0f, 0.0f, fused ? 8u : 16u);
 
-        GlimmerSwiGLUParams gp{T, I, fused ? 2u * I : I, 0u};
-        pass.set_pso(fused ? p_swiglu : p_swiglu_split);
+        GlimmerSwiGLUParams gp{T, I, fused ? 2u * I : I, fused ? I : T * I};
+        pass.set_pso(p_swiglu);
         pass.set_buf(0, sc, scr.mlp_gu);
-        if (!fused) pass.set_buf(1, sc, up_off);
-        pass.set_buf(fused ? 1 : 2, sc, scr.mlp_mid);
-        pass.set_bytes(fused ? 2 : 3, &gp, sizeof(gp));
+        pass.set_buf(1, sc, scr.mlp_mid);
+        pass.set_bytes(2, &gp, sizeof(gp));
         pass.dispatch_tgs(MTLSizeMake((I + 1023u) / 1024u, T, 1), MTLSizeMake(256, 1, 1));
         pass.barrier();
         return encode_linear_bf16(pass, L.down_proj, T, sc, scr.mlp_mid, y, yo);
@@ -1100,7 +1206,7 @@ struct GlimmerNativeEngine {
         float mult = 1.0f, float cap = 0.0f, bool greedy = false, float margin = 0.0f
     ) const {
         if (is_cert(lin)) return encode_cert(pass, lin, T, x, xo, y, yo, mult, cap, greedy, margin);
-        if (lin.kind == GLIMMER_LIN_STQ) return encode_stq(pass, lin, T, x, xo, y, yo, true, mult, cap);
+        if (lin.kind == GLIMMER_LIN_STQ) return encode_stq(pass, lin, T, x, xo, y, yo, scr.x_rot[0], true, mult, cap);
         return encode_vector_linear(pass, lin, T, x, xo, y, yo, true, mult, cap);
     }
 
@@ -1328,7 +1434,7 @@ int glimmer_engine_bind_model(GlimmerNativeEngine *eng, const GlimmerModelDesc *
         eng->ctx->ensure_resident_static(eng->inv_freq_buf);
 
         // Build scratch & I/O staging arenas
-        eng->scr.build(eng->hidden_size, eng->intermediate_size, eng->num_heads, eng->num_kv_heads, eng->head_dim);
+        eng->scr.build(*desc);
         if (!eng->ctx->ensure_scratch(eng->scr.total_bytes)) return -5;
         if (!eng->ensure_io_buf(8u)) return -6;
 
@@ -1341,6 +1447,37 @@ int glimmer_engine_bind_model(GlimmerNativeEngine *eng, const GlimmerModelDesc *
         eng->clear_cache_refs();
         eng->model_bound = true;
         return 0;
+    }
+}
+
+int glimmer_engine_project_lm_head(
+    GlimmerNativeEngine *eng, uint32_t T, LamqPtrView x_bf16, LamqPtrView y_f32
+) {
+    if (!eng || !eng->model_bound || !T || T > GlimmerScratchLayout::kTMax) return -1;
+    const auto &head = eng->lm_head;
+    if (!head.w0.buf || x_bf16.nbytes < (size_t)T * head.K * 2u ||
+        y_f32.nbytes < (size_t)T * head.M * 4u) return -2;
+    @autoreleasepool {
+        // The caller owns these two views only until return. Keep them out of the KV map.
+        auto ctx = eng->ctx;
+        auto x = ctx->wrap_fresh(x_bf16, false);
+        auto y = ctx->wrap_fresh(y_f32, false);
+        LamqMtl4Pass pass;
+        if (!x.buf || !y.buf || !pass.begin(ctx)) return -3;
+        ctx->ensure_resident_dynamic(x.buf);
+        ctx->ensure_resident_dynamic(y.buf);
+        eng->timestamp(pass, 0);
+        int rc = eng->encode_linear_f32(pass, head, T, x.buf, x.offset, y.buf, y.offset);
+        if (rc) {
+            pass.discard();
+        } else {
+            eng->timestamp(pass, 1);
+            rc = pass.commit_and_wait();
+        }
+        ctx->remove_resident_dynamic(x.buf);
+        ctx->remove_resident_dynamic(y.buf);
+        ctx->commit_residency_sets();
+        return rc;
     }
 }
 
@@ -1571,6 +1708,10 @@ int glimmer_engine_forward(
         const uint32_t Q_dim = eng->num_heads * eng->head_dim;
         const uint32_t KV_dim = eng->num_kv_heads * eng->head_dim;
         const uint32_t qkvg_stride = 2u * Q_dim + 2u * KV_dim;
+        const size_t q_tmp = eng->scr.qkvg;
+        const size_t k_tmp = q_tmp + (size_t)T * Q_dim * 2u;
+        const size_t v_tmp = k_tmp + (size_t)T * KV_dim * 2u;
+        const size_t g_tmp = v_tmp + (size_t)T * KV_dim * 2u;
         const float scale_log2 = (1.0f / std::sqrt((float)eng->head_dim)) * 1.4426950408889634f;
 
         // 0. Embedding gather / scaleless RMSNorm -> scr.h_cur
@@ -1617,33 +1758,13 @@ int glimmer_engine_forward(
             }
 
             // 1b. QKVG projection (fused or split) -> scr.qkvg
-            if (L.qkvg_proj.kind != GLIMMER_LIN_NONE) {
-                int rc = eng->encode_linear_bf16(pass, L.qkvg_proj, T, sc, eng->scr.h_norm, sc, eng->scr.qkvg);
-                if (rc != 0) { pass.discard(); return rc; }
-                pass.barrier();
-            } else {
-                int rc = eng->encode_linear_bf16(pass, L.q_proj, T, sc, eng->scr.h_norm, sc, eng->scr.q_tmp);
-                // PAIR1 repacks the input with a different scale for each projection.
-                if (L.q_proj.kind == GLIMMER_LIN_STQ) pass.barrier();
-                if (rc == 0) rc = eng->encode_linear_bf16(pass, L.k_proj, T, sc, eng->scr.h_norm, sc, eng->scr.k_tmp);
-                if (L.k_proj.kind == GLIMMER_LIN_STQ) pass.barrier();
-                if (rc == 0) rc = eng->encode_linear_bf16(pass, L.v_proj, T, sc, eng->scr.h_norm, sc, eng->scr.v_tmp);
-                if (L.v_proj.kind == GLIMMER_LIN_STQ) pass.barrier();
-                if (rc == 0) rc = eng->encode_linear_bf16(pass, L.gate_proj, T, sc, eng->scr.h_norm, sc, eng->scr.g_tmp);
-                if (rc != 0) { pass.discard(); return rc; }
-                pass.barrier();
-
-                GlimmerPackQkvgParams pp{T, Q_dim, KV_dim, 0u};
-                pass.set_pso(eng->p_pack_qkvg);
-                pass.set_buf(0, sc, eng->scr.q_tmp);
-                pass.set_buf(1, sc, eng->scr.k_tmp);
-                pass.set_buf(2, sc, eng->scr.v_tmp);
-                pass.set_buf(3, sc, eng->scr.g_tmp);
-                pass.set_buf(4, sc, eng->scr.qkvg);
-                pass.set_bytes(5, &pp, sizeof(pp));
-                pass.dispatch_tgs(MTLSizeMake((qkvg_stride + 1023u) / 1024u, T, 1), MTLSizeMake(256, 1, 1));
-                pass.barrier();
-            }
+            const bool split_qkvg = L.qkvg_proj.kind == GLIMMER_LIN_NONE;
+            const int qkvg_rc = split_qkvg
+                ? eng->encode_split_bf16(pass, T, sc, eng->scr.h_norm,
+                    {{L.q_proj, q_tmp}, {L.k_proj, k_tmp}, {L.v_proj, v_tmp}, {L.gate_proj, g_tmp}})
+                : eng->encode_linear_bf16(pass, L.qkvg_proj, T, sc, eng->scr.h_norm, sc, eng->scr.qkvg);
+            if (qkvg_rc) { pass.discard(); return qkvg_rc; }
+            pass.barrier();
 
             // 1c. Prep QKVG: scaleless QK-norm + qk_scale_factor + conditional RoPE + KV store
             const bool is_sliding = (L.is_sliding != 0);
@@ -1658,8 +1779,8 @@ int glimmer_engine_forward(
                 const uint32_t flags = (is_sliding ? 1u : 0u)
                                      | (L.use_rope ? 2u : 0u)
                                      | (stage_swa ? 4u : 0u)
-                                     | (args->has_tree_mask ? 16u : 0u);
-                // Gate is read directly from scr.qkvg in SDPA -> write_gate=0 saves DRAM!
+                                     | (args->has_tree_mask ? 16u : 0u)
+                                     | (split_qkvg ? 32u : 0u);
                 GlimmerPrepQkvgParams qp{
                     T, eng->num_heads, eng->num_kv_heads, eng->head_dim,
                     args->start_pos, cache->swa_window, cache->global_cap,
@@ -1672,7 +1793,7 @@ int glimmer_engine_forward(
                 pass.set_buf(0, sc, eng->scr.qkvg);
                 pass.set_buf(1, eng->inv_freq_buf, (NSUInteger)li * eng->inv_freq_stride);
                 pass.set_buf(2, sc, eng->scr.q_rot);
-                pass.set_buf(3, sc, eng->scr.g_tmp);
+                pass.set_buf(3, sc, eng->scr.attn_out); // Unused gate output. SDPA reads the projection directly.
                 pass.set_buf(4, eng->c_kc[li]);
                 pass.set_buf(5, eng->c_ks[li]);
                 pass.set_buf(6, eng->c_kb[li]);
@@ -1693,16 +1814,18 @@ int glimmer_engine_forward(
                     args->start_pos + T, is_sliding ? cache->swa_window : 0u, T);
                 const uint32_t flags = (is_sliding ? 1u : 0u) | (stage_swa ? 2u : 0u)
                                      | (args->has_tree_mask ? 4u : 0u);
+                const size_t gate_buf = split_qkvg ? g_tmp : eng->scr.qkvg;
                 GlimmerSdpaParams sp{
                     T, eng->num_heads, eng->num_kv_heads, eng->head_dim,
                     args->start_pos, cache->swa_window, cache->global_cap,
-                    n_splits, flags, qkvg_stride, Q_dim + 2u * KV_dim, scale_log2
+                    n_splits, flags, split_qkvg ? Q_dim : qkvg_stride,
+                    split_qkvg ? 0u : Q_dim + 2u * KV_dim, scale_log2
                 };
                 if (args->has_tree_mask) {
                     std::memcpy(sp.tree_mask, args->tree_mask, sizeof(sp.tree_mask));
                     std::memcpy(sp.tree_pos_offsets, args->tree_pos_offsets, sizeof(sp.tree_pos_offsets));
                 }
-                pass.set_pso(use_nax_sdpa(sp) ? eng->p_sdpa_nax[hd_idx][kv_idx] : eng->p_sdpa[hd_idx][kv_idx]);
+                pass.set_pso(eng->p_sdpa[hd_idx][kv_idx]);
                 pass.set_buf(0, sc, eng->scr.q_rot);
                 pass.set_buf(1, eng->c_kc[li]);
                 pass.set_buf(2, eng->c_ks[li]);
@@ -1712,7 +1835,7 @@ int glimmer_engine_forward(
                 pass.set_buf(6, eng->c_vb[li]);
                 pass.set_buf(7, sc, eng->scr.blk_k);
                 pass.set_buf(8, sc, eng->scr.blk_v);
-                pass.set_buf(9, sc, eng->scr.qkvg);
+                pass.set_buf(9, sc, gate_buf);
                 pass.set_buf(10, sc, eng->scr.o_part);
                 pass.set_buf(11, sc, eng->scr.lse_part);
                 pass.set_buf(12, sc, eng->scr.attn_out);
@@ -1723,7 +1846,7 @@ int glimmer_engine_forward(
                     pass.set_pso(eng->p_sdpa_merge);
                     pass.set_buf(0, sc, eng->scr.o_part);
                     pass.set_buf(1, sc, eng->scr.lse_part);
-                    pass.set_buf(2, sc, eng->scr.qkvg);
+                    pass.set_buf(2, sc, gate_buf);
                     pass.set_buf(3, sc, eng->scr.attn_out);
                     pass.set_bytes(4, &sp, sizeof(sp));
                     pass.dispatch_tgs(MTLSizeMake((NSUInteger)T * eng->num_heads, 1, 1),
@@ -2176,7 +2299,7 @@ int glimmer_test_sdpa_splitk_gate(
         LamqMtl4Pass pass;
         if (!pass.begin(eng->ctx, true)) return -5;
         eng->timestamp(pass, 0);
-        pass.set_pso(use_nax_sdpa(sp) ? eng->p_sdpa_nax[hd_idx][kv_idx] : eng->p_sdpa[hd_idx][kv_idx]);
+        pass.set_pso(eng->p_sdpa[hd_idx][kv_idx]);
         pass.set_buf(0, b_q);
         pass.set_buf(1, b_kc);
         pass.set_buf(2, b_ks);
@@ -2225,7 +2348,7 @@ int glimmer_test_swiglu(
 
         LamqMtl4Pass pass;
         if (!pass.begin(eng->ctx, true)) return -3;
-        GlimmerSwiGLUParams gp{T, I, 2u * I, 0u};
+        GlimmerSwiGLUParams gp{T, I, 2u * I, I};
         pass.set_pso(eng->p_swiglu);
         pass.set_buf(0, bgu);
         pass.set_buf(1, bo);
@@ -2375,7 +2498,7 @@ int glimmer_test_linear(
             const size_t op = lin->aux2 >> 16 ? (lin->aux2 >> 16) : lamq_align_up(lin->M, 128) / 32;
             bytes = lamq_align_up(T, 32) * (it * 32u + (T > 16 && !out_f32 ? op * 128u : 0u));
         } else bytes = (size_t)T * lin->K * 2u;
-        id<MTLBuffer> sc = eng->ctx->ensure_scratch(eng->scr.x_rot_f32 + bytes);
+        id<MTLBuffer> sc = eng->ctx->ensure_scratch(eng->scr.x_rot[0] + bytes);
         LamqMtl4Pass pass;
         if (!sc || !pass.begin(eng->ctx, true)) return -3;
         eng->timestamp(pass, 0);
@@ -2400,9 +2523,13 @@ int glimmer_test_stq_mlp(
     if (!eng || !eng->model_bound || !T || T > GlimmerScratchLayout::kTMax) return -1;
     const auto &layer = eng->layers.front();
     const uint32_t H = eng->hidden_size, I = eng->intermediate_size;
-    if (layer.gate_up_proj.kind != GLIMMER_LIN_STQ || layer.down_proj.kind != GLIMMER_LIN_STQ ||
-        layer.gate_up_proj.M != 2 * I || layer.gate_up_proj.K != H ||
-        layer.down_proj.M != H || layer.down_proj.K != I ||
+    const auto is_stq = [](const GlimmerBoundLinear &lin, uint32_t m, uint32_t k) {
+        return lin.kind == GLIMMER_LIN_STQ && lin.M == m && lin.K == k;
+    };
+    const bool valid_gu = layer.gate_up_proj.kind == GLIMMER_LIN_NONE
+        ? is_stq(layer.mlp_gate_proj, I, H) && is_stq(layer.mlp_up_proj, I, H)
+        : is_stq(layer.gate_up_proj, 2 * I, H);
+    if (!valid_gu || !is_stq(layer.down_proj, H, I) ||
         x_bf16.nbytes < (size_t)T * H * 2 || y_bf16.nbytes < (size_t)T * H * 2) return -2;
     @autoreleasepool {
         auto x = eng->ctx->wrap(x_bf16, true);

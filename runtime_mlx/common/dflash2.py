@@ -49,10 +49,10 @@ _DEFAULT_SPLIT_CYCLE_COST_MS = np.array([72.0, 92.0, 112.0, 134.0, 158.0, 182.0,
 
 # Resident dense 30B target prior, indexed by target width T=1..16 (anchor included).
 # Price the single parallel draft pass once. Live target and draft timings replace this prior.
-_GLIMMER_VERIFY_MS = (104., 106., 108., 110., 112., 114., 116., 118.,
-                       121., 123., 125., 127., 129., 131., 133., 135.)
+_GLIMMER_VERIFY_MS = (72.0, 75.0, 76.5, 77.5, 78.0, 78.5, 79.0, 79.5,
+                       80.0, 80.5, 81.0, 81.5, 82.0, 82.5, 83.0, 83.5)
 GLIMMER_VERIFY_COST_PROFILE = VerifyCostProfile(
-    draft_ms=13.0, marginal_ms=2.0, increments_ms=tuple(np.diff(_GLIMMER_VERIFY_MS)),
+    draft_ms=12.5, marginal_ms=0.5, increments_ms=tuple(np.diff(_GLIMMER_VERIFY_MS)),
 )
 GLIMMER_CYCLE_COST_MS = np.asarray(_GLIMMER_VERIFY_MS) + GLIMMER_VERIFY_COST_PROFILE.draft_ms
 
@@ -1124,6 +1124,90 @@ class _DraftPath:
         return tree
 
 
+def _greedy_markov_tree(
+    cand: np.ndarray,
+    scores: np.ndarray,
+    limit: int,
+    *,
+    adaptive: bool,
+    min_k: int,
+    alpha: float,
+    policy: DinkelbachStoppingPolicy | None,
+    cost_profile_ms: Sequence[float] | np.ndarray | None,
+    is_split: bool,
+) -> tuple[list[int], list[list[int]], float]:
+    """Expand a multi-depth best-first greedy Markov tree within `limit` draft nodes."""
+    gamma, k = cand.shape
+    max_children = min(4, k)
+    root_probs = _probabilities(scores[0, 0], 1.0)
+    step0_conf = float(root_probs.max())
+
+    # Each entry: (gain, -depth, -rank, parent_idx, depth, col, token)
+    frontier: list[tuple[float, int, int, int, int, int, int]] = []
+
+    def push_children(parent_idx: int, parent_joint: float, depth: int, parent_col: int) -> None:
+        if depth >= gamma:
+            return
+        probs = root_probs if depth == 0 else _probabilities(scores[depth, parent_col], 1.0)
+        order = np.argsort(-probs, kind="stable")[:max_children]
+        seen_toks: set[int] = set()
+        for rank, col in enumerate(order):
+            c = int(col)
+            tok = int(cand[depth, c])
+            if tok in seen_toks:
+                continue
+            seen_toks.add(tok)
+            gain = parent_joint * (max(float(probs[c]), 1e-6) ** alpha)
+            frontier.append((gain, -depth, -rank, parent_idx, depth, c, tok))
+
+    push_children(0, 1.0, 0, 0)
+    # node_info[i] = (parent_idx, tok, gain) for node i >= 1 (0 is root)
+    nodes: list[tuple[int, int, float]] = [(-1, -1, 1.0)]
+    for _ in range(limit):
+        if not frontier:
+            break
+        best_i = max(range(len(frontier)), key=frontier.__getitem__)
+        gain, _, _, par, depth, col, tok = frontier.pop(best_i)
+        nid = len(nodes)
+        nodes.append((par, tok, gain))
+        push_children(nid, gain, depth + 1, col)
+
+    selected = len(nodes) - 1
+    if adaptive and selected > min_k:
+        gains = np.array([n[2] for n in nodes[1:]], dtype=np.float64)
+        costs = _verify_cost_profile(selected, is_split=is_split, cost_profile_ms=cost_profile_ms, policy=policy)
+        keep_n = _optimal_width(gains, costs, min_k)
+        nodes = nodes[: keep_n + 1]
+
+    children: list[list[int]] = [[] for _ in range(len(nodes))]
+    for nid in range(1, len(nodes)):
+        children[nodes[nid][0]].append(nid)
+
+    # Primary chain follows the highest-gain child at each step from root.
+    primary_nodes: list[int] = []
+    cur = 0
+    while children[cur]:
+        nxt = children[cur][0]
+        primary_nodes.append(nxt)
+        cur = nxt
+    ids = [nodes[nid][1] for nid in primary_nodes]
+
+    # Emit every non-primary leaf path; build_dfs_tree merges shared prefixes cleanly.
+    primary_leaf = primary_nodes[-1] if primary_nodes else 0
+    alternatives: list[list[int]] = []
+    for nid in range(1, len(nodes)):
+        if children[nid] or nid == primary_leaf:
+            continue
+        path: list[int] = []
+        u = nid
+        while u > 0:
+            path.append(nodes[u][1])
+            u = nodes[u][0]
+        path.reverse()
+        alternatives.append(path)
+    return ids, alternatives, step0_conf
+
+
 def _markov_path(
     cand: np.ndarray, scores: np.ndarray, *, sampling: bool, temp: float, top_p: float, top_k: int,
     u_draws: np.ndarray | None, adaptive: bool, min_k: int, alpha: float, is_split: bool,
@@ -1150,6 +1234,14 @@ def _markov_path(
         ids = span[:limit]
         meta.update(draft_ids=ids, step0_conf=float(conf[0, np.argmax(cand[0] == ids[0])]))
         return _DraftPath(ids, None, [])
+
+    if not sampling and max_nodes is not None and not span and k > 1:
+        ids, alternatives, step0_conf = _greedy_markov_tree(
+            cand, scores, limit, adaptive=adaptive, min_k=max(min_k, 1), alpha=alpha,
+            policy=policy, cost_profile_ms=cost_profile_ms, is_split=is_split,
+        )
+        meta.update(draft_ids=ids, step0_conf=step0_conf)
+        return _DraftPath(ids, None, alternatives)
 
     children = min(k, top_k if top_k > 0 else k) if sampling else min(2, k)
     counts = None

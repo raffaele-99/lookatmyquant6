@@ -23,6 +23,12 @@ inline float diagonal(const device ushort *d, uint i, bool fp32) {
     return fp32 ? ((const device float *)d)[i] : float(as_type<half>(d[i]));
 }
 
+// Contiguous slices can start at a scalar offset within the MLX allocation.
+inline float4 diagonal4(const device ushort *d, uint i, bool fp32) {
+    if (fp32) return float4(((const device packed_float4 *)d)[i]);
+    return float4(half4(((const device packed_half4 *)d)[i]));
+}
+
 inline float4 fwht128(float4 x, uint lane) {
     x = float4(x.x + x.y, x.x - x.y, x.z + x.w, x.z - x.w);
     x = float4(x.xy + x.zw, x.xy - x.zw);
@@ -34,32 +40,44 @@ inline float4 fwht128(float4 x, uint lane) {
     return x * 0.08838834764831845f;
 }
 
-template<bool STQ>
+inline float4 swiglu(float4 gate, float4 up) {
+    return gate * (1.0f / (1.0f + fast::exp(-gate))) * up;
+}
+
+template<bool STQ, bool GLU>
 inline float4 load_x(const device ushort *x, const device ushort *suh, Params p, uint k, uint lane) {
     float4 v = 0;
     #pragma unroll
     for (uint j = 0; j < 4; ++j) {
-        if (!STQ || k + j < p.din) {
-            v[j] = unpack16(x[k + j], p.flags & 1);
-            if constexpr (STQ) v[j] *= diagonal(suh, k + j, p.flags & 4);
-        }
+        if (!STQ || k + j < p.din) v[j] = unpack16(x[k + j], p.flags & 1);
     }
-    if constexpr (STQ) v = fwht128(v, lane);
+    if constexpr (GLU) {
+        float4 up = 0;
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            if (k + j < p.din) up[j] = unpack16(x[p.k0 + k + j], p.flags & 1);
+        v = swiglu(v, up);
+    }
+    if constexpr (STQ) {
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) v[j] *= diagonal(suh, k + j, p.flags & 4);
+        v = fwht128(v, lane);
+    }
     return v;
 }
 
 // One threadgroup per token. Keep the first four blocks in registers.
 // For wider rows recompute the remaining blocks rather than spill X_rot to DRAM.
-template<bool STQ>
+template<bool STQ, bool GLU>
 inline void quant_x(const device ushort *x, const device ushort *suh,
                     device char4 *out, device float *xs, Params p, uint row,
                     uint tid, uint lane, uint sg, threadgroup float *maxima) {
-    x += ulong(p.row0 + row) * p.din;
+    x += ulong(p.row0 + row) * p.din * (GLU && (p.flags & 16) ? 2 : 1);
     out += ulong(row) * (p.k / 4);
     float4 vmax = 0;
     float4 cache[4];
     for (uint k = tid * 4, i = 0; k < p.k; k += 2048, ++i) {
-        const float4 v = load_x<STQ>(x, suh, p, k, lane);
+        const float4 v = load_x<STQ, GLU>(x, suh, p, k, lane);
         if (i < 4) cache[i] = v;
         vmax = max(vmax, abs(v));
     }
@@ -70,12 +88,12 @@ inline void quant_x(const device ushort *x, const device ushort *suh,
     const float inv = peak > 0 ? 127.0f / peak : 0;
     if (!tid) xs[row] = peak / 127.0f;
     for (uint k = tid * 4, i = 0; k < p.k; k += 2048, ++i) {
-        const float4 v = i < 4 ? cache[i] : load_x<STQ>(x, suh, p, k, lane);
+        const float4 v = i < 4 ? cache[i] : load_x<STQ, GLU>(x, suh, p, k, lane);
         out[k / 4] = char4(rint(v * inv));
     }
 }
 
-#define DEFINE_QUANT(NAME, STQ) \
+#define DEFINE_QUANT(NAME, STQ, GLU) \
 kernel void glimmer_##NAME##_quant( \
     const device ushort *x [[buffer(0)]], const device ushort *suh [[buffer(1)]], \
     device char4 *out [[buffer(2)]], device float *xs [[buffer(3)]], \
@@ -83,11 +101,13 @@ kernel void glimmer_##NAME##_quant( \
     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
     uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float maxima[16]; \
-    quant_x<STQ>(x, suh, out, xs, p, row, tid, lane, sg, maxima); \
+    quant_x<STQ, GLU>(x, suh, out, xs, p, row, tid, lane, sg, maxima); \
 }
 
-DEFINE_QUANT(affine, false)
-DEFINE_QUANT(stq, true)
+DEFINE_QUANT(affine, false, false)
+DEFINE_QUANT(stq, true, false)
+DEFINE_QUANT(affine_swiglu, false, true)
+DEFINE_QUANT(stq_swiglu, true, true)
 
 // Sushi STQ PAIR1, (c) 2026 Theinruj Toranavikrai (MIT).
 // The bounds cover all 65536 possible cyclic bit windows.
@@ -356,6 +376,7 @@ kernel void glimmer_i8_##NAME( \
     device int8_t *x [[buffer(0)]], device int8_t *w [[buffer(1)]], \
     device int32_t *y [[buffer(2)]], constant Params &p [[buffer(3)]], \
     uint2 tg [[threadgroup_position_in_grid]]) { matmul_i8<BM, BN, ADD, TAIL>(x, w, y, p, tg); }
+DEFINE_GEMM(64, 64, false, false, 64x64)
 DEFINE_GEMM(64, 128, false, false, 64x128)
 DEFINE_GEMM(128, 64, false, false, 128x64)
 DEFINE_GEMM(64, 128, true, false, add_64x128)
@@ -453,6 +474,13 @@ kernel void glimmer_affine_post(
     }
 }
 
+inline float4 stq_post(int4 dot, float scale, Params p, uint lane) {
+    const float bound = p.kind == 32 ? Pair1<32>::peak : p.kind == 40 ? Pair1<40>::peak :
+                        p.kind == 48 ? Pair1<48>::peak : p.kind == 56 ? Pair1<56>::peak : Pair1<64>::peak;
+    // Both scales commute with the transform. Convert the hot int32 slab only once.
+    return fwht128(float4(dot), lane) * (scale * (bound / 127.0f));
+}
+
 kernel void glimmer_stq_post_fwht128_slab(
     const device int4 *y [[buffer(0)]], const device float *xs [[buffer(1)]],
     const device ushort *svh [[buffer(2)]], device ushort *out [[buffer(3)]],
@@ -460,18 +488,12 @@ kernel void glimmer_stq_post_fwht128_slab(
     uint lane [[thread_index_in_simdgroup]]) {
     const uint col = id.x * 4, row = id.y;
     if (col >= p.width) return;
-    const float bound = p.kind == 32 ? Pair1<32>::peak : p.kind == 40 ? Pair1<40>::peak :
-                        p.kind == 48 ? Pair1<48>::peak : p.kind == 56 ? Pair1<56>::peak : Pair1<64>::peak;
-    // Both scales commute with the transform. Convert the hot int32 slab only once.
-    float4 v = fwht128(float4(y[(row * p.width + col) / 4]), lane) * (xs[row] * (bound / 127.0f));
+    float4 v = stq_post(y[(row * p.width + col) / 4], xs[row], p, lane);
     const uint base = p.start + col;
     const bool svh_f32 = (p.flags & 8) != 0;
     const bool out_f16 = (p.flags & 1) != 0;
     if (base + 3 < p.dout) {
-        const float4 s = svh_f32
-            ? *(const device float4 *)(((const device float *)svh) + base)
-            : float4(*(const device half4 *)(((const device half *)svh) + base));
-        v *= s;
+        v *= diagonal4(svh, base / 4, svh_f32);
         device ushort *dst = out + ulong(row + p.row0) * p.dout + base;
         if (out_f16) *(device packed_half4 *)dst = packed_half4(half4(v));
         else *(device packed_ushort4 *)dst = packed_ushort4(as_type<ushort4>(bfloat4(v)));
@@ -483,4 +505,49 @@ kernel void glimmer_stq_post_fwht128_slab(
                 out[ulong(row + p.row0) * p.dout + i] = pack16(v[j] * diagonal(svh, i, svh_f32), out_f16);
         }
     }
+}
+
+// The up wave consumes the preceding gate slab. Each SIMD group owns a
+// complete 128-element Hadamard block, including its temporary INT8 scale.
+kernel void glimmer_stq_swiglu_slab(
+    const device int4 *dot [[buffer(0)]], const device float *xs [[buffer(1)]],
+    const device ushort *svh [[buffer(2)]], device ushort4 *gate [[buffer(3)]],
+    const device ushort *suh [[buffer(4)]], device char4 *x [[buffer(5)]],
+    device float *peaks [[buffer(6)]], constant Params &p [[buffer(7)]],
+    uint2 id [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint i = id.y * (p.width / 4) + id.x;
+    const uint k = p.start / 4 + id.x;
+    float4 v = stq_post(dot[i], xs[id.y], p, lane) * diagonal4(svh, k, p.flags & 8);
+    if (!(p.flags & 16)) {
+        gate[i] = (p.flags & 1) ? as_type<ushort4>(half4(v)) : as_type<ushort4>(bfloat4(v));
+        return;
+    }
+    const float4 g = (p.flags & 1) ? float4(as_type<half4>(gate[i])) : float4(as_type<bfloat4>(gate[i]));
+    v = fwht128(swiglu(g, v) * diagonal4(suh, k, p.flags & 32), lane);
+    const float4 a = abs(v);
+    const float peak = simd_max(max(max(a.x, a.y), max(a.z, a.w)));
+    const uint idx = id.y * (p.dout / 4) + k;
+    if (!lane) peaks[idx / 32] = peak;
+    x[idx] = char4(rint(v * (peak > 0 ? 127.0f / peak : 0.0f)));
+}
+
+// Convert block scales to the single row scale expected by the down GEMM.
+// Only one threadgroup touches each row, so this conversion is in place.
+kernel void glimmer_stq_rescale(
+    device char4 *x [[buffer(0)]], const device float *peaks [[buffer(1)]],
+    device float *xs [[buffer(2)]], constant Params &p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float maxima[16];
+    const uint blocks = p.dout / 128;
+    peaks += row * blocks;
+    x += row * (p.dout / 4);
+    float peak = simd_max(tid < blocks ? peaks[tid] : 0.0f);
+    if (!lane) maxima[sg] = peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    peak = simd_max(maxima[lane & 15]);
+    if (!tid) xs[row] = peak / 127.0f;
+    const float inv = peak > 0 ? 1.0f / peak : 0.0f;
+    for (uint i = tid; i < p.dout / 4; i += 512)
+        x[i] = char4(rint(float4(x[i]) * (peaks[i / 32] * inv)));
 }

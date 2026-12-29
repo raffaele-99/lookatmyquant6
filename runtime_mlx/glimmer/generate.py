@@ -10,6 +10,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,7 +46,44 @@ from ..common.speculative import (
 )
 from .cache import GlimmerKVCache
 from .model import GlimmerModel
+from .native.native_prefill import get_glimmer_int8_prefill_engine
 from .prompt_cache import GlimmerPromptCache, glimmer_disk_fingerprint
+
+_LONG_PREFILL = 65536
+_PREFILL_CACHE_LIMIT = 128 << 20
+_CACHE_FLUSH_TOKENS = 8192
+
+
+@contextmanager
+def _prefill_scope(model: GlimmerModel, remaining: int, total: int, chunk_size: int) -> Iterator[None]:
+    """Keep native weights resident across chunks and bound the free MLX buffer pool."""
+    engine = get_glimmer_int8_prefill_engine() if min(remaining, chunk_size) >= 64 else None
+    with engine.session() if engine is not None else nullcontext():
+        previous = None
+        try:
+            headroom = 0
+            if total >= _LONG_PREFILL:
+                previous = mx.set_cache_limit(_PREFILL_CACHE_LIMIT)
+                if previous < _PREFILL_CACHE_LIMIT:
+                    mx.set_cache_limit(previous)
+                if engine is not None:
+                    # The native queue holds these pages for the full session.
+                    headroom = sum(f.data.nbytes for f in model._mapped_files if f.data is not None)
+            with mlx_prefill_wired_scope(
+                remaining, total_seq=total, native_engines=(model.native_engine,), wired_headroom_bytes=headroom,
+            ):
+                yield
+        finally:
+            if previous is not None:
+                mx.set_cache_limit(previous)
+                mx.clear_cache()
+
+
+def _release_long_cache(cache: GlimmerKVCache) -> None:
+    """Drop native views and KV owners before emptying the restored allocator pool."""
+    if cache.global_cap >= _LONG_PREFILL:
+        cache.reset()
+        mx.clear_cache()
 
 
 @dataclass
@@ -865,6 +903,7 @@ class GlimmerGenerator:
 
         # 1. Optional prompt prefix cache lookup (keeps >=1 token so prefill computes exact next-token logits).
         disk_key = glimmer_disk_fingerprint(self.model, kv_mode=self.kv_mode)
+        capacity = len(ids) + max_tokens + 16
         matched = 0
         cache: GlimmerKVCache | None = None
         if eff_pc is not None and len(ids) > 1:
@@ -876,104 +915,114 @@ class GlimmerGenerator:
                 extra_global_slack=max(64, max_tokens + 16),
             )
         if cache is None:
-            cache = self.model.make_cache(kv_mode=self.kv_mode, max_seq=len(ids) + max_tokens + 16)
+            cache = self.model.make_cache(kv_mode=self.kv_mode, max_seq=capacity)
             matched = 0
         stats.cached_tokens = matched
 
-        # 2. A strict prefix hit still needs draft context, even for a one-token tail.
-        t_prefill_start = time.perf_counter()
-        draft_cache = None
-        if eff_drafter is not None:
-            if hasattr(eff_drafter, "make_cache"):
-                draft_cache = eff_drafter.make_cache()
-            elif hasattr(eff_drafter, "reset"):
-                eff_drafter.reset()
-        handoff = _DraftHandoff(self.model, eff_drafter, cache, draft_cache, tap_layers)
-        has_draft_cache = isinstance(draft_cache, DFlash2Cache) and bool(tap_layers)
-        window = draft_cache.window if has_draft_cache else cache.swa_window
-        pos = matched
-        suffix = None
-        if matched and has_draft_cache:
-            key = _snapshot_key(disk_key, ids[:matched], eff_drafter, draft_cache)
-            if not _restore_draft(eff_pc, key, draft_cache, matched):
-                hydrate_n = min(matched, window)
-                pos -= hydrate_n
-                if matched <= cache.swa_window:
-                    cache.trim(hydrate_n)
-                else:
-                    suffix = _SuffixCache(cache, pos)
-
-        last_tapped = None
-        cap_ctrl = current_capacity_controller()
-        cancel_fn = current_cancel_check()
-        with mlx_prefill_wired_scope(
-            len(ids) - pos, total_seq=len(ids), native_engines=(self.model.native_engine,),
-        ):
-            while pos < len(ids):
-                if cancel_fn is not None and cancel_fn():
-                    raise InferenceCancelled()
-                t_c0 = time.perf_counter()
-                read_only = suffix is not None and pos < matched
-                end = min(pos + chunk_sz, matched if pos < matched else len(ids))
-                chunk_tokens = ids[pos:end]
-                want_taps = tap_layers if pos < matched or end > len(ids) - window else None
-                want_logits = "last" if end == len(ids) else "none"
-                lg, tapped, _ = self.model.forward_with_taps(
-                    mx.array([chunk_tokens], dtype=mx.int32),
-                    cache=suffix if read_only else cache, capture_layers=want_taps,
-                    compute_logits=want_logits,
-                )
-                if end == len(ids):
-                    assert lg is not None
-                    last_logits = lg[0, -1]
-                    last_tapped = {li: x[:, -1:, :] for li, x in tapped.items()} if tapped else None
-                    mx.eval(last_logits)
-                if want_taps and tapped:
-                    _drafter_feed_context(
-                        eff_drafter, tapped, chunk_tokens, is_prefill=True, draft_cache=draft_cache,
-                        tap_layers=tap_layers, start_pos=pos,
-                    )
-                    if has_draft_cache:
-                        mx.eval(*draft_cache.pending_arrays())
-                if not read_only:
-                    cache.materialize()
-                if cap_ctrl is not None:
-                    cap_ctrl.pace(time.perf_counter() - t_c0, cancel_check=cancel_fn)
-                pos = end
-
-        stats.prompt_s = max(time.perf_counter() - t_prefill_start, 1e-9)
-        stats.prompt_tps = (len(ids) - matched) / stats.prompt_s
-        if eff_pc is not None and eff_pc.store(ids, cache, disk_key=disk_key) and has_draft_cache:
-            _store_draft(eff_pc, _snapshot_key(disk_key, ids, eff_drafter, draft_cache), draft_cache)
-
-        eng = self.model.native_engine
-        if hasattr(eng, "sync_from_mlx_cache"):
-            eng.sync_from_mlx_cache(cache)
-        params = dict(temp=temp, top_p=top_p, top_k=top_k, min_p=min_p)
-        first_tok = _sample_from_logits(last_logits, **params, key=_next_key())
-        emitted = stats.generation_tokens = 1
-        yield [first_tok]
-        if first_tok in eos or emitted >= max_tokens:
-            self.last_stats = stats
-            if stats_out is not None:
-                stats_out.update(stats.to_dict())
-            return
-
-        # 3. Commit only the visited path, including the anchor but not the bonus token.
-        lookup = PromptLookup(ids, budget=max_tokens) if use_prompt_lookup else None
-        if lookup is not None:
-            lookup.push([first_tok])
-        max_draft_k = max(1, min(15, int(draft_steps) if draft_steps is not None else 15))
-        base_lookup_steps = min(7, max_draft_k)
-        lookup_k7_streak, lookup_steps = 0, base_lookup_steps
-        policy = DinkelbachStoppingPolicy(
-            base_steps=min(3, max_draft_k), max_steps=max_draft_k, ctx_len=len(ids),
-            sampling_mode=temp > 0.0, cost_profile=GLIMMER_VERIFY_COST_PROFILE,
-        )
-        rng = np.random.default_rng(None if seed is None else int(seed) % (1 << 64))
-        cur_tok = first_tok
-        t_decode_start = time.perf_counter()
+        handoff = None
+        t_decode_start = None
+        prefill_only = False
+        emitted = 0
         try:
+            # 2. A strict prefix hit still needs draft context, even for a one-token tail.
+            t_prefill_start = time.perf_counter()
+            draft_cache = None
+            if eff_drafter is not None:
+                if hasattr(eff_drafter, "make_cache"):
+                    draft_cache = eff_drafter.make_cache()
+                elif hasattr(eff_drafter, "reset"):
+                    eff_drafter.reset()
+            handoff = _DraftHandoff(self.model, eff_drafter, cache, draft_cache, tap_layers)
+            has_draft_cache = isinstance(draft_cache, DFlash2Cache) and bool(tap_layers)
+            window = draft_cache.window if has_draft_cache else cache.swa_window
+            pos = matched
+            suffix = None
+            if matched and has_draft_cache:
+                key = _snapshot_key(disk_key, ids[:matched], eff_drafter, draft_cache)
+                if not _restore_draft(eff_pc, key, draft_cache, matched):
+                    hydrate_n = min(matched, window)
+                    pos -= hydrate_n
+                    if matched <= cache.swa_window:
+                        cache.trim(hydrate_n)
+                    else:
+                        suffix = _SuffixCache(cache, pos)
+
+            last_tapped = None
+            cap_ctrl = current_capacity_controller()
+            cancel_fn = current_cancel_check()
+            with _prefill_scope(self.model, len(ids) - pos, len(ids), chunk_sz):
+                # Fresh caches already reserve this capacity. Grow a restored prefix only once.
+                if cache.global_cap < capacity:
+                    cache.ensure_global_capacity(capacity)
+                while pos < len(ids):
+                    if cancel_fn is not None and cancel_fn():
+                        raise InferenceCancelled()
+                    t_c0 = time.perf_counter()
+                    read_only = suffix is not None and pos < matched
+                    end = min(pos + chunk_sz, matched if pos < matched else len(ids))
+                    chunk_tokens = ids[pos:end]
+                    want_taps = tap_layers if pos < matched or end > len(ids) - window else None
+                    want_logits = "last" if end == len(ids) else "none"
+                    lg, tapped, hidden = self.model.forward_with_taps(
+                        mx.array([chunk_tokens], dtype=mx.int32),
+                        cache=suffix if read_only else cache, capture_layers=want_taps,
+                        compute_logits=want_logits,
+                    )
+                    del hidden
+                    if end == len(ids):
+                        assert lg is not None
+                        last_logits = lg[0, -1]
+                        last_tapped = {li: x[:, -1:, :] for li, x in tapped.items()} if tapped else None
+                        mx.eval(last_logits)
+                    if want_taps and tapped:
+                        _drafter_feed_context(
+                            eff_drafter, tapped, chunk_tokens, is_prefill=True, draft_cache=draft_cache,
+                            tap_layers=tap_layers, start_pos=pos,
+                        )
+                        if has_draft_cache:
+                            mx.eval(*draft_cache.pending_arrays())
+                    del lg, tapped
+                    if not read_only:
+                        cache.materialize()
+                    if len(ids) >= _LONG_PREFILL and pos // _CACHE_FLUSH_TOKENS != end // _CACHE_FLUSH_TOKENS:
+                        mx.clear_cache()
+                    if cap_ctrl is not None:
+                        cap_ctrl.pace(time.perf_counter() - t_c0, cancel_check=cancel_fn)
+                    pos = end
+
+            stats.prompt_s = max(time.perf_counter() - t_prefill_start, 1e-9)
+            stats.prompt_tps = (len(ids) - matched) / stats.prompt_s
+            if eff_pc is not None and eff_pc.store(ids, cache, disk_key=disk_key) and has_draft_cache:
+                _store_draft(eff_pc, _snapshot_key(disk_key, ids, eff_drafter, draft_cache), draft_cache)
+
+            params = dict(temp=temp, top_p=top_p, top_k=top_k, min_p=min_p)
+            first_tok = _sample_from_logits(last_logits, **params, key=_next_key())
+            emitted = stats.generation_tokens = 1
+            prefill_only = first_tok in eos or emitted >= max_tokens
+            if prefill_only:
+                _release_long_cache(cache)
+            yield [first_tok]
+            if prefill_only:
+                return
+
+            # 3. Commit only the visited path, including the anchor but not the bonus token.
+            lookup = PromptLookup(ids, budget=max_tokens) if use_prompt_lookup else None
+            if lookup is not None:
+                lookup.push([first_tok])
+            max_draft_k = max(1, min(15, int(draft_steps) if draft_steps is not None else 15))
+            base_lookup_steps = min(7, max_draft_k)
+            lookup_k7_streak, lookup_steps = 0, base_lookup_steps
+            policy = DinkelbachStoppingPolicy(
+                base_steps=min(3, max_draft_k), max_steps=max_draft_k, ctx_len=len(ids),
+                sampling_mode=temp > 0.0, cost_profile=GLIMMER_VERIFY_COST_PROFILE,
+            )
+            rng = np.random.default_rng(None if seed is None else int(seed) % (1 << 64))
+            cur_tok = first_tok
+            eng = self.model.native_engine
+            t_decode_start = time.perf_counter()
+            # Bind only when decoding. A single-token request needs no retained KV views.
+            if hasattr(eng, "sync_from_mlx_cache"):
+                eng.sync_from_mlx_cache(cache)
             while emitted < max_tokens:
                 if cancel_fn is not None and cancel_fn():
                     raise InferenceCancelled()
@@ -1080,15 +1129,21 @@ class GlimmerGenerator:
                 if hit_eos:
                     break
         finally:
-            handoff.flush()
-            hist = stats.verify_t_histogram
-            stats.mean_verify_t = sum(t * count for t, count in hist.items()) / max(1, sum(hist.values()))
-            stats.decode_s = max(time.perf_counter() - t_decode_start, 1e-9)
-            stats.generation_tokens = emitted
-            dec_toks = max(0, emitted - 1)
-            stats.generation_tps = (dec_toks / stats.decode_s) if dec_toks > 0 else 0.0
-            if stats.verify_rounds > 0:
-                stats.tokens_per_check = 1.0 + (stats.accepted / float(stats.verify_rounds))
+            try:
+                if handoff is not None:
+                    handoff.flush()
+            finally:
+                if not prefill_only:
+                    _release_long_cache(cache)
+            if t_decode_start is not None:
+                hist = stats.verify_t_histogram
+                stats.mean_verify_t = sum(t * count for t, count in hist.items()) / max(1, sum(hist.values()))
+                stats.decode_s = max(time.perf_counter() - t_decode_start, 1e-9)
+                stats.generation_tokens = emitted
+                dec_toks = max(0, emitted - 1)
+                stats.generation_tps = (dec_toks / stats.decode_s) if dec_toks > 0 else 0.0
+                if stats.verify_rounds > 0:
+                    stats.tokens_per_check = 1.0 + (stats.accepted / float(stats.verify_rounds))
             self.last_stats = stats
             if stats_out is not None:
                 stats_out.update(stats.to_dict())

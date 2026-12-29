@@ -316,6 +316,8 @@ def load_glimmer_metal_lib() -> ctypes.CDLL | None:
     lib.glimmer_engine_suspend_residency.restype = None
     lib.glimmer_engine_bind_model.argtypes = [vp, ctypes.POINTER(GlimmerModelDesc)]
     lib.glimmer_engine_bind_model.restype = i32
+    lib.glimmer_engine_project_lm_head.argtypes = [vp, u32, pv, pv]
+    lib.glimmer_engine_project_lm_head.restype = i32
     lib.glimmer_engine_forward.argtypes = [vp, ctypes.POINTER(GlimmerCacheDesc), ctypes.POINTER(GlimmerForwardArgs)]
     lib.glimmer_engine_forward.restype = i32
     lib.glimmer_engine_rollback.argtypes = [vp, ctypes.POINTER(GlimmerCacheDesc), u32, u32]
@@ -938,6 +940,8 @@ class GlimmerNativeDecodeEngine:
         lm_desc = getattr(self, "_lm_head_desc", None)
         if lm_desc is None or lm_desc.kind == GLIMMER_LIN_NONE:
             raise RuntimeError("Native LM head is not bound")
+        if not h.ndim or h.shape[-1] != lm_desc.K:
+            raise ValueError(f"Expected hidden width {lm_desc.K}, got shape {h.shape}")
         orig_shape = h.shape[:-1]
         rows = 1
         for d in orig_shape:
@@ -947,16 +951,9 @@ class GlimmerNativeDecodeEngine:
         x = mx.contiguous(h.reshape(rows, int(h.shape[-1])).astype(mx.bfloat16))
         y = mx.zeros((rows, int(lm_desc.M)), dtype=mx.float32)
         mx.eval(x, y)
-        rc = self._lib.glimmer_test_linear(
-            self.handle,
-            ctypes.byref(lm_desc),
-            rows,
-            1,
-            mx_ptr_view(x),
-            mx_ptr_view(y),
-        )
+        rc = self._lib.glimmer_engine_project_lm_head(self.handle, rows, mx_ptr_view(x), mx_ptr_view(y))
         if rc != 0:
-            raise RuntimeError(f"glimmer_test_linear(lm_head) failed (rc={rc})")
+            raise RuntimeError(f"glimmer_engine_project_lm_head failed (rc={rc})")
         return y.reshape(*orig_shape, int(lm_desc.M))
 
     def sync_from_mlx_cache(self, cache: Any) -> None:
