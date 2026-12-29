@@ -475,3 +475,162 @@ class Qwen4OutputParser:
         self._flush_pending_to_buf()
         self._drain(out, final=True)
         return out
+
+
+_ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)"\s*>(.*?)</atem:invoke>', re.DOTALL)
+_ATEM_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)"\s*>(.*?)</atem:parameter>', re.DOTALL)
+
+
+class GlimmerOutputParser:
+    """Streaming parser for Muse Glimmer 1.5 recipient channels (`to=self`, `to=user`, `<atem:function_calls>`)."""
+
+    def __init__(
+        self,
+        tokenizer,
+        eos_ids: set[int],
+        tool_names: set[str],
+        *,
+        tool_schemas: dict[str, dict[str, Any]] | None = None,
+    ):
+        self.tok = tokenizer
+        self.eos_ids = set(eos_ids)
+        self.tool_names = set(tool_names)
+        self.tool_schemas = dict(tool_schemas) if tool_schemas else {}
+        self.start_id = self._special_id("<|start|>")
+        self.message_id = self._special_id("<|message|>")
+        self.eom_id = self._special_id("<|eom|>")
+        self.state = "header" if self.message_id is not None else "content"
+        self.pending: list[int] = []
+        self.header_buf = ""
+        self.tool_buf = StringIO()
+        self.done = False
+        self.finish = "stop"
+
+    def _special_id(self, tok_str: str) -> int | None:
+        fn = getattr(self.tok, "convert_tokens_to_ids", None)
+        if fn is None:
+            return None
+        tid = fn(tok_str)
+        if not isinstance(tid, int) or tid < 0:
+            return None
+        unk = getattr(self.tok, "unk_token_id", None)
+        return None if (unk is not None and tid == unk) else tid
+
+    def _dec(self, toks: list[int]) -> str:
+        return _decode_tokens(self.tok, toks)
+
+    def _param_is_string(self, func_name: str, param_name: str) -> bool:
+        schema = self.tool_schemas.get(func_name)
+        if not isinstance(schema, dict):
+            return False
+        params = schema.get("parameters") if isinstance(schema.get("parameters"), dict) else schema
+        props = params.get("properties") if isinstance(params, dict) else None
+        prop = props.get(param_name) if isinstance(props, dict) else None
+        return isinstance(prop, dict) and prop.get("type") == "string"
+
+    def _parse_atem_tools(self, body: str, out: list) -> None:
+        if not self.tool_names:
+            return
+        for inv in _ATEM_INVOKE_RE.finditer(body):
+            name = inv.group(1).strip()
+            args: dict[str, Any] = {}
+            for pm in _ATEM_PARAM_RE.finditer(inv.group(2)):
+                pk, pv = pm.group(1), pm.group(2)
+                if self._param_is_string(name, pk):
+                    args[pk] = pv
+                else:
+                    s = pv.strip()
+                    try:
+                        args[pk] = json.loads(s, parse_constant=_reject_json_constant)
+                    except (ValueError, RecursionError):
+                        args[pk] = pv
+            event = _make_tool_call_event(name, args, self.tool_names)
+            if event is not None:
+                out.append(event)
+                self.finish = "tool_calls"
+
+    def _flush_pending(self, out: list) -> None:
+        if not self.pending:
+            return
+        s = self._dec(self.pending).replace("\ufffd", "")
+        self.pending = []
+        if not s:
+            return
+        self._emit_text(s, out)
+
+    def _emit_text(self, s: str, out: list) -> None:
+        if self.state == "header":
+            self.header_buf += s
+            stripped = self.header_buf.lstrip()
+            if len(self.header_buf) > 48 and not stripped.startswith(("to=", "assistant")):
+                out.append(("content", self.header_buf))
+                self.header_buf = ""
+                self.state = "content"
+        elif self.state == "reasoning":
+            out.append(("reasoning", s))
+        elif self.state == "tool":
+            self.tool_buf.write(s)
+        else:
+            out.append(("content", s))
+
+    def _finish_segment(self, out: list) -> None:
+        self._flush_pending(out)
+        if self.state == "tool":
+            body = self.tool_buf.getvalue()
+            self.tool_buf = StringIO()
+            self._parse_atem_tools(body, out)
+        elif self.state == "header" and self.header_buf:
+            stripped = self.header_buf.lstrip()
+            if not stripped.startswith(("to=", "assistant")):
+                out.append(("content", self.header_buf))
+            self.header_buf = ""
+
+    def _enter_message(self) -> None:
+        header = self.header_buf.strip()
+        self.header_buf = ""
+        recipient = "user"
+        if "to=" in header:
+            recipient = header.split("to=", 1)[1].strip().split()[0]
+        if recipient == "self":
+            self.state = "reasoning"
+        elif recipient in ("user", "commentary", ""):
+            self.state = "content"
+        elif self.tool_names:
+            self.state = "tool"
+            self.tool_buf = StringIO()
+        else:
+            self.state = "content"
+
+    def feed(self, t: int) -> list:
+        """Consume one generated token ID and return parsed events."""
+        out: list = []
+        if self.done:
+            return out
+        if t in self.eos_ids:
+            self._finish_segment(out)
+            self.done = True
+            return out
+        if self.message_id is not None and t == self.message_id:
+            self._flush_pending(out)
+            self._enter_message()
+            return out
+        if self.eom_id is not None and t == self.eom_id:
+            self._finish_segment(out)
+            self.state = "header"
+            return out
+        if self.start_id is not None and t == self.start_id:
+            self._finish_segment(out)
+            self.state = "header"
+            return out
+        self.pending.append(t)
+        s = self._dec(self.pending)
+        if s and not s.endswith("\ufffd"):
+            self.pending = []
+            self._emit_text(s, out)
+        return out
+
+    def close(self) -> list:
+        """Flush any buffered text or tool body at stream completion."""
+        out: list = []
+        self._finish_segment(out)
+        return out

@@ -597,6 +597,60 @@ def test_server_engine_and_management_glimmer_routing(tmp_path: Path, monkeypatc
         mgr._preflight_load({"model": str(local_glimmer), "global_kv": "fp8"})
 
 
+def test_glimmer_output_parser_effort_and_bundled_drafter(tmp_path: Path) -> None:
+    """Verify Glimmer channel/ATEM tool parsing, template effort mapping, and bundled --dflash2 resolution."""
+    from runtime_mlx.runtime import _resolve_glimmer_drafter_path
+    from runtime_mlx.server.engine import _glimmer_effort
+    from runtime_mlx.server.parsers import GlimmerOutputParser
+
+    # 1. Template effort mapping matches Muse Glimmer 1.5's exact enum.
+    for raw, want in (
+        ("off", "low"), ("none", "low"), ("low", "low"),
+        ("medium", "medium"), ("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh"),
+        (0.0, "low"), (0.5, "medium"), (0.75, "high"), (0.95, "xhigh"),
+    ):
+        assert _glimmer_effort(raw) == want
+
+    # 2. Bundled dflash2/ directory takes priority over HF download when --dflash2 is passed.
+    bundle = _make_glimmer_bundle(tmp_path, "glimmer-with-draft")
+    bundled_draft = bundle / "dflash2"
+    bundled_draft.mkdir()
+    assert _resolve_glimmer_drafter_path(bundle, "dflash2") == bundled_draft
+
+    # 3. GlimmerOutputParser splits to=self reasoning, to=user content, and <atem:function_calls> tools.
+    vocab = {
+        "<|start|>": 200022, "<|message|>": 200023, "<|eom|>": 200007, "<|eot|>": 200008,
+        " to=self": 10, "think step": 11, "assistant to=user": 12, "final answer": 13,
+        "assistant to=get_weather": 14,
+        '<atem:function_calls>\n<atem:invoke name="get_weather">\n<atem:parameter name="city">Zurich</atem:parameter>\n<atem:parameter name="days">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>': 15,
+    }
+    rev = {v: k for k, v in vocab.items()}
+
+    class _ChanTok:
+        def convert_tokens_to_ids(self, s: str) -> int:
+            return vocab.get(s, -1)
+
+        def decode(self, ids, skip_special_tokens: bool = False) -> str:
+            return "".join(rev.get(int(i), "") for i in ids)
+
+    tok = _ChanTok()
+    parser = GlimmerOutputParser(
+        tok, {200008}, {"get_weather"},
+        tool_schemas={"get_weather": {"parameters": {"properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}},
+    )
+    evs: list = []
+    for tid in (10, 200023, 11, 200007, 200022, 12, 200023, 13, 200007, 200022, 14, 200023, 15, 200008):
+        evs.extend(parser.feed(tid))
+    evs.extend(parser.close())
+    assert parser.done is True and parser.finish == "tool_calls"
+    assert ("reasoning", "think step") in evs
+    assert ("content", "final answer") in evs
+    tool_evs = [v for k, v in evs if k == "tool"]
+    assert len(tool_evs) == 1
+    assert tool_evs[0]["function"]["name"] == "get_weather"
+    assert json.loads(tool_evs[0]["function"]["arguments"]) == {"city": "Zurich", "days": 3}
+
+
 # ---------------------------------------------------------------------------
 # Automated ASD-STE100, broken-link, heading-anchor, and personal-path audit
 # ---------------------------------------------------------------------------

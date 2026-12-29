@@ -918,6 +918,7 @@ class GlimmerNativeDecodeEngine:
             raise RuntimeError(f"glimmer_engine_bind_model failed (rc={rc})")
 
         self._pinned_arrays = pinned
+        self._lm_head_desc = lm_desc
         self._model_ref = model
         self._embed_module = embed_mod
         self._has_gpu_embed = has_gpu_embed
@@ -931,6 +932,32 @@ class GlimmerNativeDecodeEngine:
         self.sliding_window = swa
         self.layer_is_sliding = is_sliding_list
         self.invalidate_cache()
+
+    def project_lm_head(self, h: mx.array) -> mx.array:
+        """Project final hidden states `[..., H]` through the bound native Metal 4 LM head (`T <= 16`)."""
+        lm_desc = getattr(self, "_lm_head_desc", None)
+        if lm_desc is None or lm_desc.kind == GLIMMER_LIN_NONE:
+            raise RuntimeError("Native LM head is not bound")
+        orig_shape = h.shape[:-1]
+        rows = 1
+        for d in orig_shape:
+            rows *= int(d)
+        if rows <= 0 or rows > 16:
+            raise ValueError(f"project_lm_head supports 1 <= T <= 16, got T={rows}")
+        x = mx.contiguous(h.reshape(rows, int(h.shape[-1])).astype(mx.bfloat16))
+        y = mx.zeros((rows, int(lm_desc.M)), dtype=mx.float32)
+        mx.eval(x, y)
+        rc = self._lib.glimmer_test_linear(
+            self.handle,
+            ctypes.byref(lm_desc),
+            rows,
+            1,
+            mx_ptr_view(x),
+            mx_ptr_view(y),
+        )
+        if rc != 0:
+            raise RuntimeError(f"glimmer_test_linear(lm_head) failed (rc={rc})")
+        return y.reshape(*orig_shape, int(lm_desc.M))
 
     def sync_from_mlx_cache(self, cache: Any) -> None:
         """Evaluate and re-register the new MLX storage after prefill."""

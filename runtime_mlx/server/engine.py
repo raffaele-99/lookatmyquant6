@@ -31,7 +31,7 @@ from ..common.mlx_lm_adapter import (
 )
 from ..mistral5 import FORMATS as NANO_FORMATS
 
-from .parsers import OutputParser, Qwen4OutputParser, SPECIAL
+from .parsers import GlimmerOutputParser, OutputParser, Qwen4OutputParser, SPECIAL
 from .protocols import (
     EFFORTS,
     ClientGone,
@@ -93,13 +93,36 @@ def _collect_qwen4_eos_ids(path: Path, tok: Any, hf: Any) -> set[int]:
     return eos
 
 
+def _glimmer_effort(effort: Any) -> str:
+    """Map server/OpenAI reasoning_effort values onto Muse Glimmer 1.5's template enum."""
+    if isinstance(effort, str):
+        e = effort.strip().lower()
+        if e in ("off", "none", "low"):
+            return "low"
+        if e == "medium":
+            return "medium"
+        if e == "high":
+            return "high"
+        if e in ("xhigh", "max"):
+            return "xhigh"
+    if isinstance(effort, (int, float)):
+        if effort < 0.35:
+            return "low"
+        if effort < 0.65:
+            return "medium"
+        if effort < 0.85:
+            return "high"
+        return "xhigh"
+    return "medium"
+
+
 def _collect_glimmer_eos_ids(path: Path, tok: Any, hf: Any) -> set[int]:
     """Gather all EOS token IDs from tokenizer, config JSONs, and Glimmer special tokens."""
     eos = _collect_qwen4_eos_ids(path, tok, hf)
     convert_fn = getattr(hf, "convert_tokens_to_ids", None)
     unk = getattr(hf, "unk_token_id", None)
     if convert_fn is not None:
-        for special_eos in ("<|eot_id|>", "<|end_of_text|>"):
+        for special_eos in ("<|eot|>", "<|eot_id|>", "<|end_of_text|>"):
             tid = convert_fn(special_eos)
             if isinstance(tid, int) and tid >= 0 and (unk is None or tid != unk):
                 eos.add(tid)
@@ -757,7 +780,7 @@ class Engine:
                     direct_ids = [int(x) for x in direct]
                     enc_ids = [int(x) for x in encode_fn(rendered, add_special_tokens=False)]
                     if enc_ids == direct_ids:
-                        for cand in ("<|im_start|>", "<|message_user|>", "<|message_model|>"):
+                        for cand in ("<|im_start|>", "<|message_user|>", "<|message_model|>", "<|start|>"):
                             if cand not in rendered:
                                 continue
                             c_ids = [int(x) for x in encode_fn(cand, add_special_tokens=False)]
@@ -856,6 +879,8 @@ class Engine:
             effort = _number({"reasoning_effort": effort}, "reasoning_effort", self.args.reasoning_effort, low=0, high=0.99)
         if getattr(self, "fmt", "inkling2-packed") == "qwen4-packed-1":
             effort = _qwen4_effort(effort)
+        elif getattr(self, "fmt", None) in GLIMMER_FORMATS:
+            effort = _glimmer_effort(effort)
         elif getattr(self, "fmt", None) == MLX_LM_FORMAT and getattr(self, "model_type", None) == "lfm3":
             effort = "off" if effort in ("off", "none") else "high"
         elif effort == "off":
@@ -1454,11 +1479,10 @@ class Engine:
         cap_ctx = cap_ctrl.scope(cancel_check=gone) if cap_ctrl is not None else cancel_scope(gone)
 
         chunk_sz = int(getattr(self, "effective_prefill_chunk", None) or 512)
-        parser = Qwen4OutputParser(
+        parser = GlimmerOutputParser(
             self.hf,
             self.eos_ids,
             job["tool_names"],
-            starts_in_think=False,
             tool_schemas=job.get("tool_schemas"),
         )
         n_gen, finish, last_check = 0, None, time.perf_counter()

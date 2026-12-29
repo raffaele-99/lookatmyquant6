@@ -347,7 +347,9 @@ def cert_affine_matmul(
         end = min(start + chunk_rows, m)
         lo_f = unpack_u32_bits_mx(lo1_u32[start:end], k, 1).astype(mx.float32)
         sc_f = mx.repeat(scales[start:end].astype(mx.float32), group_size, axis=-1)
-        parts.append(y_hi[:, start:end] + mx.matmul(x_f, (lo_f * sc_f).T))
+        part = y_hi[:, start:end] + mx.matmul(x_f, (lo_f * sc_f).T)
+        mx.eval(part)
+        parts.append(part)
     return mx.concatenate(parts, axis=-1).reshape(*orig_shape, m).astype(x.dtype)
 
 
@@ -1054,7 +1056,17 @@ class GlimmerModel(nn.Module):
                 out = mx.matmul(h, self.embed_tokens.weight.T)
         else:
             assert self.lm_head is not None
-            out = self.lm_head(h, prune_margin=prune_margin)
+            eng = self._native_engine
+            rows = math.prod(h.shape[:-1]) if h.ndim >= 2 else 1
+            if (
+                eng is not None
+                and self.lm_head.mode in ("cert4p1", "cert5p1")
+                and 1 <= rows <= 16
+                and hasattr(eng, "project_lm_head")
+            ):
+                out = eng.project_lm_head(h)
+            else:
+                out = self.lm_head(h, prune_margin=prune_margin)
         out = out * self.config.output_multiplier
         cap = self.config.final_logit_softcapping
         if cap > 0.0:
@@ -1068,11 +1080,13 @@ class GlimmerModel(nn.Module):
         *,
         capture_layers: Sequence[int] | None = None,
         prune_margin: float | None = None,
-    ) -> tuple[mx.array, dict[int, mx.array], mx.array]:
-        """Run forward pass and return `(logits, tapped_layer_inputs, final_norm_hidden)`.
+        compute_logits: str = "all",
+    ) -> tuple[mx.array | None, dict[int, mx.array], mx.array]:
+        """Run forward pass and return `(logits, tapped_layer_outputs, final_norm_hidden)`.
 
         `tapped[li]` captures the exact `LayerOutputs` hidden tensor emitted by
         `layers[li]` AFTER `post_feedforward_layernorm` residual add (for DFlash-2 context conditioning).
+        `compute_logits` controls head projection: `"all"` (default), `"last"` (final token only), or `"none"`.
         """
         if inputs.ndim == 1:
             inputs = inputs[None, :]
@@ -1094,11 +1108,16 @@ class GlimmerModel(nn.Module):
             if li in capture_set:
                 tapped[li] = h
 
-        norm_w = self.norm.weight
-        if norm_w.dtype != h.dtype:
-            norm_w = norm_w.astype(h.dtype)
-        h_final = mx.fast.rms_norm(h, norm_w, self.config.rms_norm_eps)
-        logits = self._project_logits(h_final, prune_margin=prune_margin)
+        if compute_logits == "none":
+            h_final = h
+            logits: mx.array | None = None
+        else:
+            h_src = h[:, -1:, :] if compute_logits == "last" else h
+            norm_w = self.norm.weight
+            if norm_w.dtype != h_src.dtype:
+                norm_w = norm_w.astype(h_src.dtype)
+            h_final = mx.fast.rms_norm(h_src, norm_w, self.config.rms_norm_eps)
+            logits = self._project_logits(h_final, prune_margin=prune_margin)
 
         if cache is not None:
             cache.finish_step(seq_len)

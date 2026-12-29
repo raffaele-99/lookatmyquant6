@@ -917,11 +917,14 @@ class GlimmerGenerator:
                 end = min(pos + chunk_sz, matched if pos < matched else len(ids))
                 chunk_tokens = ids[pos:end]
                 want_taps = tap_layers if pos < matched or end > len(ids) - window else None
+                want_logits = "last" if end == len(ids) else "none"
                 lg, tapped, _ = self.model.forward_with_taps(
                     mx.array([chunk_tokens], dtype=mx.int32),
                     cache=suffix if read_only else cache, capture_layers=want_taps,
+                    compute_logits=want_logits,
                 )
                 if end == len(ids):
+                    assert lg is not None
                     last_logits = lg[0, -1]
                     last_tapped = {li: x[:, -1:, :] for li, x in tapped.items()} if tapped else None
                     mx.eval(last_logits)
@@ -1078,18 +1081,17 @@ class GlimmerGenerator:
                     break
         finally:
             handoff.flush()
-
-        hist = stats.verify_t_histogram
-        stats.mean_verify_t = sum(t * count for t, count in hist.items()) / max(1, sum(hist.values()))
-        stats.decode_s = max(time.perf_counter() - t_decode_start, 1e-9)
-        stats.generation_tokens = emitted
-        dec_toks = max(0, emitted - 1)
-        stats.generation_tps = (dec_toks / stats.decode_s) if dec_toks > 0 else 0.0
-        if stats.verify_rounds > 0:
-            stats.tokens_per_check = 1.0 + (stats.accepted / float(stats.verify_rounds))
-        self.last_stats = stats
-        if stats_out is not None:
-            stats_out.update(stats.to_dict())
+            hist = stats.verify_t_histogram
+            stats.mean_verify_t = sum(t * count for t, count in hist.items()) / max(1, sum(hist.values()))
+            stats.decode_s = max(time.perf_counter() - t_decode_start, 1e-9)
+            stats.generation_tokens = emitted
+            dec_toks = max(0, emitted - 1)
+            stats.generation_tps = (dec_toks / stats.decode_s) if dec_toks > 0 else 0.0
+            if stats.verify_rounds > 0:
+                stats.tokens_per_check = 1.0 + (stats.accepted / float(stats.verify_rounds))
+            self.last_stats = stats
+            if stats_out is not None:
+                stats_out.update(stats.to_dict())
 
     def stream(
         self,

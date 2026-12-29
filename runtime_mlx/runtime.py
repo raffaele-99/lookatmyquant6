@@ -685,7 +685,7 @@ def _resolve_glimmer_drafter_path(
         return None
     if drafter == "mtp":
         raise ValueError("Muse Glimmer 1.5 uses DFlash-2 drafting (--dflash2), not MTP")
-    if drafter in (None, "auto"):
+    if drafter in (None, "auto", "dflash2"):
         for fname in (GLIMMER_MANIFEST_FILE, "manifest.json"):
             mpath = model_path / fname
             if not mpath.is_file():
@@ -709,8 +709,8 @@ def _resolve_glimmer_drafter_path(
             sibling = model_path / sibling_name
             if sibling.is_dir():
                 return sibling
-        return None
-    if drafter == "dflash2":
+        if drafter != "dflash2":
+            return None
         from .catalog import GLIMMER_DEFAULT_DRAFTER, lookup_glimmer_variant
 
         variant = lookup_glimmer_variant(str(model_spec or model_path))
