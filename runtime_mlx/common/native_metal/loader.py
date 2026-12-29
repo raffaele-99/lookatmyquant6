@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import mmap
 import os
 import platform
 import subprocess
 import tempfile
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import mlx.core as mx
+import numpy as np
 
 NATIVE_METAL_DIR = Path(__file__).resolve().parent
 
@@ -108,6 +111,20 @@ def mx_ptr_view(arr: mx.array | None) -> LamqPtrView:
         return LamqPtrView(0, 0)
     buf = (ctypes.c_char * 1).from_buffer(arr)
     return LamqPtrView(ctypes.addressof(buf), int(arr.nbytes))
+
+
+def _invalidate_mapping(mapping: mmap.mmap, address: int) -> None:
+    # Darwin MS_INVALIDATE releases clean UBC pages. Keep the mapping alive through msync.
+    ctypes.CDLL(None).msync(ctypes.c_void_p(address), ctypes.c_size_t(len(mapping)), 2)
+
+
+def map_readonly_weights(fd: int, length: int) -> np.ndarray:
+    """Map clean file pages until the last NumPy, DLPack or native buffer view expires."""
+    mapping = mmap.mmap(fd, length, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+    data = np.frombuffer(mapping, dtype=np.uint8)
+    if platform.system() == "Darwin":
+        weakref.finalize(data, _invalidate_mapping, mapping, data.ctypes.data)
+    return data
 
 
 def compile_objc_dylib(

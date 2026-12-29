@@ -1,6 +1,8 @@
 """Synthetic parity, O(1) GDP rollback, FastArenaRing split-MoE, and cache lifecycle tests for Mistral 5 native Metal 4."""
 from __future__ import annotations
 
+import ctypes
+import mmap
 import os
 import subprocess
 import sys
@@ -1253,6 +1255,12 @@ def test_mistral5_native_shared_metal4_context_with_async_commit():
         x1 = _rand_bf16(rng, (1, 1, 3072), 0.2)
         h_next, _ = t_eng.step(x1, st_t, save_delta=False, score_mode=1)
         assert h_next.shape == (1, 1, 3072)
+        m_eng_shared.suspend_residency()
+        m_eng_shared.close()
+        if hot.is_mmap:
+            assert any(view is hot._mm_u16 for view in t_eng._owned)
+        h_after, _ = t_eng.step(x1, st_t, save_delta=False, score_mode=1)
+        assert h_after.shape == h_next.shape
     finally:
         m_eng_shared.close()
         m_eng_solo.close()
@@ -1299,6 +1307,467 @@ finally:
     assert abs(float(toks_crs[2]) - float(toks_ref[2])) < 0.10
     assert 0.0 < float(toks_crs[2]) <= 1.0
     assert int(toks_crs[5]) == int(toks_ref[5])
+
+
+def test_mmap_recovery_reads_only_cold_experts_and_hot_embedding_rows(tmp_path, monkeypatch):
+    from runtime_mlx.mistral5 import model
+
+    page = mmap.PAGESIZE
+    expert_bytes = 260 * page
+    hot_bytes = 20 * page
+    bank_path = tmp_path / "experts.bin"
+    embed_path = tmp_path / "embed.bin"
+    bank_path.write_bytes(bytes(expert_bytes))
+    embed_path.write_bytes(bytes(2 * hot_bytes))
+    monkeypatch.setenv("LAMQ_M5_MMAP_EMBED", "1")
+    with embed_path.open("rb") as stream:
+        hot = HotEmbedCache(stream, 2 * hot_bytes // 256, 128, hot_bytes // 256)
+    # Recovery must still work after the caller closes the original file descriptor.
+    assert hot.is_mmap
+    hot_fd = hot._mm_fd
+    with ExitStack() as stack:
+        stack.callback(hot.close)
+        fd = stack.enter_context(bank_path.open("rb")).fileno()
+        mm = stack.enter_context(mmap.mmap(fd, expert_bytes, access=mmap.ACCESS_READ))
+        bank = object.__new__(model._Bank)
+        bank.mmap_slabs = {0: (mm, None)}
+        bank.ubc_fds = {0: fd}
+        mtp = SimpleNamespace(bank=bank)
+        reads, promotions = [], []
+        pread = os.pread
+
+        def mincore(addr, length, vec):
+            pages = length.value // page
+            ctypes.memset(vec, 1, pages * 95 // 100 - missing)
+            return 0
+
+        def read(fd, count, offset):
+            reads.append((fd, count, offset))
+            return pread(fd, count, offset)
+
+        def promote(mapping, limit_bytes):
+            promotions.append((mapping, limit_bytes))
+
+        monkeypatch.setattr(model, "_mincore", mincore)
+        monkeypatch.setattr(model, "_promote_mmap_active", promote)
+        monkeypatch.setattr(os, "pread", read)
+        missing = 1
+        model._advise_mmap_warm(mtp, hot)
+        assert reads == [(fd, 4 << 20, 0), (fd, expert_bytes - (4 << 20), 4 << 20), (hot_fd, hot_bytes, 0)]
+        assert promotions == [(mm, expert_bytes), (hot._mm, hot_bytes)]
+        missing = 0
+        reads.clear()
+        promotions.clear()
+        model._advise_mmap_warm(mtp, hot)
+        assert not reads
+        assert promotions == [(mm, expert_bytes), (hot._mm, hot_bytes)]
+    with pytest.raises(OSError):
+        os.fstat(hot_fd)
+    hot.close()
+
+
+def test_mistral5_clean_mmap_mtp_bank_and_native_binding(tmp_path, monkeypatch):
+    """Verify clean-mmap MTP _Bank (0 MB MLX) + lazy fallback + Mistral5NativeMtpEngine binding."""
+    from runtime_mlx.mistral5.model import _Bank
+
+    # 1. Real _Bank(draft=True, cache=None) clean-mmaps experts.bin with 0 MLX slab allocation.
+    monkeypatch.delenv("LAMQ_M5_MMAP_MTP", raising=False)
+    rec_bytes = metal.expert_bytes(256, 512, "rtr2")
+    n_exp = 4
+    total_bytes = n_exp * rec_bytes
+    assert total_bytes >= 16384
+    rng = np.random.default_rng(9101)
+    raw_u32 = rng.integers(0, 1 << 32, size=(total_bytes // 4,), dtype=np.uint32)
+    exp_path = tmp_path / "experts.bin"
+    exp_path.write_bytes(raw_u32.tobytes())
+    c_small = SimpleNamespace(experts=n_exp, top_k=2, latent=256, expert_hidden=512)
+    info = {"0": {"rate": "rtr2", "record_bytes": rec_bytes}}
+
+    with ExitStack() as stack:
+        bank = _Bank(stack, tmp_path, info, c_small, cache=None, nocache=True, draft=True)
+        assert 0 in bank.mmap_slabs
+        assert 0 not in bank.slabs  # 0 bytes MLX allocated!
+        mm_obj, arr_u32 = bank.mmap_slabs[0]
+        assert arr_u32.dtype == np.uint32
+        assert np.array_equal(arr_u32, raw_u32)
+
+        # Lazy MLX fallback materialises slabs[0] only when requested.
+        slab_mx = bank.get_mlx_slab(0)
+        assert 0 in bank.slabs
+        assert slab_mx.shape == (n_exp, rec_bytes // 4)
+        assert np.array_equal(np.asarray(slab_mx).reshape(-1), raw_u32)
+        pref, jobs = bank.prefetch(0, np.array([[0, 1]], dtype=np.uint32))
+        assert pref is slab_mx and jobs == []
+        del mm_obj, arr_u32
+
+    # Tiny synthetic file (< 16384 bytes) falls back cleanly to bank.slabs[0].
+    tiny_dir = tmp_path / "tiny_mtp"
+    tiny_dir.mkdir()
+    tiny_rec = metal.expert_bytes(64, 64, "rtr2")
+    assert tiny_rec < 16384
+    tiny_u32 = rng.integers(0, 1 << 32, size=(tiny_rec // 4,), dtype=np.uint32)
+    (tiny_dir / "experts.bin").write_bytes(tiny_u32.tobytes())
+    c_tiny = SimpleNamespace(experts=1, top_k=1, latent=64, expert_hidden=64)
+    with ExitStack() as stack:
+        bank_tiny = _Bank(
+            stack, tiny_dir, {"0": {"rate": "rtr2", "record_bytes": tiny_rec}}, c_tiny, cache=None, nocache=True, draft=True
+        )
+        assert 0 not in bank_tiny.mmap_slabs
+        assert 0 in bank_tiny.slabs
+        assert np.array_equal(np.asarray(bank_tiny.slabs[0]).reshape(-1), tiny_u32)
+
+    # LAMQ_M5_MMAP_MTP=0 disables clean-mmap and loads into bank.slabs[0].
+    monkeypatch.setenv("LAMQ_M5_MMAP_MTP", "0")
+    with ExitStack() as stack:
+        bank_off = _Bank(stack, tmp_path, info, c_small, cache=None, nocache=True, draft=True)
+        assert 0 not in bank_off.mmap_slabs
+        assert 0 in bank_off.slabs
+        assert np.array_equal(np.asarray(bank_off.slabs[0]).reshape(-1), raw_u32)
+    monkeypatch.delenv("LAMQ_M5_MMAP_MTP", raising=False)
+
+    # 2. Mistral5NativeMtpEngine binds BOTH clean-mmap experts.bin AND clean-mmap HotEmbedCache!
+    dec, dh, hot, tmp_dir = _build_synthetic_mtp(rng, index_topk=12, fp8_kv=True, rate="rtr2")
+    try:
+        assert hot.is_mmap is True
+        assert hot.table is None
+        assert hot.nbytes == 0
+
+        slab_ref = dec.bank.slabs[0]
+        slab_bytes = np.ascontiguousarray(np.asarray(slab_ref, dtype=np.uint32)).tobytes()
+        mtp_bin = Path(tmp_dir.name) / "mtp_experts.bin"
+        mtp_bin.write_bytes(slab_bytes)
+        fd = os.open(mtp_bin, os.O_RDONLY)
+        try:
+            mm = mmap.mmap(fd, len(slab_bytes), access=mmap.ACCESS_READ)
+            arr_mm = np.frombuffer(mm, dtype=np.uint32)
+        finally:
+            os.close(fd)
+
+        # Remove MLX slab so native engine MUST bind clean-mmap bank.mmap_slabs[0].
+        dec.bank.slabs = {}
+        dec.bank.mmap_slabs = {0: (mm, arr_mm)}
+
+        eng = Mistral5NativeMtpEngine(dec, draft_head=dh, hot_embed=hot)
+        assert eng.active is True
+        assert eng.hot_embed_rows == 64
+        assert 0 not in dec.bank.slabs  # still 0 bytes MLX allocated!
+
+        hid = _rand_bf16(rng, (1, 1, 3072), 0.25)
+        mx.eval(hid)
+        st_nat = ModelState()
+        h_nat, (ids_nat, prs_nat, _) = eng.draft_step(None, hid, st_nat, token_id=7, score_mode=1)
+        eng.suspend_residency()
+        eng.release_file_residency()
+        st_again = ModelState()
+        h_again, (ids_again, prs_again, _) = eng.draft_step(
+            None, hid, st_again, token_id=7, score_mode=1
+        )
+        np.testing.assert_array_equal(np.asarray(h_again.view(mx.uint16)), np.asarray(h_nat.view(mx.uint16)))
+        np.testing.assert_array_equal(ids_again, ids_nat)
+        np.testing.assert_array_equal(prs_again, prs_nat)
+
+        # Compare against MLX reference with resident slab_ref.
+        dec.bank.slabs = {0: slab_ref}
+        st_ref = ModelState()
+        emb_ref = hot.lookup_gpu(mx.array([[7]], dtype=mx.int32))
+        h_ref = dec.draft_step(emb_ref, hid, st_ref)
+        mx.eval(h_ref)
+        assert _cos(h_nat, h_ref) > 0.99999
+        assert ids_nat.shape == (1, 2)
+        assert 0.0 < float(prs_nat[0, 0]) <= 1.0
+
+        eng.suspend_residency()
+        eng.close()
+        assert not eng.active and not eng._owned
+        dec.bank.mmap_slabs.clear()
+        del arr_mm
+        mm.close()
+        hot.close()
+        assert mm.closed and not hot.is_active
+    finally:
+        tmp_dir.cleanup()
+
+
+def test_mistral5_native_target_mixed_clean_mmap_and_arena(tmp_path, monkeypatch):
+    """Verify mixed target layers: clean-mmap (`arena_layer_idx=-1`, `res_slab!=0`) + arena (`>=0`)."""
+    from runtime_mlx.mistral5.model import _Bank
+
+    # 1. Verify _Bank top-K clean-mmap selection by utility/byte + zero arena admission during prefill.
+    monkeypatch.setenv("LAMQ_M5_MMAP_TARGET_LAYERS", "1")
+    mixed_sizes = [metal.expert_bytes(256, 512, r) for r in MIXED_RATES]
+    rng = np.random.default_rng(6611)
+    n_exp = 4
+    c_bank = SimpleNamespace(experts=n_exp, top_k=2, latent=256, expert_hidden=512)
+    bank_dir = tmp_path / "bank_sel"
+    bank_dir.mkdir()
+    info = {}
+    for lyr, rate_ids in ((5, [1, 2, 1, 2]), (30, [4, 5, 4, 5])):
+        offs = []
+        pos = 0
+        chunks = []
+        for r in rate_ids:
+            sz = mixed_sizes[r]
+            offs.append(pos)
+            pos += sz
+            chunks.append(rng.integers(0, 1 << 32, size=(sz // 4,), dtype=np.uint32).tobytes())
+        (bank_dir / f"experts_layer_{lyr:02d}.bin").write_bytes(b"".join(chunks))
+        info[str(lyr)] = {"expert_rate_ids": rate_ids, "expert_offsets": offs}
+
+    with ExitStack() as stack:
+        arena_sel = _Arena(stack, capacity=2 * 1024 * 1024, slots=None)
+        bank_sel = _Bank(
+            stack,
+            bank_dir,
+            info,
+            c_bank,
+            cache=arena_sel,
+            nocache=True,
+            draft=False,
+            sizes=mixed_sizes,
+        )
+        # Layer 5 (highest knapsack utility per byte) is clean-mmap'd; Layer 30 stays in arena.
+        assert 5 in bank_sel.mmap_slabs and 5 not in bank_sel.fds and 5 not in bank_sel.slabs
+        assert 30 in bank_sel.fds and 30 not in bank_sel.mmap_slabs
+        assert arena_sel._target_layers == [30]
+        assert arena_sel._mmap_target_bytes > 0
+
+        # Prefill / start_prefill / start_prefill_eager on clean-mmap layer 5 use zero-syscall
+        # mmap copy when forced or UBC-warm (ZERO pread on ubc_fds[5]!), 0 arena admission, 0 MLX slab!
+        import runtime_mlx.mistral5.model as m5_model
+
+        orig_read_into = m5_model._read_into
+        mmap_fd5 = bank_sel.ubc_fds[5]
+        raw_lyr5_u32 = np.frombuffer((bank_dir / "experts_layer_05.bin").read_bytes(), dtype=np.uint32)
+
+        def _forbid_pread_on_mmap(fd, offset, buf):
+            assert fd != mmap_fd5, "Expected zero-syscall mmap copy instead of pread on warm clean-mmap layer"
+            return orig_read_into(fd, offset, buf)
+
+        monkeypatch.setenv("LAMQ_M5_MMAP_PREFILL_COPY", "force")
+        monkeypatch.setattr(m5_model, "_read_into", _forbid_pread_on_mmap)
+        promoted = []
+        monkeypatch.setattr(m5_model, "_promote_mmap_active", promoted.append)
+        # Force multi-worker chunk fan-out inside _submit_mmap_run to test parallel copy!
+        monkeypatch.setattr(m5_model, "_MMAP_COPY_CHUNK_WORDS", 4096)
+
+        exp_ids = np.array([0, 1, 2, 3], dtype=np.int32)
+        exp_cnt = np.array([4, 3, 2, 1], dtype=np.int64)
+        yielded = list(bank_sel.prefill(5, exp_ids, exp_cnt))
+        assert yielded and arena_sel.used == 0 and 5 not in bank_sel.slabs
+        _, (slab_p, _, _), _ = yielded[0]
+        assert np.array_equal(np.asarray(slab_p)[: raw_lyr5_u32.size], raw_lyr5_u32)
+
+        bufs = [mx.empty(256 * 1024, mx.uint32), mx.empty(256 * 1024, mx.uint32)]
+        mx.eval(bufs)
+        sp_gen, sp_clean = bank_sel.start_prefill(5, np.array([[0, 1], [2, 3]], dtype=np.int32), bufs, 1024 * 1024)
+        try:
+            sp_out = list(sp_gen(exp_ids, exp_cnt))
+            assert sp_out
+            assert np.array_equal(np.asarray(sp_out[0][1][0])[: raw_lyr5_u32.size], raw_lyr5_u32)
+        finally:
+            sp_clean()
+
+        ebind, eclean = bank_sel.start_prefill_eager(5, bufs, 1024 * 1024)
+        try:
+            gen = ebind(np.array([[0, 1], [2, 3]], dtype=np.int32))
+            eg_out = list(gen(exp_ids, exp_cnt))
+            assert eg_out
+            assert np.array_equal(np.asarray(eg_out[0][1][0])[: raw_lyr5_u32.size], raw_lyr5_u32)
+        finally:
+            eclean()
+        assert arena_sel.used == 0 and 5 not in bank_sel.slabs
+        mm = bank_sel.mmap_slabs[5][0]
+        assert promoted == [mm] * 3
+
+        # The final window promotes each layer once, including the cross-layer ring path.
+        route = np.array([[0, 1], [2, 3]], dtype=np.int32)
+        for mode in ("force", "0"):
+            monkeypatch.setenv("LAMQ_M5_MMAP_PREFILL_COPY", mode)
+            if mode == "0":
+                monkeypatch.setattr(m5_model, "_read_into", orig_read_into)
+            for final in (False, True):
+                promoted.clear()
+                ring = m5_model._PrefillRing(bufs)
+                bind, cleanup = bank_sel.start_prefill_eager(
+                    5, bufs, max(mixed_sizes), is_final_window=final, ring=ring
+                )
+                try:
+                    assert list(bind(route)(exp_ids, exp_cnt))
+                finally:
+                    cleanup()
+                assert promoted == ([mm] if final else [])
+                assert len(ring.free) == len(bufs)
+        monkeypatch.undo()
+
+    assert arena_sel._mmap_target_bytes == 0
+    monkeypatch.delenv("LAMQ_M5_MMAP_TARGET_LAYERS", raising=False)
+
+    # 2. Full Mistral5NativeTargetEngine with Layer 3 in FastArenaRing (arena_layer_idx=0)
+    #    and Layer 5 clean-mmap'd (arena_layer_idx=-1, res_slab!=0) + C11 OCO predictor subset!
+    ar_dir = tmp_path / "all_arena"
+    mix_dir = tmp_path / "mix_order"
+    ar_dir.mkdir()
+    mix_dir.mkdir()
+    with ExitStack() as stack:
+        dec_ar, dh_ar = _build_synthetic_target(
+            np.random.default_rng(7722), index_topk=16, use_arena=True, stack=stack, tmp_dir=ar_dir
+        )
+        eng_all_arena = Mistral5NativeTargetEngine(dec_ar, draft_head=dh_ar)
+        assert eng_all_arena.active is True
+        x_rng = np.random.default_rng(8833)
+        x1 = _rand_bf16(x_rng, (1, 1, 3072), 0.2)
+        x4 = _rand_bf16(x_rng, (1, 4, 3072), 0.2)
+        mx.eval(x1, x4)
+        st_arena = ModelState()
+        h_ar1, lg_ar1 = eng_all_arena.step(x1, st_arena, save_delta=False, score_mode=2)
+        h_ar4, lg_ar4 = eng_all_arena.step(x4, st_arena, save_delta=True, score_mode=2)
+        eng_all_arena.close()
+        dec_ar.bank.cache.release_lookahead()
+
+    with ExitStack() as stack:
+        dec, dh = _build_synthetic_target(
+            np.random.default_rng(7722), index_topk=16, use_arena=True, stack=stack, tmp_dir=mix_dir
+        )
+        # Clean-mmap Layer 5 (0 MB MLX) before any decode/ring init while Layer 3 stays in FastArenaRing.
+        lyr5_path = mix_dir / "experts_layer_05.bin"
+        lyr5_size = lyr5_path.stat().st_size
+        fd5 = os.open(lyr5_path, os.O_RDONLY)
+        stack.callback(os.close, fd5)
+        mm5 = mmap.mmap(fd5, lyr5_size, access=mmap.ACCESS_READ)
+        arr5 = np.frombuffer(mm5, dtype=np.uint32)
+        blks5 = mx.array([off // 16 for off in dec.bank.file_offsets[5]], mx.uint32)
+        rts5 = mx.array(dec.bank.rates[5], mx.uint8)
+        mx.eval(blks5, rts5)
+
+        dec.bank.fds.pop(5)
+        dec.bank.mmap_slabs = {5: (mm5, arr5)}
+        dec.bank.mmap_meta = {5: (blks5, rts5)}
+        dec.bank.gather_mmap_mixed = _Bank.gather_mmap_mixed.__get__(dec.bank, type(dec.bank))
+        dec.bank.prefetch = _Bank.prefetch.__get__(dec.bank, type(dec.bank))
+        dec.bank.cache._target_layers = [3]
+        dec.bank.cache.num_layers = 1
+
+        # Gather the four reference rows from a clean mapping after suspension.
+        monkeypatch.setenv("LAMQ_M5_MMAP_EMBED", "1")
+        embed_path = mix_dir / "embed.bin"
+        embed_path.write_bytes(bytes(x4.nbytes) + np.asarray(x4.view(mx.uint16)).tobytes())
+        with embed_path.open("rb") as stream:
+            hot = HotEmbedCache(stream, 8, 3072, 8)
+        stack.callback(hot.close)
+        assert hot.is_mmap
+        eng = Mistral5NativeTargetEngine(dec, draft_head=dh, hot_embed=hot)
+        stack.callback(eng.close)
+        assert eng.active is True
+        assert 5 not in dec.bank.slabs  # 0 MB MLX for clean-mmap target layer!
+
+        # Run T=1 and T=4 steps with save_delta=True + full logits (score_mode=2) + lookahead!
+        # Step 1 populates caches via dec.run (_layers); Step 2 dispatches into dec._stream_layers!
+        st_nat = ModelState()
+        st_ref = ModelState()
+        h_nat1, lg_nat1 = eng.step(x1, st_nat, save_delta=False, score_mode=2)
+        h_ref1 = dec.run(x1, st_ref)
+        lg_ref1 = dh.full_logits(h_ref1)
+        mx.eval(h_ref1, lg_ref1, st_ref.cache)
+        assert _cos(h_nat1, h_ar1) > 0.999999
+        assert _cos(lg_nat1, lg_ar1) > 0.999999
+        assert _cos(h_nat1, h_ref1) > 0.9998
+
+        # A long prefill releases both the arena wrapper and the file residency request.
+        eng.suspend_residency()
+        eng.release_file_residency()
+        h_nat4, lg_nat4 = eng.step(None, st_nat, token_ids=[4, 5, 6, 7], save_delta=True, score_mode=2)
+        h_ref4 = dec._stream_layers(x4, st_ref)
+        lg_ref4 = dh.full_logits(h_ref4)
+        mx.eval(h_ref4, lg_ref4, st_ref.cache)
+        assert _cos(h_nat4, h_ar4) > 0.999999
+        assert _cos(lg_nat4, lg_ar4) > 0.999999
+        assert _cos(h_nat4, h_ref4) > 0.9998
+        assert 5 not in dec.bank.slabs
+
+        # Verify FastArenaRing only registered Layer 3, C11 predictor activated, and invariants hold!
+        ring = dec.bank.cache._lookahead_ring
+        assert ring is not None
+        assert ring._layer_ids == [3]
+        assert ring._c_pred_active is True
+        assert ring.verify_invariants() == 0
+
+        eng.suspend_residency()
+        eng.close()
+        assert not eng.active and not eng._owned
+        dec.bank.cache.release_lookahead()
+        dec.bank.mmap_slabs.clear()
+        del arr5
+        mm5.close()
+        assert mm5.closed
+
+    # 3. Reverse order: Layer 3 (*E) clean-mmap'd (arena_layer_idx=-1) and Layer 5 (ME) in FastArenaRing
+    #    (arena_layer_idx=0) — exercises lookahead launching across a clean-mmap block into an arena block!
+    rev_ar_dir = tmp_path / "rev_ar"
+    rev_dir = tmp_path / "rev_order"
+    rev_ar_dir.mkdir()
+    rev_dir.mkdir()
+    with ExitStack() as stack:
+        dec2_ar, dh2_ar = _build_synthetic_target(
+            np.random.default_rng(9944), index_topk=16, use_arena=True, stack=stack, tmp_dir=rev_ar_dir
+        )
+        x_rng2 = np.random.default_rng(5566)
+        x2_0 = _rand_bf16(x_rng2, (1, 1, 3072), 0.2)
+        x2 = _rand_bf16(x_rng2, (1, 4, 3072), 0.2)
+        mx.eval(x2_0, x2)
+        eng_ar2 = Mistral5NativeTargetEngine(dec2_ar, draft_head=dh2_ar)
+        st_ar2 = ModelState()
+        eng_ar2.step(x2_0, st_ar2, save_delta=False, score_mode=0)
+        st_seed2 = st_ar2.snapshot()
+        h_ar2, lg_ar2 = eng_ar2.step(x2, st_ar2, save_delta=True, score_mode=2)
+        eng_ar2.close()
+        dec2_ar.bank.cache.release_lookahead()
+
+    with ExitStack() as stack:
+        dec2, dh2 = _build_synthetic_target(
+            np.random.default_rng(9944), index_topk=16, use_arena=True, stack=stack, tmp_dir=rev_dir
+        )
+        lyr3_path = rev_dir / "experts_layer_03.bin"
+        lyr3_size = lyr3_path.stat().st_size
+        fd3 = os.open(lyr3_path, os.O_RDONLY)
+        stack.callback(os.close, fd3)
+        mm3 = mmap.mmap(fd3, lyr3_size, access=mmap.ACCESS_READ)
+        arr3 = np.frombuffer(mm3, dtype=np.uint32)
+        blks3 = mx.array([off // 16 for off in dec2.bank.file_offsets[3]], mx.uint32)
+        rts3 = mx.array(dec2.bank.rates[3], mx.uint8)
+        mx.eval(blks3, rts3)
+
+        dec2.bank.fds.pop(3)
+        dec2.bank.mmap_slabs = {3: (mm3, arr3)}
+        dec2.bank.mmap_meta = {3: (blks3, rts3)}
+        dec2.bank.gather_mmap_mixed = _Bank.gather_mmap_mixed.__get__(dec2.bank, type(dec2.bank))
+        dec2.bank.prefetch = _Bank.prefetch.__get__(dec2.bank, type(dec2.bank))
+        dec2.bank.cache._target_layers = [5]
+        dec2.bank.cache.num_layers = 1
+
+        eng2 = Mistral5NativeTargetEngine(dec2, draft_head=dh2)
+        assert eng2.active is True
+        assert 3 not in dec2.bank.slabs
+
+        st_n2 = st_seed2.snapshot()
+        st_r2 = st_seed2.snapshot()
+        eng2.suspend_residency()
+        h_n2, lg_n2 = eng2.step(x2, st_n2, save_delta=True, score_mode=2)
+        h_r2 = dec2._stream_layers(x2, st_r2)
+        lg_r2 = dh2.full_logits(h_r2)
+        mx.eval(h_r2, lg_r2, st_r2.cache)
+        assert _cos(h_n2, h_ar2) > 0.999999
+        assert _cos(lg_n2, lg_ar2) > 0.999999
+        assert _cos(h_n2, h_r2) > 0.9998
+        assert 3 not in dec2.bank.slabs
+        assert dec2.bank.cache._lookahead_ring._layer_ids == [5]
+        assert dec2.bank.cache._lookahead_ring._c_pred_active is True
+        assert dec2.bank.cache._lookahead_ring.verify_invariants() == 0
+
+        eng2.close()
+        dec2.bank.cache.release_lookahead()
+        dec2.bank.mmap_slabs.clear()
+        del arr3
+        mm3.close()
 
 
 def test_mistral5_native_dag_isolation():

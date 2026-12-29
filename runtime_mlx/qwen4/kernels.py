@@ -40,6 +40,7 @@ from ..common.metal_ops import (
     swiglu_rht512_kernel as _q4_swiglu_rht512_k,
 )
 from ..common.topk import block_topk_indices, block_topk_width
+from .qsa_prefill import select_group_ids
 
 # Fused Qwen4 HC residual combine + next group-2048 RMSNorm in 1 Metal launch (exact bfloat16 parity)
 _QWEN4_HC_COMBINE_NORM_SRC = """
@@ -260,10 +261,52 @@ _Q4_MPP_HDR = (
     "using namespace mpp::tensor_ops;\n"
 )
 
-# Single-launch K=64 Metal 4 NAX Q8 HC down+inject with vectorized uchar4 unpack (zero partials buffer).
-_Q4_HC_NAX_DN_Q8_SRC = """
+# Each lane expands half a group of 64 HC weights. The two projections
+# share the unpacker, but use different strides and matrix orientations.
+_Q4_HC_NAX_HEADER = _Q4_MPP_HDR + """
+template <uint Bits>
+inline void q4_hc_unpack32(const device uint* wp, float4 vs, float4 vb, threadgroup bfloat4* dst) {
+    if constexpr (Bits == 6u) {
+        // Six words encode 32 values. Each 24-bit window holds four codes.
+        #pragma unroll
+        for (uint i = 0u; i < 2u; ++i) {
+            const uint a = wp[3u * i], b = wp[3u * i + 1u], c = wp[3u * i + 2u];
+            const uint4 words(a, (a >> 24u) | (b << 8u), (b >> 16u) | (c << 16u), c >> 8u);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint w = words[j];
+                const uint4 q = uint4(w, w >> 6u, w >> 12u, w >> 18u) & 63u;
+                dst[i * 4u + j] = bfloat4(fma(float4(q), vs, vb));
+            }
+        }
+    } else {
+        const device uint4* p = (const device uint4*)wp;
+        #pragma unroll
+        for (uint i = 0u; i < 2u; ++i) {
+            const uint4 words = p[i];
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j)
+                dst[i * 4u + j] = bfloat4(fma(float4(as_type<uchar4>(words[j])), vs, vb));
+        }
+    }
+}
+
+// Match MLX and the native Q6 decoder at the BF16 sigmoid and reduction boundaries.
+inline bfloat q4_hc_sigmoid(float x) {
+    const bfloat p = 1.0bf / (1.0bf + bfloat(metal::precise::exp(abs(x))));
+    return x < 0.0f ? p : 1.0bf - p;
+}
+
+inline bfloat4 q4_hc_add(bfloat4 sum, float4 x, bfloat4 h) {
+    #pragma clang fp contract(off) reassociate(off)
+    const bfloat4 p = bfloat4(1.0bf) / (bfloat4(1.0bf) + bfloat4(metal::precise::exp(abs(x))));
+    return sum + select(bfloat4(1.0bf) - p, p, x < 0.0f) * h;
+}
+"""
+
+_Q4_HC_NAX_DN_SRC = """
     uint T_len = uint(X_shape[0]);
-    constexpr uint M = 260u, GPR = 128u, WPR = 2048u;
+    constexpr uint M = 260u, GPR = 128u;
     uint tid = thread_position_in_threadgroup.x;
     uint m0 = threadgroup_position_in_grid.x * 64u;
     uint t0 = threadgroup_position_in_grid.y * 64u;
@@ -295,16 +338,8 @@ _Q4_HC_NAX_DN_Q8_SRC = """
         if (valid_r) {
             float4 vs = float4(float(scales[(ulong)row_idx * GPR + g]));
             float4 vb = float4(float(biases[(ulong)row_idx * GPR + g]));
-            const device uint4* wp = (const device uint4*)(wq + (ulong)row_idx * WPR + g * 16u + half_c * 8u);
-            uint4 p0 = wp[0], p1 = wp[1];
-            dst4[0] = bfloat4(fma(float4(as_type<uchar4>(p0.x)), vs, vb));
-            dst4[1] = bfloat4(fma(float4(as_type<uchar4>(p0.y)), vs, vb));
-            dst4[2] = bfloat4(fma(float4(as_type<uchar4>(p0.z)), vs, vb));
-            dst4[3] = bfloat4(fma(float4(as_type<uchar4>(p0.w)), vs, vb));
-            dst4[4] = bfloat4(fma(float4(as_type<uchar4>(p1.x)), vs, vb));
-            dst4[5] = bfloat4(fma(float4(as_type<uchar4>(p1.y)), vs, vb));
-            dst4[6] = bfloat4(fma(float4(as_type<uchar4>(p1.z)), vs, vb));
-            dst4[7] = bfloat4(fma(float4(as_type<uchar4>(p1.w)), vs, vb));
+            const uint off = ((row_idx * GPR + g) * 2u + half_c) * BITS;
+            q4_hc_unpack32<BITS>(wq + off, vs, vb, dst4);
         } else {
             #pragma unroll
             for (uint i = 0u; i < 8u; ++i) dst4[i] = bfloat4(0);
@@ -320,7 +355,7 @@ _Q4_HC_NAX_DN_Q8_SRC = """
         uint tok = t0 + uint(idx[0]), row = m0 + uint(idx[1]);
         if (tok < T_len && row < M) {
             float v = float(bfloat(cT[i])) * 0.25f;
-            float sig = 1.0f / (1.0f + metal::precise::exp(-v));
+            float sig = BITS == 6 ? float(q4_hc_sigmoid(v)) : 1.0f / (1.0f + metal::precise::exp(-v));
             if (row < 256u) {
                 mix_w[ulong(tok) * 256ul + row] = bfloat(v * sig);
             } else {
@@ -330,10 +365,10 @@ _Q4_HC_NAX_DN_Q8_SRC = """
     }
 """
 
-# Coalesced K=64 Metal 4 NAX Q8 HC up + sigmoid + mean4 (cUp.store -> coalesced bfloat4 h_norm reads, 0 [T, 8192] buffer).
-_Q4_HC_NAX_UP_MIX_Q8_SRC = """
+# Fuse the up projection, sigmoid and four-stream mean without a [T, 8192] intermediate.
+_Q4_HC_NAX_UP_MIX_SRC = """
     uint T_len = uint(mix_w_shape[0]);
-    constexpr uint H = 2048u, GPR = 4u, WPR = 64u;
+    constexpr uint H = 2048u, GPR = 4u;
     uint tid = thread_position_in_threadgroup.x;
     uint h0 = threadgroup_position_in_grid.x * 64u;
     uint t0 = threadgroup_position_in_grid.y * 64u;
@@ -364,9 +399,9 @@ _Q4_HC_NAX_UP_MIX_Q8_SRC = """
     // Each thread accumulates 8 tokens x 4 contiguous h dims in registers -> coalesced 128B reads of h_norm.
     const uint tok_g = tid >> 4u;       // 0..7 (8 tokens/pass, 8 passes = 64 tokens)
     const uint h_q = (tid & 15u) * 4u;  // 0, 4, ..., 60
-    float4 acc[8];
+    vec<ACC, 4> acc[8];
     #pragma unroll
-    for (uint p = 0u; p < 8u; ++p) acc[p] = float4(0.0f);
+    for (uint p = 0u; p < 8u; ++p) acc[p] = vec<ACC, 4>(0);
 
     for (uint c = 0u; c < 4u; ++c) {
         #pragma unroll
@@ -376,16 +411,8 @@ _Q4_HC_NAX_UP_MIX_Q8_SRC = """
             threadgroup bfloat4* dst4 = reinterpret_cast<threadgroup bfloat4*>(tg_w + local_row * 64u + half_c * 32u);
             float4 vs = float4(float(scales[(ulong)row_idx * GPR + g]));
             float4 vb = float4(float(biases[(ulong)row_idx * GPR + g]));
-            const device uint4* wp = (const device uint4*)(wq + (ulong)row_idx * WPR + g * 16u + half_c * 8u);
-            uint4 p0 = wp[0], p1 = wp[1];
-            dst4[0] = bfloat4(fma(float4(as_type<uchar4>(p0.x)), vs, vb));
-            dst4[1] = bfloat4(fma(float4(as_type<uchar4>(p0.y)), vs, vb));
-            dst4[2] = bfloat4(fma(float4(as_type<uchar4>(p0.z)), vs, vb));
-            dst4[3] = bfloat4(fma(float4(as_type<uchar4>(p0.w)), vs, vb));
-            dst4[4] = bfloat4(fma(float4(as_type<uchar4>(p1.x)), vs, vb));
-            dst4[5] = bfloat4(fma(float4(as_type<uchar4>(p1.y)), vs, vb));
-            dst4[6] = bfloat4(fma(float4(as_type<uchar4>(p1.z)), vs, vb));
-            dst4[7] = bfloat4(fma(float4(as_type<uchar4>(p1.w)), vs, vb));
+            const uint off = ((row_idx * GPR + g) * 2u + half_c) * BITS;
+            q4_hc_unpack32<BITS>(wq + off, vs, vb, dst4);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             auto xk = tX.slice<64, 64>(int(g * 64u), int(t0));
             op.run(xk, tW, cUp);
@@ -400,9 +427,13 @@ _Q4_HC_NAX_UP_MIX_Q8_SRC = """
             const uint tok = t0 + tl;
             if (tok < T_len) {
                 const float4 uv = float4(bfloat4(*(const threadgroup float4*)(tg_s + tl * 64u + h_q)));
-                const float4 wv = float4(1.0f) / (float4(1.0f) + metal::precise::exp(-uv));
-                const float4 hv = float4(*(const device bfloat4*)(h_norm + ulong(tok) * 8192ul + ulong(c) * H + h0 + h_q));
-                acc[p] = fma(wv, hv, acc[p]);
+                const bfloat4 hv = *(const device bfloat4*)(h_norm + ulong(tok) * 8192ul + ulong(c) * H + h0 + h_q);
+                if constexpr (BITS == 6) {
+                    acc[p] = q4_hc_add(acc[p], uv, hv);
+                } else {
+                    const float4 wv = float4(1.0f) / (float4(1.0f) + metal::precise::exp(-uv));
+                    acc[p] = fma(wv, float4(hv), acc[p]);
+                }
             }
         }
         if (c < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -413,7 +444,7 @@ _Q4_HC_NAX_UP_MIX_Q8_SRC = """
         const uint tl = p * 8u + tok_g;
         const uint tok = t0 + tl;
         if (tok < T_len) {
-            *(device bfloat4*)(mixed + ulong(tok) * H + h0 + h_q) = bfloat4(acc[p] * 0.25f);
+            *(device bfloat4*)(mixed + ulong(tok) * H + h0 + h_q) = bfloat4(acc[p] * ACC(0.25f));
         }
     }
 """
@@ -422,11 +453,11 @@ _Q4_HC_NAX_UP_MIX_Q8_SRC = """
 @lru_cache(maxsize=1)
 def _get_q4_hc_nax_dn_k():
     return mx.fast.metal_kernel(
-        name="qwen4_hc_nax_dn_k64_q8_8192",
+        name="qwen4_hc_nax_dn_k64_8192",
         input_names=["X", "wq", "scales", "biases"],
         output_names=["mix_w", "inj"],
-        header=_Q4_MPP_HDR,
-        source=_Q4_HC_NAX_DN_Q8_SRC,
+        header=_Q4_HC_NAX_HEADER,
+        source=_Q4_HC_NAX_DN_SRC,
         compile_options={"math_mode": "fast"},
     )
 
@@ -434,16 +465,16 @@ def _get_q4_hc_nax_dn_k():
 @lru_cache(maxsize=1)
 def _get_q4_hc_nax_up_mix_k():
     return mx.fast.metal_kernel(
-        name="qwen4_hc_nax_up_mix_coal_q8_2048",
+        name="qwen4_hc_nax_up_mix_coal_2048",
         input_names=["mix_w", "wq", "scales", "biases", "h_norm"],
         output_names=["mixed"],
-        header=_Q4_MPP_HDR,
-        source=_Q4_HC_NAX_UP_MIX_Q8_SRC,
+        header=_Q4_HC_NAX_HEADER,
+        source=_Q4_HC_NAX_UP_MIX_SRC,
         compile_options={"math_mode": "fast"},
     )
 
 
-def run_q4_hc_nax_q8(
+def run_q4_hc_nax(
     h_norm: mx.array,
     wq_d: mx.array,
     sc_d: mx.array,
@@ -451,14 +482,19 @@ def run_q4_hc_nax_q8(
     wq_u: mx.array,
     sc_u: mx.array,
     bi_u: mx.array,
+    *,
+    bits: int,
 ) -> tuple[mx.array, mx.array]:
-    """Fused 2-launch K=64 Metal 4 NAX Q8 hyper-connection (`dn+silu+inj` + coalesced `up+sigmoid+mean4`, zero `[T, 8192]` buffer)."""
+    """Fuse Q6 or Q8 hyper-connection projections in two Metal 4 launches."""
+    if bits not in (6, 8):
+        raise ValueError("HC NAX requires Q6 or Q8 weights")
     lead = h_norm.shape[:-1]
     t_len = int(h_norm.size // 8192)
     h2 = mx.contiguous(h_norm).reshape(t_len, 8192)
     gy = (t_len + 63) // 64
     mix_w, inj = _get_q4_hc_nax_dn_k()(
         inputs=[h2, wq_d, sc_d, bi_d],
+        template=[("BITS", bits)],
         grid=(5 * 128, gy, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(t_len, 256), (t_len, 4)],
@@ -466,12 +502,17 @@ def run_q4_hc_nax_q8(
     )
     mixed = _get_q4_hc_nax_up_mix_k()(
         inputs=[mix_w, wq_u, sc_u, bi_u, h2],
+        template=[("BITS", bits), ("ACC", mx.bfloat16 if bits == 6 else mx.float32)],
         grid=(32 * 128, gy, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(t_len, 2048)],
         output_dtypes=[mx.bfloat16],
     )[0]
     return mixed.reshape(*lead, 2048), inj.reshape(*lead, 4)
+
+
+def run_q4_hc_nax_q8(h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u):
+    return run_q4_hc_nax(h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u, bits=8)
 
 
 def _unpack_kv(parts: list[mx.array] | tuple, bits: int) -> mx.array:
@@ -504,6 +545,7 @@ def _select_qsa_indices(
     budget: int,
     use_fused_score: bool,
     allow_argpartition: bool,
+    for_union: bool = False,
 ) -> tuple[mx.array, mx.array]:
     """Return group IDs and causal counts, or expand them to token IDs and a mask with offsets."""
     counts = mx.arange(start + t + 1, start + t + n + 1)[None, :, None]
@@ -544,6 +586,10 @@ def _select_qsa_indices(
                         output_dtypes=[mx.float32, mx.float32],
                     )
                     if bw_val > 0:
+                        # The paired SDPA kernel sorts the union by ID. It only needs the
+                        # exact set of groups, so avoid sorting two wide rows by score.
+                        if for_union and offsets is None and keep == 512 and width <= 65536 and bw_val in (4, 8, 16):
+                            return select_group_ids(scores, bmax_out, bw_val), counts
                         bmax = bmax_out
                         bmax_bw = bw_val
                 else:
@@ -739,7 +785,7 @@ def _qsa_sparse_sdpa_fast(
             group_ids, counts = _select_qsa_indices(
                 iq, groups_c, keys_f32_t, None,
                 b=1, t=t, n=n, length=length, start=start, end=end, gs=gs, budget=budget,
-                use_fused_score=use_fused_score, allow_argpartition=True,
+                use_fused_score=use_fused_score, allow_argpartition=True, for_union=True,
             )
             cur_keep = int(group_ids.shape[-1])
             if gids_parts and cur_keep != slab_keep:
@@ -1278,5 +1324,6 @@ __all__ = [
     "_run_q4_gdn_chunk_nax",
     "_unpack_kv",
     "build_qwen4_tree_plan",
+    "run_q4_hc_nax",
     "run_q4_hc_nax_q8",
 ]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -148,6 +149,7 @@ def test_env_toggles(monkeypatch):
         "LAMQ_M5_DRAFT_VOCAB",
         "LAMQ_M5_DRAFT_HEAD_Q6",
         "LAMQ_M5_GPU_EMBED_ROWS",
+        "LAMQ_M5_MMAP_EMBED",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -155,10 +157,17 @@ def test_env_toggles(monkeypatch):
     assert repack_lm_head_bits("lm6") == 0
     assert default_draft_vocab() == 65536
     assert draft_head_repack_enabled() is False
+    expected_low_rows = 32768 if sys.platform == "darwin" else 16384
+    assert default_gpu_embed_rows(ram_bytes=24 * 1024**3) == expected_low_rows
+    assert default_gpu_embed_rows(ram_bytes=28 * 1024**3) == expected_low_rows
+    assert default_gpu_embed_rows(ram_bytes=32 * 1024**3) == 65536
+    assert default_gpu_embed_rows(vocab_size=4096, ram_bytes=64 * 1024**3) == 4096
+
+    monkeypatch.setenv("LAMQ_M5_MMAP_EMBED", "0")
     assert default_gpu_embed_rows(ram_bytes=24 * 1024**3) == 16384
     assert default_gpu_embed_rows(ram_bytes=28 * 1024**3) == 16384
     assert default_gpu_embed_rows(ram_bytes=32 * 1024**3) == 65536
-    assert default_gpu_embed_rows(vocab_size=4096, ram_bytes=64 * 1024**3) == 4096
+    monkeypatch.delenv("LAMQ_M5_MMAP_EMBED", raising=False)
 
     monkeypatch.setenv("LAMQ_M5_REPACK", "0")
     assert repack_enabled() is False
@@ -412,7 +421,7 @@ def test_draft_head_exact_prefix_slice_and_optional_q6():
     assert _max_abs(head_rep.draft_logits(h), head_rep.full_logits(h)[..., :shortlist]) == 0.0
 
 
-def test_hot_embed_cache_bit_exact_and_fallback(tmp_path):
+def test_hot_embed_cache_bit_exact_and_fallback(tmp_path, monkeypatch):
     rng = np.random.default_rng(42)
     vocab, dim, num_rows = 200, 128, 64
     raw_u16 = rng.integers(0, 65536, size=(vocab, dim), dtype=np.uint16)
@@ -423,8 +432,11 @@ def test_hot_embed_cache_bit_exact_and_fallback(tmp_path):
 
     fd = os.open(embed_path, os.O_RDONLY)
     try:
+        # 1. Explicit non-mmap MLX table mode (LAMQ_M5_MMAP_EMBED=0).
+        monkeypatch.setenv("LAMQ_M5_MMAP_EMBED", "0")
         cache = HotEmbedCache(fd, vocab, dim, num_rows)
         assert cache.num_rows == num_rows
+        assert cache.is_mmap is False
         assert cache.table is not None
         assert cache.table.shape == (num_rows, dim)
         assert cache.table.dtype == mx.bfloat16
@@ -458,8 +470,58 @@ def test_hot_embed_cache_bit_exact_and_fallback(tmp_path):
         assert len(fallback_calls) == 1
         assert np.array_equal(np.asarray(miss.view(mx.uint16)), raw_u16[[1, 150]].reshape(1, 2, dim))
 
+        # 2. Clean-mmap mode (default on macOS): 0 MB MLX allocation, page-aligned gpu_ptr_view, bit-exact lookup.
+        monkeypatch.delenv("LAMQ_M5_MMAP_EMBED", raising=False)
+        mm_cache = HotEmbedCache(fd, vocab, dim, num_rows)
+        if sys.platform == "darwin":
+            assert mm_cache.is_mmap is True
+            assert mm_cache.table is None
+            assert mm_cache.nbytes == 0
+            pv = mm_cache.gpu_ptr_view()
+            assert pv.ptr != 0
+            assert pv.ptr % 16384 == 0
+            assert pv.nbytes == ((num_rows * dim * 2 + 16383) & ~16383)
+            assert mm_cache.in_cache(0) is True
+            assert mm_cache.in_cache(num_rows - 1) is True
+            assert mm_cache.in_cache(num_rows) is False
+
+            got_mm = mm_cache.lookup_gpu(ids).view(mx.uint16)
+            mx.eval(got_mm)
+            assert np.array_equal(np.asarray(got_mm), raw_u16[[0, 17, 63]].reshape(1, 3, dim))
+
+            all_mm = mm_cache.lookup_all([[0, 63, 199]]).view(mx.uint16)
+            mx.eval(all_mm)
+            assert np.array_equal(np.asarray(all_mm), raw_u16[[0, 63, 199]].reshape(1, 3, dim))
+
+            fallback_calls.clear()
+            hit_mm = mm_cache.lookup_or_fallback([[1, 2, 63]], fallback)
+            mx.eval(hit_mm)
+            assert fallback_calls == []
+            assert np.array_equal(np.asarray(hit_mm.view(mx.uint16)), raw_u16[[1, 2, 63]].reshape(1, 3, dim))
+
+            miss_mm = mm_cache.lookup_or_fallback([[1, 150]], fallback)
+            mx.eval(miss_mm)
+            assert len(fallback_calls) == 1
+            assert np.array_equal(np.asarray(miss_mm.view(mx.uint16)), raw_u16[[1, 150]].reshape(1, 2, dim))
+
+            # M5RuntimeMLX.embed() slices clean-mmap directly without touching _embeddings CPU dict.
+            from types import SimpleNamespace
+            from runtime_mlx.mistral5.model import M5RuntimeMLX
+
+            rt = object.__new__(M5RuntimeMLX)
+            rt.config = SimpleNamespace(dim=dim, vocab_size=vocab)
+            rt.hot_embed = mm_cache
+            rt._embeddings = {}
+            rt.fd = fd
+            got_rt = rt.embed([[0, 63, 150, 199]]).view(mx.uint16)
+            mx.eval(got_rt)
+            assert np.array_equal(np.asarray(got_rt), raw_u16[[0, 63, 150, 199]].reshape(1, 4, dim))
+            assert rt._embeddings == {}
+            mm_cache.close()
+
         disabled = HotEmbedCache(fd, vocab, dim, 0)
         assert disabled.table is None
+        assert disabled.is_mmap is False
         assert disabled.nbytes == 0
         assert disabled.in_cache(0) is False
     finally:

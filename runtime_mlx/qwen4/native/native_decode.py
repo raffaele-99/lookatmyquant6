@@ -10,6 +10,7 @@ import ctypes
 import hashlib
 import os
 import weakref
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +18,7 @@ import mlx.core as mx
 import numpy as np
 
 from ...common.dense_stage import _has_mpp, _is_m4, emit_dense_stage_metal_source
+from ...common.metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
 from ...common.moe_stage import emit_moe_plan_metal_source, emit_unified_moe_metal_source
 from ...common.native_metal import (
     NATIVE_METAL_DIR,
@@ -91,6 +93,7 @@ class Q4MoESideDesc(ctypes.Structure):
         ("kname_t1", ctypes.c_char_p),
         ("kname_grp", ctypes.c_char_p),
         ("kname_plan", ctypes.c_char_p),
+        ("file_backed", ctypes.c_uint32),
     ]
 
 
@@ -305,6 +308,55 @@ class Q4CacheDesc(ctypes.Structure):
 Q4_PLE_FILL_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
 
 
+class _ForwardStamp(ctypes.Structure):
+    _fields_ = [("stage", ctypes.c_char_p), ("ticks", ctypes.c_uint64)]
+
+
+class _ForwardProfile(ctypes.Structure):
+    _fields_ = [
+        ("frequency", ctypes.c_uint64),
+        ("count", ctypes.c_uint32),
+        ("detailed", ctypes.c_uint32),
+        ("replay_delta", ctypes.c_uint32),
+        ("candidates", ctypes.c_uint32),
+        ("overflow", ctypes.c_uint32),
+        ("survivors", ctypes.c_uint32 * 16),
+        ("routed_layers", ctypes.c_uint32),
+        ("units", ctypes.c_uint32 * 12),
+        ("stamps", _ForwardStamp * 1024),
+    ]
+
+    def stages_ms(self) -> dict[str, float]:
+        stages: dict[str, float] = {}
+        if self.frequency and 1 < self.count <= len(self.stamps):
+            for i in range(1, self.count):
+                stamp = self.stamps[i]
+                name = stamp.stage.decode("ascii")
+                stages[name] = stages.get(name, 0.0) + stamp.ticks * 1000.0 / self.frequency
+        return stages
+
+    def summary(self, args: "Q4ForwardArgs") -> dict[str, Any]:
+        stages = self.stages_ms()
+        rows = 1 if args.logits_mode == 1 else args.T
+        # One unit reads one expert side for 1-4 slots. Account for codes
+        # and FP16 row scales. Actual DRAM traffic depends on cache reuse.
+        units = {
+            name: list(self.units[i * 3:i * 3 + 3])
+            for i, name in enumerate(("gu_single", "dn_single", "gu_group", "dn_group"))
+        }
+        weight_bytes = sum(
+            (self.units[i] + self.units[i + 6]) * m * (n * (2 + i % 3) // 8 + 2)
+            for i, (m, n) in enumerate([(1024, 2048)] * 3 + [(2048, 512)] * 3)
+        )
+        return {
+            "T": args.T, "top_k": args.sample_top_k, "pending": args.gdn_n_pending,
+            "replay_delta": bool(self.replay_delta), "candidates": self.candidates,
+            "survivors": list(self.survivors[:rows]), "overflow": bool(self.overflow),
+            "routed_layers": self.routed_layers, "units_rtr234": units, "expert_weight_bytes": weight_bytes,
+            "gpu_ms": sum(stages.values()) if stages else None, "stages_ms": stages,
+        }
+
+
 class Q4ForwardArgs(ctypes.Structure):
     _fields_ = [
         ("T", ctypes.c_uint32),
@@ -325,12 +377,11 @@ class Q4ForwardArgs(ctypes.Structure):
         ("aux_capture_final", ctypes.c_uint32),
         ("aux_out", LamqPtrView),
         ("tree_mode", ctypes.c_uint32),
-        ("tree_depths_packed", ctypes.c_uint32),
-        ("tree_anc_lo", ctypes.c_uint32),
-        ("tree_anc_hi", ctypes.c_uint32),
-        ("tree_parents", ctypes.c_int32 * 8),
-        ("tree_child_counts", ctypes.c_uint32 * 8),
-        ("tree_gdn_anc", ctypes.c_int32 * 24),
+        ("tree_depths_packed", ctypes.c_uint32 * 2),
+        ("tree_anc", ctypes.c_uint32 * 8),
+        ("tree_parents", ctypes.c_int32 * 16),
+        ("tree_child_counts", ctypes.c_uint32 * 16),
+        ("tree_gdn_anc", ctypes.c_int32 * 48),
         ("argmax_out", ctypes.c_uint32 * 16),
         ("sample_mode", ctypes.c_uint32),
         ("sample_top_k", ctypes.c_uint32),
@@ -351,6 +402,7 @@ class Q4ForwardArgs(ctypes.Structure):
         ("gdn_n_pending", ctypes.c_uint32),
         ("gdn_pend_slots", ctypes.c_uint8 * 16),
         ("gdn_defer_write", ctypes.c_uint32),
+        ("profile", ctypes.POINTER(_ForwardProfile)),
     ]
 
 
@@ -419,12 +471,13 @@ class Q4MTPArgs(ctypes.Structure):
         ("sample_tok_out", ctypes.c_uint32 * 16),
         ("sample_prob_out", ctypes.c_float * 16),
         ("sample_q_cnt_out", ctypes.c_uint32 * 16),
+        ("chain_steps_out", ctypes.c_uint32),
         ("tree_mode", ctypes.c_uint32),
         ("tree_base_pos", ctypes.c_uint32),
         ("tree_total_nodes", ctypes.c_uint32),
-        ("tree_depths_packed", ctypes.c_uint32),
-        ("tree_anc_lo", ctypes.c_uint32),
-        ("tree_anc_hi", ctypes.c_uint32),
+        ("tree_depths_packed", ctypes.c_uint32 * 2),
+        ("tree_anc", ctypes.c_uint32 * 8),
+        ("profile", ctypes.POINTER(_ForwardProfile)),
     ]
 
 
@@ -448,6 +501,19 @@ class Q4MTPSyncArgs(ctypes.Structure):
         ("upd_h_wide", LamqPtrView),
         ("defer_gdn", ctypes.c_uint32),
         ("gdn_write_off", ctypes.c_uint32),
+    ]
+
+
+class Q4MTPChainGateCfg(ctypes.Structure):
+    _fields_ = [
+        ("enabled", ctypes.c_uint32),
+        ("use_cal_samp", ctypes.c_uint32),
+        ("n_eos", ctypes.c_uint32),
+        ("eos_ids", ctypes.c_uint32 * 8),
+        ("ema_step_acc", ctypes.c_float),
+        ("cal", ctypes.c_float),
+        ("tau_step", ctypes.c_float * 16),
+        ("rho_next", ctypes.c_float * 16),
     ]
 
 
@@ -547,6 +613,41 @@ class Q4DF2SyncProposeArgs(ctypes.Structure):
 _Q4_LIB: ctypes.CDLL | None = None
 
 
+class _DLTensorHeader(ctypes.Structure):
+    # The unversioned DLPack capsule starts with DLTensor.data and DLDevice.
+    _fields_ = [("data", ctypes.c_void_p), ("device_type", ctypes.c_int), ("device_id", ctypes.c_int)]
+
+
+_capsule_tensor = ctypes.PYFUNCTYPE(ctypes.POINTER(_DLTensorHeader), ctypes.py_object, ctypes.c_char_p)(
+    ("PyCapsule_GetPointer", ctypes.pythonapi)
+)
+
+
+@lru_cache(maxsize=1)
+def _mlx_queue_reader():
+    """Build against the installed MLX wheel, falling back to MLX-only residency on older wheels."""
+    root = Path(mx.__file__).resolve().parent
+    inc = root / "include"
+    metal_device = inc / "mlx/backend/metal/device.h"
+    if not metal_device.is_file() or not (inc / "metal_cpp").is_dir():
+        return None
+    try:
+        path = compile_objc_dylib(
+            "qwen4_prefill", [QWEN4_NATIVE_DIR / "qwen4_prefill.mm"],
+            headers=[metal_device, inc / "mlx/version.h", inc / "mlx/stream.h"],
+            include_dirs=[inc, inc / "metal_cpp"],
+            extra_flags=["-DNDEBUG", f"-L{root / 'lib'}", "-lmlx"],
+        )
+        if path is None:
+            return None
+        read_queue = ctypes.CDLL(str(path)).q4_mlx_command_queue
+    except (AttributeError, OSError, RuntimeError):
+        return None
+    read_queue.argtypes = []
+    read_queue.restype = ctypes.c_void_p
+    return read_queue
+
+
 def _load_q4_metal_lib() -> ctypes.CDLL | None:
     global _Q4_LIB
     if _Q4_LIB is not None:
@@ -622,6 +723,10 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_last_gpu_ms.restype = ctypes.c_double
     lib.q4_engine_scratch_bytes.argtypes = [vp]
     lib.q4_engine_scratch_bytes.restype = ctypes.c_uint64
+    lib.q4_engine_test_qsa_score.argtypes = [
+        vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, LamqPtrView, LamqPtrView, LamqPtrView, LamqPtrView,
+    ]
+    lib.q4_engine_test_qsa_score.restype = ctypes.c_int
     lib.q4_engine_test_topk.argtypes = [vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, LamqPtrView, LamqPtrView]
     lib.q4_engine_test_topk.restype = ctypes.c_int
     lib.q4_engine_profile_stages.argtypes = [
@@ -630,6 +735,8 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_profile_stages.restype = ctypes.c_int
     lib.q4_engine_bind_mtp.argtypes = [vp, ctypes.POINTER(Q4MTPDesc)]
     lib.q4_engine_bind_mtp.restype = ctypes.c_int
+    lib.q4_engine_set_mtp_prompt_tail_cands.argtypes = [vp, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32]
+    lib.q4_engine_set_mtp_prompt_tail_cands.restype = ctypes.c_int
     lib.q4_engine_mtp_forward.argtypes = [vp, ctypes.POINTER(Q4MTPCacheDesc), ctypes.POINTER(Q4MTPArgs)]
     lib.q4_engine_mtp_forward.restype = ctypes.c_int
     lib.q4_engine_mtp_sync.argtypes = [
@@ -655,6 +762,18 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
         ctypes.POINTER(ctypes.c_uint32),
     ]
     lib.q4_engine_mtp_chain_sample.restype = ctypes.c_int
+    lib.q4_engine_mtp_chain_sample_ex.argtypes = [
+        vp,
+        ctypes.POINTER(Q4CacheDesc),
+        ctypes.POINTER(Q4MTPCacheDesc),
+        ctypes.POINTER(Q4MTPSyncArgs),
+        ctypes.POINTER(Q4MTPArgs),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(Q4MTPChainGateCfg),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.q4_engine_mtp_chain_sample_ex.restype = ctypes.c_int
     lib.q4_engine_mtp_mixed_ptr.argtypes = [vp]
     lib.q4_engine_mtp_mixed_ptr.restype = vp
     lib.q4_engine_mtp_h_ptr.argtypes = [vp]
@@ -671,8 +790,16 @@ def _load_q4_metal_lib() -> ctypes.CDLL | None:
     lib.q4_engine_df2_sync_propose.restype = ctypes.c_int
     lib.q4_engine_clear_dynamic_maps.argtypes = [vp]
     lib.q4_engine_clear_dynamic_maps.restype = None
+    lib.q4_engine_register_cache_buffer.argtypes = [vp, LamqPtrView, vp]
+    lib.q4_engine_register_cache_buffer.restype = ctypes.c_int
     lib.q4_engine_suspend_residency.argtypes = [vp]
     lib.q4_engine_suspend_residency.restype = None
+    lib.q4_engine_set_prefill_queue.argtypes = [vp, vp]
+    lib.q4_engine_set_prefill_queue.restype = ctypes.c_int
+    lib.q4_engine_unbind_mtp.argtypes = [vp]
+    lib.q4_engine_unbind_mtp.restype = None
+    lib.q4_engine_set_embed_residency.argtypes = [vp, ctypes.c_uint32]
+    lib.q4_engine_set_embed_residency.restype = ctypes.c_int
     lib.q4_engine_sample_io_logits.argtypes = [
         vp,
         ctypes.POINTER(LamqSampleCfg),
@@ -899,6 +1026,7 @@ class Qwen4NativeEngine:
         self.lib = _load_q4_metal_lib()
         if self.lib is None:
             raise RuntimeError("Native Metal 4 library unavailable")
+        self._pair_tables: dict[tuple[int, int], mx.array] = {}
         self._keep_alive: list[Any] = []
         self._mtp_keep_alive: list[Any] = []
         self._df2_keep_alive: list[Any] = []
@@ -916,10 +1044,17 @@ class Qwen4NativeEngine:
         self._split_pool_dirty: bool = False
         self._bound_pool_gens: list[int] = []
         self._split_router_keep: list[Any] = []
+        self._profile_forward = False
+        self._profile_detailed = False
+        self.last_forward_profile: dict[str, Any] | None = None
+        self.last_mtp_stages_ms: dict[str, float] | None = None
         self._full_lm_bound: bool = True
-        self._mtp_bound_id: int = 0
         self._mtp_draft_v: int = 0
         self._mtp_rotary: Any = None
+        self._mtp_prompt_cands_key: tuple[int, int] | None = None
+        self.has_mtp_chain_gate: bool = (
+            os.environ.get("LAMQ_QWEN4_MTP_CHAIN_GATE", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
         self._df2_bound_id: int = 0
         self._s_alt_pool: dict[int, mx.array] | None = None  # engine-wide reusable GDN rollback double-buffer!
         self._logits_bufs: dict[int, mx.array] = {}
@@ -973,6 +1108,8 @@ class Qwen4NativeEngine:
         if self._handle and self.lib is not None:
             self.lib.q4_engine_destroy(self._handle)
             self._handle = 0
+            self._keep_alive.clear()
+            self._mtp_keep_alive.clear()
 
     def __del__(self) -> None:
         self.close()
@@ -1010,6 +1147,30 @@ class Qwen4NativeEngine:
         self._last_df2_key = None
         self._last_rope_key = None
 
+    def set_prefill_queue(self, active: bool) -> bool:
+        """Attach clean slabs to the active MLX queue for the duration of a long prefill."""
+        if not self._handle:
+            return False
+        queue = None
+        if active:
+            reader = _mlx_queue_reader()
+            if reader is None:
+                return False
+            mx.synchronize()
+            queue = reader()
+        return bool(self.lib.q4_engine_set_prefill_queue(self._handle, queue))
+
+    def prepare_embeddings(self, capacity: int) -> None:
+        """Avoid pinning the entire mapped BF16 table beside a large KV cache."""
+        if not self._auto_mmap_embed:
+            return
+        enabled = capacity < 131072
+        if enabled == self.has_gpu_embed:
+            return
+        if self.lib.q4_engine_set_embed_residency(self._handle, int(enabled)) != 0:
+            raise RuntimeError("Failed to change Qwen4 embedding residency")
+        self.has_gpu_embed = enabled
+
     def flush_deferred_gdn(self, cache: "Qwen4CacheMLX | None" = None) -> None:
         """Materialise deferred register-replayed GDN steps (linear or tree) into `gdn_rec`."""
         target = cache if cache is not None else self._gdn_pending_cache
@@ -1038,25 +1199,35 @@ class Qwen4NativeEngine:
         if self._gdn_pending_cache is not None and self._gdn_pending_cache is not cache:
             self.flush_deferred_gdn(self._gdn_pending_cache)
 
-    def _pack_gdn_pending(self, cache: "Qwen4CacheMLX", *, for_tree: bool = False) -> tuple[int, int, ctypes.Array]:
-        """Return `(write_off, n_pending, pend_slots_u8_16)` for 2-half ping-pong deferred GDN."""
+    def _pack_gdn_pending(
+        self, cache: "Qwen4CacheMLX", *, for_tree: bool = False, append_rows: int = 0,
+    ) -> tuple[int, int, ctypes.Array]:
+        """Pack the accepted slots and find space for the next verification block."""
         self._flush_other_pending_gdn(cache)
         slots = list(getattr(cache, "_gdn_pending_slots", ()))
-        if for_tree and (
-            len(slots) > 8
-            or any(int(s) >= 16 for s in slots)
-            or (int(getattr(cache, "_gdn_write_half", 0)) & 1) != 0
-        ):
-            if slots:
-                self.flush_deferred_gdn(cache)
-                slots = []
-            cache._gdn_write_half = 0
+        if len(slots) > 16 or any(not 0 <= int(s) < 32 for s in slots):
+            raise ValueError("Invalid deferred GDN history slots")
         n_pend = len(slots)
         pend_arr = (ctypes.c_uint8 * 16)()
         for i, sl in enumerate(slots):
             pend_arr[i] = int(sl) & 0xFF
         write_half = int(getattr(cache, "_gdn_write_half", 0)) & 1
+        # Replaying a short prefix costs less than writing 30 full FP32 states.
+        # Append only to a contiguous prefix. A tree can leave gaps in either half.
+        if not for_tree and append_rows and 0 < n_pend <= 5 and n_pend + append_rows <= 16:
+            base = (1 - write_half) * 16
+            if slots == list(range(base, base + n_pend)):
+                return base + n_pend, n_pend, pend_arr
         return write_half * 16, n_pend, pend_arr
+
+    def _defer_gdn_prefix(self, cache: "Qwen4CacheMLX", woff: int, n_keep: int) -> None:
+        """Retain earlier accepted rows and the accepted part of this linear block."""
+        base = woff & ~15
+        cache._gdn_pending_slots = list(range(base, woff + n_keep))
+        cache._gdn_pending = len(cache._gdn_pending_slots)
+        cache._gdn_write_half = 1 - (base // 16)
+        cache._gdn_flush_fn = lambda c=cache: self.flush_deferred_gdn(c)
+        self._gdn_pending_cache = cache
 
     def unbind_dflash2(self) -> None:
         """Release retained Python references to DFlash2 weights and dynamic buffers."""
@@ -1089,6 +1260,27 @@ class Qwen4NativeEngine:
             and (6 not in fids_set or int(side._lut_args[6].size) == 4096)
         )
 
+    def _decode_lut(self, mask: int, fid: int, src: mx.array) -> mx.array:
+        if fid not in (5, 6) or not (mask & (1 << (fid - 4))):
+            return src
+        key = (fid, id(src))
+        if key not in self._pair_tables:
+            # Two adjacent 12-bit states share the middle 13 bits of their
+            # packed window. Store the possible outer bits in one vector.
+            values = np.asarray(src, dtype=np.float16)
+            j = np.arange(8192, dtype=np.int32)
+            if fid == 5:
+                base = values.reshape(-1, 2)[:4096, 1]
+                left = [base[(j >> 2) | (b << 11)] for b in range(2)]
+            else:
+                base = values.reshape(4096)
+                left = [base[(j >> 3) | (b << 10)] for b in range(4)]
+            right = [base[((j << 1) | b) & 4095] for b in range(2)]
+            cols = left + right + ([] if fid == 5 else right)
+            self._pair_tables[key] = mx.array(np.stack(cols, axis=1))
+            self._keep_alive.append(src)
+        return self._pair_tables[key]
+
     def _build_moe_side_desc(self, side: Any, *, need_plan: bool, keep_alive: list[Any] | None = None) -> Q4MoESideDesc:
         mpp = _has_mpp()
         m4 = _is_m4()
@@ -1104,18 +1296,29 @@ class Qwen4NativeEngine:
 
         luts_arr = (LamqPtrView * 7)()
         for i, lt in enumerate(side._lut_args):
-            c = mx.contiguous(lt)
+            c = mx.contiguous(self._decode_lut(f456_mask, i, lt))
             mx.eval(c)
             ka_dst.append(c)
             luts_arr[i] = mx_ptr_view(c)
 
-        mx.eval(side.codes, side.scales, side.exp_fid, side._kern_fid, side.exp_code_off, side.exp_scale_off)
-        ka_dst.extend([side.codes, side.scales, side.exp_fid, side._kern_fid, side.exp_code_off, side.exp_scale_off])
+        metadata = (side.exp_fid, side._kern_fid, side.exp_code_off, side.exp_scale_off)
+        mx.eval(*metadata)
+        ka_dst.extend(metadata)
+        file_backed = hasattr(side, "native_views")
+        if file_backed:
+            codes, scales = side.native_views()
+            code_view = LamqPtrView(codes.ctypes.data, codes.nbytes)
+            scale_view = LamqPtrView(scales.ctypes.data, scales.nbytes)
+        else:
+            codes, scales = side.codes, side.scales
+            mx.eval(codes, scales)
+            code_view, scale_view = mx_ptr_view(codes), mx_ptr_view(scales)
+        ka_dst.extend((codes, scales))
 
         if f456_mask != 0:
             return Q4MoESideDesc(
-                mx_ptr_view(side.codes),
-                mx_ptr_view(side.scales),
+                code_view,
+                scale_view,
                 mx_ptr_view(side.exp_fid),
                 mx_ptr_view(side._kern_fid),
                 mx_ptr_view(side.exp_code_off),
@@ -1125,7 +1328,7 @@ class Qwen4NativeEngine:
                 int(side.n_cols),
                 4, 128, 4, 128, 64,
                 int(f456_mask),
-                None, None, None,
+                None, None, None, file_backed,
             )
 
         # Fallback: exact UnifiedMoESide kernel for periodic / legacy / synthetic formats!
@@ -1176,8 +1379,8 @@ class Qwen4NativeEngine:
             self._compile_extra(name_p, src_p)
 
         return Q4MoESideDesc(
-            mx_ptr_view(side.codes),
-            mx_ptr_view(side.scales),
+            code_view,
+            scale_view,
             mx_ptr_view(side.exp_fid),
             mx_ptr_view(side._kern_fid),
             mx_ptr_view(side.exp_code_off),
@@ -1194,6 +1397,7 @@ class Qwen4NativeEngine:
             self._keep_str(name_t1),
             self._keep_str(name_g),
             self._keep_str(name_p) if name_p else None,
+            file_backed,
         )
 
     def _build_split_layer_desc(
@@ -1211,12 +1415,12 @@ class Qwen4NativeEngine:
         sd.gu_f456_mask = _f456_mask(sp.gu.fids)
         sd.dn_f456_mask = _f456_mask(sp.dn.fids)
         for idx_l, lt in enumerate(getattr(sp.gu, "decode_tables", sp.gu.tables)):
-            c = mx.contiguous(lt)
+            c = mx.contiguous(self._decode_lut(sd.gu_f456_mask, idx_l, lt))
             mx.eval(c)
             keep_alive.append(c)
             sd.gu_luts[idx_l] = mx_ptr_view(c)
         for idx_l, lt in enumerate(getattr(sp.dn, "decode_tables", sp.dn.tables)):
-            c = mx.contiguous(lt)
+            c = mx.contiguous(self._decode_lut(sd.dn_f456_mask, idx_l, lt))
             mx.eval(c)
             keep_alive.append(c)
             sd.dn_luts[idx_l] = mx_ptr_view(c)
@@ -1489,11 +1693,30 @@ class Qwen4NativeEngine:
         if self._has_dyn_pool:
             self._split_pool_dirty = True
 
+    def set_forward_profile(self, enabled: bool = True, *, detailed: bool = False) -> None:
+        """Collect resident Metal 4 timestamps in last_forward_profile. Disable during throughput measurements.
+
+        Detailed profiling also records single-step sampled MTP timings in last_mtp_stages_ms.
+        Timings include certificate recovery and the gaps between linked command buffers.
+        """
+        if enabled and self._is_split:
+            raise ValueError("Forward timestamps require resident experts")
+        self._profile_forward = enabled
+        self._profile_detailed = detailed
+        self.last_forward_profile = None
+        self.last_mtp_stages_ms = None
+
     def _run_forward(self, cdesc: Q4CacheDesc, fargs: Q4ForwardArgs) -> int:
         self._prepare_split_forward(fargs)
+        if self._profile_forward:
+            profile = _ForwardProfile(detailed=int(self._profile_detailed))
+            fargs.profile = ctypes.pointer(profile)
+            self.last_forward_profile = None
         rc = self.lib.q4_engine_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(fargs))
         if rc == 0:
             self._finish_split_forward(fargs)
+            if self._profile_forward:
+                self.last_forward_profile = profile.summary(fargs)
         return rc
 
     def _bind(self, model: "Qwen4MLXModel") -> None:
@@ -1779,6 +2002,11 @@ class Qwen4NativeEngine:
                 ka.append(er)
                 rows_view = mx_ptr_view(er)
         self.has_gpu_embed = bool(has_gpu_embed)
+        self._auto_mmap_embed = (
+            self.has_gpu_embed and model.embed._gpu_dense is None
+            and "LAMQ_QWEN4_MMAP_GPU_EMBED" not in os.environ
+            and 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES
+        )
 
         mdesc = Q4ModelDesc(
             n_layers,
@@ -1798,6 +2026,23 @@ class Qwen4NativeEngine:
         if rc != 0:
             raise RuntimeError(f"q4_engine_bind_model failed (rc={rc})")
 
+    def _register_cache_buffers(self, cache: "Qwen4CacheMLX") -> int:
+        """Share large MLX KV buffers with Metal without creating a second mapping."""
+        registered = 0
+        for buffers in (cache.k_cache, cache.v_cache, cache.qsa_k_cmp, cache.k_scale, cache.v_scale, cache.k_bias, cache.v_bias):
+            for arr in buffers.values():
+                if arr is None or arr.nbytes < 1 << 20:
+                    continue
+                try:
+                    # kDLMetal exports an MTLBuffer. Keep the capsule alive through registration.
+                    capsule = arr.__dlpack__(dl_device=(8, 0), copy=False)
+                    header = _capsule_tensor(capsule, b"dltensor").contents
+                except (AttributeError, BufferError, TypeError, ValueError, RuntimeError):
+                    return registered  # Older MLX wheels can still wrap the CPU pointer.
+                if header.device_type == 8:
+                    registered += self.lib.q4_engine_register_cache_buffer(self._handle, mx_ptr_view(arr), header.data)
+        return registered
+
     def _ensure_cache_ready(self, cache: "Qwen4CacheMLX", end_pos: int, record_hist: bool) -> dict[int, mx.array] | None:
         """Ensure all cache buffers exist, have capacity, are evaluated, and are uniquely owned for in-place Metal writes."""
         # O(1) steady-state fast path: skips 40-layer loop, ensure_capacity, and _ensure_rope every decode step!
@@ -1813,6 +2058,7 @@ class Qwen4NativeEngine:
             return self._s_alt_pool if record_hist else None
 
         cache.ensure_capacity(end_pos, batch_size=1)
+        self.prepare_embeddings(cache.cap)
         self.model._ensure_rope(end_pos)
         self._sync_dynamic_key("_last_rope_key", (id(self.model), getattr(self.model, "_rope_gen", int(self.model.cos_table.shape[0]))))
         cfg = self.model.config
@@ -1911,6 +2157,8 @@ class Qwen4NativeEngine:
         if reallocated:
             cache._alloc_gen = getattr(cache, "_alloc_gen", 0) + 1
         self._sync_dynamic_key("_last_cache_key", (getattr(cache, "_cache_uid", id(cache)), getattr(cache, "_alloc_gen", 0)))
+        if cache.cap >= 32768:
+            self._register_cache_buffers(cache)
         cache._native_owned = True
         cache._native_aliased = False
 
@@ -2310,6 +2558,9 @@ class Qwen4NativeEngine:
             raise RuntimeError(f"q4_engine_forward failed (rc={rc})")
 
         cache.seen_tokens = end_pos
+        # The general forward always records in the first half.
+        cache._gdn_last_write_off = 0
+        cache._gdn_last_deferred_write = False
         if record_hist and s_alt is not None:
             for li in list(s_alt.keys()):
                 cache.gdn_rec[li], s_alt[li] = s_alt[li], cache.gdn_rec[li]
@@ -2478,7 +2729,7 @@ class Qwen4NativeEngine:
         cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
         tok_arr = (ctypes.c_int32 * 16)()
         tok_arr[0] = int(tok_id)
-        use_1cb = bool(self._has_cert4p1 and 1 <= int(top_k) <= 64 and float(temp) > 0.0)
+        use_1cb = 1 <= int(top_k) <= 64 and float(temp) > 0.0
         fargs = Q4ForwardArgs(
             1, start_pos, 0, 2, use_x_emb, 0, tok_arr,
             ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
@@ -2549,13 +2800,17 @@ class Qwen4NativeEngine:
         prefetched_ple=None,
         defer_gdn_write: bool = False,
     ) -> tuple[list[int], int, mx.array | None]:
-        """Pure Metal 4 sampled verification (`T=1..8`): 1-CB target forward + exact GPU Leviathan rejection!"""
+        """Verify sampled proposals with the exact sparse Leviathan rule for up to 16 target rows."""
         T = int(ids_np.shape[1])
         K = len(proposals)
-        assert T == K + 1
+        use_1cb_verify = 1 <= int(top_k) <= 64 and float(temp) > 0.0
+        # The sparse verifier can finish on a proposal. The full-logit
+        # verifier always needs a separate bonus row.
+        if not 1 <= T <= 16 or not (T == K + 1 or (use_1cb_verify and T == K)):
+            raise ValueError("Invalid number of target rows for sampled proposals")
         use_defer_w = bool(defer_gdn_write and record_hist and not self.model.is_split)
         if record_hist:
-            gdn_woff, gdn_npend, gdn_pend_pk = self._pack_gdn_pending(cache)
+            gdn_woff, gdn_npend, gdn_pend_pk = self._pack_gdn_pending(cache, append_rows=T if use_defer_w else 0)
         else:
             self.flush_deferred_gdn()
             gdn_woff, gdn_npend, gdn_pend_pk = 0, 0, (ctypes.c_uint8 * 16)()
@@ -2602,7 +2857,6 @@ class Qwen4NativeEngine:
         for t in range(T):
             tok_arr[t] = int(ids_np[0, t])
 
-        use_1cb_verify = bool(self._has_cert4p1 and 1 <= int(top_k) <= 64 and float(temp) > 0.0)
         fargs = Q4ForwardArgs(
             T, start_pos, 1 if record_hist else 0, 2, use_x_emb, 0, tok_arr,
             ctypes.c_void_p(int(x_emb_u16.ctypes.data)) if x_emb_u16 is not None else None,
@@ -2677,7 +2931,7 @@ class Qwen4NativeEngine:
                     n_match = j
                     break
             if n_match == K:
-                final_tok = int(fargs.sample_tok_out[K])
+                final_tok = int(fargs.sample_tok_out[K]) if K < T else None
             else:
                 m = n_match
                 pc = int(fargs.sample_q_cnt_out[m])
@@ -2714,7 +2968,9 @@ class Qwen4NativeEngine:
                         if acc_r > u_tgt:
                             final_tok = tid_p
                             break
-            accepted = proposals[:n_match] + [final_tok]
+            accepted = proposals[:n_match]
+            if final_tok is not None:
+                accepted.append(final_tok)
         else:
             prop_u32 = np.ascontiguousarray(proposals, dtype=np.uint32)
             qsel_f32 = np.ascontiguousarray(draft_q_sel, dtype=np.float32) if draft_q_sel is not None else None
@@ -2790,7 +3046,7 @@ class Qwen4NativeEngine:
         prefetched_ple=None,
         defer_gdn_write: bool = False,
     ) -> tuple[list[int], mx.array | None]:
-        """Single-CB greedy verification (`T=1..8`): computes argmax on GPU with ZERO 4-8 MB logits copy!"""
+        """Compute greedy token IDs for up to 16 target rows without copying logits."""
         T = int(ids_np.shape[1])
         use_defer_w = bool(defer_gdn_write and record_hist and not self.model.is_split)
         if record_hist:
@@ -2913,9 +3169,10 @@ class Qwen4NativeEngine:
         skip_wide_copy: bool = False,
         prefetched_ple=None,
     ) -> tuple[list[int], mx.array | None]:
-        """Single-CB DFS-preorder SpecTree greedy verification (`T=1..8`, 0 B extra RAM, leaves cache untouched until commit_tree!)."""
-        gdn_woff, gdn_npend, gdn_pend_pk = self._pack_gdn_pending(cache)
+        """Single-CB DFS-preorder SpecTree greedy verification (`T=1..16`, 0 B extra RAM, leaves cache untouched until commit_tree!)."""
+        gdn_woff, gdn_npend, gdn_pend_pk = self._pack_gdn_pending(cache, for_tree=True)
         T = int(ids_np.shape[1])
+        assert 1 <= T <= 16
         start_pos = int(cache.seen_tokens)
         end_pos = start_pos + T
         # Tree verify leaves cache.gdn_rec untouched (except committing prev pending slots) -> record_hist=False avoids allocating s_alt!
@@ -2926,17 +3183,13 @@ class Qwen4NativeEngine:
         depths = [0] * T
         for u in range(1, T):
             depths[u] = depths[parents[u]] + 1
-        depths_packed = 0
+        depths_packed = (ctypes.c_uint32 * 2)()
         for u in range(T):
-            depths_packed |= (depths[u] & 0xF) << (u * 4)
-        anc_lo = 0
-        anc_hi = 0
+            depths_packed[u >> 3] |= (depths[u] & 0xF) << ((u & 7) * 4)
+        anc_arr = (ctypes.c_uint32 * 8)()
         for u, m_bits in enumerate(spec_tree.tree_mask):
-            if u < 4:
-                anc_lo |= (int(m_bits) & 0xFF) << (u * 8)
-            else:
-                anc_hi |= (int(m_bits) & 0xFF) << ((u - 4) * 8)
-        gdn_anc = (ctypes.c_int32 * 24)()
+            anc_arr[u >> 1] |= (int(m_bits) & 0xFFFF) << ((u & 1) * 16)
+        gdn_anc = (ctypes.c_int32 * 48)()
         for u in range(T):
             a2 = parents[u]
             a1 = parents[a2] if a2 >= 0 else a2 - 1
@@ -2963,8 +3216,8 @@ class Qwen4NativeEngine:
 
         cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
         tok_arr = (ctypes.c_int32 * 16)()
-        par_arr = (ctypes.c_int32 * 8)()
-        cc_arr = (ctypes.c_uint32 * 8)()
+        par_arr = (ctypes.c_int32 * 16)()
+        cc_arr = (ctypes.c_uint32 * 16)()
         for u in range(T):
             tok_arr[u] = int(ids_np[0, u])
             par_arr[u] = int(parents[u])
@@ -2980,7 +3233,7 @@ class Qwen4NativeEngine:
             LamqPtrView(0, T * 8192 * 2) if return_wide_hidden else LamqPtrView(0, 0),
             LamqPtrView(0, 0),
             0, 0, LamqPtrView(0, 0),
-            1, depths_packed, anc_lo, anc_hi, par_arr, cc_arr, gdn_anc,
+            1, depths_packed, anc_arr, par_arr, cc_arr, gdn_anc,
         )
         if ple_cb is not None:
             fargs.ple_fill_cb = ple_cb
@@ -3025,13 +3278,14 @@ class Qwen4NativeEngine:
         skip_wide_copy: bool = False,
         prefetched_ple=None,
     ) -> tuple[np.ndarray, np.ndarray, list[int], list[int], mx.array | None]:
-        """Single-CB DFS-preorder SpecTree sampled verification (`T=1..8`, `1 <= top_k <= 64`, Cert4p1!).
+        """Single-CB DFS-preorder SpecTree sampled verification (`T=1..16`, `1 <= top_k <= 64`, Cert4p1!).
 
         Returns `(p_ids_u32[T, 64], p_probs_f32[T, 64], p_cnts[T], sample_toks[T], wide_hidden_or_None)`.
         """
         assert self._has_cert4p1 and 1 <= int(top_k) <= 64 and float(temp) > 0.0
         gdn_woff, gdn_npend, gdn_pend_pk = self._pack_gdn_pending(cache, for_tree=True)
         T = int(ids_np.shape[1])
+        assert 1 <= T <= 16
         start_pos = int(cache.seen_tokens)
         end_pos = start_pos + T
         self._ensure_cache_ready(cache, end_pos, record_hist=False)
@@ -3041,17 +3295,13 @@ class Qwen4NativeEngine:
         depths = [0] * T
         for u in range(1, T):
             depths[u] = depths[parents[u]] + 1
-        depths_packed = 0
+        depths_packed = (ctypes.c_uint32 * 2)()
         for u in range(T):
-            depths_packed |= (depths[u] & 0xF) << (u * 4)
-        anc_lo = 0
-        anc_hi = 0
+            depths_packed[u >> 3] |= (depths[u] & 0xF) << ((u & 7) * 4)
+        anc_arr = (ctypes.c_uint32 * 8)()
         for u, m_bits in enumerate(spec_tree.tree_mask):
-            if u < 4:
-                anc_lo |= (int(m_bits) & 0xFF) << (u * 8)
-            else:
-                anc_hi |= (int(m_bits) & 0xFF) << ((u - 4) * 8)
-        gdn_anc = (ctypes.c_int32 * 24)()
+            anc_arr[u >> 1] |= (int(m_bits) & 0xFFFF) << ((u & 1) * 16)
+        gdn_anc = (ctypes.c_int32 * 48)()
         for u in range(T):
             a2 = parents[u]
             a1 = parents[a2] if a2 >= 0 else a2 - 1
@@ -3078,8 +3328,8 @@ class Qwen4NativeEngine:
 
         cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
         tok_arr = (ctypes.c_int32 * 16)()
-        par_arr = (ctypes.c_int32 * 8)()
-        cc_arr = (ctypes.c_uint32 * 8)()
+        par_arr = (ctypes.c_int32 * 16)()
+        cc_arr = (ctypes.c_uint32 * 16)()
         for u in range(T):
             tok_arr[u] = int(ids_np[0, u])
             par_arr[u] = int(parents[u])
@@ -3095,7 +3345,7 @@ class Qwen4NativeEngine:
             LamqPtrView(0, T * 8192 * 2) if return_wide_hidden else LamqPtrView(0, 0),
             LamqPtrView(0, 0),
             0, 0, LamqPtrView(0, 0),
-            1, depths_packed, anc_lo, anc_hi, par_arr, cc_arr, gdn_anc,
+            1, depths_packed, anc_arr, par_arr, cc_arr, gdn_anc,
         )
         fargs.sample_mode = 1
         fargs.sample_top_k = int(top_k)
@@ -3166,7 +3416,8 @@ class Qwen4NativeEngine:
     def rollback(self, cache: "Qwen4CacheMLX", n_keep: int, start_pos: int) -> None:
         """Roll back GDN states, GDN convs, PLE conv, and QSA raw rings to `n_keep` in ONE Metal 4 CB."""
         was_def = bool(getattr(cache, "_gdn_last_deferred_write", False))
-        woff = int(getattr(cache, "_gdn_last_write_off", 0)) if was_def else 0
+        # An eager batch can follow a deferred one and write into the second half.
+        woff = int(getattr(cache, "_gdn_last_write_off", 0))
         if was_def:
             cdesc, keep_c = self._build_cache_desc(cache, None, swap_rec=False)
         else:
@@ -3191,7 +3442,7 @@ class Qwen4NativeEngine:
     # ------------------------------------------------------------------
     def bind_mtp(self, drafter: Any) -> bool:
         """Zero-copy bind a `Qwen4NativeMTPMLX` drafter onto this Metal 4 engine."""
-        if self._mtp_bound_id == id(drafter):
+        if self._mtp_weak is not None and self._mtp_weak() is drafter:
             return True
         lyr = drafter.layer
         if lyr._kv_idx_w is None or not lyr.mlp._fast_moe or lyr.mlp._gu_side.has_nvfp4 or lyr.mlp._dn_side.has_nvfp4:
@@ -3322,6 +3573,9 @@ class Qwen4NativeEngine:
         )
         rc = self.lib.q4_engine_bind_mtp(self._handle, ctypes.byref(mdesc))
         if rc != 0:
+            self.lib.q4_engine_unbind_mtp(self._handle)
+            self._mtp_weak = None
+            self._mtp_keep_alive.clear()
             return False
         self.lib.q4_engine_save_archive(self._handle)
         if self._df2_weak is not None and self._df2_weak() is None:
@@ -3329,7 +3583,6 @@ class Qwen4NativeEngine:
             self._df2_bound_id = 0
         self._mtp_keep_alive = ka
         self._mtp_weak = weakref.ref(drafter)
-        self._mtp_bound_id = id(drafter)
         self._mtp_draft_v = (int(lm._fast_groups[0]["bucket"]["m"]) + int(d_rows) + int(d_tail_rows)) if (d_mats > 0 or d_tail_mats > 0) else int(lm.V)
         self._mtp_rotary = drafter.rotary
         return True
@@ -3623,10 +3876,16 @@ class Qwen4NativeEngine:
         args.sample_top_p = float(top_p)
         args.sample_min_p = float(min_p)
         args.sample_u[0] = float(u_val)
+        if self._profile_detailed and self._profile_forward:
+            profile = _ForwardProfile(detailed=1)
+            args.profile = ctypes.pointer(profile)
+            self.last_mtp_stages_ms = None
         rc = self.lib.q4_engine_mtp_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(args))
         del keep_tok, keep_hw
         if rc != 0:
             raise RuntimeError(f"q4_engine_mtp_forward(sample) failed (rc={rc})")
+        if self._profile_detailed and self._profile_forward:
+            self.last_mtp_stages_ms = profile.stages_ms()
         kv_cache.seen_tokens = end_pos
         kv_cache.rope_delta = int(rope_delta)
         kv_cache.last_hidden = None
@@ -3657,9 +3916,9 @@ class Qwen4NativeEngine:
         min_p: float = 0.0,
         u_vals: list[float],
     ) -> tuple[list[int], list[float], list[int], np.ndarray, np.ndarray, np.ndarray]:
-        """Batched 1-CB Metal 4 MTP SpecTree step (`B=1..4` children in parallel, skips update_ik!)."""
+        """Batched 1-CB Metal 4 MTP SpecTree step (`B=1..16` children in parallel, `tree_n_prev + B <= 16`, skips update_ik!)."""
         B = len(tok_ids)
-        assert 1 <= B <= 4 and tree_n_prev + B <= 8
+        assert 1 <= B <= 16 and tree_n_prev + B <= 16
         start_pos = int(tree_base_pos) + int(tree_n_prev)
         end_pos = start_pos + B
         max_d = max(int(d) for d in depths)
@@ -3669,15 +3928,11 @@ class Qwen4NativeEngine:
         hw_c = np.ascontiguousarray(h_wide_u16, dtype=np.uint16)
         assert hw_c.shape == (B, 8192)
         hw_view = LamqPtrView(int(hw_c.ctypes.data), int(hw_c.nbytes))
-        depths_pk = 0
-        anc_lo = 0
-        anc_hi = 0
+        depths_pk = (ctypes.c_uint32 * 2)()
+        anc_arr = (ctypes.c_uint32 * 8)()
         for i in range(B):
-            depths_pk |= (int(depths[i]) & 0xF) << (i * 4)
-            if i < 4:
-                anc_lo |= (int(anc_masks[i]) & 0xFF) << (i * 8)
-            else:
-                anc_hi |= (int(anc_masks[i]) & 0xFF) << ((i - 4) * 8)
+            depths_pk[i >> 3] |= (int(depths[i]) & 0xF) << ((i & 7) * 4)
+            anc_arr[i >> 1] |= (int(anc_masks[i]) & 0xFFFF) << ((i & 1) * 16)
         args = Q4MTPArgs(
             B, start_pos, int(rope_delta), 0, int(logits_mode), 0,
             use_gpu, 0, 0, t_arr, tok_cpu_ptr,
@@ -3695,8 +3950,7 @@ class Qwen4NativeEngine:
         args.tree_base_pos = int(tree_base_pos)
         args.tree_total_nodes = int(tree_n_prev) + B
         args.tree_depths_packed = depths_pk
-        args.tree_anc_lo = anc_lo
-        args.tree_anc_hi = anc_hi
+        args.tree_anc = anc_arr
         rc = self.lib.q4_engine_mtp_forward(self._handle, ctypes.byref(cdesc), ctypes.byref(args))
         del keep_tok, hw_c
         if rc != 0:
@@ -3732,11 +3986,7 @@ class Qwen4NativeEngine:
         woff = int(getattr(target_cache, "_gdn_last_write_off", 0))
         if sync_mode == 0:
             if was_def_w:
-                target_cache._gdn_pending_slots = [woff + i for i in range(int(n_keep))]
-                target_cache._gdn_pending = int(n_keep)
-                target_cache._gdn_write_half = 1 - (woff // 8)
-                target_cache._gdn_flush_fn = lambda c=target_cache: self.flush_deferred_gdn(c)
-                self._gdn_pending_cache = target_cache
+                self._defer_gdn_prefix(target_cache, woff, int(n_keep))
             else:
                 target_cache._gdn_pending_slots = []
                 target_cache._gdn_pending = 0
@@ -3750,11 +4000,7 @@ class Qwen4NativeEngine:
                     assert s_alt is not None
                     for li in list(s_alt.keys()):
                         target_cache.gdn_rec[li], s_alt[li] = s_alt[li], target_cache.gdn_rec[li]
-                target_cache._gdn_pending_slots = [woff + i for i in range(int(n_keep))]
-                target_cache._gdn_pending = int(n_keep)
-                target_cache._gdn_write_half = 1 - (woff // 8)
-                target_cache._gdn_flush_fn = lambda c=target_cache: self.flush_deferred_gdn(c)
-                self._gdn_pending_cache = target_cache
+                self._defer_gdn_prefix(target_cache, woff, int(n_keep))
             else:
                 target_cache._gdn_pending_slots = []
                 target_cache._gdn_pending = 0
@@ -3770,7 +4016,7 @@ class Qwen4NativeEngine:
             if deferred_gdn:
                 target_cache._gdn_pending_slots = [woff + int(u) for u in path_nodes]
                 target_cache._gdn_pending = len(path_nodes)
-                target_cache._gdn_write_half = 1 - (woff // 8)
+                target_cache._gdn_write_half = 1 - (woff // 16)
                 target_cache._gdn_flush_fn = lambda c=target_cache: self.flush_deferred_gdn(c)
                 self._gdn_pending_cache = target_cache
             else:
@@ -3899,6 +4145,10 @@ class Qwen4NativeEngine:
         margs.sample_min_p = float(min_p)
         margs.sample_u[0] = float(u_val)
 
+        if self._profile_detailed and self._profile_forward:
+            profile = _ForwardProfile(detailed=1)
+            margs.profile = ctypes.pointer(profile)
+            self.last_mtp_stages_ms = None
         rc = self.lib.q4_engine_mtp_sync_and_step(
             self._handle,
             ctypes.byref(t_cdesc) if t_cdesc is not None else None,
@@ -3909,6 +4159,8 @@ class Qwen4NativeEngine:
         del keep_t, keep_upd_tok, keep_prev, keep_st_tok
         if rc != 0:
             raise RuntimeError(f"q4_engine_mtp_sync_and_step(sample) failed (rc={rc})")
+        if self._profile_detailed and self._profile_forward:
+            self.last_mtp_stages_ms = profile.stages_ms()
 
         self._finish_mtp_sync_meta(
             target_cache, kv_cache, sync_mode, n_keep, target_start_pos, path_nodes, m_end,
@@ -3923,6 +4175,40 @@ class Qwen4NativeEngine:
             self._io_topk_ids_u32[0, :qc].copy(),
             self._io_topk_probs_f32[0, :qc].copy(),
         )
+
+    def set_mtp_prompt_tail_cands(
+        self,
+        cands: np.ndarray | None,
+        *,
+        version: int = 0,
+        owner_id: int = 0,
+    ) -> None:
+        """Upload per-request prompt+output active Cert4p1 tail rows (`<= 2048` uint2s = 16 KB, Mode C)."""
+        if not self._handle or self.lib is None:
+            return
+        key = (int(owner_id), int(version))
+        if owner_id != 0 and self._mtp_prompt_cands_key == key:
+            return
+        if cands is None or int(cands.size) == 0:
+            if self._mtp_prompt_cands_key == (0, 0):
+                return
+            rc = self.lib.q4_engine_set_mtp_prompt_tail_cands(self._handle, None, 0)
+            if rc != 0:
+                raise RuntimeError(f"q4_engine_set_mtp_prompt_tail_cands(clear) failed (rc={rc})")
+            self._mtp_prompt_cands_key = (0, 0)
+            return
+        arr = np.ascontiguousarray(cands, dtype=np.uint32)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"Expected (N, 2) uint32 prompt tail cands, got {arr.shape}")
+        n_c = min(int(arr.shape[0]), 2048)
+        rc = self.lib.q4_engine_set_mtp_prompt_tail_cands(
+            self._handle,
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            n_c,
+        )
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_set_mtp_prompt_tail_cands failed (rc={rc})")
+        self._mtp_prompt_cands_key = key if owner_id != 0 else None
 
     def mtp_chain_sample(
         self,
@@ -3941,6 +4227,7 @@ class Qwen4NativeEngine:
         min_p: float = 0.0,
         save_anchor_after_0: bool = False,
         fused_sync: tuple[Any, int, int, int, list[int] | None, list[int], list[int], np.ndarray | None, mx.array | None] | None = None,
+        gate_cfg: dict[str, Any] | None = None,
     ) -> tuple[list[int], list[float], list[int], list[np.ndarray], list[np.ndarray]]:
         """1-CB Zero-Sync Autoregressive Chained MTP (`K=1..15`) + optional concurrent target sync!"""
         K = int(chain_len)
@@ -4055,29 +4342,63 @@ class Qwen4NativeEngine:
         margs.sample_min_p = float(min_p)
         for s_i in range(K):
             margs.sample_u[s_i] = float(u_vals[s_i])
+        use_gate = bool(gate_cfg is not None and gate_cfg.get("enabled") and self.has_mtp_chain_gate)
         n_ok_c = ctypes.c_uint32(0)
-        rc = self.lib.q4_engine_mtp_chain_sample(
-            self._handle,
-            ctypes.byref(t_cdesc) if t_cdesc is not None else None,
-            ctypes.byref(m_cdesc),
-            ctypes.byref(sargs) if sargs is not None else None,
-            ctypes.byref(margs),
-            int(K),
-            1 if save_anchor_after_0 else 0,
-            ctypes.byref(n_ok_c),
-        )
+        if use_gate:
+            assert gate_cfg is not None
+            gcfg = Q4MTPChainGateCfg()
+            gcfg.enabled = 1
+            if gate_cfg.get("resident_sampling"):
+                gcfg.use_cal_samp = 3 if gate_cfg.get("long_prompt") else 2
+            else:
+                gcfg.use_cal_samp = int(bool(gate_cfg.get("use_cal_samp", True)))
+            eos_list = list(gate_cfg.get("eos_ids") or ())[:8]
+            gcfg.n_eos = len(eos_list)
+            for ei, eid in enumerate(eos_list):
+                gcfg.eos_ids[ei] = int(eid)
+            gcfg.ema_step_acc = float(gate_cfg.get("ema_step_acc", 0.72))
+            gcfg.cal = float(gate_cfg.get("cal", 1.0))
+            tau_src = gate_cfg.get("tau_step") or ()
+            rho_src = gate_cfg.get("rho_next") or ()
+            for si in range(16):
+                gcfg.tau_step[si] = float(tau_src[si]) if si < len(tau_src) else 0.0
+                gcfg.rho_next[si] = float(rho_src[si]) if si < len(rho_src) else 1.0
+            rc = self.lib.q4_engine_mtp_chain_sample_ex(
+                self._handle,
+                ctypes.byref(t_cdesc) if t_cdesc is not None else None,
+                ctypes.byref(m_cdesc),
+                ctypes.byref(sargs) if sargs is not None else None,
+                ctypes.byref(margs),
+                int(K),
+                1 if save_anchor_after_0 else 0,
+                ctypes.byref(gcfg),
+                ctypes.byref(n_ok_c),
+            )
+        else:
+            rc = self.lib.q4_engine_mtp_chain_sample(
+                self._handle,
+                ctypes.byref(t_cdesc) if t_cdesc is not None else None,
+                ctypes.byref(m_cdesc),
+                ctypes.byref(sargs) if sargs is not None else None,
+                ctypes.byref(margs),
+                int(K),
+                1 if save_anchor_after_0 else 0,
+                ctypes.byref(n_ok_c),
+            )
         del keep_t, keep_upd_tok, keep_prev, keep_st_tok, keep_hw
         if rc != 0:
             raise RuntimeError(f"q4_engine_mtp_chain_sample failed (rc={rc})")
 
+        n_ok = int(n_ok_c.value)
+        m_end_actual = m_start + upd_t + int(margs.chain_steps_out)
         if fused_sync is not None:
             assert target_cache is not None
             self._finish_mtp_sync_meta(
-                target_cache, kv_cache, sync_mode, n_keep, target_start_pos, path_nodes, m_end,
+                target_cache, kv_cache, sync_mode, n_keep, target_start_pos, path_nodes, m_end_actual,
                 deferred_gdn=defer_gdn,
             )
         else:
-            kv_cache.seen_tokens = m_end
+            kv_cache.seen_tokens = m_end_actual
             kv_cache.last_hidden = None
         kv_cache.rope_delta = m_delta
         if save_anchor_after_0:
@@ -4085,10 +4406,8 @@ class Qwen4NativeEngine:
             anchor_ptr = self.lib.q4_engine_io_mtp_anchor_qr_ptr(self._handle)
             ring_nb = int(kv_cache.qsa_k_raw[0].nbytes)
             kv_cache._anchor = (anchor_pos, ctypes.string_at(anchor_ptr, ring_nb))
-
-        n_ok = int(n_ok_c.value)
-        if n_ok == 0 and save_anchor_after_0:
-            kv_cache.restore_to_anchor()
+            if n_ok == 0:
+                kv_cache.truncate(anchor_pos)
         toks_out: list[int] = []
         prs_out: list[float] = []
         qcs_out: list[int] = []
@@ -4312,10 +4631,7 @@ class Qwen4NativeEngine:
         # Update target cache metadata
         if sync_mode == 0:
             if was_def_w:
-                target_cache._gdn_pending_slots = [woff + i for i in range(int(n_keep))]
-                target_cache._gdn_pending = int(n_keep)
-                target_cache._gdn_flush_fn = lambda c=target_cache: self.flush_deferred_gdn(c)
-                self._gdn_pending_cache = target_cache
+                self._defer_gdn_prefix(target_cache, woff, int(n_keep))
                 self.flush_deferred_gdn(target_cache)
             else:
                 target_cache._gdn_pending_slots = []
@@ -4527,8 +4843,9 @@ class Qwen4NativeEngine:
             raise RuntimeError(f"q4_engine_bind_dflash2 failed (rc={rc}): {err.value.decode('utf-8', 'replace')}")
         self.lib.q4_engine_save_archive(self._handle)
         if self._mtp_weak is not None and self._mtp_weak() is None:
+            self.lib.q4_engine_unbind_mtp(self._handle)
             self._mtp_keep_alive.clear()
-            self._mtp_bound_id = 0
+            self._mtp_weak = None
         self._df2_keep_alive = ka
         self._df2_weak = weakref.ref(drafter)
         self._df2_bound_id = id(drafter)

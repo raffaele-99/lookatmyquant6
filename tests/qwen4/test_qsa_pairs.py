@@ -18,6 +18,56 @@ from runtime_mlx.qwen4.kernels import (
     _select_qsa_indices,
     _unpack_kv,
 )
+from runtime_mlx.qwen4.qsa_prefill import select_group_ids
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("width", [8192, 9216, 16384, 32768, 64512, 65536])
+def test_prefill_top512_matches_stable_sort(width):
+    rng = np.random.default_rng(width)
+    scores = rng.uniform(0, 10, size=(1, 6, width)).astype(np.float32)
+    scores[0, 0] = 0
+    scores[0, 0, 1::2] = -0.0
+    scores[0, 1] = np.floor(scores[0, 1])
+    scores[0, 2, ::2] = 12
+    scores[0, 3, :512] = 10
+    scores[0, 3, -1] = 11
+    scores[0, 4, 513:] = -np.inf
+    scores[0, 5, -973:] = -np.inf
+    reference = np.argsort(-scores, axis=-1, kind="stable")[..., :512]
+    data = mx.array(scores)
+    bw = block_topk_width(width, 512)
+    peaks = mx.max(data.reshape(1, 6, -1, bw), axis=-1)
+    selected = select_group_ids(data, peaks, bw)
+    np.testing.assert_array_equal(np.asarray(selected), np.sort(reference, axis=-1))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qsa_prefill_union_matches_full_ranking(monkeypatch):
+    from runtime_mlx.qwen4 import kernels
+
+    if not kernels._has_mpp():
+        pytest.skip("requires NAX")
+    monkeypatch.setenv("LAMQ_QWEN4_NAX_QSA", "1")
+    end, n = 33003, 37
+    query = mx.random.normal((1, 16, n, 256), dtype=mx.bfloat16)
+    iq = mx.random.normal((1, n, 4, 128), dtype=mx.bfloat16)
+    groups = mx.random.normal((1, end // 4, 128), dtype=mx.bfloat16)
+    kv = [mx.quantize(mx.random.normal((1, 2, end, 256), dtype=mx.bfloat16), group_size=32, bits=8)
+          for _ in range(2)]
+
+    def attend():
+        return _qsa_sparse_sdpa_fast(
+            query, iq, groups, None, *kv, start=end - n, end=end, gs=4, budget=2048, bits=8,
+            use_fused_score=True,
+        )
+
+    def full_ranking(*args, **kwargs):
+        return _select_qsa_indices(*args, **dict(kwargs, for_union=False))
+
+    actual = attend()
+    monkeypatch.setattr(kernels, "_select_qsa_indices", full_ranking)
+    assert mx.array_equal(actual, attend()).item()
 
 
 def test_vector_score_tiles_preserve_split_k_boundaries():

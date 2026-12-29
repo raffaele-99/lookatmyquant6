@@ -222,33 +222,86 @@ def test_prompt_cache_s2_compressed_delta_chain_bit_exact(tmp_path: Path):
     pc2.close()
 
 
-def test_context_aware_arena_and_expert_window():
+def test_context_aware_arena_and_expert_window(monkeypatch):
+    import sys
+    from contextlib import ExitStack
+    from runtime_mlx.mistral5 import MAC_CACHE_BYTES
+    from runtime_mlx.mistral5.cache import prefill_cache_capacity, prefill_wired_headroom_bytes
+    from runtime_mlx.mistral5.model import _Arena, _KNAPSACK_LAYER_WEIGHTS
+
+    assert MAC_CACHE_BYTES == 4_450_000_000
+
     ram_24g = 24 << 30
-    base = int(11.0 * (1 << 30))
-    # <= 64K keeps full arena; 256K / 512K / 1M trim cleanly to prevent 24 GiB swap.
+    base = MAC_CACHE_BYTES
+    # Keep the combined slab and raw KV allocation within the 128K budget.
     assert recommend_arena_bytes(32768, ram_24g, base) == base
+    assert recommend_arena_bytes(65536, ram_24g, base) == base
+    assert recommend_arena_bytes(131072, ram_24g, base) == base
     c256 = recommend_arena_bytes(262144, ram_24g, base, kv_compressed=False)
     c512 = recommend_arena_bytes(524288, ram_24g, base, kv_compressed=False)
     c512_c = recommend_arena_bytes(524288, ram_24g, base, kv_compressed=True)
     c512_e8 = recommend_arena_bytes(524288, ram_24g, base, kv_compressed="e8")
     c1m = recommend_arena_bytes(1048576, ram_24g, base, kv_compressed="e8")
-    assert base > c256 > c512 >= int(4.5 * (1 << 30))
+    assert 3_500_000_000 <= c256 < base
+    assert prefill_cache_capacity(262144) * 5805 + c256 <= prefill_cache_capacity(131072) * 5805 + base
+    assert c256 > c512 >= 2_600_000_000
     assert c512_e8 > c512_c > c512  # live KV compression reclaims arena capacity!
-    assert c1m >= int(4.5 * (1 << 30))
+    assert c1m >= 2_600_000_000
     # High-RAM (>= 64 GiB) machines never shrink.
     assert recommend_arena_bytes(524288, 64 << 30, base) == base
 
+    # Wired headroom reserves 7.5 GB on <=28 GiB Macs to protect clean-mmap layers + UBC L2.
+    assert prefill_wired_headroom_bytes(ram_bytes=24 << 30) == 7_500_000_000
+    assert prefill_wired_headroom_bytes(ram_bytes=28 << 30) == 7_500_000_000
+    assert prefill_wired_headroom_bytes(ram_bytes=64 << 30) == 2_800_000_000
+
+    # The long-context slab must retain 16K expert windows.
     class _DummyCache:
-        capacity = 11_000_000_000
+        def __init__(self, cap):
+            self.capacity = cap
 
     from runtime_mlx.mistral5.metal_kernels import mpp_enabled
+    import runtime_mlx.common.metal_ops as common_metal_ops
 
-    exp_32k_to_128k = 32768 if mpp_enabled() else 16384
-    assert expert_window(512, _DummyCache(), prompt_len=16384) == 16384
-    assert expert_window(512, _DummyCache(), prompt_len=65536) == exp_32k_to_128k
-    assert expert_window(512, _DummyCache(), prompt_len=131072) == exp_32k_to_128k
-    assert expert_window(512, _DummyCache(), prompt_len=262144) == 16384
-    assert expert_window(512, _DummyCache(), prompt_len=1048576) == 8192
+    monkeypatch.setattr(common_metal_ops, "apple_silicon_memory_bytes", lambda: 24 << 30)
+    exp_32k_to_96k = 32768 if mpp_enabled() else 16384
+    c4p6g = _DummyCache(4_340_000_000)
+    assert expert_window(512, c4p6g, prompt_len=16384) == 16384
+    assert expert_window(512, c4p6g, prompt_len=32768) == exp_32k_to_96k
+    assert expert_window(512, c4p6g, prompt_len=65536) == exp_32k_to_96k
+    assert expert_window(512, c4p6g, prompt_len=98304) == exp_32k_to_96k
+    assert expert_window(512, c4p6g, prompt_len=131072) == 16384
+    assert expert_window(512, c4p6g, prompt_len=262144) == 16384
+    assert expert_window(512, c4p6g, prompt_len=524288) == 16384
+    assert expert_window(512, c4p6g, prompt_len=1048576) == 8192
+    assert expert_window(512, _DummyCache(c256), prompt_len=262144) == 16384
+    assert expert_window(512, _DummyCache(3_000_000_000), prompt_len=65536) == 8192
+
+    # Exclusive XNU UBC L2 stays at 1.5 GB at 4.60 GB arena (eff_cap ~4.34 GB <=128K)
+    # and 1.2 GB at 256K (eff_cap ~3.90 GB <= 4.10 GB).
+    if sys.platform == "darwin":
+        monkeypatch.delenv("LAMQ_M5_UBC_L2", raising=False)
+        monkeypatch.delenv("LAMQ_M5_UBC_L2_BYTES", raising=False)
+        with ExitStack() as stack:
+            arena = _Arena(stack, 4_340_000_000, None)
+            for lyr in _KNAPSACK_LAYER_WEIGHTS:
+                arena.register_layer(lyr, 512)
+            tot_5g = sum(arena.ubc_layer_quota(lyr) for lyr in _KNAPSACK_LAYER_WEIGHTS)
+            assert abs(tot_5g - 1_500_000_000) < 1_000_000
+
+            arena._last_prompt_len = 262144
+            tot_256k = sum(arena.ubc_layer_quota(lyr) for lyr in _KNAPSACK_LAYER_WEIGHTS)
+            assert abs(tot_256k - 1_200_000_000) < 1_000_000
+
+            arena._last_prompt_len = 32768
+            arena.capacity = 3_900_000_000
+            tot_4p5g = sum(arena.ubc_layer_quota(lyr) for lyr in _KNAPSACK_LAYER_WEIGHTS)
+            assert abs(tot_4p5g - 1_200_000_000) < 1_000_000
+
+            # When clean-mmap target layers are active on <= 28 GiB Macs, disable
+            # competing F_NOCACHE=0 UBC L2 allocations so ACTIVE clean-mmap layers stay 100% resident.
+            arena._mmap_target_bytes = 5_000_000_000
+            assert sum(arena.ubc_layer_quota(lyr) for lyr in _KNAPSACK_LAYER_WEIGHTS) == 0
 
 
 def test_live_split_plane_indexer_and_schurchol4_bit_exact():

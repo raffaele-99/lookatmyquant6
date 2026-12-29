@@ -26,10 +26,11 @@ from runtime_mlx.qwen4.kernels import (
     _q4_moe_gather_reduce_hc_combine_norm_k,
     _q4_moe_reduce_hc_combine_norm_k,
     _qsa_sparse_sdpa_fast,
+    run_q4_hc_nax,
     run_q4_hc_nax_q8,
 )
 from runtime_mlx.qwen4.model import _prefill_ranges
-from runtime_mlx.qwen4.ops import _moe_gather_reduce_c
+from runtime_mlx.qwen4.ops import _hc_q_body_c, _moe_gather_reduce_c
 
 
 def _build_synthetic_side(formats: tuple[str, ...], cols: int, seed: int, *, rows: int = 32):
@@ -94,7 +95,7 @@ def test_umoe_mpp_hybrid_scalar_rtr_bit_exact(cols: int, formats: tuple[str, ...
     assert mx.array_equal(y_hybrid, y_legacy).item()
 
 
-def test_ple_parallel_bucket_split_and_nocache_matches_mmap(tmp_path):
+def test_ple_parallel_bucket_split_and_nocache_matches_mmap(tmp_path, monkeypatch):
     """Parallel single-bucket splitting and F_NOCACHE cold pread match mmap bit-for-bit."""
     rng = np.random.default_rng(1234)
     block, dim, n_rows = 64, 32, 2048
@@ -120,13 +121,29 @@ def test_ple_parallel_bucket_split_and_nocache_matches_mmap(tmp_path):
     (tmp_path / "ple_ngram.bin").write_bytes(data)
     mx.save_safetensors(str(tmp_path / "ple_ngram_meta.safetensors"), {"b0.s_in": mx.array(signs)})
 
-    reader = PLETableReader(tmp_path, {"lm4": lut}, 0.0, io_workers=8)
+    # Check that a refused read-ahead hint leaves both mappings usable.
+    import mmap
+
+    hints = []
+
+    class NoReadAhead(mmap.mmap):
+        def madvise(self, advice, *args):
+            if advice == mmap.MADV_WILLNEED:
+                hints.append(len(self))
+                raise OSError("read-ahead unavailable")
+            return super().madvise(advice, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mmap, "mmap", NoReadAhead)
+        reader = PLETableReader(tmp_path, {"lm4": lut}, 0.0, io_workers=8)
     try:
         # Force bucket 0 into cold F_NOCACHE set to exercise parallel F_NOCACHE pread path (>= 512 unique ids)
         reader._cold_nocache_buckets.add(0)
         ids_large = rng.integers(0, n_rows, size=(1, 1024), dtype=np.int64)
         out_nocache = reader.lookup_rows(ids_large)
         np.testing.assert_array_equal(out_nocache, ref[ids_large])
+
+        assert hints == [bucket_ids.nbytes + offsets.nbytes]
 
         # Small batch (< 512 unique ids) stays on mmap path
         ids_small = rng.integers(0, n_rows, size=(1, 64), dtype=np.int64)
@@ -271,6 +288,25 @@ def test_sparse_gather_sdpa_nax_matches_scalar(bits: int, length: int):
     diff = mx.abs(o_ref.astype(mx.float32) - o_nax.astype(mx.float32))
     assert float(mx.max(diff)) <= 5e-3
     assert float(mx.mean(diff)) <= 5e-4
+
+
+@pytest.mark.skipif(not _has_mpp(), reason="requires Metal 4 MPP (M5/M6)")
+def test_hc_nax_q6_matches_bf16_mixing_on_large_ragged_prefill():
+    """Include a one-row tail and all four Q6 injection gates."""
+    rng = np.random.default_rng(9906)
+
+    def rand(shape, scale):
+        return mx.array(rng.standard_normal(shape, dtype=np.float32) * scale, dtype=mx.bfloat16)
+
+    h = rand((1, 1025, 8192), 0.25)
+    down = mx.quantize(rand((260, 8192), 0.05), group_size=64, bits=6)
+    up = mx.quantize(rand((8192, 256), 0.05), group_size=64, bits=6)
+    expected = _hc_q_body_c(h, *down, *up, 256, 0.25, 4, 2048, 6, 0)
+    actual = run_q4_hc_nax(h, *down, *up, bits=6)
+    mx.eval(*expected, *actual)
+    for got, ref in zip(actual, expected):
+        assert got.dtype == ref.dtype == mx.bfloat16
+        assert mx.array_equal(got, ref).item()
 
 
 @pytest.mark.skipif(not _has_mpp(), reason="requires Metal 4 MPP (M5/M6)")
@@ -437,3 +473,9 @@ def test_prefill_ranges_caps_chunk0_when_step_2048():
     """Chunk 0 stays <= 1024 to limit cold PLE stall while interior chunks expand to 2048."""
     assert list(_prefill_ranges(4096, 2048, 256, 2048)) == [(0, 1024), (1024, 2048), (2048, 4096)]
     assert list(_prefill_ranges(6144, 2048, 256, 0)) == [(0, 1024), (1024, 3072), (3072, 5120), (5120, 6144)]
+
+
+def test_large_prefill_combines_short_sparse_tail():
+    assert list(_prefill_ranges(4032, 2048, 256, 2048)) == [(0, 1024), (1024, 2048), (2048, 4032)]
+    assert list(_prefill_ranges(4044, 2048, 256, -1)) == [(0, 1024), (1024, 3072), (3072, 4044)]
+    assert list(_prefill_ranges(2176, 2048, 256, 2048)) == [(0, 1024), (1024, 2048), (2048, 2176)]

@@ -2,12 +2,75 @@
 from __future__ import annotations
 
 import os
+from contextlib import ExitStack
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from runtime_mlx.mistral5 import metal_kernels as metal
 from runtime_mlx.mistral5.model import _Arena
+
+
+@pytest.mark.parametrize("entry", ["prefill", "prefill_prompt", "speculative"])
+def test_mmap_prefill_suspends_engines_without_wiring_mlx(monkeypatch, entry):
+    from runtime_mlx.common import metal_ops
+    from runtime_mlx.mistral5.model import M5RuntimeMLX
+    from runtime_mlx.mistral5.speculative import _prefill_prompt_optimized
+
+    events = []
+    runtime = object.__new__(M5RuntimeMLX)
+    runtime.config = SimpleNamespace(max_position_embeddings=32768)
+    runtime.cache = SimpleNamespace(
+        capacity=4_600_000_000, _mmap_target_bytes=1, decay_prefill_freq=lambda *args: None,
+        demote_all_tiers=lambda: None, rebalance_hot=lambda: None,
+    )
+    runtime.embed = lambda ids: mx.zeros((*np.shape(ids), 1), mx.bfloat16)
+    runtime.target = SimpleNamespace(
+        _native_target=SimpleNamespace(suspend_residency=lambda: events.append("target")),
+        run=lambda x, state: x,
+    )
+    runtime.mtp = SimpleNamespace(
+        _native_mtp=SimpleNamespace(suspend_residency=lambda: events.append("draft")),
+        bank=SimpleNamespace(advise_mmap_warm=lambda: events.append("bank")),
+        draft_step=lambda *args: None, kv_only_step=lambda *args: None,
+    )
+    runtime.hot_embed = SimpleNamespace(
+        advise_mmap_warm=lambda: events.append("embed"),
+        lookup_or_fallback=lambda ids, fallback: fallback(ids),
+    )
+
+    def set_limit(limit):
+        events.append(limit)
+        return 123
+
+    monkeypatch.setattr(metal_ops, "apple_silicon_memory_bytes", lambda: 24 << 30)
+    monkeypatch.setattr(mx, "device_info", lambda: {"max_recommended_working_set_size": 19_000_000_000})
+    monkeypatch.setattr(mx, "set_wired_limit", set_limit)
+    monkeypatch.setattr(mx, "clear_cache", lambda: None)
+    monkeypatch.setenv("LAMQ_M5_PEBBLE_PREFILL", "0")
+    monkeypatch.delenv("LAMQ_M5_PREFILL_WIRED_MIN_SEQ", raising=False)
+    prompt = np.zeros(16384, dtype=np.int32)
+
+    def run():
+        events.clear()
+        if entry == "prefill":
+            runtime.prefill(prompt, hidden_only=True)
+        elif entry == "prefill_prompt":
+            runtime.prefill_prompt(prompt)
+        else:
+            _prefill_prompt_optimized(runtime, prompt, use_mtp=True, hot_embed=runtime.hot_embed)
+
+    run()
+    assert events == ["target", "draft", 11_500_000_000, 123, "bank", "embed"]
+    monkeypatch.setenv("LAMQ_M5_PREFILL_WIRED_MIN_SEQ", "999999")
+    run()
+    assert events == ["target", "draft", "bank", "embed"]
+    monkeypatch.delenv("LAMQ_M5_PREFILL_WIRED_MIN_SEQ")
+    runtime.cache._mmap_target_bytes = 0
+    run()
+    assert events == ["target", "draft", 11_500_000_000, 123, "bank", "embed"]
 
 
 def test_compiled_clamped_relu2_bit_exact_and_nested_compile():
@@ -108,8 +171,6 @@ def test_sparse_mqa_dense_subtile_bit_exact():
 
 
 def test_arena_borrow_prefill_bufs_zero_copy_and_fallback():
-    from contextlib import ExitStack
-
     sizes = [1385984, 1582592, 1779200, 1975808]
     with ExitStack() as stack:
         # Large enough mixed arena with bypass headroom -> borrows zero-copy from slab.
@@ -133,18 +194,67 @@ def test_arena_borrow_prefill_bufs_zero_copy_and_fallback():
         tiny = _Arena(stack, 8_000_000, None)
         tiny.reserve([1385984, 1582592], 512)
         pages_tiny = len(tiny.pages)
-        bufs_t, rel_t = tiny.borrow_prefill_bufs(8 << 20)
+        bufs_t, rel_t = tiny.borrow_prefill_bufs(8 << 20, n_bufs=12)
         assert len(bufs_t) == 2
+        assert not any(np.shares_memory(np.asarray(b), tiny.host) for b in bufs_t)
+        assert tiny._borrowed_bytes == 0
         assert len(tiny.pages) == pages_tiny
         rel_t()
         assert len(tiny.pages) == pages_tiny
 
 
-def test_lookahead_ring_zero_extra_ram_confirmed_admission_and_lifecycle(tmp_path):
-    from contextlib import ExitStack
-    from types import SimpleNamespace
-    import os
+@pytest.mark.parametrize(
+    ("pages", "expected"),
+    [
+        (list(range(25)), 12),
+        (list(range(11)), 5),
+        (list(range(4)), 2),
+        ([0, 1, 2, 4, 5, 7, 9, 11], 2),
+        ([0, 2, 4, 6, 8, 9, 11], 0),
+    ],
+)
+def test_arena_prefill_shrinks_to_contiguous_runs(pages, expected):
+    page = 16384
+    with ExitStack() as stack:
+        arena = _Arena(stack, 32 * page, None)
+        arena.reserve([page], 32)
+        assert arena.width * 4 == page
+        arena.pages = pages.copy()
+        arena.used = (32 - len(pages)) * page
+        before = sorted(arena.pages)
+        for _ in range(2):
+            bufs, release = arena.borrow_prefill_bufs(2 * page - 4, n_bufs=12)
+            assert len(bufs) == (expected or 2)
+            assert arena._borrowed_bytes == expected * 2 * page
+            assert len(arena.pages) == len(pages) - 2 * expected
+            for idx, buf in enumerate(bufs):
+                view = np.asarray(buf)
+                assert view.nbytes == 2 * page - 4
+                assert np.shares_memory(view, arena.host) == bool(expected)
+                assert not any(np.shares_memory(view, np.asarray(prev)) for prev in bufs[:idx])
+            release()
+            release()
+            assert arena._borrowed_bytes == 0
+            assert sorted(arena.pages) == before
 
+
+def test_arena_exact_double_buffer_leaves_no_space_for_admission():
+    page = 16384
+    with ExitStack() as stack:
+        arena = _Arena(stack, 16 * page, None)
+        arena.reserve([page], 4)
+        bufs, release = arena.borrow_prefill_bufs(2 * page, n_bufs=12)
+        assert len(bufs) == 2 and not arena.pages
+        assert arena._borrowed_bytes == arena.slab.nbytes == 4 * page
+        assert not arena.can_fit_prefill([page])
+        record = np.ones(page // 4, dtype=np.uint32)
+        assert not arena.try_admit((0, 0), page, record)
+        release()
+        assert arena.can_fit_prefill([page])
+        assert arena.try_admit((0, 0), page, record)
+
+
+def test_lookahead_ring_zero_extra_ram_confirmed_admission_and_lifecycle(tmp_path):
     # Create a tiny mixed-rate binary file on disk with deterministic expert payloads.
     s0, s1 = 16384, 20480
     n_exp = 192
@@ -444,12 +554,7 @@ def test_flash_indexer_finalize_barrier_determinism_and_exact_parity():
             os.environ["LAMQ_M5_TILED_INDEXER"] = old_env
 
 
-def test_direct_packed_and_perm_hyb_prefill_parity():
-    """Verify LAMQ_M5_DIRECT_PACKED=1 and PERM_HYB=1 match fallback PERM_HYB=0 on mixed-rate MoE prefill."""
-    from runtime_mlx.mistral5.mpp_kernels import mpp_enabled
-
-    if not mpp_enabled() or mx.default_device() != mx.gpu:
-        return
+def _packed_prefill_inputs():
     rng = np.random.default_rng(109)
     n_exp = 8
     # Pack 8 small mixed-rate experts (rate 4 = rtr2, width 16) into one contiguous slab.
@@ -475,7 +580,14 @@ def test_direct_packed_and_perm_hyb_prefill_parity():
     wts = mx.array(rng.uniform(0.1, 0.5, size=(1, t_len, top)).astype(np.float32))
     norm_w = mx.array(rng.uniform(0.5, 1.5, size=(768,)).astype(np.float32)).astype(mx.bfloat16)
     mx.eval(slab, blocks, rates, book16, x, ids, wts, norm_w)
+    return x, (slab, blocks, rates), ids, book16, wts, norm_w
 
+
+def test_direct_packed_and_perm_hyb_prefill_parity():
+    """Verify LAMQ_M5_DIRECT_PACKED=1 and PERM_HYB=1 match fallback PERM_HYB=0 on mixed-rate MoE prefill."""
+    if not metal.mpp_enabled() or mx.default_device() != mx.gpu:
+        return
+    x, records, ids, book16, wts, norm_w = _packed_prefill_inputs()
     saved = {k: os.environ.get(k) for k in ("LAMQ_M5_PERM_HYB", "LAMQ_M5_DIRECT_PACKED")}
     outs = {}
     try:
@@ -484,14 +596,14 @@ def test_direct_packed_and_perm_hyb_prefill_parity():
             os.environ["LAMQ_M5_DIRECT_PACKED"] = dp
             y_slabs = metal._prefill(
                 x,
-                (slab, blocks, rates),
+                records,
                 ids,
                 "mixed",
                 book16,
                 4096,
                 True,
                 weights=wts,
-                slab_sizes=[t_len],
+                slab_sizes=[x.shape[1]],
                 norm_w=norm_w,
                 norm_eps=1e-5,
             )
@@ -512,9 +624,94 @@ def test_direct_packed_and_perm_hyb_prefill_parity():
     assert np.allclose(outs["direct"], outs["perm"], atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("hot_unpack", ["0", "1"])
+def test_direct_packed_workspace_is_reused_bit_exactly(monkeypatch, hot_unpack):
+    from runtime_mlx.common import metal_ops
+
+    if not metal.mpp_enabled() or mx.default_device() != mx.gpu:
+        pytest.skip("Requires MPP")
+    monkeypatch.setattr(metal_ops, "apple_silicon_memory_bytes", lambda: 24 << 30)
+    monkeypatch.setenv("LAMQ_M5_PERM_HYB", "1")
+    monkeypatch.setenv("LAMQ_M5_DIRECT_PACKED", "1")
+    monkeypatch.setenv("LAMQ_M5_SRAM512", "0")
+    monkeypatch.setenv("LAMQ_M5_MOE_HOT_UNPACK", hot_unpack)
+    monkeypatch.setenv("LAMQ_M5_MOE_HOT_THRESH", "32")
+    x, records, ids, book, weights, norm_w = _packed_prefill_inputs()
+    workspace = mx.empty((ids.size, x.shape[-1]), mx.bfloat16)
+    gather = metal.weighted_sum_rmsnorm_perm
+    reused = []
+
+    def track_gather(packed, *args):
+        reused.append(packed is workspace)
+        return gather(packed, *args)
+
+    monkeypatch.setattr(metal, "weighted_sum_rmsnorm_perm", track_gather)
+    # Route every token through one hot expert and vary the remaining routes.
+    ids = mx.concatenate([mx.zeros_like(ids[..., :1]), 1 + ids[..., 1:] % 7], axis=-1)
+    options = dict(weights=weights, slab_sizes=[13, 27], norm_w=norm_w)
+    outputs = []
+    for shift in range(3):
+        args = (x, records, (ids + shift) % 8, "mixed", book, 4096, True)
+        fresh = metal._prefill(*args, **options)
+        shared = metal._prefill(*args, packed_workspace=workspace, **options)
+        outputs.append((fresh, shared))
+    assert reused == [False, True] * 3
+    # Compare after all overwrites to catch outputs that still alias the workspace.
+    for fresh, shared in outputs:
+        assert len(fresh) == len(shared) == 2
+        for ref, got in zip(fresh, shared, strict=True):
+            np.testing.assert_array_equal(np.asarray(ref.view(mx.uint16)), np.asarray(got.view(mx.uint16)))
+
+
+def test_pebble_passes_one_packed_workspace_per_expert_window(monkeypatch):
+    from runtime_mlx.common import metal_ops
+    from runtime_mlx.mistral5.model import ModelState, _Decoder
+
+    monkeypatch.setattr(metal_ops, "apple_silicon_memory_bytes", lambda: 24 << 30)
+    monkeypatch.setattr(metal, "mpp_enabled", lambda: True)
+    monkeypatch.setenv("LAMQ_M5_SLAB_M", "32")
+    monkeypatch.setenv("LAMQ_M5_PERM_HYB", "1")
+    monkeypatch.setenv("LAMQ_M5_DIRECT_PACKED", "1")
+    monkeypatch.setenv("LAMQ_M5_SRAM512", "0")
+    seen = []
+
+    def record_workspace(*args, packed_workspace, latent_box, **kwargs):
+        seen.append(packed_workspace)
+        return [latent_box.pop()]
+
+    monkeypatch.setattr(metal, "_prefill", record_workspace)
+    # Keep the full window loop and routed slab dispatch, with identity mixer and FFN blocks.
+    decoder = object.__new__(_Decoder)
+    decoder.c = SimpleNamespace(
+        dim=768, streams=1, top_k=10, latent=768, expert_hidden=4096, norm_eps=1e-5,
+        blocks=[(i, "M", "E") for i in range(28)], sharing=["off"] * 28,
+    )
+    decoder.bank = SimpleNamespace(
+        cache=SimpleNamespace(width=1, borrow_prefill_bufs=lambda *args, **kw: ([], lambda: None)),
+        mixed=True, slabs={}, sizes={0: 16}, start_prefill=lambda *args, **kw: (None, None),
+    )
+    decoder.books = None
+    decoder.weights = {f"layers.{i}.routed_expert_norm.weight": mx.ones(768) for i in range(28)}
+    decoder._shortcut = decoder._branch = lambda s, p: s[:, :, 0, :]
+    decoder._gate = lambda x, p: (mx.zeros((1, x.shape[1], 10), mx.int32), mx.ones((1, x.shape[1], 10)))
+    decoder.linear = decoder._ffn = decoder._gdp = lambda x, *args: x
+    decoder._write = decoder._combine_write = lambda s, *args: s
+    decoder._combine_write_read_norm = lambda s, rt, *args: (s, rt)
+    decoder._read_norm = lambda s, *args: s[:, :, 0, :]
+
+    state = ModelState()
+    for t in (17, 13):
+        decoder._layers_pebble(t, state, x=mx.zeros((1, t, 768), mx.bfloat16))
+        assert seen[-1].shape == (t * 10, 768) and seen[-1].dtype == mx.bfloat16
+        assert all(buf is seen[-1] for buf in seen[-28:])
+    assert len(seen) == 56 and seen[0] is not seen[-1]
+    monkeypatch.setenv("LAMQ_M5_DIRECT_PACKED", "0")
+    decoder._layers_pebble(9, state, x=mx.zeros((1, 9, 768), mx.bfloat16))
+    assert all(buf is None for buf in seen[-28:])
+
+
 def test_runtime_embed_partial_hot_embed_hit():
     """Verify M5RuntimeMLX.embed() mixes GPU HotEmbedCache rows with cold fallback rows accurately."""
-    from types import SimpleNamespace
     from runtime_mlx.mistral5.model import M5RuntimeMLX
 
     rng = np.random.default_rng(31)

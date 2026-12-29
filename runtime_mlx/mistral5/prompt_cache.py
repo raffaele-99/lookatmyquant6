@@ -31,7 +31,7 @@ from ..common.safetensors_stream import (
     stage_mlx_streaming as _stage_mlx_streaming,
     sweep_disk_cache_index,
 )
-from .cache import Prefix
+from .cache import Prefix, next_cache_capacity, raw_prefill_bytes
 
 MAX_MISTRAL5_DELTA_CHAIN = 8
 _RESTORE_EVAL_BATCH_BYTES = 64 * 1024 * 1024
@@ -56,12 +56,8 @@ def _is_growable_key(key: str) -> bool:
 
 
 def _alloc_capacity(pos: int) -> int:
-    """Match `ModelState.append`'s capacity buckets (powers of two to 16K, 4096-step past 16K)."""
-    if pos <= 0:
-        return 0
-    if pos <= 16384:
-        return max(64, 1 << (pos - 1).bit_length())
-    return ((pos + 4095) // 4096) * 4096
+    """Use the same capacity buckets for restored and freshly allocated tensors."""
+    return next_cache_capacity(pos) if pos > 0 else 0
 
 
 def _stat_model_roots(roots: Sequence[Path]) -> bytes:
@@ -845,6 +841,28 @@ class Mistral5PromptCache:
                 total += int(store.compressed_nbytes())
         return total
 
+    def can_store(self, length: int, snapshot: Prefix) -> bool:
+        """Keep disk saves independent of the in-memory snapshot budget."""
+        if length < self.min_tokens:
+            return False
+        return self.cache_dir is not None or (
+            self.max_entries > 0
+            and (not self.max_ram_bytes or self._snapshot_nbytes(snapshot) <= self.max_ram_bytes)
+        )
+
+    def reserve_for_prefill(self, length: int, *, use_mtp: bool) -> None:
+        """Release LRU references before KV growth. Preserve pending disk writes."""
+        if self._entries:
+            self._trim_memory(self.max_entries - 1, raw_prefill_bytes(length, use_mtp=use_mtp))
+
+    def _trim_memory(self, max_entries: int, reserved: int = 0) -> None:
+        self._entries.sort(key=lambda e: e["used"], reverse=True)
+        del self._entries[max_entries:]
+        if self.max_ram_bytes > 0:
+            used = reserved + sum(e["bytes"] for e in self._entries)
+            while self._entries and used > self.max_ram_bytes:
+                used -= self._entries.pop()["bytes"]
+
     def _remember_memory(self, toks: list[int], snapshot: Prefix, dkey: str) -> None:
         if self.max_entries <= 0 or len(toks) < self.min_tokens:
             return
@@ -867,13 +885,7 @@ class Mistral5PromptCache:
                 "bytes": snap_bytes,
             }
         )
-        self._entries.sort(key=lambda e: e["used"], reverse=True)
-        del self._entries[self.max_entries :]
-        if self.max_ram_bytes > 0:
-            used = sum(e.get("bytes", 0) for e in self._entries)
-            while len(self._entries) > 1 and used > self.max_ram_bytes:
-                dropped = self._entries.pop()
-                used -= dropped.get("bytes", 0)
+        self._trim_memory(self.max_entries)
 
     def _persist_snapshot_to_disk(
         self,

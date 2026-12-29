@@ -62,6 +62,7 @@ from .linear import (
     _default_qwen4_gpu_embed,
     default_qwen4_prefill_chunk,
 )
+from .mapped_moe import load_layer_tensors
 from .moe import PackedQwen4MoEMLX
 from .split_moe import _LookaheadPrefetchRing
 from .ops import (
@@ -78,35 +79,45 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def _prefill_buffers(length: int, *, total_seq: int = 0, native_engines=()):
+def _prefill_buffers(length: int, *, total_seq: int = 0, native_engines=(), mapped_bytes: int = 0):
     """Bound free MLX buffers on smaller Macs and restore the caller's allocator policy."""
     if length < 256 or not 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES:
         yield
         return
     from ..common.native_metal import mlx_prefill_wired_scope
 
-    limit = 512 << 20
+    # The free pool also counts towards the process footprint alongside a long KV cache.
+    limit = (128 if mapped_bytes and total_seq >= 131072 else 512) << 20
     previous = mx.set_cache_limit(limit)
     if previous < limit:
         mx.set_cache_limit(previous)
     try:
-        with mlx_prefill_wired_scope(length, total_seq=total_seq, native_engines=native_engines):
+        with mlx_prefill_wired_scope(
+            length, total_seq=total_seq, native_engines=native_engines, wired_headroom_bytes=mapped_bytes,
+        ):
             yield
     finally:
         if previous > limit:
             mx.set_cache_limit(previous)
 
 
-def _prefill_ranges(length: int, step: int, block: int, dense_left: int):
+def _prefill_ranges(length: int, step: int, block: int, dense_left: int, *, pair_sparse: bool = False):
     """Group complete blocks without crossing the dense-to-sparse attention transition."""
     full = length - length % block
     dense = min(full, max(0, dense_left // block * block))
+    # Large resident batches can process the last short projection block
+    # with its sparse neighbours. Keep the dense boundary and first PLE cap.
+    if step > 1024 and full > dense and dense >= dense_left:
+        full = length
     first = True
     for start, stop in ((0, dense), (dense, full)):
         i = start
         while i < stop:
             # Keep chunk 0 at <= 1024 so cold PLE reads do not double the initial stall.
             take = min(1024, step) if (first and step > 1024 and (stop - i) > 1024) else step
+            # Batch two complete sparse chunks for MoE. Preserve the original partial tail.
+            if pair_sparse and not first and i >= dense_left and stop - i >= 2 * step:
+                take = 2 * step
             hi = min(i + take, stop)
             yield i, hi
             first = False
@@ -178,8 +189,25 @@ def _prefill_drafter(drafter, d_kv, embeddings, h, block, positions):
             drafter.step(tok_emb, previous, kv_cache=d_kv)
 
 
+def _stage_prefill_kv(cache: Qwen4CacheMLX, stop: int, end: int, reserved: int) -> None:
+    """Grow a fresh target cache in 32K steps. Retain the caller's final decode capacity."""
+    if cache.seen_tokens and stop <= cache.cap:
+        return
+    block = 32768
+    cap = ((stop + block - 1) // block) * block
+    if cap >= end:
+        cap = reserved
+    if cache.seen_tokens:
+        cache.ensure_capacity(cap)
+    else:
+        # No buffers exist until the first full-attention layer appends its keys.
+        cache.cap = cap
+
+
 class Qwen4MLXModel(_Qwen4RotaryMLX):
     """Complete Apple Silicon MLX `qwen4-packed-1` and `qwen4-packed-1-split` engine."""
+
+    _mapped_expert_bytes = 0
 
     def __init__(
         self,
@@ -280,7 +308,10 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
 
             self.layers: list[Qwen4DecoderLayerMLX] = []
             for i in range(self.config.num_hidden_layers):
-                lt = mx.load(str(self.packed_dir / f"layer_{i:02d}_packed.safetensors"))
+                lt, mapped = load_layer_tensors(self.packed_dir / f"layer_{i:02d}_packed.safetensors", layer_metas[i])
+                if mapped is not None:
+                    opened.callback(mapped.close)
+                    self._mapped_expert_bytes += mapped.nbytes
                 if overlay_paths is not None:
                     ov = mx.load(str(overlay_paths[i]))
                     for key, tensor in ov.items():
@@ -295,7 +326,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     del ov
                 self.layers.append(Qwen4DecoderLayerMLX(
                     i, lt, layer_metas[i], steering, self.luts, self.fast_luts, self.config,
-                    ple_reader=self.ple_reader, cold_store=self.cold_store,
+                    ple_reader=self.ple_reader, cold_store=self.cold_store, mapped=mapped,
                 ))
                 del lt
                 # Reuse pooled staging buffers across layers, flushing periodically to keep peak bounded.
@@ -599,6 +630,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             n_qsa_layers=n_qsa,
             head_dim=self.config.head_dim,
             n_kv_heads=self.config.num_key_value_heads,
+            active_bytes=mx.get_active_memory() + self._mapped_expert_bytes,
         )
         return Qwen4CacheMLX(self.config, max_seq=max_seq, kv_mode=self.kv_mode, live_kv_mode=lmode)
 
@@ -665,11 +697,17 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             if spec_tree is not None
             else None
         )
-        # Pure Objective-C++ / Metal 4 single-CB decode path (T=1..8, zero extra weight RAM).
+        # A resident MTP prefill can return wide states for all 16 rows.
+        # Only the last row needs logits. Keep the split and full-logit limits.
+        wide_prefill = (
+            return_wide_hidden and not record_hist and aux_layer_ids is None
+            and logits_mode != "all" and not self.is_split
+        )
+        native_rows = 16 if wide_prefill else 8
         if (
             cache is not None
             and B == 1
-            and 1 <= T <= 8
+            and 1 <= T <= native_rows
             and tree_plan is None
             and position_ids_3d is None
             and delta == 0
@@ -737,6 +775,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         aux_captured: list[mx.array] = []
         need_final_norm = (logits_mode != "none") or (return_hidden and not return_wide_hidden) or capture_final_aux
         pipeline = is_gpu and not self.is_split and n_layers > 4
+        mapped_pipeline = pipeline and self._mapped_expert_bytes > 0
+        previous_layer = None
         tight_mem = False
         if pipeline and T >= 256 and 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES:
             ws = int(mx.device_info().get("max_recommended_working_set_size", 0))
@@ -765,13 +805,22 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     capture_aux=cap, tree_plan=tree_plan,
                 )
                 h_norm_carry = None
-            # Under tight working-set headroom (e.g. 256K on 24 GB Macs), retire each layer
-            # immediately so 4-layer graph pipelining does not inflate peak Metal memory into swap.
-            if tight_mem and li + 1 < n_layers:
+            if not pipeline or li + 1 == n_layers:
+                continue
+            # Retire the embedding and first layer's temporaries before the next layer
+            # allocates its buffers. Only tight working sets need this on every layer.
+            if tight_mem or (mapped_pipeline and li == 0 and T >= 256):
                 mx.eval(h, h_norm_carry)
+            elif mapped_pipeline:
+                # Submit the next layer before retiring the previous one. This bounds
+                # in-flight DLPack views without draining the GPU between layers.
+                mx.async_eval(h, h_norm_carry)
+                if previous_layer is not None:
+                    mx.eval(previous_layer)
+                previous_layer = h
             # Start the GPU before the n-gram reads, then submit each group of
             # four layers while the host builds the next part of the graph.
-            elif pipeline and li + 1 < n_layers and (li == 0 or (li + 1) % 4 == 0):
+            elif li == 0 or (li + 1) % 4 == 0:
                 mx.async_eval(h, h_norm_carry)
         if cache is not None:
             cache.seen_tokens += T
@@ -1137,9 +1186,9 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         batch_size: int = 1,
     ) -> int:
         end = cache.seen_tokens + length
-        reserve = cache.pending_kv_bytes(end, batch_size)
+        reserve = self._mapped_expert_bytes + cache.pending_kv_bytes(end, batch_size)
         if d_kv is not None:
-            reserve += d_kv.pending_kv_bytes(end - 1, batch_size)
+            reserve += d_kv.pending_kv_bytes(end - 1, batch_size) + getattr(d_kv, "mapped_expert_bytes", 0)
         return default_qwen4_prefill_chunk(pending_bytes=reserve, split=self.is_split)
 
     def prefill(
@@ -1157,6 +1206,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         position_ids_3d: np.ndarray | None = None,
         rope_delta: int = 0,
         cancel_check: Callable[[], bool] | None = None,
+        _suffix_length: int = 0,
     ):
         """Append a prompt or suffix, returning its last-token logits and hidden state."""
         ids = np.asarray(prompt_ids, dtype=np.int64)
@@ -1183,10 +1233,12 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         if position_ids_3d is not None:
             position_ids_3d = self._positions_3d(position_ids_3d, ids.shape[1])
         end = cache.seen_tokens + ids.shape[1]
+        mapped_bytes = self._mapped_expert_bytes + getattr(d_kv, "mapped_expert_bytes", 0)
         if ids.shape[0] == 1 and cache.live_kv_mode != "e8":
             is_native_mtp = d_kv is not None and not is_dflash2 and hasattr(d_kv, "enable_live_kv")
             n_qsa = self.config.layer_types.count("full_attention") + (1 if is_native_mtp else 0)
             pending_kv = cache.pending_kv_bytes(end, ids.shape[0])
+            # Clean expert pages still compete with KV for Metal working-set capacity.
             if is_native_mtp:
                 pending_kv += d_kv.pending_kv_bytes(end - 1, ids.shape[0])
             lmode = resolve_qwen4_live_kv_mode(
@@ -1195,6 +1247,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                 n_qsa_layers=n_qsa,
                 head_dim=self.config.head_dim,
                 n_kv_heads=self.config.num_key_value_heads,
+                active_bytes=mx.get_active_memory() + mapped_bytes,
                 pending_kv_bytes=pending_kv,
             )
             if lmode == "e8":
@@ -1208,23 +1261,64 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
             block = min(step, _projection_rows(apple_silicon_memory_bytes()))
         cache.prefill_chunk = step
         eng = getattr(self, "_native_engine", None)
-        if eng is not None and end > cache.cap and hasattr(eng, "clear_dynamic_maps"):
+        mapped_prefill = (
+            self._mapped_expert_bytes > 0 and ids.shape[1] >= 256 and end >= 49152
+            and mx.default_device() == mx.gpu
+        )
+        if mapped_prefill and eng is None:
+            eng = self._get_native_engine()
+        d_need = (end if is_dflash2 else end - 1) if d_kv is not None else 0
+        growing_kv = end > cache.cap or (d_kv is not None and d_need > d_kv.cap)
+        if eng is not None and growing_kv and hasattr(eng, "clear_dynamic_maps"):
             eng.clear_dynamic_maps()
-        with _prefill_buffers(ids.shape[1], total_seq=end, native_engines=(eng,)), self._gpu_cache_prefill_scope(prefill_tokens=int(ids.shape[1])), ExitStack() as stack:
+        with (
+            _prefill_buffers(ids.shape[1], total_seq=end, native_engines=(eng,), mapped_bytes=mapped_bytes),
+            self._gpu_cache_prefill_scope(prefill_tokens=int(ids.shape[1])),
+            ExitStack() as stack,
+        ):
             if self.cold_store is not None and ids.shape[1] >= 128:
                 stack.enter_context(self.cold_store.prefill_staging(max_bytes=160 << 20, wait_fn=mx.eval))
-            # Grow a resumed cache once for the whole suffix, before processing its first chunk.
+            # Grow a resumed cache before pinning clean-mmap experts onto MLX's prefill queue.
             cache.ensure_capacity(end, batch_size=ids.shape[0])
             if d_kv is not None:
-                d_kv.ensure_capacity(end if is_dflash2 else end - 1, batch_size=ids.shape[0])
+                d_kv.ensure_capacity(d_need, batch_size=ids.shape[0])
+            if mapped_prefill and eng is not None and eng.set_prefill_queue(True):
+                stack.callback(eng.set_prefill_queue, False)
             wide = drafter is not None and drafter.needs_wide_hidden
             dflash_window_start = max(0, end - d_kv.ring_cap) if (is_dflash2 and d_kv is not None) else 0
             logits = h_cur = None
+            # Below the 64-row GDN prefill threshold, a cached MTP request can
+            # reuse the active decode queue. Keep the prefix chunk size for later turns.
+            native_mtp = (
+                eng is not None and wide and not is_dflash2 and ids.shape[0] == 1
+                and position_ids_3d is None and getattr(d_kv, "_streaming", False)
+                and getattr(d_kv, "live_kv_mode", "off") == "off"
+            )
+            native_suffix = (
+                native_mtp and not self.is_split and cache.live_kv_mode == "off"
+                and cache.seen_tokens > 0 and ids.shape[1] <= _suffix_length < 64
+                and image_embeds is None and inputs_embeds is None and not rope_delta and not cache.rope_delta
+            )
+            if native_suffix:
+                step = block = min(16, step)
             dense_left = self.config.indexer_budget - cache.seen_tokens
-            ranges_list = list(_prefill_ranges(ids.shape[1], step, block, dense_left))
+            pair_sparse = (
+                self._mapped_expert_bytes > 0 and step == 1024 and not chunk and ids.shape[0] == 1
+                and cache.live_kv_mode == "off" and mx.default_device() == mx.gpu
+            )
+            ranges_list = list(_prefill_ranges(ids.shape[1], step, block, dense_left, pair_sparse=pair_sparse))
             active_cancel = cancel_check if cancel_check is not None else current_cancel_check()
             if active_cancel is not None and active_cancel():
                 raise InferenceCancelled()
+            # Allocating all 3.2 GB of target KV on the first chunk can trigger
+            # swap while macOS reclaims clean pages. Never shrink a populated cache.
+            stage_kv = (
+                mapped_prefill and end >= 131072 and ids.shape[0] == 1 and cache.bits == 8
+                and cache.live_kv_mode == "off" and not cache.seen_tokens
+                and not cache.k_cache and not cache.qsa_k_cmp
+                and 0 < apple_silicon_memory_bytes() < HIGH_RAM_BYTES
+            )
+            reserved_cap = cache.cap
             if self._can_pebble_split_prefill(
                 ids,
                 step,
@@ -1260,6 +1354,8 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                 part = ids[:, i:stop]
                 chunk_start_pos = cache.seen_tokens
                 chunk_end_pos = chunk_start_pos + part.shape[1]
+                if stage_kv:
+                    _stage_prefill_kv(cache, chunk_end_pos, end, reserved_cap)
                 embeddings = None
                 if image_embeds is not None:
                     embeddings = self._embed_image_rows(part, images, rows[:, i:stop])
@@ -1277,7 +1373,7 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     return_hidden=need_hidden,
                     ids_np=part,
                     logits_mode="last" if last and output_head else "none",
-                    final_norm_rows=block,
+                    final_norm_rows=0 if native_suffix else block,
                     pending_ple=pending_ple,
                     inputs_embeds=embeddings,
                     position_ids_3d=positions,
@@ -1311,8 +1407,15 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
                     if d_kv is not None:
                         if wide:
                             d_kv.rope_delta = cache.rope_delta
+                            # Finish the MLX head and KV writes before the single-row
+                            # MTP update switches to the native command queue.
+                            if native_mtp and not native_suffix and last and output_head and part.shape[1] == 1:
+                                cache.materialize(logits, h)
                         _prefill_drafter(drafter, d_kv, embeddings, h, block, positions)
                         d_kv.last_hidden = h_cur
+                    # Only the last row survives into the next chunk. Release the
+                    # full wide state before the next 2048-token forward starts.
+                    del result, h
                 pending = d_kv.pending_arrays() if d_kv is not None else ()
                 cache.materialize(logits, h_cur, *pending)
                 if active_cancel is not None and active_cancel():

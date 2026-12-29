@@ -42,7 +42,7 @@ from .kernels import (
     _qsa_live_kv_attention,
     _qsa_tree_attention,
     _run_q4_gdn_chunk_nax,
-    run_q4_hc_nax_q8,
+    run_q4_hc_nax,
 )
 from ..common.weight_codecs import bf12_exact_matmul
 from .linear import (
@@ -58,6 +58,7 @@ from .linear import (
     _packed_matvec_mx,
     default_qwen4_prefill_chunk,
 )
+from .mapped_moe import MappedExperts
 from .moe import PackedQwen4MoEMLX, _StreamedMoESide
 from .ops import (
     _apply_partial_rope_mx,
@@ -75,6 +76,11 @@ from .ops import (
     qwen4_rms_norm_gated_mx,
     qwen4_rms_norm_mx,
 )
+
+
+def _paired_prefill(cache: Qwen4CacheMLX | None, length: int) -> bool:
+    """Recognise two logical chunks processed in one mapped-expert batch."""
+    return length == 2048 and cache is not None and cache.prefill_chunk == 1024
 
 
 class Qwen4GatedResidualMLX:
@@ -152,19 +158,21 @@ class Qwen4GatedResidualMLX:
             wq_u, sc_u, bi_u = self._up_q8
             b = self._hc_bits
             if self.use_combine:
+                # MLX uses a different Q6 reduction order on small batches.
+                # Fuse only the large prefill tiles that use the same K traversal.
+                rows = h_norm.size // 8192
                 if (
-                    b == 8
+                    ((b == 8 and rows >= 128) or (b == 6 and rows >= 1024))
                     and self._down_m == 256
                     and self.hc_count == 4
                     and self.hidden_size == 2048
                     and h_norm.dtype == mx.bfloat16
-                    and (h_norm.size // 8192) >= 128
                     and qmm_tile_rows.get() == 0
                     and mx.default_device() == mx.gpu
                     and _has_mpp()
                     and os.environ.get("LAMQ_QWEN4_NAX_HC", "1") != "0"
                 ):
-                    mixed, inj = run_q4_hc_nax_q8(h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u)
+                    mixed, inj = run_q4_hc_nax(h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u, bits=b)
                     return mixed, hyper_input, inj
                 mixed, inj = _hc_q_body_c(
                     h_norm, wq_d, sc_d, bi_d, wq_u, sc_u, bi_u,
@@ -199,6 +207,7 @@ class Qwen4DecoderLayerMLX:
         cold_store: ColdExpertBlobStore | None = None,
         *,
         prefix: str | None = None,
+        mapped: MappedExperts | None = None,
     ):
         self.layer_idx = layer_idx
         self.cfg = cfg
@@ -214,6 +223,7 @@ class Qwen4DecoderLayerMLX:
         )
         self.mlp = PackedQwen4MoEMLX(
             layer_idx, layer_tensors, layer_meta, steering, luts, fast_luts, cfg, cold_store=cold_store, prefix=pref,
+            mapped=mapped,
         )
 
         self.has_ple = (layer_idx + 1) in cfg.ple_layer_ids
@@ -998,7 +1008,11 @@ class Qwen4DecoderLayerMLX:
             is_gpu = mx.default_device() == mx.gpu
         B, T, _ = x.shape
         mixed_qkv, z_raw = self.qkvz_fused(x)
-        ab_p = x @ self.in_proj_ab.T
+        if _paired_prefill(cache, T):
+            # MLX changes the BF16 accumulation order for this tall, narrow product.
+            ab_p = mx.concatenate([part @ self.in_proj_ab.T for part in mx.split(x, 2, axis=1)], axis=1)
+        else:
+            ab_p = x @ self.in_proj_ab.T
 
         HK = self.cfg.linear_num_key_heads
         HV = self.cfg.linear_num_value_heads
@@ -1200,6 +1214,18 @@ class Qwen4DecoderLayerMLX:
                 q, iq, groups, cache.live_kv[self.layer_idx],
                 start=start_pos, gs=self.cfg.indexer_compress_ratio, budget=self.cfg.indexer_budget,
             )
+        elif _paired_prefill(cache, T):
+            # Score tile lengths choose the reduction kernel for the final rows.
+            # Keep their original boundaries while sharing the updated KV arrays.
+            rows = T // 2
+            attn_out = mx.concatenate([
+                _qsa_attention(
+                    q[:, :, i:i + rows], iq[:, i:i + rows], groups, k_parts, v_parts,
+                    start=start_pos + i, gs=self.cfg.indexer_compress_ratio,
+                    budget=self.cfg.indexer_budget, bits=cache.bits,
+                )
+                for i in (0, rows)
+            ], axis=2)
         else:
             attn_out = _qsa_attention(
                 q, iq, groups, k_parts, v_parts,

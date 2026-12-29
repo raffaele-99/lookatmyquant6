@@ -220,6 +220,26 @@ def calibrated_sampling_step_accept(p_sel: float) -> float:
     return 0.44 + 0.8333 * p
 
 
+@dataclass(frozen=True)
+class VerifyCostProfile:
+    """Give the estimated marginal costs in milliseconds for a resident model."""
+
+    draft_ms: float
+    marginal_ms: float
+    # Entry zero is the cost of growing the target batch from one row to two.
+    increments_ms: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        for cost in (self.draft_ms, self.marginal_ms, *self.increments_ms):
+            if not math.isfinite(cost) or cost <= 0.0:
+                raise ValueError("Speculative costs must be positive finite values")
+
+    def row_cost(self, width: int) -> float:
+        if 2 <= width < 2 + len(self.increments_ms):
+            return self.increments_ms[width - 2]
+        return self.marginal_ms
+
+
 class DinkelbachStoppingPolicy:
     """Renewal-reward elasticity-aware adaptive stopping for speculative drafting (`K = 1..7`).
 
@@ -244,6 +264,7 @@ class DinkelbachStoppingPolicy:
         early_exit_scale: float = 1.0,
         ood_rho: tuple[float, ...] | None = None,
         sampling_mode: bool = False,
+        cost_profile: VerifyCostProfile | None = None,
     ) -> None:
         self.base_steps = max(1, int(base_steps))
         self.max_steps = max(self.base_steps, int(max_steps))
@@ -254,6 +275,8 @@ class DinkelbachStoppingPolicy:
         self.early_exit_scale = float(early_exit_scale)
         self._ood_rho = tuple(ood_rho) if ood_rho is not None else self._OOD_RHO
         self.sampling_mode = bool(sampling_mode)
+        self.cost_profile = cost_profile
+        self._verify_slope = cost_profile.marginal_ms if cost_profile else None
 
         # Physics-anchored prior before online EMAs warm up (Track 4 Section 2.1)
         self._prior_tau = (
@@ -263,7 +286,7 @@ class DinkelbachStoppingPolicy:
         )
         self._ema_emit: float = 0.0
         self._ema_cycle_ms: float = 0.0
-        self._ema_draft_ms: float = 2.5
+        self._ema_draft_ms = cost_profile.draft_ms if cost_profile else 2.5
         self._samples: int = 0
         # Per-T verify latency EMAs to estimate empirical marginal dC_verify(T)
         self._verify_ms_by_t: dict[int, float] = {}
@@ -272,6 +295,7 @@ class DinkelbachStoppingPolicy:
         self._ema_acc_obs: float = 1.6
         self._ema_conf_pred: float = 1.6
         self._ema_step_acc: float = 0.78
+        self._ema_step_trials: float = float(self.base_steps)
         self._ema_miss_scale: float = 0.0
         self._ema_service_ms: float = 0.45
 
@@ -295,8 +319,34 @@ class DinkelbachStoppingPolicy:
             and self.acceptance_cal < 0.72
         )
 
+    def _fit_verify_cost(self) -> None:
+        """Fit the resident width cost with a weak prior on its slope."""
+        if self.cost_profile is None or len(self._verify_ms_by_t) < 2:
+            return
+        # Each bucket is an EMA. Cap the influence of frequently visited widths.
+        weights = {t: min(4, n) for t, n in self._verify_n_by_t.items()}
+        centre = sum(t * w for t, w in weights.items()) / sum(weights.values())
+        # A four-row span has the same influence as the initial estimate.
+        variance = 16.0
+        prior = self.cost_profile.marginal_ms
+        covariance = variance * prior
+        for t, w in weights.items():
+            dx = t - centre
+            covariance += w * dx * self._verify_ms_by_t[t]
+            variance += w * dx * dx
+        self._verify_slope = max(0.5, min(1.8 * prior, covariance / variance))
+
     def marginal_verify_ms(self, next_t: int) -> float | None:
         """Estimate marginal verify cost (ms) of growing verify batch from `next_t - 1` to `next_t`."""
+        if self.cost_profile is not None and self._verify_slope is not None:
+            # Scale the width curve to this device. Then use neighbouring observations.
+            ms, counts = self._verify_ms_by_t, self._verify_n_by_t
+            slope = self._verify_slope * self.cost_profile.row_cost(next_t) / self.cost_profile.marginal_ms
+            if next_t in ms and next_t - 1 in ms:
+                confidence = min(0.4, 0.05 * min(counts[next_t], counts[next_t - 1]))
+                local = max(0.5 * slope, min(1.5 * slope, ms[next_t] - ms[next_t - 1]))
+                slope += confidence * (local - slope)
+            return slope
         dt_pow = float(max(2, next_t) ** 0.72 - max(1, next_t - 1) ** 0.72)
         dc_emp: float | None = None
         if len(self._verify_ms_by_t) >= 2:
@@ -336,15 +386,42 @@ class DinkelbachStoppingPolicy:
             return max(dc_emp, dc_phys)
         return dc_phys if dc_phys is not None else dc_emp
 
+    def _row_threshold(self, width: int, *, draft: bool) -> float:
+        """Price a new target row. A bonus row costs no additional draft step."""
+        profile = self.cost_profile
+        assert profile is not None
+        reference_rate = self._prior_tau / (profile.marginal_ms + profile.draft_ms)
+        prior = reference_rate * (profile.row_cost(width) + (profile.draft_ms if draft else 0.0))
+        rate = self.lambda_tok_per_ms
+        if rate <= 0.0:
+            return prior
+        dc = self.marginal_verify_ms(width)
+        assert dc is not None
+        observed = rate * (dc + (self._ema_draft_ms if draft else 0.0))
+        # Use a shrinking tolerance to suppress timing jitter on short runs.
+        # The rate estimator switches to exponential smoothing after 64 cycles.
+        radius = 2.0 * prior / math.sqrt(min(64, self._samples))
+        return max(observed - radius, min(prior, observed + radius))
+
+    def tau_bonus(self, step_done: int) -> float:
+        """Price the bonus after verifying step_done proposals."""
+        if self.cost_profile is None:
+            dc = self.marginal_verify_ms(step_done + 1)
+            rate = self.lambda_tok_per_ms
+            return dc * rate if dc is not None and rate > 0.0 else self._prior_tau
+        return self._row_threshold(step_done + 1, draft=False)
+
     def tau_chain(self, step_done: int) -> float:
-        """Return Dinkelbach stopping threshold `tau*` for adding draft step `step_done + 1`."""
+        """Return the threshold for adding one more proposal and its target row."""
+        if self.cost_profile is not None:
+            tau = self._row_threshold(step_done + 2, draft=True)
+            return max(self.tau_floor, min(self.tau_ceil, tau))
         lam = self.lambda_tok_per_ms
         dc = self.marginal_verify_ms(step_done + 2)
         if lam <= 0.0 or dc is None:
             return self._prior_tau
         raw_tau = lam * (dc + self._ema_draft_ms)
         clamped = max(self.tau_floor, min(self.tau_ceil, raw_tau))
-        # Smooth blend from prior over first 12 cycles
         w = min(1.0, max(0.0, (self._samples - 3) / 9.0))
         return (1.0 - w) * self._prior_tau + w * clamped
 
@@ -378,6 +455,12 @@ class DinkelbachStoppingPolicy:
         exp_acc = self.acceptance_cal * self.calibrated_step_prob(1, step0_conf)
         return exp_acc < lam * dc2 * 0.90
 
+    def expected_next_accept(self, step_done: int, q_cur: float) -> float:
+        rho_next = self._ood_rho[min(max(0, step_done), len(self._ood_rho) - 1)]
+        if self.sampling_mode:
+            return min(0.94, max(0.50, 0.55 * self._ema_step_acc + 0.45 * q_cur) * rho_next)
+        return min(0.95, (0.50 + 0.45 * q_cur) * rho_next)
+
     def should_continue_step(
         self, step_done: int, step_conf: float, cum_conf: float, remaining: int
     ) -> bool:
@@ -385,11 +468,7 @@ class DinkelbachStoppingPolicy:
         if step_done >= min(self.max_steps, remaining):
             return False
         q_cur = max(0.0, min(1.0, float(step_conf)))
-        rho_next = self._ood_rho[min(max(0, step_done), len(self._ood_rho) - 1)]
-        if self.sampling_mode:
-            exp_next_p = min(0.94, max(0.50, 0.55 * self._ema_step_acc + 0.45 * q_cur) * rho_next)
-        else:
-            exp_next_p = min(0.95, (0.50 + 0.45 * q_cur) * rho_next)
+        exp_next_p = self.expected_next_accept(step_done, q_cur)
         cal = self.acceptance_cal if self._in_cold_low_al_storm else 1.0
         expected_marginal_acc = cal * float(cum_conf) * exp_next_p
         tau = self.tau_chain(step_done)
@@ -417,13 +496,14 @@ class DinkelbachStoppingPolicy:
         draft_ms: float,
         *,
         accepted: int | None = None,
+        tested_steps: int | None = None,
         pred_acc: float | None = None,
         cold_misses: int | None = None,
         service_ms: float | None = None,
         update_verify_bucket: bool = True,
     ) -> None:
         """Update online Dinkelbach throughput and marginal-cost EMAs after a cycle."""
-        a = 0.22
+        a = 1.0 / min(64, self._samples + 1) if self.cost_profile is not None else 0.22
         if self._samples == 0:
             self._ema_emit = float(emitted)
             self._ema_cycle_ms = max(1.0, float(cycle_ms))
@@ -437,10 +517,20 @@ class DinkelbachStoppingPolicy:
             step_cap = max(12.0, self._ema_draft_ms * 3.0)
             self._ema_draft_ms = 0.8 * self._ema_draft_ms + 0.2 * min(step_ms, step_cap)
         if accepted is not None and draft_steps > 0:
-            trials = min(int(draft_steps), int(accepted) + 1)
-            if trials > 0:
-                obs_p = float(accepted) / float(trials)
-                self._ema_step_acc = 0.88 * self._ema_step_acc + 0.12 * obs_p
+            if tested_steps is not None:
+                # Estimate per-token acceptance from the ratio of two EMAs.
+                # A first-token rejection contributes one trial, a long run contributes many.
+                if not 0 <= accepted <= tested_steps <= draft_steps:
+                    raise ValueError("Invalid number of tested draft tokens")
+                if tested_steps:
+                    hits = self._ema_step_acc * self._ema_step_trials
+                    self._ema_step_trials = 0.88 * self._ema_step_trials + 0.12 * tested_steps
+                    self._ema_step_acc = (0.88 * hits + 0.12 * accepted) / self._ema_step_trials
+            else:
+                trials = min(int(draft_steps), int(accepted) + 1)
+                if trials > 0:
+                    obs_p = float(accepted) / float(trials)
+                    self._ema_step_acc = 0.88 * self._ema_step_acc + 0.12 * obs_p
         if accepted is not None and pred_acc is not None and pred_acc > 0.0:
             a_cal = 0.18
             self._ema_acc_obs = (1.0 - a_cal) * self._ema_acc_obs + a_cal * float(accepted)
@@ -451,7 +541,11 @@ class DinkelbachStoppingPolicy:
         if service_ms is not None and service_ms > 0.0:
             svc_eff = max(0.25, min(1.10, float(service_ms) * 0.50))
             self._ema_service_ms = 0.80 * self._ema_service_ms + 0.20 * svc_eff
-        if update_verify_bucket and verify_t >= 2 and verify_ms > 0.0:
+        # The first resident call can pay for attaching the entire weight set.
+        # Count that time in throughput, but do not price later rows from it.
+        if self.cost_profile is not None and self._samples == 1:
+            return
+        if update_verify_bucket and verify_t >= (1 if self.cost_profile else 2) and verify_ms > 0.0:
             prev_n = self._verify_n_by_t.get(verify_t, 0)
             if prev_n == 0:
                 self._verify_ms_by_t[verify_t] = float(verify_ms)
@@ -460,6 +554,8 @@ class DinkelbachStoppingPolicy:
                     0.75 * self._verify_ms_by_t[verify_t] + 0.25 * float(verify_ms)
                 )
             self._verify_n_by_t[verify_t] = prev_n + 1
+            if self.cost_profile is not None:
+                self._fit_verify_cost()
 
 
 @mx.compile
@@ -729,11 +825,14 @@ def verify_tree_sampled_sparse(
     child_order_by_node: dict[int, list[int]],
     sample_toks: list[int] | np.ndarray,
     draw_u: Callable[[], float],
+    det_nodes: set[int] | None = None,
 ) -> tuple[list[int], list[int]]:
     """Exact SpecInfer Theorem 1 without-replacement tree verification on sparse top-K rows.
 
-    Preserves the exact target distribution `P(x) = p(x)` for every token in the full
-    vocabulary with zero dense `[V]` allocation (`< 5 us` on CPU).
+    Supports mixed stochastic + deterministic children via optional `det_nodes` (each node
+    in `det_nodes` is tested as a deterministic singleton `delta_{tok}` against the current
+    residual distribution `p_map`), preserving the exact target distribution `P(x) = p(x)`
+    for every token in the full vocabulary with zero dense `[V]` allocation (`< 5 us` on CPU).
     """
     path = [0]
     produced: list[int] = []
@@ -792,6 +891,7 @@ def verify_tree_sampled_sparse(
                         for tid in p_map:
                             p_map[tid] *= inv_r
                     else:
+                        p_map.clear()
                         break
             if accepted_node is not None:
                 produced.append(int(tree.tokens[accepted_node]))
@@ -809,6 +909,25 @@ def verify_tree_sampled_sparse(
             accepted_node = None
             for cn in ch_order:
                 tok_c = int(tree.tokens[cn])
+                if det_nodes is not None and cn in det_nodes:
+                    # Deterministic singleton draft child tested against current residual `p_map`:
+                    # accept with prob `p_map[tok_c]`, else zero `tok_c` and renormalize (exact!).
+                    pv = p_map.get(tok_c, 0.0)
+                    if pv > 0.0 and (pv >= 1.0 or float(draw_u()) < pv):
+                        accepted_node = cn
+                        break
+                    if tok_c in p_map:
+                        del p_map[tok_c]
+                        rem = sum(p_map.values())
+                        if rem > 1e-15:
+                            inv_r = 1.0 / rem
+                            for tid in p_map:
+                                p_map[tid] *= inv_r
+                        else:
+                            p_map.clear()
+                            break
+                    q_rem.pop(tok_c, None)
+                    continue
                 q_s = sum(q_rem.values())
                 if q_s <= 1e-15:
                     break

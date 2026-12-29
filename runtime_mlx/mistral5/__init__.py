@@ -1,5 +1,6 @@
 """Mistral 5 Nano bundle metadata. Importing this module needs neither GPU runtime."""
 
+from .cache import MAC_CACHE_BYTES as MAC_CACHE_BYTES
 from .cache import PromptCache
 from .tokenizer import M5Tokenizer, Tekken
 
@@ -7,9 +8,6 @@ FORMAT = "mistral5-nano-lamq-v1"
 MIXED_FORMAT = "mistral5-nano-lamq-mixed-v1"
 FORMATS = (FORMAT, MIXED_FORMAT)
 MAC_PRESET = "24gb_mac"
-# 11.0 GB expert arena at <=64K (auto-trimmed at 128K and 256K by recommend_arena_bytes) paired
-# with Exclusive UBC L2 and Neyman-Pearson k=+1 lookahead on 24 GiB Macs.
-MAC_CACHE_BYTES = 11_000_000_000
 PRESETS = ("all", "32gb_5090", "24gb", MAC_PRESET, "16gb", "12gb")
 VARIANTS = ("mtp_rtr2", "mtp_stock")
 TIER1, TIER2 = "tier1_rtr3", "tier2_rtr2p5"

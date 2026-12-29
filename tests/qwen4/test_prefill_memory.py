@@ -67,6 +67,42 @@ def test_wide_chunks_keep_partial_blocks_and_the_attention_boundary():
     assert list(_prefill_ranges(595, 1024, 1024, 2048)) == [(0, 595)]
 
 
+def test_mapped_batches_pair_only_complete_sparse_chunks():
+    ranges = list(_prefill_ranges(262080, 1024, 256, 2048, pair_sparse=True))
+    assert ranges[:3] == [(0, 1024), (1024, 2048), (2048, 4096)]
+    assert ranges[-3:] == [(260096, 261120), (261120, 261888), (261888, 262080)]
+    assert all(b - a == 2048 for a, b in ranges[2:-3])
+    assert all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))
+    assert list(_prefill_ranges(4096, 1024, 256, 0, pair_sparse=True)) == [
+        (0, 1024), (1024, 3072), (3072, 4096),
+    ]
+
+
+def test_staged_prefill_preserves_packed_kv_indexer_and_decode_capacity():
+    from runtime_mlx.qwen4.model import _stage_prefill_kv
+
+    cache = Qwen4CacheMLX(Qwen4Config(), max_seq=262609, kv_mode="q8_0")
+    end, reserved = 262080, cache.cap
+    _stage_prefill_kv(cache, 1024, end, reserved)
+    assert cache.cap == 32768
+    # One small head exercises the same six packed components without allocating a full context.
+    rows = mx.arange(128).reshape(1, 1, 4, 32).astype(mx.bfloat16)
+    cache.append_kv(0, 0, rows, -rows)
+    cache.qsa_k_cmp[0] = mx.ones((1, cache.cap // 4, 2), dtype=mx.bfloat16)
+    cache.materialize()
+    reference = [mx.array(getattr(cache, key)[0][:, :, :4]) for key in cache._kv_names]
+    mx.eval(reference)
+    for pos in range(32768, end, 32768):
+        cache.seen_tokens = pos
+        _stage_prefill_kv(cache, pos + 2048, end, reserved)
+        assert cache.cap == (pos + 32768 if pos + 32768 < end else reserved)
+        assert cache.qsa_k_cmp[0].shape[1] == cache.cap // 4
+        assert mx.all(cache.qsa_k_cmp[0][:, :8192] == 1).item()
+        for key, expected in zip(cache._kv_names, reference, strict=True):
+            assert mx.array_equal(getattr(cache, key)[0][:, :, :4], expected).item()
+    assert cache.cap == reserved == 262612
+
+
 def test_wide_prefill_keeps_router_and_hc_projection_rounding():
     rows = ops._projection_rows(linear.apple_silicon_memory_bytes())
     x = mx.random.normal((1024, 2048), dtype=mx.bfloat16)
@@ -120,6 +156,45 @@ def test_mpp_chunk_reserves_future_cache(monkeypatch):
     assert linear.default_qwen4_prefill_chunk(split=True) == 256
     info["memory_size"] = 32 << 30
     assert linear.default_qwen4_prefill_chunk() == 512
+
+
+def test_mapped_prefill_reserves_both_models_and_pending_cache(monkeypatch):
+    from types import SimpleNamespace
+    from runtime_mlx.qwen4 import model
+
+    gib = 1 << 30
+    working_set = 18 * gib
+    monkeypatch.setattr(mx, "device_info", lambda: {"max_recommended_working_set_size": working_set})
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 2 * gib)
+    monkeypatch.setattr(linear, "_has_mpp", lambda: True)
+    monkeypatch.setattr(linear, "apple_silicon_memory_bytes", lambda: 24 * gib)
+    target = SimpleNamespace(_mapped_expert_bytes=9 * gib, is_split=False)
+    cache = SimpleNamespace(seen_tokens=0, pending_kv_bytes=lambda end, batch: 3 * gib)
+    draft = SimpleNamespace(mapped_expert_bytes=gib // 2, pending_kv_bytes=lambda end, batch: gib // 2)
+    chunk = model.Qwen4MLXModel.prefill_chunk_size
+    assert chunk(target, cache, None, 262080) == 2048
+    assert chunk(target, cache, draft, 262080) == 1024
+
+
+def test_long_mapped_prefill_restores_allocator_limits(monkeypatch):
+    from runtime_mlx.qwen4 import model
+
+    gib = 1 << 30
+    limits = {"cache": 2 * gib, "wired": 0}
+
+    def set_limit(name, value):
+        old, limits[name] = limits[name], value
+        return old
+
+    monkeypatch.setattr(model, "apple_silicon_memory_bytes", lambda: 24 * gib)
+    monkeypatch.setattr(mx, "device_info", lambda: {"max_recommended_working_set_size": 18 * gib})
+    monkeypatch.setattr(mx, "set_cache_limit", lambda n: set_limit("cache", n))
+    monkeypatch.setattr(mx, "set_wired_limit", lambda n: set_limit("wired", n))
+    with pytest.raises(RuntimeError, match="cancel"):
+        with model._prefill_buffers(262080, total_seq=262080, mapped_bytes=10 * gib):
+            assert limits == {"cache": 128 << 20, "wired": 8 * gib}
+            raise RuntimeError("cancel")
+    assert limits == {"cache": 2 * gib, "wired": 0}
 
 
 @pytest.mark.parametrize(("memory", "length", "previous", "expected"), [

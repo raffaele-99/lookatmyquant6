@@ -59,6 +59,7 @@ typedef struct {
     const char *kname_t1;
     const char *kname_grp;
     const char *kname_plan;
+    uint32_t file_backed;
 } Q4MoESideDesc;
 
 typedef struct {
@@ -268,6 +269,20 @@ typedef struct {
     const LamqPtrView *qsa_k_cmp;
 } Q4CacheDesc;
 
+/* Optional timings from one resident forward. Precise counters can perturb dispatch overlap. */
+typedef struct {
+    const char *stage;
+    uint64_t ticks;
+} Q4ForwardStamp;
+
+typedef struct {
+    uint64_t frequency;
+    uint32_t count, detailed, replay_delta, candidates, overflow;
+    uint32_t survivors[16];
+    uint32_t routed_layers, units[12];
+    Q4ForwardStamp stamps[1024];
+} Q4ForwardProfile;
+
 typedef struct {
     uint32_t T;
     uint32_t start_pos;
@@ -286,13 +301,12 @@ typedef struct {
     uint64_t aux_capture_mask;  /* bit li set -> copy attn h_in of layer li into aux_out */
     uint32_t aux_capture_final; /* 1 -> also append final_mixer output to aux_out */
     LamqPtrView aux_out;        /* optional [T, n_aux * 2048] bf16 */
-    uint32_t tree_mode;         /* 1 = DFS-preorder SpecTree verify (T <= 8, leaves cache untouched until commit_tree) */
-    uint32_t tree_depths_packed;/* 4 bits/node: depth of node t in [0..7] */
-    uint32_t tree_anc_lo;       /* 8 bits/node: ancestor bitmask for nodes 0..3 */
-    uint32_t tree_anc_hi;       /* 8 bits/node: ancestor bitmask for nodes 4..7 */
-    int32_t  tree_parents[8];
-    uint32_t tree_child_counts[8];
-    int32_t  tree_gdn_anc[24];  /* [8, 3] signed ancestor indices for 4-tap GDN conv */
+    uint32_t tree_mode;             /* 1 = DFS-preorder SpecTree verify (T <= 16, leaves cache untouched until commit_tree) */
+    uint32_t tree_depths_packed[2]; /* 4 bits/node: [0]=nodes 0..7, [1]=nodes 8..15, depth in [0..15] */
+    uint32_t tree_anc[8];           /* 16 bits/node: node t at (tree_anc[t >> 1] >> ((t & 1) * 16)) & 0xFFFF */
+    int32_t  tree_parents[16];
+    uint32_t tree_child_counts[16];
+    int32_t  tree_gdn_anc[48];      /* [16, 3] signed ancestor indices for 4-tap GDN conv */
     uint32_t argmax_out[16];    /* output: top-1 token ID per row when compute_argmax != 0 */
     /* 1-CB Fused Cert4p1 Sampling (`sample_mode == 1` for 1 <= top_k <= 64, ZERO 248K scatter & ZERO 2nd CB!) */
     uint32_t sample_mode;       /* 0 = off, 1 = 1-CB fused Cert4p1 top_k<=64 sample (+ optional sparse q in io_topk) */
@@ -312,11 +326,12 @@ typedef struct {
     /* Optional async PLE fill callback: runs overlapped with Layer 0 GPU execution before CB1 commits */
     int (*ple_fill_cb)(void *user, void *dst_ple_u16);
     void *ple_fill_user;
-    /* Deferred 2-half ping-pong GDN state tracking (0 B extra RAM, linear AND tree!) */
-    uint32_t gdn_write_off;          /* 0 or 16: half of rb_buf[0..31] this round writes x_gdn/ab into */
-    uint32_t gdn_n_pending;          /* 0..16 pending accepted slots from previous round in OTHER half */
+    /* Deferred GDN state and update history. */
+    uint32_t gdn_write_off;          /* Slot in rb_buf[0..31]. Low four bits count carried rows. */
+    uint32_t gdn_n_pending;          /* 0..16 previously accepted slots */
     uint8_t  gdn_pend_slots[16];     /* up to 16 slot indices (0..31) to replay & commit into gdn_rec */
     uint32_t gdn_defer_write;        /* 1 = skip writing post-round state to s_alt (deferred until next round!) */
+    Q4ForwardProfile *profile;       /* NULL disables timestamps */
 } Q4ForwardArgs;
 
 Q4NativeEngine *q4_engine_create(
@@ -429,13 +444,14 @@ typedef struct {
     uint32_t sample_tok_out[16];
     float    sample_prob_out[16];
     uint32_t sample_q_cnt_out[16];
-    /* Batched MTP SpecTree drafting (`tree_mode == 1`, T=1..4 children in ONE CB, skips update_ik!) */
+    uint32_t chain_steps_out;  /* K/V writes, including an overflowed row */
+    /* Batched MTP SpecTree drafting (`tree_mode == 1`, T=1..16 children in ONE CB, tree_total_nodes <= 16, skips update_ik!) */
     uint32_t tree_mode;
     uint32_t tree_base_pos;
     uint32_t tree_total_nodes;
-    uint32_t tree_depths_packed;
-    uint32_t tree_anc_lo;
-    uint32_t tree_anc_hi;
+    uint32_t tree_depths_packed[2];
+    uint32_t tree_anc[8];
+    Q4ForwardProfile *profile;  /* Optional sampled step timestamps */
 } Q4MTPArgs;
 
 typedef struct {
@@ -457,10 +473,26 @@ typedef struct {
     const void *upd_prev_h_cpu;
     LamqPtrView upd_h_wide;
     uint32_t defer_gdn;        /* 1 = skip GDN state replay in rollback/commit_tree (replayed in registers on next verify!) */
-    uint32_t gdn_write_off;    /* 0 or 16: half of rb_buf where current round's GDN x/ab reside (when defer_gdn == 0) */
+    uint32_t gdn_write_off;    /* First GDN slot for this round, after any carried prefix */
 } Q4MTPSyncArgs;
 
+typedef struct {
+    uint32_t enabled;          /* 0 = unconditional chain_len steps, 1 = GPU indirect early-exit gate */
+    uint32_t use_cal_samp;     /* 0 = top-1, 1 = calibrated sampling, 2 = resident MTP */
+    uint32_t n_eos;            /* 0..8 */
+    uint32_t eos_ids[8];       /* EOS token IDs that stop the chain immediately */
+    float    ema_step_acc;     /* Dinkelbach _ema_step_acc */
+    float    cal;              /* Dinkelbach acceptance_cal (or 1.0) */
+    float    tau_step[16];     /* effective Dinkelbach threshold after step s (s = 0..14) */
+    float    rho_next[16];     /* OOD decay rho for step s+1 */
+} Q4MTPChainGateCfg;
+
 int q4_engine_bind_mtp(Q4NativeEngine *eng, const Q4MTPDesc *desc);
+int q4_engine_set_mtp_prompt_tail_cands(
+    Q4NativeEngine *eng,
+    const uint32_t *cands_xy,
+    uint32_t n_cands
+);
 int q4_engine_mtp_forward(Q4NativeEngine *eng, const Q4MTPCacheDesc *cache, Q4MTPArgs *args);
 int q4_engine_mtp_sync(
     Q4NativeEngine *eng,
@@ -483,6 +515,17 @@ int q4_engine_mtp_chain_sample(
     Q4MTPArgs *step_args,
     uint32_t chain_len,
     uint32_t save_anchor_after_0,
+    uint32_t *n_ok_out
+);
+int q4_engine_mtp_chain_sample_ex(
+    Q4NativeEngine *eng,
+    const Q4CacheDesc *target_cache,
+    const Q4MTPCacheDesc *mtp_cache,
+    const Q4MTPSyncArgs *sync_args,
+    Q4MTPArgs *step_args,
+    uint32_t chain_len,
+    uint32_t save_anchor_after_0,
+    const Q4MTPChainGateCfg *gate_cfg,
     uint32_t *n_ok_out
 );
 void *q4_engine_mtp_mixed_ptr(Q4NativeEngine *eng);
@@ -577,7 +620,11 @@ int q4_engine_df2_append_kv(Q4NativeEngine *eng, const Q4DF2CacheDesc *cache, La
 int q4_engine_df2_propose(Q4NativeEngine *eng, const Q4DF2CacheDesc *cache, Q4DF2ProposeArgs *args);
 int q4_engine_df2_sync_propose(Q4NativeEngine *eng, const Q4CacheDesc *target_cache, const Q4DF2CacheDesc *df2_cache, Q4DF2SyncProposeArgs *args);
 void q4_engine_clear_dynamic_maps(Q4NativeEngine *eng);
+int q4_engine_register_cache_buffer(Q4NativeEngine *eng, LamqPtrView view, void *buffer);
 void q4_engine_suspend_residency(Q4NativeEngine *eng);
+int q4_engine_set_prefill_queue(Q4NativeEngine *eng, void *queue);
+void q4_engine_unbind_mtp(Q4NativeEngine *eng);
+int q4_engine_set_embed_residency(Q4NativeEngine *eng, uint32_t enabled);
 
 /* Exact GPU sampling & Leviathan verification directly on eng->io_buf (zero MLX logits transfer!) */
 int q4_engine_sample_io_logits(
@@ -612,6 +659,16 @@ int q4_engine_verify_io_logits(
 
 double q4_engine_last_gpu_ms(const Q4NativeEngine *eng);
 uint64_t q4_engine_scratch_bytes(const Q4NativeEngine *eng);
+int q4_engine_test_qsa_score(
+    Q4NativeEngine *eng,
+    uint32_t T,
+    uint32_t start_pos,
+    uint32_t tree,
+    LamqPtrView query_bf16,
+    LamqPtrView groups_bf16,
+    LamqPtrView scores_f32,
+    LamqPtrView ids_u32
+);
 int q4_engine_test_topk(
     Q4NativeEngine *eng,
     uint32_t T,
@@ -620,6 +677,8 @@ int q4_engine_test_topk(
     LamqPtrView scores_f32,
     LamqPtrView out_ids_u32
 );
+/* Isolated dispatch costs use one route set and a greedy head.
+ * Use Q4ForwardArgs.profile to measure the actual sampled path. */
 int q4_engine_profile_stages(
     Q4NativeEngine *eng,
     const Q4CacheDesc *cache,

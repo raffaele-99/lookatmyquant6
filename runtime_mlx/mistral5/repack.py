@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import gc
+import mmap
 import os
+import sys
 from typing import Any, Callable
 
 import mlx.core as mx
@@ -27,7 +30,8 @@ from . import metal_kernels as metal
 _REPACK_RATES = frozenset(("lm6", "lm8"))
 _GROUP_SIZE = 64
 _REPACK_CHUNK_ROWS = 16384
-_LOW_RAM_EMBED_ROWS = 16384   # ~96 MiB at dim=3072 BF16; >95% Tekken coverage on <=28 GiB Macs
+_LOW_RAM_EMBED_ROWS = 16384   # ~96 MiB at dim=3072 BF16; >95% Tekken coverage when non-mmap
+_MMAP_EMBED_ROWS = 32768      # 0 MiB MLX / ~0 MiB phys_footprint via clean-mmap; >98.5% Tekken coverage
 _HIGH_RAM_EMBED_ROWS = 65536  # ~384 MiB at dim=3072 BF16
 _DEFAULT_DRAFT_VOCAB = 65536
 
@@ -127,12 +131,24 @@ def fused_lm6_enabled() -> bool:
     return _parse_bool_env("LAMQ_M5_FUSED_LM6", not metal.mpp_enabled())
 
 
+def mmap_embed_enabled() -> bool:
+    """Return True if clean-mmap GPU hot embeddings are enabled (`LAMQ_M5_MMAP_EMBED`, default 1 on macOS)."""
+    if sys.platform != "darwin":
+        return False
+    return _parse_bool_env("LAMQ_M5_MMAP_EMBED", True)
+
+
 def default_gpu_embed_rows(vocab_size: int | None = None, *, ram_bytes: int | None = None) -> int:
-    """Resolve GPU hot-embedding row count (`LAMQ_M5_GPU_EMBED_ROWS`, default auto: 16384 <=28 GiB, 65536 >28 GiB)."""
+    """Resolve GPU hot-embedding row count (`LAMQ_M5_GPU_EMBED_ROWS`, auto: 32768 mmap / 16384 <=28 GiB, 65536 >28 GiB)."""
     raw = os.environ.get("LAMQ_M5_GPU_EMBED_ROWS")
     if raw is None or not raw.strip() or raw.strip().lower() == "auto":
         total = apple_silicon_memory_bytes() if ram_bytes is None else int(ram_bytes)
-        rows = _HIGH_RAM_EMBED_ROWS if total > HIGH_RAM_BYTES else _LOW_RAM_EMBED_ROWS
+        if total > HIGH_RAM_BYTES:
+            rows = _HIGH_RAM_EMBED_ROWS
+        elif mmap_embed_enabled():
+            rows = _MMAP_EMBED_ROWS
+        else:
+            rows = _LOW_RAM_EMBED_ROWS
     else:
         val = raw.strip().lower()
         if val in ("0", "false", "no", "off"):
@@ -954,7 +970,7 @@ class DraftHead:
 
 
 class HotEmbedCache:
-    """GPU-resident prefix table `[0..num_rows)` of BF16 embeddings for zero-sync MTP chaining."""
+    """Zero-copy clean-mmap (macOS) or GPU-resident BF16 prefix table `[0..num_rows)` for MTP chaining."""
 
     def __init__(self, fd: Any, vocab_size: int, dim: int, num_rows: int) -> None:
         self.vocab_size = int(vocab_size)
@@ -963,10 +979,37 @@ class HotEmbedCache:
             raise ValueError("vocab_size and dim must be positive")
         self.num_rows = max(0, min(int(num_rows), self.vocab_size))
         self.table: mx.array | None = None
+        self._mm: mmap.mmap | None = None
+        self._mm_u16: np.ndarray | None = None
+        self._mm_fd: int | None = None
+        self._total_bytes: int = self.vocab_size * self.dim * 2
         if self.num_rows == 0:
             return
         raw_fd = fd if isinstance(fd, int) else int(fd.fileno())
         nbytes = self.num_rows * self.dim * 2
+        if mmap_embed_enabled() and nbytes >= 16384:
+            try:
+                fsize = os.fstat(raw_fd).st_size
+                if fsize >= self._total_bytes >= 16384:
+                    mm = mmap.mmap(raw_fd, self._total_bytes, access=mmap.ACCESS_READ)
+                    self._mm = mm
+                    # The caller can close its descriptor as soon as construction finishes.
+                    self._mm_fd = os.dup(raw_fd)
+                    self._mm_u16 = np.frombuffer(
+                        mm, dtype=np.uint16, count=self.vocab_size * self.dim
+                    ).reshape(self.vocab_size, self.dim)
+                    if (
+                        sys.platform == "darwin"
+                        and nbytes >= 1_000_000
+                        and os.environ.get("LAMQ_M5_WARM_MMAP_EMBED", "1")
+                        .strip()
+                        .lower()
+                        not in ("0", "false", "no", "off")
+                    ):
+                        self.advise_mmap_warm()
+                    return
+            except OSError:
+                self.close()
         buf = mx.empty((nbytes,), mx.uint8)
         mx.eval(buf)
         _read_into(raw_fd, 0, buf)
@@ -974,32 +1017,98 @@ class HotEmbedCache:
         mx.eval(self.table)
 
     @property
+    def is_mmap(self) -> bool:
+        return self._mm_u16 is not None
+
+    @property
+    def is_active(self) -> bool:
+        return (self._mm_u16 is not None or self.table is not None) and self.num_rows > 0
+
+    @property
     def nbytes(self) -> int:
         return int(self.table.nbytes) if self.table is not None else 0
 
+    def advise_mmap_warm(self) -> None:
+        """Restore only the mapped prefix that the native embedding kernel uses."""
+        if self._mm is not None and self._mm_fd is not None:
+            from .model import _warm_mmap_active
+
+            _warm_mmap_active(self._mm_fd, self._mm, limit_bytes=self.num_rows * self.dim * 2)
+
+    def gpu_ptr_view(self) -> Any:
+        """Return a zero-copy `LamqPtrView` covering `[0..num_rows)` for native Metal 4 binding."""
+        from ..common.native_metal import LamqPtrView, mx_ptr_view
+
+        if self._mm_u16 is not None and self.num_rows > 0:
+            raw_bytes = self.num_rows * self.dim * 2
+            map_bytes = min(self._total_bytes, (raw_bytes + 16383) & ~16383)
+            return LamqPtrView(int(self._mm_u16.ctypes.data), int(map_bytes))
+        if self.table is not None:
+            return mx_ptr_view(self.table)
+        return LamqPtrView(0, 0)
+
     def in_cache(self, token_id: int) -> bool:
         """Return True if `token_id` is resident in the GPU hot-embedding table."""
-        return self.table is not None and 0 <= int(token_id) < self.num_rows
+        return self.is_active and 0 <= int(token_id) < self.num_rows
 
     def all_in_cache(self, token_ids: Any) -> bool:
         """Return True if every token ID in `token_ids` resides in `[0, num_rows)`."""
-        if self.table is None:
+        if not self.is_active:
             return False
         arr = np.asarray(token_ids, dtype=np.int64)
         return bool(arr.size > 0 and arr.min() >= 0 and arr.max() < self.num_rows)
 
     def lookup_gpu(self, token_mx: mx.array) -> mx.array:
-        """Gather BF16 embeddings on GPU with zero host sync (caller guarantees `0 <= token_mx < num_rows`)."""
-        if self.table is None:
-            raise RuntimeError("HotEmbedCache is disabled (num_rows=0)")
-        return self.table[token_mx]
+        """Gather BF16 embeddings on GPU (or clean-mmap fallback) for `0 <= token_mx < num_rows`."""
+        if self.table is not None:
+            return self.table[token_mx]
+        if self._mm_u16 is not None:
+            idx_np = np.asarray(token_mx, dtype=np.int64)
+            return mx.array(np.ascontiguousarray(self._mm_u16[idx_np])).view(mx.bfloat16)
+        raise RuntimeError("HotEmbedCache is disabled (num_rows=0)")
+
+    def lookup_all(self, token_ids: Any) -> mx.array:
+        """Gather BF16 embeddings for any token IDs in `[0, vocab_size)` directly from clean-mmap."""
+        if self._mm_u16 is None:
+            raise RuntimeError("HotEmbedCache is not clean-mmap backed")
+        arr = np.asarray(token_ids, dtype=np.int64)
+        if not arr.size or int(arr.min()) < 0 or int(arr.max()) >= self.vocab_size:
+            raise ValueError("invalid token IDs")
+        return mx.array(np.ascontiguousarray(self._mm_u16[arr])).view(mx.bfloat16)
 
     def lookup_or_fallback(self, token_ids: Any, fallback_embed: Callable[[Any], mx.array]) -> mx.array:
         """Use GPU table when all IDs fit in `[0, num_rows)`, otherwise delegate to `fallback_embed`."""
         if self.all_in_cache(token_ids):
+            if self._mm_u16 is not None:
+                arr = np.asarray(token_ids, dtype=np.int64)
+                return mx.array(np.ascontiguousarray(self._mm_u16[arr])).view(mx.bfloat16)
             arr = np.asarray(token_ids, dtype=np.int32)
             return self.lookup_gpu(mx.array(arr, dtype=mx.int32))
         return fallback_embed(token_ids)
+
+    def close(self) -> None:
+        self._mm_u16 = None
+        if self._mm_fd is not None:
+            os.close(self._mm_fd)
+            self._mm_fd = None
+        if self._mm is not None:
+            mm = self._mm
+            self._mm = None
+            try:
+                mm.close()
+            except BufferError:
+                gc.collect()
+                try:
+                    mm.close()
+                except BufferError:
+                    pass
+        self.table = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @classmethod
     def from_runtime(cls, runtime: Any, *, num_rows: int | None = None) -> HotEmbedCache | None:
@@ -1025,6 +1134,7 @@ __all__ = [
     "default_gpu_embed_rows",
     "draft_head_repack_enabled",
     "fused_lm6_enabled",
+    "mmap_embed_enabled",
     "repack_bits",
     "repack_decoder_linears",
     "repack_enabled",

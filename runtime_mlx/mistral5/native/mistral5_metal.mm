@@ -1659,13 +1659,13 @@ extern "C" M5MtpEngine *m5_mtp_create_shared(
         eng->sh_w1 = wrap_lin(ctx, desc->sh_w1);
         eng->sh_w2 = wrap_lin(ctx, desc->sh_w2);
 
-        eng->expert_bank = wrap_view(ctx, desc->expert_bank);
+        eng->expert_bank = ctx->wrap(desc->expert_bank, false, desc->expert_bank_file_backed);
         eng->fiber128_rtr2 = wrap_view(ctx, desc->fiber128_rtr2);
         eng->signs_768 = wrap_view(ctx, desc->signs_768);
         eng->signs_4096 = wrap_view(ctx, desc->signs_4096);
 
         eng->hot_embed_rows = desc->hot_embed_rows;
-        eng->hot_embed_table = wrap_view(ctx, desc->hot_embed_table);
+        eng->hot_embed_table = ctx->wrap(desc->hot_embed_table, false, desc->hot_embed_file_backed);
         eng->draft_vocab_size = desc->draft_vocab_size;
         eng->draft_head = wrap_lin(ctx, desc->draft_head);
         eng->full_lm_head = wrap_lin(ctx, desc->full_lm_head);
@@ -1679,6 +1679,7 @@ extern "C" M5MtpEngine *m5_mtp_create_shared(
         size_t io_total = lamq_align_up(eng->c5_sid_shared_off + (size_t)8192u * 4u, 16384u);
         eng->host_io_buf = [ctx->device newBufferWithLength:io_total options:MTLResourceStorageModeShared];
         if (eng->host_io_buf) ctx->ensure_resident_static(eng->host_io_buf);
+        ctx->flush_file_residency();
         return eng;
     }
 }
@@ -1721,7 +1722,35 @@ extern "C" void m5_mtp_invalidate_cache(M5MtpEngine *eng) {
 
 extern "C" void m5_mtp_suspend_residency(M5MtpEngine *eng) {
     if (!eng || !eng->ctx) return;
+    if (eng->shared_target) {
+        // Wait for outstanding target commits before releasing shared dynamic wrappers.
+        m5_target_suspend_residency(eng->shared_target);
+        return;
+    }
     @autoreleasepool { eng->ctx->suspend_residency(); }
+}
+
+void m5_set_file_residency(LamqMetalContext *ctx, bool resident) {
+    if (!ctx || ctx->res_file_requested == resident || !ctx->res_file_obj) return;
+    if (@available(macOS 26.0, *)) {
+        if (resident) {
+            ctx->res_file_dirty = true;
+            ctx->flush_file_residency();
+        } else {
+            // Keep the no-copy buffers and allocation list. Only release the wire
+            // request. A second suspension or destruction must not request it again.
+            id<MTLResidencySet> files = (id<MTLResidencySet>)ctx->res_file_obj;
+            [(id<MTL4CommandQueue>)ctx->queue4_obj removeResidencySet:files];
+            [files endResidency];
+            ctx->res_file_requested = false;
+        }
+    }
+}
+
+extern "C" void m5_mtp_release_file_residency(M5MtpEngine *eng) {
+    if (!eng) return;
+    if (eng->shared_target) m5_target_wait_pending_commit(eng->shared_target);
+    m5_set_file_residency(eng->ctx, false);
 }
 
 extern "C" double m5_mtp_last_gpu_ms(const M5MtpEngine *eng) {
@@ -1887,6 +1916,7 @@ extern "C" int m5_mtp_kv_only_step(
         }
         LamqBufRef b_emb{nil, 0, 0};
         if (gather_hot) {
+            m5_set_file_residency(ctx, true);
             memcpy(io_base + 320u, token_ids, (size_t)T * sizeof(uint32_t));
         } else {
             if (!emb_bf16.ptr) return -2;
@@ -2009,6 +2039,7 @@ static int m5_mtp_step_impl(
     if (!eng || T < 1u || T > 8u || !cache || !eng->host_io_buf) return -1;
     @autoreleasepool {
         LamqMetalContext *ctx = eng->ctx;
+        m5_set_file_residency(ctx, true);
         const bool is_last_only = (last_only != 0 && T > 1u);
         const uint32_t T_q = is_last_only ? 1u : T;
         const uint32_t pos_q = is_last_only ? (pos + T - 1u) : pos;
@@ -3690,7 +3721,7 @@ extern "C" M5TargetEngine *m5_target_create(
         eng->signs_4096 = wrap_view(ctx, desc->signs_4096);
         eng->lm_head = wrap_lin(ctx, desc->lm_head);
         eng->hot_embed_rows = desc->hot_embed_rows;
-        eng->hot_embed_table = wrap_view(ctx, desc->hot_embed_table);
+        eng->hot_embed_table = ctx->wrap(desc->hot_embed_table, false, desc->hot_embed_file_backed);
 
         eng->blocks.resize(desc->n_blocks);
         for (uint32_t bi = 0; bi < desc->n_blocks; ++bi) {
@@ -3760,12 +3791,13 @@ extern "C" M5TargetEngine *m5_target_create(
                 tb.ffn_keep_w = wrap_view(ctx, sd.ffn_keep_w);
                 tb.sh_w1 = wrap_lin(ctx, sd.sh_w1);
                 tb.sh_w2 = wrap_lin(ctx, sd.sh_w2);
-                tb.res_slab = wrap_view(ctx, sd.res_slab);
+                tb.res_slab = ctx->wrap(sd.res_slab, false, sd.res_slab_file_backed);
                 tb.res_blocks_cpu = (const uint32_t *)(uintptr_t)sd.res_blocks.ptr;
                 tb.res_rates_cpu = (const uint8_t *)(uintptr_t)sd.res_rates.ptr;
             }
         }
 
+        ctx->flush_file_residency();
         size_t meta_sz = lamq_align_up((size_t)std::max(1u, eng->n_moe_blocks) * sizeof(MoeMetaSlot), 256u);
         eng->argmax_io_off = meta_sz;
         eng->io_slot_bytes = lamq_align_up((size_t)8u * (size_t)eng->dim * 2u, 256u);
@@ -3845,6 +3877,12 @@ extern "C" void m5_target_suspend_residency(M5TargetEngine *eng) {
         }
         eng->ctx->suspend_residency();
     }
+}
+
+extern "C" void m5_target_release_file_residency(M5TargetEngine *eng) {
+    if (!eng) return;
+    eng->wait_pending_commit();
+    m5_set_file_residency(eng->ctx, false);
 }
 
 extern "C" double m5_target_last_gpu_ms(const M5TargetEngine *eng) {
@@ -4039,6 +4077,7 @@ extern "C" int m5_target_step(
     @autoreleasepool {
         eng->wait_pending_commit();
         LamqMetalContext *ctx = eng->ctx;
+        m5_set_file_residency(ctx, true);
         const size_t x_nbytes = (size_t)T_init * (size_t)eng->dim * 2u;
         if (x_nbytes > eng->io_slot_bytes) return -2;
         uint8_t *meta_base = (uint8_t *)[eng->meta_buf contents];
@@ -4643,9 +4682,11 @@ extern "C" int m5_target_step(
                     pending_la_cb = {};
 
                     const bool cur_la_th = (eng->la_throttle_floor > 0.0 && eng->ema_miss_rate < eng->la_throttle_floor);
-                    if (use_la && !cur_la_th && nb.next_moe_block >= 0) {
-                        enc_moe_gate_and_la(nxt, sc_off, wts_off, true, (uint32_t)nb.next_moe_block);
-                        pending_la_bi = nb.next_moe_block;
+                    const int32_t la_bi = (nb.next_moe_block >= 0 && eng->blocks[nb.next_moe_block].arena_layer_idx >= 0)
+                        ? nb.next_moe_block : -1;
+                    if (use_la && !cur_la_th && la_bi >= 0) {
+                        enc_moe_gate_and_la(nxt, sc_off, wts_off, true, (uint32_t)la_bi);
+                        pending_la_bi = la_bi;
                     } else {
                         enc_moe_gate(nxt, sc_off, wts_off, true);
                     }
@@ -4657,13 +4698,15 @@ extern "C" int m5_target_step(
                         bool la_th = (eng->la_throttle_floor > 0.0 && eng->ema_miss_rate < eng->la_throttle_floor);
                         if (use_c_pred && !la_th) {
                             const TargetBlock &lb = eng->blocks[prev_la_bi];
-                            eng->arena_fns.submit_oco_la(
-                                run->arena_ring_ptr, lb.arena_layer_idx,
-                                meta_slots[lb.moe_ordinal].la_scores, (int32_t)T, 1
-                            );
+                            if (lb.arena_layer_idx >= 0) {
+                                eng->arena_fns.submit_oco_la(
+                                    run->arena_ring_ptr, lb.arena_layer_idx,
+                                    meta_slots[lb.moe_ordinal].la_scores, (int32_t)T, 1
+                                );
+                            }
                         }
                     }
-                } else if (use_la && tb.la_only_block >= 0) {
+                } else if (use_la && tb.la_only_block >= 0 && eng->blocks[tb.la_only_block].arena_layer_idx >= 0) {
                     const bool cur_la_th = (eng->la_throttle_floor > 0.0 && eng->ema_miss_rate < eng->la_throttle_floor);
                     if (!cur_la_th) {
                         enc_la_scores((uint32_t)tb.la_only_block);
@@ -4770,7 +4813,10 @@ extern "C" int m5_target_step(
             MoeMetaSlot *ms = &meta_slots[tb.moe_ordinal];
             NSUInteger m_base = slot_byte_off(tb.moe_ordinal);
 
+            const bool blk_use_arena = use_arena && (tb.arena_layer_idx >= 0);
+
             if (cur_mrsp
+                && blk_use_arena
                 && (tb.layer_idx == 5 || tb.layer_idx == 7 || tb.layer_idx == 9 || tb.layer_idx == 12 || tb.layer_idx == 14)
                 && T >= 2u) {
                 mrsp_layers_seen++;
@@ -4821,8 +4867,8 @@ extern "C" int m5_target_step(
             uint32_t max_m = 4u;
             int32_t counts8[8] = {0};
             int n_crit = 0;
-            const LamqBufRef &active_slab = use_arena ? arena_slab : tb.res_slab;
-            if (use_arena) {
+            const LamqBufRef &active_slab = blk_use_arena ? arena_slab : tb.res_slab;
+            if (blk_use_arena) {
                 CFAbsoluteTime tr0 = do_prof ? CFAbsoluteTimeGetCurrent() : 0.0;
                 n_crit = eng->arena_fns.resolve_split(
                     run->arena_ring_ptr, tb.arena_layer_idx,
@@ -4873,12 +4919,14 @@ extern "C" int m5_target_step(
                 if (use_c_pred && !la_th && pending_la_bi >= 0) {
                     const TargetBlock &lb = eng->blocks[pending_la_bi];
                     if (pending_la_cb.valid()) wait_cb(pending_la_cb);
-                    eng->arena_fns.prepare_la(
-                        run->arena_ring_ptr, lb.arena_layer_idx,
-                        meta_slots[lb.moe_ordinal].la_scores, (int32_t)T, lb.is_dsa ? 1 : 0
-                    );
-                    la_target_arena_idx = lb.arena_layer_idx;
-                    prepared_la = true;
+                    if (lb.arena_layer_idx >= 0) {
+                        eng->arena_fns.prepare_la(
+                            run->arena_ring_ptr, lb.arena_layer_idx,
+                            meta_slots[lb.moe_ordinal].la_scores, (int32_t)T, lb.is_dsa ? 1 : 0
+                        );
+                        la_target_arena_idx = lb.arena_layer_idx;
+                        prepared_la = true;
+                    }
                     pending_la_bi = -1;
                     pending_la_cb = {};
                 }
@@ -4915,10 +4963,12 @@ extern "C" int m5_target_step(
                     if (!la_th) {
                         const TargetBlock &lb = eng->blocks[pending_la_bi];
                         if (pending_la_cb.valid()) wait_cb(pending_la_cb);
-                        eng->arena_fns.submit_oco_la(
-                            run->arena_ring_ptr, lb.arena_layer_idx,
-                            meta_slots[lb.moe_ordinal].la_scores, (int32_t)T, lb.is_dsa ? 1 : 0
-                        );
+                        if (lb.arena_layer_idx >= 0) {
+                            eng->arena_fns.submit_oco_la(
+                                run->arena_ring_ptr, lb.arena_layer_idx,
+                                meta_slots[lb.moe_ordinal].la_scores, (int32_t)T, lb.is_dsa ? 1 : 0
+                            );
+                        }
                     }
                     pending_la_bi = -1;
                     pending_la_cb = {};
@@ -4963,9 +5013,11 @@ extern "C" int m5_target_step(
                 active_wts_off = nxt_wts_off;
 
                 const bool cur_la_th = (eng->la_throttle_floor > 0.0 && eng->ema_miss_rate < eng->la_throttle_floor);
-                if (use_la && !cur_la_th && nb.next_moe_block >= 0) {
-                    enc_moe_gate_and_la(nxt, nxt_sc_off, nxt_wts_off, false, (uint32_t)nb.next_moe_block);
-                    pending_la_bi = nb.next_moe_block;
+                const int32_t la_bi = (nb.next_moe_block >= 0 && eng->blocks[nb.next_moe_block].arena_layer_idx >= 0)
+                    ? nb.next_moe_block : -1;
+                if (use_la && !cur_la_th && la_bi >= 0) {
+                    enc_moe_gate_and_la(nxt, nxt_sc_off, nxt_wts_off, false, (uint32_t)la_bi);
+                    pending_la_bi = la_bi;
                 } else {
                     enc_moe_gate(nxt, nxt_sc_off, nxt_wts_off, false);
                 }
@@ -4983,7 +5035,7 @@ extern "C" int m5_target_step(
                 enc.barrier();
 
                 const bool cur_la_th = (eng->la_throttle_floor > 0.0 && eng->ema_miss_rate < eng->la_throttle_floor);
-                if (use_la && !cur_la_th && tb.la_only_block >= 0) {
+                if (use_la && !cur_la_th && tb.la_only_block >= 0 && eng->blocks[tb.la_only_block].arena_layer_idx >= 0) {
                     enc_la_scores((uint32_t)tb.la_only_block);
                     pending_la_bi = tb.la_only_block;
                     pending_la_cb = commit_current_cb(3);

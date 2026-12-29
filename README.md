@@ -6,14 +6,14 @@
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mobile-dark.png">
   <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mobile.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.png">
-  <img src="docs/assets/benchmarks.png" alt="LamQ6 vs upstream on M6 with Qwen4-35B-A3B 11.8 GB. At 256K, LamQ6 prefilled 18.56× faster. LamQ6 decoded 68.66 tokens/s at 256K. The upstream run crashed during decode.">
+  <img src="docs/assets/benchmarks.png" alt="LamQ6 vs upstream on M6 with Qwen4-35B-A3B 11.8 GB. At 128K, LamQ6 decoded 109.78 tokens/s with MTP. At 256K, LamQ6 prefilled 20.29× faster at 1024.6 tokens/s and decoded 102.07 tokens/s under 7.72 GB physical RAM. The upstream run crashed during decode.">
 </picture>
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-mobile-dark.png">
   <source media="(max-width: 600px)" srcset="docs/assets/benchmarks-mistral5-mobile.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-mistral5-dark.png">
-  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 24 GB quant (24gb_mac). At 16K, LamQ6 decoded 61.20× faster with MTP and prefilled 5.71× faster. LamQ6 prefilled 711.4 tokens/s and decoded 45.44 tokens/s at 256K.">
+  <img src="docs/assets/benchmarks-mistral5.png" alt="LamQ6 vs upstream on M6 with Mistral 5 Nano 24 GB quant (24gb_mac). At 16K, LamQ6 decoded 61.54× faster with MTP at 9.10 GB unified memory. At 32K, LamQ6 prefilled 1010.0 tokens/s at 9.75 GB unified memory.">
 </picture>
 
 ## LamQ6
@@ -31,8 +31,10 @@ The native macOS menu bar app manages the server.
 
 ## Performance
 
-On a 24 GB M6 Mac mini, the 11.8 GB Qwen4 checkpoint decodes 68.7 tokens/s at 256K with MTP.
-Mistral 5 Nano prefills 1013 tokens/s and decodes 60.0 tokens/s at 16K with MTP.
+On a 24 GB M6 Mac mini, Qwen4 `11.8 GB` prefills 1025 tokens/s at 256K.
+It decodes 102.1 tokens/s at 256K with MTP under 7.72 GB physical RAM.
+At 128K, Qwen4 reaches 109.8 tokens/s with MTP under 5.49 GB unified memory.
+Mistral 5 Nano prefills 1010 tokens/s at 32K and decodes 60.3 tokens/s at 16K under 10.0 GB RAM.
 See [Benchmarks](docs/benchmarks.md) for measurements and test conditions.
 
 ### Offloading

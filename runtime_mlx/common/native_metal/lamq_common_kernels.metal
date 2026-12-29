@@ -338,8 +338,7 @@ DEF_Q6_KERNEL(6)
 DEF_Q6_KERNEL(7)
 DEF_Q6_KERNEL(8)
 
-// Large-K (K % 512 == 0, e.g., HC dn_q6 [260, 8192], gdn_out/qsa_o [2048, 4096]) Q6_G64 GEMV/GEMM:
-// 4 SGs x 1 row = 4 rows/TG -> halves register pressure & eliminates wave-tail on M=260!
+// One output row per SIMD group. Narrow projections can use smaller threadgroups.
 template <uint TT>
 inline void impl_q6_g64_widek(
     const device bfloat* x,
@@ -349,11 +348,9 @@ inline void impl_q6_g64_widek(
     device bfloat*       y,
     uint M,
     uint K,
-    uint tg_id,
-    uint sg,
+    uint rr,
     uint lane
 ) {
-    const uint rr = tg_id * 4u + sg;
     if (rr >= M) return;
     const uint wpr = (K * 3u) >> 4u;
     const uint gpr = K >> 6u;
@@ -400,8 +397,8 @@ kernel void lamq_q6_g64_sk_t##TT##_bf16( \
     const device bfloat* x [[buffer(0)]], const device uint* wq [[buffer(1)]], \
     const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]], \
     device bfloat* y [[buffer(4)]], constant Dims4& d [[buffer(5)]], \
-    uint tg_id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]] \
-) { impl_q6_g64_widek<TT>(x, wq, scales, biases, y, d.M, d.K, tg_id, sg, lane); }
+    uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]] \
+) { impl_q6_g64_widek<TT>(x, wq, scales, biases, y, d.M, d.K, tid / 32u, lane); }
 
 DEF_Q6_SPLITK_KERNEL(1)
 DEF_Q6_SPLITK_KERNEL(2)
@@ -411,6 +408,15 @@ DEF_Q6_SPLITK_KERNEL(5)
 DEF_Q6_SPLITK_KERNEL(6)
 DEF_Q6_SPLITK_KERNEL(7)
 DEF_Q6_SPLITK_KERNEL(8)
+// Narrow outputs with long input vectors reuse one weight pass for a full verification batch.
+DEF_Q6_SPLITK_KERNEL(9)
+DEF_Q6_SPLITK_KERNEL(10)
+DEF_Q6_SPLITK_KERNEL(11)
+DEF_Q6_SPLITK_KERNEL(12)
+DEF_Q6_SPLITK_KERNEL(13)
+DEF_Q6_SPLITK_KERNEL(14)
+DEF_Q6_SPLITK_KERNEL(15)
+DEF_Q6_SPLITK_KERNEL(16)
 
 // Q6_G64 LM-Head Prefix GEMV/GEMM writing FP32 logits [T, M] directly (eliminates 7x RHT + DenseStage + barrier!).
 template <uint TT>
@@ -527,20 +533,18 @@ inline void unpack_q5_16h(
     const device uint* wp, uint half_idx,
     thread half4 &h0, thread half4 &h1, thread half4 &h2, thread half4 &h3
 ) {
-    const uint wi = (half_idx >> 1u) * 5u + ((half_idx & 1u) * 2u);
-    uint v0 = wp[wi], v1 = wp[wi + 1u], v2 = wp[wi + 2u];
-    if (half_idx & 1u) {
-        v0 = (v0 >> 16u) | (v1 << 16u);
-        v1 = (v1 >> 16u) | (v2 << 16u);
-        v2 = v2 >> 16u;
-    }
+    // Sixteen Q5 weights span five aligned halfwords. Read only this lane's block.
+    const device ushort* w16 = ((const device ushort*)wp) + 5u * half_idx;
+    const uint v0 = uint(w16[0]) | (uint(w16[1]) << 16u);
+    const uint v1 = uint(w16[2]) | (uint(w16[3]) << 16u);
+    const uint v2 = uint(w16[4]);
     h0 = half4((half)(v0 & 31u), (half)((v0 >> 5u) & 31u), (half)((v0 >> 10u) & 31u), (half)((v0 >> 15u) & 31u));
     h1 = half4((half)((v0 >> 20u) & 31u), (half)((v0 >> 25u) & 31u), (half)((v0 >> 30u) | ((v1 & 7u) << 2u)), (half)((v1 >> 3u) & 31u));
     h2 = half4((half)((v1 >> 8u) & 31u), (half)((v1 >> 13u) & 31u), (half)((v1 >> 18u) & 31u), (half)((v1 >> 23u) & 31u));
     h3 = half4((half)((v1 >> 28u) | ((v2 & 1u) << 4u)), (half)((v2 >> 1u) & 31u), (half)((v2 >> 6u) & 31u), (half)((v2 >> 11u) & 31u));
 }
 
-template <uint TT>
+template <uint TT, bool Full>
 inline void impl_q5_g64(
     const device bfloat* x,
     const device uint*   wq,
@@ -554,8 +558,8 @@ inline void impl_q5_g64(
     uint lane
 ) {
     const uint r0 = tg_id * 8u + sg * 2u;
-    if (r0 >= M) return;
-    const bool has1 = (r0 + 1u) < M;
+    if (!Full && r0 >= M) return;
+    const bool has1 = Full || (r0 + 1u) < M;
     const uint wpr = (K * 5u) >> 5u;
     const uint gpr = K >> 6u;
 
@@ -573,7 +577,7 @@ inline void impl_q5_g64(
 
     for (uint col = 0u; col < K; col += 512u) {
         const uint c = col + lane * 16u;
-        if (c < K) {
+        if (Full || c < K) {
             const uint g = c >> 6u;
             const uint hidx = c >> 4u;
             half4 h0a, h1a, h2a, h3a;
@@ -609,13 +613,20 @@ inline void impl_q5_g64(
     }
 }
 
+// A complete tile has eight output rows and 512 columns per iteration.
+// Specialise once per dispatch so the inner loop can load both rows unconditionally.
 #define DEF_Q5_KERNEL(TT) \
 kernel void lamq_q5_g64_t##TT##_bf16( \
     const device bfloat* x [[buffer(0)]], const device uint* wq [[buffer(1)]], \
     const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]], \
     device bfloat* y [[buffer(4)]], constant Dims4& d [[buffer(5)]], \
     uint tg_id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]] \
-) { impl_q5_g64<TT>(x, wq, scales, biases, y, d.M, d.K, tg_id, sg, lane); }
+) { \
+    if ((d.M & 7u) == 0u && (d.K & 511u) == 0u) \
+        impl_q5_g64<TT, true>(x, wq, scales, biases, y, d.M, d.K, tg_id, sg, lane); \
+    else \
+        impl_q5_g64<TT, false>(x, wq, scales, biases, y, d.M, d.K, tg_id, sg, lane); \
+}
 
 DEF_Q5_KERNEL(1)
 DEF_Q5_KERNEL(2)
@@ -3490,6 +3501,8 @@ inline void impl_nax_quant_bn32_gemm(
                 : bfloat4(0.0bf);
         }
         threadgroup bfloat4* dst = (threadgroup bfloat4*)(tg_w[0] + local_row * 64u + q_c * 16u);
+        // Q5 lanes start at words 0, 2, 5 and 7 of each ten-word group.
+        // Reading the shared word directly avoids a cross-lane dependency.
         if (valid_r) {
             unpack_w(row_wq[0], row_wq[1], row_wq[2], (float)row_sc[0], (float)row_bi[0], dst);
         } else {
@@ -3509,11 +3522,9 @@ inline void impl_nax_quant_bn32_gemm(
         }
         const float s = valid_r ? (float)row_sc[g] : 0.0f;
         const float b = valid_r ? (float)row_bi[g] : 0.0f;
-        uint w0 = 0u, w1 = 0u, w2 = 0u;
-        if (valid_r) {
-            const device uint* wp = row_wq + g * g_stride;
-            w0 = wp[0]; w1 = wp[1]; w2 = wp[2];
-        }
+        // Padding lanes use row zero and discard their tile below.
+        const device uint* wp = row_wq + g * g_stride;
+        const uint w0 = wp[0], w1 = wp[1], w2 = wp[2];
         x_t_t tX0(tg_x[cur], x_ext_t(), str_t{1, 64}), tX1(tg_x[cur] + 32, x_ext_t(), str_t{1, 64});
         w_t_t tW0(tg_w[cur], w_ext_t(), str_t{1, 64}), tW1(tg_w[cur] + 32, w_ext_t(), str_t{1, 64});
         op.run(tX0, tW0, D);

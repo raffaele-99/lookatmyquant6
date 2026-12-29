@@ -58,7 +58,6 @@ Repository: [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4
 
 Use `--dflash2` or `--drafter dflash2` to select the [parallel drafter](architecture.md#dflash2-parallel-block-diffusion-drafting).
 Its 2,048-token sliding-window KV cache uses at most 10.6 MB at 256K.
-DFlash2 exceeds native MTP throughput on short whole-checkpoint contexts at 4K and 16K.
 
 ### Vision Encoder
 
@@ -112,9 +111,10 @@ The table gives approximate KV cache sizes by context length.
 `SympQ-E8` live KV (`~1.84x` vs `q8_0`) activates automatically when pending KV exceeds 88% of the Metal working set. Override with `LAMQ_QWEN4_LIVE_KV=e8|off`.
 
 A 24 GB Mac has a 19.07 GB default Metal working set.
-At 256K, the `11.8 GB` checkpoint peaks at 16.66 GB with native MTP.
-The same checkpoint peaks at 16.03 GB with `DFlash2`.
-The `14.0 GB` checkpoint activates `SympQ-E8` automatically to fit 256K with native MTP.
+On whole checkpoints, clean `mmap` maps immutable MoE expert slabs directly from the packed safetensors files.
+At 256K, the `11.8 GB` checkpoint peaks at 7.25 GB unified memory and 7.72 GB physical footprint with native MTP.
+The same checkpoint peaks at 1.79 GB base active memory at load time.
+The `14.0 GB` checkpoint activates `SympQ-E8` automatically when needed to fit 256K with native MTP.
 The `3.5+17.1 GB` split reaches 256K with native MTP and a 4 GB GPU expert cache.
 Its peak is 11.85 GB.
 

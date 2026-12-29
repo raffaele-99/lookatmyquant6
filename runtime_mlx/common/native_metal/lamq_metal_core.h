@@ -249,18 +249,37 @@ struct LamqMetalContext {
 
     double last_gpu_ms = 0.0;
 
+    /* File mappings stay resident while the MLX-backed sets are detached. */
+    id<NSObject> res_file_obj = nil;      /* id<MTLResidencySet> */
+    std::unordered_set<const void *> res_file_seen;
+    bool res_file_dirty = false;
+    bool res_file_requested = false;
+
+    ~LamqMetalContext();
+
     /* Zero-copy wrap (0 bytes extra phys_footprint, 16 KiB Apple Silicon page alignment). */
+    /* Retain both original signatures. The overloads default to MLX backing. */
     LamqBufRef wrap(uint64_t ptr_u64, uint64_t nbytes, bool is_dynamic = false);
-    LamqBufRef wrap(LamqPtrView v, bool is_dynamic = false) { return wrap(v.ptr, v.nbytes, is_dynamic); }
+    LamqBufRef wrap(uint64_t ptr_u64, uint64_t nbytes, bool is_dynamic, bool is_file_backed);
+    LamqBufRef wrap(LamqPtrView v, bool is_dynamic = false) {
+        return wrap(v.ptr, v.nbytes, is_dynamic);
+    }
+    LamqBufRef wrap(LamqPtrView v, bool is_dynamic, bool is_file_backed) {
+        return wrap(v.ptr, v.nbytes, is_dynamic, is_file_backed);
+    }
     /* Fresh zero-copy wrap bypassing static VA cache (for replaceable buffers -> ARC-owned only while bound). */
     LamqBufRef wrap_fresh(uint64_t ptr_u64, uint64_t nbytes, bool add_dynamic = true);
     LamqBufRef wrap_fresh(LamqPtrView v, bool add_dynamic = true) { return wrap_fresh(v.ptr, v.nbytes, add_dynamic); }
+    bool register_dynamic_buffer(LamqPtrView view, id<MTLBuffer> buffer);
     void clear_dynamic_maps();
 
     /* Metal 4 Residency helpers (O(1) pointer-set dedup, lazy commit before MTL4 queue submit). */
     void ensure_resident_static(id<MTLBuffer> buf);
     void remove_resident_static(id<MTLBuffer> buf);
     void flush_static_residency();
+    void ensure_resident_file(id<MTLBuffer> buf);
+    void remove_resident_file(id<MTLBuffer> buf);
+    void flush_file_residency();
     void ensure_resident_dynamic(id<MTLBuffer> buf);
     void remove_resident_dynamic(id<MTLBuffer> buf);
     void commit_residency_sets();

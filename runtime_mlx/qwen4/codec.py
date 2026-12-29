@@ -559,11 +559,17 @@ class PLETableReader:
             elif k.endswith(".mean"):
                 self.bucket_mean[kb] = np.array(v.astype(mx.float32), dtype=np.float32)
 
-        # Memory-map ple_ngram_index.bin (0 resident RAM until page-faulted)
+        # The first batch scatters hashes across most of a compact index.
+        # Read ahead during model loading. Keep the multi-GB row data on demand.
         idx_path = self.dir / "ple_ngram_index.bin"
         self._idx_fd = os.open(str(idx_path), os.O_RDONLY)
         idx_size = os.fstat(self._idx_fd).st_size
         self._idx_mm = mmap.mmap(self._idx_fd, idx_size, access=mmap.ACCESS_READ)
+        if idx_size <= 256 << 20 and hasattr(self._idx_mm, "madvise") and hasattr(mmap, "MADV_WILLNEED"):
+            try:
+                self._idx_mm.madvise(mmap.MADV_WILLNEED)
+            except OSError:
+                pass
         if hasattr(self._idx_mm, "madvise") and hasattr(mmap, "MADV_RANDOM"):
             try:
                 self._idx_mm.madvise(mmap.MADV_RANDOM)
