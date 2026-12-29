@@ -1267,21 +1267,23 @@ class Qwen4MLXModel(_Qwen4RotaryMLX):
         )
         if mapped_prefill and eng is None:
             eng = self._get_native_engine()
-        if eng is not None and end > cache.cap and hasattr(eng, "clear_dynamic_maps"):
+        d_need = (end if is_dflash2 else end - 1) if d_kv is not None else 0
+        growing_kv = end > cache.cap or (d_kv is not None and d_need > d_kv.cap)
+        if eng is not None and growing_kv and hasattr(eng, "clear_dynamic_maps"):
             eng.clear_dynamic_maps()
         with (
             _prefill_buffers(ids.shape[1], total_seq=end, native_engines=(eng,), mapped_bytes=mapped_bytes),
             self._gpu_cache_prefill_scope(prefill_tokens=int(ids.shape[1])),
             ExitStack() as stack,
         ):
-            if mapped_prefill and eng is not None and eng.set_prefill_queue(True):
-                stack.callback(eng.set_prefill_queue, False)
             if self.cold_store is not None and ids.shape[1] >= 128:
                 stack.enter_context(self.cold_store.prefill_staging(max_bytes=160 << 20, wait_fn=mx.eval))
-            # Grow a resumed cache once for the whole suffix, before processing its first chunk.
+            # Grow a resumed cache before pinning clean-mmap experts onto MLX's prefill queue.
             cache.ensure_capacity(end, batch_size=ids.shape[0])
             if d_kv is not None:
-                d_kv.ensure_capacity(end if is_dflash2 else end - 1, batch_size=ids.shape[0])
+                d_kv.ensure_capacity(d_need, batch_size=ids.shape[0])
+            if mapped_prefill and eng is not None and eng.set_prefill_queue(True):
+                stack.callback(eng.set_prefill_queue, False)
             wide = drafter is not None and drafter.needs_wide_hidden
             dflash_window_start = max(0, end - d_kv.ring_cap) if (is_dflash2 and d_kv is not None) else 0
             logits = h_cur = None

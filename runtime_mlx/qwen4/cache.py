@@ -410,13 +410,24 @@ class Qwen4CacheMLX:
         self._native_owned = False
         gs = self.cfg.indexer_compress_ratio
         new_cap = self._capacity_for(needed)
+        flush_each = new_cap >= 65536
         if self.live_kv_mode != "e8":
             for name in self._kv_names:
                 buffers = getattr(self, name)
-                for li in buffers:
-                    buffers[li] = _pad_capacity(buffers[li], 2, new_cap)
-        for li in self.qsa_k_cmp:
-            self.qsa_k_cmp[li] = _pad_capacity(self.qsa_k_cmp[li], 1, new_cap // gs)
+                for li in list(buffers):
+                    old = buffers.pop(li)
+                    grown = _pad_capacity(old, 2, new_cap)
+                    del old
+                    buffers[li] = grown
+                    if flush_each and name in ("k_cache", "v_cache"):
+                        mx.clear_cache()
+        for li in list(self.qsa_k_cmp):
+            old = self.qsa_k_cmp.pop(li)
+            grown = _pad_capacity(old, 1, new_cap // gs)
+            del old
+            self.qsa_k_cmp[li] = grown
+        if flush_each:
+            mx.clear_cache()
         self.cap = new_cap
         self._alloc_gen += 1
 

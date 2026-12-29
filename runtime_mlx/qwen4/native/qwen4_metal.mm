@@ -759,6 +759,24 @@ struct Q4NativeEngine {
     std::vector<LamqBufRef> c_gdn_conv, c_gdn_rec, c_gdn_alt, c_ple_conv;
     std::vector<LamqBufRef> c_kc, c_ks, c_kb, c_vc, c_vs, c_vb, c_qraw, c_qcmp;
 
+    void clear_cache_refs() {
+        auto reset = [](std::vector<LamqBufRef> &vec) {
+            for (auto &ref : vec) ref = {nil, 0, 0};
+        };
+        reset(c_gdn_conv);
+        reset(c_gdn_rec);
+        reset(c_gdn_alt);
+        reset(c_ple_conv);
+        reset(c_kc);
+        reset(c_ks);
+        reset(c_kb);
+        reset(c_vc);
+        reset(c_vs);
+        reset(c_vb);
+        reset(c_qraw);
+        reset(c_qcmp);
+    }
+
     // Persistent unified-memory I/O staging buffer (zero per-token mx.zeros / mx.eval overhead!)
     id<MTLBuffer> io_buf = nil;
     size_t io_x_off = 0, io_ple_off = 0, io_logits_off = 0, io_wide_off = 0, io_final_off = 0, io_aux_off = 0;
@@ -6163,35 +6181,45 @@ int q4_engine_mtp_sync(
 
 void q4_engine_clear_dynamic_maps(Q4NativeEngine *eng) {
     if (!eng || !eng->ctx) return;
-    for (auto &index : eng->qsa_keys) index = {};
-    eng->ctx->clear_dynamic_maps();
+    @autoreleasepool {
+        eng->clear_cache_refs();
+        for (auto &index : eng->qsa_keys) index = {};
+        eng->ctx->clear_dynamic_maps();
+    }
 }
 
 int q4_engine_register_cache_buffer(Q4NativeEngine *eng, LamqPtrView view, void *buffer) {
-    return eng && eng->ctx && eng->ctx->register_dynamic_buffer(view, (__bridge id<MTLBuffer>)buffer);
+    @autoreleasepool {
+        return eng && eng->ctx && eng->ctx->register_dynamic_buffer(view, (__bridge id<MTLBuffer>)buffer);
+    }
 }
 
 void q4_engine_suspend_residency(Q4NativeEngine *eng) {
     if (!eng || !eng->ctx) return;
-    for (auto &index : eng->qsa_keys) index = {};
-    eng->ctx->suspend_residency();
+    @autoreleasepool {
+        eng->clear_cache_refs();
+        for (auto &index : eng->qsa_keys) index = {};
+        eng->ctx->suspend_residency();
+    }
 }
 
 int q4_engine_set_prefill_queue(Q4NativeEngine *eng, void *queue) {
     if (!eng || !eng->ctx || !eng->ctx->res_file_obj) return 0;
-    if (@available(macOS 26.0, *)) {
-        id<MTLResidencySet> files = (id<MTLResidencySet>)eng->ctx->res_file_obj;
-        id<MTLCommandQueue> next = (__bridge id<MTLCommandQueue>)queue;
-        if (next && next.device != eng->ctx->device) return 0;
-        if (eng->prefill_queue == next) return next != nil;
-        if (eng->prefill_queue) [eng->prefill_queue removeResidencySet:files];
-        eng->prefill_queue = next;
-        // The native queue is idle while MLX submits prefill. Keep the same file
-        // residency set on the queue that actually consumes the expert weights.
-        if (next) [next addResidencySet:files];
-        return next != nil;
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            id<MTLResidencySet> files = (id<MTLResidencySet>)eng->ctx->res_file_obj;
+            id<MTLCommandQueue> next = (__bridge id<MTLCommandQueue>)queue;
+            if (next && next.device != eng->ctx->device) return 0;
+            if (eng->prefill_queue == next) return next != nil;
+            if (eng->prefill_queue) [eng->prefill_queue removeResidencySet:files];
+            eng->prefill_queue = next;
+            // The native queue is idle while MLX submits prefill. Keep the same file
+            // residency set on the queue that actually consumes the expert weights.
+            if (next) [next addResidencySet:files];
+            return next != nil;
+        }
+        return 0;
     }
-    return 0;
 }
 
 int q4_engine_set_embed_residency(Q4NativeEngine *eng, uint32_t enabled) {
