@@ -113,7 +113,7 @@ Other servers reject management changes with HTTP 403.
 #### Model Changes
 
 Specify `model` in each load request.
-Optional fields include `model_id`, `swift`, `preset`, `router_mode`, `context`, `global_kv`, `drafter`, and `allow_download`.
+Optional fields include `model_id`, `swift`, `preset`, `router_mode`, `context`, `global_kv`, `global_sparse_k`, `ane_prefill`, `drafter`, and `allow_download`.
 Set `allow_download` to `true` for uncached repositories.
 Otherwise, the server rejects uncached repositories with HTTP 400.
 
@@ -202,12 +202,12 @@ A CPU thread writes staged snapshots after generation.
 
 The server maps reasoning levels to the active model's chat template.
 
-| Requested level | Qwen4 | Mistral 5 Nano |
-|---|---|---|
-| `none`, `off` | `off` | `low` |
-| `minimal`, `low` | `low` | `low` |
-| `medium`, `high` | `high` | `high` |
-| `xhigh`, `max` | `xhigh` | `max` |
+| Requested level | Qwen4 | Mistral 5 Nano | Muse Glimmer 1.5 |
+|---|---|---|---|
+| `none`, `off` | `off` | `low` | `off` |
+| `minimal`, `low` | `low` | `low` | `low` |
+| `medium`, `high` | `high` | `high` | `medium`, `high` |
+| `xhigh`, `max` | `xhigh` | `max` | `high` |
 
 See [Common CLI Options](cli.md#common-cli-options) for model, KV, speculative decoding, and sampling controls.
 

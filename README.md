@@ -35,6 +35,8 @@ On a 24 GB M6 Mac mini, Qwen4 `11.8 GB` prefills 1025 tokens/s at 256K.
 It decodes 102.1 tokens/s at 256K with MTP under 7.72 GB physical RAM.
 At 128K, Qwen4 reaches 109.8 tokens/s with MTP under 5.49 GB unified memory.
 Mistral 5 Nano prefills 1010 tokens/s at 32K and decodes 60.3 tokens/s at 16K under 10.0 GB RAM.
+Muse Glimmer 1.5 prefills 721 tokens/s at 4K and 654 tokens/s at 256K with GPU+ANE offload.
+With DFlash-2, Muse Glimmer 1.5 decodes up to 70.7 tokens/s on coding prompts and 48.5 tokens/s at 256K.
 See [Benchmarks](docs/benchmarks.md) for measurements and test conditions.
 
 ### Offloading
