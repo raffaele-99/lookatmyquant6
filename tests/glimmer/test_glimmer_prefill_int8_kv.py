@@ -1,6 +1,7 @@
 """Glimmer prefill and long-context tests. Run the live benchmark under the M6 GPU lock."""
 from __future__ import annotations
 
+import ctypes
 import gc
 import json
 import subprocess
@@ -18,7 +19,7 @@ import pytest
 
 from runtime_mlx.common.native_metal.loader import mx_ptr_view
 from runtime_mlx.common.safetensors_stream import atomic_write_staged_safetensors, stage_mlx_streaming
-from runtime_mlx.common.weight_codecs import try_encode_zp16
+from runtime_mlx.common.weight_codecs import bf12_exact_matmul, encode_bf12_exact, try_encode_zp16
 from runtime_mlx.glimmer import (
     GLIMMER_BUNDLE_FORMAT,
     GLIMMER_MANIFEST_FILE,
@@ -74,6 +75,46 @@ def _check_int8(engine, linear, dense, dtype):
         if m == 64:
             # This must reach the same engine, not the exact MLX fallback.
             assert mx.array_equal(linear(x), y).item()
+
+
+def test_bf12_escape_bits(engine):
+    # Identity exposes every reconstructed weight, including CSR escapes.
+    w = _normal((821, 512), 60)
+    w[:, 0] = 2.0**-60
+    mat = encode_bf12_exact(w)
+    assert mat is not None and mat.n_esc >= w.shape[0]
+    y = engine.linear_bf12(mx.eye(512, dtype=mx.bfloat16), mat)
+    assert mx.array_equal(y.view(mx.uint16), w.T.view(mx.uint16)).item()
+
+
+@pytest.mark.parametrize("m,k,n", [(97, 6656, 256), (512, 6656, 256), (97, 520, 1027)])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_bf12_projection(engine, m, k, n, dtype):
+    mat = encode_bf12_exact(_normal((n, k), 61))
+    assert mat is not None
+    x = _normal((1, m, k), 62, dtype)
+    actual = engine.dispatch_linear(GlimmerLinear.from_bf12(mat), x)
+    assert actual is not None and actual.dtype == dtype
+    cosine, rel_l2 = _errors(actual, bf12_exact_matmul(x, mat))
+    print(f"BF12 {dtype} {m}x{k}x{n}: cosine={cosine:.8f}, rel_l2={rel_l2:.6g}")
+    assert cosine > 0.99999
+    assert engine.scratch_bytes <= 20_000_000
+
+
+@pytest.mark.parametrize("m", [97, 512])
+def test_mixed_bf12_qkvg(engine, m):
+    x = _normal((1, m, 6656), 63)
+    q, gate = (GlimmerLinear.from_stq_trellis(*_pair1(6656, 4096, rate, mx.float16)) for rate in (48, 64))
+    k, v = (encode_bf12_exact(_normal((256, 6656), seed)) for seed in (64, 65))
+    assert k is not None and v is not None
+    linears = (q, GlimmerLinear.from_bf12(k), GlimmerLinear.from_bf12(v), gate)
+    ref = (q(x), bf12_exact_matmul(x, k), bf12_exact_matmul(x, v), gate(x))
+    with engine.session():
+        actual = engine.dispatch_multi_linear(linears, x)
+        assert actual is not None and len(engine._owners) == 14
+        for y, expected in zip(actual, ref, strict=True):
+            assert _errors(y, expected)[0] > 0.9999
+    assert engine.scratch_bytes <= 20_000_000
 
 
 @pytest.mark.parametrize("n", [32, 40, 48, 56, 64])
@@ -159,6 +200,49 @@ def test_mlp_swiglu_tail(engine, packed, stq):
     assert _errors(out, ref)[0] > 0.998
 
 
+class _AneArgs(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        "layer_idx", "count", "m", "hidden_size", "inter_size", "x_is_f16", "flags", "reserved",
+    )] + [
+        ("x_mtl_buf", ctypes.c_void_p), ("x_offset", ctypes.c_uint64),
+        ("y_mtl_buf", ctypes.c_void_p), ("y_offset", ctypes.c_uint64),
+        ("sync_event", ctypes.c_void_p), ("wait_value", ctypes.c_uint64),
+        ("signal_value", ctypes.POINTER(ctypes.c_uint64)),
+    ]
+
+
+_AneCallback = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_AneArgs), ctypes.c_void_p,
+)
+
+
+@pytest.mark.parametrize("accept_probe", [False, True])
+def test_ane_ffn_fallback(engine, accept_probe):
+    calls = []
+
+    @_AneCallback
+    def callback(ctx, proj, args, data):
+        a = args.contents
+        calls.append((a.flags, ctx, data, a.count, a.m, a.hidden_size, a.inter_size, a.x_is_f16,
+                      bool(proj and a.x_mtl_buf and a.y_mtl_buf and a.sync_event and a.signal_value)))
+        return 0 if a.flags and accept_probe else 1
+
+    x = _normal((97, 128), 29)
+    layers = tuple(GlimmerLinear.from_stq_trellis(*_pair1(k, n, 48, mx.float16))
+                   for k, n in ((128, 512), (256, 128)))
+    expected = engine.dispatch_mlp(layers, x)
+    register = engine._lib.glimmer_prefill_set_ane_ffn_fn
+    register(engine._ctx, callback, 71)
+    try:
+        actual = engine.dispatch_mlp(layers, x)
+    finally:
+        register(engine._ctx, None, None)
+    assert mx.array_equal(actual, expected).item()
+    assert mx.array_equal(engine.dispatch_mlp(layers, x), expected).item()
+    flags = [1, 0] if accept_probe else [1]
+    assert calls == [(f, engine._ctx, 71, 2, 97, 128, 256, 0, True) for f in flags]
+
+
 def test_full_stq_mlp_cosine(engine):
     h, inter = 6656, 19968
     gate = GlimmerLinear.from_stq_trellis(*_pair1(h, inter, 48, mx.float16))
@@ -169,6 +253,48 @@ def test_full_stq_mlp_cosine(engine):
     with engine.session():
         out = engine.dispatch_mlp((gate, up, down), x)
         assert out is not None and _errors(out, ref)[0] > 0.998
+    assert engine.scratch_bytes <= 20_000_000
+
+
+@pytest.mark.parametrize("m", [64, 97, 256, 384, 512, 1024, 2048])
+def test_stq_mlp_row_scheduling(engine, m):
+    h, inter = 6656, 19968
+    gate = GlimmerLinear.from_stq_trellis(*_pair1(h, inter, 48, mx.float16))
+    up = GlimmerLinear.from_stq_trellis(*_pair1(h, inter, 64, mx.float16))
+    down = GlimmerLinear.from_stq_trellis(*_pair1(inter, h, 48, mx.float16))
+    # Unit-variance synthetic weights need fan-in scaling for the FP16 reference.
+    x = _normal((1, m, h), 25) * h**-0.5
+    ref = down.stq(nn.silu(gate.stq(x)) * up.stq(x))
+    mx.eval(ref)
+    samples = []
+    with engine.session():
+        for _ in range(7):
+            out = engine.dispatch_mlp((gate, up, down), x)
+            samples.append(engine.last_gpu_ms)
+    assert out is not None
+    cosine, _ = _errors(out, ref)
+    ms = median(samples[2:])
+    tops = 6 * m * h * inter / (ms * 1e9)
+    print(f"M={m} MLP: {ms:.4f} ms, {tops:.3f} TOPS, cosine={cosine:.8f}, scratch={engine.scratch_bytes}")
+    assert cosine > 0.998
+    if m <= 512:
+        assert engine.scratch_bytes <= 20_000_000
+    if mx.device_info()["device_name"].startswith("Apple M6"):
+        # Repeated 64-row sweeps cannot sustain the larger batches' throughput.
+        assert tops > min(0.055 * m, 18.0)
+
+
+def test_full_stq_packed_gate_up_padding(engine):
+    h, inter = 6655, 19965
+    gu = GlimmerLinear.from_stq_trellis(*_pair1(h, 2 * inter, 48, mx.float16),
+                                        in_features=h, out_features=2 * inter)
+    down = GlimmerLinear.from_stq_trellis(*_pair1(inter, h, 40, mx.float32),
+                                          in_features=inter, out_features=h)
+    x = _normal((512, h), 27) * h**-0.5
+    gate, up = mx.split(gu.stq(x), 2, axis=-1)
+    ref = down.stq(nn.silu(gate) * up)
+    out = engine.dispatch_mlp((gu, down), x)
+    assert out is not None and _errors(out, ref)[0] > 0.998
     assert engine.scratch_bytes <= 20_000_000
 
 
@@ -264,6 +390,30 @@ def test_tiled_sdpa_partial_flash_tiles(bits):
         assert _errors(out, ref)[0] > 0.9999
 
 
+@pytest.mark.parametrize("bits", [0, 4, 8])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_native_flash_global_windows(engine, bits, dtype):
+    # The causal frontier straddles a window boundary. Preserve the stride of both KV heads.
+    length, capacity, m = 16401, 16512, 77
+    q = _normal((1, m, 32, 128), 34, dtype).transpose(0, 2, 1, 3)
+    gate = _normal((m, 4096), 35, dtype)
+    k, v = (_normal((1, 2, capacity, 128), seed, dtype) for seed in (36, 37))
+    q[:, :16] = 0
+    k[:, :1] = 0
+    v[:, :1, :16384] = 0
+    if bits:
+        kv = [tuple(x[:, :, :length] for x in mx.quantize(a, group_size=32, bits=bits)) for a in (k, v)]
+        dense = [mx.dequantize(*parts, group_size=32, bits=bits) for parts in kv]
+    else:
+        kv = dense = [a[:, :, :length] for a in (k, v)]
+    got = engine.flash_attention(q, *kv, bits=bits, gate=gate)
+    ref = mx.fast.scaled_dot_product_attention(q, *dense, scale=128**-0.5, mask="causal")
+    ref = ref.transpose(0, 2, 1, 3).reshape(gate.shape) * mx.sigmoid(gate)
+    assert got.dtype == dtype and _errors(got, ref)[0] > 0.9999
+    assert mx.all(got[:-17, :2048] == 0).item()
+    assert engine.scratch_bytes <= 20_000_000
+
+
 @pytest.mark.parametrize("bits", [4, 8])
 @pytest.mark.parametrize("length", [32768, 262144])
 def test_tiled_sdpa_long_context_peak(bits, length):
@@ -281,6 +431,8 @@ def test_tiled_sdpa_long_context_peak(bits, length):
     assert 0 < delta < 64_000_000
     assert out.shape == q.shape and out.dtype == q.dtype
     assert mx.all(mx.isfinite(out)).item()
+    if int8_prefill_enabled():
+        assert get_glimmer_int8_prefill_engine().scratch_bytes <= 20_000_000
 
 
 def _decode(layer):
@@ -516,3 +668,321 @@ bad = [m for m in sys.modules if m.startswith(blocked)]
 assert not bad, bad
 """
     subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2], check=True)
+
+
+@pytest.mark.parametrize("bits", [0, 4, 8])
+@pytest.mark.parametrize("q_len", [1, 77])
+def test_native_flash_prefix_and_sparse(engine, bits, q_len):
+    # Keep the larger head stride of a partially filled cache, not a compact copy.
+    length, capacity = 389, 512
+    q = (_normal((1, q_len, 32, 128), 61) * 3.87).transpose(0, 2, 1, 3)
+    dense = [_normal((1, 2, capacity, 128), seed) for seed in (62, 63)]
+    if bits:
+        kv = [tuple(a[:, :, :length] for a in mx.quantize(t, group_size=32, bits=bits)) for t in dense]
+        dense = [mx.dequantize(*parts, group_size=32, bits=bits) for parts in kv]
+    else:
+        kv = dense = [t[:, :, :length] for t in dense]
+    scale = 128**-0.5
+    out = engine.flash_attention(q, *kv, bits=bits, scale=scale, causal=False)
+    if bits:
+        routed = glimmer._quantized_sdpa(q, *kv, scale=scale, mask=None, bits=bits)
+        assert mx.array_equal(routed, out).item()
+    ref = mx.fast.scaled_dot_product_attention(q, *dense, scale=scale)
+    assert _errors(out, ref)[0] > 0.9999
+
+    # Non-aligned blocks exercise both a partial tile and a truncated final block.
+    blocks = mx.array([0, 2, 5, 6], mx.uint32)
+    block_size = 61
+    out = engine.flash_attention(q, *kv, bits=bits, sparse_blocks=blocks, sparse_block_size=block_size)
+    indices = mx.arange(length)
+    selected = mx.any(indices[:, None] // block_size == blocks, axis=1)
+    causal = indices <= mx.arange(length - q_len, length)[:, None]
+    ref = mx.fast.scaled_dot_product_attention(q, *dense, scale=scale, mask=causal & selected)
+    assert _errors(out, ref)[0] > 0.9999
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("start,length", [(4069, 77), (4032, 128)])
+def test_native_flash_swa_ring_gated(engine, dtype, start, length):
+    window = 2048
+    q = _normal((1, 32, length, 128), 64, dtype) * 3.87
+    gate = _normal((length, 4096), 65, dtype)
+    k, v = (_normal((1, 2, start + length, 128), seed, dtype) for seed in (66, 67))
+    positions = mx.arange(start, start + length)[:, None]
+    indices = mx.arange(start + length)
+    mask = (positions >= indices) & (positions < indices + window)
+    ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=128**-0.5, mask=mask)
+    ref = ref.transpose(0, 2, 1, 3).reshape(gate.shape) * mx.sigmoid(gate)
+    dense = engine.flash_attention(q, k, v, window_size=window, gate=gate)
+    assert _errors(dense, ref)[0] > 0.9999
+
+    cache = GlimmerKVCache(GlimmerConfig(), kv_mode="bf16")
+    layer = cache.cfg.sliding_layer_indices[0]
+    cache.update_and_fetch(layer, k[:, :, :start], v[:, :, :start])
+    out = engine.flash_attention(
+        q, cache.swa_k[layer], cache.swa_v[layer], start_pos=start, window_size=window,
+        staged_kv=(k[:, :, start:], v[:, :, start:]), gate=gate,
+    )
+    assert out.dtype == dtype and _errors(out, ref)[0] > 0.9999
+
+
+def _prefill_model(dtype, layer_types):
+    cfg = GlimmerConfig(
+        hidden_size=256, intermediate_size=512, num_attention_heads=16, num_key_value_heads=1,
+        num_hidden_layers=len(layer_types), layer_types=layer_types, sliding_window=89, vocab_size=256,
+        tie_word_embeddings=True,
+    )
+    model = GlimmerModel(cfg)
+    model.embed_tokens.weight = _normal((cfg.vocab_size, cfg.hidden_size), 70, dtype)
+
+    def stq(din, dout, rate):
+        words, su, sv = _pair1(din, dout, rate, mx.float16)
+        return GlimmerLinear.from_stq_trellis(words, su * din**-0.5, sv)
+
+    for i, layer in enumerate(model.layers):
+        attn, mlp = layer.self_attn, layer.mlp
+        h, inter = cfg.hidden_size, cfg.intermediate_size
+        attn.q_proj = stq(h, attn.q_dim, 56)
+        attn.gate_proj = stq(h, attn.q_dim, 64)
+        attn.o_proj = stq(attn.q_dim, h, 64)
+        for j, name in enumerate(("k_proj", "v_proj")):
+            mat = encode_bf12_exact(_normal((attn.kv_dim, h), 71 + 2 * i + j) * h**-0.5)
+            assert mat is not None
+            setattr(attn, name, GlimmerLinear.from_bf12(mat))
+        mlp.gate_proj = stq(h, inter, 40)
+        mlp.up_proj = stq(h, inter, 48)
+        mlp.down_proj = stq(inter, h, 48)
+        # Use distinct non-zero centred weights and limit residual growth.
+        layer.input_layernorm.weight = _normal((h,), 81 + i, dtype) * 0.1
+        layer.pre_feedforward_layernorm.weight = _normal((h,), 84 + i, dtype) * 0.1
+        layer.post_attention_layernorm.weight = _normal((h,), 87 + i, dtype) * 0.04 - 0.8
+        layer.post_feedforward_layernorm.weight = _normal((h,), 90 + i, dtype) * 0.04 - 0.8
+    return model
+
+
+def _global_kv(cache, li):
+    for name in ("global_k", "global_v"):
+        values = getattr(cache, name)[li][:, :, :cache.offset]
+        if cache.global_bits:
+            scales, biases = (getattr(cache, name + suffix)[li][:, :, :cache.offset] for suffix in ("_scale", "_bias"))
+            values = mx.dequantize(values, scales, biases, group_size=32, bits=cache.global_bits)
+        yield values
+
+
+def _project_global_kv(layer, hidden, bits):
+    # Compare each NoPE store against MLX with identical incoming hidden states.
+    attn = layer.self_attn
+    x = layer.input_layernorm(hidden)
+    shape = (1, hidden.shape[1], attn.n_kv_heads, attn.head_dim)
+    k = mx.fast.rms_norm(attn.k_proj(x).reshape(shape), None, attn.eps)
+    for projected in (k, attn.v_proj(x).reshape(shape)):
+        values = projected.transpose(0, 2, 1, 3)
+        if bits:
+            packed = mx.quantize(values, group_size=32, bits=bits)
+            values = mx.dequantize(*packed, group_size=32, bits=bits)
+        yield values
+
+
+def _no_layer_fallback(*args, **kwargs):
+    pytest.fail("Expected a native layer submission, not a sequence of per-layer calls")
+
+
+@pytest.mark.parametrize("kv_mode", ["bf16", "q8_0", "q4_0"])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_native_prefill_layers(engine, monkeypatch, kv_mode, dtype):
+    model = _prefill_model(dtype, ["sliding_attention", "full_attention", "full_attention"])
+    actual, reference = (model.make_cache(kv_mode=kv_mode, max_seq=128) for _ in range(2))
+    # A chunk larger than the ring, a non-aligned wrap, then a cache reallocation.
+    steps = [(97, "none", [0, 1]), (77, "last", [0, 1]), (83, "all", [0, 1, 2]), (75, "none", [0, 1, 2])]
+    with engine.session():
+        for length, mode, taps in steps:
+            ids = mx.arange(actual.offset, actual.offset + length) % model.config.vocab_size
+            with monkeypatch.context() as patch:
+                patch.setenv("LAMQ_GLIMMER_INT8_PREFILL", "0")
+                ref, ref_taps, ref_h = model.forward_with_taps(
+                    ids, reference, compute_logits=mode, capture_layers=taps,
+                )
+                reference.materialize()
+                mx.eval(ref_h, ref_taps)
+            with monkeypatch.context() as patch:
+                patch.setattr(glimmer.GlimmerDecoderLayer, "__call__", _no_layer_fallback)
+                logits, captured, hidden = model.forward_with_taps(
+                    ids, actual, compute_logits=mode, capture_layers=taps,
+                )
+            assert actual._swa_written and actual.offset == reference.offset
+            assert set(captured) == set(taps)
+            for li in taps:
+                assert captured[li].dtype == dtype and _errors(captured[li], ref_taps[li])[0] > 0.998
+            if mode == "none":
+                assert logits is ref is None
+            else:
+                assert _errors(logits, ref)[0] > 0.998
+            if mode != "none" or 2 in taps:
+                assert _errors(hidden, ref_h)[0] > 0.998
+            for attr in ("swa_k", "swa_v"):
+                assert _errors(getattr(actual, attr)[0], getattr(reference, attr)[0])[0] > 0.998
+            for li in model.config.global_layer_indices:
+                # INT8 residual differences can change later affine code boundaries.
+                with monkeypatch.context() as patch:
+                    patch.setenv("LAMQ_GLIMMER_INT8_PREFILL", "0")
+                    expected = tuple(_project_global_kv(model.layers[li], captured[li - 1], actual.global_bits))
+                end_to_end = []
+                for got, pure, local in zip(_global_kv(actual, li), _global_kv(reference, li), expected, strict=True):
+                    assert _errors(got[:, :, -length:], local)[0] > 0.998
+                    end_to_end.append(_errors(got, pure)[0])
+                print(f"{kv_mode} {dtype} layer {li} at {actual.offset}: end-to-end K/V cosine={end_to_end}")
+                if actual.global_bits != 4 or li == model.config.global_layer_indices[0]:
+                    assert min(end_to_end) > 0.998
+    assert engine._owners is None
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_native_prefill_affine_storage(engine, monkeypatch, dtype):
+    # Quantise identical projected values to isolate packed codes and rounding at ties.
+    model = _prefill_model(dtype, ["full_attention"])
+    monkeypatch.setattr(glimmer.GlimmerDecoderLayer, "__call__", _no_layer_fallback)
+    ids = mx.arange(97)
+    dense = model.make_cache(kv_mode="bf16", max_seq=128)
+    with engine.session():
+        model.forward_with_taps(ids, dense, compute_logits="none")
+        for mode in ("q4_0", "q8_0"):
+            packed = model.make_cache(kv_mode=mode, max_seq=128)
+            model.forward_with_taps(ids, packed, compute_logits="none")
+            for name in ("global_k", "global_v"):
+                values = getattr(dense, name)[0][:, :, :ids.size]
+                reference = mx.quantize(values, group_size=32, bits=packed.global_bits)
+                for suffix, expected in zip(("", "_scale", "_bias"), reference, strict=True):
+                    actual = getattr(packed, name + suffix)[0][:, :, :ids.size]
+                    assert mx.array_equal(actual, expected).item(), (mode, name, suffix)
+
+
+def test_native_prefill_ane_hook(engine, monkeypatch):
+    model = _prefill_model(mx.bfloat16, ["full_attention", "sliding_attention"])
+    ids = mx.arange(97)
+    with monkeypatch.context() as patch:
+        patch.setenv("LAMQ_GLIMMER_INT8_PREFILL", "0")
+        expected, _, _ = model.forward_with_taps(ids, model.make_cache(kv_mode="q4_0"), compute_logits="last")
+        mx.eval(expected)
+    calls = []
+
+    @_AneCallback
+    def callback(ctx, proj, args, data):
+        a = args.contents
+        calls.append((a.layer_idx, a.flags, a.m, a.count, bool(a.x_mtl_buf and a.y_mtl_buf and a.sync_event)))
+        return 0 if a.flags else 1  # Accept the probe, then decline before submission.
+
+    monkeypatch.setattr(glimmer.GlimmerDecoderLayer, "__call__", _no_layer_fallback)
+    register = engine._lib.glimmer_prefill_set_ane_ffn_fn
+    cache = model.make_cache(kv_mode="q4_0")
+    register(engine._ctx, callback, None)
+    try:
+        actual, _, _ = model.forward_with_taps(ids, cache, compute_logits="last")
+        assert _errors(actual, expected)[0] > 0.998
+        assert calls == [(li, flag, m, 3, True) for li, m in ((0, 97), (1, 1)) for flag in (1, 0)]
+        calls.clear()
+        model.forward_with_taps(ids, cache, compute_logits="none")
+        assert calls == [(0, flag, 97, 3, True) for flag in (1, 0)]
+    finally:
+        register(engine._ctx, None, None)
+
+
+def test_native_prefill_ane_shared_event(engine, monkeypatch):
+    # Replace one FFN with an identity operation. The reference uses the same substitution.
+    model = _prefill_model(mx.bfloat16, ["full_attention"])
+    ids = mx.arange(73)
+    with monkeypatch.context() as patch:
+        patch.setenv("LAMQ_GLIMMER_INT8_PREFILL", "0")
+        patch.setattr(glimmer.GlimmerMLP, "__call__", lambda self, x: x)
+        expected = model(ids, model.make_cache(kv_mode="bf16"))
+        mx.eval(expected)
+
+    objc = ctypes.CDLL("libobjc.A.dylib")
+    ptr, u64 = ctypes.c_void_p, ctypes.c_uint64
+    selector = objc.sel_registerName
+    selector.argtypes, selector.restype = [ctypes.c_char_p], ptr
+    send = ("objc_msgSend", objc)
+    wait = ctypes.CFUNCTYPE(ctypes.c_bool, ptr, ptr, u64, u64)(send)
+    contents = ctypes.CFUNCTYPE(ptr, ptr, ptr)(send)
+    signal = ctypes.CFUNCTYPE(None, ptr, ptr, u64)(send)
+    events = []
+
+    @_AneCallback
+    def identity(ctx, proj, args, data):
+        a = args.contents
+        if a.flags:
+            return 0
+        if not wait(a.sync_event, selector(b"waitUntilSignaledValue:timeoutMS:"), a.wait_value, 5000):
+            return -1
+        x = contents(a.x_mtl_buf, selector(b"contents"))
+        y = contents(a.y_mtl_buf, selector(b"contents"))
+        if not x or not y:
+            return -1
+        ctypes.memmove(y + a.y_offset, x + a.x_offset, a.m * a.hidden_size * 2)
+        a.signal_value[0] = a.wait_value + 1
+        signal(a.sync_event, selector(b"setSignaledValue:"), a.signal_value[0])
+        events.append(a.wait_value)
+        return 0
+
+    monkeypatch.setattr(glimmer.GlimmerDecoderLayer, "__call__", _no_layer_fallback)
+    register = engine._lib.glimmer_prefill_set_ane_ffn_fn
+    register(engine._ctx, identity, None)
+    try:
+        actual = model(ids, model.make_cache(kv_mode="bf16"))
+    finally:
+        register(engine._ctx, None, None)
+    assert len(events) == 1 and events[0] > 0
+    assert _errors(actual, expected)[0] > 0.998
+
+
+def test_native_prefill_preserves_rollback(engine, monkeypatch):
+    model = _prefill_model(mx.bfloat16, ["sliding_attention", "full_attention"])
+    cache = model.make_cache(kv_mode="q4_0")
+    model.forward_with_taps(mx.arange(97), cache, compute_logits="none")
+    cache.materialize()
+    before = [mx.array(store[0]) for store in (cache.swa_k, cache.swa_v)]
+    mx.eval(before)
+
+    def forbid_submission(*args, **kwargs):
+        pytest.fail("A wrapped verification step requires the per-layer ring backup")
+
+    monkeypatch.setattr(engine, "dispatch_prefill_layers", forbid_submission)
+    model.forward_with_taps(mx.arange(97, 161), cache, compute_logits="none")
+    cache.materialize()
+    assert cache.trim(64) == 64 and cache.offset == 97
+    for store, old in zip((cache.swa_k, cache.swa_v), before, strict=True):
+        assert mx.array_equal(store[0], old).item()
+
+
+@pytest.mark.parametrize("kv_mode", ["bf16", "q4_0"])
+def test_native_prefill_sparse_selector(engine, monkeypatch, kv_mode):
+    model = _prefill_model(mx.bfloat16, ["full_attention"])
+    start, block, top = 3072, 64, 7
+    shape = (1, 1, start, 128)
+    k = mx.zeros(shape, mx.bfloat16)
+    v = _normal(shape, 94)
+    # Only the selected middle block has a non-zero key envelope.
+    chosen = slice(top * block, (top + 1) * block)
+    k[:, :, chosen] = _normal((1, 1, block, 128), 95)
+    v[:, :, block:-2048] = _normal((1, 1, 1, 128), 96) * 100
+    v[:, :, chosen] = _normal((1, 1, block, 128), 97)
+    keep = mx.concatenate([mx.arange(block), mx.arange(chosen.start, chosen.stop), mx.arange(start - 2048, start)])
+
+    def seeded(keys, values):
+        cache = model.make_cache(kv_mode=kv_mode, max_seq=start + 128)
+        cache.update_and_fetch(0, keys, values)
+        cache.finish_step(keys.shape[2])
+        cache.materialize()
+        return cache
+
+    ids = mx.arange(77)
+    # NoPE permits a compact reference prefix with the rejected blocks removed.
+    with monkeypatch.context() as patch:
+        patch.setenv("LAMQ_GLIMMER_INT8_PREFILL", "0")
+        expected = model(ids, seeded(mx.take(k, keep, axis=2), mx.take(v, keep, axis=2)))
+        mx.eval(expected)
+    monkeypatch.setattr(glimmer.GlimmerDecoderLayer, "__call__", _no_layer_fallback)
+    with engine.session():
+        dense = model(ids, seeded(k, v))
+        sparse, _, _ = model.forward_with_taps(ids, seeded(k, v), global_sparse_k=block)
+    assert _errors(sparse, expected)[0] > 0.998
+    assert _errors(dense, expected)[0] < 0.998
