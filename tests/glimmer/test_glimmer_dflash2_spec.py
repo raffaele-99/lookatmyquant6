@@ -221,9 +221,11 @@ def test_metal_tiled_layout_is_lossless(fmt, tmp_path):
     emb = df._lookup_token_embedding(target, 14)
     _write_aligned_checkpoint(tmp_path, c, weights)
 
-    with closing(df.DFlash2Runner(c, weights, **args)) as tiled:
+    mapped = df.DFlash2Runner.from_pretrained(tmp_path, mmap_weights=True, **args)
+    with closing(mapped) as tiled:
         assert isinstance(tiled.fc, df._NaxQ4) and not shortlist.is_contiguous_prefix
-        with closing(df.DFlash2Runner.from_pretrained(tmp_path, mmap_weights=True, **args)) as plain:
+        with closing(df.DFlash2Runner.from_pretrained(
+                tmp_path, mmap_weights=True, pack_nax_tiles=False, pack_shortlist_head=False, **args)) as plain:
             assert not isinstance(plain.fc, df._NaxQ4)
             outputs = []
             for runner in (tiled, plain):
@@ -272,6 +274,64 @@ def test_metal_swa2048_wrapped_ring_and_65k_topk():
         assert all(len(set(row)) == k for row in ids.tolist())
         expected_topk = -mx.sort(-logits, axis=-1)[:, :k]
         assert _error(mx.sort(selected, axis=-1), mx.sort(expected_topk, axis=-1)) < 0.05
+
+
+@metal
+@pytest.mark.parametrize("bits,block", [(5, 8), (6, 16)])
+def test_metal_tiered_cert_shortlist(bits, block):
+    """Exercise both Cert tiles and the 202K top-K reduction with exactly representable logits."""
+    v, n = 202048, 65536
+    c = _config(vocab_size=v, hidden_size=64, num_layers=1, selector_top_k=16,
+                conv_kernel_size=0, draft_softcap=False, output_multiplier=1.)
+    sl = df.build_shortlist(v, shortlist_size=n, special_token_ids=(v - 7,))
+    tail = np.array([90001, 131077, 190009], dtype=np.int32)
+    winners = [*range(20, 35), v - 7, *tail.tolist(), v - 1]
+    # Identical inputs and unit residuals isolate the head, remap and lattice.
+    weights = _weights(c, "q4")
+    for name in ("layers.0.self_attn.o_proj", "layers.0.mlp.down_proj"):
+        for suffix in ("scales", "biases"):
+            key = f"{name}.{suffix}"
+            weights[key] = mx.zeros_like(weights[key])
+    for name in ("predecessor", "successor"):
+        key = f"candidate_selector.{name}_codebook.weight"
+        weights[key] = mx.zeros_like(weights[key])
+    values = mx.zeros((v, 1), dtype=mx.bfloat16)
+    values[mx.array(winners), 0] = mx.arange(1, len(winners)+1).astype(mx.bfloat16) / 64
+    head = GlimmerLinear.from_cert_affine(
+        mx.zeros((v, 2*(bits-1)), mx.uint32), mx.full((v, 2), 0xffffffff, mx.uint32),
+        values, mx.zeros_like(values), bits=bits,
+    )
+    target = SimpleNamespace(lm_head=head)
+    emb = mx.ones((1, 1, c.hidden_size), mx.bfloat16)
+    with closing(df.DFlash2Runner(c, weights, target=target, mask_emb=emb, shortlist=sl,
+                                 pack_shortlist_head=True, codebook_bits=16)) as runner:
+        cache = runner.make_cache()
+        hidden = runner.forward_block(emb, cache, block_size=block)[:, 1:]
+        for tier, extra, winner in [(0, None, v - 7), (0, tail, tail[-1]), (1, tail, v - 1)]:
+            kwargs = dict(vocab_tier=tier, extra_oov_ids=extra)
+            ids, scores = runner._native_hook.df2_propose(14, emb, cache, block, **kwargs)
+            ref_ids, vals = runner._topk_candidates(hidden, target, **kwargs)
+            assert (ids[:, 0] == winner).all()
+            np.testing.assert_array_equal(ids, np.asarray(ref_ids))
+            np.testing.assert_array_equal(scores, np.broadcast_to(np.asarray(vals)[:, None], scores.shape))
+
+
+@metal
+def test_tiled_cert5_bitplanes_and_tail_match_gather():
+    c = _config(selector_top_k=16)
+    target = _target(c, "cert5p1")
+    sl = df.build_shortlist(c.vocab_size, shortlist_size=192, special_token_ids=(295,))
+    with closing(df.DFlash2Runner(c, _weights(c, "q4"), target=target, shortlist=sl)) as runner:
+        cache = runner.make_cache()
+        outputs = []
+        for compact in (True, False):
+            hook = df.GlimmerDFlash2NativeBridge(target, pack_shortlist_head=compact)
+            assert runner.attach_native_hook(hook)
+            outputs.append(hook.df2_propose(14, None, cache, 16, extra_oov_ids=[282, 289, 294]))
+        (ids, scores), (ref_ids, ref_scores) = outputs
+        assert (ids[:, 0] == 282).all()
+        np.testing.assert_array_equal(ids, ref_ids)
+        np.testing.assert_allclose(scores, ref_scores, atol=1e-5)
 
 
 def _write_aligned_checkpoint(tmp_path, c, weights):
@@ -385,6 +445,75 @@ def _runner(model):
 def _tiny_target(kv_mode="bf16"):
     c = _tiny_config(sliding_window=16, num_hidden_layers=4)
     return _build_glimmer_model(c, _make_random_weights(c), kv_mode=kv_mode)
+
+
+@pytest.mark.parametrize("policy_cls", [df.GlimmerDFlash2Policy, DinkelbachStoppingPolicy])
+def test_parallel_cost_units_and_context_width(policy_cls):
+    lengths = []
+    for context, slope in [(4096, .58), (262144, 5.5)]:
+        assert df.glimmer_context_marginal_ms(context) == pytest.approx(slope, abs=.003)
+        policy = policy_cls(ctx_len=context, max_steps=15, cost_profile=df.GLIMMER_VERIFY_COST_PROFILE)
+        costs = df._verify_cost_profile(15, policy=policy)
+        assert costs[-1] - costs[-2] == pytest.approx(slope, abs=.003)
+        lengths.append(df._select_optimal_verify_len(np.full(15, .8), policy=policy))
+        for i in range(3):
+            policy.record_cycle(16, 3, 100., 85., 15, 15.)
+            costs = df._verify_cost_profile(15, policy=policy)
+            # The shared policy discards the first verify time to avoid cold-start bias.
+            if i or context == 4096:
+                assert 95 < costs[-1] < 101
+            assert costs[-1] - costs[-2] == pytest.approx(slope, abs=.003)
+            if isinstance(policy, df.GlimmerDFlash2Policy):
+                assert policy.ctx_len == context + 3 * (i + 1)
+                assert policy._ema_draft_ms == policy.parallel_draft_ms
+                assert policy.parallel_draft_ms == pytest.approx(15 - 2.5 * .8**(i+1))
+    assert lengths[1] < lengths[0]
+
+
+@pytest.mark.parametrize("policy_cls", [df.GlimmerDFlash2Policy, DinkelbachStoppingPolicy])
+@pytest.mark.parametrize("context,observed", [(4096, 5.5), (262144, .8), (262144, 5.5)])
+def test_measured_verify_slope_overrides_context_prior(policy_cls, context, observed):
+    policy = policy_cls(ctx_len=context, cost_profile=df.GLIMMER_VERIFY_COST_PROFILE)
+    for t in (8, 2, 14, 2, 14):
+        policy.record_cycle(t, 2, 110, 80 + (t-1)*observed, t-1, 12.5)
+    prices = df._verify_cost_profile(15, policy=policy)
+    assert prices[-1] - prices[-2] == pytest.approx(observed, abs=.04)
+
+
+def test_tiered_vocab_bursts_and_promotion():
+    sl = df.build_shortlist(128, shortlist_size=16, special_token_ids=(90,))
+    tracker = df.TieredVocabTracker(sl, window=3, max_oov=3)
+    assert tracker.select_tier(90) == 0 and tracker.select_tier(105) == 1
+    tracker.observe_prompt([103, 103, 90, 90, 105, 90])
+    assert tracker.extra_oov_ids.dtype == np.int32
+    assert tracker.extra_oov_ids.tolist() == [103, 105]
+    assert tracker.select_tier(90) == 1
+    tracker.observe_tokens([105, 90])
+    assert tracker.select_tier(103) == 0
+    tracker.observe_tokens([106, 106, 105])
+    assert tracker.select_tier(106) == 1
+    tracker.observe_tokens([103])
+    assert tracker.select_tier(106) == 0
+    tracker.observe_tokens([107, 90, 90, 90])
+    assert set(tracker.extra_oov_ids) == {105, 106, 107}
+    assert tracker.select_tier(103) == 1 and tracker.select_tier(107) == 0
+
+
+def test_grouped_conv_fp32_residual_and_bf16_default(monkeypatch):
+    monkeypatch.setattr(df, "apple_silicon_memory_bytes", lambda: 24 << 30)
+    assert df._resolve_codebook_bits(256) == 16
+    assert df._resolve_codebook_bits(256, 0) == 0
+    rng = np.random.default_rng(104)
+    for taps in (2, 3):
+        x, residual = (_rand(rng, (1, 11, 64)) for _ in range(2))
+        delta, base = _rand(rng, (1, 11, taps, 4)), _rand(rng, (taps, 64))
+        got = df._grouped_conv(x, delta, base, taps, 4, 16, residual=residual)
+        coeff = base.astype(mx.float32) + mx.repeat(delta.astype(mx.float32), 16, axis=-1)
+        ref = coeff[:, :, 0] * x
+        for j in range(1, taps):
+            ref[:, j:] += coeff[:, j:, j] * x[:, :-j]
+        assert got.dtype == mx.bfloat16
+        assert _error(got, (ref + residual).astype(mx.bfloat16)) == 0
 
 
 def test_adaptive_verify_uses_measured_marginal_cost(monkeypatch):
@@ -550,7 +679,10 @@ def test_prompt_lookup_copy_streak_escalates_to_k15():
 def test_prompt_lookup_multi_and_graft(monkeypatch, case):
     model = _counting_model()
     graft = case.endswith("graft")
-    # A four-token suffix only reaches min_len=5 once the first draft token joins it.
+    # Force a root miss. The automaton can now recognise even a three-token suffix.
+    if graft:
+        from runtime_mlx.common.prompt_lookup import PromptLookup
+        monkeypatch.setattr(PromptLookup, "propose_multi", lambda *args, **kw: [])
     prompt = [*range(10, 60), 230, *range(10, 13 if graft else 14)]
     baseline = _tokens(GlimmerGenerator(model), prompt, 12, use_prompt_lookup=False)
 
@@ -579,7 +711,11 @@ def test_prompt_lookup_multi_and_graft(monkeypatch, case):
             assert stats["graft_checks"] >= stats["graft_matches"] >= 1
             if case == "sampled_graft":
                 tree, rows, deterministic = mixed[0]
-                assert set(rows) == {0} and deterministic == set(range(2, tree.size))
+                # The sampled first token now expands both draft and graft continuations.
+                root_child = next(j for j in tree.children[0] if tree.tokens[j] == 14)
+                assert 0 in rows and root_child in rows and root_child not in deterministic
+                assert any(j in deterministic and tree.tokens[j] == 15 for j in tree.children[root_child])
+                assert any(j not in deterministic for j in tree.children[root_child])
                 np.testing.assert_array_equal(rows[0][0], [14, 78])
                 expected = np.square([0.999, 0.001])
                 np.testing.assert_allclose(rows[0][1], expected / expected.sum())
@@ -735,3 +871,170 @@ def test_native_verify_handoff_and_flush(stop):
             else:
                 assert checks[-1] == "step"
                 assert commits == [("fused", 3), ("fused", 4), ("flush", 5), ("flush", 6)]
+
+
+@metal
+@pytest.mark.parametrize("kv_mode", ["bf16", "q8_0", "q4_0"])
+def test_native_tree_target_compaction_wraparound(kv_mode, monkeypatch):
+    """Compare a non-prefix path with MLX commit, including overwritten ring history."""
+    from runtime_mlx.glimmer.generate import _DraftHandoff, _commit_tree_cache
+    from runtime_mlx.glimmer.native import GlimmerNativeDecodeEngine
+
+    cfg = _tiny_config(head_dim=128, sliding_window=16)
+    model = _build_glimmer_model(cfg, _make_random_weights(cfg, dtype=mx.bfloat16), kv_mode=kv_mode)
+    c = _config(vocab_size=cfg.vocab_size, mask_token_id=cfg.vocab_size - 1)
+    start, path = 30, [0, 2, 3, 5, 7]
+    masks = [1, 3, 5, 13, 29, 45, 109, 173]
+    engine = GlimmerNativeDecodeEngine(model)
+    model.attach_native_engine(engine)
+
+    def verified_cache():
+        target = model.make_cache(max_seq=64)
+        for i in (0, 15):
+            engine.verify_block_argmax(list(range(i, i + 15)), target)
+        engine.verify_block_argmax(list(range(100, 108)), target, tree_mask=masks,
+                                   capture_layers=c.target_layer_ids, keep_taps_on_gpu=True, tap_layout=1)
+        return target
+
+    def buffers(cache):
+        for field in ("swa_k", "swa_v", "global_k", "global_v", "global_k_scale",
+                      "global_v_scale", "global_k_bias", "global_v_bias"):
+            for arr in getattr(cache, field).values():
+                yield np.asarray(arr.view(mx.uint16))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The native path must not evaluate MLX or rebind target KV")
+
+    try:
+        expected = verified_cache()
+        _commit_tree_cache(model, expected, start, path, used_native=True)
+        with closing(df.DFlash2Runner(c, _weights(c, "q4"), target=model, codebook_bits=16)) as runner:
+            for flush in (False, True):
+                target = verified_cache()
+                generation, desc = target.alloc_gen, engine.cache_desc_ptr
+                draft = runner.make_cache(max_seq=64)
+                handoff = _DraftHandoff(model, runner, target, draft, c.target_layer_ids)
+                assert handoff.enabled and handoff.hook.can_compact_target_kv
+                # Pin the draft ring once, as the prefill would.
+                handoff.hook._args(draft, start)
+                with monkeypatch.context() as patch:
+                    patch.setattr(mx, "eval", unexpected)
+                    patch.setattr(engine, "bind_cache", unexpected)
+                    handoff.defer(start, path, len(masks))
+                    assert target.offset == start + len(masks)
+                    if flush:
+                        handoff.flush()
+                    else:
+                        runner.propose_block(17, None, draft, model, fused_sync=handoff.pending)
+                assert draft.seen == target.offset == expected.offset == start + len(path)
+                assert target.alloc_gen == generation and engine.cache_desc_ptr == desc
+                for actual, ref in zip(buffers(target), buffers(expected), strict=True):
+                    np.testing.assert_array_equal(actual, ref)
+    finally:
+        model.attach_native_engine(None)
+
+
+def test_online_tree_newton_caps_modes_and_window():
+    fit = df.OnlineTreeCalibrator()
+    original = fit.theta[0].copy()
+    # The first 64 labels fall outside the rolling window. Capped negatives
+    # contribute a constant cost and must not pull the slope towards zero.
+    fit.observe([(3, .9, True, 1.)] * 64)
+    labels = [(0, .75, i < 12, 1.) for i in range(16)]
+    labels += [(1, .75, i < 4, 1.) for i in range(16)]
+    labels += [(2, .95, False, .1)] * 32
+    for _ in range(8):
+        fit.observe(labels)
+    fit.fit()
+    assert fit.predict(.75, 0) == pytest.approx(.75, abs=.05)
+    assert fit.predict(.75, 1) == pytest.approx(.25, abs=.05)
+    assert fit.predict(.95, 2, cap=.1) == .1
+    np.testing.assert_allclose(fit.theta[0, 3:], original[3:], atol=1e-7)
+    np.testing.assert_array_equal(fit.theta[1], original)
+    converged = fit.theta.copy()
+    fit.fit()
+    np.testing.assert_allclose(fit.theta, converged, atol=1e-7)
+
+
+def test_calibrated_tree_merges_lookup_and_stops_at_eos():
+    ids, scores = _lattice(10, 3, .65)
+    fit = df.OnlineTreeCalibrator()
+    chain = [11, 12, 77, 200, 201]
+    meta = {}
+    with closing(_runner(_tiny_target())) as runner:
+        tree = runner.selector.select_tree(
+            ids, scores, 10, calibrator=fit, lookup_cands=[(12, 10, chain)], meta_out=meta, stop_ids=[200],
+        )
+    assert tree.size <= 16
+    for cs in tree.children:
+        assert len(cs) == len({tree.tokens[j] for j in cs})
+    path = [0]
+    for tok in chain[:-1]:
+        path.append(next(j for j in tree.children[path[-1]] if tree.tokens[j] == tok))
+    assert not tree.children[path[-1]]
+    # Joined nodes carry draft and chain labels, including a divergent runner-up.
+    assert all(meta["tree_edges"][j][0] > 0 for j in path[1:-1])
+    assert [meta["tree_edges"][j][2] for j in path[1:]] == [0, 0, 1, 3]
+    assert {tree.tokens[j] for j in tree.children[path[2]]} == {13, 77}
+    assert meta["tree_edges"][next(j for j in tree.children[path[2]] if tree.tokens[j] == 13)][1] < .5
+    winners = [0] * tree.size
+    for i, tok in zip(path, chain):
+        winners[i] = tok
+    assert verify_tree_greedy(tree, winners) == (chain, path)
+    prior = fit.chain_rates(12)
+    fit.observe_tree(tree, path, chain, meta)
+    assert all(fit.chain_rates(12)[0, [0, 1, 3]] > prior[0, [0, 1, 3]])
+    assert fit.chain_rates(12)[0, 2] == prior[0, 2]
+    np.testing.assert_array_equal(prior, fit.chain_rates(12, sampling=True))
+
+
+def test_sampled_chain_preserves_target_mass():
+    # Exhaust the two stochastic outcomes. The chain token is outside Q.
+    ids, scores = _lattice(10, 2, .6)
+    target = {11: .2, 75: .5, 91: .2, 92: .1}
+    empirical = dict.fromkeys(target, 0.)
+    with closing(_runner(_tiny_target())) as runner:
+        for draw, weight in [(0.1, .6), (0.9, .4)]:
+            meta = {}
+            tree = runner.selector.select_tree(
+                ids, scores, 10, sampling=True, temp=1., top_k=2, u_draws=np.full(15, draw),
+                lookup_cands=[(8, 10, [91, 92])], meta_out=meta,
+            )
+            first, hedge = meta["tree_child_order"][0]
+            assert first not in meta["tree_det_nodes"] and hedge in meta["tree_det_nodes"]
+            p_ids = np.tile(list(target), (tree.size, 1))
+            p = np.tile(list(target.values()), (tree.size, 1))
+            for i in range(6):
+                for j in range(4):
+                    uniforms = iter(((i + .5) / 6, (j % 2 + .5) / 2, (j // 2 + .5) / 2))
+                    out, _ = verify_tree_sampled_sparse(
+                        tree, p_ids, p, [4] * tree.size, meta["tree_q_by_node"], meta["tree_child_order"],
+                        [92] * tree.size, lambda: next(uniforms, .5), meta["tree_det_nodes"],
+                    )
+                    empirical[out[0]] += weight / 24
+    assert empirical == pytest.approx(target, abs=1e-9)
+
+
+@metal
+@pytest.mark.parametrize("k", [8, 16])
+def test_metal_select_tree_matches_reference(k):
+    c = _config(selector_top_k=k)
+    target = _target(c)
+    fit = df.OnlineTreeCalibrator()
+    fit.theta[0] = np.r_[1.25, np.linspace(.2, -.6, 15)]
+    with closing(df.DFlash2Runner(c, _weights(c, "q4"), target=target, codebook_bits=16)) as runner:
+        cache = runner.make_cache()
+        bridge = runner._native_hook
+        for gamma, adaptive in [(3, False), (15, True), (15, False)]:
+            ids, scores = bridge.df2_propose(17, None, cache, gamma + 1)
+            chain = [int(ids[0, scores[0, 0].argmax()]), int(ids[1, 1]), 19, 88, 102]
+            for lookup in ([], [(7, 10, chain)]):
+                opts = dict(max_nodes=16, lookup_cands=lookup, stop_ids=(88,), adaptive=adaptive, calibrator=fit)
+                ref_meta, gpu_meta = {}, {}
+                expected = runner.selector.select_tree(
+                    ids, scores, 17, meta_out=ref_meta, cost_profile_ms=runner.cost_profile_ms, **opts,
+                )
+                actual = runner.propose_tree(17, None, cache, target, max_draft=gamma, meta_out=gpu_meta, **opts)
+                assert expected == actual
+                assert ref_meta["tree_child_order"] == gpu_meta["tree_child_order"]
+                np.testing.assert_allclose(ref_meta["tree_edges"], gpu_meta["tree_edges"], atol=2e-6)

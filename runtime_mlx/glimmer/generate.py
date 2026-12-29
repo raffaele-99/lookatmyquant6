@@ -26,16 +26,17 @@ from ..common.capacity import (
     current_capacity_controller,
 )
 from ..common.dflash2 import (
-    GLIMMER_VERIFY_COST_PROFILE,
     DFlash2Cache,
     DFlash2Runner,
     GlimmerDFlash2NativeBridge,
+    GlimmerDFlash2Policy,
+    OnlineTreeCalibrator,
+    TieredVocabTracker,
 )
 from ..common.native_metal import LamqSampleCfg, mlx_prefill_wired_scope
 from ..common.prompt_lookup import PromptLookup
 from ..common.safetensors_stream import atomic_save_mlx_streaming
 from ..common.speculative import (
-    DinkelbachStoppingPolicy,
     SpecTree,
     build_dfs_tree,
     draw_token,
@@ -513,18 +514,15 @@ class _Proposal:
     q: dict[int, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
     order: dict[int, list[int]] = field(default_factory=dict)
     det: set[int] = field(default_factory=set)
-    lookup: bool = False
-    graft: bool = False
-    hedge_token: int | None = None
-    cursor: int = 0
+    meta: dict[str, Any] = field(default_factory=dict)
 
     @property
     def branched(self) -> bool:
         return max(self.tree.child_counts) > 1
 
     @classmethod
-    def chain(cls, root, tokens, ids=None, probs=None, **kwargs):
-        proposal = cls(build_dfs_tree(root, [tokens]), **kwargs)
+    def chain(cls, root, tokens, ids=None, probs=None):
+        proposal = cls(build_dfs_tree(root, [tokens]))
         if probs is not None:
             probs = np.asarray(probs, dtype=np.float32)
             ids = np.asarray(ids) if ids is not None else np.broadcast_to(np.arange(probs.shape[1]), probs.shape)
@@ -674,7 +672,7 @@ def _verify(
 
 def _drafter_propose(
     drafter, cur_token, tapped, draft_cache, model, *, limit, width, params,
-    key, policy, lookup, lookup_steps, stats, fused_sync,
+    key, policy, lookup, stats, fused_sync, vocab, calibrator, stop_ids,
 ) -> _Proposal:
     opts = {name: params[name] for name in ("temp", "top_p", "top_k")}
     if not (isinstance(drafter, DFlash2Runner) or getattr(drafter, "is_dflash2", False)):
@@ -699,15 +697,16 @@ def _drafter_propose(
         return _Proposal.chain(cur_token, list(res or [])[:limit])
 
     candidates = []
-    if lookup is not None and not lookup.in_cooldown:
-        matches = lookup.propose_multi(min(width - 1, lookup_steps), min_len=5, max_branches=2)
-        candidates = [(n, ep, span, 0.25) for n, ep, span in matches]
+    if lookup is not None:
+        candidates = lookup.propose_multi(limit=min(width - 1, 15), min_len=3, max_branches=2)
         if candidates:
             stats.short_lookup_checks += 1
 
     meta = {}
+    if vocab is not None:
+        opts.update(vocab_tier=vocab.select_tier(cur_token), extra_oov_ids=vocab.extra_oov_ids)
     opts.update(sampling=params["temp"] > 0, key=key, max_draft=limit, adaptive=True,
-                policy=policy, lookup_cands=candidates, meta_out=meta, fused_sync=fused_sync)
+                policy=policy, meta_out=meta, fused_sync=fused_sync)
     args = (cur_token, None, draft_cache, model)
     eng = model.native_engine
     # A causal-only native engine and MLX can round close head scores differently.
@@ -717,33 +716,18 @@ def _drafter_propose(
     use_tree = eng is None or native_tree or candidates or not hasattr(drafter, "propose_block")
     if hasattr(drafter, "propose_tree") and width > 2 and use_tree:
         fn = drafter.propose_tree
-        tree = fn(*args, **_kwargs(fn, max_nodes=width, **opts))
+        tree = fn(*args, **_kwargs(fn, max_nodes=width, calibrator=calibrator, stop_ids=stop_ids,
+                                  lookup=lookup, lookup_cands=candidates, **opts))
         proposal = _Proposal(tree, meta.get("tree_q_by_node", {}), meta.get("tree_child_order", {}),
-                             meta.get("tree_det_nodes", set()))
+                             meta.get("tree_det_nodes", set()), meta)
+        stats.graft_checks += int(meta.get("graft_checked", False))
+        stats.graft_matches += int(meta.get("graft", False))
     else:
         fn = drafter.propose_block
         tokens, ids, probs = fn(*args, **_kwargs(fn, **opts))
         proposal = _Proposal.chain(cur_token, tokens[:limit], ids, probs)
     if proposal.tree.size > width:
         raise ValueError("Drafter exceeded the verification width")
-    if meta.get("short_accepted") or meta.get("hedge"):
-        proposal.cursor = meta["chosen_ep"]
-        proposal.lookup = meta["short_accepted"]
-        if meta["hedge"]:
-            proposal.hedge_token = next(span[0] for _, ep, span, _ in candidates if ep == proposal.cursor)
-    elif (lookup is not None and width >= 3 and meta.get("draft_ids")
-          and meta.get("step0_conf", 0) >= 0.5):
-        stats.graft_checks += 1
-        tok0 = meta["draft_ids"][0]
-        _, ep, span = lookup.propose_graft(tok0, min(width-2, lookup_steps), min_len=5)
-        if span:
-            stats.graft_matches += 1
-            # The first token still came from q_0. All grafted children are singletons.
-            graft = _Proposal.chain(cur_token, [tok0, *span], graft=True, cursor=ep-1)
-            if 0 in proposal.q:
-                graft.q[0] = proposal.q[0]
-            graft.det = set(range(2, graft.tree.size))
-            return graft
     return proposal
 
 
@@ -772,8 +756,10 @@ class _DraftHandoff:
         keep = len(path)
         rollback = keep < width
         if path[-1] != keep - 1:
-            _commit_tree_cache(self.model, self.cache, start, path, used_native=True)
-            self.pending = (self.cache, False, keep, start, None, tuple(path))
+            if not getattr(self.hook, "can_compact_target_kv", False):
+                _commit_tree_cache(self.model, self.cache, start, path, used_native=True)
+                rollback = False
+            self.pending = (self.cache, rollback, keep, start, None, tuple(path))
             return
         if rollback and not getattr(self.hook, "can_rollback", False):
             _rollback_cache(self.model, self.cache, keep, start)
@@ -784,9 +770,12 @@ class _DraftHandoff:
         if self.pending is None:
             return
         cache, rollback, keep, start, *extra = self.pending
-        if rollback:
-            _rollback_cache(self.model, cache, keep, start)
         opts = {"tap_indices": extra[1]} if extra else {}
+        if rollback:
+            if getattr(self.hook, "can_compact_target_kv", False):
+                opts["target_cache"] = cache
+            else:
+                _rollback_cache(self.model, cache, keep, start)
         self.hook.df2_append_kv(None, self.draft_cache, start, n_keep=keep, **opts)
         self.pending = None
 
@@ -1011,10 +1000,17 @@ class GlimmerGenerator:
                 lookup.push([first_tok])
             max_draft_k = max(1, min(15, int(draft_steps) if draft_steps is not None else 15))
             base_lookup_steps = min(7, max_draft_k)
-            lookup_k7_streak, lookup_steps = 0, base_lookup_steps
-            policy = DinkelbachStoppingPolicy(
+            copy_streak, lookup_steps = 0, base_lookup_steps
+            shortlist = getattr(eff_drafter, "shortlist", None)
+            vocab = None
+            if shortlist is not None and shortlist.shortlist_size < shortlist.vocab_size:
+                vocab = TieredVocabTracker(shortlist)
+                vocab.observe_prompt(ids)
+                vocab.observe_tokens([first_tok])
+            calibrator = OnlineTreeCalibrator() if eff_drafter is not None else None
+            policy = GlimmerDFlash2Policy(
                 base_steps=min(3, max_draft_k), max_steps=max_draft_k, ctx_len=len(ids),
-                sampling_mode=temp > 0.0, cost_profile=GLIMMER_VERIFY_COST_PROFILE,
+                sampling_mode=temp > 0.0, kv_mode=self.kv_mode,
             )
             rng = np.random.default_rng(None if seed is None else int(seed) % (1 << 64))
             cur_tok = first_tok
@@ -1030,8 +1026,12 @@ class GlimmerGenerator:
                 width = min(16, max_tokens - emitted, cache.swa_window)
                 limit = min(max_draft_k, width - 1)
                 copy_span = []
-                if lookup is not None and limit and (lookup_k7_streak or eff_drafter is None or lookup.in_cooldown):
+                if lookup is not None and limit and (copy_streak or eff_drafter is None):
                     copy_span = lookup.propose(min(lookup_steps, width - 1))
+                    for i, token in enumerate(copy_span):
+                        if token in eos:
+                            copy_span = copy_span[:i+1]
+                            break
 
                 draft_ms = 0.0
                 if limit and eff_drafter is not None and not copy_span:
@@ -1039,7 +1039,8 @@ class GlimmerGenerator:
                     proposal = _drafter_propose(
                         eff_drafter, cur_tok, last_tapped, draft_cache, self.model,
                         limit=limit, width=width, params=params, key=_next_key(), policy=policy,
-                        lookup=lookup, lookup_steps=lookup_steps, stats=stats, fused_sync=handoff.pending,
+                        lookup=lookup, stats=stats, fused_sync=handoff.pending,
+                        vocab=vocab, calibrator=calibrator, stop_ids=eos,
                     )
                     handoff.pending = None
                     draft_ms = (time.perf_counter() - t_draft) * 1000
@@ -1047,7 +1048,7 @@ class GlimmerGenerator:
                 else:
                     # A copy streak or a serial step must not overwrite pending target taps.
                     handoff.flush()
-                    proposal = _Proposal.chain(cur_tok, copy_span, lookup=bool(copy_span))
+                    proposal = _Proposal.chain(cur_tok, copy_span)
 
                 tree = proposal.tree
                 start = cache.offset
@@ -1094,25 +1095,29 @@ class GlimmerGenerator:
                         node != proposal.order.get(parent, tree.children[parent])[0]
                         for parent, node in zip(path, path[1:])
                     ))
+                if vocab is not None:
+                    vocab.observe_tokens(produced)
+                meta = proposal.meta
+                if calibrator is not None and "tree_edges" in meta:
+                    calibrator.observe_tree(tree, path, produced, meta, sampling=temp > 0)
                 if lookup is not None:
-                    copied = 0
-                    if proposal.lookup or proposal.hedge_token == produced[0]:
-                        copied = accepted
-                    elif proposal.graft:
-                        copied = max(0, accepted - 1)
-                    if copied:
-                        stats.lookup_hits += copied
-                        if proposal.cursor:
-                            lookup.set_cursor(proposal.cursor)
-                        if copy_span and lookup_k7_streak:
-                            stats.copy_streak_hits += 1
-                    elif proposal.lookup:
+                    chain = copy_span or meta.get("chain_ids", ())
+                    matched = 0
+                    while matched < min(accepted, len(chain)) and produced[matched] == chain[matched]:
+                        matched += 1
+                    stats.lookup_hits += max(0, matched - int(meta.get("graft", False)))
+                    if matched and meta.get("chosen_ep"):
+                        lookup.set_cursor(meta["chosen_ep"])
+                    if copy_span and matched and copy_streak:
+                        stats.copy_streak_hits += 1
+                    if copy_span and not matched and eff_drafter is None:
                         lookup.reject()
-                    if copied and not tree.children[path[-1]]:
-                        lookup_k7_streak += 1
-                        lookup_steps = (7, 11, 15)[min(lookup_k7_streak - 1, 2)]
+                    mlen = lookup.last_match_len if copy_span else meta.get("chosen_mlen", 0)
+                    if matched and matched == len(chain) and mlen >= 12:
+                        copy_streak += 1
+                        lookup_steps = (7, 11, 15)[min(copy_streak - 1, 2)]
                     else:
-                        lookup_k7_streak, lookup_steps = 0, base_lookup_steps
+                        copy_streak, lookup_steps = 0, base_lookup_steps
                     lookup.push(produced)
 
                 stats.verify_t_histogram[tree.size] = stats.verify_t_histogram.get(tree.size, 0) + 1

@@ -31,6 +31,63 @@ kernel void lamq_df2_gather_taps_bf16(
         dst[pos.y * width + pos.x] = src[rows[pos.y] * width + pos.x];
 }
 
+// Target cache views use raw 16-bit words, including the packed Q4/Q8 planes.
+// The host groups SWA layers before global layers in this argument buffer.
+struct LamqDf2TargetLayer {
+    device ushort *k, *v, *ks, *kb, *vs, *vb;
+};
+
+struct LamqDf2TargetKV {
+    uint start, keep, heads, dim, window, cap, bits, n_swa;
+    uint rows[16];
+    LamqDf2TargetLayer layers[64];
+};
+
+kernel void lamq_df2_compact_swa_gather_bf16(
+    constant LamqDf2TargetKV &c [[buffer(0)]],
+    device ushort *saved [[buffer(1)]],
+    uint3 p [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+    const uint slot = (c.start + c.rows[p.x]) % c.window;
+    const uint i = (p.y * c.window + slot) * c.dim + d;
+    const uint j = ((p.z * c.heads + p.y) * c.keep + p.x) * (2 * c.dim) + d;
+    saved[j] = c.layers[p.z].k[i];
+    saved[j + c.dim] = c.layers[p.z].v[i];
+}
+
+kernel void lamq_df2_compact_swa_scatter_bf16(
+    constant LamqDf2TargetKV &c [[buffer(0)]],
+    device const ushort *saved [[buffer(1)]],
+    uint3 p [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+    const uint slot = (c.start + p.x) % c.window;
+    const uint i = (p.y * c.window + slot) * c.dim + d;
+    const uint j = ((p.z * c.heads + p.y) * c.keep + p.x) * (2 * c.dim) + d;
+    c.layers[p.z].k[i] = saved[j];
+    c.layers[p.z].v[i] = saved[j + c.dim];
+}
+
+kernel void lamq_df2_compact_global_kv(
+    constant LamqDf2TargetKV &c [[buffer(0)]],
+    uint3 p [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+    constant LamqDf2TargetLayer &l = c.layers[c.n_swa + p.z];
+    const uint width = c.bits ? c.dim * c.bits / 16 : c.dim;
+    const uint groups = c.dim / 32;
+    const uint base = p.y * c.cap + c.start;
+    // Each lane owns its column. Increasing sources never alias an earlier destination.
+    for (uint j = 1; j < c.keep; ++j) {
+        if (c.rows[j] == j) continue;
+        const uint src = base + c.rows[j], dst = base + j;
+        l.k[dst * width + d] = l.k[src * width + d];
+        l.v[dst * width + d] = l.v[src * width + d];
+        if (c.bits && d < groups) {
+            const uint from = src * groups + d, to = dst * groups + d;
+            l.ks[to] = l.ks[from];
+            l.kb[to] = l.kb[from];
+            l.vs[to] = l.vs[from];
+            l.vb[to] = l.vb[from];
+        }
+    }
+}
+
 struct LamqDf2ConvCfg {
     uint blk;
     uint H;
@@ -91,7 +148,7 @@ struct LamqDf2TopkCfg {
     uint has_d_ids;
     uint out_mult_bits;
     uint softcap_bits;  // <= 0.0f disables softcap
-    uint pad0;
+    uint base_count;    // entries after this prefix use the dynamic ID table
 };
 
 struct LamqDf2LatticeCfg {
@@ -114,6 +171,13 @@ struct LamqDf2ShortlistCfg {
     float softcap;      // <= 0.0f disables softcap
     uint  bits;         // 4, 5, 6, 8, or 16
     uint  flags;        // bit0: scales_is_f16 (or cert affine_mode); bit1: cert_scales_f16; bit2: x_is_f16
+    uint  out_stride;
+    uint  out_col_offset;
+};
+
+struct LamqDf2RegCfg {
+    uint T, M, K, flags;
+    uint out_stride, out_col_offset;
 };
 
 struct LamqDf2LinearCfg {
@@ -277,19 +341,16 @@ kernel void lamq_df2_gconv_2tap_bf16(
 
     const ulong c_base = (ulong)t * (4u * num_groups) + (ulong)half_sel * (2u * num_groups);
     const ulong b_base = (ulong)half_sel * (2u * H);
-    const float c0 = (float)(bfloat)((float)base_k[b_base + j] + (float)coeffs[c_base + grp]);
+    const float c0 = (float)base_k[b_base + j] + (float)coeffs[c_base + grp];
     const float x0 = (float)x[(ulong)t * H + j];
     float acc = c0 * x0;
     if (t > 0u) {
-        const float c1 = (float)(bfloat)((float)base_k[b_base + H + j] + (float)coeffs[c_base + num_groups + grp]);
+        const float c1 = (float)base_k[b_base + H + j] + (float)coeffs[c_base + num_groups + grp];
         const float x1 = (float)x[(ulong)(t - 1u) * H + j];
-        acc = (float)(bfloat)acc + (float)(bfloat)(c1 * x1);
+        acc += c1 * x1;
     }
-    bfloat cv = (bfloat)acc;
-    if (cfg.add_res != 0u) {
-        cv = (bfloat)((float)res_in[(ulong)t * H + j] + (float)cv);
-    }
-    out[(ulong)t * H + j] = cv;
+    if (cfg.add_res) acc += float(res_in[gid]);
+    out[gid] = bfloat(acc);
 }
 
 // Vectorized bfloat4 2-tap grouped conv (when H % 4 == 0 and group_size % 4 == 0).
@@ -318,22 +379,84 @@ kernel void lamq_df2_gconv_2tap_v4_bf16(
     const ulong b_base = (ulong)half_sel * (2u * cfg.H);
     const float d0 = (float)coeffs[c_base + grp];
     const float4 bk0 = float4(*(const device bfloat4*)(base_k + b_base + j));
-    const float4 c0 = float4(bfloat4(bk0 + d0));
+    const float4 c0 = bk0 + d0;
     const float4 x0 = float4(*(const device bfloat4*)(x + (ulong)t * cfg.H + j));
-    float4 acc = float4(bfloat4(c0 * x0));
+    float4 acc = c0 * x0;
     if (t > 0u) {
         const float d1 = (float)coeffs[c_base + num_groups + grp];
         const float4 bk1 = float4(*(const device bfloat4*)(base_k + b_base + cfg.H + j));
-        const float4 c1 = float4(bfloat4(bk1 + d1));
+        const float4 c1 = bk1 + d1;
         const float4 x1 = float4(*(const device bfloat4*)(x + (ulong)(t - 1u) * cfg.H + j));
-        acc = acc + float4(bfloat4(c1 * x1));
+        acc += c1 * x1;
     }
-    bfloat4 cv = bfloat4(acc);
-    if (cfg.add_res != 0u) {
-        const float4 rv = float4(*(const device bfloat4*)(res_in + (ulong)t * cfg.H + j));
-        cv = bfloat4(rv + float4(cv));
+    if (cfg.add_res) acc += float4(((const device bfloat4*)res_in)[gid]);
+    ((device bfloat4*)out)[gid] = bfloat4(acc);
+}
+
+// Fused 2-tap output grouped conv + residual add (in-place on res_io) + next RMSNorm.
+// Eliminates 10 barriers + 10 dispatches + 2.1 MB s.x roundtrip per 5-layer draft block.
+// Grid: (blk, 1, 1), TG: (256, 1, 1). Requires H % 4 == 0 and group_size % 4 == 0.
+kernel void lamq_df2_gconv_res_rms_bf16(
+    const device bfloat*    x        [[buffer(0)]],
+    const device bfloat*    coeffs   [[buffer(1)]],
+    const device bfloat*    base_k   [[buffer(2)]],
+    device bfloat*          res_io   [[buffer(3)]],
+    const device bfloat*    norm_w   [[buffer(4)]],
+    device bfloat*          norm_out [[buffer(5)]],
+    constant LamqDf2ConvCfg& cfg     [[buffer(6)]], // pad0 = as_type<uint>(eps)
+    uint t    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (t >= cfg.blk) return;
+    const uint H = cfg.H;
+    const uint H4 = H >> 2u;
+    const uint gs = cfg.group_size;
+    const uint num_groups = H / gs;
+    const uint half_sel = cfg.half_sel;
+    const float eps = as_type<float>(cfg.pad0);
+
+    const ulong c_base = (ulong)t * (4u * num_groups) + (ulong)half_sel * (2u * num_groups);
+    const ulong b_base = (ulong)half_sel * (2u * H);
+    const ulong row_off = (ulong)t * H;
+    const device bfloat4* x0_4 = (const device bfloat4*)(x + row_off);
+    const device bfloat4* x1_4 = (t > 0u) ? (const device bfloat4*)(x + (ulong)(t - 1u) * H) : x0_4;
+    const device bfloat4* bk0_4 = (const device bfloat4*)(base_k + b_base);
+    const device bfloat4* bk1_4 = (const device bfloat4*)(base_k + b_base + H);
+    device bfloat4* r4 = (device bfloat4*)(res_io + row_off);
+
+    float ss = 0.0f;
+    for (uint j4 = tid; j4 < H4; j4 += 256u) {
+        const uint j = j4 << 2u;
+        const uint grp = (gs == 16u) ? (j >> 4u) : (j / gs);
+        const float d0 = (float)coeffs[c_base + grp];
+        float4 acc = (float4(bk0_4[j4]) + d0) * float4(x0_4[j4]);
+        if (t > 0u) {
+            const float d1 = (float)coeffs[c_base + num_groups + grp];
+            acc = fma(float4(bk1_4[j4]) + d1, float4(x1_4[j4]), acc);
+        }
+        acc += float4(r4[j4]);
+        const bfloat4 nv = bfloat4(acc);
+        r4[j4] = nv;
+        const float4 nf = float4(nv);
+        ss += dot(nf, nf);
     }
-    *(device bfloat4*)(out + (ulong)t * cfg.H + j) = cv;
+
+    threadgroup float red[8];
+    ss = simd_sum(ss);
+    if (lane == 0u) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) tot += red[i];
+    const float inv = metal::precise::rsqrt(tot / (float)H + eps);
+
+    const device bfloat4* w4 = (const device bfloat4*)norm_w;
+    device bfloat4* y4 = (device bfloat4*)(norm_out + row_off);
+    for (uint j4 = tid; j4 < H4; j4 += 256u) {
+        y4[j4] = bfloat4(float4(r4[j4]) * inv * float4(w4[j4]));
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -940,11 +1063,15 @@ kernel void lamq_df2_sw_sdpa_nax_bf16(
         }
         sum += simd_shuffle_xor(sum, 1);
         sum += simd_shuffle_xor(sum, 8);
-        const float2 alpha = fast::exp2(row_max - hi);
-        denom = fma(alpha, denom, sum);
-        row_max = hi;
-        #pragma unroll
-        for (ushort i = 0; i < out.get_capacity(); ++i) out[i] *= alpha[(i/4)%2];
+        if (simd_any(hi.x > row_max.x || hi.y > row_max.y)) {
+            const float2 alpha = fast::exp2(row_max - hi);
+            denom = fma(alpha, denom, sum);
+            row_max = hi;
+            #pragma unroll
+            for (ushort i = 0; i < out.get_capacity(); ++i) out[i] *= alpha[(i/4)%2];
+        } else {
+            denom += sum;
+        }
         pv.run(p, vt, out);
     }
 
@@ -1115,7 +1242,7 @@ inline void df2_topk_tile(
     const device float* values, const device uint* ids, const device int* remap,
     device float* out, device uint* indices, uint lo, uint hi, uint K,
     uint tid, uint sg, uint lane, threadgroup float* tv, threadgroup uint* ti,
-    float mult = 1.0f, float cap = 0.0f
+    float mult = 1.0f, float cap = 0.0f, uint base = 0, const device int* extra = nullptr
 ) {
     float v[ITEMS];
     uint id[ITEMS];
@@ -1159,7 +1286,12 @@ inline void df2_topk_tile(
         if (idx == winner) pos += 8;
         if (lane == 0) {
             out[rank] = MERGE ? lamq_df2_postprocess_logit(score, mult, cap) : score;
-            indices[rank] = MERGE && remap && winner != UINT_MAX ? remap[winner] : winner;
+            uint token = winner;
+            if constexpr (MERGE) {
+                if (winner != UINT_MAX)
+                    token = winner >= base ? uint(extra[winner - base]) : (remap ? uint(remap[winner]) : winner);
+            }
+            indices[rank] = token;
         }
     }
 }
@@ -1183,6 +1315,9 @@ kernel void lamq_df2_topk_part_f32(
     if (chunk <= 1024)
         df2_topk_tile<4, false>(row, nullptr, nullptr, part_vals+dst, part_ids+dst,
                                 lo, hi, cfg.K, tid, sg, lane, tv, ti);
+    else if (chunk <= 1280)
+        df2_topk_tile<5, false>(row, nullptr, nullptr, part_vals+dst, part_ids+dst,
+                                lo, hi, cfg.K, tid, sg, lane, tv, ti);
     else
         df2_topk_tile<16, false>(row, nullptr, nullptr, part_vals+dst, part_ids+dst,
                                  lo, hi, cfg.K, tid, sg, lane, tv, ti);
@@ -1194,7 +1329,8 @@ kernel void lamq_df2_topk_merge_f32(
     const device int*   d_ids      [[buffer(2)]],
     device uint*        cand_ids   [[buffer(3)]],
     device float*       unary_vals [[buffer(4)]],
-    constant LamqDf2TopkCfg& cfg   [[buffer(5)]],
+    const device int*   extra_ids  [[buffer(5)]],
+    constant LamqDf2TopkCfg& cfg   [[buffer(6)]],
     uint g    [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
@@ -1206,7 +1342,7 @@ kernel void lamq_df2_topk_merge_f32(
     df2_topk_tile<8, true>(part_vals+src, part_ids+src, cfg.has_d_ids ? d_ids : nullptr,
                            unary_vals+g*cfg.K, cand_ids+g*cfg.K, 0, count, cfg.K,
                            tid, sg, lane, tv, ti, as_type<float>(cfg.out_mult_bits),
-                           as_type<float>(cfg.softcap_bits));
+                           as_type<float>(cfg.softcap_bits), cfg.base_count, extra_ids);
 }
 
 // ----------------------------------------------------------------------------
@@ -1273,7 +1409,7 @@ kernel void lamq_df2_lattice_scores_f32(
     if (R <= 1024u) {
         for (uint d = tid; d < R; d += 256u) {
             const float hs = (float)h_sel[(ulong)e * R + d];
-            pv_cache[n_reg++] = (float)(bfloat)(deq_elem(pred_w, pred_sc, pred_bi, pid, d) * hs);
+            pv_cache[n_reg++] = deq_elem(pred_w, pred_sc, pred_bi, pid, d) * hs;
         }
     }
 
@@ -1289,7 +1425,7 @@ kernel void lamq_df2_lattice_scores_f32(
         } else {
             for (uint d = tid; d < R; d += 256u) {
                 const float hs = (float)h_sel[(ulong)e * R + d];
-                const float pv = (float)(bfloat)(deq_elem(pred_w, pred_sc, pred_bi, pid, d) * hs);
+                const float pv = deq_elem(pred_w, pred_sc, pred_bi, pid, d) * hs;
                 acc = fma(pv, deq_elem(succ_w, succ_sc, succ_bi, cid, d), acc);
             }
         }
@@ -1369,10 +1505,10 @@ kernel void lamq_df2_shortlist_score_bf16(
         const float v0 = simd_sum(a0[dt]);
         const float v1 = has1 ? simd_sum(a1[dt]) : 0.0f;
         if (lane == 0u) {
-            logits_out[(ulong)(t0 + dt) * cfg.V_short + s0] =
+            logits_out[(ulong)(t0 + dt) * cfg.out_stride + cfg.out_col_offset + s0] =
                 lamq_df2_postprocess_logit(v0, cfg.out_mult, cfg.softcap);
             if (has1) {
-                logits_out[(ulong)(t0 + dt) * cfg.V_short + s0 + 1u] =
+                logits_out[(ulong)(t0 + dt) * cfg.out_stride + cfg.out_col_offset + s0 + 1u] =
                     lamq_df2_postprocess_logit(v1, cfg.out_mult, cfg.softcap);
             }
         }
@@ -1448,10 +1584,10 @@ kernel void lamq_df2_shortlist_score_q4_g64(
         const float v0 = simd_sum(a0[dt]);
         const float v1 = has1 ? simd_sum(a1[dt]) : 0.0f;
         if (lane == 0u) {
-            logits_out[(ulong)(t0 + dt) * cfg.V_short + s0] =
+            logits_out[(ulong)(t0 + dt) * cfg.out_stride + cfg.out_col_offset + s0] =
                 lamq_df2_postprocess_logit(v0, cfg.out_mult, cfg.softcap);
             if (has1) {
-                logits_out[(ulong)(t0 + dt) * cfg.V_short + s0 + 1u] =
+                logits_out[(ulong)(t0 + dt) * cfg.out_stride + cfg.out_col_offset + s0 + 1u] =
                     lamq_df2_postprocess_logit(v1, cfg.out_mult, cfg.softcap);
             }
         }
@@ -1698,45 +1834,6 @@ kernel void lamq_df2_cert_input_f16(
     *(device half4*)(out + i) = half4(v);
 }
 
-// Preserve FP32 channel factors when a PAIR1 checkpoint has not rounded them to half.
-kernel void lamq_df2_stq_pack_float(
-    const device bfloat* x [[buffer(0)]],
-    const device float* suh [[buffer(1)]],
-    device half* out [[buffer(2)]],
-    constant uint* cfg [[buffer(3)]], // T, din, dout, IT, OP
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    uint b = tg.x * 128u + lane * 4u;
-    uint r = tg.y;
-    float4 v = 0.0f;
-    if (r < cfg[0]) {
-        for (uint j = 0; j < 4; ++j)
-            if (b+j < cfg[1]) v[j] = float(x[(ulong)r * cfg[1] + b+j]) * suh[b+j];
-        v = df2_hadamard(v, lane);
-    }
-    for (uint h = 0; h < 2; ++h) {
-        const uint p = (b & 15u) + h * 2u, g = (p & 7u) >> 1u;
-        const uint L = ((r & 4u) << 2u) | ((g & 2u) << 2u) | ((r & 3u) << 1u) | (g & 1u);
-        const uint i = (b >> 4u) * 256u + L * 8u + ((r & 8u) >> 1u) + (p >> 3u) * 2u;
-        *(device half2*)(out + i) = half2(v[2u*h], v[2u*h+1u]);
-    }
-}
-
-kernel void lamq_df2_stq_post_float(
-    const device float* y [[buffer(0)]],
-    const device float* svh [[buffer(1)]],
-    device bfloat* out [[buffer(2)]],
-    constant uint* cfg [[buffer(3)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    const uint b = tg.x * 128u + lane * 4u;
-    float4 v = df2_hadamard(*(const device float4*)(y + (ulong)tg.y * cfg[4] * 32u + b), lane);
-    for (uint j = 0; j < 4; ++j)
-        if (b+j < cfg[2]) out[(ulong)tg.y * cfg[2] + b+j] = bfloat(v[j] * svh[b+j]);
-}
-
 // ============================================================================
 // 9. Pipelined 64-column NAX. Each thread fetches half a group from one
 // weight row. Issue all device loads for g+1 before running g. Both 32-wide
@@ -1744,13 +1841,102 @@ kernel void lamq_df2_stq_post_float(
 // ============================================================================
 #if __METAL_VERSION__ >= 400
 
+// PAIR1 3-bit: decode two consecutive K tiles per NAX instruction. Each
+// lane fetches one word per circular half and borrows its predecessor
+// via shuffle. The four K splits publish all rows with a single barrier.
+inline half2 df2_pair1_3bit(uint bits) {
+    const uint p = (bits & 0xffffu) * 0xF75D60FFu;
+    const half2 a = as_type<half2>(p & 0x8E6E8F9Au);
+    const half2 b = as_type<half2>(rotate(p, 19u) & 0x8E258FFEu);
+    return half2(a.x + a.y, b.x + b.y);
+}
+
+kernel void lamq_df2_stq_nax_3bit_bf16(
+    const device half4* x [[buffer(0)]],
+    const device uint* trellis [[buffer(1)]],
+    const device void* svh [[buffer(2)]],
+    device bfloat4* out [[buffer(3)]],
+    constant uint* cfg [[buffer(4)]], // T, din, dout, IT, OP, flags
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint S = 4;
+    using namespace mpp::tensor_ops;
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true,
+                                             matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using left_t = decltype(op.get_left_input_cooperative_tensor<half, half, float>());
+    using right_t = decltype(op.get_right_input_cooperative_tensor<half, half, float>());
+    auto acc = op.get_destination_cooperative_tensor<left_t, right_t, float>();
+    #pragma unroll
+    for (uint i = 0; i < 16; ++i) acc[i] = 0;
+
+    const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint fn = ((lane >> 2) & 2) | (lane & 1);
+    const uint word = fm * 3 + min(fn, 2u);
+    const uint sh = ((fn + 1) & 3) * 8;
+    const uint pm = fn ? fm : (fm+7) & 7;
+    const uint pn = fn ? min(fn-1, 1u) : 2;
+    const ushort prev = ((pm & 4) << 2) | ((pm & 3) << 1) | ((pn & 2) << 2) | (pn & 1);
+    const uint q = sg & 3, sp = sg / 4;
+    const uint n = cfg[3] / S, start = n * sp;
+    const device uint* wp = trellis + ((tg*4 + q)*cfg[3] + start)*48 + word;
+    const device half4* xp = x + start*64 + lane*2;
+    for (uint i = 0; i < n; i += 2, wp += 96, xp += 128) {
+        left_t a;
+        right_t b;
+        #pragma unroll
+        for (uint t = 0; t < 2; ++t) {
+            const half4 x0 = xp[64*t], x1 = xp[64*t+1];
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                a[8*t+j] = x0[j];
+                a[8*t+j+4] = x1[j];
+            }
+            #pragma unroll
+            for (uint h = 0; h < 2; ++h) {
+                const uint last = wp[48*t + 24*h];
+                const uint prior = simd_shuffle(last, prev);
+                const uint lo = (last >> sh) | ((prior << 1) << (31-sh));
+                const uint hi = (lo >> 12) | ((prior >> sh) << 20);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const half2 pair = df2_pair1_3bit((j < 2 ? hi : lo) >> (j & 1 ? 0 : 6));
+                    const uint offset = t*16 + h*8 + j*2;
+                    b[offset] = pair.x;
+                    b[offset+1] = pair.y;
+                }
+            }
+        }
+        op.run(a, b, acc);
+    }
+    threadgroup float4 partial[S * 512];
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        const uint row = fm + (j & 1)*8, col = q*8 + fn + (j >> 1)*4;
+        partial[sp*512 + row*32 + col] = float4(acc[4*j], acc[4*j+1], acc[4*j+2], acc[4*j+3]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint col = tg*32 + lane;
+    const float4 scale = cfg[5] & 2 ? ((const device float4*)svh)[col] :
+                                      float4(((const device half4*)svh)[col]);
+    for (uint row = sg; row < cfg[0]; row += 4*S) {
+        float4 v = partial[row*32 + lane];
+        #pragma unroll
+        for (uint i = 1; i < S; ++i) v += partial[i*512 + row*32 + lane];
+        out[row*(cfg[2]/4) + col] = bfloat4(df2_hadamard(v, lane) * (4096.0f * scale));
+    }
+}
+
+
 template <uint BITS, int BM, typename OutT, bool SHORT, typename Scale = bfloat>
 inline void df2_nax_bn64(
     const device bfloat* X, const device void* weights, const device void* scales,
     const device void* biases, const device int* ids, device OutT* Y,
     uint T, uint M, uint K, bool gather, float mult, float cap, uint2 tg, uint tid,
     threadgroup bfloat tw[2][64 * 64], threadgroup bfloat tx[2][BM * 64],
-    threadgroup uint* lut = nullptr
+    threadgroup uint* lut = nullptr, uint stride = 0, uint offset = 0
 ) {
     constexpr uint bits = BITS == 17 ? 4 : BITS;
     const uint m0 = tg.x * 64, t0 = tg.y * BM, groups = K / 64;
@@ -1874,7 +2060,7 @@ inline void df2_nax_bn64(
         if (tok < T && col < M) {
             float val = D[i];
             if constexpr (SHORT) val = lamq_df2_postprocess_logit(val, mult, cap);
-            Y[ulong(tok) * M + col] = (OutT)val;
+            Y[ulong(tok) * (SHORT ? stride : M) + offset + col] = (OutT)val;
         }
     }
 }
@@ -1907,7 +2093,7 @@ inline void df2_nax_q4_register(
     const device bfloat4* X, const device uint2* W, const device void* scales,
     const device void* biases, const device int* ids, device Out* Y,
     uint T, uint M, uint K, bool tiled, uint tg, uint sp, uint L, threadgroup float4* sum,
-    threadgroup uint* lut
+    threadgroup uint* lut, uint stride, uint offset
 ) {
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 32, false, true, true,
@@ -1999,7 +2185,7 @@ inline void df2_nax_q4_register(
         for (uint i = 1; i < 4; ++i) v += sum[i*128+L*4+j];
         #pragma unroll
         for (uint i = 0; i < 4; ++i)
-            if (col+i < M) Y[row*M+col+i] = (Out)v[i];
+            if (col+i < M) Y[row*stride+offset+col+i] = (Out)v[i];
     }
 }
 
@@ -2008,16 +2194,16 @@ kernel void NAME( \
     const device bfloat4* X [[buffer(0)]], const device uint2* W [[buffer(1)]], \
     const device void* scales [[buffer(2)]], const device void* biases [[buffer(3)]], \
     const device int* ids [[buffer(4)]], device OUT* Y [[buffer(5)]], \
-    constant LamqDf2LinearCfg& cfg [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], \
+    constant LamqDf2RegCfg& cfg [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], \
     uint sp [[simdgroup_index_in_threadgroup]], uint L [[thread_index_in_simdgroup]] \
 ) { \
     threadgroup float4 sum[512]; \
     threadgroup uint lut[ZP ? 256 : 1]; \
     const device int* map = cfg.flags & 2 ? ids : nullptr; \
     if (cfg.flags & 1) \
-        df2_nax_q4_register<half, ZP>(X,W,scales,biases,map,Y,cfg.T,cfg.M,cfg.K,cfg.flags & 4,tg,sp,L,sum,lut); \
+        df2_nax_q4_register<half, ZP>(X,W,scales,biases,map,Y,cfg.T,cfg.M,cfg.K,cfg.flags & 4,tg,sp,L,sum,lut,cfg.out_stride,cfg.out_col_offset); \
     else \
-        df2_nax_q4_register<bfloat, ZP>(X,W,scales,biases,map,Y,cfg.T,cfg.M,cfg.K,cfg.flags & 4,tg,sp,L,sum,lut); \
+        df2_nax_q4_register<bfloat, ZP>(X,W,scales,biases,map,Y,cfg.T,cfg.M,cfg.K,cfg.flags & 4,tg,sp,L,sum,lut,cfg.out_stride,cfg.out_col_offset); \
 }
 
 DEF_DF2_REG_Q4(lamq_df2_q4_reg_bf16, bfloat, false)
@@ -2025,184 +2211,322 @@ DEF_DF2_REG_Q4(lamq_df2_zp16_reg_bf16, bfloat, true)
 DEF_DF2_REG_Q4(lamq_df2_q4_reg_f32, float, false)
 DEF_DF2_REG_Q4(lamq_df2_zp16_reg_f32, float, true)
 
-// Double-buffered NAX BN=32 for Cert4p1 (HI_BITS=4) / Cert5p1 (HI_BITS=5) Shortlist Head!
-// Supports BOTH LUT mode (flags bit0 == 0: book[32|64] + per-row f16 scale) AND
-// affine bitplane mode (flags bit0 == 1: group-64 scales + biases).
-template <uint HI_BITS, int BM>
-inline void impl_df2_shortlist_nax_cert_bn32(
-    const device void*   X_in,          // [T, K] bfloat (or half if flags bit2)
-    const device uint*   hi_u32,        // [V_full, (K/32) * HI_BITS]
-    const device uint*   lo1_u32,       // [V_full, K/32]
-    const device void*   scales,        // affine: [V_full, K/64] bf16|f16; LUT: [V_full] f16
-    const device void*   biases,        // affine: [V_full, K/64] bf16|f16
-    const device half*   book,          // LUT: [32|64] f16
-    const device int*    shortlist_ids, // [V_short]
-    device float*        Y,             // [T, V_short]
-    LamqDf2ShortlistCfg  cfg,
-    uint2 tg, uint tid,
-    threadgroup bfloat tg_w[2u][32u * 64u],
-    threadgroup bfloat tg_x[2u][BM * 64u],
-    threadgroup float  tg_book[64],
-    threadgroup float  tg_rscale[32]
+// Reorder affine Cert5p1 once at bind time. One lane holds four 16-code
+// strips as three uint4s. The fourth plane contains one scale-bias pair per row.
+kernel void lamq_df2_pack_cert5(
+    device const uint* hi [[buffer(0)]], device const uint* lo [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]], device const ushort* biases [[buffer(3)]],
+    device const uint* ids [[buffer(4)]], device uint* packed [[buffer(5)]],
+    constant uint2& cfg [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-    const bool affine_mode = (cfg.flags & 1u) != 0u;
-    const bool sc_f16 = (cfg.flags & 2u) != 0u;
-    const bool x_f16 = (cfg.flags & 4u) != 0u;
-    constexpr uint BOOK_N = 1u << (HI_BITS + 1u);
-    if (!affine_mode && tid < BOOK_N) {
-        tg_book[tid] = (float)book[tid];
+    const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint fn = ((lane >> 2) & 2) | (lane & 1);
+    device uint* dst = packed + (tile.x * cfg.x + tile.y) * (13 * 32);
+    uint4 a, b, c;
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        uint row = tile.x * 32 + fm + j * 8;
+        uint group = (cfg.y ? ids[row] : row) * cfg.x + tile.y;
+        if (fn == j) dst[384 + lane] = uint(scales[group]) | (uint(biases[group]) << 16);
+        uint block = group * 2 + fn / 2;
+        device const uint* p = hi + 5 * block;
+        uint4 v;
+        #pragma unroll
+        for (uint sub = 0; sub < 4; ++sub) {
+            const uint r = (fn & 1) * 4 + sub;
+            uint4 q = lamq_df2_hi5_group4(p[0], p[1], p[2], p[3], p[4], r);
+            q = (q << 1) | ((uint4(lo[block] >> (r * 4)) >> uint4(0,1,2,3)) & 1);
+            v[sub] = q[0] | (q[1] << 6) | (q[2] << 12) | (q[3] << 18);
+        }
+        a[j] = v[0] | (v[1] << 24);
+        b[j] = (v[1] >> 8) | (v[2] << 16);
+        c[j] = (v[2] >> 16) | (v[3] << 8);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ((device uint4*)dst)[lane] = a;
+    ((device uint4*)dst)[32 + lane] = b;
+    ((device uint4*)dst)[64 + lane] = c;
+}
 
-    const int t0 = (int)tg.y * BM;
-    const int m0 = (int)tg.x * 32;
-    const uint K = cfg.H;
-    const uint M = cfg.V_short;
-    const uint gpr = K >> 6u;
-    if (t0 >= (int)cfg.T || m0 >= (int)M || gpr == 0u) return;
-    const int rows = min(BM, (int)cfg.T - t0);
-    const int cols = min(32, (int)M - m0);
+// Four independent SIMD groups per BN=128 tile share L1-cached swizzled X.
+kernel void lamq_df2_cert5_reg_f32(
+    device const bfloat4* x [[buffer(0)]], device const uint4* packed [[buffer(1)]],
+    device float* y [[buffer(2)]], constant LamqDf2ShortlistCfg& cfg [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    using namespace mpp::tensor_ops;
+    const uint m = tg*4 + sg;
+    if (m * 32u >= cfg.V_short) return;
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using left_t = decltype(op.get_left_input_cooperative_tensor<bfloat, bfloat, float>());
+    using right_t = decltype(op.get_right_input_cooperative_tensor<bfloat, bfloat, float>());
+    auto acc = op.get_destination_cooperative_tensor<left_t, right_t, float>();
+    #pragma unroll
+    for (ushort i = 0; i < 16; ++i) acc[i] = 0;
+    const uint groups = cfg.H/64;
+    for (uint g = 0; g < groups; ++g) {
+        device const uint4* src = packed + (m*groups + g)*104;
+        const uint4 a = src[lane], b = src[32+lane], c = src[64+lane];
+        const uint sb = ((device const uint*)(src+96))[lane];
+        const float2 meta = cfg.flags & 2 ? float2(as_type<half2>(sb)) : float2(as_type<bfloat2>(sb));
+        #pragma unroll
+        for (uint sub = 0; sub < 2; ++sub) {
+            left_t lhs;
+            right_t rhs;
+            #pragma unroll
+            for (uint k = 0; k < 2; ++k) {
+                device const bfloat4* xp = x + (g*128+(sub*2+k)*32+lane)*2;
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) {
+                    lhs[k*8+i] = xp[0][i];
+                    lhs[k*8+i+4] = xp[1][i];
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const ushort owner = (lane & ~9u) | (j & 1u) | ((j & 2u) << 2u);
+                const float2 scale = simd_shuffle(meta, owner);
+                const uint v0 = sub ? (b[j] >> 16) | (c[j] << 16) : a[j];
+                const uint v1 = sub ? c[j] >> 8 : (a[j] >> 24) | (b[j] << 8);
+                #pragma unroll
+                for (uint k = 0; k < 2; ++k) {
+                    const float4 q = float4((uint4(k ? v1 : v0) >> uint4(0,6,12,18)) & 63);
+                    const bfloat4 v = bfloat4(fma(q, scale.x, scale.y));
+                    #pragma unroll
+                    for (uint i = 0; i < 4; ++i) rhs[k*16+j*4+i] = v[i];
+                }
+            }
+            op.run(lhs, rhs, acc);
+        }
+    }
+    const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint fn = ((lane >> 2) & 2) | (lane & 1);
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        const uint row = fm + (j%2)*8, col = m*32 + fn*4 + (j/2)*16;
+        if (row >= cfg.T) continue;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i)
+            if (col + i < cfg.V_short) y[ulong(row)*cfg.out_stride+cfg.out_col_offset+col+i] = acc[j*4+i];
+    }
+}
 
-    const uint local_row = tid >> 2u;   // 0..31
-    const uint q_c       = tid & 3u;    // 0..3 -> 16 cols each; b32 = g*2 + (q_c>>1), half32 = q_c & 1
-    const uint out_row   = (uint)m0 + local_row;
-    const bool valid_r   = (out_row < M);
-    const uint phys_row  = valid_r
-        ? ((cfg.has_ids != 0u) ? (uint)shortlist_ids[out_row] : out_row)
-        : 0u;
+// Zero-SRAM register-direct NAX for row-major affine Cert5p1 (full 202K vocab + OOV tail).
+// Grid: (ceil(V_short / 128), 1, 1), TG: (128, 1, 1). Reuses lamq_df2_pack_q4_x input!
+kernel void lamq_df2_cert5_full_reg_f32(
+    device const bfloat4* x       [[buffer(0)]],
+    device const uint*    high    [[buffer(1)]],
+    device const uint*    low     [[buffer(2)]],
+    device const void*    scales  [[buffer(3)]],
+    device const void*    biases  [[buffer(4)]],
+    device const int*     ids     [[buffer(5)]],
+    device float*         y       [[buffer(6)]],
+    constant LamqDf2ShortlistCfg& cfg [[buffer(7)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    using namespace mpp::tensor_ops;
+    const uint m = tg*4 + sg;
+    if (m * 32u >= cfg.V_short) return;
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using left_t = decltype(op.get_left_input_cooperative_tensor<bfloat, bfloat, float>());
+    using right_t = decltype(op.get_right_input_cooperative_tensor<bfloat, bfloat, float>());
+    auto acc = op.get_destination_cooperative_tensor<left_t, right_t, float>();
+    #pragma unroll
+    for (ushort i = 0; i < 16; ++i) acc[i] = 0;
 
-    const uint x_t0     = tid >> 4u;
-    const uint x_c4     = (tid & 15u) * 4u;
-    const bool valid_x0 = ((int)x_t0 < rows);
-    const bool valid_x1 = (BM == 16) && ((int)(x_t0 + 8u) < rows);
+    const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint fn = ((lane >> 2) & 2) | (lane & 1);
+    const uint groups = cfg.H / 64u;
+    const bool sc_f16 = (cfg.flags & 2u) != 0u;
+    const bool hi_half = (fn & 1u) != 0u;
+    const uint b_off = fn >> 1u;
+    const uint r_base = (fn & 1u) * 4u;
 
-    using x_ext_t = extents<int, 32, BM>;
-    using w_ext_t = extents<int, 32, 32>;
-    using str_t   = array<int64_t, 2>;
-    using x_t_t   = tensor<threadgroup bfloat, x_ext_t, tensor_inline>;
-    using w_t_t   = tensor<threadgroup bfloat, w_ext_t, tensor_inline>;
+    ulong row_base[4];
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        const uint out_r = min(m*32u + fm + j*8u, cfg.V_short - 1u);
+        const uint phys_r = cfg.has_ids ? uint(ids[out_r]) : out_r;
+        row_base[j] = ulong(phys_r) * groups;
+    }
 
+    for (uint g = 0; g < groups; ++g) {
+        const ulong mg = row_base[fn] + g;
+        const float s_own = lamq_df2_read_sb(scales, mg, sc_f16);
+        const float b_own = lamq_df2_read_sb(biases, mg, sc_f16);
+
+        uint h0[4], h1[4], h2[4], lo_w[4];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const ulong b32 = (row_base[j] + g) * 2u + b_off;
+            device const uint* hp = high + b32 * 5u;
+            if (hi_half) {
+                h0[j] = hp[2]; h1[j] = hp[3]; h2[j] = hp[4];
+            } else {
+                h0[j] = hp[0]; h1[j] = hp[1]; h2[j] = hp[2];
+            }
+            lo_w[j] = low[b32];
+        }
+
+        #pragma unroll
+        for (uint sub = 0; sub < 2; ++sub) {
+            left_t lhs;
+            right_t rhs;
+            #pragma unroll
+            for (uint k = 0; k < 2; ++k) {
+                device const bfloat4* xp = x + (g*128u + (sub*2u + k)*32u + lane)*2u;
+                const bfloat4 a0 = xp[0], a1 = xp[1];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) {
+                    lhs[k*8u + i] = a0[i];
+                    lhs[k*8u + i + 4u] = a1[i];
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const ushort owner = (lane & ~9u) | (j & 1u) | ((j & 2u) << 2u);
+                const float scale = simd_shuffle(s_own, owner);
+                const float bias = simd_shuffle(b_own, owner);
+                #pragma unroll
+                for (uint k = 0; k < 2; ++k) {
+                    const uint r = r_base + sub*2u + k;
+                    const uint4 hi4 = hi_half
+                        ? lamq_df2_hi5_group4(0u, 0u, h0[j], h1[j], h2[j], r)
+                        : lamq_df2_hi5_group4(h0[j], h1[j], h2[j], 0u, 0u, r);
+                    const uint4 q = (hi4 << 1u) | ((uint4(lo_w[j] >> (r * 4u)) >> uint4(0,1,2,3)) & 1u);
+                    const bfloat4 v = bfloat4(fma(float4(q), scale, bias));
+                    #pragma unroll
+                    for (uint i = 0; i < 4; ++i) rhs[k*16u + j*4u + i] = v[i];
+                }
+            }
+            op.run(lhs, rhs, acc);
+        }
+    }
+
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        const uint row = fm + (j%2)*8u, col = m*32u + fn*4u + (j/2)*16u;
+        if (row >= cfg.T) continue;
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i)
+            if (col + i < cfg.V_short) y[ulong(row)*cfg.out_stride + cfg.out_col_offset + col + i] = acc[j*4u + i];
+    }
+}
+
+// One thread owns a 32-column bitplane block. Two threads reconstruct a
+// complete group, reusing the same device words across both K steps.
+template <uint HI_BITS, int BM, bool TILED>
+inline void impl_df2_shortlist_nax_cert_bn64(
+    const device void* X, const device uint* high, const device uint* low,
+    const device void* scales, const device void* biases, const device half* book,
+    const device int* ids, device float* Y, LamqDf2ShortlistCfg cfg, uint2 tg, uint tid,
+    threadgroup bfloat tw[2][64 * 64], threadgroup bfloat tx[2][BM * 64],
+    threadgroup float lut[64], threadgroup float row_scale[64]
+) {
+    const bool affine = TILED || (cfg.flags & 1u);
+    const bool sc_f16 = cfg.flags & 2u;
+    const bool x_f16 = !TILED && (cfg.flags & 4u);
+    const uint m0 = tg.x * 64, t0 = tg.y * BM, groups = cfg.H / 64;
+    const uint out_row = min(m0 + tid / 2, cfg.V_short - 1);
+    const uint row = cfg.has_ids ? uint(ids[out_row]) : out_row;
+    const ulong base = ulong(row) * groups;
+    if (!affine) {
+        if (tid < (2u << HI_BITS)) lut[tid] = float(book[tid]);
+        if (!(tid & 1)) row_scale[tid / 2] = float(((const device half*)scales)[row]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    using xe = extents<int, 32, BM>;
+    using we = extents<int, 32, 64>;
+    using xtile = tensor<threadgroup bfloat, xe, tensor_inline>;
+    using wtile = tensor<threadgroup bfloat, we, tensor_inline>;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        BM, 32, 32, false, true, false,
+        BM, 64, 32, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-    auto D = op.template get_destination_cooperative_tensor<x_t_t, w_t_t, float>();
+    auto D = op.template get_destination_cooperative_tensor<xtile, wtile, float>();
     #pragma unroll
-    for (uint16_t i = 0; i < D.get_capacity(); ++i) D[i] = 0.0f;
+    for (ushort i = 0; i < D.get_capacity(); ++i) D[i] = 0.0f;
 
-    const uint nb32 = K >> 5u;
-    const uint ru32 = nb32 * HI_BITS;
-    const device uint* row_hi = hi_u32 + (ulong)phys_row * ru32;
-    const device uint* row_lo = lo1_u32 + (ulong)phys_row * nb32;
-    const uint sub_b = q_c >> 1u;   // 0 or 1 (which 32-col block in the 64-col group)
-    const uint half_b = q_c & 1u;   // 0 (cols 0..15) or 1 (cols 16..31)
-    const float lut_row_sc = (!affine_mode && valid_r) ? (float)((const device half*)scales)[phys_row] : 1.0f;
-
-    auto load_x4 = [&](int tok, uint col) -> bfloat4 {
-        if (x_f16) {
-            return bfloat4(float4(*(const device half4*)((const device half*)X_in + (ulong)tok * K + col)));
-        }
-        return *(const device bfloat4*)((const device bfloat*)X_in + (ulong)tok * K + col);
+    constexpr uint xstride = 128 / BM;
+    const uint xt = min(t0 + tid / xstride, cfg.T - 1);
+    const device uint2* xp = (const device uint2*)X + ulong(xt)*groups*16 + (tid % xstride)*(BM/8);
+    struct Tile {
+        uint2 x[BM/8];
+        uint hi[HI_BITS], lo;
+        float scale, bias;
     };
-
-    auto unpack_group = [&](uint g, uint buf) {
-        *(threadgroup bfloat4*)(tg_x[buf] + x_t0 * 64u + x_c4) = valid_x0
-            ? load_x4(t0 + (int)x_t0, g * 64u + x_c4)
-            : bfloat4(0.0bf);
-        if constexpr (BM == 16) {
-            *(threadgroup bfloat4*)(tg_x[buf] + (x_t0 + 8u) * 64u + x_c4) = valid_x1
-                ? load_x4(t0 + (int)(x_t0 + 8u), g * 64u + x_c4)
-                : bfloat4(0.0bf);
+    auto fetch = [&](uint g) {
+        Tile tile;
+        const ulong group = TILED ? (tg.x * groups + g) * 64 + tid / 2 : base + g;
+        const ulong b32 = group * 2 + (tid & 1);
+        const device uint* p = high + b32 * HI_BITS;
+        #pragma unroll
+        for (uint i = 0; i < HI_BITS; ++i) tile.hi[i] = p[i];
+        tile.lo = low[b32];
+        if (affine) {
+            tile.scale = lamq_df2_read_sb(scales, group, sc_f16);
+            tile.bias = lamq_df2_read_sb(biases, group, sc_f16);
         }
-        threadgroup bfloat4* dst = (threadgroup bfloat4*)(tg_w[buf] + local_row * 64u + q_c * 16u);
-        if (!valid_r) {
-            dst[0] = bfloat4(0.0bf); dst[1] = bfloat4(0.0bf);
-            dst[2] = bfloat4(0.0bf); dst[3] = bfloat4(0.0bf);
-            return;
-        }
-        const uint b32 = g * 2u + sub_b;
-        const uint lo_word = row_lo[b32] >> (half_b * 16u);
-        const float sc = affine_mode ? lamq_df2_read_sb(scales, (ulong)phys_row * gpr + g, sc_f16) : 1.0f;
-        const float bi = affine_mode ? lamq_df2_read_sb(biases, (ulong)phys_row * gpr + g, sc_f16) : 0.0f;
-
-        if constexpr (HI_BITS == 4u) {
-            const device uint* hp = row_hi + b32 * 4u + half_b * 2u;
-            const uint w0 = hp[0], w1 = hp[1];
-            const uint ws[2] = {w0, w1};
-            #pragma unroll
-            for (uint wi = 0u; wi < 2u; ++wi) {
-                const uint ww = ws[wi];
-                const uint lo8 = (lo_word >> (wi * 8u)) & 0xFFu;
-                const uint c0 = ((ww & 15u) << 1u) | (lo8 & 1u);
-                const uint c1 = (((ww >> 4u) & 15u) << 1u) | ((lo8 >> 1u) & 1u);
-                const uint c2 = (((ww >> 8u) & 15u) << 1u) | ((lo8 >> 2u) & 1u);
-                const uint c3 = (((ww >> 12u) & 15u) << 1u) | ((lo8 >> 3u) & 1u);
-                const uint c4 = (((ww >> 16u) & 15u) << 1u) | ((lo8 >> 4u) & 1u);
-                const uint c5 = (((ww >> 20u) & 15u) << 1u) | ((lo8 >> 5u) & 1u);
-                const uint c6 = (((ww >> 24u) & 15u) << 1u) | ((lo8 >> 6u) & 1u);
-                const uint c7 = ((ww >> 28u) << 1u) | ((lo8 >> 7u) & 1u);
-                if (affine_mode) {
-                    dst[wi * 2u + 0u] = bfloat4(fma(float4(c0, c1, c2, c3), sc, bi));
-                    dst[wi * 2u + 1u] = bfloat4(fma(float4(c4, c5, c6, c7), sc, bi));
-                } else {
-                    dst[wi * 2u + 0u] = bfloat4(float4(tg_book[c0], tg_book[c1], tg_book[c2], tg_book[c3]));
-                    dst[wi * 2u + 1u] = bfloat4(float4(tg_book[c4], tg_book[c5], tg_book[c6], tg_book[c7]));
-                }
+        #pragma unroll
+        for (uint i = 0; i < BM/8; ++i) tile.x[i] = xp[g*16 + i];
+        return tile;
+    };
+    auto unpack = [&](Tile tile, uint buf) {
+        #pragma unroll
+        for (uint i = 0; i < BM/8; ++i)
+            ((threadgroup bfloat4*)tx[buf])[tid*(BM/8) + i] = x_f16
+                ? bfloat4(float4(as_type<half4>(tile.x[i]))) : as_type<bfloat4>(tile.x[i]);
+        threadgroup bfloat4* dst = (threadgroup bfloat4*)tw[buf] + tid * 8;
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            uint4 q;
+            if constexpr (HI_BITS == 4) {
+                const ushort word = ushort(tile.hi[i/2] >> ((i&1)*16));
+                q = uint4((ushort4(word) >> ushort4(0,4,8,12)) & 15);
+            } else {
+                q = lamq_df2_hi5_group4(tile.hi[0], tile.hi[1], tile.hi[2], tile.hi[3], tile.hi[4], i);
             }
-        } else {
-            const device uint* hp = row_hi + b32 * 5u;
-            const uint w0 = hp[0], w1 = hp[1], w2 = hp[2], w3 = hp[3], w4 = hp[4];
-            #pragma unroll
-            for (uint gi = 0u; gi < 4u; ++gi) {
-                const uint4 h4 = lamq_df2_hi5_group4(w0, w1, w2, w3, w4, half_b * 4u + gi);
-                const uint lo4 = (lo_word >> (gi * 4u)) & 15u;
-                const uint c0 = (h4.x << 1u) | (lo4 & 1u);
-                const uint c1 = (h4.y << 1u) | ((lo4 >> 1u) & 1u);
-                const uint c2 = (h4.z << 1u) | ((lo4 >> 2u) & 1u);
-                const uint c3 = (h4.w << 1u) | ((lo4 >> 3u) & 1u);
-                if (affine_mode) {
-                    dst[gi] = bfloat4(fma(float4(c0, c1, c2, c3), sc, bi));
-                } else {
-                    dst[gi] = bfloat4(float4(tg_book[c0], tg_book[c1], tg_book[c2], tg_book[c3]));
-                }
-            }
+            q = (q << 1u) | ((uint4(tile.lo >> (i*4)) >> uint4(0,1,2,3)) & 1u);
+            if (affine) dst[i] = bfloat4(fma(float4(q), tile.scale, tile.bias));
+            else dst[i] = bfloat4(float4(lut[q.x], lut[q.y], lut[q.z], lut[q.w]));
         }
     };
-
-    unpack_group(0u, 0u);
-    uint cur = 0u;
-    for (uint g = 1u; g < gpr; ++g) {
+    auto mac = [&](uint buf) {
+        const array<int64_t, 2> stride{1, 64};
+        #pragma unroll
+        for (uint j = 0; j < 64; j += 32) {
+            xtile a(tx[buf] + j, xe(), stride);
+            wtile b(tw[buf] + j, we(), stride);
+            op.run(a, b, D);
+        }
+    };
+    unpack(fetch(0), 0);
+    for (uint g = 1; g < groups; ++g) {
+        Tile next = fetch(g);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint nxt = cur ^ 1u;
-        x_t_t tX0(tg_x[cur], x_ext_t(), str_t{1, 64}), tX1(tg_x[cur] + 32, x_ext_t(), str_t{1, 64});
-        w_t_t tW0(tg_w[cur], w_ext_t(), str_t{1, 64}), tW1(tg_w[cur] + 32, w_ext_t(), str_t{1, 64});
-        op.run(tX0, tW0, D);
-        op.run(tX1, tW1, D);
-        unpack_group(g, nxt);
-        cur = nxt;
+        mac((g-1) & 1);
+        unpack(next, g & 1);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    {
-        x_t_t tX0(tg_x[cur], x_ext_t(), str_t{1, 64}), tX1(tg_x[cur] + 32, x_ext_t(), str_t{1, 64});
-        w_t_t tW0(tg_w[cur], w_ext_t(), str_t{1, 64}), tW1(tg_w[cur] + 32, w_ext_t(), str_t{1, 64});
-        op.run(tX0, tW0, D);
-        op.run(tX1, tW1, D);
-    }
-
-    // Store per-row LUT scale into shared memory so any thread writing D[i] gets exact row scale.
-    if (q_c == 0u) tg_rscale[local_row] = lut_row_sc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mac((groups-1) & 1);
 
     #pragma unroll
-    for (uint16_t i = 0; i < D.get_capacity(); ++i) {
-        if (D.is_valid_element(i)) {
-            auto idx = D.get_multidimensional_index(i);
-            const int col = (int)idx[0], tok = (int)idx[1];
-            if (tok < rows && col < cols) {
-                float val = D[i] * (affine_mode ? 1.0f : tg_rscale[col]);
-                val = lamq_df2_postprocess_logit(val, cfg.out_mult, cfg.softcap);
-                Y[(ulong)(t0 + tok) * M + (m0 + col)] = val;
-            }
+    for (ushort i = 0; i < D.get_capacity(); ++i) {
+        if (!D.is_valid_element(i)) continue;
+        auto idx = D.get_multidimensional_index(i);
+        const uint col = m0 + idx[0], tok = t0 + idx[1];
+        if (tok < cfg.T && col < cfg.V_short) {
+            const float val = affine ? D[i] : D[i] * row_scale[idx[0]];
+            Y[ulong(tok) * cfg.out_stride + cfg.out_col_offset + col] =
+                lamq_df2_postprocess_logit(val, cfg.out_mult, cfg.softcap);
         }
     }
 }
@@ -2279,10 +2603,10 @@ kernel void NAME( \
     threadgroup bfloat tg_x[2u][BM * 64u]; \
     if (cfg.flags & 1) \
         df2_nax_bn64<BITS, BM, float, true, half>(X, wq, scales, biases, \
-            shortlist_ids, logits_out, cfg.T, cfg.V_short, cfg.H, cfg.has_ids, cfg.out_mult, cfg.softcap, tg, tid2.x, tg_w, tg_x); \
+            shortlist_ids, logits_out, cfg.T, cfg.V_short, cfg.H, cfg.has_ids, cfg.out_mult, cfg.softcap, tg, tid2.x, tg_w, tg_x, nullptr, cfg.out_stride, cfg.out_col_offset); \
     else \
         df2_nax_bn64<BITS, BM, float, true, bfloat>(X, wq, scales, biases, \
-            shortlist_ids, logits_out, cfg.T, cfg.V_short, cfg.H, cfg.has_ids, cfg.out_mult, cfg.softcap, tg, tid2.x, tg_w, tg_x); \
+            shortlist_ids, logits_out, cfg.T, cfg.V_short, cfg.H, cfg.has_ids, cfg.out_mult, cfg.softcap, tg, tid2.x, tg_w, tg_x, nullptr, cfg.out_stride, cfg.out_col_offset); \
 }
 
 DEF_DF2_SHORTLIST_NAX_AFFINE(lamq_df2_shortlist_nax16_q4_g64_f32, 4u, 16)
@@ -2305,7 +2629,7 @@ kernel void NAME( \
     threadgroup uint   tg_lut[256]; \
     df2_nax_bn64<17, BM, float, true>( \
         X, wq, packed_sb, zp_lut, shortlist_ids, logits_out, cfg.T, cfg.V_short, cfg.H, \
-        (cfg.has_ids != 0u), cfg.out_mult, cfg.softcap, tg, tid2.x, tg_w, tg_x, tg_lut); \
+        (cfg.has_ids != 0u), cfg.out_mult, cfg.softcap, tg, tid2.x, tg_w, tg_x, tg_lut, cfg.out_stride, cfg.out_col_offset); \
 }
 
 DEF_DF2_SHORTLIST_NAX_ZP16(lamq_df2_shortlist_nax16_zp16_f32, 16)
@@ -2322,7 +2646,7 @@ kernel void NAME( \
     threadgroup bfloat tg_x[2u][BM * 64u]; \
     df2_nax_bn64<16, BM, float, true>( \
         X, W, nullptr, nullptr, shortlist_ids, logits_out, cfg.T, cfg.V_short, cfg.H, \
-        (cfg.has_ids != 0u), cfg.out_mult, cfg.softcap, tg, tid2.x, tg_w, tg_x); \
+        (cfg.has_ids != 0u), cfg.out_mult, cfg.softcap, tg, tid2.x, tg_w, tg_x, nullptr, cfg.out_stride, cfg.out_col_offset); \
 }
 
 DEF_DF2_SHORTLIST_NAX_BF16(lamq_df2_shortlist_nax16_bf16_f32, 16)
@@ -2337,11 +2661,14 @@ kernel void NAME( \
     constant LamqDf2ShortlistCfg& cfg [[buffer(8)]], \
     uint2 tg [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]] \
 ) { \
-    threadgroup bfloat tg_w[2u][32u * 64u]; \
+    threadgroup bfloat tg_w[2u][64u * 64u]; \
     threadgroup bfloat tg_x[2u][BM * 64u]; \
     threadgroup float  tg_book[64]; \
-    threadgroup float  tg_rscale[32]; \
-    impl_df2_shortlist_nax_cert_bn32<HI_BITS, BM>( \
+    threadgroup float  tg_rscale[64]; \
+    if (cfg.flags & 32u) \
+        impl_df2_shortlist_nax_cert_bn64<HI_BITS, BM, true>( \
+            X_in, hi_u32, lo1_u32, scales, biases, book, shortlist_ids, logits_out, cfg, tg, tid2.x, tg_w, tg_x, tg_book, tg_rscale); \
+    else impl_df2_shortlist_nax_cert_bn64<HI_BITS, BM, false>( \
         X_in, hi_u32, lo1_u32, scales, biases, book, shortlist_ids, logits_out, cfg, tg, tid2.x, tg_w, tg_x, tg_book, tg_rscale); \
 }
 
@@ -2351,3 +2678,149 @@ DEF_DF2_SHORTLIST_NAX_CERT(lamq_df2_shortlist_nax16_cert5p1_f32, 5u, 16)
 DEF_DF2_SHORTLIST_NAX_CERT(lamq_df2_shortlist_nax8_cert5p1_f32,  5u, 8)
 
 #endif // __METAL_VERSION__ >= 400
+
+// One thread per Markov row prepares its four strongest children. A single
+// SIMD group then grows the bounded frontier with stable insertion-order ties.
+struct LamqDf2TreeCfg {
+    uint positions, k, limit, minimum, chained, nstop;
+    float slope, intercept[15], rates[15][4], costs[15];
+    uint chain[15], stops[16];
+};
+
+struct LamqDf2TreeRow {
+    float parent, token, gain, q, cap, agreement, depth, col;
+};
+
+struct LamqDf2TreeLattice {
+    uchar4 rank[240];
+    float4 probability[240], estimate[240];
+};
+
+inline void df2_tree_expand(
+    constant LamqDf2TreeCfg &cfg, device const int *ids,
+    threadgroup const LamqDf2TreeLattice &lattice, threadgroup LamqDf2TreeRow *queue,
+    threadgroup uint &end, uint parent, uint pos, int prev, float joint, bool on_chain
+) {
+    bool chained = on_chain && pos < cfg.chained;
+    float agreement = -1.f, rate = 0.f;
+    uint token = 0;
+    if (chained) {
+        token = cfg.chain[pos];
+        uint match = 3;
+        if (pos < cfg.positions) {
+            match = 2;
+            for (uint i = 0; i < cfg.k; ++i) {
+                if (uint(ids[pos * cfg.k + i]) == token) {
+                    match = i == 0 ? 0 : 1;
+                    break;
+                }
+            }
+        }
+        agreement = float(match);
+        rate = cfg.rates[pos][match];
+    }
+    float left = 1.f - rate;
+    if (pos < cfg.positions && prev >= 0) {
+        uint row = pos * cfg.k + uint(prev);
+        for (uint rank = 0; rank < min(cfg.k, 4u); ++rank) {
+            float q = lattice.probability[row][rank];
+            if (!(q > 0.f)) break;
+            uint col = lattice.rank[row][rank];
+            uint candidate = ids[pos * cfg.k + col];
+            bool joins = chained && candidate == token;
+            float cap = joins ? left + rate : left;
+            float own = min(cap, lattice.estimate[row][rank]);
+            if (joins) own = max(own, rate);
+            queue[end++] = LamqDf2TreeRow{float(parent), float(candidate), joint * own, q, cap,
+                                          joins ? agreement : -1.f, float(pos + 1), float(col)};
+            left = cap - own;
+            if (joins) chained = false;
+        }
+    }
+    if (chained) {
+        queue[end++] = LamqDf2TreeRow{float(parent), float(token), joint * rate, -1.f, 1.f,
+                                      agreement, float(pos + 1), -1.f};
+    }
+}
+
+kernel void lamq_df2_select_tree(
+    device const int *ids [[buffer(0)]], device const float *scores [[buffer(1)]],
+    device LamqDf2TreeRow *out [[buffer(2)]], constant LamqDf2TreeCfg &cfg [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup LamqDf2TreeLattice lattice;
+    threadgroup LamqDf2TreeRow queue[75]; // <= 15 expanded parents x (4 draft + 1 lookup)
+    threadgroup uint end, made;
+    if (tid < cfg.positions * cfg.k && (tid == 0 || tid >= cfg.k)) {
+        device const float *row = scores + tid * cfg.k;
+        float4 top = float4(-INFINITY);
+        uchar4 rank = uchar4(0);
+        for (uint i = 0; i < cfg.k; ++i) {
+            float s = row[i];
+            if (s <= top.w) continue;
+            uint r = 3;
+            while (r && s > top[r - 1]) {
+                top[r] = top[r - 1];
+                rank[r] = rank[r - 1];
+                --r;
+            }
+            top[r] = s;
+            rank[r] = uchar(i);
+        }
+        float mass = 0;
+        for (uint i = 0; i < cfg.k; ++i) mass += exp(row[i] - top.x);
+        float4 q = exp(top - top.x) / mass;
+        lattice.rank[tid] = rank;
+        lattice.probability[tid] = q;
+        q = clamp(q, 1.e-6f, 1.f - 1.e-6f);
+        float4 z = cfg.slope * log(q / (1.f - q)) + cfg.intercept[tid / cfg.k];
+        lattice.estimate[tid] = 1.f / (1.f + exp(-z));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group != 0) return;
+    if (lane == 0) {
+        end = 0;
+        made = 0;
+        df2_tree_expand(cfg, ids, lattice, queue, end, 0, 0, 0, 1.f, true);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float reward = 1.f, best_rate = -1.f;
+    uint width = 0;
+    while (made < cfg.limit && end > made) {
+        float best = -1.f;
+        uint index = 75;
+        for (uint i = lane; i < end; i += 32) {
+            float gain = queue[i].gain;
+            if (gain > best) {
+                best = gain;
+                index = i;
+            }
+        }
+        float peak = simd_max(best);
+        uint winner = simd_min(peak == best ? index : 75u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) {
+            LamqDf2TreeRow row = queue[winner];
+            queue[winner].gain = -1.f;
+            out[++made] = row;
+            reward += row.gain;
+            float rate = reward / cfg.costs[made - 1];
+            if (made <= cfg.minimum || rate > best_rate) {
+                best_rate = rate;
+                width = made;
+            }
+            bool stop = false;
+            for (uint i = 0; i < cfg.nstop; ++i) stop |= uint(row.token) == cfg.stops[i];
+            if (!stop && made < cfg.limit && uint(row.depth) < cfg.limit) {
+                df2_tree_expand(cfg, ids, lattice, queue, end, made, uint(row.depth),
+                                int(row.col), row.gain, row.agreement >= 0.f);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane == 0) {
+        out[0] = LamqDf2TreeRow{float(width + 1), float(ids[lattice.rank[0].x]),
+                                lattice.probability[0].x, -1.f, 1.f, -1.f, 0.f, 0.f};
+    }
+}
