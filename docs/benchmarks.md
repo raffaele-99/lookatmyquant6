@@ -5,7 +5,7 @@
 These tests measure speed, accuracy, and peak unified memory on a 24 GB Apple M6 Mac mini.
 Both models use the default `lamq6` settings for the specified commit.
 
-- [Qwen4-35B-A3B](qwen4-35b-a3b.md) `11.8 GB` uses `7c0c07f5e2616a40fd39088db368072766526c2e` (`DFlash2` column uses `11612f5b9fb98b572c7c571c5b20e032e1a46b7e`).
+- [Qwen4-35B-A3B](qwen4-35b-a3b.md) `11.8 GB` uses `de345c7aec74369cbbcc9b52bdfdd167f15b8196` (`DFlash2` column uses `11612f5b9fb98b572c7c571c5b20e032e1a46b7e`).
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md) `3.5+17.1 GB` split uses `11612f5b9fb98b572c7c571c5b20e032e1a46b7e`.
 - [Mistral 5 Nano](mistral5-nano.md) uses `7c0c07f5e2616a40fd39088db368072766526c2e`.
 
@@ -36,16 +36,19 @@ We assume Alibaba serves BF16 weights.
 
 ### `11.8 GB`
 
+Every depth completes with zero swap-outs and physical process footprint at or below `7.72 GB`.
+
 | Context | Avg Prefill | Avg Decode | Avg Decode (MTP) | Avg Decode (DFlash2) | Top-1 | Top-5 | Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 4K | 1068 tok/s | 46.5 tok/s | 98.9 tok/s | 61.2 tok/s | 94.0% | 99.5% | 13.58 GB |
-| 16K | 1104 tok/s | 46.5 tok/s | 102.0 tok/s | 71.4 tok/s | 95.0% | 99.8% | 13.75 GB |
-| 32K | 1066 tok/s | 46.1 tok/s | 102.1 tok/s | 65.4 tok/s | 92.0% | 99.8% | 13.97 GB |
-| 64K | 1066 tok/s | 45.5 tok/s | 99.5 tok/s | 62.2 tok/s | 91.8% | 99.8% | 14.42 GB |
-| 128K | 1009 tok/s | 44.1 tok/s | 98.5 tok/s | 64.8 tok/s | 95.2% | 100.0% | 15.31 GB |
-| 256K | 934 tok/s | 41.5 tok/s | 82.7 tok/s | 59.4 tok/s | 92.5% | 100.0% | 16.69 GB |
+| 4K | 1116 tok/s | 48.1 tok/s | 101.6 tok/s | 61.2 tok/s | 94.0% | 99.5% | 3.67 GB |
+| 16K | 1114 tok/s | 47.0 tok/s | 104.7 tok/s | 71.4 tok/s | 95.0% | 99.8% | 3.87 GB |
+| 32K | 1072 tok/s | 47.6 tok/s | 104.7 tok/s | 65.4 tok/s | 92.0% | 99.8% | 4.16 GB |
+| 64K | 1103 tok/s | 46.5 tok/s | 97.3 tok/s | 62.2 tok/s | 91.8% | 99.8% | 4.54 GB |
+| 128K | 1032 tok/s | 46.5 tok/s | 109.8 tok/s | 64.8 tok/s | 95.2% | 100.0% | 5.49 GB |
+| 256K | 1025 tok/s | 45.6 tok/s | 102.1 tok/s | 59.4 tok/s | 92.5% | 100.0% | 7.25 GB |
 
-On full-prefix 4K prompts, Qwen4 `11.8 GB` reaches `106.8 tok/s` (Alibaba slice) and `103.6 tok/s` (code task) with MTP.
+At 256K, `11.8 GB` loads in `1.7 s` with `1.79 GB` base MLX memory.
+Its MTP decode peak is `6.47 GB` unified memory and `7.72 GB` lifetime physical footprint.
 
 ### `3.5+17.1 GB` Split
 

@@ -65,6 +65,9 @@ The `Qwen4-35B-A3B` engine in `runtime_mlx/qwen4/` imports only shared primitive
 
 ### Load-Time Optimisations
 
+- `qwen4/mapped_moe.py` maps immutable `rtr2`, `rtr3`, and `rtr4` MoE slabs directly from the original safetensors files.
+- Clean read-only `mmap` skips materialising 10.22 GB of expert weights in dirty MLX memory.
+  This cuts model load time below 2 s.
 - `DenseStage` and `UnifiedMoESide` concatenate weight tensors on MLX directly without CPU NumPy copies.
 - Dense layers marked for repacking skip temporary `DenseStage` construction at load time.
 - Pure-NumPy sign decoding removes intermediate array round-trips during expert loading.
@@ -107,17 +110,18 @@ Dedicated Metal kernels implement the following decode operations.
 - WHT-2048 and multi-sign WHT-2048 transforms
 - Exact FP32 256-expert MoE router GEMV reading BF16 weights directly (`-41.9 MB`) and parallel top-8 softmax for `T=1..8`
 - Lossless `BF12-Exact` packing on `--swift` BF16 attention projections (`-640 MB`, bit-exact)
-- Fused FP32 QSA indexer scorer reading BF16 compressed keys directly
+- Fused FP32 QSA indexer scorer with 8-bit Metal 4 NAX screening and exact BF16 top-512 rescoring
 
 #### Native Metal 4 Decode Engine
 
 The `qwen4/native/` package compiles a cached Objective-C++ library and Metal 4 binary archive on first run.
 It wraps MLX weight and KV buffers zero-copy with zero extra weight memory.
+Clean-mapped MoE safetensors files share a dedicated Metal 4 file residency set across decode and prefill queues.
 `LamqMtl4Pass` uses concurrent Metal 4 encoding with explicit barriers across all 40 layers.
 Whole checkpoints encode all layers, `Cert4p1`-pruned `lm_head`, and GPU top-K or Leviathan sampling into one command buffer.
 Verification supports up to 16 tokens per batch with full-head fallback and zero-copy clean-mmap GPU embeddings.
-Double-buffered Metal 4 NAX `BN=32` kernels accelerate dense linear projections and `Cert4p1` tail filtering.
-Deferred GDN history replay and four-row recurrence reduce repeated accepted-prefix work during speculative verification.
+Double-buffered Metal 4 NAX `BN=32` kernels and paired `Q5` tiles accelerate dense projections and `Cert4p1` tail filtering.
+Deferred GDN history replay, parallel gate prep, and four-row recurrence reduce repeated accepted-prefix work during speculative verification.
 Split checkpoints use an adaptive 41-command-buffer or 81-command-buffer schedule across both uncached and GPU-LRU modes.
 Cold expert reads dispatch through `mmap` or the C11 `pread` pool directly from C++.
 Sparse QSA attention, native MTP, and `DFlash2` drafting execute natively inside the same engine.
@@ -140,6 +144,7 @@ Whole checkpoints cache draft-vocabulary BF16 embeddings on GPU (`257 MiB` at `N
 `PromptLookup` indexes exact 12-token suffixes and bounded 8-token and 5-token tables within 3 MiB. Long matches propose directly with zero MTP compute. After two full 7-token matches, copy streaks ramp proposal lengths to 11 and 15 tokens. Multi-branch lookup (`propose_multi`) and mid-tree grafting (`propose_graft`) verify candidate spans on step-zero MTP probabilities. Sampled runs gate deterministic lookup proposals strictly on probability thresholds and verify with exact Leviathan rejection sampling.
 
 In automatic mode (`--draft-steps` omitted), `DinkelbachStoppingPolicy` accounts for per-token marginal verification costs and drafter confidence.
+At 64K or longer context, MTP expands its shortlist with rare prompt tokens while preserving exact Leviathan verification.
 This trims low-yield verification rows while preserving exact Leviathan acceptance.
 Depth adapts dynamically on whole packs and splits.
 On whole greedy runs, `LAMQ_QWEN4_TREE_VERIFY=1` enables DFS tree verification across all 30 GDN, 1 PLE, and 10 QSA layers. It supports 2-branch Lookup-MTP hedge trees and depth-1 sibling forks with zero extra DRAM state.
@@ -201,7 +206,8 @@ Dedicated Metal kernels compute sparse-gather online-softmax attention on `bf16`
 - On M5 and M6, prefill runs a `BQ=2` block-union NAX sparse SDPA kernel with 128-byte KV loads.
 - Decode and verification use the scalar FP32-weighted kernel, with 8-way split-K reduction for `T<=8`.
 - On M5 and M6, a Metal 4 NAX indexer scores 64-group tiles and fuses block maxima in registers.
-- At 64K to 256K, the fused QSA indexer eliminates 80 to 335 MB of FP32 copies per token.
+- At 64K to 256K, `qwen4/qsa_prefill.py` selects exact top-512 groups from block maxima in threadgroup memory.
+- Long-context prefill stages fresh KV allocation in 32K steps and flushes per-layer buffers during cache growth.
 
 #### Group Selection Scaling
 

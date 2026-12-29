@@ -44,10 +44,10 @@ class Run:
 
 
 # The raw runs in benchmarks/results/ are gitignored. Retain the verified rates for clean checkouts.
-# lamq6 7c0c07f5e2616a40fd39088db368072766526c2e
+# lamq6 de345c7aec74369cbbcc9b52bdfdd167f15b8196
 LAMQ6 = Run(
-    decode=(98.93, 101.96, 102.13, 99.47, 98.53, 82.74),
-    prefill=(1067.5, 1104.2, 1065.7, 1066.0, 1008.8, 933.6),
+    decode=(101.62, 104.70, 104.66, 97.34, 109.78, 102.07),
+    prefill=(1116.1, 1114.4, 1071.6, 1102.6, 1031.7, 1024.6),
 )
 # Upstream v0.8.4 aa7247bad105d4e4c97624fc9c8fba9004060bc7 crashed during 256K decode.
 UPSTREAM = Run(
