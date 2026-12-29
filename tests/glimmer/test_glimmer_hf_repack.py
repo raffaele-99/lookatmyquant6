@@ -225,17 +225,20 @@ def test_pair1_chunking_and_dimensions(rng, monkeypatch):
         derive_stq_dims(**sub, n=64)
 
 
-@pytest.mark.parametrize("n", [48, 64])
-def test_pair1_native_test_linear(rng, n):
+@pytest.mark.parametrize(
+    ("n", "suffix"),
+    [(32, "2bit"), (40, "2p5bit"), (48, "3bit"), (56, "3p5bit"), (64, "4bit")],
+)
+def test_pair1_native_test_linear(rng, n, suffix):
     din, dout = 125, 173
     lin = STQLinear(**_stq(rng, n, (dout, din)), in_features=din, out_features=dout)
     pinned = []
     desc = build_linear_desc(lin, pinned)
-    assert (desc.kind, desc.M, desc.K, desc.aux) == (GLIMMER_LIN_STQ, dout, din, n // 16)
+    assert (desc.kind, desc.M, desc.K, desc.aux) == (GLIMMER_LIN_STQ, dout, din, n)
     assert desc.aux2 == (lin.op << 16) | lin.it
     codes = stq_decode_code_matrix_cpu(lin.trellis)
     with closing(GlimmerNativeDecodeEngine()) as engine:
-        assert engine.has_kernel(f"lamq_stq_gemv_{n // 16}bit_bf16")
+        assert engine.has_kernel(f"lamq_stq_gemv_{suffix}_bf16")
         for t in (1, 8):
             x = _dense(rng, (t, din))
             y = mx.zeros((t, dout), dtype=mx.bfloat16)

@@ -260,8 +260,8 @@ def _stq_gemv_kernel():
             cfg.OP = trellis_shape[0];
             cfg.IT = trellis_shape[1];
             threadgroup float buf[4 * 128];
-            impl_lamq_stq_gemv_bf16<N, 4>(rot, trellis, svh, out, cfg, threadgroup_position_in_grid.xy,
-                                           simdgroup_index_in_threadgroup, thread_index_in_simdgroup, buf);
+            impl_lamq_stq_gemv<N, 4, bfloat>(rot, trellis, svh, out, cfg, threadgroup_position_in_grid.xy,
+                                             simdgroup_index_in_threadgroup, thread_index_in_simdgroup, buf);
         """,
         compile_options={"math_mode": "fast"},
     )
@@ -344,7 +344,7 @@ def _stq_nax_kernel():
             LamqStqCfg cfg = {};
             cfg.OP = trellis_shape[0];
             cfg.IT = trellis_shape[1];
-            threadgroup metal::vec<float, 8> buf[4 * TM * 64];
+            threadgroup metal::vec<float, 8> buf[3 * 64];
             impl_lamq_stq_nax_f32<N, TM, 4>(packed, trellis, out, cfg, threadgroup_position_in_grid.xy,
                                              simdgroup_index_in_threadgroup, thread_index_in_simdgroup, buf);
         """,
