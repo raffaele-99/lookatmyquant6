@@ -1,4 +1,5 @@
 #import "glimmer_dflash2_metal.h"
+#import "glimmer_metal.h"
 
 #include <algorithm>
 #include <array>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <stdexcept>
 
 namespace {
@@ -16,7 +18,7 @@ using Grid = MTLSize;
 using PSO = id<MTLComputePipelineState>;
 
 constexpr U BF = 16, ZP = 17, CERT4 = 104, CERT5 = 105;
-constexpr U splits = 16;
+constexpr U splits = 16, max_extra = 512;
 
 U div_up(U n, U d) { return (n + d - 1) / d; }
 U bits(float f) { return std::bit_cast<U>(f); }
@@ -32,7 +34,18 @@ struct Linear {
     PSO short_batch = nil, tile8 = nil, tile16 = nil;
     bool tiled() const { return (kind == 4 || kind == ZP) && (flags & 4); }
     bool stq() const { return kind >= 32 && kind <= 64; }
+    bool stq_s4() const { return kind == 48 && M % 128 == 0; }
+    bool reg_q4(U t) const {
+        return tiled() || ((kind == 4 || kind == ZP) && K % 256 == 0 && t > 2);
+    }
     bool cert() const { return kind == CERT4 || kind == CERT5; }
+    bool cert_reg() const { return kind == CERT5 && (flags & 64); }
+    bool cert5_affine() const { return kind == CERT5 && (flags & 1) && !(flags & 32) && !(flags & 64); }
+};
+
+struct Projection {
+    const Linear &linear;
+    B dst;
 };
 
 struct Layer {
@@ -42,9 +55,11 @@ struct Layer {
 
 // Use a separate scratch arena. A target rollback can still need the target's scratch.
 struct Arena {
+    B tree;
     id<MTLBuffer> storage = nil;
     B x, norm, u, coeff, qkv, k, v, q_rot, k_blk, v_blk, partial, lse, attn;
-    B proj, gate, up, act, packed, rot, logits, ids_part, vals_part, ids, unary, sel, scores;
+    B proj, gate_up, act, taps, logits, ids_part, vals_part, ids, unary, sel, scores, extra_ids;
+    std::vector<B> packed, kv;
 
     void create(LamqMetalContext *ctx, const GlimmerDF2Model &c, U parts) {
         size_t off = 0;
@@ -69,25 +84,31 @@ struct Arena {
         lse = take(4*T*c.Q*splits);
         attn = take(2*T*Q);
         proj = take(2*T*H);
-        gate = take(4*T*I);
-        up = take(2*T*I);
+        gate_up = take(4*T*I);
         act = take(2*T*I);
-        packed = take(2*T*lamq_align_up(std::max({H, I, Q, c.fc.K}), 128));
-        rot = take(4*T*lamq_align_up(std::max({H, 2*I, Q+2*V, c.rank, c.fc.K,
-                                              c.conv_group ? 4*H/c.conv_group : 0u}), 128));
-        logits = take(4*g*c.shortlist);
+        taps = take(2*T*c.fc.K);
+        // A single large slot handles FC, O and down. All parallel inputs have width H.
+        packed.push_back(take(2*T*lamq_align_up(std::max({H, I, Q, c.fc.K}), 128)));
+        while (packed.size() < std::max(3u, 2*c.layers))
+            packed.push_back(take(2*T*lamq_align_up(H, 128)));
+        for (U i = 0; i < c.layers; ++i) kv.push_back(take(4*T*V));
+        logits = take(std::max<size_t>(4*g*c.vocab, 1u << 20));
+        extra_ids = take(4*max_extra);
         ids_part = take(4*g*parts*c.top_k);
         vals_part = take(4*g*parts*c.top_k);
         ids = take(4*g*c.top_k);
         unary = take(4*g*c.top_k);
         sel = take(2*g*c.rank);
         scores = take(4*g*c.top_k*c.top_k);
+        tree = take(16*8*sizeof(float));
         storage = [ctx->device newBufferWithLength:off options:MTLResourceStorageModeShared];
         check(storage != nil, "Failed to allocate DFlash-2 scratch");
         ctx->ensure_resident_static(storage);
         for (B *b : {&x,&norm,&u,&coeff,&qkv,&k,&v,&q_rot,&k_blk,&v_blk,&partial,&lse,
-                     &attn,&proj,&gate,&up,&act,&packed,&rot,&logits,&ids_part,&vals_part,
-                     &ids,&unary,&sel,&scores}) b->buf = storage;
+                     &attn,&proj,&gate_up,&act,&taps,&extra_ids,&logits,&ids_part,&vals_part,
+                     &ids,&unary,&sel,&scores,&tree}) b->buf = storage;
+        for (B &b : packed) b.buf = storage;
+        for (B &b : kv) b.buf = storage;
     }
 };
 
@@ -171,9 +192,10 @@ enum class Mode { Append, Forward, Propose, Sync };
 struct GlimmerDF2Engine {
     LamqMetalContext *ctx;
     GlimmerDF2Model c;
-    U parts, eps, log_theta;
+    U eps, log_theta;
     B hidden_norm, norm, mask, ids;
-    Linear fc, selector, pred, succ, head;
+    Linear fc, selector, pred, succ, head, shortlist_head;
+    std::vector<Projection> append_ops;
     std::vector<Layer> layers;
     Arena s;
     Timer timer;
@@ -210,6 +232,11 @@ struct GlimmerDF2Engine {
         Linear l{d.kind, m, k, d.flags};
         std::string fmt = format(d.kind);
         const size_t n = (size_t)m * k;
+        if (l.cert_reg()) {
+            check(lm && (d.flags & 1) && m % 64 == 0 && k % 64 == 0, "Invalid Cert5 tiles");
+            l.w[0] = bind(d.w[0], n * 13 / 16);
+            return l;
+        }
         if (l.tiled()) check(m % 32 == 0 && k % 256 == 0, "Invalid DFlash-2 NAX tile dimensions");
         if (l.stq()) {
             check(!lm && !table, "Unsupported PAIR1 head");
@@ -218,7 +245,8 @@ struct GlimmerDF2Engine {
             l.w[1] = bind(d.w[1], kp * (d.flags & 1u ? 4 : 2));
             l.w[2] = bind(d.w[2], mp * (d.flags & 2u ? 4 : 2));
             l.short_batch = ctx->pso(("lamq_stq_gemv_" + fmt + "_bf16").c_str());
-            l.tile16 = ctx->pso(("lamq_stq_nax_" + fmt + "_f32").c_str());
+            l.tile16 = l.stq_s4() ? ctx->pso("lamq_df2_stq_nax_3bit_bf16")
+                                  : ctx->pso(("lamq_stq_nax_" + fmt + "_bf16").c_str());
             check(l.tile16 && l.short_batch, "Missing PAIR1 pipeline");
             return l;
         }
@@ -267,11 +295,11 @@ struct GlimmerDF2Engine {
         check(H && I && c.Q && c.KV && c.Q % c.KV == 0 && c.D && c.D <= 256 && c.D % 32 == 0 &&
               c.layers && d.layer && c.window && c.max_block >= 2 && c.max_block <= 16 &&
               (!c.conv_group || H % c.conv_group == 0) && c.top_k && c.top_k <= 32 &&
-              c.top_k <= c.shortlist && c.shortlist <= 64 * 4096 && c.shortlist <= c.vocab && d.fc.K && d.fc.K % H == 0,
+              c.top_k <= c.shortlist && c.vocab <= 64 * 4096 && c.shortlist <= c.vocab && d.fc.K && d.fc.K % H == 0,
               "Invalid DFlash-2 dimensions");
         eps = bits(c.eps);
         log_theta = bits(std::log(c.theta));
-        parts = std::min(64u, div_up(c.shortlist, 512));
+        const U parts = std::min(64u, div_up(c.vocab, 512));
         hidden_norm = bind(d.hidden_norm, H*2);
         norm = bind(d.norm, H*2);
         mask = bind(d.mask, H*2);
@@ -281,8 +309,16 @@ struct GlimmerDF2Engine {
         pred = bind(d.pred, c.vocab, c.rank, false, true);
         succ = bind(d.succ, c.vocab, c.rank, false, true);
         check(pred.kind == succ.kind && pred.flags == succ.flags, "Incompatible Markov tables");
-        bool tiled_head = (d.head.kind == 4 || d.head.kind == ZP) && (d.head.flags & 4);
-        head = bind(d.head, tiled_head ? c.shortlist : c.vocab, H, true);
+        head = bind(d.head, c.vocab, H, true);
+        check(!head.tiled(), "Full-vocabulary head must support row gathers");
+        if (d.shortlist_head.kind) {
+            shortlist_head = bind(d.shortlist_head, c.shortlist, H, true);
+            const bool cert_tiles = head.cert() && (head.flags & 1) && !(c.shortlist % 64)
+                                    && (shortlist_head.flags & 32);
+            check(head.kind == shortlist_head.kind && (head.flags ^ shortlist_head.flags) ==
+                  (shortlist_head.tiled() ? 4u : cert_tiles ? 32u : shortlist_head.cert_reg() ? 64u : 0u),
+                  "Incompatible shortlist head");
+        }
         layers.resize(c.layers);
         for (U i = 0; i < c.layers; ++i) {
             auto &l = layers[i];
@@ -316,51 +352,90 @@ struct GlimmerDF2Engine {
         }
         ctx->flush_file_residency();
         s.create(ctx, c, parts);
+        if (shortlist_head.cert_reg()) {
+            Invocation cb;
+            cb.dummy = s.x;
+            const auto &w = head.w;
+            check(cb.pass.begin(ctx, true), "Cannot start Cert5 head packing");
+            cb.run("lamq_df2_pack_cert5", grid(c.shortlist/32, H/64), 32,
+                   {w[0], w[1], w[2], w[3], ids, shortlist_head.w[0]},
+                   {H/64, ids.buf ? 1u : 0u}, false);
+            check(cb.pass.commit_and_wait() == 0, "Cannot pack Cert5 head");
+        }
+        for (U i = 0; i < c.layers; ++i) {
+            const Layer &l = layers[i];
+            B kv = s.kv[i];
+            if (l.kv.kind) {
+                append_ops.push_back({l.kv, kv});
+            } else {
+                kv.length /= 2;
+                append_ops.push_back({l.k, kv});
+                kv.offset += kv.length;
+                append_ops.push_back({l.v, kv});
+            }
+        }
         timer.setup(ctx->device);
     }
 
-    void q4(Invocation &cb, const Linear &l, U t, B x, B out, bool lm=false) {
-        const U m = lm ? c.shortlist : l.M;
-        const auto &w = l.w;
-        std::initializer_list<U> cfg{t, m, l.K, l.flags | (lm && ids.buf && !l.tiled() ? 2u : 0u)};
-        cb.run("lamq_df2_pack_q4_x", grid(l.K/64), 128, {x, s.packed}, cfg);
-        const char *name = lm
+    void q4(Invocation &cb, const Linear &l, U t, B packed, B out, U rows,
+            U stride = 0, U offset = 0, B remap = {}) {
+        const char *name = stride
             ? (l.kind == ZP ? "lamq_df2_zp16_reg_f32" : "lamq_df2_q4_reg_f32")
             : (l.kind == ZP ? "lamq_df2_zp16_reg_bf16" : "lamq_df2_q4_reg_bf16");
-        cb.run(name, grid(div_up(m, 32)), 128, {s.packed,w[0],w[1],w[2],ids,out}, cfg);
+        cb.run(name, grid(div_up(rows, 32)), 128, {packed,l.w[0],l.w[1],l.w[2],remap,out},
+               {t, rows, l.K, l.flags | (remap.buf ? 2u : 0u), stride ? stride : rows, offset}, false);
     }
 
-    void linear(Invocation &cb, const Linear &l, U t, B x, B out) {
-        const U m = l.M, k = l.K, fmt = l.kind;
-        if (l.stq()) {
-            const U it = div_up(k, 128)*8, op = div_up(m, 128)*4;
-            std::initializer_list<U> cfg{t, k, m, it, op, 0, 0, 0};
-            if (t == 1 && !l.flags) {
-                cb.run("lamq_stq_fwht128_pre_bf16_to_f32", grid(it/8), 32,
-                       {x, l.w[1], s.packed}, cfg);
-                cb.run(l.short_batch, grid(op/4), 512, {s.packed, l.w[0], l.w[2], out}, cfg);
-            } else {
-                cb.run(l.flags & 1u ? "lamq_df2_stq_pack_float" : "lamq_stq_pack_nax_in_bf16",
-                       grid(it/8, 16), 32, {x, l.w[1], s.packed}, cfg);
-                cb.run(l.tile16, grid(op), 128, {s.packed, l.w[0], s.rot}, cfg);
-                cb.run(l.flags & 2u ? "lamq_df2_stq_post_float" : "lamq_stq_fwht128_post_f32_to_bf16",
-                       grid(op/4, t), 32, {s.rot, l.w[2], out}, cfg);
+    // All projections in a batch read the same input. STQ requires one FWHT per
+    // scale vector, whereas Q4 and ZP16 can share a single swizzled activation.
+    void project(Invocation &cb, U t, B x, std::span<const Projection> ops,
+                 U gate_flags = 0, bool fence = true) {
+        B shared{};
+        bool packed = false;
+        for (U i = 0; i < ops.size(); ++i) {
+            const Linear &l = ops[i].linear;
+            if (l.stq()) {
+                const U it = div_up(l.K, 128)*8, op = div_up(l.M, 128)*4;
+                cb.run(t == 1 ? "lamq_stq_fwht128_pre_bf16_to_f32" : "lamq_stq_pack_nax_in_bf16",
+                       grid(it/8, t == 1 ? 1 : 16), 32, {x, l.w[1], s.packed[i]},
+                       {t, l.K, l.M, it, op, l.flags | gate_flags, 0, 0}, false);
+                packed = true;
+            } else if (l.reg_q4(t) && !shared.buf) {
+                shared = s.packed[i];
+                cb.run("lamq_df2_pack_q4_x", grid(l.K/64), 128, {x, shared},
+                       {t, l.M, l.K, 0}, false);
+                packed = true;
             }
-        } else if (l.tiled()) {
-            q4(cb, l, t, x, out);
-        } else if (t <= 2 || k % 64) {
-            const U rows = fmt == 4 || fmt == ZP ? 8 : 4;
-            cb.run(l.short_batch, grid(div_up(m, rows), div_up(t, 4)), 128,
-                   {x, l.w[0], l.w[1], l.w[2], out}, {t, m, k, l.flags | (fmt << 8)});
-        } else if ((fmt == 4 || fmt == ZP) && k % 256 == 0) {
-            q4(cb, l, t, x, out);
-        } else {
-            PSO p = t <= 8 ? l.tile8 : l.tile16;
-            if (fmt == BF)
-                cb.run(p, grid(div_up(m, 64)), 128, {x, l.w[0], out}, {t, m, k, 0});
-            else
-                cb.run(p, grid(div_up(m, 64)), 128, {x, l.w[0], l.w[1], l.w[2], out}, {t, m, k, l.flags});
         }
+        if (packed) cb.pass.barrier();
+        for (U i = 0; i < ops.size(); ++i) {
+            const auto &[l, out] = ops[i];
+            const U m = l.M, k = l.K, fmt = l.kind;
+            if (l.stq()) {
+                const U it = div_up(k, 128)*8, op = div_up(m, 128)*4;
+                cb.run(t == 1 ? l.short_batch : l.tile16, grid(op/4), t == 1 || l.stq_s4() ? 512 : 256,
+                       {s.packed[i], l.w[0], l.w[2], out}, {t, k, m, it, op, l.flags, 0, 0}, false);
+            } else if (l.reg_q4(t)) {
+                q4(cb, l, t, shared, out, m);
+            } else if (t <= 2 || k % 64) {
+                const U rows = fmt == 4 || fmt == ZP ? 8 : 4;
+                cb.run(l.short_batch, grid(div_up(m, rows), div_up(t, 4)), 128,
+                       {x, l.w[0], l.w[1], l.w[2], out}, {t, m, k, l.flags | (fmt << 8)}, false);
+            } else {
+                PSO p = t <= 8 ? l.tile8 : l.tile16;
+                if (fmt == BF)
+                    cb.run(p, grid(div_up(m, 64)), 128, {x, l.w[0], out}, {t, m, k, 0}, false);
+                else
+                    cb.run(p, grid(div_up(m, 64)), 128, {x, l.w[0], l.w[1], l.w[2], out},
+                           {t, m, k, l.flags}, false);
+            }
+        }
+        if (fence) cb.pass.barrier();
+    }
+
+    void linear(Invocation &cb, const Linear &l, U t, B x, B out, U gate_flags = 0, bool fence = true) {
+        const Projection op{l, out};
+        project(cb, t, x, {&op, 1}, gate_flags, fence);
     }
 
     void rms(Invocation &cb, U t, B x, B w, B y) {
@@ -370,34 +445,35 @@ struct GlimmerDF2Engine {
     void append(Invocation &cb, const GlimmerDF2Args &a) {
         const U t = a.n_keep;
         if (a.tap_mtl_buf && a.tap_rows[t-1]) {
-            // STQ reads this scratch into packed before it writes rot again.
             auto &pass = cb.pass;
             pass.set_pso(ctx->pso("lamq_df2_gather_taps_bf16"));
             pass.set_buf(0, cb.aux);
-            pass.set_buf(1, s.rot);
+            pass.set_buf(1, s.taps);
             pass.set_bytes(2, a.tap_rows, sizeof(a.tap_rows));
             pass.set_bytes(3, &fc.K, sizeof(U));
             pass.dispatch_tgs(grid(div_up(fc.K, 256), t), grid(256));
             pass.barrier();
-            cb.aux = s.rot;
+            cb.aux = s.taps;
         }
         linear(cb, fc, t, cb.aux, s.proj);
         rms(cb, t, s.proj, hidden_norm, s.norm);
         std::initializer_list<U> cfg{t, a.seen, a.seen + a.rope_delta, a.cap, a.ring_cap,
                                      c.KV, c.D, eps, log_theta, 3, 0, 0};
+        project(cb, t, s.norm, append_ops);
+        U next = 0;
         for (U i = 0; i < c.layers; ++i) {
             const auto &l = layers[i];
+            B k = append_ops[next++].dst;
             if (l.kv.kind) {
-                linear(cb, l.kv, t, s.norm, s.qkv);
                 cb.run("lamq_df2_store_kv_ring_bf16", grid(t*c.KV), c.D,
-                       {s.qkv, l.k_norm, cb.kr[i], cb.vr[i]}, cfg);
+                       {k, l.k_norm, cb.kr[i], cb.vr[i]}, cfg, false);
             } else {
-                linear(cb, l.k, t, s.norm, s.k);
-                linear(cb, l.v, t, s.norm, s.v);
+                B v = append_ops[next++].dst;
                 cb.run("lamq_df2_store_kv_split_ring_bf16", grid(t*c.KV), c.D,
-                       {s.k, s.v, l.k_norm, cb.kr[i], cb.vr[i]}, cfg);
+                       {k, v, l.k_norm, cb.kr[i], cb.vr[i]}, cfg, false);
             }
         }
+        cb.pass.barrier();
     }
 
     void conv(Invocation &cb, U t, B input, B base, B output, U residual) {
@@ -407,24 +483,34 @@ struct GlimmerDF2Engine {
                {input, s.coeff, base, s.x, output}, {t, c.H, c.conv_group, residual, residual, 0, 0, 0});
     }
 
-    B pre(Invocation &cb, U t, B w, const Linear &kernel, B base) {
-        rms(cb, t, s.x, w, s.norm);
-        if (!c.conv_group) return s.norm;
-        linear(cb, kernel, t, s.norm, s.coeff);
-        conv(cb, t, s.norm, base, s.u, 0);
-        return s.u;
-    }
-
     void post(Invocation &cb, U t, B base) {
         if (c.conv_group) conv(cb, t, s.proj, base, s.x, 1);
         else cb.run("lamq_df2_res_add_bf16", grid(div_up(t*c.H, 256)), 256,
                     {s.x, s.proj, s.x}, {t*c.H,0,0,0});
     }
 
+    B pre_normed(Invocation &cb, U t, const Linear &kernel, B base) {
+        if (!c.conv_group) return s.norm;
+        linear(cb, kernel, t, s.norm, s.coeff);
+        conv(cb, t, s.norm, base, s.u, 0);
+        return s.u;
+    }
+
+    void post_rms(Invocation &cb, U t, B base, B next_ln, B next_out) {
+        if (c.conv_group && !(c.H % 4) && !(c.conv_group % 4)) {
+            cb.run("lamq_df2_gconv_res_rms_bf16", grid(t), 256,
+                   {s.proj, s.coeff, base, s.x, next_ln, next_out},
+                   {t, c.H, c.conv_group, 1, 1, eps, 0, 0});
+        } else {
+            post(cb, t, base);
+            rms(cb, t, s.x, next_ln, next_out);
+        }
+    }
+
     void attention(Invocation &cb, const GlimmerDF2Args &a, U i, U seen) {
         const Layer &l = layers[i];
         const U t = a.block;
-        const B x = pre(cb, t, l.input_ln, l.att_conv, l.att_base);
+        const B x = pre_normed(cb, t, l.att_conv, l.att_base);
         std::initializer_list<U> cfg{t, c.Q, c.KV, c.D, seen + a.rope_delta, eps, log_theta, 7};
         Grid prep = grid(t*(c.Q+c.KV));
         if (l.qkv.kind) {
@@ -432,9 +518,8 @@ struct GlimmerDF2Engine {
             cb.run("lamq_df2_prep_qkv_rope_bf16", prep, c.D,
                    {s.qkv, l.q_norm, l.k_norm, s.q_rot, s.k_blk, s.v_blk}, cfg);
         } else {
-            linear(cb, l.q, t, x, s.qkv);
-            linear(cb, l.k, t, x, s.k);
-            linear(cb, l.v, t, x, s.v);
+            const Projection ops[] = {{l.q, s.qkv}, {l.k, s.k}, {l.v, s.v}};
+            project(cb, t, x, ops);
             cb.run("lamq_df2_prep_qkv_split_rope_bf16", prep, c.D,
                    {s.qkv, s.k, s.v, l.q_norm, l.k_norm, s.q_rot, s.k_blk, s.v_blk}, cfg);
         }
@@ -450,80 +535,133 @@ struct GlimmerDF2Engine {
         cb.run("lamq_df2_sw_sdpa_merge_bf16", grid(t*c.Q), c.D/4,
                {s.partial, s.lse, s.attn}, {t, n, c.Q, c.D});
         linear(cb, l.o, t, s.attn, s.proj);
-        post(cb, t, l.att_base);
+        post_rms(cb, t, l.att_base, l.post_ln, s.norm);
     }
 
-    void mlp(Invocation &cb, const Layer &l, U t) {
-        const B x = pre(cb, t, l.post_ln, l.mlp_conv, l.mlp_base);
+    void mlp(Invocation &cb, U i, U t) {
+        const Layer &l = layers[i];
+        const B x = pre_normed(cb, t, l.mlp_conv, l.mlp_base);
         const bool vec = c.I % 4 == 0;
         const Grid groups = grid(div_up(t*c.I, vec ? 1024 : 256));
+        const size_t bytes = 2ull*t*c.I;
+        B up{s.storage, s.gate_up.offset + bytes, bytes};
         if (l.gate_up.kind) {
-            linear(cb, l.gate_up, t, x, s.gate);
-            cb.run(vec ? "lamq_df2_swiglu_v4_bf16" : "lamq_df2_swiglu_bf16",
-                   groups, 256, {s.gate, s.act}, {t, c.I, 0, 0});
+            linear(cb, l.gate_up, t, x, s.gate_up);
         } else {
-            linear(cb, l.gate, t, x, s.gate);
-            linear(cb, l.up, t, x, s.up);
-            cb.run(vec ? "lamq_df2_swiglu_split_v4_bf16" : "lamq_df2_swiglu_split_bf16",
-                   groups, 256, {s.gate, s.up, s.act}, {t, c.I, 0, 0});
+            const Projection ops[] = {{l.gate, s.gate_up}, {l.up, up}};
+            project(cb, t, x, ops);
         }
-        linear(cb, l.down, t, s.act, s.proj);
-        post(cb, t, l.mlp_base);
+        if (l.down.stq() && vec) {
+            linear(cb, l.down, t, s.gate_up, s.proj, l.gate_up.kind ? 8u : 16u);
+        } else {
+            if (l.gate_up.kind)
+                cb.run(vec ? "lamq_df2_swiglu_v4_bf16" : "lamq_df2_swiglu_bf16",
+                       groups, 256, {s.gate_up, s.act}, {t, c.I, 0, 0});
+            else
+                cb.run(vec ? "lamq_df2_swiglu_split_v4_bf16" : "lamq_df2_swiglu_split_bf16",
+                       groups, 256, {s.gate_up, up, s.act}, {t, c.I, 0, 0});
+            linear(cb, l.down, t, s.act, s.proj);
+        }
+        const bool last = i + 1 == c.layers;
+        post_rms(cb, t, l.mlp_base, last ? norm : layers[i + 1].input_ln,
+                 last && cb.out.buf ? cb.out : s.norm);
     }
 
     void forward(Invocation &cb, const GlimmerDF2Args &a) {
-        cb.run("lamq_df2_init_block_bf16", grid(div_up(a.block*c.H, 256)), 256,
-               {cb.anchor, cb.embed, {}, mask, s.x}, {a.block, c.H, cb.embed.buf ? 1u : 0u, 0, a.anchor_id});
+        rms(cb, a.block, s.x, layers[0].input_ln, s.norm);
         for (U i = 0; i < c.layers; ++i) {
             attention(cb, a, i, a.seen + a.n_keep);
-            mlp(cb, layers[i], a.block);
+            mlp(cb, i, a.block);
         }
-        rms(cb, a.block, s.x, norm, cb.out.buf ? cb.out : s.norm);
     }
 
-    void shortlist(Invocation &cb, B x, U g) {
-        const auto &w = head.w;
-        const U m = c.shortlist;
-        const U gather = ids.buf ? 1 : 0;
-        const Grid groups = grid(div_up(m, head.cert() ? 32 : 64));
-        PSO p = g <= 8 ? head.tile8 : head.tile16;
-        U flags = head.flags;
-        if (head.cert() && (flags & 24u)) {
-            cb.run("lamq_df2_cert_input_f16", grid(div_up(c.H, 128), g), 32,
-                   {x,w[5],s.u}, {g,m,c.H,flags >> 3});
-            x = s.u;
-            flags |= 4;
-        }
+    void shortlist(Invocation &cb, const Linear &l, B x, U g, U m, U stride, U offset, B remap) {
+        const auto &w = l.w;
+        const Grid groups = grid(div_up(m, 64));
+        PSO p = g <= 8 ? l.tile8 : l.tile16;
+        const U flags = l.flags | (l.cert() && (l.flags & 24u) ? 4u : 0u);
         // Rank raw logits. Only the final top-K merge applies the multiplier and softcap.
-        std::initializer_list<U> cfg{g, m, c.H, gather, bits(1.f), 0, head.kind, flags};
-        if ((head.kind == 4 || head.kind == ZP) && c.H % 256 == 0) {
-            q4(cb, head, g, x, s.logits, true);
-        } else if (head.kind == BF) {
+        std::initializer_list<U> cfg{g, m, c.H, remap.buf ? 1u : 0u, bits(1.f), 0,
+                                     l.kind, flags, stride, offset};
+        if (l.cert_reg()) {
+            cb.run("lamq_df2_cert5_reg_f32", grid(div_up(m, 128)), 128, {x,w[0],s.logits}, cfg, false);
+        } else if (l.cert5_affine() && c.H % 64 == 0) {
+            cb.run("lamq_df2_cert5_full_reg_f32", grid(div_up(m, 128)), 128,
+                   {x,w[0],w[1],w[2],w[3],remap,s.logits}, cfg, false);
+        } else if ((l.kind == 4 || l.kind == ZP) && c.H % 256 == 0) {
+            q4(cb, l, g, x, s.logits, m, stride, offset, remap);
+        } else if (l.kind == BF) {
             if (c.H % 64)
                 cb.run("lamq_df2_shortlist_score_bf16", grid(div_up(m, 8), div_up(g, 4)), 128,
-                       {x,w[0],ids,s.logits}, cfg);
+                       {x,w[0],remap,s.logits}, cfg, false);
             else
-                cb.run(p, groups, 128, {x,w[0],ids,s.logits}, cfg);
-        } else if (head.cert()) {
-            cb.run(p, groups, 128, {x,w[0],w[1],w[2],w[3],w[4],ids,s.logits}, cfg);
+                cb.run(p, groups, 128, {x,w[0],remap,s.logits}, cfg, false);
+        } else if (l.cert()) {
+            cb.run(p, groups, 128, {x,w[0],w[1],w[2],w[3],w[4],remap,s.logits}, cfg, false);
         } else {
-            cb.run(p, groups, 128, {x,w[0],w[1],w[2],ids,s.logits}, cfg);
+            cb.run(p, groups, 128, {x,w[0],w[1],w[2],remap,s.logits}, cfg, false);
         }
     }
 
     void propose(Invocation &cb, const GlimmerDF2Args &a) {
         const U g = a.block - 1, k = c.top_k;
-        B x{s.storage, s.norm.offset + 2*c.H, 2*g*c.H};
-        linear(cb, selector, g, x, s.sel);
-        shortlist(cb, x, g);
-        std::initializer_list<U> cfg{g, c.shortlist, parts, k, ids.buf ? 1u : 0u,
-                                     bits(c.out_mult), bits(c.softcap), 0};
+        const bool full = a.vocab_tier == 1;
+        const U base = full ? c.vocab : c.shortlist;
+        const U count = base + (full ? 0 : a.extra_count);
+        const U parts = std::min(64u, div_up(count, 512));
+        const bool compact = !full && shortlist_head.kind;
+        const bool reg = compact && shortlist_head.cert_reg();
+        const bool cert5_full_reg = head.cert5_affine() && c.H % 64 == 0;
+        B x{s.storage, s.norm.offset + 2*c.H, 2*g*c.H}, input = x;
+        bool selector_ran = false;
+        if (head.cert() && (head.flags & 24u)) {
+            input = s.u;
+            cb.run("lamq_df2_cert_input_f16", grid(div_up(c.H, 128), g), 32,
+                   {x,head.w[5],input}, {g,base,c.H,head.flags >> 3});
+        } else if (reg || cert5_full_reg || ((head.kind == 4 || head.kind == ZP) && c.H % 256 == 0)) {
+            if (selector.reg_q4(g)) {
+                input = s.packed[0]; // Selector packs this same activation below.
+            } else {
+                // Run BF16/STQ selector concurrently with Q4/Cert5 input packing.
+                linear(cb, selector, g, x, s.sel, 0, false);
+                selector_ran = true;
+                input = s.packed[1];
+                cb.run("lamq_df2_pack_q4_x", grid(c.H/64), 128, {x,input}, {g,base,c.H,0});
+            }
+        }
+        if (!selector_ran) linear(cb, selector, g, x, s.sel, 0, false);
+        const Linear &primary = compact ? shortlist_head : head;
+        const bool primary_uses_packed = reg || (primary.cert5_affine() && c.H % 64 == 0)
+            || ((primary.kind == 4 || primary.kind == ZP) && c.H % 256 == 0)
+            || (head.cert() && (head.flags & 24u));
+        shortlist(cb, primary, primary_uses_packed ? input : x, g, base, count, 0,
+                  full || compact ? B{} : ids);
+        if (count > base) {
+            const bool tail_uses_packed = cert5_full_reg || ((head.kind == 4 || head.kind == ZP) && c.H % 256 == 0)
+                || (head.cert() && (head.flags & 24u));
+            shortlist(cb, head, tail_uses_packed ? input : x, g, a.extra_count, count, base, s.extra_ids);
+        }
+        cb.pass.barrier();
+        std::initializer_list<U> cfg{g, count, parts, k, !full && ids.buf ? 1u : 0u,
+                                     bits(c.out_mult), bits(c.softcap), base};
         cb.run("lamq_df2_topk_part_f32", grid(parts,g), 256, {s.logits, s.ids_part, s.vals_part}, cfg);
-        cb.run("lamq_df2_topk_merge_f32", grid(g), 256, {s.ids_part, s.vals_part, ids, s.ids, s.unary}, cfg);
+        cb.run("lamq_df2_topk_merge_f32", grid(g), 256,
+               {s.ids_part, s.vals_part, ids, s.ids, s.unary, s.extra_ids}, cfg);
         cb.run("lamq_df2_lattice_scores_f32", grid(g,k), 256,
                {s.sel, s.ids, s.unary, pred.w[0], pred.w[1], pred.w[2],
                 succ.w[0], succ.w[1], succ.w[2], s.scores},
-               {g, a.anchor_id, pred.kind, c.rank, k, pred.flags, 0, 0});
+               {g, a.anchor_id, pred.kind, c.rank, k, pred.flags, 0, 0}, a.tree_cfg != nullptr);
+    }
+
+    void select_tree(LamqMtl4Pass &pass, const U *config) {
+        PSO p = ctx->pso("lamq_df2_select_tree");
+        check(p != nil, "Missing greedy DFlash-2 tree pipeline");
+        pass.set_pso(p);
+        pass.set_buf(0, s.ids);
+        pass.set_buf(1, s.scores);
+        pass.set_buf(2, s.tree);
+        pass.set_bytes(3, config, 128*sizeof(U));
+        pass.dispatch_tgs(grid(1), grid(256));
     }
 
     B input(void *buffer, size_t offset, size_t bytes) {
@@ -533,18 +671,101 @@ struct GlimmerDF2Engine {
         return B{b, offset, bytes};
     }
 
+    int rollback(Invocation &cb, const GlimmerDF2Args &a) {
+        auto &pass = cb.pass;
+        auto restore = [&]() {
+            // The target ends its SWA restore dispatches with a barrier.
+            return a.encode_rollback_fn(a.target_eng, &pass, a.target_cache_desc,
+                                        a.n_keep, a.target_start_pos);
+        };
+        if (!a.compact_target_kv) return restore();
+
+        const auto &cache = *static_cast<const GlimmerCacheDesc *>(a.target_cache_desc);
+        const U n = a.target_num_layers, h = a.target_n_kv_heads, d = a.target_head_dim;
+        const U bits = cache.global_bits, last = a.tap_rows[a.n_keep - 1];
+        const U swa = std::popcount(a.target_swa_mask);
+        if (!n || n > 64 || (n < 64 && (a.target_swa_mask >> n)) ||
+            !h || !d || d > 256 || d % 32 || (bits && bits != 4 && bits != 8) ||
+            !a.tap_mtl_buf || last < a.n_keep || last >= 16 ||
+            (swa && (cache.swa_window <= last || 4ull*swa*h*d*a.n_keep > s.logits.length)) ||
+            (swa < n && cache.global_cap <= uint64_t(a.target_start_pos) + last)) return -2;
+
+        // Match LamqDf2TargetKV. Each dispatch covers every layer of its kind.
+        struct TargetKV {
+            U start, keep, heads, dim, window, cap, bits, n_swa, rows[16];
+            struct { uint64_t k, v, ks, kb, vs, vb; } layers[64];
+        } kv{a.target_start_pos, a.n_keep, h, d, cache.swa_window, cache.global_cap, bits, swa};
+        std::memcpy(kv.rows, a.tap_rows, sizeof(kv.rows));
+        auto address = [&](const LamqPtrView *table, U i, size_t bytes) {
+            check(table && table[i].ptr && table[i].nbytes >= bytes, "Invalid target cache");
+            auto b = ctx->wrap(table[i], true);
+            check(b.buf != nil, "Cannot bind target cache");
+            return b.buf.gpuAddress + b.offset;
+        };
+        const U width = bits ? d*bits/16 : d;
+        for (U i = 0, si = 0, gi = swa; i < n; ++i) {
+            const bool sliding = (a.target_swa_mask >> i) & 1;
+            auto &v = kv.layers[sliding ? si++ : gi++];
+            const size_t bytes = sliding ? 2ull*h*d*kv.window : 2ull*h*width*kv.cap;
+            v.k = address(cache.k_cache, i, bytes);
+            v.v = address(cache.v_cache, i, bytes);
+            if (!sliding && bits) {
+                const size_t meta = 2ull*h*(d/32)*kv.cap;
+                v.ks = address(cache.k_scale, i, meta);
+                v.kb = address(cache.k_bias, i, meta);
+                v.vs = address(cache.v_scale, i, meta);
+                v.vb = address(cache.v_bias, i, meta);
+            }
+        }
+        auto dispatch = [&](const char *name, Grid groups, U threads, bool ring) {
+            PSO p = ctx->pso(name);
+            check(p != nil, "Missing target compaction pipeline");
+            pass.set_pso(p);
+            pass.set_bytes(0, &kv, sizeof(kv));
+            // The logit arena stays idle until after the entire draft forward pass.
+            if (ring) pass.set_buf(1, s.logits);
+            pass.dispatch_tgs(groups, grid(threads));
+        };
+        const Grid rings = grid(a.n_keep, h, swa);
+        if (swa) {
+            dispatch("lamq_df2_compact_swa_gather_bf16", rings, d, true);
+            pass.barrier();
+        }
+        if (int rc = restore()) return rc;
+        if (swa) dispatch("lamq_df2_compact_swa_scatter_bf16", rings, d, true);
+        if (swa < n) dispatch("lamq_df2_compact_global_kv", grid(1, h, n-swa), width, false);
+        pass.barrier();
+        return 0;
+    }
+
     int execute(const GlimmerDF2Args &a, Mode mode) {
         std::lock_guard<std::mutex> lock(ctx->mu);
         const bool sync = mode == Mode::Sync || mode == Mode::Append;
         const bool draft = mode != Mode::Append;
         const bool score = mode == Mode::Propose || mode == Mode::Sync;
+        if (a.tree_cfg) {
+            const auto *cfg = a.tree_cfg;
+            if (!score || !a.tree_out || cfg[0] != a.block - 1 || cfg[1] != c.top_k || c.top_k > 16 ||
+                cfg[2] > 15 || !cfg[3] || cfg[3] > cfg[2] || cfg[4] > 15 || cfg[5] > 16) return -2;
+        }
         if (!a.k || !a.v || a.cap > a.ring_cap || a.ring_cap < c.window ||
             a.cap < std::min(a.ring_cap, a.seen + a.n_keep) ||
             (draft && (!a.block || a.block > c.max_block || a.anchor_id >= c.vocab)) ||
             (score && (a.block < 2 || !a.cand_ids_out || !a.scores_out)) ||
             (sync ? (!a.n_keep || a.n_keep > 16) : (a.n_keep != 0)) ||
+            (a.compact_target_kv && !a.encode_rollback_fn) ||
             (a.encode_rollback_fn && (!sync || !a.target_eng || !a.target_cache_desc))) return -2;
 
+        if (score) {
+            if (a.vocab_tier > 1 || a.extra_count > max_extra) return -2;
+            if (a.vocab_tier == 0 && a.extra_count) {
+                if (!a.extra_ids || a.extra_count > c.vocab - c.shortlist) return -2;
+                for (U i = 0; i < a.extra_count; ++i)
+                    if (U(a.extra_ids[i]) >= c.vocab) return -2;
+                auto *ptr = static_cast<uint8_t *>(s.storage.contents);
+                std::memcpy(ptr + s.extra_ids.offset, a.extra_ids, a.extra_count * sizeof(int32_t));
+            }
+        }
         Invocation cb;
         cb.dummy = s.x;
         std::vector<id<MTLBuffer>> borrowed;
@@ -580,15 +801,20 @@ struct GlimmerDF2Engine {
             auto &pass = cb.pass;
             if (!pass.begin(ctx, true)) return -3;
             timer.mark(pass, 0);
+            if (draft) {
+                // Append and target rollback do not read the masked block.
+                cb.run("lamq_df2_init_block_bf16", grid(div_up(a.block*c.H, 256)), 256,
+                       {cb.anchor, cb.embed, {}, mask, s.x},
+                       {a.block, c.H, cb.embed.buf ? 1u : 0u, 0, a.anchor_id}, !sync);
+            }
             if (a.encode_rollback_fn) {
-                const int rc = a.encode_rollback_fn(a.target_eng, &pass, a.target_cache_desc,
-                                                    a.n_keep, a.target_start_pos);
+                const int rc = rollback(cb, a);
                 if (rc) { pass.discard(); return rc; }
-                pass.barrier();
             }
             if (sync) append(cb, a); // The final ring write includes a dispatch barrier.
             if (draft) forward(cb, a);
             if (score) propose(cb, a);
+            if (a.tree_cfg) select_tree(pass, a.tree_cfg);
             timer.mark(pass, 1);
             int rc = pass.commit_and_wait();
             if (rc) return rc;
@@ -598,6 +824,7 @@ struct GlimmerDF2Engine {
                 const size_t count = (a.block - 1)*c.top_k;
                 std::memcpy(a.cand_ids_out, ptr + s.ids.offset, count * sizeof(int32_t));
                 std::memcpy(a.scores_out, ptr + s.scores.offset, count * c.top_k * sizeof(float));
+                if (a.tree_cfg) std::memcpy(a.tree_out, ptr + s.tree.offset, 16*8*sizeof(float));
             }
             return 0;
         };
@@ -658,4 +885,71 @@ int glimmer_df2_sync_propose(GlimmerDF2Engine *eng, const GlimmerDF2Args *args) 
 }
 double glimmer_df2_last_gpu_ms(const GlimmerDF2Engine *eng) {
     return eng ? eng->timer.ms : 0.0;
+}
+
+// The Hessian couples each position only to the common slope. Eliminate the
+// 15 independent intercepts before solving for the slope (Schur complement).
+extern "C" void glimmer_df2_fit_tree(const double (*labels)[4], uint32_t count, double *theta,
+                                     const double *prior, const double *precision) {
+    using Vec = std::array<double, 16>;
+    auto loss = [&](const double *x) {
+        double sum = 0;
+        for (uint32_t j = 0; j < 16; ++j) {
+            double d = x[j] - prior[j];
+            sum += .5 * precision[j] * d * d;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &r = labels[i]; // offset index, logit(q), accepted, cap
+            double z = x[0] * r[1] + x[uint32_t(r[0])];
+            double e = std::exp(-std::abs(z));
+            double p = z < 0 ? e / (1 + e) : 1 / (1 + e);
+            if (r[3] < 1 && p >= r[3]) {
+                double cap = std::clamp(r[3], 1e-6, 1 - 1e-6);
+                sum -= std::log(r[2] ? cap : 1 - cap);
+            } else {
+                sum += std::log1p(e) + std::max(0., r[2] ? -z : z);
+            }
+        }
+        return sum;
+    };
+    double current = loss(theta);
+    for (int iter = 0; iter < 16; ++iter) {
+        Vec diag, cross{}, grad, step, trial;
+        for (uint32_t j = 0; j < 16; ++j) {
+            diag[j] = precision[j];
+            grad[j] = precision[j] * (theta[j] - prior[j]);
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &r = labels[i];
+            uint32_t j = uint32_t(r[0]);
+            double p = 1 / (1 + std::exp(-theta[0] * r[1] - theta[j]));
+            if (r[3] < 1 && p >= r[3]) continue;
+            double w = p * (1 - p), d = p - r[2];
+            diag[0] += w * r[1] * r[1];
+            diag[j] += w;
+            cross[j] += w * r[1];
+            grad[0] += d * r[1];
+            grad[j] += d;
+        }
+        for (unsigned j = 1; j < 16; ++j) {
+            diag[0] -= cross[j] * cross[j] / diag[j];
+            grad[0] -= cross[j] * grad[j] / diag[j];
+        }
+        step[0] = grad[0] / diag[0];
+        double largest = std::abs(step[0]);
+        for (unsigned j = 1; j < 16; ++j) {
+            step[j] = (grad[j] - cross[j] * step[0]) / diag[j];
+            largest = std::max(largest, std::abs(step[j]));
+        }
+        for (double scale = 1;; scale *= .5) {
+            if (scale * largest <= 1e-8) return;
+            for (unsigned j = 0; j < 16; ++j) trial[j] = theta[j] - scale * step[j];
+            double value = loss(trial.data());
+            if (value <= current) {
+                std::copy(trial.begin(), trial.end(), theta);
+                current = value;
+                break;
+            }
+        }
+    }
 }

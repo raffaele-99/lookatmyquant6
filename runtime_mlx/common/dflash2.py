@@ -24,7 +24,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .metal_ops import HIGH_RAM_BYTES, apple_silicon_memory_bytes
+from .metal_ops import apple_silicon_memory_bytes
 from .native_metal import (
     NATIVE_METAL_DIR,
     LamqPtrView,
@@ -57,6 +57,66 @@ GLIMMER_VERIFY_COST_PROFILE = VerifyCostProfile(
 GLIMMER_CYCLE_COST_MS = np.asarray(_GLIMMER_VERIFY_MS) + GLIMMER_VERIFY_COST_PROFILE.draft_ms
 
 
+def glimmer_context_marginal_ms(ctx_len: int, kv_mode: str = "q4_0") -> float:
+    """Prior for one additional target row. Only global attention scales with context."""
+    # Q4 adds about 5 ms per row at 256K. Wider caches stream more bytes.
+    scale = {"q8_0": 1.5, "bf16": 2.5}.get(kv_mode, 1.0)
+    return min(25.0, 0.5 + 5.0 * scale * max(0, ctx_len) / 262144)
+
+
+def _glimmer_slope(policy: DinkelbachStoppingPolicy, kv_mode: str = "q4_0") -> float:
+    """Regress the bucket EMAs against width with one row of prior information."""
+    prior = glimmer_context_marginal_ms(policy.ctx_len, kv_mode)
+    ms = policy._verify_ms_by_t
+    if len(ms) < 2:
+        return prior
+    weights = {t: min(4, policy._verify_n_by_t.get(t, 1)) for t in ms}
+    centre = sum(w * t for t, w in weights.items()) / sum(weights.values())
+    variance, covariance = 1.0, prior
+    for t, w in weights.items():
+        dx = t - centre
+        variance += w * dx * dx
+        covariance += w * dx * ms[t]
+    return min(25.0, max(0.25, covariance / variance))
+
+
+class GlimmerDFlash2Policy(DinkelbachStoppingPolicy):
+    """Price a parallel proposal once, independently of its verification width."""
+
+    def __init__(self, *, kv_mode: str = "q4_0", cost_profile: VerifyCostProfile = GLIMMER_VERIFY_COST_PROFILE,
+                 **kwargs: Any) -> None:
+        super().__init__(cost_profile=cost_profile, **kwargs)
+        self.kv_mode = kv_mode
+        self._ema_parallel_draft_ms = self._ema_draft_ms
+        self._fit_verify_cost()
+
+    @property
+    def parallel_draft_ms(self) -> float:
+        return self._ema_parallel_draft_ms
+
+    def record_cycle(self, verify_t: int, emitted: int, cycle_ms: float, verify_ms: float,
+                     draft_steps: int, draft_ms: float, *, ctx_len: int | None = None, **kwargs) -> None:
+        self.ctx_len = self.ctx_len + emitted if ctx_len is None else ctx_len
+        # Preserve the number of trials for acceptance statistics. Disable the serial draft EMA.
+        super().record_cycle(verify_t, emitted, cycle_ms, verify_ms, draft_steps, 0.0, **kwargs)
+        if draft_steps and draft_ms > 0:
+            old = self._ema_parallel_draft_ms
+            self._ema_parallel_draft_ms = 0.8 * old + 0.2 * min(draft_ms, 3 * old)
+            self._ema_draft_ms = self._ema_parallel_draft_ms
+        if self._samples == 1 or not kwargs.get("update_verify_bucket", True) or not verify_ms:
+            self._fit_verify_cost()
+
+    def _fit_verify_cost(self) -> None:
+        self._verify_slope = _glimmer_slope(self, self.kv_mode)
+
+    def marginal_verify_ms(self, next_t: int) -> float:
+        # Preserve narrow-batch launch increments without multiplying them by the KV cost.
+        slope = self._verify_slope
+        if self.cost_profile is not None and len(self._verify_ms_by_t) < 2:
+            slope += self.cost_profile.row_cost(next_t) - self.cost_profile.marginal_ms
+        return min(25.0, max(0.25, slope))
+
+
 def _grown_capacity(current: int, needed: int, *, step: int = 256) -> int:
     if needed <= current:
         return current
@@ -73,6 +133,17 @@ def _pad_capacity(buf: mx.array, axis: int, new_cap: int) -> mx.array:
     pad_shape = list(buf.shape)
     pad_shape[axis] = new_cap - cur
     return mx.concatenate([buf, mx.zeros(tuple(pad_shape), dtype=buf.dtype)], axis=axis)
+
+
+def _serial_policy_block_ms(policy: DinkelbachStoppingPolicy) -> float:
+    """Undo the serial EMA's mixing of a block prior and per-step observations."""
+    counts = policy._verify_n_by_t
+    steps = (sum((t - 1) * n for t, n in counts.items()) / sum(counts.values())
+             if counts else policy.max_steps)
+    steps = max(1.0, steps)
+    prior = policy.cost_profile.draft_ms if policy.cost_profile else 2.5
+    w0 = 0.8 ** policy._samples
+    return max(0.0, prior * w0 * (1.0 - steps) + policy._ema_draft_ms * steps)
 
 
 def _verify_cost_profile(
@@ -101,24 +172,38 @@ def _verify_cost_profile(
     # T includes the anchor. Use live prices at measured widths and integrate the
     # marginal cost from the nearest measured width for each unobserved width.
     measured = policy._verify_ms_by_t
+    contextual = False
+    if isinstance(policy, GlimmerDFlash2Policy):
+        draft = policy.parallel_draft_ms
+        slope = policy._verify_slope
+    else:
+        draft = _serial_policy_block_ms(policy)
+        slope = _glimmer_slope(policy)
+        contextual = (policy.cost_profile == GLIMMER_VERIFY_COST_PROFILE
+                      or policy.ctx_len > 8192 or slope > 0.9)
+
     if not measured:
         if policy.cost_profile is None:
             return base[:gamma]
-        return base[:gamma] + policy._ema_draft_ms - policy.cost_profile.draft_ms
+        cost = base[:gamma] + draft - policy.cost_profile.draft_ms
+        if policy.cost_profile == GLIMMER_VERIFY_COST_PROFILE:
+            premium = slope - policy.cost_profile.marginal_ms
+            cost = cost + premium * np.arange(1, gamma + 1)
+        return cost
+
+    def marginal(t: int) -> float:
+        if t in measured and t - 1 in measured:
+            return measured[t] - measured[t - 1]
+        if contextual:
+            return slope
+        return policy.marginal_verify_ms(t) or 0.0
+
     widths = np.arange(2, gamma + 2)
-    delta = [
-        measured[t] - measured[t - 1] if t in measured and t - 1 in measured
-        else policy.marginal_verify_ms(t) or 0.0
-        for t in range(2, max(gamma + 1, max(measured)) + 1)
-    ]
+    delta = [marginal(t) for t in range(2, max(gamma + 1, max(measured)) + 1)]
     curve = np.cumsum([0.0, 0.0, *delta])
     nearest = np.array([min(measured, key=lambda w: abs(t - w)) for t in widths])
     verify = np.array([measured[w] for w in nearest]) + curve[widths] - curve[nearest]
-    # record_cycle reports draft cost per proposal. A parallel pass pays it once
-    # for the observed block, not again for each additional target row.
-    counts = policy._verify_n_by_t
-    steps = sum((t - 1) * n for t, n in counts.items()) / max(1, sum(counts.values()))
-    return np.maximum(verify, 0.5) + policy._ema_draft_ms * max(1.0, steps)
+    return np.maximum(verify, 0.5) + draft
 
 
 def _select_optimal_verify_len(
@@ -391,20 +476,22 @@ def _grouped_conv_2tap(
     base_kernel: mx.array,
     num_groups: int,
     group_size: int,
+    residual: mx.array | None = None,
 ) -> mx.array:
     """2-tap token-conditioned grouped causal convolution within one draft block."""
     b, t, h = x.shape
-    blocks = x.reshape(b, t, num_groups, group_size)
-    base = base_kernel.reshape(1, 1, 2, num_groups, group_size)
+    blocks = x.astype(mx.float32).reshape(b, t, num_groups, group_size)
+    base = base_kernel.astype(mx.float32).reshape(1, 1, 2, num_groups, group_size)
     coeff = base + delta[..., None]
     out = coeff[:, :, 0] * blocks
     if t > 1:
         shifted = mx.concatenate(
-            [mx.zeros((b, 1, num_groups, group_size), dtype=x.dtype), blocks[:, :-1]],
+            [mx.zeros_like(blocks[:, :1]), blocks[:, :-1]],
             axis=1,
         )
         out = out + coeff[:, :, 1] * shifted
-    return out.reshape(b, t, h)
+    out = out.reshape(b, t, h)
+    return (out if residual is None else out + residual).astype(x.dtype)
 
 
 def _grouped_conv(
@@ -414,21 +501,23 @@ def _grouped_conv(
     taps: int,
     num_groups: int,
     group_size: int,
+    residual: mx.array | None = None,
 ) -> mx.array:
     if taps == 2:
-        return _grouped_conv_2tap(x, delta, base_kernel, num_groups, group_size)
+        return _grouped_conv_2tap(x, delta, base_kernel, num_groups, group_size, residual)
     b, t, h = x.shape
-    blocks = x.reshape(b, t, num_groups, group_size)
-    base = base_kernel.reshape(1, 1, taps, num_groups, group_size)
+    blocks = x.astype(mx.float32).reshape(b, t, num_groups, group_size)
+    base = base_kernel.astype(mx.float32).reshape(1, 1, taps, num_groups, group_size)
     coeff = base + delta[..., None]
     out = coeff[:, :, 0] * blocks
     for tap in range(1, min(taps, t)):
         shifted = mx.concatenate(
-            [mx.zeros((b, tap, num_groups, group_size), dtype=x.dtype), blocks[:, :-tap]],
+            [mx.zeros_like(blocks[:, :tap]), blocks[:, :-tap]],
             axis=1,
         )
         out = out + coeff[:, :, tap] * shifted
-    return out.reshape(b, t, h)
+    out = out.reshape(b, t, h)
+    return (out if residual is None else out + residual).astype(x.dtype)
 
 
 @mx.compile
@@ -439,8 +528,7 @@ def _swiglu_split(gate_up: mx.array, inter: int) -> mx.array:
 def _resolve_codebook_bits(selector_rank: int, codebook_bits: int | None = None) -> int:
     """Resolve Markov codebook precision: `0` (mmap), `4` (Q4 GPU), `8` (Q8 GPU), or `16` (BF16 GPU)."""
     if codebook_bits is None:
-        mem = apple_silicon_memory_bytes()
-        bits = 8 if mem >= HIGH_RAM_BYTES else 4
+        bits = 16 if apple_silicon_memory_bytes() >= (20 << 30) else 4
     else:
         bits = int(codebook_bits)
         if bits not in (0, 4, 8, 16):
@@ -722,6 +810,58 @@ class DraftShortlist:
         """Return a zero-copy `LamqPtrView` of `token_ids` (int32) for native Metal kernels."""
         mx.eval(self.token_ids)
         return mx_ptr_view(self.token_ids)
+
+
+class TieredVocabTracker:
+    """Keep a session-local shortlist supplement and count down bursts in tokens, not cycles."""
+
+    def __init__(self, shortlist: DraftShortlist, *, max_oov: int = 512, window: int = 6) -> None:
+        if not 0 <= max_oov <= 512 or window < 0:
+            raise ValueError("Expected 0..512 extra rows and a non-negative vocabulary window")
+        self.window = window
+        self._remaining = 0
+        self._present = np.zeros(shortlist.vocab_size, dtype=np.bool_)
+        self._present[np.asarray(shortlist.token_ids, dtype=np.int32)] = True
+        self._extra = np.empty(max_oov, dtype=np.int32)
+        self._count = self._next = 0
+
+    @property
+    def extra_oov_ids(self) -> np.ndarray:
+        return self._extra[:self._count]
+
+    def observe_prompt(self, prompt_ids: Sequence[int]) -> None:
+        ids = np.asarray(prompt_ids, dtype=np.int32)
+        # Bulk-promote the most recent distinct prompt identifiers outside the rolling window.
+        split = max(0, len(ids) - self.window)
+        prefix = ids[:split]
+        missing = prefix[~self._present[prefix]]
+        if missing.size and self._extra.size:
+            _, recent = np.unique(missing[::-1], return_index=True)
+            for token in missing[::-1][np.sort(recent)[:self._extra.size][::-1]]:
+                self._promote(token)
+        self.observe_tokens(ids[split:])
+
+    def _promote(self, token: int) -> None:
+        if not self._extra.size:
+            return
+        if self._count == self._extra.size:
+            self._present[self._extra[self._next]] = False
+        else:
+            self._count += 1
+        self._extra[self._next] = token
+        self._present[token] = True
+        self._next = (self._next + 1) % self._extra.size
+
+    def observe_tokens(self, tokens: Sequence[int]) -> None:
+        for token in tokens:
+            if not self._present[token]:
+                self._remaining = self.window
+                self._promote(token)
+            elif self._remaining:
+                self._remaining -= 1
+
+    def select_tier(self, anchor_id: int) -> int:
+        return int(self._remaining > 0 or not self._present[anchor_id])
 
 
 def _partition_bucket_counts(total: int, num_buckets: int) -> tuple[int, ...]:
@@ -1040,7 +1180,7 @@ _LookupCandidate = tuple[int, int, list[int]] | tuple[int, int, list[int], float
 def _lookup_gate(
     ids: np.ndarray, probs: np.ndarray, short_cand: Sequence[int] | None,
     short_gate_prob: float, lookup_cands: Sequence[_LookupCandidate] | None,
-    meta: dict[str, Any], *, allow_hedge: bool,
+    meta: dict[str, Any],
 ) -> list[int]:
     """Gate exact suffixes on the untruncated first Markov row, before any random draw."""
     candidates = lookup_cands or ([(0, 0, short_cand, short_gate_prob)] if short_cand else [])
@@ -1058,9 +1198,7 @@ def _lookup_gate(
         if p <= best or p < (threshold[0] if threshold else short_gate_prob):
             continue
         best, chosen = p, list(span)
-        hedge = allow_hedge and col != int(np.argmax(probs))
-        meta.update(short_accepted=not hedge, short_rejected=False, chosen_mlen=int(mlen),
-                    chosen_ep=int(end), hedge=hedge)
+        meta.update(short_accepted=True, short_rejected=False, chosen_mlen=int(mlen), chosen_ep=int(end))
     return chosen
 
 
@@ -1079,133 +1217,352 @@ def _draw_column(probs: np.ndarray, u: float) -> tuple[int, float]:
     return col, (r - left) / probs[col]
 
 
-def _tree_shape(
-    probs: np.ndarray, limit: int, *, children: int, adaptive: bool, min_k: int, alpha: float,
-    policy: DinkelbachStoppingPolicy | None, cost_profile_ms: Sequence[float] | np.ndarray | None,
-    is_split: bool,
-) -> np.ndarray:
-    """Budget children per depth by their estimated joint probability of acceptance."""
-    ranked = np.sort(probs, axis=1)[:, ::-1][:, :children] ** alpha
-    prefix = np.r_[1.0, np.cumprod(ranked[:-1, 0])]
-    gains = (prefix[:, None] * ranked).ravel()
-    # A sibling never precedes its primary. Stable ordering also preserves this for ties.
-    order = np.argsort(-gains, kind="stable")[:limit]
-    if adaptive and len(order) > min_k:
-        costs = _verify_cost_profile(len(order), is_split=is_split, cost_profile_ms=cost_profile_ms, policy=policy)
-        order = order[:_optimal_width(gains[order], costs, min_k)]
-    return np.bincount(order // children)
+def _logit(q: float) -> float:
+    q = max(1e-6, min(1 - 1e-6, q))
+    return math.log(q / (1 - q))
+
+
+def _estimate(theta: np.ndarray, q: float, pos: int) -> float:
+    z = theta[0] * _logit(q) + theta[1 + pos]
+    return 1 / (1 + math.exp(-max(-80., z)))
+
+
+class OnlineTreeCalibrator:
+    """Fit one logit slope and 15 position offsets for each verification mode."""
+
+    # A small prior sample prevents a single match from monopolising the tree.
+    _chain_prior = np.array([[.72, .32, .09, .24], [.83, .46, .22, .42],
+                             [.91, .65, .43, .62], [.97, .84, .69, .83]])
+    _prior = np.r_[1., np.full(15, -.25)]
+    _precision = np.r_[4., np.full(15, 2.)]
+
+    def __init__(self) -> None:
+        self.theta = np.tile(self._prior, (2, 1))
+        self._labels = np.empty((2, 512, 4))
+        self._count = [0, 0]
+        self._cycles = [0, 0]
+        self._hits = np.tile(4 * self._chain_prior, (2, 1, 1))
+        self._trials = np.full((2, 4, 4), 4.)
+
+    @staticmethod
+    def _bucket(length: int) -> int:
+        return int(length >= 5) + int(length >= 8) + int(length >= 12)
+
+    def chain_rates(self, match_len: int, *, sampling: bool = False) -> np.ndarray:
+        """Price the next 15 chain tokens by match length and draft agreement."""
+        mode = int(sampling)
+        rates = self._hits[mode] / self._trials[mode]
+        return rates[[self._bucket(match_len + i) for i in range(15)]]
+
+    def predict(self, q: float, pos: int, *, cap: float = 1., sampling: bool = False) -> float:
+        return min(cap, _estimate(self.theta[int(sampling)], q, min(pos, 14)))
+
+    def observe(self, labels: Sequence[tuple[int, float, bool, float]], *, sampling: bool = False) -> None:
+        """Record (position, proposal probability, accepted, sibling cap) for one cycle."""
+        mode = int(sampling)
+        count = self._count[mode]
+        for pos, q, accepted, cap in labels:
+            if not (0 <= pos < 15 and 0 <= q <= 1 and 0 <= cap <= 1):
+                raise ValueError("Invalid tree edge label")
+            self._labels[mode, count % 512] = (pos + 1, _logit(q), accepted, cap)
+            count += 1
+        self._count[mode] = count
+        self._cycles[mode] += 1
+        if count and not self._cycles[mode] % 8:
+            self.fit(sampling=sampling)
+
+    def observe_tree(self, tree: SpecTree, path: Sequence[int], produced: Sequence[int],
+                     meta: dict[str, Any], *, sampling: bool = False) -> None:
+        """Only visited parents have an observed target selection."""
+        edges = meta.get("tree_edges")
+        if not edges:
+            return
+        labels = []
+        for depth, (parent, chosen) in enumerate(zip(path, produced)):
+            for node in tree.children[parent]:
+                q, cap, agreement = edges[node]
+                hit = tree.tokens[node] == chosen
+                if q >= 0:
+                    labels.append((depth, q, hit, cap))
+                if agreement >= 0:
+                    key = int(sampling), self._bucket(meta["chosen_mlen"] + depth), agreement
+                    self._trials[key] += 1
+                    self._hits[key] += hit
+        self.observe(labels, sampling=sampling)
+
+    def fit(self, *, sampling: bool = False) -> None:
+        """Damped Newton updates on the most recent 512 edges."""
+        mode = int(sampling)
+        labels = self._labels[mode, :self._count[mode]]
+        theta = self.theta[mode]
+        # Reuse the native library only if already loaded by the drafter.
+        lib = _df2_native_lib() if _df2_native_lib.cache_info().currsize else None
+        if lib is not None:
+            lib.glimmer_df2_fit_tree(labels.ctypes.data, len(labels), theta.ctypes.data,
+                                     self._prior.ctypes.data, self._precision.ctypes.data)
+            return
+        offsets, features, targets, caps = labels.T
+        idx = offsets.astype(np.intp)
+        cap_z = np.clip(caps, 1e-6, 1 - 1e-6)
+        cap_z = np.where(caps == 1, np.inf, np.log(cap_z / (1 - cap_z)))
+
+        def objective(x: np.ndarray) -> float:
+            z = np.minimum(x[0] * features + x[idx], cap_z)
+            penalty = self._precision @ (x - self._prior)**2
+            return np.logaddexp(0., z * (1 - 2 * targets)).sum() + .5 * penalty
+
+        value = objective(theta)
+        for _ in range(16):
+            z = theta[0] * features + theta[idx]
+            p = 1. / (1. + np.exp(-z))
+            active = z < cap_z
+            residual = (p - targets) * active
+            weight = p * (1 - p) * active
+            grad = np.bincount(idx, residual, minlength=16) + self._precision * (theta - self._prior)
+            grad[0] += features @ residual
+            h = np.diag(np.bincount(idx, weight, minlength=16) + self._precision)
+            cross = np.bincount(idx, weight * features, minlength=16)
+            h[1:, 0] = h[0, 1:] = cross[1:]
+            h[0, 0] += (features * features) @ weight
+            step = np.linalg.solve(h, grad)
+            while np.max(np.abs(step)) > 1e-8:
+                trial = theta - step
+                loss = objective(trial)
+                if loss <= value:
+                    theta[:] = trial
+                    value = loss
+                    break
+                step *= .5
+            else:
+                break
 
 
 @dataclass
-class _DraftPath:
-    ids: list[int]
-    q_rows: np.ndarray | None
-    alternatives: list[list[int]]
+class _TreePlan:
+    """Distribution-independent inputs shared by the CPU and Metal priority queues."""
 
-    def tree(self, anchor_id: int, cand: np.ndarray, meta: dict[str, Any]) -> SpecTree:
-        tree = build_dfs_tree(anchor_id, [self.ids, *self.alternatives])
-        order = {node: list(ch) for node, ch in enumerate(tree.children) if ch}
-        q_by_node: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        det = set(range(1, tree.size)) if meta["short_accepted"] or meta["hedge"] else set()
-        # DFS sorts by subtree size, not by draw order. The stochastic child
-        # must be tested before a deterministic hedge, even if the hedge is longer.
-        if not meta["short_accepted"]:
-            parent = 0
-            for depth, token in enumerate(self.ids):
-                children = order[parent]
-                primary = next(c for c in children if tree.tokens[c] == token)
-                children.remove(primary)
-                children.insert(0, primary)
-                det.discard(primary)
-                if self.q_rows is not None:
-                    q_by_node[parent] = (cand[depth], self.q_rows[depth])
-                parent = primary
-        meta.update(tree_q_by_node=q_by_node, tree_child_order=order, tree_det_nodes=det)
-        return tree
+    limit: int
+    minimum: int
+    costs: np.ndarray
+    theta: np.ndarray
+    rates: np.ndarray
+    chain: list[int]
+    stops: tuple[int, ...]
+    short_gate_prob: float | None
+
+    def metal_io(self, positions: int, k: int) -> tuple[np.ndarray, np.ndarray]:
+        # LamqDf2TreeCfg, exactly 128 words. One output row per node including the root.
+        cfg = np.zeros(128, np.uint32)
+        cfg[:6] = positions, k, self.limit, self.minimum, len(self.chain), len(self.stops)
+        values = cfg.view(np.float32)
+        values[6:22] = self.theta
+        values[22:82] = self.rates.ravel()
+        values[82:82 + self.limit] = self.costs
+        cfg[97:97 + len(self.chain)] = self.chain
+        cfg[112:112 + len(self.stops)] = self.stops
+        return cfg, np.zeros((16, 8), np.float32)
 
 
-def _greedy_markov_tree(
-    cand: np.ndarray,
-    scores: np.ndarray,
-    limit: int,
-    *,
-    adaptive: bool,
-    min_k: int,
-    alpha: float,
-    policy: DinkelbachStoppingPolicy | None,
-    cost_profile_ms: Sequence[float] | np.ndarray | None,
-    is_split: bool,
-) -> tuple[list[int], list[list[int]], float]:
-    """Expand a multi-depth best-first greedy Markov tree within `limit` draft nodes."""
+def _tree_plan(
+    calibrator: OnlineTreeCalibrator, meta: dict[str, Any], *, max_nodes: int, adaptive: bool,
+    sampling: bool, min_k: int, is_split: bool, cost_profile_ms: Sequence[float] | np.ndarray | None,
+    policy: DinkelbachStoppingPolicy | None, stop_ids: Sequence[int],
+    lookup_cands: Sequence[_LookupCandidate] | None, short_cand: Sequence[int] | None, short_gate_prob: float,
+) -> _TreePlan:
+    limit = min(15, max(0, max_nodes - 1))
+    minimum = min(limit, max(1, min_k)) if adaptive else limit
+    costs = (_verify_cost_profile(limit, is_split=is_split, cost_profile_ms=cost_profile_ms, policy=policy)
+             if minimum < limit else np.ones(limit))
+    # propose_multi returns distinct roots, longest and most recent first.
+    mlen, ep, span = lookup_cands[0][:3] if lookup_cands else (0, 0, short_cand or ())
+    chain = list(span[:limit])
+    meta.update(chosen_ep=int(ep), chosen_mlen=int(mlen), chain_ids=chain, graft=False, graft_checked=False)
+    gate = short_gate_prob if chain and not lookup_cands else None
+    return _TreePlan(limit, minimum, costs, calibrator.theta[int(sampling)],
+                     calibrator.chain_rates(mlen, sampling=sampling), chain, tuple(stop_ids), gate)
+
+
+def _finish_tree(
+    anchor: int, rows: list[list[float]], meta: dict[str, Any],
+    q_rows: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+) -> SpecTree:
+    """Convert priority order to DFS without changing the verification order of siblings."""
+    children = [[] for _ in rows]
+    for i, row in enumerate(rows[1:], 1):
+        children[int(row[0])].append(i)
+    order, masks, parents, tokens = [], [], [], []
+    max_stack = 1
+
+    def visit(i: int, parent: int, mask: int, stack: int) -> None:
+        nonlocal max_stack
+        max_stack = max(max_stack, stack)
+        mask |= 1 << len(order)
+        parents.append(parent)
+        masks.append(mask)
+        tokens.append(anchor if i == 0 else int(rows[i][1]))
+        parent = len(order)
+        order.append(i)
+        for child in children[i]:
+            visit(child, parent, mask, stack + (child != children[i][-1]))
+
+    visit(0, -1, 0, 0)
+    remap = {old: new for new, old in enumerate(order)}
+    ch = tuple(tuple(remap[j] for j in children[i]) for i in order)
+    tree = SpecTree(tuple(tokens), tuple(parents), tuple(map(len, ch)), ch, tuple(masks), max_stack)
+    # A deterministic hedge must follow the stochastic draws, not precede them.
+    edges = [(rows[i][3], rows[i][4], int(rows[i][5])) for i in order]
+    det = {i for i in range(1, len(edges)) if edges[i][0] < 0}
+    tests = {p: list(cs) for p, cs in enumerate(ch) if cs}
+    if meta["chain_ids"]:
+        for cs in tests.values():
+            if len(cs) > 1:
+                cs.sort(key=(det.__contains__ if q_rows is not None else lambda j: -edges[j][0]))
+    primary = []
+    i = 0
+    while i in tests:
+        i = tests[i][0]
+        primary.append(tokens[i])
+    chain = meta["chain_ids"]
+    meta.update(tree_edges=edges, tree_det_nodes=det, tree_child_order=tests,
+                tree_q_by_node={remap[p]: pair for p, pair in (q_rows or {}).items()},
+                draft_ids=primary, step0_conf=rows[0][2],
+                hedge=bool(chain and primary and primary[0] != chain[0]))
+    return tree
+
+
+def _calibrated_markov_tree(
+    cand: np.ndarray, scores: np.ndarray, anchor: int, plan: _TreePlan, meta: dict[str, Any], *,
+    sampling: bool = False, temp: float = 0., top_p: float = 1., top_k: int = 0,
+    u_draws: np.ndarray | None = None, lookup: Any = None, calibrator: OnlineTreeCalibrator,
+    metal_rows: np.ndarray | None = None,
+) -> SpecTree:
+    """Grow the joint-probability frontier. A matched chain and draft share one edge."""
+    if not len(cand) or not plan.limit:
+        meta.update(draft_ids=[], tree_edges=[], step0_conf=0.)
+        return build_dfs_tree(anchor, [])
+    if metal_rows is not None:
+        first, conf = int(metal_rows[0, 1]), float(metal_rows[0, 2])
+    else:
+        root = _probabilities(scores[0, 0], 1.)
+        first, conf = int(cand[0, root.argmax()]), float(root.max())
+        # Only legacy explicit short candidates use a hard gate.
+        if plan.short_gate_prob is not None:
+            if not _lookup_gate(cand[0], root, plan.chain, plan.short_gate_prob, None, meta):
+                plan.chain.clear()
+    # The graft query needs a token from this cycle. Only a hit needs a CPU rebuild.
+    if not plan.chain and lookup is not None and plan.limit > 1 and first not in plan.stops:
+        meta["graft_checked"] = True
+        mlen, end, span = lookup.propose_graft(first, plan.limit - 1, min_len=3)
+        if span:
+            plan.chain.extend([first, *span[:plan.limit - 1]])
+            plan.rates = calibrator.chain_rates(mlen - 1, sampling=sampling)
+            meta.update(chosen_ep=end - 1, chosen_mlen=mlen - 1, graft=True)
+            metal_rows = None
+    if metal_rows is not None:
+        return _finish_tree(anchor, metal_rows[:int(metal_rows[0, 0])].tolist(), meta)
+
+    # Fix the budget before the first draw. Pruning in retrospect would bias Q.
+    if sampling and plan.minimum < plan.limit:
+        shape = _grow_tree(cand, scores, plan, conf, None)
+        plan.limit = plan.minimum = len(shape) - 1
+    draws = None
+    if sampling:
+        draws = iter(np.random.default_rng().random(plan.limit) if u_draws is None else u_draws)
+    q_rows = {} if sampling else None
+    rows = _grow_tree(cand, scores, plan, conf, draws, q_rows, temp, top_p, top_k)
+    return _finish_tree(anchor, rows, meta, q_rows)
+
+
+def _grow_tree(
+    cand: np.ndarray, scores: np.ndarray, plan: _TreePlan, confidence: float, draws: Any,
+    q_rows: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    temp: float = 0., top_p: float = 1., top_k: int = 0,
+) -> list[list[float]]:
     gamma, k = cand.shape
-    max_children = min(4, k)
-    root_probs = _probabilities(scores[0, 0], 1.0)
-    step0_conf = float(root_probs.max())
+    # parent, token, joint estimate, raw q, cap, chain agreement, depth, candidate column
+    rows = [[0, 0, confidence, -1, 1., -1, 0, 0]]
+    frontier = []
+    pending = {}
+    sampling = draws is not None
 
-    # Each entry: (gain, -depth, -rank, parent_idx, depth, col, token)
-    frontier: list[tuple[float, int, int, int, int, int, int]] = []
+    def push(parent: int, depth: int, col: int, gain: float, q: float, cap: float,
+             agreement: int = -1, rank: int = 0) -> None:
+        tok = plan.chain[depth] if agreement >= 0 else int(cand[depth, col])
+        row = [parent, tok, gain, q, cap, agreement, depth + 1, col]
+        frontier.append((gain, row, rank))
 
-    def push_children(parent_idx: int, parent_joint: float, depth: int, parent_col: int) -> None:
-        if depth >= gamma:
+    def expand(parent: int, depth: int, prev: int, joint: float, on_chain: bool) -> None:
+        chained = on_chain and depth < len(plan.chain)
+        token, agreement, rate = -1, -1, 0.
+        if chained:
+            token = plan.chain[depth]
+            if depth >= gamma:
+                agreement = 3
+            elif token == cand[depth, 0]:
+                agreement = 0
+            else:
+                agreement = 1 if token in cand[depth] else 2
+            rate = plan.rates[depth, agreement]
+        if depth >= gamma or prev < 0:
+            if chained:
+                push(parent, depth, -1, joint * rate, -1., 1., agreement)
             return
-        probs = root_probs if depth == 0 else _probabilities(scores[depth, parent_col], 1.0)
-        order = np.argsort(-probs, kind="stable")[:max_children]
-        seen_toks: set[int] = set()
-        for rank, col in enumerate(order):
-            c = int(col)
-            tok = int(cand[depth, c])
-            if tok in seen_toks:
-                continue
-            seen_toks.add(tok)
-            gain = parent_joint * (max(float(probs[c]), 1e-6) ** alpha)
-            frontier.append((gain, -depth, -rank, parent_idx, depth, c, tok))
 
-    push_children(0, 1.0, 0, 0)
-    # node_info[i] = (parent_idx, tok, gain) for node i >= 1 (0 is root)
-    nodes: list[tuple[int, int, float]] = [(-1, -1, 1.0)]
-    for _ in range(limit):
-        if not frontier:
-            break
-        best_i = max(range(len(frontier)), key=frontier.__getitem__)
-        gain, _, _, par, depth, col, tok = frontier.pop(best_i)
-        nid = len(nodes)
-        nodes.append((par, tok, gain))
-        push_children(nid, gain, depth + 1, col)
+        probs = _probabilities(scores[depth, prev], temp if sampling else 1.)
+        if sampling:
+            probs = _apply_nucleus_topk_np(probs, top_p=top_p, top_k=top_k)
+            pending[parent] = (probs, probs.copy(), joint)
+        left = 1 - rate
+        # Sample one stochastic child before a hedge. Otherwise queue sibling
+        # draws without replacement. No ticket's priority depends on its draw.
+        children = 1 if sampling and chained else min(k, 4)
+        for rank, idx in enumerate(np.argsort(-probs, kind="stable")[:children]):
+            q = float(probs[idx])
+            if q <= 0:
+                break
+            joins = chained and (sampling or cand[depth, idx] == token)
+            cap = left + rate if joins else left
+            estimate = min(_estimate(plan.theta, q, depth), cap)
+            if joins:
+                estimate = max(estimate, rate)
+            push(parent, depth, int(idx), joint * estimate, q, cap, agreement if joins else -1, rank)
+            left = cap - estimate
+            if joins:
+                chained = False
+        if chained:
+            push(parent, depth, -1, joint * rate, -1., 1., agreement)
 
-    selected = len(nodes) - 1
-    if adaptive and selected > min_k:
-        gains = np.array([n[2] for n in nodes[1:]], dtype=np.float64)
-        costs = _verify_cost_profile(selected, is_split=is_split, cost_profile_ms=cost_profile_ms, policy=policy)
-        keep_n = _optimal_width(gains, costs, min_k)
-        nodes = nodes[: keep_n + 1]
+    expand(0, 0, 0, 1., True)
+    residual = None
+    while frontier and len(rows) <= plan.limit:
+        at = max(range(len(frontier)), key=lambda i: frontier[i][0])
+        _, row, rank = frontier.pop(at)
+        parent, token, gain, q, cap, agreement, depth, col = row
+        if sampling and q >= 0:
+            probs, remaining, joint = pending[parent]
+            u = next(draws, residual)
+            if u is None:
+                raise ValueError("A sampled proposal requires a uniform draw")
+            col, residual = _draw_column(remaining / remaining.sum(), u)
+            remaining[col] = 0
+            token = int(cand[depth - 1, col])
+            q_rows[parent] = cand[depth - 1], probs
+            if agreement >= 0 and token != plan.chain[depth - 1]:
+                rate = plan.rates[depth - 1, agreement]
+                push(parent, depth - 1, -1, joint * rate, -1., 1., agreement)
+                cap, agreement = 1. - rate, -1
+                gain = min(gain, joint * cap)
+            row = [parent, token, gain, float(probs[col]), cap, agreement, depth, col]
+        rows.append(row)
+        # Siblings are alternate draws, not additional samples from the main path.
+        if depth < plan.limit and token not in plan.stops and not (sampling and rank):
+            expand(len(rows) - 1, depth, col, gain, agreement >= 0)
 
-    children: list[list[int]] = [[] for _ in range(len(nodes))]
-    for nid in range(1, len(nodes)):
-        children[nodes[nid][0]].append(nid)
-
-    # Primary chain follows the highest-gain child at each step from root.
-    primary_nodes: list[int] = []
-    cur = 0
-    while children[cur]:
-        nxt = children[cur][0]
-        primary_nodes.append(nxt)
-        cur = nxt
-    ids = [nodes[nid][1] for nid in primary_nodes]
-
-    # Emit every non-primary leaf path; build_dfs_tree merges shared prefixes cleanly.
-    primary_leaf = primary_nodes[-1] if primary_nodes else 0
-    alternatives: list[list[int]] = []
-    for nid in range(1, len(nodes)):
-        if children[nid] or nid == primary_leaf:
-            continue
-        path: list[int] = []
-        u = nid
-        while u > 0:
-            path.append(nodes[u][1])
-            u = nodes[u][0]
-        path.reverse()
-        alternatives.append(path)
-    return ids, alternatives, step0_conf
+    if len(rows) - 1 > plan.minimum:
+        gains = np.asarray([r[2] for r in rows[1:]], np.float32)
+        width = _optimal_width(gains, plan.costs[:len(gains)], plan.minimum)
+        del rows[width + 1:]
+    return rows
 
 
 def _markov_path(
@@ -1213,90 +1570,49 @@ def _markov_path(
     u_draws: np.ndarray | None, adaptive: bool, min_k: int, alpha: float, is_split: bool,
     cost_profile_ms: Sequence[float] | np.ndarray | None, policy: DinkelbachStoppingPolicy | None,
     short_cand: Sequence[int] | None, short_gate_prob: float, lookup_cands: Sequence[_LookupCandidate] | None,
-    meta: dict[str, Any], max_nodes: int | None = None,
-) -> _DraftPath:
+    meta: dict[str, Any],
+) -> tuple[list[int], np.ndarray | None]:
     gamma, k = cand.shape
-    limit = gamma if max_nodes is None else max(0, min(int(max_nodes), 16) - 1)
-    if not limit or not gamma:
+    if not gamma:
         meta.update(draft_ids=[], short_accepted=False, short_rejected=False, hedge=False, step0_conf=0.0)
-        return _DraftPath([], None, [])
-
-    # Choose width before sampling. Decisions based on future random draws
-    # would bias the distribution of a child offered for verification.
-    depth = min(gamma, limit)
+        return [], None
+    depth = gamma
     parents = np.zeros(depth, dtype=np.intp)
     for e in range(1, depth):
         parents[e] = np.argmax(scores[e - 1, parents[e - 1]])
     conf = _probabilities(scores[np.arange(depth), parents], max(temp, 1.0) if sampling else 1.0)
-    span = _lookup_gate(cand[0], conf[0], short_cand, short_gate_prob, lookup_cands, meta,
-                        allow_hedge=max_nodes is not None and limit >= 2)
-    if meta["short_accepted"]:
-        ids = span[:limit]
-        meta.update(draft_ids=ids, step0_conf=float(conf[0, np.argmax(cand[0] == ids[0])]))
-        return _DraftPath(ids, None, [])
-
-    if not sampling and max_nodes is not None and not span and k > 1:
-        ids, alternatives, step0_conf = _greedy_markov_tree(
-            cand, scores, limit, adaptive=adaptive, min_k=max(min_k, 1), alpha=alpha,
-            policy=policy, cost_profile_ms=cost_profile_ms, is_split=is_split,
-        )
-        meta.update(draft_ids=ids, step0_conf=step0_conf)
-        return _DraftPath(ids, None, alternatives)
-
-    children = min(k, top_k if top_k > 0 else k) if sampling else min(2, k)
-    counts = None
-    alternatives: list[list[int]] = []
+    span = _lookup_gate(cand[0], conf[0], short_cand, short_gate_prob, lookup_cands, meta)
     if span:
-        hedge = span[:max(1, limit // 2)]
-        alternatives.append(hedge)
-        depth = min(depth, limit - len(hedge))
-    if max_nodes is not None and not span and children > 1:
-        counts = _tree_shape(conf, limit, children=children, adaptive=adaptive, min_k=max(min_k, 1),
-                             alpha=alpha, policy=policy, cost_profile_ms=cost_profile_ms, is_split=is_split)
-        depth = len(counts)
-    elif adaptive:
+        ids = span[:depth]
+        meta.update(draft_ids=ids, step0_conf=float(conf[0, np.argmax(cand[0] == ids[0])]))
+        return ids, None
+    if adaptive:
         depth = _select_optimal_verify_len(
-            conf[:depth].max(axis=1), min_k=min_k, alpha=alpha, policy=policy,
+            conf.max(axis=1), min_k=min_k, alpha=alpha, policy=policy,
             is_split=is_split, cost_profile_ms=cost_profile_ms,
         )
-
     q_rows = None
     if sampling:
         q_rows = np.empty((depth, k), dtype=np.float64)
-        draws = (np.random.default_rng().random(gamma + limit) if u_draws is None
+        draws = (np.random.default_rng().random(depth) if u_draws is None
                  else np.asarray(u_draws, dtype=np.float64).reshape(-1))
         if draws.size < depth:
             raise ValueError("Each sampled draft step needs one uniform draw")
-        siblings = iter(draws[gamma:])
 
     ids = []
     col = 0
     for e in range(depth):
         if sampling:
             probs = _probabilities(scores[e, col], temp)
-            probs = _apply_nucleus_topk_np(probs, top_p=top_p, top_k=top_k)
-            q_rows[e] = probs
-            col, u_next = _draw_column(probs, draws[e])
+            q_rows[e] = _apply_nucleus_topk_np(probs, top_p=top_p, top_k=top_k)
+            col, _ = _draw_column(q_rows[e], draws[e])
         else:
-            probs = conf[e]
-            col = int(np.argmax(probs))
+            col = int(np.argmax(conf[e]))
         if e == 0:
             meta["step0_conf"] = float(conf[0, col])
-        if counts is not None and counts[e] > 1:
-            remaining = probs.copy()
-            alt = col
-            for _ in range(counts[e] - 1):
-                remaining[alt] = 0.0
-                if remaining.sum() <= 0:
-                    break
-                if sampling:
-                    alt, u_next = _draw_column(remaining, next(siblings, u_next))
-                else:
-                    alt = int(np.argmax(remaining))
-                alternatives.append([*ids, int(cand[e, alt])])
         ids.append(int(cand[e, col]))
     meta["draft_ids"] = ids
-    return _DraftPath(ids, q_rows, alternatives)
+    return ids, q_rows
 
 
 class DFlash2MarkovSelector:
@@ -1447,8 +1763,8 @@ class DFlash2MarkovSelector:
             anchor_row = mx.full((1, k), int(anchor_id), dtype=mx.int32)
             pred_ids = mx.concatenate([anchor_row, cand_ids[:-1]], axis=0) if gamma > 1 else anchor_row
             preds = self._gather_gpu(pred_ids, self._pred_gpu, self._pred_q)
-            inter = preds * h_sel[:, None, :]
-            trans = (inter @ keys.swapaxes(-1, -2)).astype(mx.float32)
+            inter = preds.astype(mx.float32) * h_sel[:, None, :]
+            trans = inter @ keys.astype(mx.float32).swapaxes(-1, -2)
             scores = unary_vals[:, None, :] + trans
             mx.eval(cand_ids, scores, *extra_eval)
             return np.asarray(cand_ids, dtype=np.int64), np.asarray(scores, dtype=np.float32)
@@ -1499,15 +1815,15 @@ class DFlash2MarkovSelector:
         meta_out: dict[str, Any] | None = None,
     ) -> tuple[list[int], mx.array | None, mx.array | None]:
         """Walk the Markov lattice. Return sparse Q rows only for stochastic proposals."""
-        path = _markov_path(
+        ids, q_rows = _markov_path(
             cand_np, scores_np, sampling=sampling, temp=temp, top_p=top_p, top_k=top_k, u_draws=u_draws,
             adaptive=adaptive, min_k=min_k, alpha=alpha, is_split=is_split, cost_profile_ms=cost_profile_ms,
             policy=policy, short_cand=short_cand, short_gate_prob=short_gate_prob, lookup_cands=lookup_cands,
             meta=meta_out if meta_out is not None else {},
         )
-        if path.q_rows is None:
-            return path.ids, None, None
-        return path.ids, mx.array(cand_np[:len(path.ids)], dtype=mx.int32), mx.array(path.q_rows, dtype=mx.float32)
+        if q_rows is None:
+            return ids, None, None
+        return ids, mx.array(cand_np[:len(ids)], dtype=mx.int32), mx.array(q_rows, dtype=mx.float32)
 
     def select_tree(
         self,
@@ -1523,7 +1839,7 @@ class DFlash2MarkovSelector:
         u_draws: np.ndarray | None = None,
         adaptive: bool = False,
         min_k: int = 2,
-        alpha: float = 1.4,
+        alpha: float = 1.,
         is_split: bool = False,
         cost_profile_ms: np.ndarray | Sequence[float] | None = None,
         policy: DinkelbachStoppingPolicy | None = None,
@@ -1531,16 +1847,23 @@ class DFlash2MarkovSelector:
         short_gate_prob: float = 0.25,
         lookup_cands: Sequence[_LookupCandidate] | None = None,
         meta_out: dict[str, Any] | None = None,
+        calibrator: OnlineTreeCalibrator | None = None,
+        stop_ids: Sequence[int] = (),
+        lookup: Any = None,
     ) -> SpecTree:
-        """Build a DFS tree. Save sparse Q rows and the original draw order in meta_out."""
+        """Build a calibrated tree and preserve the exact stochastic verification order."""
         meta = meta_out if meta_out is not None else {}
-        path = _markov_path(
-            cand_np, scores_np, sampling=sampling, temp=temp, top_p=top_p, top_k=top_k, u_draws=u_draws,
-            adaptive=adaptive, min_k=min_k, alpha=alpha, is_split=is_split, cost_profile_ms=cost_profile_ms,
-            policy=policy, short_cand=short_cand, short_gate_prob=short_gate_prob, lookup_cands=lookup_cands,
-            meta=meta, max_nodes=max_nodes,
+        if calibrator is None:
+            calibrator = OnlineTreeCalibrator()
+            calibrator.theta[int(sampling), 0] = alpha
+        plan = _tree_plan(calibrator, meta, max_nodes=max_nodes, sampling=sampling, adaptive=adaptive,
+                          min_k=min_k, is_split=is_split, policy=policy, cost_profile_ms=cost_profile_ms,
+                          stop_ids=stop_ids, lookup_cands=lookup_cands, short_cand=short_cand,
+                          short_gate_prob=short_gate_prob)
+        return _calibrated_markov_tree(
+            cand_np, scores_np, anchor_id, plan, meta, sampling=sampling, temp=temp, top_p=top_p,
+            top_k=top_k, u_draws=u_draws, lookup=lookup, calibrator=calibrator,
         )
-        return path.tree(anchor_id, cand_np, meta)
 
     def metal_buffers(self) -> dict[str, Any]:
         """Return zero-copy `LamqPtrView` descriptors for binding into `lamq_df2_lattice_scores_f32`."""
@@ -1791,7 +2114,7 @@ class _DFModel(ct.Structure):
                                "rank", "top_k", "vocab", "shortlist", "max_block")),
         *((k, ct.c_float) for k in ("eps", "theta", "out_mult", "softcap")),
         *((k, _DFTensor) for k in ("hidden_norm", "norm", "mask", "ids")),
-        *((k, _DFLinear) for k in ("fc", "selector", "pred", "succ", "head")),
+        *((k, _DFLinear) for k in ("fc", "selector", "pred", "succ", "head", "shortlist_head")),
         ("layer", ct.POINTER(_DFLayer)),
     ]
 
@@ -1805,7 +2128,11 @@ class _DFArgs(ct.Structure):
         ("tap_mtl_buf", _VP), ("tap_offset", ct.c_uint64), ("embed_mtl_buf", _VP), ("embed_offset", ct.c_uint64),
         ("encode_rollback_fn", _VP), ("target_eng", _VP), ("target_cache_desc", _VP),
         ("cand_ids_out", _VP), ("scores_out", _VP),
+        ("compact_target_kv", _U32), ("target_num_layers", _U32),
+        ("target_n_kv_heads", _U32), ("target_head_dim", _U32), ("target_swa_mask", ct.c_uint64),
         ("tap_rows", _U32 * 16),
+        ("vocab_tier", _U32), ("extra_count", _U32), ("extra_ids", _VP),
+        ("tree_cfg", _VP), ("tree_out", _VP),
     ]
 
 
@@ -1816,7 +2143,8 @@ def _df2_native_lib() -> ct.CDLL | None:
     path = compile_objc_dylib(
         "glimmer_df2",
         [NATIVE_METAL_DIR / "lamq_metal_core.mm", native / "glimmer_dflash2_metal.mm"],
-        headers=[NATIVE_METAL_DIR / "lamq_metal_core.h", native / "glimmer_dflash2_metal.h"],
+        headers=[NATIVE_METAL_DIR / "lamq_metal_core.h", native / "glimmer_dflash2_metal.h",
+                 native / "glimmer_metal.h"],
         include_dirs=[NATIVE_METAL_DIR],
     )
     if path is None:
@@ -1825,6 +2153,7 @@ def _df2_native_lib() -> ct.CDLL | None:
     bindings = {
         "glimmer_df2_create": ([_VP, ct.POINTER(_DFModel), ct.c_char_p, ct.c_size_t], _VP),
         "glimmer_df2_destroy": ([_VP, ct.c_int], None),
+        "glimmer_df2_fit_tree": ([_VP, _U32, _VP, _VP, _VP], None),
         "glimmer_df2_last_gpu_ms": ([_VP], ct.c_double),
         "lamq_metal_compile_source": ([_VP, ct.c_char_p, ct.c_char_p, ct.c_char_p, ct.c_size_t], ct.c_int),
         "lamq_metal_supports_metal4": ([_VP], ct.c_int),
@@ -1909,12 +2238,26 @@ def _head_parts(head: Any) -> tuple[int, int, tuple[Any, ...]] | None:
     return None
 
 
+def _vocab_tail(vocab_tier: int, extra_oov_ids: Sequence[int] | None, vocab: int) -> np.ndarray | None:
+    if vocab_tier not in (0, 1):
+        raise ValueError("Expected vocabulary tier 0 or 1")
+    if vocab_tier or extra_oov_ids is None or not len(extra_oov_ids):
+        return None
+    ids = np.ascontiguousarray(extra_oov_ids, dtype=np.int32)
+    if ids.ndim != 1 or ids.size > 512 or ids.min() < 0 or ids.max() >= vocab:
+        raise ValueError("Expected at most 512 extra vocabulary IDs")
+    return ids
+
+
 class GlimmerDFlash2NativeBridge:
     """Borrow a target Metal context or bind the standalone common context."""
 
-    def __init__(self, target: Any = None, *, target_engine: Any = None) -> None:
+    def __init__(self, target: Any = None, *, target_engine: Any = None,
+                 pack_nax_tiles: bool | None = None, pack_shortlist_head: bool | None = None) -> None:
         self.target = target
         self.engine = target_engine
+        self.pack_nax_tiles = pack_nax_tiles
+        self.pack_shortlist_head = pack_shortlist_head
         self._ctx = 0
         self._native = None
         self._lib = None
@@ -1969,6 +2312,29 @@ class GlimmerDFlash2NativeBridge:
             return _DFLinear(16, sel.vocab_size, sel.selector_rank, 0, (_DFTensor * 6)(self._tensor(arr)))
         return self._linear(getattr(sel, f"_{side}_q") or (getattr(sel, f"_{side}_gpu"),))
 
+    def _shortlist_head(self, sl: DraftShortlist, h: int, kind: int, flags: int,
+                        arrays: tuple[Any, ...], tile: bool) -> _DFLinear:
+        n = sl.shortlist_size
+        if kind == 105 and flags & 1 and n % 64 == 0 and tile:
+            # The Metal bind pass gathers both bitplanes directly into register order.
+            packed = mx.zeros((n // 32, h // 64, 13, 32), dtype=mx.uint32)
+            return _DFLinear(kind, n, h, flags | 64, (_DFTensor * 6)(self._tensor(packed)))
+
+        # Gather row metadata, but never index shared LUTs or signs.
+        rows = {17: 2, 104: 4, 105: 4}.get(kind, len(arrays))
+        selected = tuple(sl.slice_head_weights(a) if i < rows and a is not None else a
+                         for i, a in enumerate(arrays))
+        if kind in (104, 105) and flags & 1 and n % 64 == 0:
+            # Stream one contiguous 64-row tile per group, without changing bitplanes.
+            planes = (self._tensor(a.reshape(n // 64, 64, h // 64, -1).transpose(0, 2, 1, 3))
+                      for a in selected[:4])
+            return _DFLinear(kind, n, h, flags | 32, (_DFTensor * 6)(*planes))
+        if tile and kind in (4, 17):
+            w, sc, bi = selected
+            desc = (w, ZP16Scales(sc, bi)) if kind == 17 else (w, sc, bi, 4)
+            return self._linear(_NaxQ4.pack(desc))
+        return _DFLinear(kind, n, h, flags, (_DFTensor * 6)(*(self._tensor(a) for a in selected)))
+
     def _describe(self, runner: DFlash2Runner, head_parts: tuple[int, int, tuple[Any, ...]]) -> _DFModel:
         c, sel, sl = runner.config, runner.selector, runner.shortlist
         n = sl.shortlist_size if sl is not None else c.vocab_size
@@ -1978,7 +2344,10 @@ class GlimmerDFlash2NativeBridge:
                 raise ValueError("Invalid shortlist IDs")
             ids = ids.astype(mx.int32)
         self.top_k = min(c.selector_top_k, n)
-        if not runner._mappings:
+        tile = self.pack_nax_tiles if self.pack_nax_tiles is not None else runner.pack_nax_tiles
+        if tile is None:
+            tile = sel.codebook_bits != 0
+        if tile:
             runner.fc = _NaxQ4.pack(runner.fc)
         model = _DFModel(
             c.hidden_size, c.num_heads, c.num_kv_heads, c.head_dim, c.intermediate_size, c.num_layers,
@@ -1990,18 +2359,16 @@ class GlimmerDFlash2NativeBridge:
             self._table(sel, "pred"), self._table(sel, "succ"),
         )
         kind, flags, arrays = head_parts
-        # Keep mmap and full heads zero-copy. Tile only the selected rows
-        # of a resident, non-contiguous, bounded shortlist.
-        if (not runner._mappings and kind in (4, 17) and ids is not None
-                and 1024 <= n <= 65536 and n < c.vocab_size and not n % 32
-                and c.hidden_size >= 512 and not c.hidden_size % 256):
-            w, sc, bi = arrays
-            compact = ((w[ids], ZP16Scales(sc[ids], bi)) if kind == 17
-                       else (w[ids], sc[ids], bi[ids], 4))
-            model.head = self._linear(_NaxQ4.pack(compact))
-        else:
-            model.head = _DFLinear(kind, c.vocab_size, c.hidden_size, flags,
-                                   (_DFTensor * 6)(*(self._tensor(a) for a in arrays)))
+        # Keep the full head for bursts and the dynamic tail.
+        model.head = _DFLinear(kind, c.vocab_size, c.hidden_size, flags,
+                               (_DFTensor * 6)(*(self._tensor(a) for a in arrays)))
+        compact = self.pack_shortlist_head
+        if compact is None:
+            compact = runner.pack_shortlist_head
+        if compact is None:
+            compact = sel.is_gpu and n <= 65536 and apple_silicon_memory_bytes() >= (20 << 30)
+        if compact and sl is not None and n < c.vocab_size:
+            model.shortlist_head = self._shortlist_head(sl, c.hidden_size, kind, flags, arrays, tile)
         layers = (_DFLayer * c.num_layers)()
         for layer, blk in zip(layers, runner.layers):
             layer.input_ln = self._tensor(blk["input_layernorm"])
@@ -2012,7 +2379,7 @@ class GlimmerDFlash2NativeBridge:
             layer.mlp_base = self._tensor(blk.get("mlp_conv_base"))
             for key, desc in blk.items():
                 if key.endswith("_proj"):
-                    if not runner._mappings:
+                    if tile:
                         desc = blk[key] = _NaxQ4.pack(desc)
                     setattr(layer, key.removesuffix("_proj"), self._linear(desc))
         model.layer = layers
@@ -2087,6 +2454,12 @@ class GlimmerDFlash2NativeBridge:
     @property
     def can_rollback(self) -> bool:
         return bool(self._rollback and _engine_ptr(self.engine, "cache_desc_ptr"))
+
+    @property
+    def can_compact_target_kv(self) -> bool:
+        layers = getattr(self.engine, "layer_is_sliding", ())
+        return (self.can_rollback and 0 < len(layers) <= 64
+                and 4 * 16 * sum(layers) * self.engine.num_kv_heads * self.engine.head_dim <= 1 << 20)
 
     @property
     def can_read_taps(self) -> bool:
@@ -2168,15 +2541,41 @@ class GlimmerDFlash2NativeBridge:
         if rc:
             raise RuntimeError(f"glimmer_df2_{name} failed (rc={rc})")
 
-    def df2_append_kv(self, aux_hidden: mx.array | None, kv_cache: DFlash2Cache,
-                      start_pos: int, *, n_keep: int | None = None, tap_indices: Sequence[int] | None = None) -> None:
+    def _target_rollback(self, a: _DFArgs, target_cache: Any) -> None:
+        if not self.can_rollback:
+            raise RuntimeError("Target engine cannot encode rollback")
+        a.target_eng = _engine_ptr(self.engine, "handle") or _engine_ptr(self.engine, "_eng")
+        a.target_cache_desc = _engine_ptr(self.engine, "cache_desc_ptr")
+        a.encode_rollback_fn = self._rollback
+        if a.tap_rows[a.n_keep - 1] >= a.n_keep:
+            if not self.can_compact_target_kv:
+                raise RuntimeError("Target engine cannot compact the winning path")
+            key = (id(target_cache), target_cache.alloc_gen)
+            if (getattr(self.engine, "_bound_cache_key", key) != key
+                    or target_cache.offset <= a.target_start_pos + a.tap_rows[a.n_keep - 1]):
+                raise ValueError("Winning path does not match the bound target cache")
+            a.compact_target_kv = 1
+            a.target_num_layers = self.engine.num_layers
+            a.target_n_kv_heads = self.engine.num_kv_heads
+            a.target_head_dim = self.engine.head_dim
+            a.target_swa_mask = sum(1 << i for i, swa in enumerate(self.engine.layer_is_sliding) if swa)
+
+    def df2_append_kv(
+        self, aux_hidden: mx.array | None, kv_cache: DFlash2Cache, start_pos: int, *,
+        n_keep: int | None = None, tap_indices: Sequence[int] | None = None,
+        target_cache: Any = None,
+    ) -> None:
         if aux_hidden is None and n_keep is None:
             raise ValueError("GPU tap append requires n_keep")
         n = int(aux_hidden.shape[1]) if n_keep is None else int(n_keep)
         a = self._args(kv_cache, start_pos, n)
         self._aux(a, aux_hidden, tap_indices)
+        if target_cache is not None:
+            self._target_rollback(a, target_cache)
         self._run("append_kv", a)
         kv_cache.seen = start_pos + n
+        if target_cache is not None:
+            target_cache.offset = start_pos + n
 
     def df2_forward_block(self, anchor_emb: mx.array, kv_cache: DFlash2Cache, block_size: int) -> mx.array:
         a = self._args(kv_cache, kv_cache.seen)
@@ -2187,7 +2586,18 @@ class GlimmerDFlash2NativeBridge:
         self._run("forward_block", a)
         return out
 
-    def _score(self, name: str, a: _DFArgs) -> tuple[np.ndarray, np.ndarray]:
+    def _score(self, name: str, a: _DFArgs, vocab_tier: int, extra_oov_ids: Sequence[int] | None,
+               tree_io: tuple[np.ndarray, np.ndarray] | None) -> tuple[np.ndarray, np.ndarray]:
+        tail = _vocab_tail(vocab_tier, extra_oov_ids, self.config.vocab_size)
+        a.vocab_tier = vocab_tier
+        if tail is not None:
+            a.extra_ids, a.extra_count = tail.ctypes.data, tail.size
+        if tree_io is not None:
+            cfg, out = tree_io
+            if (cfg.dtype != np.uint32 or out.dtype != np.float32 or cfg.size != 128 or out.size != 128
+                    or not cfg.flags.c_contiguous or not out.flags.c_contiguous or not out.flags.writeable):
+                raise ValueError("Invalid DFlash-2 tree buffers")
+            a.tree_cfg, a.tree_out = cfg.ctypes.data, out.ctypes.data
         ids = np.empty((a.block - 1, self.top_k), dtype=np.int32)
         scores = np.empty((*ids.shape, self.top_k), dtype=np.float32)
         a.cand_ids_out = ids.ctypes.data
@@ -2196,13 +2606,16 @@ class GlimmerDFlash2NativeBridge:
         return ids, scores
 
     def df2_propose(self, anchor_id: int, anchor_emb: mx.array | None, kv_cache: DFlash2Cache,
-                    block_size: int) -> tuple[np.ndarray, np.ndarray]:
+                    block_size: int, *, vocab_tier: int = 0, extra_oov_ids: Sequence[int] | None = None,
+                    tree_io: tuple[np.ndarray, np.ndarray] | None = None) -> tuple[np.ndarray, np.ndarray]:
         a = self._args(kv_cache, kv_cache.seen)
         self._anchor(a, anchor_id, anchor_emb, block_size)
-        return self._score("propose", a)
+        return self._score("propose", a, vocab_tier, extra_oov_ids, tree_io)
 
     def df2_sync_propose(
         self, target_cache: Any, kv_cache: DFlash2Cache, anchor_id: int, block_size: int, *,
+        vocab_tier: int = 0, extra_oov_ids: Sequence[int] | None = None,
+        tree_io: tuple[np.ndarray, np.ndarray] | None = None,
         do_rollback: bool = False, n_keep: int, start_pos: int, aux_hidden: mx.array | None = None,
         anchor_emb: mx.array | None = None, tap_indices: Sequence[int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -2210,12 +2623,8 @@ class GlimmerDFlash2NativeBridge:
         self._aux(a, aux_hidden, tap_indices)
         self._anchor(a, anchor_id, anchor_emb, block_size)
         if do_rollback:
-            if not self.can_rollback:
-                raise RuntimeError("Target engine cannot encode rollback")
-            a.target_eng = _engine_ptr(self.engine, "handle") or _engine_ptr(self.engine, "_eng")
-            a.target_cache_desc = _engine_ptr(self.engine, "cache_desc_ptr")
-            a.encode_rollback_fn = self._rollback
-        result = self._score("sync_propose", a)
+            self._target_rollback(a, target_cache)
+        result = self._score("sync_propose", a, vocab_tier, extra_oov_ids, tree_io)
         kv_cache.seen = start_pos + n_keep
         if do_rollback:
             target_cache.offset = start_pos + n_keep
@@ -2242,6 +2651,8 @@ class DFlash2Runner:
         adaptive_verify: bool = True,
         cost_profile_ms: np.ndarray | Sequence[float] | None = None,
         use_native_metal: bool = True,
+        pack_nax_tiles: bool | None = None,
+        pack_shortlist_head: bool | None = None,
         _mappings: Sequence[np.ndarray] = (),
     ) -> None:
         if linear_bits not in (3, 4, 6, 8, 16):
@@ -2256,6 +2667,8 @@ class DFlash2Runner:
         self.shortlist = shortlist
         self.scale = config.head_dim**-0.5
         self.use_native_metal = bool(use_native_metal)
+        self.pack_nax_tiles = pack_nax_tiles
+        self.pack_shortlist_head = pack_shortlist_head
         self._mappings = tuple(_mappings)
         self._file_ranges = [(a.ctypes.data, a.ctypes.data + a.nbytes) for a in self._mappings]
         loader = _DraftWeights(weights, self.bits, mapped=bool(self._mappings))
@@ -2582,15 +2995,17 @@ class DFlash2Runner:
             att = att.transpose(0, 2, 1, 3).reshape(b, blk_len, cfg.q_size)
             att = _apply_linear(att, blk["o_proj"])
             if att_out_coeff is not None:
-                att = _grouped_conv(
+                x = _grouped_conv(
                     att,
                     att_out_coeff,
                     blk["att_conv_base"][1],
                     cfg.conv_kernel_size,
                     cfg.conv_num_groups,
                     cfg.conv_group_size,
+                    residual=x,
                 )
-            x = x + att
+            else:
+                x = x + att
 
             m = mx.fast.rms_norm(x, blk["post_attention_layernorm"], cfg.rms_norm_eps)
             mlp_out_coeff: mx.array | None = None
@@ -2611,15 +3026,17 @@ class DFlash2Runner:
             gu = _project_parts(m, blk, "gate_up_proj", ("gate_proj", "up_proj"))
             m_out = _apply_linear(_swiglu_split(gu, cfg.intermediate_size), blk["down_proj"])
             if mlp_out_coeff is not None:
-                m_out = _grouped_conv(
+                x = _grouped_conv(
                     m_out,
                     mlp_out_coeff,
                     blk["mlp_conv_base"][1],
                     cfg.conv_kernel_size,
                     cfg.conv_num_groups,
                     cfg.conv_group_size,
+                    residual=x,
                 )
-            x = x + m_out
+            else:
+                x = x + m_out
 
         return mx.fast.rms_norm(x, self.norm, cfg.rms_norm_eps)
 
@@ -2629,12 +3046,21 @@ class DFlash2Runner:
         target: Any,
         *,
         shortlist: DraftShortlist | None = None,
+        vocab_tier: int = 0,
+        extra_oov_ids: Sequence[int] | None = None,
     ) -> tuple[mx.array, mx.array]:
         """Score `[1, gamma, H]` through target `lm_head` -> `(cand_ids [gamma, K], unary_vals [gamma, K])`."""
         cfg = self.config
         k = cfg.selector_top_k
         head = getattr(target, "lm_head", None)
         sl = self.shortlist if shortlist is None else shortlist
+        tail = _vocab_tail(vocab_tier, extra_oov_ids, cfg.vocab_size)
+        if vocab_tier:
+            sl = None
+        elif sl is not None and tail is not None:
+            token_ids = mx.concatenate([sl.token_ids, mx.array(tail)])
+            n = sl.shortlist_size + tail.size
+            sl = DraftShortlist(token_ids, (0, n), (n,), sl.vocab_size, n, False)
 
         d_ids: mx.array | None = None
         if head is None:
@@ -2648,20 +3074,21 @@ class DFlash2Runner:
             else:
                 raw_logits = mx.matmul(pred_hidden, emb.weight.T)
             logits = raw_logits[0] if raw_logits.ndim == 3 else raw_logits
-            if sl is not None and sl.shortlist_size < int(logits.shape[-1]):
+            if sl is not None:
                 logits = logits[:, : sl.shortlist_size] if sl.is_contiguous_prefix else logits[:, sl.token_ids]
                 d_ids = None if sl.is_contiguous_prefix else sl.token_ids
         elif sl is not None and hasattr(head, "shortlist_logits"):
             logits_3d = head.shortlist_logits(pred_hidden, sl)
             logits = logits_3d[0] if logits_3d.ndim == 3 else logits_3d
             d_ids = None if sl.is_contiguous_prefix else sl.token_ids
-        elif getattr(head, "can_wide_draft_vocab", False) or getattr(head, "can_draft_vocab", False):
+        elif not vocab_tier and sl is None and (
+                getattr(head, "can_wide_draft_vocab", False) or getattr(head, "can_draft_vocab", False)):
             logits_3d, d_ids = head.draft_logits(pred_hidden, wide=getattr(head, "can_wide_draft_vocab", False))
             logits = logits_3d[0]
         else:
             raw_logits = head(pred_hidden)
             logits = raw_logits[0] if raw_logits.ndim == 3 else raw_logits
-            if sl is not None and sl.shortlist_size < int(logits.shape[-1]):
+            if sl is not None:
                 logits = logits[:, : sl.shortlist_size] if sl.is_contiguous_prefix else logits[:, sl.token_ids]
                 d_ids = None if sl.is_contiguous_prefix else sl.token_ids
 
@@ -2684,6 +3111,8 @@ class DFlash2Runner:
         self, anchor_id: int, anchor_emb: mx.array | None, kv_cache: DFlash2Cache, target: Any, *,
         sampling: bool, key: mx.array | None, max_draft: int | None, shortlist: DraftShortlist | None,
         fused_sync: tuple[Any, ...] | None, max_nodes: int = 0,
+        vocab_tier: int = 0, extra_oov_ids: Sequence[int] | None = None,
+        tree_io: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         """Score one parallel pass. A fused handoff consumes pending taps before drafting."""
         gamma = self.default_draft_steps
@@ -2701,6 +3130,11 @@ class DFlash2Runner:
             native = None
         n_draws = gamma + max(0, min(16, max_nodes) - 2)
         draws = mx.random.uniform(shape=(n_draws,), key=key, stream=mx.cpu) if sampling else None
+        score_opts = {}
+        if vocab_tier or (extra_oov_ids is not None and len(extra_oov_ids)):
+            score_opts.update(vocab_tier=vocab_tier, extra_oov_ids=extra_oov_ids)
+        if tree_io is not None and native is not None:
+            score_opts["tree_io"] = tree_io
         if fused_sync is not None:
             if not hasattr(native, "df2_sync_propose"):
                 raise RuntimeError("A fused handoff requires a compatible native DFlash-2 hook")
@@ -2713,14 +3147,14 @@ class DFlash2Runner:
                 opts["tap_indices"] = extra[1]
             if anchor_emb is not None:
                 opts["anchor_emb"] = anchor_emb
-            ids, scores = native.df2_sync_propose(cache, kv_cache, anchor_id, gamma + 1, **opts)
+            ids, scores = native.df2_sync_propose(cache, kv_cache, anchor_id, gamma + 1, **opts, **score_opts)
         elif native is not None:
-            ids, scores = native.df2_propose(anchor_id, anchor_emb, kv_cache, gamma + 1)
+            ids, scores = native.df2_propose(anchor_id, anchor_emb, kv_cache, gamma + 1, **score_opts)
         else:
             if anchor_emb is None:
                 anchor_emb = _lookup_token_embedding(target, anchor_id)
             hidden = self.forward_block(anchor_emb, kv_cache, target=target, block_size=gamma + 1)[:, 1:, :]
-            cand, vals = self._topk_candidates(hidden, target, shortlist=shortlist)
+            cand, vals = self._topk_candidates(hidden, target, shortlist=shortlist, **score_opts)
             ids, scores = self.selector.score_lattice(
                 hidden, cand, vals, anchor_id, extra_eval=(draws,) if draws is not None else (),
             )
@@ -2742,6 +3176,8 @@ class DFlash2Runner:
         adaptive: bool = False,
         policy: DinkelbachStoppingPolicy | None = None,
         shortlist: DraftShortlist | None = None,
+        vocab_tier: int = 0,
+        extra_oov_ids: Sequence[int] | None = None,
         short_cand: Sequence[int] | None = None,
         short_gate_prob: float = 0.25,
         lookup_cands: Sequence[_LookupCandidate] | None = None,
@@ -2751,7 +3187,7 @@ class DFlash2Runner:
         """Return the selected path with its sparse proposal distributions for sampled verification."""
         ids, scores, draws = self._proposal_lattice(
             anchor_id, anchor_emb, kv_cache, target, sampling=sampling, key=key, max_draft=max_draft,
-            shortlist=shortlist, fused_sync=fused_sync,
+            shortlist=shortlist, fused_sync=fused_sync, vocab_tier=vocab_tier, extra_oov_ids=extra_oov_ids,
         )
         return self.selector.select_path(
             ids, scores,
@@ -2783,18 +3219,41 @@ class DFlash2Runner:
         meta_out: dict[str, Any] | None = None,
         fused_sync: tuple[Any, ...] | None = None,
         max_nodes: int = 16,
+        calibrator: OnlineTreeCalibrator | None = None,
+        stop_ids: Sequence[int] = (),
+        lookup: Any = None,
+        vocab_tier: int = 0,
+        extra_oov_ids: Sequence[int] | None = None,
     ) -> SpecTree:
-        """Return a width-limited DFS tree from the same lattice used for block proposals."""
+        """Build a width-limited tree in the proposal command buffer when possible."""
+        meta = meta_out if meta_out is not None else {}
+        calibrator = calibrator or OnlineTreeCalibrator()
+        plan = _tree_plan(
+            calibrator, meta, max_nodes=max_nodes, sampling=sampling, adaptive=adaptive and self.adaptive_verify,
+            min_k=2, is_split=bool(getattr(target, "is_split", False)), policy=policy,
+            cost_profile_ms=self.cost_profile_ms, stop_ids=stop_ids,
+            lookup_cands=lookup_cands, short_cand=short_cand, short_gate_prob=short_gate_prob,
+        )
+        tree_io = None
+        native = self._native_hook if self._native_bound else None
+        gamma = self.default_draft_steps
+        if max_draft is not None:
+            gamma = min(gamma, max_draft)
+        if (not sampling and plan.limit and 0 < gamma <= 15 and len(plan.stops) <= 16
+                and plan.short_gate_prob is None
+                and isinstance(native, GlimmerDFlash2NativeBridge) and native.top_k <= 16
+                and (anchor_emb is None or anchor_emb.shape[0] == 1)
+                and (shortlist is None or shortlist is self.shortlist)):
+            tree_io = plan.metal_io(gamma, native.top_k)
         ids, scores, draws = self._proposal_lattice(
             anchor_id, anchor_emb, kv_cache, target, sampling=sampling, key=key, max_draft=max_draft,
             shortlist=shortlist, fused_sync=fused_sync, max_nodes=max_nodes,
+            vocab_tier=vocab_tier, extra_oov_ids=extra_oov_ids, tree_io=tree_io,
         )
-        return self.selector.select_tree(
-            ids, scores, anchor_id, max_nodes=max_nodes,
-            sampling=sampling, temp=temp, top_p=top_p, top_k=top_k, u_draws=draws,
-            adaptive=adaptive and self.adaptive_verify, policy=policy,
-            is_split=bool(getattr(target, "is_split", False)), cost_profile_ms=self.cost_profile_ms,
-            short_cand=short_cand, short_gate_prob=short_gate_prob, lookup_cands=lookup_cands, meta_out=meta_out,
+        return _calibrated_markov_tree(
+            ids, scores, anchor_id, plan, meta, sampling=sampling, temp=temp, top_p=top_p,
+            top_k=top_k, u_draws=draws, lookup=lookup, calibrator=calibrator,
+            metal_rows=tree_io[1] if tree_io else None,
         )
 
 
@@ -2808,6 +3267,10 @@ __all__ = [
     "GLIMMER_CYCLE_COST_MS",
     "GLIMMER_VERIFY_COST_PROFILE",
     "GlimmerDFlash2NativeBridge",
+    "OnlineTreeCalibrator",
+    "GlimmerDFlash2Policy",
+    "TieredVocabTracker",
+    "glimmer_context_marginal_ms",
     "_apply_nucleus_topk_np",
     "_grouped_conv",
     "_select_optimal_verify_len",
