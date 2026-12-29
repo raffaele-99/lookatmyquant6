@@ -800,6 +800,13 @@ def add_serve_args(p: argparse.ArgumentParser) -> None:
         default=None,
         help="Qwen4 MLX defaults to q8_0 (bf16, q8_0, q4_0). Muse Glimmer 1.5 supports bf16, q8_0, q4_0, sympq_e8. Inkling MLX defaults to fp16",
     )
+    p.add_argument(
+        "--global-sparse-k",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Muse Glimmer 1.5 global sparse token budget above 16K context (default: 0 for exact dense)",
+    )
     p.add_argument("--max-batch", type=int, default=32, help="max concurrent batched Inkling MLX requests (default 32; 1 = single-stream)")
     p.add_argument("--prefill-step", type=int, default=512, help="tokens per interleaved prefill quantum in batched mode (default 512)")
     p.add_argument("--dspark-max-batch", type=int, default=4, help="load-adaptive DSpark cutoff in batched mode (default 4)")
@@ -882,6 +889,7 @@ def serve(args: argparse.Namespace) -> int:
         and (args.top_p is None or 0 <= args.top_p <= 1)
         and (getattr(args, "top_k", None) is None or args.top_k >= 0)
         and (getattr(args, "seed", None) is None or -(1 << 63) <= args.seed < (1 << 64))
+        and (getattr(args, "global_sparse_k", None) is None or 0 <= args.global_sparse_k < (1 << 31))
         and getattr(args, "prompt_cache_gb", 20.0) >= 0
         and 1 <= max_batch <= 128
         and prefill_step >= 64

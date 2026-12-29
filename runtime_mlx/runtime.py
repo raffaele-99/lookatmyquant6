@@ -370,6 +370,7 @@ def load(
     fastpath: bool = True,
     codec: str = "full",
     global_kv: str | None = None,
+    global_sparse_k: int | None = None,
     router_mode: str | None = None,
     ple_ram_mb: float = 0.0,
     ple_table: str | Path | None = None,
@@ -379,6 +380,10 @@ def load(
     cache_gb: float | None = None,
 ):
     """Load a LookAtMyQuant model and tokenizer compatible with `mlx_lm`."""
+    if global_sparse_k is not None and (
+        isinstance(global_sparse_k, bool) or not isinstance(global_sparse_k, int) or not 0 <= global_sparse_k < (1 << 31)
+    ):
+        raise ValueError("--global-sparse-k must be an integer in [0, 2^31 - 1]")
     if swift:
         _reject_split_swift_spec(path_or_repo)
     directory = resolve_path(path_or_repo)
@@ -388,11 +393,15 @@ def load(
         from .glimmer import load_glimmer
 
         kv_mode = global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV")
+        extra_gl = {"global_sparse_k": global_sparse_k} if global_sparse_k is not None else {}
         return load_glimmer(
             directory,
             kv_mode=kv_mode,
             language_only=True,
+            **extra_gl,
         )
+    if global_sparse_k:
+        raise ValueError("--global-sparse-k is only supported on Muse Glimmer 1.5 models")
     if fmt in ("mistral5-nano-lamq-v1", "mistral5-nano-lamq-mixed-v1"):
         from .mistral5 import Tekken, load_tier
         from .mistral5.bundle import default_nano_preset
@@ -795,6 +804,7 @@ class Runtime:
         full_vocab: bool = False,
         codec: str = "full",
         global_kv: str | None = None,
+        global_sparse_k: int | None = None,
         router_mode: str | None = None,
         ple_ram_mb: float = 0.0,
         ple_table: str | Path | None = None,
@@ -808,6 +818,10 @@ class Runtime:
         min_p: float | None = None,
     ) -> Runtime:
         """Load a quantized model and optional drafter. Qwen4 resolves its vision bundle on first image by default."""
+        if global_sparse_k is not None and (
+            isinstance(global_sparse_k, bool) or not isinstance(global_sparse_k, int) or not 0 <= global_sparse_k < (1 << 31)
+        ):
+            raise ValueError("--global-sparse-k must be an integer in [0, 2^31 - 1]")
         if swift:
             _reject_split_swift_spec(model)
         model_path = resolve_path(model)
@@ -820,10 +834,12 @@ class Runtime:
             from .glimmer import load_glimmer
 
             kv_mode = global_kv if global_kv is not None else os.environ.get("LAMQ_GLOBAL_KV")
+            extra_gl = {"global_sparse_k": global_sparse_k} if global_sparse_k is not None else {}
             m, tok = load_glimmer(
                 model_path,
                 kv_mode=kv_mode,
                 language_only=True,
+                **extra_gl,
             )
             try:
                 draft, drafter_path = _load_glimmer_drafter(
@@ -845,6 +861,9 @@ class Runtime:
                 drafter_path=drafter_path,
                 format_name=fmt,
             )
+
+        if global_sparse_k:
+            raise ValueError("--global-sparse-k is only supported on Muse Glimmer 1.5 models")
 
         from .mistral5 import FORMATS as NANO_FORMATS
         from .qwen4.codec import QWEN4_DFLASH2_REPO, QWEN4_MTP_REPO, load_qwen4_companion, qwen4_drafter_source

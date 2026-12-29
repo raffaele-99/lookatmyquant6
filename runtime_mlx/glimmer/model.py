@@ -996,6 +996,21 @@ class GlimmerDecoderLayer(nn.Module):
         return residual + h
 
 
+def _normalize_global_sparse_k(value: int | None) -> int:
+    """Resolve optional global sparse token budget (`0` keeps exact dense attention)."""
+    if value is None:
+        raw = os.environ.get("LAMQ_GLIMMER_GLOBAL_SPARSE_K", "").strip()
+        if not raw:
+            return 0
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"LAMQ_GLIMMER_GLOBAL_SPARSE_K must be an integer (got {raw!r})") from exc
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < (1 << 31):
+        raise ValueError(f"global_sparse_k must be an integer in [0, 2^31 - 1] (got {value!r})")
+    return int(value)
+
+
 class GlimmerModel(nn.Module):
     """Native MLX Muse Glimmer 1.5 language model with optional native Metal 4 decode hook."""
 
@@ -1006,6 +1021,7 @@ class GlimmerModel(nn.Module):
         model_path: Path | None = None,
         manifest: dict[str, Any] | None = None,
         kv_mode: str | None = None,
+        global_sparse_k: int | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -1017,6 +1033,8 @@ class GlimmerModel(nn.Module):
         self._mapped_files: list[MappedWeightFile] = []
         self.embed_eps = config.rms_norm_eps
         self.tie_word_embeddings = config.tie_word_embeddings
+        self.global_sparse_k: int = _normalize_global_sparse_k(global_sparse_k)
+        self._global_sparse_cfg: tuple[int, int, int, int] = (self.global_sparse_k, 16384, 128, 2048)
 
         self.embed_tokens: Any = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers: list[GlimmerDecoderLayer] = [
@@ -1046,6 +1064,24 @@ class GlimmerModel(nn.Module):
     def native_engine(self, engine: GlimmerNativeDecodeEngineProtocol | None) -> None:
         self._native_engine = engine
 
+    def configure_global_sparse(
+        self,
+        k: int = 0,
+        threshold: int = 16384,
+        sink: int = 128,
+        recent: int = 2048,
+    ) -> None:
+        """Configure opt-in block-sparse global attention (`k=0` restores exact dense attention)."""
+        k_val = _normalize_global_sparse_k(k)
+        for name, val in (("threshold", threshold), ("sink", sink), ("recent", recent)):
+            if isinstance(val, bool) or not isinstance(val, int) or not 0 <= val < (1 << 31):
+                raise ValueError(f"global sparse {name} must be an integer in [0, 2^31 - 1]")
+        self.global_sparse_k = k_val
+        self._global_sparse_cfg = (k_val, int(threshold), int(sink), int(recent))
+        eng = self._native_engine
+        if eng is not None and hasattr(eng, "configure_global_sparse"):
+            eng.configure_global_sparse(*self._global_sparse_cfg)
+
     def attach_native_engine(self, engine: GlimmerNativeDecodeEngineProtocol | None) -> None:
         """Attach or replace the optional zero-copy Metal 4 decode engine."""
         if self._native_engine is not None and self._native_engine is not engine:
@@ -1054,6 +1090,8 @@ class GlimmerModel(nn.Module):
             except Exception:
                 pass
         self.native_engine = engine
+        if engine is not None and self.global_sparse_k > 0 and hasattr(engine, "configure_global_sparse"):
+            engine.configure_global_sparse(*self._global_sparse_cfg)
 
     def make_cache(self, *, kv_mode: str | None = None, max_seq: int = 2048) -> GlimmerKVCache:
         """Construct a hybrid SWA-2048 + global NoPE `GlimmerKVCache` for this model."""
@@ -1109,7 +1147,7 @@ class GlimmerModel(nn.Module):
         capture_layers: Sequence[int] | None = None,
         prune_margin: float | None = None,
         compute_logits: str = "all",
-        global_sparse_k: int = 0,
+        global_sparse_k: int | None = None,
     ) -> tuple[mx.array | None, dict[int, mx.array], mx.array]:
         """Run forward pass and return `(logits, tapped_layer_outputs, final_norm_hidden)`.
 
@@ -1119,6 +1157,7 @@ class GlimmerModel(nn.Module):
         Without a final tap, native `"none"` skips the final residual and returns its input instead.
         Set `global_sparse_k` to select older global tokens in blocks of 64. Zero keeps dense attention.
         """
+        eff_sparse_k = self.global_sparse_k if global_sparse_k is None else _normalize_global_sparse_k(global_sparse_k)
         if inputs.ndim == 1:
             inputs = inputs[None, :]
         seq_len = int(inputs.shape[1])
@@ -1143,7 +1182,7 @@ class GlimmerModel(nn.Module):
                 cache.ensure_allocated(start_pos + seq_len, batch_size=1, dtype=h.dtype)
                 native = engine.dispatch_prefill_layers(
                     self, h, cache, start_pos=start_pos, capture_layers=capture_set,
-                    compute_logits=compute_logits, global_sparse_k=global_sparse_k,
+                    compute_logits=compute_logits, global_sparse_k=eff_sparse_k,
                 )
         if native is not None:
             h, tapped = native
@@ -1490,6 +1529,7 @@ def load_glimmer_model(
     kv_mode: str | None = None,
     language_only: bool = True,
     use_native_metal: bool | None = None,
+    global_sparse_k: int | None = None,
 ) -> GlimmerModel:
     """Load a `glimmer-lamq-1` bundle or HF/MLX `muse_glimmer` directory into `GlimmerModel`."""
     directory = Path(path).expanduser()
@@ -1506,7 +1546,13 @@ def load_glimmer_model(
     text_cfg = raw.get("config", raw.get("text_config", raw))
     if not getattr(cfg, "trellis", None):
         cfg.trellis = text_cfg.get("trellis", raw.get("trellis"))
-    model = GlimmerModel(cfg, model_path=directory, manifest=manifest, kv_mode=kv_mode)
+    model = GlimmerModel(
+        cfg,
+        model_path=directory,
+        manifest=manifest,
+        kv_mode=kv_mode,
+        global_sparse_k=global_sparse_k,
+    )
     _load_weight_shards(model, _iter_safetensors_files(directory, manifest), language_only)
 
     # Attach clean-mmap BF16 HotEmbed if declared in `glimmer-lamq-1` manifest.
@@ -1540,6 +1586,7 @@ def load_glimmer(
     kv_mode: str | None = None,
     language_only: bool = True,
     use_native_metal: bool | None = None,
+    global_sparse_k: int | None = None,
 ) -> tuple[GlimmerModel, Any]:
     """Load `(GlimmerModel, tokenizer)` from a local directory or Hugging Face repo ID."""
     path = Path(path_or_repo).expanduser()
@@ -1556,6 +1603,7 @@ def load_glimmer(
         kv_mode=kv_mode,
         language_only=language_only,
         use_native_metal=use_native_metal,
+        global_sparse_k=global_sparse_k,
     )
     tokenizer = _load_tokenizer_if_present(path)
     return model, tokenizer

@@ -54,6 +54,7 @@ See [Muse Glimmer 1.5](muse-glimmer-1.5.md) for architecture details, checkpoint
 |---|---|---|---|
 | Modality | Text-only (vision skipped) | Text-only (vision skipped) | `--keep-vision` on repack |
 | Global KV format | `q4_0` (group 32) | `q8_0` (group 32) | `--global-kv`, `LAMQ_GLOBAL_KV` |
+| Global sparse budget | `0` (exact dense) | `0` (exact dense) | `--global-sparse-k`, `LAMQ_GLIMMER_GLOBAL_SPARSE_K` |
 | Sliding-window KV | Fixed `78 MiB` BF16 ring | Fixed `78 MiB` BF16 ring | — |
 | Speculative drafter | Optional `DFlash-2` | Optional `DFlash-2` | `--dflash2`, `--drafter` |
 | Sampling defaults | `temp=0.7`, `top_p=0.95` | `temp=0.7`, `top_p=0.95` | `--temp`, `--top-p`, `--top-k` |
@@ -98,6 +99,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 ### Model and Memory
 
 - `--global-kv MODE` (default: `q8_0`): Set the KV cache format (`q8_0`, `bf16`, `q4_0`, or `sympq_e8` on Glimmer).
+- `--global-sparse-k N` (default: `0`): Set the opt-in global sparse token budget on Muse Glimmer 1.5 above 16K context.
 - `--prefill-chunk N` (default: auto): Set prompt tokens processed per chunk (`256` to `2048` automatically).
 - `--router-mode MODE`: Select `stock`, `balanced`, or `fast` routing for disk-streaming splits.
 - `--gpu-expert-cache-mb MB` (default: `0`): Set the dynamic GPU LRU expert cache budget in MiB for split checkpoints. Values above `0` also enable native MTP automatically.
@@ -138,6 +140,7 @@ If `-p` is omitted, `lamq6 generate` reads the prompt from stdin.
 - `LAMQ_QWEN4_GPU_EMBED` (default: auto): Set `1` for GPU-resident embeddings (+1.02 GB). Set `0` to stream via `mmap`.
 - `LAMQ_QWEN4_GPU_EXPERT_CACHE_MB` (default: `0`): Set the default dynamic GPU LRU expert cache budget in MiB for split checkpoints. Whole checkpoints ignore this variable.
 - `LAMQ_GLOBAL_KV` (default: `q8_0`): Set the default KV format when `--global-kv` is omitted (`q8_0`, `bf16`, `q4_0`, or `sympq_e8`).
+- `LAMQ_GLIMMER_GLOBAL_SPARSE_K` (default: `0`): Set the opt-in global sparse token budget on Muse Glimmer 1.5 above 16K context.
 - `LAMQ_QWEN4_MTP_KV` (default: `q8_0`): Set native MTP drafter KV quantisation (`q8_0`, `q4_0`, or `bf16`).
 - `LAMQ_QWEN4_LIVE_KV` (default: `auto`): Set Qwen4 `SympQ-E8` live KV compression (`auto`, `e8`, or `off`).
 - `LAMQ_QWEN4_PEBBLE_PREFILL` (default: `1`): Set `0` to disable pebbled split prefill on Qwen4.

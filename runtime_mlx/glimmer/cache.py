@@ -698,8 +698,8 @@ class GlimmerKVCache:
             self._write_ring_slice(ring_v, start % w, v_store)
         else:
             tail_start = start + seq_len - w
-            self._write_ring_slice(ring_k, tail_start % w, k_store[:, :, -w:, :])
-            self._write_ring_slice(ring_v, tail_start % w, v_store[:, :, -w:, :])
+            self._write_ring_slice(ring_k, tail_start % w, mx.contiguous(k_store[:, :, -w:, :]))
+            self._write_ring_slice(ring_v, tail_start % w, mx.contiguous(v_store[:, :, -w:, :]))
 
         if prev_kept + seq_len <= w:
             mask: mx.array | str | None = "causal"

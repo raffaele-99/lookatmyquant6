@@ -57,16 +57,23 @@ GLIMMER_VERIFY_COST_PROFILE = VerifyCostProfile(
 GLIMMER_CYCLE_COST_MS = np.asarray(_GLIMMER_VERIFY_MS) + GLIMMER_VERIFY_COST_PROFILE.draft_ms
 
 
-def glimmer_context_marginal_ms(ctx_len: int, kv_mode: str = "q4_0") -> float:
+def glimmer_context_marginal_ms(
+    ctx_len: int, kv_mode: str = "q4_0", *, global_sparse_k: int = 0,
+) -> float:
     """Prior for one additional target row. Only global attention scales with context."""
+    eff_ctx = max(0, int(ctx_len))
+    if global_sparse_k > 0 and eff_ctx > 16384:
+        eff_ctx = min(eff_ctx, int(global_sparse_k) + 2176)
     # Q4 adds about 5 ms per row at 256K. Wider caches stream more bytes.
     scale = {"q8_0": 1.5, "bf16": 2.5}.get(kv_mode, 1.0)
-    return min(25.0, 0.5 + 5.0 * scale * max(0, ctx_len) / 262144)
+    return min(25.0, 0.5 + 5.0 * scale * eff_ctx / 262144)
 
 
-def _glimmer_slope(policy: DinkelbachStoppingPolicy, kv_mode: str = "q4_0") -> float:
+def _glimmer_slope(
+    policy: DinkelbachStoppingPolicy, kv_mode: str = "q4_0", *, global_sparse_k: int = 0,
+) -> float:
     """Regress the bucket EMAs against width with one row of prior information."""
-    prior = glimmer_context_marginal_ms(policy.ctx_len, kv_mode)
+    prior = glimmer_context_marginal_ms(policy.ctx_len, kv_mode, global_sparse_k=global_sparse_k)
     ms = policy._verify_ms_by_t
     if len(ms) < 2:
         return prior
@@ -83,10 +90,17 @@ def _glimmer_slope(policy: DinkelbachStoppingPolicy, kv_mode: str = "q4_0") -> f
 class GlimmerDFlash2Policy(DinkelbachStoppingPolicy):
     """Price a parallel proposal once, independently of its verification width."""
 
-    def __init__(self, *, kv_mode: str = "q4_0", cost_profile: VerifyCostProfile = GLIMMER_VERIFY_COST_PROFILE,
-                 **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        kv_mode: str = "q4_0",
+        global_sparse_k: int = 0,
+        cost_profile: VerifyCostProfile = GLIMMER_VERIFY_COST_PROFILE,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(cost_profile=cost_profile, **kwargs)
         self.kv_mode = kv_mode
+        self.global_sparse_k = max(0, int(global_sparse_k or 0))
         self._ema_parallel_draft_ms = self._ema_draft_ms
         self._fit_verify_cost()
 
@@ -107,7 +121,7 @@ class GlimmerDFlash2Policy(DinkelbachStoppingPolicy):
             self._fit_verify_cost()
 
     def _fit_verify_cost(self) -> None:
-        self._verify_slope = _glimmer_slope(self, self.kv_mode)
+        self._verify_slope = _glimmer_slope(self, self.kv_mode, global_sparse_k=self.global_sparse_k)
 
     def marginal_verify_ms(self, next_t: int) -> float:
         # Preserve narrow-batch launch increments without multiplying them by the KV cost.

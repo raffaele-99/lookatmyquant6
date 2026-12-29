@@ -318,7 +318,12 @@ def _mlx_benchmark_result(args: argparse.Namespace) -> dict:
     if fmt in ("glimmer-lamq-1", "muse_glimmer"):
         from .glimmer import stream_glimmer
 
-        rt = Runtime.load(path, drafter=args.drafter, global_kv=args.global_kv)
+        rt = Runtime.load(
+            path,
+            drafter=args.drafter,
+            global_kv=args.global_kv,
+            global_sparse_k=getattr(args, "global_sparse_k", None),
+        )
         with closing(rt.model) as model:
             load_seconds = time.perf_counter() - started
             inputs = _benchmark_prompt_ids(args, rt.tokenizer)
@@ -441,6 +446,9 @@ def benchmark_result(args: argparse.Namespace) -> dict:
         raise ValueError("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
         raise ValueError("--seed must be a 64-bit integer")
+    sparse_k = getattr(args, "global_sparse_k", None)
+    if sparse_k is not None and not 0 <= sparse_k < (1 << 31):
+        raise ValueError("--global-sparse-k must be in [0, 2^31 - 1]")
     return _mlx_benchmark_result(args)
 
 
@@ -474,6 +482,13 @@ def add_benchmark_command(sub: argparse._SubParsersAction) -> None:
         "--global-kv",
         default=None,
         help="Qwen4 or Muse Glimmer 1.5 KV cache dtype (bf16, q8_0, q4_0, or sympq_e8 on Glimmer)",
+    )
+    bench.add_argument(
+        "--global-sparse-k",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Muse Glimmer 1.5 global sparse token budget above 16K context (default: 0 for exact dense)",
     )
     bench.add_argument("--prefill-chunk", type=int, default=None, help=QWEN4_PREFILL_HELP)
     add_qwen4_args(bench)

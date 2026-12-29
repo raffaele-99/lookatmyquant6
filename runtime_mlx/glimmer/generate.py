@@ -1011,6 +1011,7 @@ class GlimmerGenerator:
             policy = GlimmerDFlash2Policy(
                 base_steps=min(3, max_draft_k), max_steps=max_draft_k, ctx_len=len(ids),
                 sampling_mode=temp > 0.0, kv_mode=self.kv_mode,
+                global_sparse_k=int(getattr(self.model, "global_sparse_k", 0) or 0),
             )
             rng = np.random.default_rng(None if seed is None else int(seed) % (1 << 64))
             cur_tok = first_tok

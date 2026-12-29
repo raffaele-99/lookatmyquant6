@@ -2340,8 +2340,16 @@ int glimmer_engine_encode_rollback(
 ) {
     auto *encoder = static_cast<LamqMtl4Pass *>(lamq_mtl4_pass);
     if (!eng || !encoder || encoder->ctx != eng->ctx || !cache || !eng->model_bound) return -1;
+    if (eng->has_valid_rb && eng->num_swa_layers &&
+        (cache != eng->bound_cache || start_pos != eng->last_rb_start_pos)) {
+        return -2;
+    }
+    // Invalidate global sparse envelopes from start_pos onward before rollback or
+    // GPU tree KV compaction so the touched 64-token block is rebuilt cleanly.
+    if (cache == eng->bound_cache) {
+        eng->env_valid_tokens = std::min(eng->env_valid_tokens, start_pos);
+    }
     if (!eng->has_valid_rb || !eng->num_swa_layers) return 0;
-    if (cache != eng->bound_cache || start_pos != eng->last_rb_start_pos) return -2;
     eng->has_valid_rb = false;
     if (n_keep >= eng->last_rb_T) return 0;
     auto &pass = *encoder;
@@ -2373,7 +2381,12 @@ int glimmer_engine_rollback(
     GlimmerNativeEngine *eng, const GlimmerCacheDesc *cache, uint32_t n_keep, uint32_t start_pos
 ) {
     if (!eng || !eng->model_bound || !cache) return -1;
-    if (!eng->has_valid_rb) return 0;
+    if (!eng->has_valid_rb) {
+        if (cache == eng->bound_cache) {
+            eng->env_valid_tokens = std::min(eng->env_valid_tokens, start_pos);
+        }
+        return 0;
+    }
     @autoreleasepool {
         LamqMtl4Pass pass;
         if (!pass.begin(eng->ctx, true)) return -2;

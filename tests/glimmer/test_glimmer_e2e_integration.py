@@ -686,3 +686,56 @@ def test_e2e_strict_dag_isolation_and_zero_torch() -> None:
             check=False,
         )
         assert proc.returncode == 0, f"DAG check failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+
+
+def test_e2e_global_sparse_k_propagation_and_rollback_envelope_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify global_sparse_k propagation and exact envelope invalidation across rollback."""
+    cfg = _tiny_glimmer_config(max_position_embeddings=512, sliding_window=16)
+    weights = _make_glimmer_weights(cfg, seed=4242)
+    src_hf = _write_synthetic_hf_glimmer(tmp_path / "hf_sparse", cfg, weights)
+
+    monkeypatch.setenv("LAMQ_GLIMMER_GLOBAL_SPARSE_K", "128")
+    rt = Runtime.load(src_hf, drafter=False, global_kv="q4_0")
+    try:
+        m = rt.model
+        eng = m.native_engine
+        assert m.global_sparse_k == 128
+        assert isinstance(eng, GlimmerNativeDecodeEngine)
+        assert eng.global_sparse_k == 128
+
+        # Explicit configure_global_sparse updates both model and native decode engine.
+        m.configure_global_sparse(k=64, threshold=128, sink=64, recent=64)
+        assert m.global_sparse_k == 64
+        assert eng.global_sparse_k == 64
+
+        prompt = [int((i * 17 + 5) % cfg.vocab_size) for i in range(192)]
+        tail_tokens = [int((i * 23 + 11) % cfg.vocab_size) for i in range(70)]
+        anchor = 13
+        next_tok = 41
+
+        def _run_path(*, force_full_rebuild: bool) -> mx.array:
+            c = m.make_cache(kv_mode="q4_0", max_seq=384)
+            m.forward_with_taps(mx.array([prompt], dtype=mx.int32), cache=c, compute_logits="none")
+            c.materialize()
+            eng.sync_from_mlx_cache(c)
+            eng.verify_block([anchor, 77, 88, 99], c)
+            eng.rollback(c, n_keep=1, start_pos=192)
+            c.offset = 193
+            for tok in tail_tokens:
+                eng.step(tok, c)
+            if force_full_rebuild:
+                eng.invalidate_cache()
+            lg, _ = eng.step(next_tok, c)
+            return lg
+
+        # Incremental envelope (invalidated only by rollback) must match full from-scratch rebuild bit-for-bit.
+        lg_inc = _run_path(force_full_rebuild=False)
+        lg_fresh = _run_path(force_full_rebuild=True)
+
+        mx.eval(lg_inc, lg_fresh)
+        max_diff = float(mx.max(mx.abs(lg_inc.astype(mx.float32) - lg_fresh.astype(mx.float32))).item())
+        assert max_diff == 0.0, f"Stale sparse envelope after rollback caused drift: max_diff={max_diff}"
+    finally:
+        rt.close()

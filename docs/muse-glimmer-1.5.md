@@ -112,6 +112,8 @@ A repacked `LayerFit TCQ 4-bit` text bundle with a 4-bit DFlash-2 drafter fits i
 On Macs with 28 GiB or less RAM, `lamq6` selects `q4_0` global KV by default.
 On Macs with more than 28 GiB RAM, `lamq6` selects `q8_0` global KV by default.
 Override the automatic KV format with `--global-kv` or `LAMQ_GLOBAL_KV`.
+Global attention stays exact dense by default (`--global-sparse-k 0`).
+Pass `--global-sparse-k N` or set `LAMQ_GLIMMER_GLOBAL_SPARSE_K` to enable block-sparse global attention above 16K context.
 
 ## Usage
 

@@ -85,6 +85,7 @@ _LOAD_REQUEST_KEYS: frozenset[str] = frozenset({
     "router_mode",
     "context",
     "global_kv",
+    "global_sparse_k",
     "drafter",
     "gpu_expert_cache_mb",
     "cache_gb",
@@ -1276,6 +1277,11 @@ class ModelLifecycleManager:
                 raise RequestError(400, "global_kv must be a non-empty string or null")
             global_kv = global_kv.strip()
 
+        global_sparse_k = payload.get("global_sparse_k")
+        if global_sparse_k is not None:
+            if isinstance(global_sparse_k, bool) or not isinstance(global_sparse_k, int) or not 0 <= global_sparse_k < (1 << 31):
+                raise RequestError(400, "global_sparse_k must be an integer in [0, 2^31 - 1] or null")
+
         drafter = payload.get("drafter")
         if drafter is not None:
             if not isinstance(drafter, str) or not drafter.strip():
@@ -1386,6 +1392,8 @@ class ModelLifecycleManager:
             raise RequestError(400, "Swift BF16 attention overlay is only supported on whole Qwen4 models")
         if is_mlx_lm and global_kv is not None:
             raise RequestError(400, "Compact MLX-LM models do not support global_kv")
+        if not is_glimmer and global_sparse_k:
+            raise RequestError(400, "global_sparse_k is only supported on Muse Glimmer 1.5 models")
 
         return {
             "target_spec": target_spec,
@@ -1399,6 +1407,7 @@ class ModelLifecycleManager:
             "router_mode": router_mode,
             "context": context,
             "global_kv": global_kv,
+            "global_sparse_k": global_sparse_k,
             "drafter": drafter,
             "gpu_expert_cache_mb": gpu_expert_cache_mb,
             "cache_gb": cache_gb,
@@ -1415,6 +1424,7 @@ class ModelLifecycleManager:
         # Reset family-specific load parameters so Qwen4 <-> Mistral 5 <-> Glimmer <-> MLX-LM switches never leak incompatible flags.
         if plan["is_nano"]:
             args.global_kv = None
+            args.global_sparse_k = None
             args.swift = False
             args.router_mode = None
             args.gpu_expert_cache_mb = None
@@ -1431,6 +1441,7 @@ class ModelLifecycleManager:
                 args.drafter = raw_drafter
         elif plan.get("is_glimmer"):
             args.global_kv = plan["global_kv"]
+            args.global_sparse_k = plan.get("global_sparse_k")
             args.swift = False
             args.router_mode = None
             args.gpu_expert_cache_mb = None
@@ -1447,6 +1458,7 @@ class ModelLifecycleManager:
                 args.drafter = raw_drafter
         elif plan.get("is_mlx_lm"):
             args.global_kv = None
+            args.global_sparse_k = None
             args.swift = False
             args.router_mode = None
             args.gpu_expert_cache_mb = None
@@ -1459,6 +1471,7 @@ class ModelLifecycleManager:
             args.preset = "auto"
             args.cache_gb = None
             args.global_kv = plan["global_kv"]
+            args.global_sparse_k = None
             variant = plan["variant"]
             default_router = variant.default_router_mode if isinstance(variant, Qwen4Variant) else None
             if default_router is None and plan["router_mode"] is None:

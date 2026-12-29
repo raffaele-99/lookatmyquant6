@@ -82,6 +82,13 @@ def _add_runtime_args(parser: argparse.ArgumentParser, *, default_max_tokens: in
             "k2v1, or k2v1_disk (NVMe-offloaded Q8 + 4K RAM LRU)"
         ),
     )
+    parser.add_argument(
+        "--global-sparse-k",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Muse Glimmer 1.5 global sparse token budget above 16K context (default: 0 for exact dense)",
+    )
     parser.add_argument("--system", default=None, help="optional system message")
     parser.add_argument(
         "--thinking",
@@ -139,6 +146,7 @@ def _load_from_args(args: argparse.Namespace) -> Runtime:
         full_vocab=args.full_vocab,
         codec=getattr(args, "codec", "full"),
         global_kv=getattr(args, "global_kv", None),
+        global_sparse_k=getattr(args, "global_sparse_k", None),
         **qwen4_load_kwargs(args),
         **mistral5_load_kwargs(args),
     )
@@ -454,6 +462,9 @@ def _validate_generate(args: argparse.Namespace, parser: argparse.ArgumentParser
         parser.error("--top-p must be in [0, 1] and --top-k must be nonnegative")
     if args.seed is not None and not -(1 << 63) <= args.seed < (1 << 64):
         parser.error("--seed must be a 64-bit integer")
+    sparse_k = getattr(args, "global_sparse_k", None)
+    if sparse_k is not None and not 0 <= sparse_k < (1 << 31):
+        parser.error("--global-sparse-k must be in [0, 2^31 - 1]")
 
 
 def main(argv: list[str] | None = None) -> int:

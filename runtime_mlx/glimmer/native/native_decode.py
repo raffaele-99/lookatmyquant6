@@ -1085,6 +1085,49 @@ class GlimmerNativeDecodeEngine:
                     refs.extend((ks, kb, vs, vb))
 
         mx.eval(*refs)
+        fixed: list[mx.array] = []
+        for li in range(n):
+            if self.layer_is_sliding[li]:
+                for table in (cache.swa_k, cache.swa_v):
+                    arr = table[li]
+                    if not memoryview(arr).c_contiguous:
+                        arr = mx.contiguous(arr)
+                        table[li] = arr
+                        fixed.append(arr)
+            else:
+                tables = (
+                    (cache.global_k, cache.global_v)
+                    if g_bits == 0
+                    else (
+                        cache.global_k,
+                        cache.global_v,
+                        cache.global_k_scale,
+                        cache.global_k_bias,
+                        cache.global_v_scale,
+                        cache.global_v_bias,
+                    )
+                )
+                for table in tables:
+                    arr = table[li]
+                    if not memoryview(arr).c_contiguous:
+                        arr = mx.contiguous(arr)
+                        table[li] = arr
+                        fixed.append(arr)
+        if fixed:
+            mx.eval(*fixed)
+            refs = []
+            for li in range(n):
+                if self.layer_is_sliding[li]:
+                    refs.extend((cache.swa_k[li], cache.swa_v[li]))
+                else:
+                    refs.extend((cache.global_k[li], cache.global_v[li]))
+                    if g_bits != 0:
+                        refs.extend((
+                            cache.global_k_scale[li],
+                            cache.global_k_bias[li],
+                            cache.global_v_scale[li],
+                            cache.global_v_bias[li],
+                        ))
         self._registered_cache_buffers = self._register_cache_buffers(refs)
 
         for li in range(n):

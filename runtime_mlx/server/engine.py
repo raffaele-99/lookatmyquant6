@@ -473,6 +473,11 @@ class Engine:
         raw_kv = getattr(args, "global_kv", None)
         if raw_kv is not None and raw_kv not in ("bf16", "q8_0", "q4_0", "sympq_e8"):
             raise ValueError(f"Muse Glimmer 1.5 --global-kv must be bf16, q8_0, q4_0, or sympq_e8 (got {raw_kv!r})")
+        raw_sparse_k = getattr(args, "global_sparse_k", None)
+        if raw_sparse_k is not None and (
+            isinstance(raw_sparse_k, bool) or not isinstance(raw_sparse_k, int) or not 0 <= raw_sparse_k < (1 << 31)
+        ):
+            raise ValueError("Muse Glimmer 1.5 --global-sparse-k must be an integer in [0, 2^31 - 1]")
         raw_chunk = getattr(args, "prefill_chunk", None)
         if raw_chunk is not None and raw_chunk < -1:
             raise ValueError("Muse Glimmer 1.5 --prefill-chunk must be -1, zero, or positive")
@@ -482,6 +487,7 @@ class Engine:
             path,
             drafter=args.drafter,
             global_kv=raw_kv,
+            global_sparse_k=raw_sparse_k,
         )
         self.m = self.rt.model
         self.tok = self.rt.tokenizer
