@@ -222,6 +222,20 @@ LamqBufRef LamqMetalContext::wrap(uint64_t ptr_u64, uint64_t nbytes, bool is_dyn
     return {buf, (NSUInteger)off, (NSUInteger)nbytes};
 }
 
+bool LamqMetalContext::register_dynamic_buffer(LamqPtrView view, id<MTLBuffer> buffer) {
+    // Reuse an existing Metal allocation only if it covers the entire page mapping.
+    // Slices and unsupported exports keep the ordinary wrap() path.
+    if (!buffer || !view.ptr || !view.nbytes || buffer.device != device) return false;
+    const uintptr_t base = view.ptr & ~(kApplePageSize - 1u);
+    const size_t length = lamq_align_up(view.ptr - base + view.nbytes, kApplePageSize);
+    if ((uintptr_t)buffer.contents != base || buffer.length < length) return false;
+    const LamqDynKey key{base, length};
+    if (mapped_dynamic_cache.contains(key) || mapped_dynamic_cache.size() >= 512u) return false;
+    mapped_dynamic_cache.emplace(key, LamqMappedRange{base, length, buffer, true});
+    ensure_resident_dynamic(buffer);
+    return true;
+}
+
 void LamqMetalContext::clear_dynamic_maps() {
     mapped_dynamic_cache.clear();
     if (supports_metal4 && res_dynamic_obj && !res_dynamic_seen.empty()) {

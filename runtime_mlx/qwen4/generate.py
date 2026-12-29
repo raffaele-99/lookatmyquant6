@@ -283,6 +283,16 @@ class _PromptTailCandTracker:
         return self._buf[: self._count]
 
 
+def _extra_tail_start(head: Any, context_tokens: int) -> int:
+    """Extend the configured draft vocabulary with rare tokens from long prompts."""
+    tail = getattr(head, "_cert4p1", None)
+    if context_tokens < 65536 or tail is None or not head.can_draft_vocab:
+        return -1
+    # The first bucket has its own projection. The remaining prefix uses the stage matrices.
+    covered = int(head._draft_cfg[0]) - int(head._fast_groups[1]["n_mats"])
+    return covered if 0 <= covered < len(tail.mat_rows) else -1
+
+
 # Marginal M6 verification costs for widths 2 through 10 at 4K context.
 # Kernel tile changes make the fourth row cheaper than the fifth.
 _MTP_COST = VerifyCostProfile(
@@ -320,6 +330,17 @@ class _SampledMTPPolicy(DinkelbachStoppingPolicy):
         return len(probabilities) + 1
 
 
+class _LongPromptMTPPolicy(_SampledMTPPolicy):
+    """Price successor rows when MTP can propose rare tokens from the context."""
+
+    @staticmethod
+    def step_accept(p_selected: float, depth: int) -> float:
+        # With the expanded vocabulary, near-certain proposals retain their match rate at depth.
+        if p_selected >= 0.999:
+            return 0.96
+        return _SampledMTPPolicy.step_accept(p_selected, depth)
+
+
 def _build_mtp_chain_gate_cfg(
     confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None,
     eos_ids: set[int] | None,
@@ -346,6 +367,7 @@ def _build_mtp_chain_gate_cfg(
         "enabled": True,
         "use_cal_samp": bool(confidence_policy.sampling_mode),
         "resident_sampling": isinstance(confidence_policy, _SampledMTPPolicy),
+        "long_prompt": isinstance(confidence_policy, _LongPromptMTPPolicy),
         "eos_ids": eos_list,
         "ema_step_acc": float(confidence_policy._ema_step_acc),
         "cal": float(confidence_policy.acceptance_cal if confidence_policy._in_cold_low_al_storm else 1.0),
@@ -2176,6 +2198,8 @@ def stream_qwen4(
         and not has_vision_or_3d
         and DraftConfidencePolicy is _DEFAULT_DRAFT_CONFIDENCE_POLICY
     )
+    tail_override = os.environ.get("LAMQ_QWEN4_MTP_TAIL_BUCKETS")
+    mtp_tail_min_mat = int(tail_override) if tail_override is not None else -1
     confidence_policy: DraftConfidencePolicy | DinkelbachStoppingPolicy | None
     if auto_depth and wide and draft_steps >= 2:
         if use_dinkelbach:
@@ -2193,7 +2217,6 @@ def stream_qwen4(
                 )
             elif sampling:
                 # Estimate acceptance from the sampled token probability and observed MTP trials.
-                samp_max_k = min(15, max(draft_steps, int(os.environ.get("LAMQ_QWEN4_MAX_DRAFT_STEPS", "11"))))
                 use_cost_profile = (
                     not allow_tree_verify and not is_dflash2 and 1 <= top_k <= 64
                     and 2.0**-126 <= temp <= 2.0**126
@@ -2202,6 +2225,12 @@ def stream_qwen4(
                     and getattr(d_kv, "live_kv_mode", "off") == "off"
                 )
                 policy_cls = _SampledMTPPolicy if use_cost_profile else DinkelbachStoppingPolicy
+                if use_cost_profile and tail_override is None and os.environ.get("LAMQ_Q4_MTP_PRE_ONLY", "0") == "0":
+                    mtp_tail_min_mat = _extra_tail_start(model.lm_head, n)
+                    if mtp_tail_min_mat >= 0:
+                        policy_cls = _LongPromptMTPPolicy
+                default_steps = "15" if policy_cls is _LongPromptMTPPolicy else "11"
+                samp_max_k = min(15, max(draft_steps, int(os.environ.get("LAMQ_QWEN4_MAX_DRAFT_STEPS", default_steps))))
                 confidence_policy = policy_cls(
                     base_steps=draft_steps,
                     max_steps=samp_max_k,
@@ -2284,7 +2313,6 @@ def stream_qwen4(
             lookup.push([next_id])
         prompt_tail_tracker: _PromptTailCandTracker | None = None
         _cert4p1_tail = getattr(getattr(model, "lm_head", None), "_cert4p1", None)
-        mtp_tail_min_mat = int(os.environ.get("LAMQ_QWEN4_MTP_TAIL_BUCKETS", "-1"))
         if sampling and wide and drafter is not None and _cert4p1_tail is not None and mtp_tail_min_mat >= 0:
             prompt_tail_tracker = _PromptTailCandTracker(
                 _cert4p1_tail, prompt_ids, min_mat=mtp_tail_min_mat, max_cands=2048,

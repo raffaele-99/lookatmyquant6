@@ -327,8 +327,8 @@ typedef struct {
     int (*ple_fill_cb)(void *user, void *dst_ple_u16);
     void *ple_fill_user;
     /* Deferred GDN state and update history. */
-    uint32_t gdn_write_off;          /* 0 or 16: half of rb_buf[0..31] this round writes x_gdn/ab into */
-    uint32_t gdn_n_pending;          /* 0..16 pending accepted slots from previous round in OTHER half */
+    uint32_t gdn_write_off;          /* Slot in rb_buf[0..31]. Low four bits count carried rows. */
+    uint32_t gdn_n_pending;          /* 0..16 previously accepted slots */
     uint8_t  gdn_pend_slots[16];     /* up to 16 slot indices (0..31) to replay & commit into gdn_rec */
     uint32_t gdn_defer_write;        /* 1 = skip writing post-round state to s_alt (deferred until next round!) */
     Q4ForwardProfile *profile;       /* NULL disables timestamps */
@@ -451,6 +451,7 @@ typedef struct {
     uint32_t tree_total_nodes;
     uint32_t tree_depths_packed[2];
     uint32_t tree_anc[8];
+    Q4ForwardProfile *profile;  /* Optional sampled step timestamps */
 } Q4MTPArgs;
 
 typedef struct {
@@ -472,7 +473,7 @@ typedef struct {
     const void *upd_prev_h_cpu;
     LamqPtrView upd_h_wide;
     uint32_t defer_gdn;        /* 1 = skip GDN state replay in rollback/commit_tree (replayed in registers on next verify!) */
-    uint32_t gdn_write_off;    /* 0 or 16: half of rb_buf where current round's GDN x/ab reside (when defer_gdn == 0) */
+    uint32_t gdn_write_off;    /* First GDN slot for this round, after any carried prefix */
 } Q4MTPSyncArgs;
 
 typedef struct {
@@ -619,6 +620,7 @@ int q4_engine_df2_append_kv(Q4NativeEngine *eng, const Q4DF2CacheDesc *cache, La
 int q4_engine_df2_propose(Q4NativeEngine *eng, const Q4DF2CacheDesc *cache, Q4DF2ProposeArgs *args);
 int q4_engine_df2_sync_propose(Q4NativeEngine *eng, const Q4CacheDesc *target_cache, const Q4DF2CacheDesc *df2_cache, Q4DF2SyncProposeArgs *args);
 void q4_engine_clear_dynamic_maps(Q4NativeEngine *eng);
+int q4_engine_register_cache_buffer(Q4NativeEngine *eng, LamqPtrView view, void *buffer);
 void q4_engine_suspend_residency(Q4NativeEngine *eng);
 int q4_engine_set_prefill_queue(Q4NativeEngine *eng, void *queue);
 void q4_engine_unbind_mtp(Q4NativeEngine *eng);
@@ -657,6 +659,16 @@ int q4_engine_verify_io_logits(
 
 double q4_engine_last_gpu_ms(const Q4NativeEngine *eng);
 uint64_t q4_engine_scratch_bytes(const Q4NativeEngine *eng);
+int q4_engine_test_qsa_score(
+    Q4NativeEngine *eng,
+    uint32_t T,
+    uint32_t start_pos,
+    uint32_t tree,
+    LamqPtrView query_bf16,
+    LamqPtrView groups_bf16,
+    LamqPtrView scores_f32,
+    LamqPtrView ids_u32
+);
 int q4_engine_test_topk(
     Q4NativeEngine *eng,
     uint32_t T,

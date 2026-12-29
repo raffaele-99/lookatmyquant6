@@ -270,6 +270,7 @@ struct LamqMetalContext {
     /* Fresh zero-copy wrap bypassing static VA cache (for replaceable buffers -> ARC-owned only while bound). */
     LamqBufRef wrap_fresh(uint64_t ptr_u64, uint64_t nbytes, bool add_dynamic = true);
     LamqBufRef wrap_fresh(LamqPtrView v, bool add_dynamic = true) { return wrap_fresh(v.ptr, v.nbytes, add_dynamic); }
+    bool register_dynamic_buffer(LamqPtrView view, id<MTLBuffer> buffer);
     void clear_dynamic_maps();
 
     /* Metal 4 Residency helpers (O(1) pointer-set dedup, lazy commit before MTL4 queue submit). */

@@ -660,6 +660,106 @@ def test_native_pending_gdn_replay_matches_eager_state(synth_model: Qwen4MLXMode
         np.testing.assert_array_equal(replayed_states[li], state)
 
 
+def test_native_cache_uses_existing_metal_storage(synth_model: Qwen4MLXModel, monkeypatch):
+    eng = synth_model._get_native_engine()
+    register = eng._register_cache_buffers
+    counts = []
+
+    def track(cache):
+        counts.append(register(cache))
+
+    def decode():
+        cache = synth_model.make_cache(max_seq=32768)
+        synth_model.prefill([9, 7, 33, 12, 45], cache)
+        logits = synth_model(mx.array([[32, 28, 5]], dtype=mx.int32), cache)
+        mx.eval(logits)
+        eng.clear_dynamic_maps()
+        return np.array(logits), np.array(cache.k_cache[2][:, :, :8])
+
+    monkeypatch.setattr(eng, "_register_cache_buffers", track)
+    actual = decode()
+    assert counts
+    if mx.array([0]).__dlpack_device__()[0] == 8:
+        assert max(counts) >= 2
+    monkeypatch.setattr(eng, "_register_cache_buffers", lambda cache: 0)
+    expected = decode()
+    for a, b in zip(actual, expected):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_native_qsa_screen_rebuilds_overwritten_groups(synth_model):
+    """Rollback into a group, then compare incremental screening with a full repack."""
+    model = Qwen4MLXModel(synth_model.packed_dir, kv_mode="q8_0")
+    model.config.indexer_budget = 2048
+    start = 65536
+
+    def run(rebuild):
+        eng = model._get_native_engine()
+        cache = model.make_cache(max_seq=start + 32)
+        model.prefill([5, 11, 42, 7], cache)
+        # Supply a synthetic prefix with enough distinct keys for a positive threshold.
+        rng = np.random.default_rng(302)
+        keys = rng.standard_normal(cache.qsa_k_cmp[2].shape, dtype=np.float32)
+        cache.qsa_k_cmp[2] = mx.array(keys * 0.25, mx.bfloat16)
+        cache.seen_tokens = start
+        outputs = []
+        for keep in (1, 3, 2, 4, 1, 2):
+            if rebuild:
+                eng.clear_dynamic_maps()
+            before = cache.seen_tokens
+            ids = rng.integers(1, 512, size=(1, 12), dtype=np.int64)
+            logits = eng.forward(ids, cache, record_hist=True)
+            outputs.append(np.array(logits).copy())
+            assert cache._native_rollback is not None
+            cache.rollback_verify(keep, before)
+        packed_bytes = eng.scratch_bytes
+        eng.clear_dynamic_maps()
+        assert packed_bytes - eng.scratch_bytes >= (start // 4) * (128 + 8)
+        return outputs
+
+    try:
+        np.testing.assert_array_equal(run(False), run(True))
+    finally:
+        model.close()
+
+
+def test_native_accumulated_gdn_matches_eager_after_rollback_and_flush(synth_model: Qwen4MLXModel):
+    from types import SimpleNamespace
+
+    eng = synth_model._get_native_engine()
+
+    def run(deferred):
+        cache = synth_model.make_cache(max_seq=64)
+        synth_model.prefill([9, 31, 18, 10], cache)
+        emitted, writes = [], []
+        for i, width in enumerate((2, 3, 1, 4, 4, 2, 2)):
+            start = cache.seen_tokens
+            ids = np.arange(13 + i, 13 + i + width, dtype=np.int64)[None, :]
+            accepted, matches, _ = eng.forward_verify_sampled(
+                ids, cache, temp=1.0, top_p=0.95, top_k=20,
+                proposals=ids[0, 1:].tolist(), draft_mode=0, draft_q_sel=None,
+                draft_q_cnt=None, draft_q_stride=0, draft_q_ids_np=None, draft_q_probs_np=None,
+                u_accept=np.full(width - 1, 0.42, dtype=np.float32), u_final=0.4,
+                record_hist=True, defer_gdn_write=deferred,
+            )
+            writes.append(cache._gdn_last_write_off)
+            emitted.append((accepted, matches))
+            if i == 4:
+                cache.rollback_verify(1, start)
+            else:
+                eng._finish_mtp_sync_meta(cache, SimpleNamespace(), 0, width, start, None, 0)
+        cache.flush_deferred_gdn()
+        assert not cache._gdn_pending_slots
+        return emitted, writes, {li: np.array(state) for li, state in cache.gdn_rec.items()}
+
+    expected, _, eager = run(False)
+    actual, writes, accumulated = run(True)
+    assert writes == [0, 2, 5, 16, 20, 0, 2]
+    assert actual == expected
+    for li in eager:
+        np.testing.assert_array_equal(accumulated[li], eager[li])
+
+
 def test_qwen4_native_greedy_and_verify_greedy(synth_model: Qwen4MLXModel):
     """Verify 2-pass GPU argmax in forward_greedy_token and forward_verify_greedy matches MLX argmax."""
     m = synth_model
@@ -692,9 +792,81 @@ def test_qwen4_native_greedy_and_verify_greedy(synth_model: Qwen4MLXModel):
     assert float(np.abs(np.array(wh_r.astype(mx.float32)) - np.array(wh_n.astype(mx.float32))).max()) < 0.05
 
 
-@pytest.mark.parametrize("n_groups", [1000, 16384, 65536])
-def test_q4_qsa_topk_radix_exact(synth_model: Qwen4MLXModel, n_groups: int):
-    """Verify single-launch 3-stage 11+11+10-bit radix top-K matches exact reference with ties & -inf masks."""
+@pytest.mark.parametrize("rows,groups,case", [
+    (1, 513, "random"), (3, 1023, "random"), (4, 65536, "random"),
+    (7, 65539, "random"), (16, 8225, "random"), (16, 131072, "random"),
+    (5, 16385, "zero"), (8, 32767, "close"), (5, 16384, "large"),
+    (1, 65536, "random"), (2, 65543, "random"), (3, 32768, "large_query"),
+    (4, 32768, "tiny"), (1, 32769, "mixed"),
+])
+@pytest.mark.parametrize("tree", [False, True])
+def test_native_qsa_score_matches_single_key(synth_model, rows, groups, case, tree):
+    """Compare scalar scores and the complete indexer against the original dot order."""
+    from runtime_mlx.common.native_metal import LamqPtrView, mx_ptr_view
+
+    eng = synth_model._get_native_engine()
+    start = groups * 4 - (0 if tree else rows)
+    rng = np.random.default_rng(rows)
+    query = mx.array(rng.standard_normal((rows, 4, 128), dtype=np.float32), mx.bfloat16)
+    raw = rng.standard_normal((groups, 128), dtype=np.float32)
+    if case == "zero":
+        raw.fill(0)
+    elif case == "close":
+        # Common leading terms plus small differences near the FP32 rounding boundary.
+        raw[:, :64] = raw[0, :64]
+        raw[:, 64:] *= 2.0**-21
+    elif case == "large":
+        raw *= 2.0**35
+    elif case == "large_query":
+        query = query * 2.0**35
+    elif case == "tiny":
+        raw *= 2.0**-68
+        query = query * 2.0**29
+    elif case == "mixed":
+        raw[::97] *= 2.0**35
+    keys = mx.array(raw, mx.bfloat16)
+    complete = mx.full((rows,), groups, mx.uint32) if tree else (start + mx.arange(1, rows + 1)) // 4
+    reference = mx.fast.metal_kernel(
+        name="q4_test_qsa_single_key", input_names=["query", "keys", "complete"], output_names=["scores"],
+        source="""
+            const uint lane = thread_index_in_simdgroup;
+            const uint g = threadgroup_position_in_grid.x;
+            const uint t = threadgroup_position_in_grid.y;
+            const float4 k = float4(((const device bfloat4*)keys)[g * 32 + lane]);
+            float score = 0;
+            #pragma unroll
+            for (uint h = 0; h < 4; ++h) {
+                const float4 q = float4(((const device bfloat4*)query)[(t * 4 + h) * 32 + lane]);
+                const float v = simd_sum(dot(q, k));
+                if (lane == 0 && v > 0) score += v;
+            }
+            if (lane == 0) scores[t * keys_shape[0] + g] = g < complete[t] ? score : -INFINITY;
+        """,
+    )
+    expected = reference(
+        inputs=[query, keys, complete], output_shapes=[(rows, groups)], output_dtypes=[mx.float32],
+        grid=(groups * 32, rows, 1), threadgroup=(32, 1, 1),
+    )[0]
+    actual = mx.zeros_like(expected)
+    ids = mx.zeros((rows, 512), mx.uint32)
+    mx.eval(query, keys, actual, expected, ids)
+    args = eng._handle, rows, start, tree, mx_ptr_view(query), mx_ptr_view(keys), mx_ptr_view(actual)
+    assert eng.lib.q4_engine_test_qsa_score(*args, LamqPtrView()) == 0
+    ref = np.asarray(expected)
+    np.testing.assert_array_equal(np.asarray(actual), ref)
+    assert eng.lib.q4_engine_test_qsa_score(*args, mx_ptr_view(ids)) == 0
+    selected = np.sort(np.argsort(-ref, axis=1, kind="stable")[:, :512], axis=1)
+    np.testing.assert_array_equal(np.asarray(ids), selected)
+    # Every winner must have its exact scalar score, even for near-tied NAX results.
+    np.testing.assert_array_equal(
+        np.take_along_axis(np.asarray(actual), selected, axis=1),
+        np.take_along_axis(ref, selected, axis=1),
+    )
+
+
+@pytest.mark.parametrize("n_groups", [512, 1000, 8192, 8193, 16384, 65536, 65537, 131072, 131073])
+def test_q4_qsa_topk_exact(synth_model: Qwen4MLXModel, n_groups: int):
+    """Check the block selector and radix fallback against a stable full sort."""
     from runtime_mlx.common.native_metal import mx_ptr_view
 
     eng = synth_model._get_native_engine()
@@ -707,20 +879,28 @@ def test_q4_qsa_topk_radix_exact(synth_model: Qwen4MLXModel, n_groups: int):
     # Row 1: heavy exact ties across boundary + negative values + -inf mask
     r1 = rng.choice(np.array([-3.5, -1.0, 0.0, 0.5, 1.25, 2.0, 4.0], dtype=np.float32), size=(n_groups,))
     r1[n_groups - 10 :] = -np.inf
-    scores_np = np.stack([r0, r1], axis=0)
+    # Tied block peaks, an incomplete final block and adjacent FP32 values.
+    r2 = np.zeros(n_groups, dtype=np.float32)
+    r2[::2] = -0.0
+    r2[15::16] = 1.0
+    r2[-1] = np.nextafter(np.float32(1), np.float32(2))
+    r3 = np.full(n_groups, -np.inf, dtype=np.float32)
+    r3[:511] = 2.0
+    scores_np = np.stack([r0, r1, r2, r3], axis=0)
+    rows = len(scores_np)
     scores_mx = mx.array(scores_np)
-    out_mx = mx.zeros((2, keep), dtype=mx.uint32)
-    out_mx2 = mx.zeros((2, keep), dtype=mx.uint32)
+    out_mx = mx.zeros((rows, keep), dtype=mx.uint32)
+    out_mx2 = mx.zeros((rows, keep), dtype=mx.uint32)
     mx.eval(scores_mx, out_mx, out_mx2)
 
-    rc = eng.lib.q4_engine_test_topk(eng._handle, 2, n_groups, keep, mx_ptr_view(scores_mx), mx_ptr_view(out_mx))
+    rc = eng.lib.q4_engine_test_topk(eng._handle, rows, n_groups, keep, mx_ptr_view(scores_mx), mx_ptr_view(out_mx))
     assert rc == 0
-    rc2 = eng.lib.q4_engine_test_topk(eng._handle, 2, n_groups, keep, mx_ptr_view(scores_mx), mx_ptr_view(out_mx2))
+    rc2 = eng.lib.q4_engine_test_topk(eng._handle, rows, n_groups, keep, mx_ptr_view(scores_mx), mx_ptr_view(out_mx2))
     assert rc2 == 0
     out_np = np.array(out_mx)
     out_np2 = np.array(out_mx2)
     assert np.array_equal(out_np, out_np2), f"Non-deterministic top-K at n_groups={n_groups}"
-    for row_i in range(2):
+    for row_i in range(rows):
         assert np.all(out_np[row_i, :-1] < out_np[row_i, 1:]), f"Not strictly ascending at n_groups={n_groups} row={row_i}"
         # Deterministic lowest-index tie-breaking: sort by (-score, idx), then ascending group order
         order = np.lexsort((np.arange(n_groups), -scores_np[row_i]))
@@ -729,9 +909,9 @@ def test_q4_qsa_topk_radix_exact(synth_model: Qwen4MLXModel, n_groups: int):
 
     # Verify suspend_residency -> re-attach on next Metal 4 pass preserves exactness
     eng.suspend_residency()
-    out_mx3 = mx.zeros((2, keep), dtype=mx.uint32)
+    out_mx3 = mx.zeros((rows, keep), dtype=mx.uint32)
     mx.eval(out_mx3)
-    assert eng.lib.q4_engine_test_topk(eng._handle, 2, n_groups, keep, mx_ptr_view(scores_mx), mx_ptr_view(out_mx3)) == 0
+    assert eng.lib.q4_engine_test_topk(eng._handle, rows, n_groups, keep, mx_ptr_view(scores_mx), mx_ptr_view(out_mx3)) == 0
     assert np.array_equal(np.array(out_mx3), out_np)
 
 
@@ -1673,15 +1853,19 @@ def test_qwen4_native_cert4p1_exact_and_overflow_fallback(tmp_path: Path, monkey
         e_oc.close()
 
 
-def test_qwen4_native_cert4p1_mode_c_and_mtp_chain_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("automatic", [False, True])
+def test_qwen4_native_cert4p1_mode_c_and_mtp_chain_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, automatic):
     """Verify Mode C prompt-tail recovery (`b8..b11`) and Single-CB GPU-gated `mtp_chain_sample`."""
     from runtime_mlx.common.speculative import DinkelbachStoppingPolicy, calibrated_sampling_step_accept
-    from runtime_mlx.qwen4.generate import _build_mtp_chain_gate_cfg
+    from runtime_mlx.qwen4.generate import _build_mtp_chain_gate_cfg, _extra_tail_start
     from runtime_mlx.qwen4.mtp import load_qwen4_drafter_mlx
 
     pack_dir = _build_cert4p1_qwen4(tmp_path, seed=4061, force_overflow=False)
     monkeypatch.setenv("LAMQ_QWEN4_CERT4P1", "1")
-    monkeypatch.setenv("LAMQ_QWEN4_MTP_TAIL_BUCKETS", "1")
+    if automatic:
+        monkeypatch.delenv("LAMQ_QWEN4_MTP_TAIL_BUCKETS", raising=False)
+    else:
+        monkeypatch.setenv("LAMQ_QWEN4_MTP_TAIL_BUCKETS", "1")
     monkeypatch.setenv("LAMQ_QWEN4_MTP_CHAIN_GATE", "1")
 
     m_c4 = Qwen4MLXModel(pack_dir)
@@ -1708,7 +1892,7 @@ def test_qwen4_native_cert4p1_mode_c_and_mtp_chain_gate(tmp_path: Path, monkeypa
             hit = m_c4.lm_head._cert4p1.lookup_tail_entry(tid, min_mat=1)
             assert hit is not None and hit[1] == 3
 
-        # Without prompt tail cands: b7-only draft head must NOT contain any boosted b10 token!
+        # Both draft vocabularies exclude the boosted b10 tokens without prompt candidates.
         eng.set_mtp_prompt_tail_cands(None, version=0, owner_id=0)
         dk_np = mtp.make_cache(max_seq=32)
         _, _, _, qids_no_prompt, _ = eng.mtp_step_sample(
@@ -1717,7 +1901,9 @@ def test_qwen4_native_cert4p1_mode_c_and_mtp_chain_gate(tmp_path: Path, monkeypa
         assert not (set(qids_no_prompt.tolist()) & set(boosted_b10_ids))
 
         # With Mode C prompt tail cands uploaded: boosted b10 tokens are directly refined & recovered!
-        p_cands, seen_set = m_c4.lm_head.build_prompt_tail_cands(boosted_b10_ids, min_mat=1)
+        start = _extra_tail_start(m_c4.lm_head, 262144) if automatic else 1
+        assert start == (3 if automatic else 1)
+        p_cands, seen_set = m_c4.lm_head.build_prompt_tail_cands(boosted_b10_ids, min_mat=start)
         assert p_cands.shape == (4, 2) and seen_set == set(boosted_b10_ids)
         eng.set_mtp_prompt_tail_cands(p_cands, version=1, owner_id=77)
         dk_wp = mtp.make_cache(max_seq=32)
@@ -1745,6 +1931,7 @@ def test_qwen4_native_cert4p1_mode_c_and_mtp_chain_gate(tmp_path: Path, monkeypa
         # Comparing two chain modes alone misses errors in their shared device-token path.
         dk_step = mtp.make_cache(max_seq=32)
         prev = 33
+        eng.set_forward_profile(detailed=True)
         for i, u in enumerate(u_vals):
             tok, prob, count, qids, qprs = eng.mtp_step_sample(
                 prev, hw if i == 0 else None, dk_step, logits_mode=2,
@@ -1754,7 +1941,11 @@ def test_qwen4_native_cert4p1_mode_c_and_mtp_chain_gate(tmp_path: Path, monkeypa
             assert prob == pytest.approx(ref_prs[i], abs=1e-6)
             np.testing.assert_array_equal(qids, ref_qids[i])
             np.testing.assert_allclose(qprs, ref_qprs[i], atol=1e-6)
+            if eng.last_mtp_stages_ms:
+                assert {"prefix_kv_sync", "qsa_index", "moe_dn", "cert_merge"} <= eng.last_mtp_stages_ms.keys()
             prev = tok
+        eng.set_forward_profile(False)
+        assert eng.last_mtp_stages_ms is None
         np.testing.assert_array_equal(np.array(dk_step.k_cache[0])[:, :, :K], ref_k_np[:, :, :K])
         np.testing.assert_array_equal(
             np.array(dk_step.qsa_k_raw[0].view(mx.uint16)), np.array(dk_ref.qsa_k_raw[0].view(mx.uint16)),
@@ -1837,9 +2028,10 @@ def test_qwen4_native_cert4p1_mode_c_and_mtp_chain_gate(tmp_path: Path, monkeypa
         assert dk_dink.seen_tokens == 1
 
         # Check the resident gate immediately either side of its CPU threshold.
-        from runtime_mlx.qwen4.generate import _MTP_COST, _SampledMTPPolicy
+        from runtime_mlx.qwen4.generate import _LongPromptMTPPolicy, _MTP_COST, _SampledMTPPolicy
 
-        resident = _SampledMTPPolicy(
+        policy = _LongPromptMTPPolicy if automatic else _SampledMTPPolicy
+        resident = policy(
             base_steps=3, max_steps=K, sampling_mode=True, prior_tau=0.4, cost_profile=_MTP_COST,
         )
         cfg = _build_mtp_chain_gate_cfg(resident, eos_ids=None, k_max=K)

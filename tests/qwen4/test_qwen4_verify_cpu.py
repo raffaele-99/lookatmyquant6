@@ -210,13 +210,42 @@ def test_native_sparse_rejection_known_marginal(bonus):
     assert verify([], [], 0.875, 1) == ([1], 0)
 
 
-def _resident_policy():
-    from runtime_mlx.qwen4.generate import _MTP_COST, _SampledMTPPolicy
+def _resident_policy(*, long_prompt=False):
+    from runtime_mlx.qwen4.generate import _LongPromptMTPPolicy, _MTP_COST, _SampledMTPPolicy
 
-    return _SampledMTPPolicy(
+    policy = _LongPromptMTPPolicy if long_prompt else _SampledMTPPolicy
+    return policy(
         base_steps=3, max_steps=11, sampling_mode=True, prior_tau=0.4,
         tau_floor=0.34, tau_ceil=0.52, cost_profile=_MTP_COST,
     )
+
+
+def test_long_prompt_draft_extends_only_uncovered_buckets():
+    from runtime_mlx.qwen4.generate import _extra_tail_start
+
+    head = SimpleNamespace(
+        _cert4p1=SimpleNamespace(mat_rows=[64, 512, 512, 1024, 2048]),
+        can_draft_vocab=True, _draft_cfg=(9, 0, None), _fast_groups=[{}, {"n_mats": 6}],
+    )
+    assert _extra_tail_start(head, 4096) == -1
+    assert _extra_tail_start(head, 262144) == 3
+    for matrices in (5, 11):
+        head._draft_cfg = (matrices, 0, None)
+        assert _extra_tail_start(head, 262144) == -1
+    head.can_draft_vocab = False
+    head._draft_cfg = None
+    assert _extra_tail_start(head, 262144) == -1
+
+
+def test_long_prompt_estimate_only_changes_near_certain_successors():
+    short = _resident_policy()
+    long = _resident_policy(long_prompt=True)
+    for depth in range(15):
+        assert long.step_accept(1.0, depth) == pytest.approx(0.96)
+        for p in (0.05, 0.5, 0.998):
+            assert long.step_accept(p, depth) == short.step_accept(p, depth)
+    assert _build_mtp_chain_gate_cfg(long, None, 15)["long_prompt"]
+    assert not _build_mtp_chain_gate_cfg(short, None, 11)["long_prompt"]
 
 
 def test_resident_policy_charges_target_rows_and_adapts_to_latency():
@@ -254,11 +283,12 @@ def test_resident_cost_fit_excludes_one_time_queue_attachment():
         assert cold.marginal_verify_ms(width) == steady.marginal_verify_ms(width)
 
 
-def test_adaptive_bonus_preserves_second_token_distribution():
+@pytest.mark.parametrize("long_prompt", [False, True])
+def test_adaptive_bonus_preserves_second_token_distribution(long_prompt):
     from collections import Counter
     from itertools import product
 
-    policy = _resident_policy()
+    policy = _resident_policy(long_prompt=long_prompt)
     verify = _sparse_verifier()
     second = Counter()
     widths = set()
@@ -446,6 +476,22 @@ def test_rollback_uses_latest_written_half(deferred):
     Qwen4NativeEngine.rollback(engine, cache, 3, 4096)
     assert engine._gdn_pending_cache is None
     assert cache._gdn_pending_slots == [] and not cache._gdn_last_deferred_write
+
+
+@pytest.mark.parametrize("slots, width, tree, expected", [
+    ([16, 17, 18], 13, False, 19),
+    ([16, 17, 18], 14, False, 0),
+    ([16, 18], 2, False, 0),
+    ([16, 17], 2, True, 0),
+    ([16, 17, 18, 19, 20, 21], 2, False, 0),
+])
+def test_deferred_gdn_appends_only_short_linear_prefixes(slots, width, tree, expected):
+    from runtime_mlx.qwen4.native.native_decode import Qwen4NativeEngine
+
+    cache = SimpleNamespace(_gdn_pending_slots=slots, _gdn_write_half=0)
+    engine = SimpleNamespace(_flush_other_pending_gdn=lambda cache: None)
+    off, n, packed = Qwen4NativeEngine._pack_gdn_pending(engine, cache, for_tree=tree, append_rows=width)
+    assert (off, n, list(packed[:n])) == (expected, len(slots), slots)
 
 
 def test_restore_discards_stale_gdn_history():

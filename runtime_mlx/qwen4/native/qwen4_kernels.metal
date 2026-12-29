@@ -746,7 +746,7 @@ kernel void q4_gdn_step_path_ab_f32(
 struct Q4GdnCfg {
     uint T;
     uint flags;     // bit0=state_only, bit1=commit_pending_to_in, bit2=save_delta, bit3=replay_delta
-    uint write_off; // 0 or 16
+    uint write_off; // First slot for the new rows within one 16-row half
     uint n_pending; // 0..16
     uint pend[4];   // 8 bits x 16 pending slots (0..31)
 };
@@ -781,10 +781,21 @@ kernel void q4_gdn_step_ab_f32(
     const float a_en = A_exp_neg[hv];
     const float dtb = dt_bias[hv];
 
+    // One lane prepares each row. At most 16 old and 16 new rows share this SIMD group.
+    const uint lane_slot = lane < cfg.n_pending
+        ? (cfg.pend[lane / 4u] >> (8u * (lane % 4u))) & 255u
+        : cfg.write_off + lane - cfg.n_pending;
+    float decay = 0.0f, rate = 0.0f;
+    if (lane < cfg.T + cfg.n_pending && (!replay_delta || lane >= cfg.n_pending)) {
+        const float sp = float(ab_p[lane_slot * 64u + hv]) + dtb;
+        const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
+        decay = metal::precise::exp(a_en * softp);
+        rate = 1.0f / (1.0f + metal::precise::exp(-float(ab_p[lane_slot * 64u + 32u + hv])));
+    }
     for (uint i = 0u; i < cfg.n_pending + cfg.T; ++i) {
         const bool prev = i < cfg.n_pending;
         const uint t = i - cfg.n_pending;
-        const uint slot = prev ? ((cfg.pend[i >> 2u] >> (8u * (i & 3u))) & 255u) : cfg.write_off + t;
+        const uint slot = simd_shuffle(lane_slot, ushort(i));
         const device float* xt = x + slot * 8192u;
         const float4 k = *(const device float4*)(xt + 2048u + hk * 128u + lane * 4u);
         const uint u = slot * 4128u;
@@ -799,15 +810,8 @@ kernel void q4_gdn_step_ab_f32(
                 st[r] = fma(k, float4(d[r]), st[r]);
             }
         } else {
-            float g = 0.0f, beta = 0.0f;
-            if (lane == 0u) {
-                const float sp = (float)ab_p[slot * 64u + hv] + dtb;
-                const float softp = sp > 20.0f ? sp : metal::precise::log(1.0f + metal::precise::exp(sp));
-                g = metal::precise::exp(a_en * softp);
-                beta = 1.0f / (1.0f + metal::precise::exp(-(float)ab_p[slot * 64u + 32u + hv]));
-            }
-            g = simd_broadcast_first(g);
-            beta = simd_broadcast_first(beta);
+            const float g = simd_shuffle(decay, ushort(i));
+            const float beta = simd_shuffle(rate, ushort(i));
             const float4 v = *(const device float4*)(xt + 4096u + vi);
             float4 d;
             #pragma unroll
@@ -1297,59 +1301,47 @@ kernel void q4_qsa_compact_kv_path(
 }
 
 // ----------------------------------------------------------------------------
-// 6. QSA Indexer Scorer + Single-Launch Exact 3-Stage Radix Top-K (up to 512K!)
+// 6. QSA index scores and stable top-k selection
 // ----------------------------------------------------------------------------
-// Multi-token single-pass scorer: loads `groups[g]` ONCE via coalesced bfloat4 across all T tokens!
-// Grid: (ceil(n_groups / 32), 1, 1), TG: (256, 1, 1).
-kernel void q4_qsa_score_f32(
-    const device bfloat* iq     [[buffer(0)]], // [T, 4, 128]
-    const device bfloat* groups [[buffer(1)]], // [cap/4, 128]
-    device float*        scores [[buffer(2)]], // [T, n_groups]
-    constant Q4Dims&     cfg    [[buffer(3)]], // a=T, b=start_pos, c=n_groups, d=is_tree
-    uint3 tg_id [[threadgroup_position_in_grid]],
-    uint3 tid3  [[thread_position_in_threadgroup]],
-    uint sg   [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    const uint tid = tid3.x;
-    const uint T = cfg.a;
-    const uint start_pos = cfg.b;
-    const uint n_groups = cfg.c;
-    const bool is_tree = (cfg.d != 0u);
-    const uint max_comp = is_tree ? (start_pos >> 2u) : ((start_pos + T) >> 2u);
-
-    threadgroup bfloat tg_iq[16u * 512u];
-    const uint tot_iq = T * 512u;
-    for (uint i = tid; i < tot_iq; i += 256u) {
-        tg_iq[i] = iq[i];
+inline float q4_qsa_dot4(thread const float4 (&q)[4], float4 k) {
+    float total = 0.0f;
+    #pragma unroll
+    for (uint h = 0; h < 4; ++h) {
+        const float d = simd_sum(dot(q[h], k));
+        if (d > 0.0f) total += d;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
 
-    const uint g_base = tg_id.x * 32u;
-    for (uint iter = 0u; iter < 4u; ++iter) {
-        const uint g = g_base + iter * 8u + sg;
-        if (g >= n_groups) break;
-        if (g >= max_comp) {
-            if (lane == 0u) {
-                for (uint r = 0u; r < T; ++r) scores[(ulong)r * n_groups + g] = -INFINITY;
-            }
-            continue;
-        }
-        const float4 kv = float4(*(const device bfloat4*)(groups + (ulong)g * 128u + lane * 4u));
-        for (uint r = 0u; r < T; ++r) {
-            const uint comp_r = is_tree ? (start_pos >> 2u) : ((start_pos + r + 1u) >> 2u);
-            if (g >= comp_r) {
-                if (lane == 0u) scores[(ulong)r * n_groups + g] = -INFINITY;
-                continue;
-            }
-            float total = 0.0f;
-            #pragma unroll
-            for (uint h = 0u; h < 4u; ++h) {
-                const float4 qv = float4(*(const threadgroup bfloat4*)(tg_iq + r * 512u + h * 128u + lane * 4u));
-                const float d = simd_sum(dot(qv, kv));
-                if (lane == 0u && d > 0.0f) total += d;
-            }
-            if (lane == 0u) scores[(ulong)r * n_groups + g] = total;
+// Each SIMD group holds four keys while it scores the query rows.
+// The head order and the four adjacent coordinates per lane match scalar decode.
+kernel void q4_qsa_score_f32(
+    const device bfloat4* iq     [[buffer(0)]],
+    const device bfloat4* groups [[buffer(1)]],
+    device float*         scores [[buffer(2)]],
+    constant Q4Dims&      cfg    [[buffer(3)]], // a=T, b=start_pos, c=n_groups, d=is_tree
+    uint block [[threadgroup_position_in_grid]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    const uint base = block * 32u + sg * 4u;
+    if (base >= cfg.c) return;
+    bfloat4 keys[4];
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        const uint g = min(base + j, cfg.c - 1u);
+        keys[j] = groups[g * 32u + lane];
+    }
+    for (uint r = 0; r < cfg.a; ++r) {
+        const uint complete = (cfg.b + (cfg.d ? 0u : r + 1u)) >> 2;
+        float4 q[4];
+        #pragma unroll
+        for (uint h = 0; h < 4; ++h) q[h] = float4(iq[(r * 4u + h) * 32u + lane]);
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const float total = q4_qsa_dot4(q, float4(keys[j]));
+            const uint g = base + j;
+            if (lane == 0 && g < cfg.c) scores[r * cfg.c + g] = g < complete ? total : -INFINITY;
         }
     }
 }
@@ -1357,8 +1349,354 @@ kernel void q4_qsa_score_f32(
 // IEEE-754 order-preserving float -> uint32 key (monotone increasing on [-inf, +inf]).
 inline uint float_to_ord_u32(float f) {
     const uint u = as_type<uint>(f);
+    if (u == 0x80000000u) return 0x80000000u; // Both zero signs share a rank.
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
+
+// A skipped block has at least 512 better maxima. Lower IDs win ties in both selections.
+// Compare the full FP32 keys, including negative values and the causal mask.
+kernel void q4_qsa_peaks_u32(
+    const device float* scores [[buffer(0)]],
+    device uint* peaks         [[buffer(1)]],
+    constant Q4Dims& cfg       [[buffer(2)]],
+    uint2 pos [[thread_position_in_grid]]
+) {
+    const uint blocks = (cfg.b + 15u) / 16u;
+    if (pos.x >= blocks) return;
+    uint best = 0;
+    const uint start = pos.x * 16u;
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+        if (start + j < cfg.b) best = max(best, float_to_ord_u32(scores[pos.y * cfg.b + start + j]));
+    }
+    peaks[pos.y * blocks + pos.x] = best;
+}
+
+// Stopping above bit zero gives a lower bound on the 512th key.
+template <int low_bit, uint N>
+inline uint q4_qsa_cutoff(
+    thread const uint (&keys)[N], threadgroup uint* counts, uint sg, uint lane, thread uint& above
+) {
+    uint cutoff = 0;
+    for (int bit = 31; bit >= low_bit; --bit) {
+        const uint probe = cutoff | (1u << bit);
+        uint count = 0;
+        #pragma unroll
+        for (uint j = 0; j < N; ++j) count += uint(keys[j] >= probe);
+        count = simd_sum(count);
+        if (lane == 0) counts[sg] = count;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint total = simd_sum(lane < 16 ? counts[lane] : 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (total >= 512u) cutoff = probe;
+        else above = total;
+    }
+    return cutoff;
+}
+
+// Prefix sums resolve ties and emit groups in KV order without a final sort.
+template <uint N>
+inline void q4_qsa_select512(
+    thread const uint (&keys)[N], thread const uint (&ids)[N],
+    threadgroup uint* selected, threadgroup uint* counts, uint sg, uint lane
+) {
+    uint above = 0, equal = 0;
+    const uint cutoff = q4_qsa_cutoff<0>(keys, counts, sg, lane, above);
+    #pragma unroll
+    for (uint j = 0; j < N; ++j) equal += uint(keys[j] == cutoff);
+    const uint prefix = simd_prefix_exclusive_sum(equal);
+    if (lane == 31) counts[sg] = prefix + equal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint prior = simd_sum(lane < sg ? counts[lane] : 0u) + prefix;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint mask = 0;
+    #pragma unroll
+    for (uint j = 0; j < N; ++j) {
+        const bool tie = keys[j] == cutoff;
+        mask |= uint(keys[j] > cutoff || (tie && prior + above < 512u)) << j;
+        prior += uint(tie);
+    }
+    const uint n = popcount(mask);
+    const uint local = simd_prefix_exclusive_sum(n);
+    if (lane == 31) counts[sg] = local + n;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint pos = simd_sum(lane < sg ? counts[lane] : 0u) + local;
+    #pragma unroll
+    for (uint j = 0; j < N; ++j) if (mask & (1u << j)) selected[pos++] = ids[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// One 512-thread group selects up to 8192 block maxima, then their 8192 scores.
+// Zero pads the final block below the ordered key for negative infinity.
+kernel void q4_qsa_top512_u32(
+    const device float* scores [[buffer(0)]],
+    const device uint* peaks   [[buffer(1)]],
+    device uint* group_ids     [[buffer(2)]],
+    constant Q4Dims& cfg       [[buffer(3)]],
+    uint t    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint selected[512], counts[16];
+    const uint nb = (cfg.b + 15u) / 16u;
+    // Most screened rows retain fewer than 2048 candidates. Compact their
+    // masks in KV order so a single selection suffices. Large ties fall through.
+    threadgroup uint candidates[2048];
+    if (cfg.d) {
+        const uint stride = (cfg.b + 31u) / 32u;
+        uint masks[8], n = 0;
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            const uint b = tid * 8u + j;
+            masks[j] = b < stride ? peaks[cfg.a * nb + t * stride + b] : 0u;
+            n += popcount(masks[j]);
+        }
+        const uint local = simd_prefix_exclusive_sum(n);
+        if (lane == 31u) counts[sg] = local + n;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint total = simd_sum(lane < 16u ? counts[lane] : 0u);
+        if (total <= 2048u) {
+            uint pos = simd_sum(lane < sg ? counts[lane] : 0u) + local;
+            #pragma unroll
+            for (uint j = 0; j < 8; ++j) {
+                uint mask = masks[j];
+                while (mask) {
+                    candidates[pos++] = (tid * 8u + j) * 32u + ctz(mask);
+                    mask &= mask - 1u;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint keys[4], ids[4];
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint r = tid * 4u + j;
+                ids[j] = r < total ? candidates[r] : 0u;
+                keys[j] = r < total ? float_to_ord_u32(scores[t * cfg.b + ids[j]]) : 0u;
+            }
+            q4_qsa_select512(keys, ids, selected, counts, sg, lane);
+            group_ids[t * 512u + tid] = selected[tid];
+            return;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint keys[16], ids[16];
+    if (nb > 512u) {
+        #pragma unroll
+        for (uint j = 0; j < 16; ++j) {
+            const uint b = tid * 16u + j;
+            ids[j] = b;
+            keys[j] = b < nb ? peaks[t * nb + b] : 0u;
+        }
+        q4_qsa_select512(keys, ids, selected, counts, sg, lane);
+    }
+    const uint block = nb > 512u ? selected[tid] : tid;
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+        const uint i = block * 16u + j;
+        ids[j] = i;
+        keys[j] = i < cfg.b ? float_to_ord_u32(scores[t * cfg.b + i]) : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    q4_qsa_select512(keys, ids, selected, counts, sg, lane);
+    group_ids[t * 512u + tid] = selected[tid];
+}
+
+#if __METAL_VERSION__ >= 400
+inline void q4_qsa_tile_peaks(device uint* peaks, float v, uint base, uint n, uint t, uint lane) {
+    const uint blocks = (n + 15u) / 16u;
+    const uint b = base / 16u;
+    const uint key = float_to_ord_u32(v);
+    const uint lo = simd_max(lane < 16u ? key : 0u);
+    const uint hi = simd_max(lane >= 16u ? key : 0u);
+    if (lane == 0u) {
+        peaks[t * blocks + b] = lo;
+        if (b + 1u < blocks) peaks[t * blocks + b + 1u] = hi;
+    }
+}
+
+// The packed copy only screens groups. Keep the BF16 keys for the final score.
+// Each SIMD group packs one changed key and/or measures one query head.
+kernel void q4_qsa_pack(
+    const device bfloat4* iq     [[buffer(0)]],
+    const device bfloat4* keys   [[buffer(1)]],
+    device char4* packed         [[buffer(2)]],
+    device float2* norms         [[buffer(3)]],
+    device float* qm             [[buffer(4)]],
+    constant Q4Dims& cfg         [[buffer(5)]],
+    constant uint& first         [[buffer(6)]],
+    uint pos  [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint row = pos / 32u;
+    if (row < cfg.a * 4u) {
+        const float4 q = float4(iq[pos]);
+        const float norm = sqrt(simd_sum(dot(q, q)));
+        if (lane == 0u) qm[row] = norm <= 0x1p32f ? norm + 0x1p-48f : -1.0f;
+    }
+    if (first + row >= cfg.c) return;
+    const uint off = first * 32u + pos;
+    const float4 k = float4(keys[off]);
+    const float4 a = abs(k);
+    const float hi = simd_max(max(max(a.x, a.y), max(a.z, a.w)));
+    if (!(hi <= 0x1p32f)) {
+        packed[off] = char4(0);
+        if (lane == 0u) norms[first + row] = float2(0.0f, -1.0f);
+        return;
+    }
+    const float scale = max(hi / 127.0f, 0x1p-60f);
+    const char4 code = char4(clamp(rint(k / scale), -127.0f, 127.0f));
+    packed[off] = code;
+    const float4 residual = fma(-float4(code), scale, k);
+    const float2 norm = sqrt(simd_sum(float2(dot(residual, residual), dot(k, k))));
+    // Cauchy-Schwarz bounds the packing error by ||q|| * ||residual||.
+    // 1e-4 covers both 128-term FP32 dot products, norms and head sums.
+    // The additive floor covers flushed subnormals in the squared norms.
+    const float radius = norm.x + 0.0001f * (norm.x + norm.y) + 0x1p-48f;
+    if (lane == 0u) norms[first + row] = float2(scale, radius);
+}
+
+// Two query rows share 32 keys. Keep an upper bound per score and a lower bound per block.
+kernel void q4_qsa_screen_nax(
+    const device bfloat* iq     [[buffer(0)]],
+    const device int8_t* groups [[buffer(1)]],
+    device float* scores        [[buffer(2)]],
+    constant Q4Dims& cfg        [[buffer(3)]],
+    const device float2* norms  [[buffer(4)]],
+    device uint* peaks          [[buffer(5)]],
+    const device float* qm      [[buffer(6)]],
+    uint2 block [[threadgroup_position_in_grid]],
+    uint sg     [[simdgroup_index_in_threadgroup]],
+    uint lane   [[thread_index_in_simdgroup]]
+) {
+    const uint row = block.y * 8u, base = (block.x * 4u + sg) * 32u;
+    if (base >= cfg.c) return;
+    const int rows = int(min(cfg.a * 4u - row, 8u));
+    const int cols = int(min(cfg.c - base, 32u));
+    using shape = extents<int, dynamic_extent, dynamic_extent>;
+    using matrix = tensor<device bfloat, shape, tensor_inline>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        8, 32, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    const auto strides = array<int64_t, 2>{1, 128};
+    matrix q((device bfloat*)(iq + row * 128u), shape(128, rows), strides);
+    using wmatrix = tensor<device int8_t, shape, tensor_inline>;
+    wmatrix k((device int8_t*)(groups + base * 128u), shape(128, cols), strides);
+    auto q0 = q.slice<32, 8>(0, 0);
+    auto k0 = k.slice<32, 32>(0, 0);
+    auto acc = op.get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+    #pragma unroll
+    for (uint i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    if (rows == 8 && cols == 32) {
+        #pragma unroll
+        for (int i = 0; i < 128; i += 32) {
+            auto qi = q.slice<32, 8>(i, 0);
+            auto ki = k.slice<32, 32>(i, 0);
+            op.run(qi, ki, acc);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 128; i += 32) {
+            matrix qi((device bfloat*)(iq + row * 128u + i), shape(32, rows), strides);
+            wmatrix ki((device int8_t*)(groups + base * 128u + i), shape(32, cols), strides);
+            op.run(qi, ki, acc);
+        }
+    }
+
+    threadgroup float tile[4][8][32];
+    using output = tensor<threadgroup float, extents<int, 32, 8>, tensor_inline>;
+    output partial(&tile[sg][0][0], extents<int, 32, 8>(), array<int64_t, 2>{1, 32});
+    acc.store(partial);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < rows; i += 4) {
+        const uint t = (row + i) / 4u;
+        const uint complete = (cfg.b + (cfg.d ? 0u : t + 1u)) / 4u;
+
+        const float2 key = norms[min(cfg.c - 1u, base + lane)];
+        bool safe = key.y >= 0.0f;
+        float lo = 0.0f, hi = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float qn = qm[t * 4u + h];
+            safe = safe && qn >= 0.0f;
+            const float v = tile[sg][i + h][lane] * key.x;
+            const float radius = qn * key.y;
+            lo += max(0.0f, v - radius);
+            hi += max(0.0f, v + radius);
+        }
+        if (!safe) { lo = 0.0f; hi = INFINITY; }
+        if (base + lane >= min(cfg.c, complete)) lo = hi = -INFINITY;
+        if (base + lane < cfg.c) scores[t * cfg.c + base + lane] = hi;
+        q4_qsa_tile_peaks(peaks, lo, base, cfg.c, t, lane);
+    }
+}
+
+// The 512th largest block lower bound cannot exceed the 512th true score.
+// Rounding the threshold down saves iterations and can only add candidates.
+kernel void q4_qsa_screen_bound(
+    const device uint* peaks   [[buffer(0)]],
+    constant Q4Dims& cfg       [[buffer(1)]],
+    device float* bound        [[buffer(2)]],
+    uint t    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint counts[16];
+    const uint nb = (cfg.c + 15u) / 16u;
+    uint keys[16];
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+        const uint b = tid * 16u + j;
+        keys[j] = b < nb ? peaks[t * nb + b] : 0u;
+    }
+    uint above = 0;
+    const uint cutoff = q4_qsa_cutoff<14>(keys, counts, sg, lane, above);
+    if (tid == 0u) bound[t] = cutoff <= 0x80000000u ? 0.0f : as_type<float>(cutoff ^ 0x80000000u);
+}
+
+// All possible winners use the same dot products and head order as single-token decode.
+kernel void q4_qsa_rescore(
+    const device bfloat4* iq     [[buffer(0)]],
+    const device bfloat4* groups [[buffer(1)]],
+    device float* scores         [[buffer(2)]],
+    constant Q4Dims& cfg         [[buffer(3)]],
+    const device float* bound    [[buffer(4)]],
+    device uint* peaks           [[buffer(5)]],
+    uint2 pos [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint base = pos.x - lane;
+    if (base >= cfg.c) return;
+    const uint j = pos.y * cfg.c + pos.x;
+    const uint complete = (cfg.b + (cfg.d ? 0u : pos.y + 1u)) / 4u;
+    float x = pos.x < cfg.c ? scores[j] : -INFINITY;
+    const float floor = bound[pos.y];
+    const bool candidate = pos.x < min(cfg.c, complete) && (floor == 0.0f || x >= floor);
+    uint mask = simd_or(candidate ? 1u << lane : 0u);
+    if (mask) {
+        float4 q[4];
+        #pragma unroll
+        for (uint h = 0; h < 4; ++h) q[h] = float4(iq[(pos.y * 4u + h) * 32u + lane]);
+        while (mask) {
+            const uint i = ctz(mask);
+            mask &= mask - 1u;
+            const float exact = q4_qsa_dot4(q, float4(groups[(base + i) * 32u + lane]));
+            if (lane == i) {
+                x = exact;
+                scores[j] = exact;
+            }
+        }
+    }
+    const uint winners = simd_or(x >= floor && pos.x < min(cfg.c, complete) ? 1u << lane : 0u);
+    if (lane == 0u) {
+        const uint off = ((cfg.c + 15u) / 16u) * cfg.a;
+        peaks[off + pos.y * ((cfg.c + 31u) / 32u) + base / 32u] = winners;
+    }
+    q4_qsa_tile_peaks(peaks, x, base, cfg.c, pos.y, lane);
+}
+#endif
 
 // Single-launch exact top-`keep` (e.g., 512) selector via 3-stage 11+11+10-bit radix threshold!
 // 100% exact & deterministic (ascending group-id order, lowest-index tie-break). Works for ANY n_groups >= keep.
@@ -5841,7 +6179,8 @@ struct Q4MTPChainGateMeta {
 inline float q4_cal_samp_step_accept(float p_sel, uint mode, uint depth) {
     const float p = clamp(p_sel, 0.0f, 1.0f);
     // Match _SampledMTPPolicy.step_accept. Do not change the proposal distribution.
-    if (mode == 2u) {
+    if (mode == 2u || mode == 3u) {
+        if (mode == 3u && p >= 0.999f) return 0.96f;
         if (p >= 0.999f) return 0.96f - 0.015f * float(min(depth, 5u));
         return 0.40f + 0.40f * p - 0.06f * float(min(depth, 4u));
     }
@@ -5897,7 +6236,7 @@ kernel void q4_mtp_chain_gate_f32(
                     just_died = 1u;
                 } else if (gm.write_args != 0u) {
                     float exp_next_p;
-                    if (gm.use_cal_samp == 2u) {
+                    if (gm.use_cal_samp >= 2u) {
                         exp_next_p = (s_acc > 0.85f ? 0.80f : 0.66f) - 0.02f * float(min(gm.step, 4u));
                     } else if (gm.use_cal_samp == 1u) {
                         exp_next_p = min(0.94f, max(0.50f, 0.55f * gm.ema_step_acc + 0.45f * s_acc) * gm.rho_next);
@@ -5907,7 +6246,7 @@ kernel void q4_mtp_chain_gate_f32(
                     const float expected_marginal_acc = gm.cal * cum_conf * exp_next_p;
                     // The host rechecks every sampled row. Let it settle close
                     // comparisons when the GPU rounds the estimate down.
-                    const float tolerance = gm.use_cal_samp == 2u ? 2e-6f : 0.0f;
+                    const float tolerance = gm.use_cal_samp >= 2u ? 2e-6f : 0.0f;
                     if (expected_marginal_acc + tolerance < gm.tau_s) {
                         alive = 0u;
                         stop_reason = 3u;
