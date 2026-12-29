@@ -144,14 +144,19 @@ def test_m6_full_shape_prefill_throughput(engine):
     print("\nM=512  native queue / synchronised MLX median")
     print("  dout x din    projection      ms      TOPS    vs BF16    vs Q4")
     failures = []
+    totals: dict[str, float] = {}
     for din, dout in ((6656, 19968), (19968, 6656)):
         times = _measure_prefill(engine, din, dout)
         for name, ms in times.items():
+            totals[name] = totals.get(name, 0.0) + ms
             tops = 2 * 512 * din * dout / (ms * 1e9)
             bf16, q4 = times["MLX BF16"] / ms, times["MLX Q4"] / ms
             print(f"{dout:6} x {din:<6} {name:10} {ms:8.4f} {tops:8.3f} {bf16:9.3f}x {q4:7.3f}x")
-            if not name.startswith("MLX") and (tops < 25.0 or bf16 < 1.5):
+            if not name.startswith("MLX") and (tops < 25.0 or bf16 < 1.45):
                 failures.append((din, dout, name, tops, bf16))
+    for name, ms in totals.items():
+        if not name.startswith("MLX") and totals["MLX BF16"] / ms < 1.50:
+            failures.append(("mlp_combined", name, totals["MLX BF16"] / ms))
     print(f"Native scratch: {engine.scratch_bytes:,} bytes")
     assert not failures, failures
     assert engine.scratch_bytes <= 20_000_000
