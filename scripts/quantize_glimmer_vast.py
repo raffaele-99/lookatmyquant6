@@ -409,7 +409,9 @@ def _retained_shapes(spec, draft=False):
     return shapes
 
 
-def _choices(name, layers):
+def _choices(name, layers, *, allow_2bit=False):
+    if allow_2bit:
+        return (32, 40, 48, 56, 64)
     layer = int(name.split(".")[2])
     boundary = layer < 2 or layer >= layers - 2
     if ".self_attn." in name:
@@ -422,7 +424,8 @@ def _stq_bytes(shape, n, scale_dtype):
     return m * k * n // 128 + (m + k) * np.dtype(_scale_type(scale_dtype)).itemsize
 
 
-def allocate_mixed_rates_dp(importance=None, budget_bytes=DEFAULT_STQ_BUDGET, *, spec=GLIMMER, scale_dtype="f16"):
+def allocate_mixed_rates_dp(importance=None, budget_bytes=DEFAULT_STQ_BUDGET, *, spec=GLIMMER, scale_dtype="f16",
+                            allow_2bit=False):
     """Solve the multiple-choice knapsack exactly, including both scale vectors.
 
     Subtract mandatory floors before taking the GCD of all legal byte increments.
@@ -433,7 +436,7 @@ def allocate_mixed_rates_dp(importance=None, budget_bytes=DEFAULT_STQ_BUDGET, *,
     costs = []
     floor = 0
     for name, shape in shapes.items():
-        rates = _choices(name, spec.layers)
+        rates = _choices(name, spec.layers, allow_2bit=allow_2bit)
         base = _stq_bytes(shape, rates[0], scale_dtype)
         floor += base
         value = float(importance.get(name, math.prod(shape)))
@@ -468,10 +471,12 @@ def allocate_mixed_rates_dp(importance=None, budget_bytes=DEFAULT_STQ_BUDGET, *,
 
 
 def summarize_allocation_budget(rates, *, spec=GLIMMER, scale_dtype="f16", lm_head_mode="cert5p1",
-                                embed_mode="omit", budget_bytes=DEFAULT_STQ_BUDGET):
+                                embed_mode="omit", budget_bytes=DEFAULT_STQ_BUDGET, allow_2bit=False):
     """Report static weights, not live KV cache, activations or allocator overhead."""
     shapes = _matrix_shapes(spec)
-    if set(shapes) != set(rates) or any(n not in _choices(name, spec.layers) for name, n in rates.items()):
+    if set(shapes) != set(rates) or any(
+        n not in _choices(name, spec.layers, allow_2bit=allow_2bit) for name, n in rates.items()
+    ):
         raise ValueError("Allocation does not match the model or violates a precision floor")
     stq = sum(_stq_bytes(shape, rates[name], scale_dtype) for name, shape in shapes.items())
     if stq > budget_bytes:
@@ -1024,11 +1029,11 @@ def run_synthetic_dryrun(out_dir, *, seed=123, scale_dtype="f16", embed_mode="bf
     return report
 
 
-def _plan(rates, spec, scale_dtype, embed_mode, lm_head_mode, budget):
+def _plan(rates, spec, scale_dtype, embed_mode, lm_head_mode, budget, *, allow_2bit=False):
     summary = summarize_allocation_budget(rates, spec=spec, budget_bytes=budget, scale_dtype=scale_dtype,
-                                          embed_mode=embed_mode, lm_head_mode=lm_head_mode)
+                                          embed_mode=embed_mode, lm_head_mode=lm_head_mode, allow_2bit=allow_2bit)
     return dict(format=FORMAT, trellis=rates, scale_dtype=scale_dtype, embed_mode=embed_mode,
-                lm_head_mode=lm_head_mode, budget=summary)
+                lm_head_mode=lm_head_mode, allow_2bit=allow_2bit, budget=summary)
 
 
 # Production-only extension. One CTA owns a complete cyclic trellis. The state
@@ -2066,8 +2071,10 @@ def _run_stages_cuda(args, codec, store):
     if not store.has("teacher"):
         store.save("teacher", _teacher_cuda(target, data, args))
     teacher = store.read("teacher")
-    rates = allocate_mixed_rates_dp(teacher["importance"], args.budget_bytes, scale_dtype=args.scale_dtype)
-    plan = _plan(rates, GLIMMER, args.scale_dtype, args.embed_mode, args.lm_head_mode, args.budget_bytes)
+    rates = allocate_mixed_rates_dp(teacher["importance"], args.budget_bytes, scale_dtype=args.scale_dtype,
+                                    allow_2bit=args.allow_2bit)
+    plan = _plan(rates, GLIMMER, args.scale_dtype, args.embed_mode, args.lm_head_mode, args.budget_bytes,
+                 allow_2bit=args.allow_2bit)
     plan.update(importance=teacher["importance"], target_revision=TARGET_REV, draft_revision=DRAFT_REV)
     print(json.dumps(plan["budget"]), flush=True)
     print("3/6 Prefix-propagated PAIR1 LDLQ", flush=True)
@@ -2137,6 +2144,8 @@ def main(argv=None):
     parser.add_argument("--embed-mode", choices=("omit", "bf16"))
     parser.add_argument("--lm-head-mode", choices=("cert5p1", "cert4p1", "omit", "bf16"), default="cert5p1")
     parser.add_argument("--budget-bytes", type=int, default=DEFAULT_STQ_BUDGET)
+    parser.add_argument("--allow-2bit", action="store_true",
+                        help="Unlock 2.00 bpw (N=32) PAIR1 across all trunk projections for ~7 GB builds")
     parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--train-blocks", type=int, default=48, help="Training sequences per domain")
     parser.add_argument("--eval-blocks", type=int, default=8, help="Held-out sequences per domain")

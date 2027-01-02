@@ -55,12 +55,13 @@ It recommends a stock Qwen4 checkpoint for your Mac.
 
 | Unified memory | Qwen4 checkpoint | Router mode |
 |---|---|---|
-| 32 GB or more | `18.6GB` | None |
-| 22 GB to under 32 GB | `14.0GB` | None |
-| 15 GB to under 22 GB | `3.5-17.1GB` | `balanced` |
+| 20 GB or more | `11.8GB` | None |
+| 15 GB to under 20 GB | `3.5-17.1GB` | `balanced` |
 | Under 15 GB | `3.5-17.1GB` | `fast` |
 
-Select a different [Qwen4 checkpoint](qwen4-35b-a3b.md#checkpoints) in the wizard or Settings.
+The default configuration and its Chat and Coding profiles use the `11.8GB` [Qwen4 checkpoint](qwen4-35b-a3b.md#checkpoints).
+The app marks cached catalogue models as **Downloaded** under **Hugging Face**.
+Use **On This Mac** for custom folders and other local checkpoints.
 Choose **Stock** for standard weights or **Swift** for the [BF16 overlay](qwen4-35b-a3b.md#swift-qwen4-bf16-attention-overlay) on whole checkpoints.
 For Mistral 5 Nano, choose a [residency preset](mistral5-nano.md#shortcut-moe-ssd-streaming).
 

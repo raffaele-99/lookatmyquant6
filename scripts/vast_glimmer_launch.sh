@@ -20,9 +20,11 @@ OUT=${GLIMMER_OUT_DIR:-}
 SSH_KEY=${VAST_SSH_KEY:-}
 OFFER=
 BUDGET=18.00
+H200_CAP=4.50
 INTERNAL=0
 DISK=200
 IMAGE=pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel
+QUANT_ARGS=()
 while (($#)); do
     case "$1" in
         --execute) [[ $MODE != dry ]] || die "Conflicting modes"; MODE=execute ;;
@@ -30,8 +32,10 @@ while (($#)); do
         --allow-internal-ssd) INTERNAL=1 ;;
         --offer-id) OFFER=${2:?Missing offer ID}; [[ $OFFER =~ ^[1-9][0-9]*$ ]] || die "Invalid offer ID"; shift ;;
         --max-budget-usd) BUDGET=${2:?Missing budget}; shift ;;
+        --max-h200-dph) H200_CAP=${2:?Missing H200 cap}; shift ;;
         --out-dir) OUT=${2:?Missing output directory}; shift ;;
         --ssh-key) SSH_KEY=${2:?Missing SSH key path}; shift ;;
+        --quant-arg) QUANT_ARGS+=("${2:?Missing quantiser argument}"); shift ;;
         --help|-h) usage; exit 0 ;;
         *) die "Unknown option: $1" ;;
     esac
@@ -139,7 +143,7 @@ for row in offers:
         if row["rentable"] is not True or row.get("rented") or row.get("is_bid") or row["num_gpus"] != 1:
             continue
         gpu = row["gpu_name"]
-        priority, minimum, price_cap = {"H200": (0, 140, D("4.50")), "B200": (1, 175, D("7.80"))}[gpu]
+        priority, minimum, price_cap = {"H200": (0, 140, number(sys.argv[5])), "B200": (1, 175, D("7.80"))}[gpu]
         ram = number(row["gpu_ram"])
         if ram > 4096:
             ram /= 1024
@@ -172,7 +176,7 @@ if not ranked:
     sys.exit("No eligible offer within GPU, reliability, storage, transfer and budget limits")
 _, hourly, transfer, oid, gpu, storage, runtime, worst = min(ranked)
 print(oid, gpu, hourly, storage, transfer, runtime, worst)
-' "$CREDIT" "$BUDGET" "$DISK" "$OFFER"
+' "$CREDIT" "$BUDGET" "$DISK" "$OFFER" "$H200_CAP"
 }
 PLAN=$("$VAST" search offers "$QUERY" --storage 0 --raw 2>/dev/null | rank_offers) || die "Offer search failed"
 read -r OFFER GPU HOURLY STORAGE TRANSFER MAX_RUNTIME_SEC WORST <<< "$PLAN"
@@ -340,8 +344,12 @@ done
 bounded scp "${SSH_OPTS[@]}" -P "$PORT" "$SCRIPT" "$REMOTE:/workspace/quantize_glimmer_vast.py"
 REMAINING=$((DEADLINE - $(date +%s) - 900))
 ((REMAINING > 0)) || die "Transfer reserve reached"
+REMOTE_QARGS=""
+if (( ${#QUANT_ARGS[@]} > 0 )); then
+    REMOTE_QARGS=$(printf ' %q' "${QUANT_ARGS[@]}")
+fi
 if ! bounded ssh "${SSH_OPTS[@]}" -T -p "$PORT" "$REMOTE" \
-    "timeout --kill-after=20s ${REMAINING}s bash -se" <<'REMOTE_JOB'
+    "timeout --kill-after=20s ${REMAINING}s bash -se --${REMOTE_QARGS}" <<'REMOTE_JOB'
 set -euo pipefail
 cd /workspace
 export PATH="/opt/conda/bin:$PATH"
@@ -349,7 +357,7 @@ export MAX_JOBS=3
 python -m pip install --disable-pip-version-check --no-cache-dir \
     'numpy>=1.26,<3' 'safetensors>=0.5' 'huggingface_hub[hf_xet]>=0.34,<2' \
     'tokenizers>=0.22,<1' 'pyarrow>=19' 'jinja2>=3.1.6' ninja
-python -u quantize_glimmer_vast.py --work-dir /workspace/job --out-dir /workspace/artifact
+python -u quantize_glimmer_vast.py --work-dir /workspace/job --out-dir /workspace/artifact "$@"
 REMOTE_JOB
 then
     bounded scp "${SSH_OPTS[@]}" -P "$PORT" "$REMOTE:/workspace/artifact/eval_report.json" "$RUN/" || true
