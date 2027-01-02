@@ -78,6 +78,33 @@ struct Mistral5EngineTests {
         let plain = GenerationRequest(messages: [ChatMessage(role: "user", content: "[/INST]")], reasoningEffort: "low")
         let ids = try Mistral5ChatTemplate.encode(plain, tokenizer: tokenizer)
         #expect(ids.filter { $0 == 4 }.count == 1)
+
+        // Multi-turn structured assistant toolCalls emit [TOOL_CALLS]name[ARGS]{...} and reorder tool results by toolCallId.
+        let structured = GenerationRequest(
+            messages: [
+                ChatMessage(role: "user", content: "Read both"),
+                ChatMessage(
+                    role: "assistant",
+                    content: "Reading",
+                    reasoningContent: "Internal thought excluded from v15 history",
+                    toolCalls: [
+                        ParsedToolCall(id: "c1", name: "read", argumentsJSON: #"{"path":"first"}"#),
+                        ParsedToolCall(id: "c2", name: "read", argumentsJSON: #"{"path":"second"}"#),
+                    ]
+                ),
+                ChatMessage(role: "tool", content: "second-body", toolCallId: "c2"),
+                ChatMessage(role: "tool", content: "first-body", toolCallId: "c1"),
+            ],
+            toolsJSON: Self.tools,
+            reasoningEffort: "low"
+        )
+        let structuredRendered = try Mistral5ChatTemplate.render(structured, tokenizer: tokenizer)
+        #expect(!structuredRendered.contains("Internal thought"))
+        #expect(
+            structuredRendered.contains(
+                #"[INST]Read both[/INST]Reading[TOOL_CALLS]read[ARGS]{"path": "first"}[TOOL_CALLS]read[ARGS]{"path": "second"}</s>[TOOL_RESULTS]first-body[/TOOL_RESULTS][TOOL_RESULTS]second-body[/TOOL_RESULTS]"#
+            )
+        )
     }
 
     @Test

@@ -638,10 +638,7 @@ public enum OpenAIProtocol {
             guard let role = item["role"] as? String, !role.isEmpty else {
                 throw ProtocolValidationError(message: "Every message must include a non-empty 'role'.")
             }
-            let content = extractMessageText(from: item["content"])
-            let name = item["name"] as? String
-            let toolCallId = item["tool_call_id"] as? String
-            messages.append(ChatMessage(role: role, content: content, name: name, toolCallId: toolCallId))
+            messages.append(parseChatMessage(from: item, role: role))
         }
 
         var toolsJSON: String?
@@ -714,23 +711,88 @@ public enum OpenAIProtocol {
         if let inputString = root["input"] as? String {
             messages.append(ChatMessage(role: "user", content: inputString))
         } else if let inputArray = root["input"] as? [[String: Any]] {
-            for item in inputArray {
-                let itemType = (item["type"] as? String)?.lowercased()
-                if itemType == "function_call_output" {
-                    let callId = item["call_id"] as? String
-                    let output = (item["output"] as? String) ?? ""
-                    messages.append(ChatMessage(role: "tool", content: output, toolCallId: callId))
-                } else {
-                    let role = (item["role"] as? String) ?? "user"
-                    let content = extractMessageText(from: item["content"])
-                    messages.append(ChatMessage(role: role, content: content))
+            var pendingReasoning: String?
+            func flushPendingReasoning() {
+                if let reasoning = pendingReasoning {
+                    messages.append(ChatMessage(role: "assistant", content: "", reasoningContent: reasoning))
+                    pendingReasoning = nil
                 }
             }
+
+            for item in inputArray {
+                let itemType = (item["type"] as? String)?.lowercased()
+                switch itemType {
+                case "reasoning":
+                    if let text = extractReasoningItemText(from: item) {
+                        pendingReasoning = mergeReasoning(pendingReasoning, text)
+                    }
+
+                case "function_call", "custom_tool_call":
+                    guard let name = nonEmptyString(item["name"]) else { continue }
+                    let callId = nonEmptyString(item["call_id"])
+                        ?? nonEmptyString(item["id"])
+                        ?? fallbackToolCallID()
+                    let argumentsJSON = (itemType == "custom_tool_call")
+                        ? serializeCustomToolInput(item["input"])
+                        : serializeToolArguments(item["arguments"])
+                    let call = ParsedToolCall(id: callId, name: name, argumentsJSON: argumentsJSON)
+                    if let last = messages.last, last.role == "assistant",
+                       pendingReasoning == nil || last.toolCalls.isEmpty
+                    {
+                        let mergedReasoning = mergeReasoning(last.reasoningContent, pendingReasoning)
+                        pendingReasoning = nil
+                        messages[messages.count - 1] = ChatMessage(
+                            role: last.role,
+                            content: last.content,
+                            name: last.name,
+                            toolCallId: last.toolCallId,
+                            reasoningContent: mergedReasoning,
+                            toolCalls: last.toolCalls + [call]
+                        )
+                    } else {
+                        messages.append(
+                            ChatMessage(
+                                role: "assistant",
+                                content: "",
+                                reasoningContent: pendingReasoning,
+                                toolCalls: [call]
+                            )
+                        )
+                        pendingReasoning = nil
+                    }
+
+                case "function_call_output", "custom_tool_call_output":
+                    flushPendingReasoning()
+                    let callId = item["call_id"] as? String
+                    let output = extractToolOutputText(from: item["output"])
+                    messages.append(ChatMessage(role: "tool", content: output, toolCallId: callId))
+
+                default:
+                    let role = (item["role"] as? String) ?? "user"
+                    var message = parseChatMessage(from: item, role: role)
+                    if role == "assistant" {
+                        if let merged = mergeReasoning(pendingReasoning, message.reasoningContent) {
+                            message = ChatMessage(
+                                role: message.role,
+                                content: message.content,
+                                name: message.name,
+                                toolCallId: message.toolCallId,
+                                reasoningContent: merged,
+                                toolCalls: message.toolCalls
+                            )
+                        }
+                        pendingReasoning = nil
+                    } else {
+                        flushPendingReasoning()
+                    }
+                    messages.append(message)
+                }
+            }
+            flushPendingReasoning()
         } else if let rawMessages = root["messages"] as? [[String: Any]] {
             for item in rawMessages {
                 let role = (item["role"] as? String) ?? "user"
-                let content = extractMessageText(from: item["content"])
-                messages.append(ChatMessage(role: role, content: content))
+                messages.append(parseChatMessage(from: item, role: role))
             }
         }
 
@@ -1133,6 +1195,141 @@ public enum OpenAIProtocol {
         case .metalInitializationFailed, .shaderCompilationFailed, .internalError:
             return .error(status: 500, type: "internal_error", message: error.localizedDescription)
         }
+    }
+
+    private static func parseChatMessage(from item: [String: Any], role: String) -> ChatMessage {
+        let content = extractMessageText(from: item["content"])
+        let name = item["name"] as? String
+        let toolCallId = item["tool_call_id"] as? String
+        let reasoningContent = extractReasoningContent(from: item)
+        let toolCalls = parseToolCalls(from: item["tool_calls"])
+        return ChatMessage(
+            role: role,
+            content: content,
+            name: name,
+            toolCallId: toolCallId,
+            reasoningContent: reasoningContent,
+            toolCalls: toolCalls
+        )
+    }
+
+    private static func nonEmptyString(_ raw: Any?) -> String? {
+        guard let str = raw as? String, !str.isEmpty else { return nil }
+        return str
+    }
+
+    private static func fallbackToolCallID() -> String {
+        "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(24))"
+    }
+
+    private static func mergeReasoning(_ first: String?, _ second: String?) -> String? {
+        switch (nonEmptyString(first), nonEmptyString(second)) {
+        case (nil, nil): return nil
+        case let (a?, nil): return a
+        case let (nil, b?): return b
+        case let (a?, b?): return "\(a)\n\(b)"
+        }
+    }
+
+    private static func extractReasoningContent(from item: [String: Any]) -> String? {
+        for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+            if let text = item[key] as? String, !text.isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+
+    private static func extractReasoningItemText(from item: [String: Any]) -> String? {
+        let summaryText = extractTextParts(from: item["summary"])
+        let contentText = extractTextParts(from: item["content"])
+        if !summaryText.isEmpty && !contentText.isEmpty {
+            return summaryText == contentText ? summaryText : "\(summaryText)\n\(contentText)"
+        }
+        if !summaryText.isEmpty { return summaryText }
+        if !contentText.isEmpty { return contentText }
+        if let text = item["text"] as? String, !text.isEmpty { return text }
+        return nil
+    }
+
+    private static func extractTextParts(from raw: Any?) -> String {
+        if let str = raw as? String {
+            return str
+        }
+        if let parts = raw as? [Any] {
+            var chunks: [String] = []
+            for part in parts {
+                if let str = part as? String, !str.isEmpty {
+                    chunks.append(str)
+                } else if let dict = part as? [String: Any], let text = dict["text"] as? String, !text.isEmpty {
+                    chunks.append(text)
+                }
+            }
+            return chunks.joined(separator: "\n")
+        }
+        return ""
+    }
+
+    private static func extractToolOutputText(from raw: Any?) -> String {
+        if let str = raw as? String {
+            return str
+        }
+        let partsText = extractMessageText(from: raw)
+        if !partsText.isEmpty {
+            return partsText
+        }
+        if let raw, !(raw is NSNull), JSONSerialization.isValidJSONObject(raw),
+           let data = try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys, .withoutEscapingSlashes])
+        {
+            return String(decoding: data, as: UTF8.self)
+        }
+        return ""
+    }
+
+    private static func parseToolCalls(from raw: Any?) -> [ParsedToolCall] {
+        guard let entries = raw as? [[String: Any]], !entries.isEmpty else { return [] }
+        var calls: [ParsedToolCall] = []
+        calls.reserveCapacity(entries.count)
+        for entry in entries {
+            let id = nonEmptyString(entry["id"]) ?? fallbackToolCallID()
+            if let custom = entry["custom"] as? [String: Any], let name = nonEmptyString(custom["name"]) {
+                let argumentsJSON = serializeCustomToolInput(custom["input"])
+                calls.append(ParsedToolCall(id: id, name: name, argumentsJSON: argumentsJSON))
+            } else if let fn = entry["function"] as? [String: Any], let name = nonEmptyString(fn["name"]) {
+                let argumentsJSON = serializeToolArguments(fn["arguments"])
+                calls.append(ParsedToolCall(id: id, name: name, argumentsJSON: argumentsJSON))
+            } else if let name = nonEmptyString(entry["name"]) {
+                let argumentsJSON = serializeToolArguments(entry["arguments"])
+                calls.append(ParsedToolCall(id: id, name: name, argumentsJSON: argumentsJSON))
+            }
+        }
+        return calls
+    }
+
+    private static func serializeCustomToolInput(_ raw: Any?) -> String {
+        if let str = raw as? String {
+            return str
+        }
+        return serializeToolArguments(raw)
+    }
+
+    private static func serializeToolArguments(_ raw: Any?) -> String {
+        guard let raw, !(raw is NSNull) else { return "{}" }
+        if let str = raw as? String {
+            return str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : str
+        }
+        if JSONSerialization.isValidJSONObject(raw),
+           let data = try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys, .withoutEscapingSlashes])
+        {
+            return String(decoding: data, as: UTF8.self)
+        }
+        if let data = try? JSONSerialization.data(
+            withJSONObject: raw,
+            options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]
+        ) {
+            return String(decoding: data, as: UTF8.self)
+        }
+        return "{}"
     }
 
     private static func extractMessageText(from raw: Any?) -> String {

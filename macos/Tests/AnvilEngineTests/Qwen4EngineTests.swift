@@ -126,6 +126,49 @@ struct Qwen4EngineTests {
         #expect(throws: AnvilEngineError.self) {
             try Qwen4ChatTemplate.render(GenerationRequest(toolsJSON: "invalid"))
         }
+
+        // Multi-turn structured assistant toolCalls render Qwen4 XML tool_call blocks while preserving <think></think>.
+        let toolHistory = [
+            ChatMessage(role: "user", content: "Lookup code A"),
+            ChatMessage(
+                role: "assistant",
+                content: "Checking",
+                toolCalls: [
+                    ParsedToolCall(id: "call_1", name: "lookup", argumentsJSON: #"{"code":"A","count":2,"flag":true,"tags":["x","y"]}"#),
+                    ParsedToolCall(id: "call_2", name: "lookup", argumentsJSON: "{}"),
+                ]
+            ),
+            ChatMessage(role: "tool", content: "OK", toolCallId: "call_1"),
+        ]
+        let toolPrompt = try Qwen4ChatTemplate.render(GenerationRequest(messages: toolHistory, toolsJSON: tools))
+        let expectedAssistant =
+            "<|im_start|>assistant\n<think></think>Checking\n"
+            + "<tool_call>\n<function=lookup>\n"
+            + "<parameter=code>\nA\n</parameter>\n"
+            + "<parameter=count>\n2\n</parameter>\n"
+            + "<parameter=flag>\ntrue\n</parameter>\n"
+            + "<parameter=tags>\n[\"x\",\"y\"]\n</parameter>\n"
+            + "</function>\n</tool_call>\n"
+            + "<tool_call>\n<function=lookup>\n</function>\n</tool_call><|im_end|>\n"
+        #expect(toolPrompt.contains(expectedAssistant))
+
+        let emptyContentToolHistory = [
+            ChatMessage(role: "user", content: "Lookup"),
+            ChatMessage(
+                role: "assistant",
+                content: "",
+                toolCalls: [ParsedToolCall(id: "call_3", name: "lookup", argumentsJSON: #"{"code":"42"}"#)]
+            ),
+            ChatMessage(role: "tool", content: "Done", toolCallId: "call_3"),
+        ]
+        let emptyContentPrompt = try Qwen4ChatTemplate.render(
+            GenerationRequest(messages: emptyContentToolHistory, toolsJSON: tools)
+        )
+        #expect(
+            emptyContentPrompt.contains(
+                "<|im_start|>assistant\n<think></think><tool_call>\n<function=lookup>\n<parameter=code>\n42\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+            )
+        )
     }
 
     private func tokenizer() throws -> BPETokenizer {

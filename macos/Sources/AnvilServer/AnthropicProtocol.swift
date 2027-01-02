@@ -326,18 +326,40 @@ public enum AnthropicProtocol {
                 messages.append(ChatMessage(role: role, content: text))
             } else if let blocks = item["content"] as? [[String: Any]] {
                 var textParts: [String] = []
+                var thinkingParts: [String] = []
+                var toolCalls: [ParsedToolCall] = []
+
+                func flushPendingMessage() {
+                    let reasoningText = thinkingParts.joined(separator: "\n")
+                    let reasoning = reasoningText.isEmpty ? nil : reasoningText
+                    if !textParts.isEmpty || reasoning != nil || !toolCalls.isEmpty {
+                        messages.append(
+                            ChatMessage(
+                                role: role,
+                                content: textParts.joined(separator: "\n"),
+                                reasoningContent: reasoning,
+                                toolCalls: toolCalls
+                            )
+                        )
+                        textParts.removeAll()
+                        thinkingParts.removeAll()
+                        toolCalls.removeAll()
+                    }
+                }
+
                 for block in blocks {
                     let blockType = (block["type"] as? String)?.lowercased() ?? "text"
                     switch blockType {
+                    case "thinking":
+                        if let thinking = block["thinking"] as? String, !thinking.isEmpty {
+                            thinkingParts.append(thinking)
+                        }
                     case "text":
                         if let text = block["text"] as? String {
                             textParts.append(text)
                         }
                     case "tool_result":
-                        if !textParts.isEmpty {
-                            messages.append(ChatMessage(role: role, content: textParts.joined(separator: "\n")))
-                            textParts.removeAll()
-                        }
+                        flushPendingMessage()
                         let toolUseId = block["tool_use_id"] as? String
                         let resultText: String
                         if let str = block["content"] as? String {
@@ -349,23 +371,29 @@ public enum AnthropicProtocol {
                         }
                         messages.append(ChatMessage(role: "tool", content: resultText, toolCallId: toolUseId))
                     case "tool_use":
+                        let id = (block["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                            ?? "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(24))"
                         let name = (block["name"] as? String) ?? "tool"
                         let inputJSON: String
-                        if let inputObj = block["input"],
-                           let inputData = try? JSONSerialization.data(withJSONObject: inputObj, options: [.withoutEscapingSlashes])
+                        if let inputStr = block["input"] as? String {
+                            inputJSON = inputStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : inputStr
+                        } else if let inputObj = block["input"], !(inputObj is NSNull),
+                                  JSONSerialization.isValidJSONObject(inputObj),
+                                  let inputData = try? JSONSerialization.data(
+                                      withJSONObject: inputObj,
+                                      options: [.sortedKeys, .withoutEscapingSlashes]
+                                  )
                         {
                             inputJSON = String(decoding: inputData, as: UTF8.self)
                         } else {
                             inputJSON = "{}"
                         }
-                        textParts.append("<tool_use name=\"\(name)\">\(inputJSON)</tool_use>")
+                        toolCalls.append(ParsedToolCall(id: id, name: name, argumentsJSON: inputJSON))
                     default:
                         break
                     }
                 }
-                if !textParts.isEmpty {
-                    messages.append(ChatMessage(role: role, content: textParts.joined(separator: "\n")))
-                }
+                flushPendingMessage()
             } else {
                 messages.append(ChatMessage(role: role, content: ""))
             }

@@ -48,36 +48,124 @@ public enum GlimmerChatTemplate {
         if !tools.functions.isEmpty || !tools.metadata.isEmpty {
             system.append(tools.declarations)
         }
-        if let formatInstruction = request.systemInstructionForResponseFormat {
-            system.append(escape(formatInstruction))
+        switch request.responseFormat {
+        case let .jsonSchema(_, _, schemaJSON, _):
+            let formattedSchema: String
+            if let data = schemaJSON.data(using: .utf8),
+                let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
+                let json = try? GlimmerTools.json(object)
+            {
+                formattedSchema = json
+            } else {
+                formattedSchema = escape(schemaJSON)
+            }
+            system.append(
+                "In your final response to the user's latest message the output must adhere to the following json schema: \(formattedSchema)"
+            )
+        case .jsonObject:
+            if let formatInstruction = request.systemInstructionForResponseFormat {
+                system.append(escape(formatInstruction))
+            }
+        case nil:
+            break
         }
         if !instructions.lowercased().contains("reasoning strength:") {
             system.append("Reasoning strength: \(strength).")
         }
         if recipients { system.append(tools.validRecipients) }
 
+        var callNames: [String: String] = [:]
+        for msg in request.messages {
+            for call in msg.toolCalls where !call.id.isEmpty && !call.name.isEmpty {
+                callNames[call.id] = call.name
+            }
+        }
+
+        let rest = Array(messages)
         var result = "<|begin_of_text|>" + header("system") + system.joined(separator: "\n\n") + "<|eot|>"
-        for message in messages {
+        for (index, message) in rest.enumerated() {
+            let nextRole = (index + 1 < rest.count) ? rest[index + 1].role : nil
+            let endToken = (nextRole == message.role) ? "<|eom|>" : "<|eot|>"
             let body = escape(message.content)
             switch message.role {
             case "user", "system", "developer":
-                result += header(message.role) + body
+                result += header(message.role) + body + "<|eot|>"
             case "assistant":
-                result += header(recipients ? "assistant to=user" : "assistant") + body
+                let reasoning = nonEmpty(message.reasoningContent)
+                if recipients {
+                    if let reasoning {
+                        result += "<|start|>assistant to=self<|message|>\(escape(reasoning))<|eom|>"
+                    }
+                    if !message.toolCalls.isEmpty {
+                        if !body.isEmpty {
+                            result += "<|start|>assistant to=commentary<|message|>\(body)<|eom|>"
+                        }
+                        for (tcIndex, call) in message.toolCalls.enumerated() {
+                            let tail = (tcIndex == message.toolCalls.count - 1) ? endToken : "<|eom|>"
+                            result += "<|start|>assistant to=\(escapeHeader(call.name))<|message|>\(try renderAtem(call))\(tail)"
+                        }
+                    } else if !body.isEmpty || reasoning == nil {
+                        result += "<|start|>assistant to=user<|message|>\(body)<|eot|>"
+                    }
+                } else {
+                    var text = ""
+                    if let reasoning {
+                        text += "<think>\(escape(reasoning))</think>"
+                    }
+                    text += body
+                    for call in message.toolCalls {
+                        if !text.isEmpty { text += "\n" }
+                        text += try renderAtem(call)
+                    }
+                    result += header("assistant") + text + "<|eot|>"
+                }
             case "tool":
-                guard let name = message.name.flatMap({ $0.isEmpty ? nil : $0 }) ?? message.toolCallId,
-                    !name.isEmpty
-                else {
+                let name = nonEmpty(message.name)
+                    ?? message.toolCallId.flatMap { callNames[$0] }
+                    ?? nonEmpty(message.toolCallId)
+                guard let name else {
                     throw AnvilEngineError.tokenizationFailed("Tool response requires a name or tool call id")
                 }
                 result += header("tool " + escapeHeader(name))
-                result += "<tool_output name=\"\(attribute(name))\">\n\(body)\n</tool_output>"
+                result += "<tool_output name=\"\(attribute(name))\">\n\(body)\n</tool_output><|eot|>"
             default:
                 throw AnvilEngineError.tokenizationFailed("Unsupported chat role \(message.role)")
             }
-            result += "<|eot|>"
         }
         return result + (recipients ? "<|start|>assistant" : header("assistant"))
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        return value
+    }
+
+    private static func renderAtem(_ call: ParsedToolCall) throws -> String {
+        var out = "<atem:function_calls>\n<atem:invoke name=\"\(attribute(call.name))\">\n"
+        for (key, value) in ToolArgumentsJSON.orderedEntries(from: call.argumentsJSON) {
+            out += "<atem:parameter name=\"\(attribute(key))\">\(try renderAtemValue(value))</atem:parameter>\n"
+        }
+        out += "</atem:invoke>\n</atem:function_calls>"
+        return out
+    }
+
+    private static func renderAtemValue(_ value: Any) throws -> String {
+        if value is NSNull {
+            return "null"
+        }
+        if let string = value as? String {
+            return escape(string)
+        }
+        if let number = value as? NSNumber {
+            if ToolArgumentsJSON.isBoolean(number) {
+                return number.boolValue ? "true" : "false"
+            }
+            return escape(String(describing: number))
+        }
+        if value is [String: Any] || value is [Any] {
+            return try GlimmerTools.json(value)
+        }
+        return escape(String(describing: value))
     }
 
     fileprivate static func escape(_ value: String) -> String {
@@ -184,7 +272,7 @@ struct GlimmerTools: Sendable {
     }
 
     /// Match the training renderer's JSON spacing without changing punctuation in string values.
-    private static func json(_ value: Any) throws -> String {
+    fileprivate static func json(_ value: Any) throws -> String {
         let data = try JSONSerialization.data(
             withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]
         )

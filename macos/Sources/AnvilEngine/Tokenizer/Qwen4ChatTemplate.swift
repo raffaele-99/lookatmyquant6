@@ -34,6 +34,10 @@ public enum Qwen4ChatTemplate {
             case "system", "user": break
             case "assistant":
                 body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !message.toolCalls.isEmpty {
+                    let renderedCalls = message.toolCalls.map(renderToolCall).joined(separator: "\n")
+                    body = body.isEmpty ? renderedCalls : "\(body)\n\(renderedCalls)"
+                }
                 if !body.hasPrefix("<think>") { body = "<think></think>" + body }
             case "tool": body += "\n"
             default: throw AnvilEngineError.tokenizationFailed("Unknown Qwen4 role \(role)")
@@ -41,6 +45,37 @@ public enum Qwen4ChatTemplate {
             prompt += "<|im_start|>\(role)\n\(body)<|im_end|>\n"
         }
         return prompt + "<|im_start|>assistant\n<think>" + (effort == "off" ? "</think>" : "")
+    }
+
+    private static func renderToolCall(_ call: ParsedToolCall) -> String {
+        let name = call.name.replacingOccurrences(of: "<|", with: "< |")
+        var out = "<tool_call>\n<function=\(name)>\n"
+        for (key, value) in ToolArgumentsJSON.orderedEntries(from: call.argumentsJSON) {
+            let safeKey = key.replacingOccurrences(of: "<|", with: "< |")
+            out += "<parameter=\(safeKey)>\n\(renderToolParameterValue(value))\n</parameter>\n"
+        }
+        out += "</function>\n</tool_call>"
+        return out
+    }
+
+    private static func renderToolParameterValue(_ value: Any) -> String {
+        let raw: String
+        if value is NSNull {
+            raw = "null"
+        } else if let string = value as? String {
+            raw = string
+        } else if let number = value as? NSNumber {
+            raw = ToolArgumentsJSON.isBoolean(number) ? (number.boolValue ? "true" : "false") : String(describing: number)
+        } else if (value is [String: Any] || value is [Any]),
+            let data = try? JSONSerialization.data(
+                withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]
+            )
+        {
+            raw = String(decoding: data, as: UTF8.self)
+        } else {
+            raw = String(describing: value)
+        }
+        return raw.replacingOccurrences(of: "<|", with: "< |")
     }
 }
 

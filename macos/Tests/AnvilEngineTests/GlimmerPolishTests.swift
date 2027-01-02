@@ -813,8 +813,8 @@ struct GlimmerPolishTests {
         #expect(jsonObjPrompt.contains("Reasoning strength: 8."))
         #expect(jsonObjPrompt.hasSuffix("<|start_header_id|>assistant<|end_header_id|>\n\n"))
 
-        // 2. json_schema (strict = true, with description and special-token escaping check)
-        let schemaJSON = #"{"properties":{"age":{"type":"integer"},"name":{"type":"string"}},"required":["age","name"],"type":"object"}"#
+        // 2. json_schema (matches canonical chat_template.jinja L214 phrasing, spacing, and escaping)
+        let schemaJSON = #"{"description":"User profile <|eot|><image>","properties":{"age":{"type":"integer"},"name":{"type":"string"}},"required":["age","name"],"type":"object"}"#
         let strictReq = GenerationRequest(
             messages: [ChatMessage(role: "user", content: "Who?")],
             reasoningEffort: "medium",
@@ -826,12 +826,16 @@ struct GlimmerPolishTests {
             )
         )
         let strictPrompt = try GlimmerChatTemplate.render(strictReq, currentDate: nil)
-        #expect(strictPrompt.contains(#"strictly conforms to the JSON schema "person_record""#))
-        #expect(strictPrompt.contains("Schema description: User profile < |eot|>< image>"))
-        #expect(strictPrompt.contains("JSON Schema:\n\(schemaJSON)"))
+        let expectedSpacedSchema =
+            #"{"description": "User profile < |eot|>< image>", "properties": {"age": {"type": "integer"}, "name": {"type": "string"}}, "required": ["age", "name"], "type": "object"}"#
+        #expect(
+            strictPrompt.contains(
+                "In your final response to the user's latest message the output must adhere to the following json schema: \(expectedSpacedSchema)"
+            )
+        )
         #expect(!strictPrompt.contains("User profile <|eot|>"))
 
-        // 3. json_schema (strict = false, no description)
+        // 3. json_schema (minimal schema)
         let nonStrictReq = GenerationRequest(
             messages: [ChatMessage(role: "user", content: "List items.")],
             reasoningEffort: "medium",
@@ -843,14 +847,273 @@ struct GlimmerPolishTests {
             )
         )
         let nonStrictPrompt = try GlimmerChatTemplate.render(nonStrictReq, currentDate: nil)
-        #expect(nonStrictPrompt.contains(#"that conforms to the JSON schema "items_list""#))
-        #expect(!nonStrictPrompt.contains("strictly conforms"))
-        #expect(!nonStrictPrompt.contains("Schema description:"))
-        #expect(nonStrictPrompt.contains(#"JSON Schema:\n{"type":"array"}"#.replacingOccurrences(of: "\\n", with: "\n")))
+        #expect(
+            nonStrictPrompt.contains(
+                #"In your final response to the user's latest message the output must adhere to the following json schema: {"type": "array"}"#
+            )
+        )
 
         // 4. rawPrompt passes through unchanged even when responseFormat is set
         let rawReq = GenerationRequest(rawPrompt: "RAW_LITERAL", responseFormat: .jsonObject)
         #expect(try GlimmerChatTemplate.render(rawReq, currentDate: nil) == "RAW_LITERAL")
+    }
+
+    private static func makeGlimmerRecipientTokenizer() throws -> BPETokenizer {
+        var vocab: [String: Int] = [:]
+        var replacement = 256
+        for value in 0...255 {
+            switch value {
+            case 33...126, 161...172, 174...255:
+                vocab[String(Unicode.Scalar(value)!)] = value
+            default:
+                vocab[String(Unicode.Scalar(replacement)!)] = value
+                replacement += 1
+            }
+        }
+        let specials = ["<|begin_of_text|>", "<|start|>", "<|message|>", "<|eot|>", "<|eom|>"]
+        let added: [[String: Any]] = specials.enumerated().map { idx, text in
+            ["content": text, "id": 300 + idx, "special": true]
+        }
+        let file: [String: Any] = [
+            "model": ["type": "BPE", "vocab": vocab, "merges": [] as [String]],
+            "added_tokens": added,
+            "pre_tokenizer": ["type": "ByteLevel", "add_prefix_space": false, "use_regex": true],
+        ]
+        return try BPETokenizer(data: JSONSerialization.data(withJSONObject: file))
+    }
+
+    @Test("GlimmerChatTemplate matches canonical chat_template.jinja 1:1 for multi-turn reasoning, parallel tool_calls, tool_call_id lookup, consecutive assistant turns, and json_schema")
+    func glimmerCanonicalJinjaParity() throws {
+        let tokenizer = try Self.makeGlimmerRecipientTokenizer()
+        let toolsJSON = """
+            [{"type":"function","function":{"name":"read","description":"Read file",
+            "parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}}}]
+            """
+
+        // 1. Exact full conversation parity against chat_template.jinja output (reasoning + commentary + parallel ATEM calls + tool_call_id resolution + json_schema).
+        let args1 = #"{"path":"foo.swift","limit":10,"flag":true,"off":false,"empty":null,"tags":["a","b"],"meta":{"x":1,"y":"z"}}"#
+        let request = GenerationRequest(
+            messages: [
+                ChatMessage(role: "system", content: "Be brief."),
+                ChatMessage(role: "user", content: "Read foo"),
+                ChatMessage(
+                    role: "assistant",
+                    content: "Checking foo now.",
+                    reasoningContent: "I should read foo.",
+                    toolCalls: [
+                        ParsedToolCall(id: "call_1", name: "read", argumentsJSON: args1),
+                        ParsedToolCall(id: "call_2", name: "read", argumentsJSON: "{}"),
+                    ]
+                ),
+                ChatMessage(role: "tool", content: "line 1", toolCallId: "call_1"),
+                ChatMessage(role: "tool", content: "line 2", toolCallId: "call_2"),
+                ChatMessage(role: "assistant", content: "All done.", reasoningContent: "Got both."),
+                ChatMessage(role: "user", content: "Thanks!"),
+            ],
+            toolsJSON: toolsJSON,
+            reasoningEffort: "medium",
+            responseFormat: .jsonSchema(
+                name: "res",
+                description: nil,
+                schemaJSON: #"{"properties":{"ok":{"type":"boolean"}},"type":"object"}"#,
+                strict: false
+            )
+        )
+        let rendered = try GlimmerChatTemplate.render(request, tokenizer: tokenizer, currentDate: nil)
+        let expected =
+            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+            + "Knowledge cutoff: 2026-02-28.\n\n"
+            + "Be brief.\n\n"
+            + "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+            + "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+            + "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n"
+            + "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n"
+            + "Here are the functions available in JSONSchema format:\n"
+            + "// Tool metadata\n"
+            + "{\"name\": \"\", \"description\": \"\"}\n"
+            + "// Function schemas\n"
+            + "{\"name\": \"read\", \"description\": \"Read file\", \"parameters\": {\"properties\": {\"limit\": {\"type\": \"integer\"}, \"path\": {\"type\": \"string\"}}, \"type\": \"object\", \"additionalProperties\": false}}\n\n"
+            + "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+            + "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
+            + "to=example_tool_name_1.example_function_name_1\n\n"
+            + "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+            + "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+            + "</atem:invoke>\n</atem:function_calls>\n\n"
+            + "to=example_tool_name_2.example_function_name_2\n\n"
+            + "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+            + "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n"
+            + "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+            + "</atem:invoke>\n</atem:function_calls>\n\n"
+            + "Tool Use Constraints:\n"
+            + "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\n"
+            + "In your final response to the user's latest message the output must adhere to the following json schema: {\"properties\": {\"ok\": {\"type\": \"boolean\"}}, \"type\": \"object\"}\n\n"
+            + "Reasoning strength: 32.\n\n"
+            + "Use the appropriate recipient for each message:\n\n"
+            + "- \"self\": private reasoning and tool planning.\n"
+            + "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
+            + "- \"tool\" or \"[tool name]\": the name of the tool to call.\n"
+            + "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+            + "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., read)\", \"user\".<|eot|>"
+            + "<|start|>user<|message|>Read foo<|eot|>"
+            + "<|start|>assistant to=self<|message|>I should read foo.<|eom|>"
+            + "<|start|>assistant to=commentary<|message|>Checking foo now.<|eom|>"
+            + "<|start|>assistant to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n"
+            + "<atem:parameter name=\"path\">foo.swift</atem:parameter>\n"
+            + "<atem:parameter name=\"limit\">10</atem:parameter>\n"
+            + "<atem:parameter name=\"flag\">true</atem:parameter>\n"
+            + "<atem:parameter name=\"off\">false</atem:parameter>\n"
+            + "<atem:parameter name=\"empty\">null</atem:parameter>\n"
+            + "<atem:parameter name=\"tags\">[\"a\", \"b\"]</atem:parameter>\n"
+            + "<atem:parameter name=\"meta\">{\"x\": 1, \"y\": \"z\"}</atem:parameter>\n"
+            + "</atem:invoke>\n</atem:function_calls><|eom|>"
+            + "<|start|>assistant to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n</atem:invoke>\n</atem:function_calls><|eot|>"
+            + "<|start|>tool read<|message|><tool_output name=\"read\">\nline 1\n</tool_output><|eot|>"
+            + "<|start|>tool read<|message|><tool_output name=\"read\">\nline 2\n</tool_output><|eot|>"
+            + "<|start|>assistant to=self<|message|>Got both.<|eom|>"
+            + "<|start|>assistant to=user<|message|>All done.<|eot|>"
+            + "<|start|>user<|message|>Thanks!<|eot|>"
+            + "<|start|>assistant"
+        #expect(rendered == expected)
+
+        // 2. Consecutive assistant messages use <|eom|> on tool_calls followed by another assistant message.
+        let consecutive = try GlimmerChatTemplate.render(
+            GenerationRequest(
+                messages: [
+                    ChatMessage(role: "user", content: "hi"),
+                    ChatMessage(
+                        role: "assistant",
+                        content: "intro",
+                        toolCalls: [ParsedToolCall(id: "c1", name: "f1", argumentsJSON: #"{"a":1}"#)]
+                    ),
+                    ChatMessage(
+                        role: "assistant",
+                        content: "",
+                        toolCalls: [ParsedToolCall(id: "c2", name: "f2", argumentsJSON: "{}")]
+                    ),
+                    ChatMessage(role: "tool", content: "r1", toolCallId: "c1"),
+                    ChatMessage(role: "tool", content: "r2", toolCallId: "c2"),
+                ],
+                reasoningEffort: "low"
+            ),
+            tokenizer: tokenizer,
+            currentDate: nil
+        )
+        let afterSystem = String(consecutive.split(separator: "<|eot|>", maxSplits: 1)[1])
+        #expect(
+            afterSystem
+                == "<|start|>user<|message|>hi<|eot|>"
+                + "<|start|>assistant to=commentary<|message|>intro<|eom|>"
+                + "<|start|>assistant to=f1<|message|><atem:function_calls>\n<atem:invoke name=\"f1\">\n<atem:parameter name=\"a\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>"
+                + "<|start|>assistant to=f2<|message|><atem:function_calls>\n<atem:invoke name=\"f2\">\n</atem:invoke>\n</atem:function_calls><|eot|>"
+                + "<|start|>tool f1<|message|><tool_output name=\"f1\">\nr1\n</tool_output><|eot|>"
+                + "<|start|>tool f2<|message|><tool_output name=\"f2\">\nr2\n</tool_output><|eot|>"
+                + "<|start|>assistant"
+        )
+
+        // 3. Reasoning-only assistant omits empty to=user; empty assistant emits empty to=user; Pi custom raw input wraps cleanly.
+        let edgeCases = try GlimmerChatTemplate.render(
+            GenerationRequest(
+                messages: [
+                    ChatMessage(role: "user", content: "u1"),
+                    ChatMessage(role: "assistant", content: "", reasoningContent: "hmm"),
+                    ChatMessage(role: "user", content: "u2"),
+                    ChatMessage(role: "assistant", content: ""),
+                    ChatMessage(role: "user", content: "u3"),
+                    ChatMessage(
+                        role: "assistant",
+                        content: "",
+                        toolCalls: [ParsedToolCall(id: "c_patch", name: "apply_patch", argumentsJSON: "*** Begin Patch")]
+                    ),
+                    ChatMessage(role: "tool", content: "patched", toolCallId: "c_patch"),
+                ],
+                reasoningEffort: "low"
+            ),
+            tokenizer: tokenizer,
+            currentDate: nil
+        )
+        let edgeBody = String(edgeCases.split(separator: "<|eot|>", maxSplits: 1)[1])
+        #expect(edgeBody.contains("<|start|>assistant to=self<|message|>hmm<|eom|><|start|>user<|message|>u2<|eot|>"))
+        #expect(edgeBody.contains("<|start|>assistant to=user<|message|><|eot|><|start|>user<|message|>u3<|eot|>"))
+        #expect(edgeBody.contains("<atem:parameter name=\"input\">*** Begin Patch</atem:parameter>"))
+        #expect(edgeBody.contains("<|start|>tool apply_patch<|message|><tool_output name=\"apply_patch\">\npatched\n</tool_output><|eot|>"))
+
+        // 4. Turn 1 -> Turn 2 live KV handoff alignment (GlimmerOutputParser -> replayed history -> 100% prefix match!).
+        let turn1Req = GenerationRequest(
+            messages: [
+                ChatMessage(role: "system", content: "Be concise."),
+                ChatMessage(role: "user", content: "Inspect main.swift"),
+            ],
+            toolsJSON: toolsJSON,
+            reasoningEffort: "medium"
+        )
+        let turn1Prompt = try GlimmerChatTemplate.render(turn1Req, tokenizer: tokenizer, currentDate: nil)
+        let turn1Generated =
+            " to=self<|message|>Check file.<|eom|>"
+            + "<|start|>assistant to=commentary<|message|>Reading now.<|eom|>"
+            + "<|start|>assistant to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n"
+            + "<atem:parameter name=\"path\">src/main.swift</atem:parameter>\n"
+            + "<atem:parameter name=\"limit\">25</atem:parameter>\n"
+            + "</atem:invoke>\n</atem:function_calls><|eot|>"
+        let turn1PromptTokens = try tokenizer.encode(turn1Prompt, addSpecial: false)
+        let turn1GenTokens = try tokenizer.encode(turn1Generated, addSpecial: false)
+        let eotID = try #require(tokenizer.tokenID(for: "<|eot|>"))
+        #expect(turn1GenTokens.last == eotID)
+        // Committed KV tokens in GlimmerEngine stop right before the stopping <|eot|> token.
+        let turn1Committed = turn1PromptTokens + turn1GenTokens.dropLast()
+
+        var parser = try GlimmerOutputParser(tokenizer: tokenizer, toolsJSON: toolsJSON)
+        var parsedReasoning = ""
+        var parsedContent = ""
+        var parsedCalls: [ParsedToolCall] = []
+        for id in turn1GenTokens {
+            if id == eotID { break }
+            for ev in try parser.push(id) {
+                switch ev {
+                case .reasoning(let r): parsedReasoning += r
+                case .content(let c): parsedContent += c
+                case .toolCall(let tc): parsedCalls.append(tc)
+                case .completed: Issue.record("Unexpected completed")
+                }
+            }
+        }
+        #expect(parsedReasoning == "Check file.")
+        #expect(parsedContent == "Reading now.")
+        #expect(parsedCalls.count == 1)
+        let parsedCall = try #require(parsedCalls.first)
+
+        let turn2Req = GenerationRequest(
+            messages: [
+                ChatMessage(role: "system", content: "Be concise."),
+                ChatMessage(role: "user", content: "Inspect main.swift"),
+                ChatMessage(
+                    role: "assistant",
+                    content: parsedContent,
+                    reasoningContent: parsedReasoning,
+                    toolCalls: [parsedCall]
+                ),
+                ChatMessage(role: "tool", content: "let x = 1", toolCallId: parsedCall.id),
+            ],
+            toolsJSON: toolsJSON,
+            reasoningEffort: "medium"
+        )
+        let turn2Prompt = try GlimmerChatTemplate.render(turn2Req, tokenizer: tokenizer, currentDate: nil)
+        let turn2Tokens = try tokenizer.encode(turn2Prompt, addSpecial: false)
+        let turn2Prefix = Array(turn2Tokens.dropLast())
+        #expect(turn2Prefix.starts(with: turn1Committed))
+        #expect(KVHandoffPolicy.commonPrefixLength(turn2Prefix, turn1Committed) == turn1Committed.count)
+
+        // 5. ChatMessage Codable backward compatibility (missing reasoningContent/toolCalls keys decode cleanly).
+        let legacyJSON = Data(#"{"role":"assistant","content":"hello"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(ChatMessage.self, from: legacyJSON)
+        #expect(decodedLegacy == ChatMessage(role: "assistant", content: "hello"))
+        let fullMsg = ChatMessage(
+            role: "assistant",
+            content: "hi",
+            reasoningContent: "think",
+            toolCalls: [ParsedToolCall(id: "c1", name: "read", argumentsJSON: #"{"path":"a"}"#)]
+        )
+        let roundTripped = try JSONDecoder().decode(ChatMessage.self, from: JSONEncoder().encode(fullMsg))
+        #expect(roundTripped == fullMsg)
     }
 
     // MARK: - Rank 9D: Wide Context-Copy Policy, Hysteresis, SWA Ring Rollback & GPU Parity

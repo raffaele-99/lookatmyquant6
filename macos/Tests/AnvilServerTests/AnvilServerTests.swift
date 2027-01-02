@@ -974,4 +974,185 @@ struct AnvilServerTests {
         )
         #expect(badRespSchema.statusCode == 400)
     }
+
+    // MARK: - Multi-Turn Reasoning & Tool Calls Preservation Across Protocols
+
+    @Test("POST /v1/chat/completions, /v1/responses, and /v1/messages preserve multi-turn reasoning and tool_calls history")
+    func multiTurnReasoningAndToolCallsHistory() async throws {
+        let session = Self.makeSession()
+        let backend = MockInferenceBackend()
+        let (server, address, _) = try await Self.startTestServer(backend: backend)
+        defer { Task { await server.stop() } }
+
+        // 1. /v1/chat/completions: reasoning_content, reasoning fallback, reasoning_text fallback,
+        // empty reasoning -> nil, function tool_calls (string / dict / omitted args / omitted id), Pi custom tool_calls, and tool role without name.
+        let chatResp = try await Self.request(
+            session: session,
+            address: address,
+            method: "POST",
+            path: "/v1/chat/completions",
+            jsonBody: [
+                "model": "test",
+                "messages": [
+                    ["role": "user", "content": "Inspect files"],
+                    [
+                        "role": "assistant",
+                        "content": "Checking files.",
+                        "reasoning_content": "First read main.swift.",
+                        "tool_calls": [
+                            [
+                                "id": "call_read_1",
+                                "type": "function",
+                                "function": ["name": "read", "arguments": #"{"path":"main.swift","limit":20}"#],
+                            ],
+                            [
+                                "type": "function",
+                                "function": ["name": "stat", "arguments": ["path": "main.swift", "follow": true]],
+                            ],
+                            [
+                                "id": "call_empty",
+                                "type": "function",
+                                "function": ["name": "pwd"],
+                            ],
+                            [
+                                "id": "call_custom",
+                                "type": "custom",
+                                "custom": ["name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"],
+                            ],
+                        ],
+                    ],
+                    ["role": "tool", "tool_call_id": "call_read_1", "content": "print(1)"],
+                    ["role": "assistant", "reasoning": "Fallback reasoning.", "content": "Part 1"],
+                    ["role": "user", "content": "Continue"],
+                    ["role": "assistant", "reasoning_content": "", "reasoning_text": "Third fallback.", "content": "Part 2"],
+                    ["role": "user", "content": "Final"],
+                    ["role": "assistant", "reasoning_content": "", "content": "Empty reasoning"],
+                    ["role": "user", "content": "Done?"],
+                ],
+            ]
+        )
+        #expect(chatResp.statusCode == 200)
+        let chatRecorded = try #require(await backend.lastRequest())
+        #expect(chatRecorded.messages.count == 9)
+        let a1 = chatRecorded.messages[1]
+        #expect(a1.role == "assistant")
+        #expect(a1.content == "Checking files.")
+        #expect(a1.reasoningContent == "First read main.swift.")
+        #expect(a1.toolCalls.count == 4)
+        #expect(a1.toolCalls[0] == ParsedToolCall(id: "call_read_1", name: "read", argumentsJSON: #"{"path":"main.swift","limit":20}"#))
+        #expect(a1.toolCalls[1].id.hasPrefix("call_"))
+        #expect(a1.toolCalls[1].name == "stat")
+        #expect(a1.toolCalls[1].argumentsJSON == #"{"follow":true,"path":"main.swift"}"#)
+        #expect(a1.toolCalls[2] == ParsedToolCall(id: "call_empty", name: "pwd", argumentsJSON: "{}"))
+        #expect(a1.toolCalls[3] == ParsedToolCall(id: "call_custom", name: "apply_patch", argumentsJSON: "*** Begin Patch\n*** End Patch"))
+        #expect(chatRecorded.messages[2] == ChatMessage(role: "tool", content: "print(1)", name: nil, toolCallId: "call_read_1"))
+        #expect(chatRecorded.messages[3].reasoningContent == "Fallback reasoning.")
+        #expect(chatRecorded.messages[5].reasoningContent == "Third fallback.")
+        #expect(chatRecorded.messages[7].reasoningContent == nil)
+
+        // 2. /v1/responses: reasoning (summary + content), commentary + parallel function_call items, standalone reasoning + function_call, and function_call_output.
+        let responsesResp = try await Self.request(
+            session: session,
+            address: address,
+            method: "POST",
+            path: "/v1/responses",
+            jsonBody: [
+                "model": "test",
+                "input": [
+                    ["role": "user", "content": "Check a and b"],
+                    ["type": "reasoning", "summary": [["type": "summary_text", "text": "Plan step 1"]]],
+                    ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "Opening both."]]],
+                    ["type": "function_call", "call_id": "fc_1", "name": "read", "arguments": #"{"path":"a"}"#],
+                    ["type": "function_call", "id": "fc_2", "name": "read", "arguments": ["path": "b"]],
+                    ["type": "function_call_output", "call_id": "fc_1", "output": "content a"],
+                    ["type": "function_call_output", "call_id": "fc_2", "output": "content b"],
+                    ["type": "reasoning", "content": [["type": "reasoning_text", "text": "Now inspect c"]]],
+                    ["type": "function_call", "call_id": "fc_3", "name": "read", "arguments": #"{"path":"c"}"#],
+                    ["type": "function_call_output", "call_id": "fc_3", "output": "content c"],
+                ],
+            ]
+        )
+        #expect(responsesResp.statusCode == 200)
+        let respRecorded = try #require(await backend.lastRequest())
+        #expect(respRecorded.messages.count == 6)
+        #expect(respRecorded.messages[0] == ChatMessage(role: "user", content: "Check a and b"))
+        #expect(respRecorded.messages[1].role == "assistant")
+        #expect(respRecorded.messages[1].content == "Opening both.")
+        #expect(respRecorded.messages[1].reasoningContent == "Plan step 1")
+        #expect(respRecorded.messages[1].toolCalls == [
+            ParsedToolCall(id: "fc_1", name: "read", argumentsJSON: #"{"path":"a"}"#),
+            ParsedToolCall(id: "fc_2", name: "read", argumentsJSON: #"{"path":"b"}"#),
+        ])
+        #expect(respRecorded.messages[2] == ChatMessage(role: "tool", content: "content a", toolCallId: "fc_1"))
+        #expect(respRecorded.messages[3] == ChatMessage(role: "tool", content: "content b", toolCallId: "fc_2"))
+        #expect(respRecorded.messages[4] == ChatMessage(
+            role: "assistant",
+            content: "",
+            reasoningContent: "Now inspect c",
+            toolCalls: [ParsedToolCall(id: "fc_3", name: "read", argumentsJSON: #"{"path":"c"}"#)]
+        ))
+        #expect(respRecorded.messages[5] == ChatMessage(role: "tool", content: "content c", toolCallId: "fc_3"))
+
+        // 3. /v1/messages: Anthropic thinking + text + tool_use blocks and tool_result blocks.
+        let anthropicResp = try await Self.request(
+            session: session,
+            address: address,
+            method: "POST",
+            path: "/v1/messages",
+            jsonBody: [
+                "model": "test",
+                "max_tokens": 256,
+                "messages": [
+                    ["role": "user", "content": "Read foo.swift"],
+                    [
+                        "role": "assistant",
+                        "content": [
+                            ["type": "thinking", "thinking": "Need to read foo.swift first."],
+                            ["type": "text", "text": "Reading foo.swift."],
+                            ["type": "tool_use", "id": "toolu_01", "name": "read", "input": ["path": "foo.swift", "limit": 5]],
+                        ],
+                    ],
+                    [
+                        "role": "user",
+                        "content": [
+                            ["type": "tool_result", "tool_use_id": "toolu_01", "content": "let a = 1"],
+                        ],
+                    ],
+                    [
+                        "role": "assistant",
+                        "content": [
+                            ["type": "thinking", "thinking": "Now call stat with no visible text."],
+                            ["type": "tool_use", "id": "toolu_02", "name": "stat", "input": ["path": "foo.swift"]],
+                        ],
+                    ],
+                    [
+                        "role": "user",
+                        "content": [
+                            ["type": "tool_result", "tool_use_id": "toolu_02", "content": [["type": "text", "text": "12 bytes"]]],
+                            ["type": "text", "text": "Summarize"],
+                        ],
+                    ],
+                ],
+            ]
+        )
+        #expect(anthropicResp.statusCode == 200)
+        let anthRecorded = try #require(await backend.lastRequest())
+        #expect(anthRecorded.messages.count == 6)
+        #expect(anthRecorded.messages[1] == ChatMessage(
+            role: "assistant",
+            content: "Reading foo.swift.",
+            reasoningContent: "Need to read foo.swift first.",
+            toolCalls: [ParsedToolCall(id: "toolu_01", name: "read", argumentsJSON: #"{"limit":5,"path":"foo.swift"}"#)]
+        ))
+        #expect(!anthRecorded.messages[1].content.contains("<tool_use"))
+        #expect(anthRecorded.messages[2] == ChatMessage(role: "tool", content: "let a = 1", toolCallId: "toolu_01"))
+        #expect(anthRecorded.messages[3] == ChatMessage(
+            role: "assistant",
+            content: "",
+            reasoningContent: "Now call stat with no visible text.",
+            toolCalls: [ParsedToolCall(id: "toolu_02", name: "stat", argumentsJSON: #"{"path":"foo.swift"}"#)]
+        ))
+        #expect(anthRecorded.messages[4] == ChatMessage(role: "tool", content: "12 bytes", toolCallId: "toolu_02"))
+        #expect(anthRecorded.messages[5] == ChatMessage(role: "user", content: "Summarize"))
+    }
 }

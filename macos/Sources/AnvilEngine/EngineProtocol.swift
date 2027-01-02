@@ -9,17 +9,42 @@ public struct ChatMessage: Codable, Equatable, Sendable {
     public let content: String
     public let name: String?
     public let toolCallId: String?
+    public let reasoningContent: String?
+    public let toolCalls: [ParsedToolCall]
 
     public init(
         role: String,
         content: String,
         name: String? = nil,
-        toolCallId: String? = nil
+        toolCallId: String? = nil,
+        reasoningContent: String? = nil,
+        toolCalls: [ParsedToolCall] = []
     ) {
         self.role = role
         self.content = content
         self.name = name
         self.toolCallId = toolCallId
+        self.reasoningContent = reasoningContent
+        self.toolCalls = toolCalls
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case role
+        case content
+        case name
+        case toolCallId
+        case reasoningContent
+        case toolCalls
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        role = try container.decode(String.self, forKey: .role)
+        content = try container.decode(String.self, forKey: .content)
+        name = try container.decodeIfPresent(String.self, forKey: .name)
+        toolCallId = try container.decodeIfPresent(String.self, forKey: .toolCallId)
+        reasoningContent = try container.decodeIfPresent(String.self, forKey: .reasoningContent)
+        toolCalls = try container.decodeIfPresent([ParsedToolCall].self, forKey: .toolCalls) ?? []
     }
 }
 

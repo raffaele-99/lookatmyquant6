@@ -99,6 +99,16 @@ public enum Mistral5ChatTemplate {
         init(_ group: ArraySlice<ChatMessage>) throws {
             var answers = [String]()
             for message in group {
+                if !message.toolCalls.isEmpty {
+                    if !message.content.isEmpty { answers.append(message.content) }
+                    for call in message.toolCalls {
+                        let raw = call.argumentsJSON.isEmpty ? "{}" : call.argumentsJSON
+                        let arguments = try Mistral5JSON.arguments(raw)
+                        let id = call.id.isEmpty ? nil : call.id
+                        calls.append((id, call.name, arguments))
+                    }
+                    continue
+                }
                 if let name = message.name, !name.isEmpty, let id = message.toolCallId {
                     let raw = message.content.isEmpty ? "{}" : message.content
                     let arguments = try Mistral5JSON.arguments(raw)

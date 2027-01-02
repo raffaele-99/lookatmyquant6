@@ -186,8 +186,10 @@ public struct GlimmerOutputParser: Sendable {
         Self.matches(Self.invocation, in: body).compactMap { name, values in
             let function = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let strings = tools.stringParameters[function] else { return nil }
+            var order: [String] = []
             var arguments: [String: Any] = [:]
             for (key, raw) in Self.matches(Self.parameter, in: values) {
+                if arguments[key] == nil { order.append(key) }
                 if !strings.contains(key),
                     let value = try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: .fragmentsAllowed)
                 {
@@ -196,12 +198,11 @@ public struct GlimmerOutputParser: Sendable {
                     arguments[key] = raw
                 }
             }
-            guard let data = try? JSONSerialization.data(withJSONObject: arguments, options: .sortedKeys) else {
+            guard let encoded = ToolArgumentsJSON.encodeOrderedObject(keys: order, values: arguments) else {
                 return nil
             }
             let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(24)
-            return ParsedToolCall(
-                id: "call_" + id, name: function, argumentsJSON: String(decoding: data, as: UTF8.self))
+            return ParsedToolCall(id: "call_" + id, name: function, argumentsJSON: encoded)
         }
     }
 
